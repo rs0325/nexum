@@ -1,0 +1,123 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simver-and-web:
+    name: SimVer & Web
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Check SimVer sync
+        run: node scripts/check-simver.mjs
+
+      - name: Test SimVer checker
+        run: node --test scripts/check-simver.test.mjs
+
+      - name: Install Web dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck Web
+        run: pnpm --dir apps/web typecheck
+
+      - name: Test Web
+        run: pnpm --dir apps/web test
+
+      - name: Build Web
+        run: pnpm --dir apps/web build
+
+      - name: Check Web bundle size
+        run: node apps/web/scripts/check-bundle-size.mjs
+
+  rust-linux:
+    name: Rust (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Verify generated RPC types are up to date
+        run: |
+          cargo run -p nexum-contracts --bin export-types
+          git diff --exit-code packages/rpc-types
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build nexumd and run workspace tests
+        run: |
+          cargo build -p nexumd
+          cargo test --workspace
+
+      - name: Check cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: ""
+
+  rust-windows:
+    name: Rust (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build nexumd
+        run: cargo build -p nexumd
+
+      - name: Run workspace tests
+        run: cargo test --workspace
