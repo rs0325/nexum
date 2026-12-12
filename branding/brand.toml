@@ -1,0 +1,7 @@
+app_name = "Nexum"
+cli_name = "nexum"
+daemon_name = "nexumd"
+bundle_identifier = "dev.nexum.desktop"
+repo_url = "https://github.com/rs0325/nexum"
+data_dir_name = "nexum"
+default_daemon_port = 47820

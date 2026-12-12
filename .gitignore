@@ -1,0 +1,23 @@
+# Rust / Node build artifacts
+target/
+node_modules/
+dist/
+apps/web/dist/
+crates/nexum-desktop/gen/
+
+# Runtime local data
+.nexum-dev/
+*.db
+*.db-wal
+*.db-shm
+*.token
+daemon.json
+.env
+.env.*
+!.env.example
+
+# OS / Editor temporary files
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

@@ -1,0 +1,81 @@
+/* Nexum UI Theme Tokens (Fork Boundary 1) */
+
+:root {
+  color-scheme: dark;
+
+  /* Background & surfaces */
+  --nx-bg: #0f1117;
+  --nx-surface: #161922;
+  --nx-surface-elevated: #1e2230;
+  --nx-surface-hover: #262b3d;
+
+  /* Text */
+  --nx-text: #e6e9f2;
+  --nx-text-muted: #98a1b8;
+  --nx-text-inverse: #0f1117;
+
+  /* Borders */
+  --nx-border: #2a3042;
+  --nx-border-strong: #3b435c;
+
+  /* Accent */
+  --nx-accent: #5b8cff;
+  --nx-accent-hover: #749fff;
+  --nx-accent-soft: rgba(91, 140, 255, 0.16);
+
+  /* Agent status colors (5 canonical states) */
+  --nx-status-running: #3b82f6;
+  --nx-status-attention: #f59e0b;
+  --nx-status-lease-wait: #a855f7;
+  --nx-status-done: #22c55e;
+  --nx-status-error: #ef4444;
+
+  /* Typography */
+  --nx-font-sans: "Inter", "Segoe UI", "Hiragino Sans", "Noto Sans JP", system-ui, -apple-system, sans-serif;
+  --nx-font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Radii */
+  --nx-radius-sm: 4px;
+  --nx-radius-md: 8px;
+  --nx-radius-lg: 12px;
+  --nx-radius-full: 9999px;
+
+  /* Spacing */
+  --nx-space-1: 4px;
+  --nx-space-2: 8px;
+  --nx-space-3: 12px;
+  --nx-space-4: 16px;
+  --nx-space-6: 24px;
+  --nx-space-8: 32px;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Background & surfaces */
+  --nx-bg: #f6f7fb;
+  --nx-surface: #ffffff;
+  --nx-surface-elevated: #f0f2f7;
+  --nx-surface-hover: #e5e8f0;
+
+  /* Text */
+  --nx-text: #141824;
+  --nx-text-muted: #5a637a;
+  --nx-text-inverse: #ffffff;
+
+  /* Borders */
+  --nx-border: #d8dde8;
+  --nx-border-strong: #b8c1d4;
+
+  /* Accent */
+  --nx-accent: #2563eb;
+  --nx-accent-hover: #1d4ed8;
+  --nx-accent-soft: rgba(37, 99, 235, 0.12);
+
+  /* Agent status colors (5 canonical states) */
+  --nx-status-running: #2563eb;
+  --nx-status-attention: #d97706;
+  --nx-status-lease-wait: #7c3aed;
+  --nx-status-done: #16a34a;
+  --nx-status-error: #dc2626;
+}
