@@ -6,6 +6,7 @@
 pub mod brand;
 pub mod driver;
 pub mod id;
+pub mod importer;
 pub mod lease;
 pub mod presets;
 pub mod secrets;

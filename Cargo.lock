@@ -761,6 +761,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciborium"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
+dependencies = [
+ "ciborium-io",
+ "ciborium-ll",
+ "serde",
+]
+
+[[package]]
+name = "ciborium-io"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
+
+[[package]]
+name = "ciborium-ll"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
+dependencies = [
+ "ciborium-io",
+ "half",
+]
+
+[[package]]
 name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -956,6 +983,12 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
+name = "crunchy"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crypto-bigint"
@@ -2204,6 +2237,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "half"
+version = "2.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
+dependencies = [
+ "cfg-if",
+ "crunchy",
+ "zerocopy",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2326,6 +2370,12 @@ dependencies = [
  "http-body",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "http-range-header"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
 
 [[package]]
 name = "httparse"
@@ -3216,7 +3266,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexum-contracts"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3226,7 +3276,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "getrandom 0.4.4",
  "keyring",
@@ -3234,11 +3284,12 @@ dependencies = [
  "serde",
  "tokio",
  "toml",
+ "url",
 ]
 
 [[package]]
 name = "nexum-db-inspector"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "hex",
  "nexum-contracts",
@@ -3257,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "nexum-contracts",
  "nexum-core",
@@ -3272,7 +3323,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-drivers"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "agent-client-protocol",
  "bytes",
@@ -3287,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-extensions"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "nexum-contracts",
  "nexum-core",
@@ -3295,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-harness"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3319,8 +3370,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexum-importer"
+version = "0.6.0"
+dependencies = [
+ "hex",
+ "nexum-contracts",
+ "nexum-core",
+ "nexum-extensions",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "walkdir",
+]
+
+[[package]]
 name = "nexum-lease"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "nexum-contracts",
@@ -3340,7 +3407,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-remote"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3365,8 +3432,9 @@ dependencies = [
 
 [[package]]
 name = "nexum-storage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "futures-util",
  "nexum-contracts",
  "nexum-core",
  "serde",
@@ -3380,27 +3448,37 @@ dependencies = [
 
 [[package]]
 name = "nexumd"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
+ "ciborium",
  "futures-util",
  "getrandom 0.4.4",
+ "hex",
+ "hkdf",
+ "hmac",
  "nexum-contracts",
  "nexum-core",
  "nexum-db-inspector",
  "nexum-drivers",
  "nexum-extensions",
  "nexum-harness",
+ "nexum-importer",
  "nexum-lease",
  "nexum-remote",
  "nexum-storage",
+ "p256",
+ "qrcode",
+ "reqwest",
  "russh",
  "russh-sftp",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",
@@ -3408,6 +3486,7 @@ dependencies = [
  "tokio-util",
  "tower-http 0.7.1",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -4331,6 +4410,12 @@ dependencies = [
  "ar_archive_writer",
  "cc",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quick-xml"
@@ -6448,9 +6533,19 @@ checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
 dependencies = [
  "bitflags 2.13.2",
  "bytes",
+ "futures-core",
+ "futures-util",
  "http",
+ "http-body",
+ "http-body-util",
+ "http-range-header",
+ "httpdate",
+ "mime",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
+ "tokio",
+ "tokio-util",
  "tower-layer",
  "tower-service",
 ]

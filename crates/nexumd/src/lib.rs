@@ -5,8 +5,10 @@ pub mod drivers;
 pub mod events;
 pub mod m4;
 pub mod orchestrator;
+pub mod remote_auth;
 mod rpc;
 mod rpc_m4;
+pub mod web_push;
 pub mod workflow;
 mod ws;
 
