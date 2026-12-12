@@ -170,15 +170,13 @@ impl ImporterRegistry {
             .cloned()
             .collect();
         let last_messages = if previews.len() > PREVIEW_SAMPLE_COUNT {
-            previews
-                .iter()
-                .rev()
-                .take(PREVIEW_SAMPLE_COUNT)
-                .rev()
-                .cloned()
-                .collect()
+            let tail_start = previews
+                .len()
+                .saturating_sub(PREVIEW_SAMPLE_COUNT)
+                .max(PREVIEW_SAMPLE_COUNT);
+            previews[tail_start..].to_vec()
         } else {
-            previews
+            Vec::new()
         };
 
         Ok(ImportPreviewResult {

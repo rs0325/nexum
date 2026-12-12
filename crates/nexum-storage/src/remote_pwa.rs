@@ -825,6 +825,19 @@ impl SqliteStorage {
         Ok(res.rows_affected() > 0)
     }
 
+    /// ペアリング完了済みレコードの `rp_origin` 一覧を重複なく返す（非 443 ポート再起動復元用）。
+    pub async fn list_completed_pairing_origins(&self) -> Result<Vec<String>, StorageError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT rp_origin \
+             FROM remote_pairing_tokens \
+             WHERE completed_device_id IS NOT NULL \
+             ORDER BY rp_origin ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(origin,)| origin).collect())
+    }
+
     /// 期限切れの未完了ペアリングトークンを削除する（生体認証待機中の有効な Challenge を持つ親行は保護する）。
     pub async fn prune_expired_pairing_tokens(&self, now_ms: u64) -> Result<u64, StorageError> {
         let now = u64_to_i64(now_ms, "now_ms")?;

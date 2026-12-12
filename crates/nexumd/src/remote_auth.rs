@@ -1338,6 +1338,76 @@ where
     Ok(first)
 }
 
+/// リモートリクエストの構造的 CSRF ヘッダ（`Sec-Fetch-Site`・重複/不正 `Origin`・POST 時 `Content-Type`）を検証する。
+///
+/// `allowed_origins` との照合より前に実行し、クロスサイト要求・ヘッダ重複・不正 `Content-Type` を
+/// 常に `403 ForbiddenOrigin` で拒否する。
+pub fn validate_remote_csrf_headers(
+    headers: &HeaderMap,
+    method: &Method,
+    is_websocket_upgrade: bool,
+) -> Result<(), RemoteAuthError> {
+    let origin_header = single_header(headers, ORIGIN, "duplicate Origin header")?;
+    let sfs_header = single_header(headers, "sec-fetch-site", "duplicate Sec-Fetch-Site header")?;
+    let content_type_header =
+        single_header(headers, CONTENT_TYPE, "duplicate Content-Type header")?;
+
+    let is_safe_non_ws =
+        !is_websocket_upgrade && (*method == Method::GET || *method == Method::HEAD);
+
+    if let Some(sfs_val) = sfs_header {
+        let sfs = sfs_val
+            .to_str()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .map_err(|_| {
+                RemoteAuthError::ForbiddenOrigin("invalid Sec-Fetch-Site header".to_owned())
+            })?;
+        let allowed_sfs = match sfs.as_str() {
+            "same-origin" => true,
+            "none" => is_safe_non_ws,
+            _ => false,
+        };
+        if !allowed_sfs {
+            return Err(RemoteAuthError::ForbiddenOrigin(
+                "Sec-Fetch-Site header is not permitted".to_owned(),
+            ));
+        }
+    }
+
+    if let Some(origin_val) = origin_header {
+        origin_val
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RemoteAuthError::ForbiddenOrigin("invalid Origin header".to_owned()))?;
+    }
+
+    if !is_websocket_upgrade && *method == Method::POST {
+        let content_type = content_type_header
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                RemoteAuthError::ForbiddenOrigin(
+                    "POST request requires Content-Type: application/json".to_owned(),
+                )
+            })?;
+        let media_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if media_type != "application/json" {
+            return Err(RemoteAuthError::ForbiddenOrigin(
+                "unsupported Content-Type for remote POST".to_owned(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// リモート Cookie 認証経路向けの CSRF 多重防御検証。
 ///
 /// 1. `Origin` / `Sec-Fetch-Site` / `Content-Type` のいずれかが 2 件以上存在する場合は無条件で拒否する。
