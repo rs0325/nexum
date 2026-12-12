@@ -1,4 +1,14 @@
 import type {
+  AttentionDismissParams,
+  AttentionDismissResult,
+  AttentionListParams,
+  AttentionListResult,
+  AttentionResolveParams,
+  AttentionResolveResult,
+  CanvasGetGraphParams,
+  CanvasGetGraphResult,
+  CanvasSaveLayoutParams,
+  CanvasSaveLayoutResult,
   DriverListResult,
   PtyCreateParams,
   PtyInfo,
@@ -31,6 +41,8 @@ import type {
   WorkspaceUpdateLayoutParams,
   WorkspaceUpdateLayoutResult,
   WorktreeCreateParams,
+  WorktreeDiffParams,
+  WorktreeDiffResult,
   WorktreeInfo,
   WorktreeListParams,
   WorktreeListResult,
@@ -48,6 +60,7 @@ export interface RpcMethods {
   "worktree.list": [WorktreeListParams, WorktreeListResult];
   "worktree.create": [WorktreeCreateParams, WorktreeInfo];
   "worktree.remove": [WorktreeRemoveParams, WorktreeRemoveResult];
+  "worktree.diff": [WorktreeDiffParams, WorktreeDiffResult];
   "driver.list": [undefined, DriverListResult];
   "session.list": [SessionListParams, SessionListResult];
   "session.create": [SessionCreateParams, SessionSummary];
@@ -60,6 +73,11 @@ export interface RpcMethods {
   "pty.list": [PtyListParams, PtyListResult];
   "pty.resize": [PtyResizeParams, PtyResizeResult];
   "pty.kill": [PtyKillParams, PtyKillResult];
+  "attention.list": [AttentionListParams, AttentionListResult];
+  "attention.resolve": [AttentionResolveParams, AttentionResolveResult];
+  "attention.dismiss": [AttentionDismissParams, AttentionDismissResult];
+  "canvas.get_graph": [CanvasGetGraphParams, CanvasGetGraphResult];
+  "canvas.save_layout": [CanvasSaveLayoutParams, CanvasSaveLayoutResult];
 }
 
 export type RpcMethod = keyof RpcMethods;

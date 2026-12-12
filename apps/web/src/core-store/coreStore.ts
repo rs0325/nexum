@@ -1,4 +1,10 @@
 import type {
+  AttentionDecision,
+  AttentionItem,
+  CanvasGetGraphResult,
+  CanvasLayout,
+  CanvasPosition,
+  CanvasViewport,
   DaemonEvent,
   DriverDescriptor,
   NormalizedAgentEvent,
@@ -10,6 +16,8 @@ import type {
   WorkspaceCreateParams,
   WorkspaceRecord,
   WorktreeCreateParams,
+  WorktreeDiffParams,
+  WorktreeDiffResult,
   WorktreeInfo,
   WsServerEnvelope,
 } from "@nexum/rpc-types";
@@ -21,6 +29,9 @@ import { applyAgentEvent, emptyTimeline, type SessionTimeline } from "./timeline
  * `live`: 同期済み / `error`: ハイドレーション失敗（再接続で取り直す）。
  */
 export type SyncStatus = "offline" | "hydrating" | "replaying" | "live" | "error";
+
+/** トップバーで即時切替する 3 ビュー。 */
+export type ActiveView = "dock" | "canvas" | "inbox";
 
 export interface PtyView {
   info: PtyInfo;
@@ -42,6 +53,12 @@ export interface CoreState {
   ptys: Record<string, PtyView>;
   searchQuery: string;
   searchResults: SessionSearchHit[];
+  activeView: ActiveView;
+  attentionItems: Record<string, AttentionItem>;
+  /** `canvas.get_graph` を取得したワークスペースだけを保持する。 */
+  canvasGraphs: Record<string, CanvasGetGraphResult>;
+  /** セッションごとの未送信プロンプト。ビュー切替やパネル再配置でも入力を失わない。 */
+  sessionDrafts: Record<string, string>;
   /** 再接続時に `last_seq_id` として渡す、取りこぼしがないと確定した `seq_id`。 */
   lastConfirmedSeqId: number;
   /** 適用済みの最大 `seq_id`。これ以下の状態変更封筒は重複として無視する。 */
@@ -68,6 +85,10 @@ function initialState(): CoreState {
     ptys: {},
     searchQuery: "",
     searchResults: [],
+    activeView: "dock",
+    attentionItems: {},
+    canvasGraphs: {},
+    sessionDrafts: {},
     lastConfirmedSeqId: 0,
     highestSeenSeqId: 0,
     isReplaying: false,
@@ -100,6 +121,50 @@ function omitKeys<T>(record: Record<string, T>, keys: Set<string>): Record<strin
   return Object.fromEntries(Object.entries(record).filter(([key]) => !keys.has(key)));
 }
 
+function upsertAttention(state: CoreState, item: AttentionItem): CoreState {
+  // 削除済みワークスペースへ遅れて届いた要対応は復活させない。
+  if (!state.workspaces[item.workspace_id]) return state;
+  return { ...state, attentionItems: { ...state.attentionItems, [item.attention_id]: item } };
+}
+
+function applyCanvasLayout(state: CoreState, layout: CanvasLayout): CoreState {
+  const graph = state.canvasGraphs[layout.workspace_id];
+  if (!graph) return state;
+  return { ...state, canvasGraphs: { ...state.canvasGraphs, [layout.workspace_id]: { ...graph, layout } } };
+}
+
+const STATUS_RANK: Record<AttentionItem["status"], number> = { pending: 0, resolved: 1, dismissed: 1, expired: 1 };
+
+/** `Pending` 優先 → 後続ブロック数の降順 → 作成の古い順 → `attention_id` 順。 */
+export function compareAttention(a: AttentionItem, b: AttentionItem): number {
+  return (
+    STATUS_RANK[a.status] - STATUS_RANK[b.status] ||
+    b.blocked_downstream_count - a.blocked_downstream_count ||
+    a.created_at_ms - b.created_at_ms ||
+    (a.attention_id < b.attention_id ? -1 : a.attention_id > b.attention_id ? 1 : 0)
+  );
+}
+
+const sortedAttentionCache = new WeakMap<Record<string, AttentionItem>, AttentionItem[]>();
+
+/** 優先度順の要対応一覧。同じ `attentionItems` には同一参照を返す。 */
+export function selectSortedAttentionItems(state: CoreState): AttentionItem[] {
+  let sorted = sortedAttentionCache.get(state.attentionItems);
+  if (!sorted) {
+    sorted = Object.values(state.attentionItems).sort(compareAttention);
+    sortedAttentionCache.set(state.attentionItems, sorted);
+  }
+  return sorted;
+}
+
+export function selectPendingAttentionCount(state: CoreState): number {
+  return Object.values(state.attentionItems).filter((item) => item.status === "pending").length;
+}
+
+function isFinitePosition(position: CanvasPosition): boolean {
+  return Number.isFinite(position.x) && Number.isFinite(position.y);
+}
+
 function upsertPty(state: CoreState, info: PtyInfo): CoreState {
   const previous = state.ptys[info.pty_id];
   return {
@@ -124,6 +189,8 @@ export class CoreStore implements SyncHandler {
   /** `session.events` 取得中のセッションへ届いたイベント。 */
   private readonly pendingAgentEvents = new Map<string, { seqId: number; event: NormalizedAgentEvent }[]>();
   private readonly loadTokens = new Map<string, object>();
+  /** ワークスペースごとの最新の `canvas.save_layout` 要求。先行保存の遅延応答で後続保存を上書きしない。 */
+  private readonly layoutSaveTokens = new Map<string, object>();
 
   constructor(private readonly rpc: RpcCaller) {}
 
@@ -144,7 +211,7 @@ export class CoreStore implements SyncHandler {
     this.set({ ...this.state, ...patch });
   }
 
-  /** ワークスペースと、それに属するセッション・会話・PTY・検索結果・worktree をまとめて取り除く。 */
+  /** ワークスペースと、それに属するセッション・会話・PTY・検索結果・worktree・要対応・Canvas・下書きをまとめて取り除く。 */
   private removeWorkspace(state: CoreState, workspaceId: string): CoreState {
     const workspaceOrder = state.workspaceOrder.filter((id) => id !== workspaceId);
     const sessionIds = new Set(
@@ -166,6 +233,11 @@ export class CoreStore implements SyncHandler {
       sessionLoadErrors: omitKeys(state.sessionLoadErrors, sessionIds),
       ptys: Object.fromEntries(Object.entries(state.ptys).filter(([, pty]) => pty.info.workspace_id !== workspaceId)),
       searchResults: state.searchResults.filter((hit) => hit.workspace_id !== workspaceId),
+      attentionItems: Object.fromEntries(
+        Object.entries(state.attentionItems).filter(([, item]) => item.workspace_id !== workspaceId),
+      ),
+      canvasGraphs: omit(state.canvasGraphs, workspaceId),
+      sessionDrafts: omitKeys(state.sessionDrafts, sessionIds),
       activeWorkspaceId: state.activeWorkspaceId === workspaceId ? (workspaceOrder[0] ?? null) : state.activeWorkspaceId,
     };
   }
@@ -236,13 +308,15 @@ export class CoreStore implements SyncHandler {
       worktreesByWorkspace: {},
       searchQuery: "",
       searchResults: [],
+      canvasGraphs: {},
     });
     try {
-      const [workspaceList, driverList, sessionList, ptyList] = await Promise.all([
+      const [workspaceList, driverList, sessionList, ptyList, attentionList] = await Promise.all([
         this.rpc("workspace.list"),
         this.rpc("driver.list"),
         this.rpc("session.list", {}),
         this.rpc("pty.list", {}),
+        this.rpc("attention.list", {}),
       ]);
       if (generation !== this.syncGeneration) return;
 
@@ -262,6 +336,10 @@ export class CoreStore implements SyncHandler {
         ptys: Object.fromEntries(
           ptyList.ptys.map((p) => [p.pty_id, { info: p, exited: !p.alive, exitCode: this.state.ptys[p.pty_id]?.exitCode }]),
         ),
+        attentionItems: Object.fromEntries(
+          attentionList.items.filter((item) => workspaces[item.workspace_id]).map((item) => [item.attention_id, item]),
+        ),
+        sessionDrafts: Object.fromEntries(Object.entries(this.state.sessionDrafts).filter(([id]) => sessions[id])),
         lastConfirmedSeqId: currentSeqId,
         highestSeenSeqId: currentSeqId,
         hydrated: true,
@@ -308,6 +386,11 @@ export class CoreStore implements SyncHandler {
         return this.removeWorkspace(state, event.workspace_id);
       case "session_updated":
         return { ...state, sessions: { ...state.sessions, [event.session.session_id]: event.session } };
+      case "attention_created":
+      case "attention_updated":
+        return upsertAttention(state, event.item);
+      case "canvas_layout_updated":
+        return applyCanvasLayout(state, event.layout);
       case "pty_updated":
         return upsertPty(state, event.pty);
       case "pty_exited": {
@@ -392,6 +475,18 @@ export class CoreStore implements SyncHandler {
 
   // --- 操作 -------------------------------------------------------------------
 
+  setActiveView(view: ActiveView): void {
+    if (this.state.activeView !== view) this.patch({ activeView: view });
+  }
+
+  /** 空文字の下書きは保持しない。 */
+  setSessionDraft(sessionId: string, draft: string): void {
+    if ((this.state.sessionDrafts[sessionId] ?? "") === draft) return;
+    this.patch({
+      sessionDrafts: draft ? { ...this.state.sessionDrafts, [sessionId]: draft } : omit(this.state.sessionDrafts, sessionId),
+    });
+  }
+
   setActiveWorkspace(workspaceId: string): void {
     if (!this.state.workspaces[workspaceId]) return;
     this.patch({ activeWorkspaceId: workspaceId });
@@ -464,6 +559,74 @@ export class CoreStore implements SyncHandler {
     }
     const { hits } = await this.rpc("session.search", { query: trimmed, limit: 50 });
     this.patch({ searchQuery: trimmed, searchResults: hits });
+  }
+
+  async resolveAttention(attentionId: string, decision: AttentionDecision): Promise<AttentionItem> {
+    const { item } = await this.rpc("attention.resolve", { attention_id: attentionId, decision });
+    this.set(upsertAttention(this.state, item));
+    return item;
+  }
+
+  async dismissAttention(attentionId: string, reason?: string): Promise<AttentionItem> {
+    const { item } = await this.rpc("attention.dismiss", {
+      attention_id: attentionId,
+      ...(reason ? { reason } : {}),
+    });
+    this.set(upsertAttention(this.state, item));
+    return item;
+  }
+
+  async loadCanvasGraph(workspaceId: string): Promise<void> {
+    const graph = await this.rpc("canvas.get_graph", { workspace_id: workspaceId });
+    if (!this.state.workspaces[workspaceId]) return;
+    this.patch({ canvasGraphs: { ...this.state.canvasGraphs, [workspaceId]: graph } });
+  }
+
+  /**
+   * 有限値の座標と `zoom > 0` のビューポートだけを保存する。削除済みワークスペースには送らない。
+   * 再マウント時の復元に使うため、RPC 完了を待たずメモリへ反映する。
+   */
+  async saveCanvasLayout(
+    workspaceId: string,
+    positions: Record<string, CanvasPosition>,
+    viewport?: CanvasViewport,
+  ): Promise<void> {
+    if (!this.state.workspaces[workspaceId]) return;
+    const validPositions = Object.fromEntries(
+      Object.entries(positions)
+        .filter(([, position]) => isFinitePosition(position))
+        .map(([id, { x, y }]) => [id, { x, y }]),
+    );
+    const validViewport =
+      viewport && isFinitePosition(viewport) && Number.isFinite(viewport.zoom) && viewport.zoom > 0
+        ? { x: viewport.x, y: viewport.y, zoom: viewport.zoom }
+        : undefined;
+    const graph = this.state.canvasGraphs[workspaceId];
+    if (graph) {
+      const layout: CanvasLayout = {
+        workspace_id: workspaceId,
+        positions: validPositions,
+        viewport: validViewport ?? graph.layout?.viewport,
+        updated_at_ms: graph.layout?.updated_at_ms ?? 0,
+      };
+      this.set(applyCanvasLayout(this.state, layout));
+    }
+    const token = {};
+    this.layoutSaveTokens.set(workspaceId, token);
+    try {
+      const result = await this.rpc("canvas.save_layout", {
+        workspace_id: workspaceId,
+        positions: validPositions,
+        ...(validViewport ? { viewport: validViewport } : {}),
+      });
+      if (this.layoutSaveTokens.get(workspaceId) === token) this.set(applyCanvasLayout(this.state, result.layout));
+    } finally {
+      if (this.layoutSaveTokens.get(workspaceId) === token) this.layoutSaveTokens.delete(workspaceId);
+    }
+  }
+
+  loadWorktreeDiff(params: WorktreeDiffParams): Promise<WorktreeDiffResult> {
+    return this.rpc("worktree.diff", params);
   }
 
   async createPty(params: PtyCreateParams): Promise<PtyInfo> {

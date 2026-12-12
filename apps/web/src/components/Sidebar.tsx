@@ -144,7 +144,7 @@ function WorkspaceSection() {
   );
 }
 
-function WorktreeSection({ workspaceId }: { workspaceId: string }) {
+function WorktreeSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: OpenPanel }) {
   const { t } = useTranslation();
   const { store } = useCore();
   const workspace = useCoreState((s) => s.workspaces[workspaceId]);
@@ -215,10 +215,15 @@ function WorktreeSection({ workspaceId }: { workspaceId: string }) {
               <span className="side-item-icon">
                 <Icon name="branch" />
               </span>
-              <span className="side-item-main static">
+              <button
+                type="button"
+                className="side-item-main"
+                title={t("worktrees.openDiff")}
+                onClick={() => onOpen(workspaceId, { kind: "diff", workspaceId, worktreePath: worktree.path })}
+              >
                 <span className="side-item-title mono">{worktree.branch ?? t("worktrees.detached")}</span>
                 <span className="side-item-sub mono">{worktree.path}</span>
-              </span>
+              </button>
               {worktree.is_main ? (
                 <span className="tag accent">{t("worktrees.main")}</span>
               ) : (
@@ -245,6 +250,7 @@ function SessionSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: 
   const { store } = useCore();
   const sessionMap = useCoreState((s) => s.sessions);
   const timelines = useCoreState((s) => s.sessionTurns);
+  const attentionItems = useCoreState((s) => s.attentionItems);
   const drivers = useCoreState((s) => s.drivers);
   const worktrees = useCoreState((s) => s.worktreesByWorkspace[workspaceId]);
   const [open, setOpen] = useState(false);
@@ -260,6 +266,13 @@ function SessionSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: 
         .sort((a, b) => b.updated_at_ms - a.updated_at_ms),
     [sessionMap, workspaceId],
   );
+  const pendingBySession = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of Object.values(attentionItems)) {
+      if (item.status === "pending") counts.set(item.session_id, (counts.get(item.session_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [attentionItems]);
   const driverNames = useMemo(() => new Map(drivers.map((d) => [d.driver_id, d.display_name])), [drivers]);
   const selectedDriver = driverId || drivers.find((d) => d.availability.available)?.driver_id || "";
 
@@ -332,6 +345,7 @@ function SessionSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: 
         <ul className="side-list">
           {sessions.map((session) => {
             const tone = sessionTone(session, timelines[session.session_id]);
+            const pending = pendingBySession.get(session.session_id) ?? 0;
             return (
               <li key={session.session_id} className="side-item">
                 <button
@@ -347,6 +361,11 @@ function SessionSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: 
                     {driverNames.get(session.driver_id) ?? session.driver_id} · {t(`sessionStatus.${tone}`)}
                   </span>
                 </button>
+                {pending > 0 && (
+                  <span className="count-badge" title={t("sessions.pendingAttention", { count: pending })}>
+                    {pending}
+                  </span>
+                )}
               </li>
             );
           })}
@@ -495,7 +514,7 @@ export function Sidebar({ onOpen }: { onOpen: OpenPanel }) {
       <WorkspaceSection />
       {activeId && (
         <>
-          <WorktreeSection key={`worktrees:${activeId}`} workspaceId={activeId} />
+          <WorktreeSection key={`worktrees:${activeId}`} workspaceId={activeId} onOpen={onOpen} />
           <SessionSection key={`sessions:${activeId}`} workspaceId={activeId} onOpen={onOpen} />
           <TerminalSection key={`terminals:${activeId}`} workspaceId={activeId} onOpen={onOpen} />
         </>

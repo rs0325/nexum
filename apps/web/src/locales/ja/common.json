@@ -80,7 +80,8 @@
     "remove": "{{name}} を削除",
     "removeConfirm": "Worktree「{{name}}」を削除しますか？",
     "empty": "Worktree はありません。",
-    "notGit": "Git リポジトリではありません。"
+    "notGit": "Git リポジトリではありません。",
+    "openDiff": "差分を開く"
   },
   "sessions": {
     "title": "セッション",
@@ -92,7 +93,8 @@
     "worktreeNone": "ワークスペースのルート",
     "sessionTitle": "タイトル",
     "titlePlaceholder": "省略時は自動設定",
-    "noDrivers": "利用できるドライバーがありません。"
+    "noDrivers": "利用できるドライバーがありません。",
+    "pendingAttention": "未処理の要対応 {{count}} 件"
   },
   "sessionStatus": {
     "idle": "待機中",
@@ -122,7 +124,8 @@
     "emptyBody": "サイドバーからセッションやターミナルを開くと、ここでタブ化・分割できます。",
     "noWorkspaceTitle": "ワークスペースを追加してください",
     "noWorkspaceBody": "サイドバーからリポジトリのパスを登録すると、セッションとターミナルを開けます。",
-    "layoutRestoreFailed": "保存されたレイアウトを復元できなかったため、空のレイアウトで開きました。"
+    "layoutRestoreFailed": "保存されたレイアウトを復元できなかったため、空のレイアウトで開きました。",
+    "extensionMissing": "拡張パネル {{id}} が登録されていません。"
   },
   "agent": {
     "notFound": "このセッションは存在しません。",
@@ -166,5 +169,84 @@
     "disconnected": "切断",
     "restart": "再起動",
     "close": "閉じる"
+  },
+  "views": {
+    "label": "表示ビュー",
+    "dock": "Dock",
+    "canvas": "Canvas",
+    "inbox": "Inbox",
+    "shortcut": "{{view}}（Alt+{{key}}）",
+    "pendingCount": "未処理 {{count}} 件"
+  },
+  "diff": {
+    "title": "差分: {{name}}",
+    "loading": "差分を読み込んでいます…",
+    "mode": "差分の対象",
+    "unstaged": "Unstaged",
+    "staged": "Staged",
+    "reload": "再読込",
+    "truncated": "差分が大きいため先頭 {{limit}} までを表示しています（全体 {{total}}）。",
+    "loadFailed": "差分を取得できませんでした: {{message}}",
+    "empty": "変更はありません。",
+    "files": "変更ファイル",
+    "binary": "バイナリ"
+  },
+  "attention": {
+    "approve": "承認",
+    "approveAlways": "常に承認",
+    "deny": "拒否",
+    "kind": {
+      "tool_approval": "ツール承認",
+      "clarification_question": "確認質問",
+      "lease_conflict": "リース競合",
+      "secret_input": "秘密情報の入力",
+      "stage_or_budget_gate": "ステージ/予算ゲート"
+    },
+    "status": {
+      "pending": "未処理",
+      "resolved": "解決済み",
+      "dismissed": "却下済み",
+      "expired": "期限切れ"
+    }
+  },
+  "inbox": {
+    "title": "要対応一覧",
+    "statusFilter": "状態で絞り込み",
+    "filterPending": "未処理",
+    "filterAll": "すべて",
+    "workspaceFilter": "ワークスペースで絞り込み",
+    "allWorkspaces": "すべてのワークスペース",
+    "empty": "対応が必要な項目はありません。",
+    "noSelection": "項目を選択してください。",
+    "back": "一覧へ戻る",
+    "blocked": "後続 {{count}} 件をブロック中",
+    "blockedShort": "後続 {{count}}",
+    "dismiss": "却下",
+    "secretLabel": "秘密情報（入力は表示されません）",
+    "secretSubmit": "送信",
+    "textLabel": "回答",
+    "textSubmit": "回答を送信",
+    "elapsedJustNow": "たった今",
+    "elapsedMinutes": "{{count}} 分前",
+    "elapsedHours": "{{count}} 時間前",
+    "elapsedDays": "{{count}} 日前"
+  },
+  "canvas": {
+    "legend": "状態の凡例",
+    "reload": "再読込",
+    "loading": "ワークフローを読み込んでいます…",
+    "loadFailed": "ワークフローを取得できませんでした: {{message}}",
+    "emptyTitle": "ワークフローはまだありません",
+    "emptyBody": "セッションを作成すると、親子関係やステージ依存がここに表示されます。",
+    "openSecretInInbox": "Inbox でマスク入力",
+    "replyInInbox": "Inbox で回答",
+    "pendingCount": "未処理 {{count}} 件",
+    "tone": {
+      "running": "実行中",
+      "attention": "要対応",
+      "lease_wait": "リース待ち",
+      "done": "完了",
+      "error": "エラー"
+    }
   }
 }

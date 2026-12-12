@@ -1,5 +1,6 @@
 import type { NexumBootstrapConfig } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { useEffect } from "react";
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -11,11 +12,29 @@ import { resetUiReadyForTest } from "./ui-ready";
 import type { DockOpenRequest } from "./views/dockTypes";
 
 const dockProps = vi.hoisted(() => [] as { workspaceId: string; openRequest: DockOpenRequest | null }[]);
+const dockLifecycle = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }));
 vi.mock("./views/WorkspaceDockView", () => ({
   default: (props: { workspaceId: string; openRequest: DockOpenRequest | null }) => {
     dockProps.push(props);
-    return <div data-testid="dock">{props.workspaceId}</div>;
+    useEffect(() => {
+      dockLifecycle.mounts++;
+      return () => {
+        dockLifecycle.unmounts++;
+      };
+    }, []);
+    return (
+      <div data-testid="dock">
+        {props.workspaceId}
+        <input aria-label="dock-state" />
+      </div>
+    );
   },
+}));
+vi.mock("./views/WorkflowCanvasView", () => ({
+  default: ({ workspaceId }: { workspaceId: string }) => <div data-testid="canvas">{workspaceId}</div>,
+}));
+vi.mock("./views/TriageInboxView", () => ({
+  default: () => <div data-testid="inbox" />,
 }));
 
 const rpcResults: Record<string, unknown> = {
@@ -41,6 +60,21 @@ const rpcResults: Record<string, unknown> = {
     ],
   },
   "pty.list": { ptys: [] },
+  "attention.list": {
+    items: [
+      {
+        attention_id: "a1",
+        workspace_id: "w1",
+        session_id: "s1",
+        kind: "tool_approval",
+        status: "pending",
+        title: "Run tests",
+        options: [],
+        blocked_downstream_count: 0,
+        created_at_ms: 1,
+      },
+    ],
+  },
   "worktree.list": { worktrees: [{ path: "/work/alpha", branch: "develop", is_main: true, is_bare: false, is_detached: false }] },
 };
 
@@ -224,8 +258,10 @@ describe("App", () => {
     connection.stop();
   });
 
-  it("初回接続のハイドレーション後にサイドバーと遅延 Dock を表示し、セッション選択を Dock へ渡す", async () => {
+  async function renderHydrated() {
     dockProps.length = 0;
+    dockLifecycle.mounts = 0;
+    dockLifecycle.unmounts = 0;
     FakeWebSocket.instances = [];
     vi.stubGlobal("WebSocket", FakeWebSocket);
     vi.stubGlobal(
@@ -252,6 +288,11 @@ describe("App", () => {
     });
 
     await screen.findByText("Fix login");
+    return connection;
+  }
+
+  it("初回接続のハイドレーション後にサイドバーと遅延 Dock を表示し、セッション選択を Dock へ渡す", async () => {
+    const connection = await renderHydrated();
     expect(screen.getAllByText("alpha-repo").length).toBeGreaterThan(0);
     expect((screen.getByRole("combobox", { name: "アクティブなワークスペース" }) as HTMLSelectElement).value).toBe("w1");
     expect(screen.getByRole("status").textContent).toContain("接続済み");
@@ -265,6 +306,43 @@ describe("App", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "サイドバーの表示を切り替え" }));
     expect(screen.queryByText("Fix login")).toBeNull();
+    connection.stop();
+  });
+
+  it("3 ビューをボタンと Alt+数字で即時に切り替え、往復しても Dock をアンマウントせず状態を保持する", async () => {
+    const connection = await renderHydrated();
+    const dockInput = (await screen.findByLabelText("dock-state")) as HTMLInputElement;
+    fireEvent.change(dockInput, { target: { value: "kept" } });
+    expect(dockLifecycle.mounts).toBe(1);
+
+    // Inbox ボタンとサイドバーのセッション行に未処理件数のバッジを出す
+    const inboxButton = screen.getByRole("button", { name: /Inbox/ });
+    expect(inboxButton.textContent).toContain("1");
+    expect(screen.getByTitle("未処理の要対応 1 件").textContent).toBe("1");
+
+    fireEvent.click(screen.getByRole("button", { name: /Canvas/ }));
+    expect((await screen.findByTestId("canvas")).textContent).toBe("w1");
+    expect(screen.getByTestId("dock").closest(".workbench-layer")?.hasAttribute("hidden")).toBe(true);
+
+    fireEvent.keyDown(window, { key: "3", code: "Digit3", altKey: true });
+    await screen.findByTestId("inbox");
+    expect(screen.queryByTestId("canvas")).toBeNull();
+
+    // テキスト入力中の Alt+数字は切り替えない
+    fireEvent.keyDown(dockInput, { key: "1", code: "Digit1", altKey: true });
+    expect(screen.queryByTestId("inbox")).toBeTruthy();
+
+    fireEvent.keyDown(window, { key: "1", code: "Digit1", altKey: true });
+    expect(screen.queryByTestId("inbox")).toBeNull();
+    expect(screen.getByTestId("dock").closest(".workbench-layer")?.hasAttribute("hidden")).toBe(false);
+    expect(dockLifecycle).toEqual({ mounts: 1, unmounts: 0 });
+    expect((screen.getByLabelText("dock-state") as HTMLInputElement).value).toBe("kept");
+
+    // サイドバーからパネルを開くと Dock へ戻る
+    fireEvent.click(screen.getByRole("button", { name: /Canvas/ }));
+    fireEvent.click(screen.getByText("Fix login"));
+    expect(screen.queryByTestId("canvas")).toBeNull();
+    expect(dockLifecycle.unmounts).toBe(0);
     connection.stop();
   });
 

@@ -1,5 +1,9 @@
 /** Dock に開くパネルの参照。パネル ID は `kind:id` 形式で一意にする。 */
-export type DockPanelRef = { kind: "session"; sessionId: string } | { kind: "pty"; ptyId: string };
+export type DockPanelRef =
+  | { kind: "session"; sessionId: string }
+  | { kind: "pty"; ptyId: string }
+  | { kind: "diff"; workspaceId: string; worktreePath?: string }
+  | { kind: "extension"; panelTypeId: string; instanceId: string; params?: Record<string, string> };
 
 /** サイドバーから Dock へのパネル表示要求。`nonce` で同じ参照の再要求を区別する。 */
 export interface DockOpenRequest {
@@ -10,5 +14,14 @@ export interface DockOpenRequest {
 }
 
 export function dockPanelId(ref: DockPanelRef): string {
-  return ref.kind === "session" ? `session:${ref.sessionId}` : `pty:${ref.ptyId}`;
+  switch (ref.kind) {
+    case "session":
+      return `session:${ref.sessionId}`;
+    case "pty":
+      return `pty:${ref.ptyId}`;
+    case "diff":
+      return `diff:${ref.worktreePath ?? ""}`;
+    case "extension":
+      return `extension:${ref.panelTypeId}:${ref.instanceId}`;
+  }
 }

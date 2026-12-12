@@ -3,7 +3,15 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useSyncExter
 import { useTranslation } from "react-i18next";
 import { Icon } from "./components/icons";
 import { Sidebar } from "./components/Sidebar";
-import { CoreProvider, CoreStore, useCore, useCoreState, type SyncStatus } from "./core-store";
+import {
+  CoreProvider,
+  CoreStore,
+  selectPendingAttentionCount,
+  useCore,
+  useCoreState,
+  type ActiveView,
+  type SyncStatus,
+} from "./core-store";
 import type { ConnectionSnapshot, ConnectionStatus, DaemonConnection } from "./daemon-client";
 import { LANGUAGES } from "./i18n";
 import { applyTheme, storedTheme, type Theme } from "./theme";
@@ -11,6 +19,18 @@ import { notifyUiReady, notifyWarmReady } from "./ui-ready";
 import type { DockOpenRequest, DockPanelRef } from "./views/dockTypes";
 
 const WorkspaceDockView = lazy(() => import("./views/WorkspaceDockView"));
+const WorkflowCanvasView = lazy(() => import("./views/WorkflowCanvasView"));
+const TriageInboxView = lazy(() => import("./views/TriageInboxView"));
+
+const VIEWS: ActiveView[] = ["dock", "canvas", "inbox"];
+const VIEW_KEYS: Record<string, ActiveView> = { Digit1: "dock", Digit2: "canvas", Digit3: "inbox" };
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLElement &&
+    (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+  );
+}
 
 function formatUptime(ms: number): string {
   const total = Math.floor(ms / 1000);
@@ -248,16 +268,78 @@ function WorkspacePicker() {
   );
 }
 
-/** サイドバーと遅延ロードする画面分割 Dock からなるワークベンチ。 */
+/** Dock / Canvas / Inbox の即時切替スイッチ。`Alt+1` / `Alt+2` / `Alt+3` でも切り替える（入力中は無効）。 */
+function ViewSwitcher() {
+  const { t } = useTranslation();
+  const { store } = useCore();
+  const activeView = useCoreState((s) => s.activeView);
+  const pendingCount = useCoreState(selectPendingAttentionCount);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const view = VIEW_KEYS[event.code];
+      if (!view || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+      if (isEditableTarget(event.target)) return;
+      event.preventDefault();
+      store.setActiveView(view);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [store]);
+
+  return (
+    <div className="segmented view-switcher" role="group" aria-label={t("views.label")}>
+      {VIEWS.map((view, index) => (
+        <button
+          key={view}
+          type="button"
+          aria-pressed={activeView === view}
+          title={t("views.shortcut", { view: t(`views.${view}`), key: index + 1 })}
+          onClick={() => store.setActiveView(view)}
+        >
+          {t(`views.${view}`)}
+          {view === "inbox" && pendingCount > 0 && (
+            <span className="count-badge" aria-label={t("views.pendingCount", { count: pendingCount })}>
+              {pendingCount}
+            </span>
+          )}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * サイドバーと 3 ビューからなるワークベンチ。
+ *
+ * Dock はビュー切替中もアンマウントせず `hidden` で隠し、PTY バッファ・WebSocket・分割状態を保持する。
+ * Canvas と Inbox は選択中だけ描画し、初回選択時に遅延チャンクを読み込む。
+ */
 function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; sidebarOpen: boolean }) {
   const { t } = useTranslation();
+  const { store } = useCore();
   const activeId = useCoreState((s) => s.activeWorkspaceId);
+  const activeView = useCoreState((s) => s.activeView);
   const [openRequest, setOpenRequest] = useState<DockOpenRequest | null>(null);
+  const [inboxFocus, setInboxFocus] = useState<string | null>(null);
   const open = useCallback(
-    (workspaceId: string, ref: DockPanelRef) =>
-      setOpenRequest((prev) => ({ workspaceId, ref, nonce: (prev?.nonce ?? 0) + 1 })),
-    [],
+    (workspaceId: string, ref: DockPanelRef) => {
+      store.setActiveView("dock");
+      setOpenRequest((prev) => ({ workspaceId, ref, nonce: (prev?.nonce ?? 0) + 1 }));
+    },
+    [store],
   );
+  const openInbox = useCallback(
+    (attentionId: string) => {
+      setInboxFocus(attentionId);
+      store.setActiveView("inbox");
+    },
+    [store],
+  );
+  useEffect(() => {
+    if (activeView !== "inbox") setInboxFocus(null);
+  }, [activeView]);
+  const loading = <div className="panel-placeholder">{t("dock.loading")}</div>;
   const handled = useCallback(
     (nonce: number) => setOpenRequest((prev) => (prev?.nonce === nonce ? null : prev)),
     [],
@@ -267,14 +349,36 @@ function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; si
       {sidebarOpen && <Sidebar onOpen={open} />}
       <main className="dock-area">
         <Notice snapshot={snapshot} />
-        {activeId ? (
-          <Suspense fallback={<div className="panel-placeholder">{t("dock.loading")}</div>}>
-            <WorkspaceDockView key={activeId} workspaceId={activeId} openRequest={openRequest} onOpenHandled={handled} />
-          </Suspense>
-        ) : (
-          <div className="panel-placeholder">
-            <h2>{t("dock.noWorkspaceTitle")}</h2>
-            <p className="muted">{t("dock.noWorkspaceBody")}</p>
+        <div className="workbench-layer" data-view="dock" hidden={activeView !== "dock"}>
+          {activeId ? (
+            <Suspense fallback={loading}>
+              <WorkspaceDockView key={activeId} workspaceId={activeId} openRequest={openRequest} onOpenHandled={handled} />
+            </Suspense>
+          ) : (
+            <div className="panel-placeholder">
+              <h2>{t("dock.noWorkspaceTitle")}</h2>
+              <p className="muted">{t("dock.noWorkspaceBody")}</p>
+            </div>
+          )}
+        </div>
+        {activeView === "canvas" && (
+          <div className="workbench-layer" data-view="canvas">
+            {activeId ? (
+              <Suspense fallback={loading}>
+                <WorkflowCanvasView key={activeId} workspaceId={activeId} onOpenInbox={openInbox} />
+              </Suspense>
+            ) : (
+              <div className="panel-placeholder">
+                <h2>{t("dock.noWorkspaceTitle")}</h2>
+              </div>
+            )}
+          </div>
+        )}
+        {activeView === "inbox" && (
+          <div className="workbench-layer" data-view="inbox">
+            <Suspense fallback={loading}>
+              <TriageInboxView focusAttentionId={inboxFocus} />
+            </Suspense>
           </div>
         )}
       </main>
@@ -371,6 +475,7 @@ export function App({ connection }: { connection: DaemonConnection }) {
             <span className="brand-name">{brand.appName}</span>
             <span className="badge mono">v{brand.version}</span>
             {hydrated && <WorkspacePicker />}
+            {hydrated && <ViewSwitcher />}
           </div>
           <div className="topbar-actions">
             <StatusPill status={snapshot.status} sync={sync} />

@@ -1,4 +1,4 @@
-import type { NormalizedAgentEvent, TurnStopReason } from "@nexum/rpc-types";
+import type { AttentionKind, NormalizedAgentEvent, TurnStopReason } from "@nexum/rpc-types";
 
 export type ToolCallStatus = "running" | "ok" | "error";
 
@@ -14,6 +14,15 @@ export interface ToolCallView {
 /** ターン内の表示順を保つ断片。連続する同種の差分は 1 断片へ連結する。 */
 export type TurnPart = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string };
 
+/** ターン内の要対応通知。旧イベントには `kind` / `title` / `description` がない。 */
+export interface AttentionNotice {
+  attentionId: string;
+  reason: string;
+  kind?: AttentionKind;
+  title?: string;
+  description?: string;
+}
+
 export interface UsageView {
   inputTokens: number;
   outputTokens: number;
@@ -24,7 +33,7 @@ export interface TurnView {
   userMessage?: string;
   parts: TurnPart[];
   toolCalls: Record<string, ToolCallView>;
-  attention: { attentionId: string; reason: string }[];
+  attention: AttentionNotice[];
   leases: { targetId: string; osUser: string; scope: string }[];
   usage?: UsageView;
   running: boolean;
@@ -138,7 +147,16 @@ function projectEvent(timeline: SessionTimeline, seqId: number, event: Normalize
     case "attention_required":
       return updateTurn(timeline, event.turn_id, (turn) => ({
         ...turn,
-        attention: [...turn.attention, { attentionId: event.attention_id, reason: event.reason }],
+        attention: [
+          ...turn.attention,
+          {
+            attentionId: event.attention_id,
+            reason: event.reason,
+            kind: event.attention_kind,
+            title: event.title,
+            description: event.description,
+          },
+        ],
       }));
     case "lease_required":
       return updateTurn(timeline, event.turn_id, (turn) => ({
