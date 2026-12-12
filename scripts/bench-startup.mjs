@@ -10,6 +10,7 @@ import { gzipSync } from "node:zlib";
 
 const THRESHOLDS = {
   daemonRssMb: 30,
+  webBundleKb: 150,
   coldStartMs: 800,
   coldStartTargetMs: 500,
   warmReopenMs: 200,
@@ -58,6 +59,7 @@ function parseArgs(argv) {
   let mode = "full";
   let runs = 5;
   let jsonOut = null;
+  let assertThresholds = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -84,8 +86,12 @@ function parseArgs(argv) {
       const val = arg.slice("--json-out=".length);
       if (!val) throw new Error("--json-out オプションには値を指定してください。");
       jsonOut = path.resolve(val);
+    } else if (arg === "--assert-thresholds") {
+      assertThresholds = true;
     } else if (arg === "-h" || arg === "--help") {
-      console.log("Usage: node scripts/bench-startup.mjs [--mode daemon-only|full] [--runs <N>] [--json-out <path>]");
+      console.log(
+        "Usage: node scripts/bench-startup.mjs [--mode daemon-only|full] [--runs <N>] [--json-out <path>] [--assert-thresholds]",
+      );
       process.exit(0);
     } else {
       throw new Error(`不明な引数です: ${arg}`);
@@ -99,7 +105,7 @@ function parseArgs(argv) {
     throw new Error(`--runs は 1 以上の整数を指定してください（指定値: ${runs}）`);
   }
 
-  return { mode, runs, jsonOut };
+  return { mode, runs, jsonOut, assertThresholds };
 }
 
 function exeSuffix() {
@@ -181,6 +187,8 @@ function measureWebBundle() {
     assetCount: assets.length,
     totalGzipBytes,
     totalGzipKb: Number((totalGzipBytes / 1024).toFixed(2)),
+    thresholdKb: THRESHOLDS.webBundleKb,
+    pass: totalGzipBytes < THRESHOLDS.webBundleKb * 1024,
     breakdown,
   };
 }
@@ -424,7 +432,9 @@ async function runDaemonMemoryBench(nexumdBin, runs) {
 async function runDesktopStartupBench(desktopBin, runs) {
   const coldList = [];
   const warmList = [];
+  const stage2ReleaseList = [];
   const spawnedList = [];
+  const releasedList = [];
 
   for (let i = 1; i <= runs; i += 1) {
     const dataDir = mkdtempSync(path.join(os.tmpdir(), "nexum-bench-desktop-"));
@@ -490,11 +500,32 @@ async function runDesktopStartupBench(desktopBin, runs) {
         });
       });
 
+      if (report.daemon_spawned !== true) {
+        throw new Error(
+          `desktop bench run #${i}: expected daemon_spawned === true, got ${JSON.stringify(report.daemon_spawned)}`,
+        );
+      }
+      if (report.webview_released !== true) {
+        throw new Error(
+          `desktop bench run #${i}: expected webview_released === true, got ${JSON.stringify(report.webview_released)}`,
+        );
+      }
+      for (const field of ["cold_start_ms", "warm_reopen_ms", "stage2_release_ms"]) {
+        const value = report[field];
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+          throw new Error(
+            `desktop bench run #${i}: expected non-negative finite number for ${field}, got ${JSON.stringify(value)}`,
+          );
+        }
+      }
+
       coldList.push(report.cold_start_ms);
       warmList.push(report.warm_reopen_ms);
-      spawnedList.push(Boolean(report.daemon_spawned));
+      stage2ReleaseList.push(report.stage2_release_ms);
+      spawnedList.push(true);
+      releasedList.push(true);
       console.log(
-        `[desktop #${i}/${runs}] cold=${report.cold_start_ms} ms, warm=${report.warm_reopen_ms} ms, daemon_spawned=${report.daemon_spawned}`,
+        `[desktop #${i}/${runs}] cold=${report.cold_start_ms} ms, warm=${report.warm_reopen_ms} ms, stage2_release=${report.stage2_release_ms} ms, daemon_spawned=${report.daemon_spawned}, webview_released=${report.webview_released}`,
       );
       await sleep(300);
     } finally {
@@ -512,6 +543,7 @@ async function runDesktopStartupBench(desktopBin, runs) {
 
   const coldSummary = summarize(coldList);
   const warmSummary = summarize(warmList);
+  const stage2ReleaseSummary = summarize(stage2ReleaseList);
   return {
     coldStartMs: coldSummary,
     coldThresholdMs: THRESHOLDS.coldStartMs,
@@ -520,7 +552,9 @@ async function runDesktopStartupBench(desktopBin, runs) {
     warmReopenMs: warmSummary,
     warmThresholdMs: THRESHOLDS.warmReopenMs,
     warmPass: warmSummary.median < THRESHOLDS.warmReopenMs,
+    stage2ReleaseMs: stage2ReleaseSummary,
     daemonSpawned: spawnedList,
+    webviewReleased: releasedList,
   };
 }
 
@@ -534,7 +568,7 @@ function formatStatsLine(label, stats, unit, thresholdText, pass) {
 }
 
 async function main() {
-  const { mode, runs, jsonOut } = parseArgs(process.argv.slice(2));
+  const { mode, runs, jsonOut, assertThresholds } = parseArgs(process.argv.slice(2));
   const suffix = exeSuffix();
   const releaseDir = path.join(repoRoot, "target", "release");
   const nexumdBin = path.join(releaseDir, `nexumd${suffix}`);
@@ -617,6 +651,9 @@ async function main() {
         desktop.warmPass,
       ),
     );
+    console.log(
+      `Stage 2 WebView release: min=${desktop.stage2ReleaseMs.min} ms / median=${desktop.stage2ReleaseMs.median} ms / max=${desktop.stage2ReleaseMs.max} ms (参考値, 全 Run 解放確認済) | runs=[${desktop.stage2ReleaseMs.values.join(", ")}]`,
+    );
   }
 
   const output = {
@@ -642,6 +679,25 @@ async function main() {
     mkdirSync(path.dirname(jsonOut), { recursive: true });
     writeFileSync(jsonOut, `${JSON.stringify(output, null, 2)}\n`, "utf8");
     console.log(`JSON 結果を出力しました: ${jsonOut}`);
+  }
+
+  if (assertThresholds) {
+    const failed = [];
+    if (!webBundle.pass) {
+      failed.push(`Web initial bundle gzip (${webBundle.totalGzipKb.toFixed(2)} KB >= ${THRESHOLDS.webBundleKb} KB)`);
+    }
+    if (!daemon.pass) {
+      failed.push(`nexumd idle RSS (${daemon.rssMb.median.toFixed(2)} MB >= ${THRESHOLDS.daemonRssMb} MB)`);
+    }
+    if (desktop && !desktop.coldPass) {
+      failed.push(`Desktop cold start (${desktop.coldStartMs.median} ms >= ${THRESHOLDS.coldStartMs} ms)`);
+    }
+    if (desktop && !desktop.warmPass) {
+      failed.push(`Tray warm reopen (${desktop.warmReopenMs.median} ms >= ${THRESHOLDS.warmReopenMs} ms)`);
+    }
+    if (failed.length > 0) {
+      throw new Error(`M0 基準未達: ${failed.join("; ")}`);
+    }
   }
 }
 

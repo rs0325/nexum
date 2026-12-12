@@ -1,15 +1,25 @@
+import type { NexumBootstrapConfig } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { DaemonConnection } from "./daemon-client";
-import i18n from "./i18n";
+import i18n, { LANGUAGE_STORAGE_KEY } from "./i18n";
+import { THEME_STORAGE_KEY } from "./theme";
+import { resetUiReadyForTest } from "./ui-ready";
 
 describe("App", () => {
   afterEach(async () => {
     cleanup();
+    resetUiReadyForTest();
+    performance.clearMarks("nexum:ui-ready");
+    performance.clearMarks("nexum:warm-ready");
     await i18n.changeLanguage("ja");
     delete window.__NEXUM_ON_UI_READY__;
+    delete window.__NEXUM_ON_WARM_SHOWN__;
+    delete window.__NEXUM_REPORT_WARM_READY__;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it("初回描画後に nexum:ui-ready を 1 回だけ記録して通知する", async () => {
@@ -26,6 +36,158 @@ describe("App", () => {
     expect(onReady.mock.calls[0][0].uiReadyEpochMs).toEqual(expect.any(Number));
   });
 
+  it("非同期ブートストラップ未解決の間は ui-ready を発火せず、解決後の rAF で通知する", async () => {
+    const onReady = vi.fn();
+    window.__NEXUM_ON_UI_READY__ = onReady;
+    let resolveLoader!: (cfg: NexumBootstrapConfig | null) => void;
+    const loader = vi.fn(() => new Promise<NexumBootstrapConfig | null>((r) => (resolveLoader = r)));
+    const connection = new DaemonConnection(null, loader);
+
+    render(<App connection={connection} />);
+    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    expect(onReady).not.toHaveBeenCalled();
+
+    resolveLoader(null);
+    await act(async () => {
+      await Promise.resolve();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+    expect(onReady).toHaveBeenCalledTimes(1);
+  });
+
+  it("Warm 再表示イベントで resyncBootstrap と rAF 後の notifyWarmReady を実行する", async () => {
+    const reportWarmReady = vi.fn();
+    let warmCb: ((detail: { reopenSeq: number; hiddenBench?: boolean }) => void) | null = null;
+    window.__NEXUM_ON_WARM_SHOWN__ = (cb) => {
+      warmCb = cb;
+      return () => {
+        warmCb = null;
+      };
+    };
+    window.__NEXUM_REPORT_WARM_READY__ = reportWarmReady;
+
+    const connection = new DaemonConnection(null);
+    const resyncSpy = vi.spyOn(connection, "resyncBootstrap").mockResolvedValue();
+
+    render(<App connection={connection} />);
+    expect(warmCb).not.toBeNull();
+
+    await act(async () => {
+      warmCb!({ reopenSeq: 7, hiddenBench: false });
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+
+    expect(resyncSpy).toHaveBeenCalledTimes(1);
+    expect(performance.getEntriesByName("nexum:warm-ready")).toHaveLength(1);
+    expect(reportWarmReady).toHaveBeenCalledTimes(1);
+    expect(reportWarmReady.mock.calls[0][0]).toMatchObject({
+      reopenSeq: 7,
+      warmReadyEpochMs: expect.any(Number),
+    });
+  });
+
+  it("可視 Warm 再表示では visibilityState が hidden でも rAF 完了を待ち、hiddenBench=true 時のみ setTimeout を使用する", async () => {
+    const reportWarmReady = vi.fn();
+    let warmCb: ((detail: { reopenSeq: number; hiddenBench?: boolean }) => void) | null = null;
+    window.__NEXUM_ON_WARM_SHOWN__ = (cb) => {
+      warmCb = cb;
+      return () => {
+        warmCb = null;
+      };
+    };
+    window.__NEXUM_REPORT_WARM_READY__ = reportWarmReady;
+
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+
+    const connection = new DaemonConnection(null);
+    vi.spyOn(connection, "resyncBootstrap").mockResolvedValue();
+    render(<App connection={connection} />);
+
+    // hiddenBench: false は visibilityState === "hidden" でも setTimeout へ落ちず rAF を待つ
+    act(() => {
+      warmCb!({ reopenSeq: 11, hiddenBench: false });
+    });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
+    expect(reportWarmReady).not.toHaveBeenCalled();
+
+    act(() => {
+      while (rafCallbacks.length > 0) rafCallbacks.shift()!(0);
+    });
+    expect(reportWarmReady).toHaveBeenCalledTimes(1);
+    expect(reportWarmReady.mock.calls[0][0]).toMatchObject({ reopenSeq: 11 });
+
+    // hiddenBench: true のときのみ setTimeout(..., 0) で通知する
+    act(() => {
+      warmCb!({ reopenSeq: 12, hiddenBench: true });
+    });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 10)));
+    expect(reportWarmReady).toHaveBeenCalledTimes(2);
+    expect(reportWarmReady.mock.calls[1][0]).toMatchObject({ reopenSeq: 12 });
+  });
+
+  it("初回ブートストラップ失敗後も再接続ボタンが有効でクリックにより復旧できる", async () => {
+    const recoveredConfig: NexumBootstrapConfig = {
+      daemon_http_url: "http://127.0.0.1:47820",
+      daemon_ws_url: "ws://127.0.0.1:47820/ws",
+      auth_token: "recovered-token",
+    };
+    let attempt = 0;
+    const loader = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("initial bootstrap failed");
+      return recoveredConfig;
+    });
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ status: "ok", version: "0.1", pid: 1, uptime_ms: 100 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { app_name: "Nexum", daemon_name: "nexumd", version: "0.1", pid: 1, uptime_ms: 100 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal(
+      "WebSocket",
+      class {
+        onmessage: ((ev: { data: string }) => void) | null = null;
+        onclose: (() => void) | null = null;
+        close() {}
+      },
+    );
+
+    const connection = new DaemonConnection(null, loader);
+    render(<App connection={connection} />);
+
+    await vi.waitFor(() => {
+      expect(screen.getAllByText("initial bootstrap failed").length).toBeGreaterThan(0);
+    });
+
+    const reconnectButton = screen.getByRole("button", { name: "再接続" }) as HTMLButtonElement;
+    expect(reconnectButton.disabled).toBe(false);
+
+    fireEvent.click(reconnectButton);
+
+    await vi.waitFor(() => {
+      expect(loader).toHaveBeenCalledTimes(2);
+      expect(loader).toHaveBeenLastCalledWith(true);
+      expect(screen.getByText("http://127.0.0.1:47820")).toBeTruthy();
+    });
+    connection.stop();
+  });
+
   it("ブランド名と SimVer を表示し、未設定時は接続案内を出す", () => {
     render(<App connection={new DaemonConnection(null)} />);
     expect(screen.getByText(brand.appName)).toBeTruthy();
@@ -34,14 +196,18 @@ describe("App", () => {
     expect(screen.getByText(/VITE_NEXUM_AUTH_TOKEN/)).toBeTruthy();
   });
 
-  it("ヘッダから言語とテーマを即時に切り替える", () => {
+  it("ヘッダから言語とテーマを即時に切り替え brand.cliName 由来のキーへ保存する", () => {
+    expect(LANGUAGE_STORAGE_KEY).toBe(`${brand.cliName}.language`);
+    expect(THEME_STORAGE_KEY).toBe(`${brand.cliName}.theme`);
+
     render(<App connection={new DaemonConnection(null)} />);
     fireEvent.click(screen.getByRole("button", { name: "English" }));
     expect(screen.getByRole("status").textContent).toContain("Not configured");
     expect(document.documentElement.lang).toBe("en");
+    expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe("en");
 
     fireEvent.click(screen.getByRole("button", { name: "Switch to light theme" }));
     expect(document.documentElement.dataset.theme).toBe("light");
-    expect(localStorage.getItem("nexum.theme")).toBe("light");
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
   });
 });

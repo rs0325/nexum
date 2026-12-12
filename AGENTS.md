@@ -62,6 +62,7 @@ cargo run -p nexum-contracts --bin export-types
 git diff --exit-code packages/rpc-types
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo build -p nexumd
 cargo test --workspace
 cargo deny check licenses
 pnpm --dir apps/web typecheck

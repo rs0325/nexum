@@ -1,3 +1,4 @@
+import brand from "virtual:nexum-brand";
 import i18next from "i18next";
 import { initReactI18next } from "react-i18next";
 import en from "./locales/en/common.json";
@@ -6,16 +7,16 @@ import ja from "./locales/ja/common.json";
 export const LANGUAGES = ["ja", "en"] as const;
 export type Language = (typeof LANGUAGES)[number];
 
-const STORAGE_KEY = "nexum.language";
+export const LANGUAGE_STORAGE_KEY = `${brand.cliName}.language`;
 
 function storedLanguage(): Language {
-  const stored = localStorage.getItem(STORAGE_KEY);
+  const stored = localStorage.getItem(LANGUAGE_STORAGE_KEY);
   return LANGUAGES.find((lang) => lang === stored) ?? "ja";
 }
 
 i18next.on("languageChanged", (lng) => {
   document.documentElement.lang = lng;
-  localStorage.setItem(STORAGE_KEY, lng);
+  localStorage.setItem(LANGUAGE_STORAGE_KEY, lng);
 });
 
 void i18next.use(initReactI18next).init({

@@ -1,10 +1,12 @@
-//! メインウィンドウの動的生成・ブートストラップ注入・WebView 完全解放。
+//! メインウィンドウの動的生成・ブートストラップ注入・2 段階トレイ常駐制御。
+
+use std::time::Duration;
 
 use nexum_contracts::NexumBootstrapConfig;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use crate::brand::BrandConfig;
-use crate::state::AppRuntimeState;
+use crate::state::{AppRuntimeState, MainWindowPhase, ShowAction};
 
 /// メインウィンドウの固定ラベル。
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -19,47 +21,91 @@ pub fn is_allowed_webview_url(url: &tauri::Url) -> bool {
     )
 }
 
-/// `window.__NEXUM_BOOTSTRAP__` と `window.__NEXUM_ON_UI_READY__` を安全に注入する JS を生成する。
-pub fn build_initialization_script(config: &NexumBootstrapConfig) -> String {
-    let raw_json = serde_json::to_string(config).expect("NexumBootstrapConfig must serialize");
-    let safe_json = raw_json
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
+/// ブートストラップと Warm 再表示ブリッジを Tauri 許可オリジン限定で注入する JS を生成する。
+pub fn build_initialization_script(config: Option<&NexumBootstrapConfig>) -> String {
+    let safe_json = match config {
+        Some(cfg) => {
+            let raw_json = serde_json::to_string(cfg).expect("NexumBootstrapConfig must serialize");
+            raw_json
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e")
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029")
+        }
+        None => "null".to_owned(),
+    };
 
     format!(
         "(function() {{\n\
 var o = window.location && window.location.origin;\n\
 if (o !== \"tauri://localhost\" && o !== \"http://tauri.localhost\" && o !== \"https://tauri.localhost\") {{ return; }}\n\
 window.__NEXUM_BOOTSTRAP__ = {safe_json};\n\
+var warmListeners = [];\n\
+window.__NEXUM_GET_BOOTSTRAP__ = function(opts) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"get_bootstrap_config\", {{ refresh: !!(opts && opts.refresh) }}).then(function(cfg) {{ window.__NEXUM_BOOTSTRAP__ = cfg; return cfg; }}); \
+}} \
+return Promise.resolve(window.__NEXUM_BOOTSTRAP__ || null); \
+}};\n\
 window.__NEXUM_ON_UI_READY__ = function(detail) {{ \
 if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
 window.__TAURI_INTERNALS__.invoke(\"report_ui_ready\", {{ uiReadyEpochMs: (detail && detail.uiReadyEpochMs) || Date.now() }}).catch(function(){{}}); \
+}} \
+}};\n\
+window.__NEXUM_ON_WARM_SHOWN__ = function(cb) {{ \
+if (typeof cb !== \"function\") {{ return function(){{}}; }} \
+warmListeners.push(cb); \
+return function() {{ var idx = warmListeners.indexOf(cb); if (idx >= 0) {{ warmListeners.splice(idx, 1); }} }}; \
+}};\n\
+window.__NEXUM_TRIGGER_WARM_SHOWN__ = function(reopenSeq, isHiddenBench) {{ \
+var list = warmListeners.slice(); \
+for (var i = 0; i < list.length; i++) {{ try {{ list[i]({{ reopenSeq: reopenSeq, hiddenBench: !!isHiddenBench }}); }} catch (_) {{}} }} \
+}};\n\
+window.__NEXUM_REPORT_WARM_READY__ = function(detail) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+window.__TAURI_INTERNALS__.invoke(\"report_warm_ready\", {{ reopenSeq: detail && detail.reopenSeq, warmReadyEpochMs: (detail && detail.warmReadyEpochMs) || Date.now() }}).catch(function(){{}}); \
 }} \
 }};\n\
 }})();"
     )
 }
 
-/// メインウィンドウを表示する。破棄済みであれば最新の起動設定を注入して再生成する。
+/// メインウィンドウを表示する。Stage 1 非表示時は即時 Warm 復帰、Stage 2 破棄済みなら動的再生成する。
 pub fn show_or_create_main_window(
     app: &AppHandle,
     brand: &BrandConfig,
     visible: bool,
-) -> tauri::Result<WebviewWindow> {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        if visible {
-            let _ = window.show();
-            let _ = window.unminimize();
-            let _ = window.set_focus();
+) -> tauri::Result<Option<WebviewWindow>> {
+    let state = app.state::<AppRuntimeState>();
+    match state.residency.begin_show_or_reopen(visible) {
+        ShowAction::QueuedAfterRelease | ShowAction::AlreadyCreating => {
+            return Ok(None);
         }
-        return Ok(window);
+        ShowAction::ReuseExisting {
+            was_hidden,
+            reopen_seq,
+        } => {
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                if visible {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+                if was_hidden || state.bench.is_enabled() {
+                    let hidden_bench = !visible;
+                    let _ = window.eval(format!(
+                        "window.__NEXUM_TRIGGER_WARM_SHOWN__ && window.__NEXUM_TRIGGER_WARM_SHOWN__({reopen_seq}, {hidden_bench});"
+                    ));
+                }
+                return Ok(Some(window));
+            }
+            return Ok(None);
+        }
+        ShowAction::CreateNew => {}
     }
 
-    let state = app.state::<AppRuntimeState>();
-    let bootstrap = state.refresh_bootstrap_for_launch();
-    let init_script = build_initialization_script(&bootstrap);
+    let cached_bootstrap = state.cached_bootstrap_if_disk_matches();
+    let init_script = build_initialization_script(cached_bootstrap.as_ref());
 
     let builder =
         WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
@@ -70,18 +116,132 @@ pub fn show_or_create_main_window(
             .on_navigation(is_allowed_webview_url)
             .initialization_script(&init_script);
 
-    let window = builder.build()?;
-    if visible {
+    let window = match builder.build() {
+        Ok(win) => win,
+        Err(err) => {
+            state.residency.abort_create();
+            return Err(err);
+        }
+    };
+    let (_reopen_seq, promote_visible) = state.residency.complete_create();
+
+    let app_for_event = app.clone();
+    let brand_for_event = brand.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            let st = app_for_event.state::<AppRuntimeState>();
+            if st.is_explicit_exit() || st.residency.phase() == MainWindowPhase::Releasing {
+                return;
+            }
+            if st.residency.idle_release_secs() == 0 {
+                let _ = st.residency.begin_explicit_release();
+            } else {
+                api.prevent_close();
+                hide_main_window_to_tray(&app_for_event);
+            }
+        }
+        WindowEvent::Destroyed => {
+            let st = app_for_event.state::<AppRuntimeState>();
+            let pending = st.residency.complete_release();
+            if let Some(reopen_visible) = pending
+                && !st.is_explicit_exit()
+            {
+                let app_reopen = app_for_event.clone();
+                let brand_reopen = brand_for_event.clone();
+                let _ = app_for_event.run_on_main_thread(move || {
+                    if let Err(err) =
+                        show_or_create_main_window(&app_reopen, &brand_reopen, reopen_visible)
+                    {
+                        eprintln!("failed to recreate main window after release: {err}");
+                    }
+                });
+            }
+        }
+        _ => {}
+    });
+
+    if visible || promote_visible {
+        if promote_visible && !visible {
+            let _ = window.show();
+        }
         let _ = window.set_focus();
     }
-    Ok(window)
+    Ok(Some(window))
 }
 
-/// メインウィンドウを実際に破棄し、WebView プロセスとメモリを解放する。
-pub fn close_and_release_main_window(app: &AppHandle) -> bool {
+/// Stage 1: メインウィンドウを即座に非表示化し、アイドル解放タイマーを開始する（`0` 秒時は即 Stage 2）。
+pub fn hide_main_window_to_tray(app: &AppHandle) -> bool {
+    let state = app.state::<AppRuntimeState>();
+    let idle_secs = state.residency.idle_release_secs();
+    if idle_secs == 0 {
+        return release_main_window_webview(app);
+    }
+
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.close();
+        let Some(expected_gen) = state.residency.enter_hidden_warm() else {
+            return false;
+        };
+        let _ = window.hide();
+
+        let app_handle = app.clone();
+        let brand = state.brand().clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(idle_secs)).await;
+            let st = app_handle.state::<AppRuntimeState>();
+            if st.is_explicit_exit() {
+                return;
+            }
+            if let Some(release_gen) = st.residency.try_begin_idle_release(expected_gen) {
+                destroy_main_window_on_main_thread(&app_handle, &brand, release_gen);
+            }
+        });
         return true;
     }
     false
+}
+
+/// Stage 2: メインウィンドウの WebView を明示的に完全破棄し、OS へメモリを返却する。
+pub fn release_main_window_webview(app: &AppHandle) -> bool {
+    if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
+        return false;
+    }
+    let state = app.state::<AppRuntimeState>();
+    let Some(release_gen) = state.residency.begin_explicit_release() else {
+        return false;
+    };
+    let brand = state.brand().clone();
+    destroy_main_window_on_main_thread(app, &brand, release_gen);
+    true
+}
+
+fn destroy_main_window_on_main_thread(
+    app: &AppHandle,
+    brand: &BrandConfig,
+    expected_release_gen: u64,
+) {
+    let app_destroy = app.clone();
+    let brand_destroy = brand.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_destroy.state::<AppRuntimeState>();
+        if !state
+            .residency
+            .is_releasing_generation(expected_release_gen)
+        {
+            return;
+        }
+        let destroy_fallback = match app_destroy.get_webview_window(MAIN_WINDOW_LABEL) {
+            Some(win) => win.destroy().is_err(),
+            None => true,
+        };
+        if destroy_fallback {
+            let pending = state.residency.complete_release();
+            if let Some(reopen_visible) = pending
+                && !state.is_explicit_exit()
+                && let Err(err) =
+                    show_or_create_main_window(&app_destroy, &brand_destroy, reopen_visible)
+            {
+                eprintln!("failed to recreate main window after release fallback: {err}");
+            }
+        }
+    });
 }

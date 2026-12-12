@@ -2,74 +2,76 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use nexum_contracts::NexumBootstrapConfig;
 use nexum_desktop::bench::{BenchState, StartupBenchReport};
 use nexum_desktop::brand::{BrandConfig, default_data_dir};
 use nexum_desktop::daemon;
-use nexum_desktop::state::{AppRuntimeState, ExitDisposition};
+use nexum_desktop::state::{
+    AppRuntimeState, DEFAULT_IDLE_RELEASE_SECS, ExitDisposition, MainWindowPhase, parse_cli_args,
+};
 use nexum_desktop::tray;
 use nexum_desktop::window::{
-    MAIN_WINDOW_LABEL, close_and_release_main_window, show_or_create_main_window,
+    MAIN_WINDOW_LABEL, hide_main_window_to_tray, is_allowed_webview_url,
+    release_main_window_webview, show_or_create_main_window,
 };
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow};
 
-/// CLI 起動引数。
-#[derive(Debug, Clone)]
-struct CliOptions {
-    data_dir: Option<PathBuf>,
-    bench_startup: bool,
-    bench_hidden: bool,
+/// 許可オリジンのメインウィンドウからの呼び出しのみを通過させる共通検証ヘルパー。
+fn ensure_authorized_main_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != MAIN_WINDOW_LABEL
+        || !window
+            .url()
+            .ok()
+            .is_some_and(|u| is_allowed_webview_url(&u))
+    {
+        return Err("unauthorized webview origin".to_owned());
+    }
+    Ok(())
 }
 
-fn parse_cli_options(brand: &BrandConfig) -> Result<Option<CliOptions>, String> {
-    let mut opts = CliOptions {
-        data_dir: None,
-        bench_startup: false,
-        bench_hidden: false,
-    };
-
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--data-dir" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| "--data-dir requires a value".to_owned())?;
-                opts.data_dir = Some(PathBuf::from(raw));
-            }
-            "--bench-startup" => {
-                opts.bench_startup = true;
-            }
-            "--bench-hidden" => {
-                opts.bench_hidden = true;
-            }
-            "-h" | "--help" => {
-                println!(
-                    "{} desktop shell - usage: {} [--data-dir <path>] [--bench-startup] [--bench-hidden]",
-                    brand.app_name, brand.cli_name
-                );
-                return Ok(None);
-            }
-            other => {
-                return Err(format!("unknown argument: {other}"));
-            }
-        }
-    }
-
-    if opts.bench_hidden && !opts.bench_startup {
-        return Err("--bench-hidden requires --bench-startup".to_owned());
-    }
-
-    Ok(Some(opts))
-}
-
-/// WebView から UI 初期化完了を受け取る Tauri コマンド。
+/// WebView から初回 UI 描画完了を受け取る Tauri コマンド。
 #[tauri::command]
-fn report_ui_ready(state: State<'_, AppRuntimeState>, ui_ready_epoch_ms: Option<u64>) {
+fn report_ui_ready(
+    window: WebviewWindow,
+    state: State<'_, AppRuntimeState>,
+    ui_ready_epoch_ms: Option<u64>,
+) -> Result<(), String> {
+    ensure_authorized_main_window(&window)?;
     let _ = state.bench.record_ui_ready(ui_ready_epoch_ms);
+    Ok(())
+}
+
+/// WebView から Warm 再表示の次フレーム描画完了を受け取る Tauri コマンド。
+#[tauri::command]
+fn report_warm_ready(
+    window: WebviewWindow,
+    state: State<'_, AppRuntimeState>,
+    reopen_seq: u64,
+    warm_ready_epoch_ms: Option<u64>,
+) -> Result<(), String> {
+    ensure_authorized_main_window(&window)?;
+    let _ = state
+        .bench
+        .record_warm_ready(reopen_seq, warm_ready_epoch_ms);
+    Ok(())
+}
+
+/// 許可オリジンのメイン WebView からのみブートストラップ設定を返す Tauri コマンド。
+#[tauri::command]
+async fn get_bootstrap_config(
+    window: WebviewWindow,
+    state: State<'_, AppRuntimeState>,
+    refresh: Option<bool>,
+) -> Result<NexumBootstrapConfig, String> {
+    ensure_authorized_main_window(&window)?;
+
+    state
+        .get_or_refresh_bootstrap(refresh.unwrap_or(false))
+        .await
+        .map_err(|err| format!("failed to start or connect daemon: {err}"))
 }
 
 fn spawn_bench_task(app: AppHandle, brand: BrandConfig, visible: bool) {
@@ -77,9 +79,8 @@ fn spawn_bench_task(app: AppHandle, brand: BrandConfig, visible: bool) {
         let result = run_startup_benchmark(&app, &brand, visible).await;
         let state = app.state::<AppRuntimeState>();
         let daemon_spawned = state.daemon_spawned();
-        let bootstrap = state.bootstrap_snapshot();
 
-        if daemon_spawned {
+        if daemon_spawned && let Some(bootstrap) = state.latest_bootstrap_for_shutdown().await {
             let _ = daemon::shutdown_daemon(&bootstrap).await;
         }
 
@@ -111,40 +112,83 @@ async fn run_startup_benchmark(
 ) -> Result<StartupBenchReport, String> {
     let timeout = Duration::from_secs(15);
 
+    // Phase 1: コールド起動（デーモン並列起動 + ブートストラップ解決 + 初回 rAF 描画）
     let cold_start_ms = {
         let state = app.state::<AppRuntimeState>();
         let mut cold_rx = state.bench.subscribe_cold_done();
         wait_for_value(&mut cold_rx, timeout, "cold start ui ready").await?
     };
 
-    // 実際に WebView ウィンドウを破棄して解放する。
-    close_and_release_main_window(app);
-    let destroy_deadline = Instant::now() + Duration::from_secs(5);
-    while app.get_webview_window(MAIN_WINDOW_LABEL).is_some() && Instant::now() < destroy_deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // Phase 2: Stage 1 非表示化 → 安定待機 → Warm 再表示（WebView rAF + report_warm_ready 完走）
+    if !hide_main_window_to_tray(app) {
+        return Err("failed to hide main window for warm reopen benchmark".to_owned());
     }
-    if app.get_webview_window(MAIN_WINDOW_LABEL).is_some() {
-        return Err("timed out waiting for main window destruction".to_owned());
+    if visible {
+        let hide_deadline = Instant::now() + Duration::from_secs(2);
+        let mut hidden = false;
+        while Instant::now() < hide_deadline {
+            if app
+                .get_webview_window(MAIN_WINDOW_LABEL)
+                .is_some_and(|w| w.is_visible().ok() == Some(false))
+            {
+                hidden = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !hidden {
+            return Err(
+                "timed out waiting for main window to hide before warm reopen benchmark".to_owned(),
+            );
+        }
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let mut warm_rx = {
         let state = app.state::<AppRuntimeState>();
+        let expected_reopen_seq = state.residency.next_reopen_seq();
         let warm_started_at = Instant::now();
-        state.bench.begin_warm_reopen(warm_started_at);
+        state
+            .bench
+            .begin_warm_reopen(warm_started_at, expected_reopen_seq);
         state.bench.subscribe_warm_done()
     };
 
     show_or_create_main_window(app, brand, visible)
-        .map_err(|err| format!("warm reopen window creation failed: {err}"))?;
+        .map_err(|err| format!("warm reopen window show failed: {err}"))?;
 
-    let warm_reopen_ms = wait_for_value(&mut warm_rx, timeout, "warm reopen ui ready").await?;
+    let warm_reopen_ms = wait_for_value(&mut warm_rx, timeout, "warm reopen ready").await?;
+
+    // Phase 3: Stage 2 WebView 完全解放（プロセス終了せず常駐維持）
+    let release_started_at = Instant::now();
+    if !release_main_window_webview(app) {
+        return Err("failed to initiate stage2 webview release".to_owned());
+    }
+    let destroy_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < destroy_deadline {
+        let released = app.get_webview_window(MAIN_WINDOW_LABEL).is_none()
+            && app.state::<AppRuntimeState>().residency.phase() == MainWindowPhase::Released;
+        if released {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stage2_release_ms =
+        u64::try_from(release_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let webview_released = app.get_webview_window(MAIN_WINDOW_LABEL).is_none()
+        && app.state::<AppRuntimeState>().residency.phase() == MainWindowPhase::Released;
+    if !webview_released {
+        return Err("timed out waiting for stage2 webview release".to_owned());
+    }
+
     let daemon_spawned = app.state::<AppRuntimeState>().daemon_spawned();
 
     Ok(StartupBenchReport {
         cold_start_ms,
         warm_reopen_ms,
         daemon_spawned,
+        stage2_release_ms,
+        webview_released,
     })
 }
 
@@ -170,9 +214,15 @@ async fn wait_for_value(
 fn main() -> ExitCode {
     let process_started_at = Instant::now();
     let brand = BrandConfig::load();
-    let cli = match parse_cli_options(&brand) {
+    let cli = match parse_cli_args(std::env::args().skip(1)) {
         Ok(Some(opts)) => opts,
-        Ok(None) => return ExitCode::SUCCESS,
+        Ok(None) => {
+            println!(
+                "{} desktop shell - usage: {} [--data-dir <path>] [--idle-release-secs <secs>] [--bench-startup] [--bench-hidden] (default idle release: {}s)",
+                brand.app_name, brand.cli_name, DEFAULT_IDLE_RELEASE_SECS
+            );
+            return ExitCode::SUCCESS;
+        }
         Err(err) => {
             eprintln!("{}: {err}", brand.app_name);
             return ExitCode::FAILURE;
@@ -181,8 +231,11 @@ fn main() -> ExitCode {
 
     let data_dir = cli.data_dir.unwrap_or_else(|| default_data_dir(&brand));
 
-    let mut builder =
-        tauri::Builder::default().invoke_handler(tauri::generate_handler![report_ui_ready]);
+    let mut builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
+        report_ui_ready,
+        report_warm_ready,
+        get_bootstrap_config
+    ]);
 
     if !cli.bench_startup {
         let brand_for_single = brand.clone();
@@ -196,26 +249,33 @@ fn main() -> ExitCode {
     }
 
     let bench_startup = cli.bench_startup;
+    let idle_release_secs = cli.idle_release_secs;
     let initial_visible = !(cli.bench_startup && cli.bench_hidden);
     let brand_for_setup = brand.clone();
 
     let app = match builder
         .setup(move |app| {
-            // 単一インスタンス判定後にデーモン接続・自動起動を実行し、二重起動時の無駄な通信を避ける。
-            let session = tauri::async_runtime::block_on(daemon::ensure_daemon_running(
-                &brand_for_setup,
-                &data_dir,
-            ))
-            .map_err(|err| format!("failed to start or connect daemon: {err}"))?;
-
             let bench_state = if bench_startup {
                 BenchState::start_cold(process_started_at)
             } else {
                 BenchState::disabled()
             };
-            let runtime_state =
-                AppRuntimeState::new(session.bootstrap, session.daemon_spawned, bench_state);
+            let runtime_state = AppRuntimeState::new(
+                brand_for_setup.clone(),
+                data_dir.clone(),
+                idle_release_secs,
+                bench_state,
+            );
             app.manage(runtime_state);
+
+            // 単一インスタンス判定通過直後にデーモン起動・接続を非同期並列開始する。
+            let app_for_bootstrap = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app_for_bootstrap.state::<AppRuntimeState>();
+                if let Err(err) = state.get_or_refresh_bootstrap(false).await {
+                    eprintln!("background daemon bootstrap failed: {err}");
+                }
+            });
 
             if !bench_startup {
                 tray::setup_tray(app.handle(), &brand_for_setup)?;
