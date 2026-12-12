@@ -1,12 +1,18 @@
-// dist/index.html が初期ロードする JS/CSS の gzip 合計を計測し、上限超過で非ゼロ終了する。
+// dist/index.html が初期ロードする JS/CSS の gzip 合計を計測し、上限超過または遅延ロード対象の混入で非ゼロ終了する。
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const LIMIT_BYTES = 150 * 1024;
+// 遅延チャンクにだけ含まれるべきライブラリ。ファイル名と本文の固有文字列で混入を検出する。
+const LAZY_LIBRARIES = [
+  { name: "dockview", fileName: /dockview/i, signature: "dv-tabs-and-actions-container" },
+  { name: "xterm", fileName: /xterm/i, signature: "xterm-helper-textarea" },
+];
 const distDir = fileURLToPath(new URL("../dist/", import.meta.url));
 const html = readFileSync(`${distDir}index.html`, "utf8");
 
+// <script src> / <link rel="stylesheet"> / <link rel="modulepreload"> をすべて初期ロード対象として扱う。
 const assetPattern = /<(?:script|link)\b[^>]*?\b(?:src|href)="\/?(assets\/[^"]+\.(?:js|css))"/g;
 const assets = [...new Set([...html.matchAll(assetPattern)].map((match) => match[1]))];
 if (assets.length === 0) {
@@ -15,15 +21,26 @@ if (assets.length === 0) {
 }
 
 let total = 0;
+const leaks = [];
 for (const asset of assets) {
-  const size = gzipSync(readFileSync(`${distDir}${asset}`), { level: 9 }).length;
+  const source = readFileSync(`${distDir}${asset}`);
+  const size = gzipSync(source, { level: 9 }).length;
   total += size;
   console.log(`${asset.padEnd(40)} ${(size / 1024).toFixed(2).padStart(8)} KB (gzip)`);
+  const text = source.toString("utf8");
+  for (const lib of LAZY_LIBRARIES) {
+    if (lib.fileName.test(asset) || text.includes(lib.signature)) leaks.push(`${lib.name} → ${asset}`);
+  }
 }
 
 const summary = `合計 ${(total / 1024).toFixed(2)} KB (${total} bytes) / 上限 ${LIMIT_BYTES / 1024} KB`;
+if (leaks.length > 0) {
+  console.error(`遅延ロード対象が初期ロードアセットに混入しています: ${leaks.join(", ")}`);
+  process.exit(1);
+}
 if (total >= LIMIT_BYTES) {
   console.error(`初期バンドルが上限を超えています: ${summary}`);
   process.exit(1);
 }
+console.log(`遅延ロード対象（${LAZY_LIBRARIES.map((lib) => lib.name).join(", ")}）の混入なし`);
 console.log(summary);

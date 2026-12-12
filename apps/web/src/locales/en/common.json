@@ -5,12 +5,16 @@
     "connected": "Connected",
     "reconnecting": "Waiting to reconnect",
     "unauthorized": "Unauthorized",
-    "error": "Error"
+    "error": "Error",
+    "syncing": "Resyncing"
   },
   "header": {
     "language": "Display language",
     "themeToLight": "Switch to light theme",
-    "themeToDark": "Switch to dark theme"
+    "themeToDark": "Switch to dark theme",
+    "toggleSidebar": "Toggle sidebar",
+    "workspace": "Active workspace",
+    "noWorkspace": "No workspace"
   },
   "language": {
     "ja": "日本語",
@@ -44,6 +48,123 @@
     "unauthorizedBody": "{{daemon}} regenerates its token on every restart. Set the latest token and reconnect.",
     "reconnectingTitle": "Cannot reach {{daemon}}",
     "reconnectingBody": "Make sure {{daemon}} is running. Reconnecting automatically.",
-    "errorTitle": "{{daemon}} returned an error"
+    "errorTitle": "{{daemon}} returned an error",
+    "hydrationFailedTitle": "Could not load the initial state from {{daemon}}",
+    "hydrationRetry": "Retry"
+  },
+  "common": {
+    "close": "Close",
+    "create": "Create",
+    "optional": "Optional"
+  },
+  "workspaces": {
+    "title": "Workspaces",
+    "add": "Add workspace",
+    "path": "Path",
+    "pathPlaceholder": "Repository root path",
+    "name": "Display name",
+    "namePlaceholder": "Defaults to folder name",
+    "delete": "Delete {{name}}",
+    "deleteConfirm": "Unregister workspace \"{{name}}\"? Files are not deleted.",
+    "empty": "No workspaces registered.",
+    "git": "Git"
+  },
+  "worktrees": {
+    "title": "Worktrees",
+    "main": "main",
+    "detached": "detached",
+    "branch": "Branch name",
+    "branchPlaceholder": "feature/example",
+    "createBranch": "Create new branch",
+    "add": "Add worktree",
+    "remove": "Remove {{name}}",
+    "removeConfirm": "Remove worktree \"{{name}}\"?",
+    "empty": "No worktrees.",
+    "notGit": "Not a Git repository."
+  },
+  "sessions": {
+    "title": "Sessions",
+    "add": "Add session",
+    "empty": "No sessions.",
+    "driver": "Driver",
+    "unavailable": "Unavailable",
+    "worktree": "Working tree",
+    "worktreeNone": "Workspace root",
+    "sessionTitle": "Title",
+    "titlePlaceholder": "Set automatically if empty",
+    "noDrivers": "No drivers available."
+  },
+  "sessionStatus": {
+    "idle": "Idle",
+    "running": "Running",
+    "attention": "Needs attention",
+    "lease-wait": "Waiting for lease",
+    "error": "Error",
+    "stopped": "Stopped"
+  },
+  "terminals": {
+    "title": "Terminals",
+    "new": "New terminal",
+    "empty": "No terminals.",
+    "alive": "Running",
+    "exited": "Exited",
+    "kill": "Kill {{name}}"
+  },
+  "search": {
+    "title": "Message search",
+    "placeholder": "Search messages across sessions",
+    "submit": "Search",
+    "empty": "No matching messages."
+  },
+  "dock": {
+    "loading": "Loading workspace…",
+    "emptyTitle": "No panels open",
+    "emptyBody": "Open a session or terminal from the sidebar to tab and split it here.",
+    "noWorkspaceTitle": "Add a workspace",
+    "noWorkspaceBody": "Register a repository path from the sidebar to open sessions and terminals.",
+    "layoutRestoreFailed": "The saved layout could not be restored, so an empty layout was opened."
+  },
+  "agent": {
+    "notFound": "This session does not exist.",
+    "loading": "Loading conversation history…",
+    "loadFailed": "Could not load conversation history: {{message}}",
+    "retry": "Retry",
+    "emptyTimeline": "No messages yet. Send the first prompt.",
+    "stop": "Stop",
+    "cancel": "Cancel",
+    "send": "Send",
+    "promptLabel": "Prompt",
+    "promptPlaceholder": "Enter a prompt (Ctrl/⌘ + Enter to send)",
+    "you": "You",
+    "assistant": "Assistant",
+    "thinking": "Thinking",
+    "toolArguments": "Arguments",
+    "toolOutput": "Output",
+    "toolRunning": "Running",
+    "toolOk": "Succeeded",
+    "toolError": "Error",
+    "usage": "{{input}} input / {{output}} output tokens",
+    "attention": "Attention required: {{reason}}",
+    "lease": "Waiting for lease on {{target}} ({{user}}): {{scope}}",
+    "compacted": "Context compacted: {{summary}}",
+    "subagent": "Linked subagent {{session}}",
+    "subagentRole": "Linked subagent {{session}} ({{role}})",
+    "sessionError": "{{code}}: {{message}}",
+    "stopReason": {
+      "completed": "Completed",
+      "cancelled": "Cancelled",
+      "error": "Ended with error"
+    },
+    "externalSession": "External session {{id}}"
+  },
+  "pty": {
+    "notFound": "This terminal does not exist.",
+    "loading": "Loading terminal…",
+    "exited": "Exited (code {{code}})",
+    "exitedUnknown": "Exited",
+    "running": "Running",
+    "disconnected": "Disconnected",
+    "restart": "Restart",
+    "close": "Close"
   }
 }

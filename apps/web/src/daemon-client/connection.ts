@@ -1,6 +1,7 @@
 import type { NexumBootstrapConfig, SystemInfoResult, WsServerEnvelope } from "@nexum/rpc-types";
 import type { BootstrapLoader } from "./bootstrap";
 import { DaemonRpcError, DaemonUnauthorizedError, callRpc, fetchHealth } from "./http";
+import type { RpcCaller } from "./rpc-methods";
 
 export type ConnectionStatus =
   | "unconfigured"
@@ -41,6 +42,19 @@ export function buildWsUrl(config: NexumBootstrapConfig, lastSeqId: number): str
   return url.toString();
 }
 
+/**
+ * WS 封筒を受け取って状態同期を行う購読者（正規化ストア）。
+ *
+ * 接続は購読者が確定した `seq_id` を `last_seq_id` として再接続時に渡し、
+ * 接続先の変化で `seq_id` 系列が無効になった場合は `onSequenceReset` で通知する。
+ */
+export interface SyncHandler {
+  resumeSeqId(): number;
+  onEnvelope(envelope: WsServerEnvelope): void;
+  onDisconnected(): void;
+  onSequenceReset(): void;
+}
+
 function isSameConfig(a: NexumBootstrapConfig | null, b: NexumBootstrapConfig | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
@@ -66,6 +80,7 @@ export class DaemonConnection {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   /** `stop` / 手動再接続で古い非同期処理の結果を破棄するための世代番号。 */
   private generation = 0;
+  private sync: SyncHandler | null = null;
 
   constructor(
     initialConfig: NexumBootstrapConfig | null,
@@ -97,6 +112,17 @@ export class DaemonConnection {
   };
 
   getSnapshot = (): ConnectionSnapshot => this.snapshot;
+
+  /** 状態同期の購読者を登録する。1 接続につき 1 つだけ保持する。 */
+  setSyncHandler(handler: SyncHandler | null): void {
+    this.sync = handler;
+  }
+
+  /** 現在の接続設定で型付き RPC を呼び出す。未設定時は例外を投げる。 */
+  callRpc: RpcCaller = (method, ...params) => {
+    if (!this._config) return Promise.reject(new Error("daemon is not configured"));
+    return callRpc(this._config, method, params[0]);
+  };
 
   start(): void {
     this.teardown();
@@ -164,6 +190,7 @@ export class DaemonConnection {
     if (!isSameConfig(this._config, fresh)) {
       this._config = fresh;
       this.teardown();
+      this.sync?.onSequenceReset();
       this.update({
         config: fresh,
         bootstrapReady: true,
@@ -185,6 +212,7 @@ export class DaemonConnection {
       if (fresh) {
         const changed = !isSameConfig(this._config, fresh);
         this._config = fresh;
+        if (changed) this.sync?.onSequenceReset();
         this.update({
           config: fresh,
           bootstrapReady: true,
@@ -233,6 +261,7 @@ export class DaemonConnection {
       this.socket.onmessage = this.socket.onclose = null;
       this.socket.close();
       this.socket = null;
+      this.sync?.onDisconnected();
     }
   }
 
@@ -260,6 +289,7 @@ export class DaemonConnection {
             if (fresh) {
               const changed = !isSameConfig(this._config, fresh);
               this._config = fresh;
+              if (changed) this.sync?.onSequenceReset();
               this.update({
                 config: fresh,
                 bootstrapReady: true,
@@ -282,10 +312,16 @@ export class DaemonConnection {
   }
 
   private openSocket(config: NexumBootstrapConfig, generation: number): void {
-    const socket = new WebSocket(buildWsUrl(config, this.snapshot.lastSeqId));
+    const socket = new WebSocket(buildWsUrl(config, this.sync?.resumeSeqId() ?? this.snapshot.lastSeqId));
     this.socket = socket;
     socket.onmessage = (message) => {
-      const envelope = JSON.parse(String(message.data)) as WsServerEnvelope;
+      let envelope: WsServerEnvelope;
+      try {
+        envelope = JSON.parse(String(message.data)) as WsServerEnvelope;
+      } catch {
+        return;
+      }
+      if (typeof envelope?.seq_id !== "number" || typeof envelope.event?.type !== "string") return;
       const lastSeqId = Math.max(this.snapshot.lastSeqId, envelope.seq_id);
       if (envelope.event.type === "connected") {
         this.update({ status: "connected", lastSeqId, retryAttempt: 0, lastError: null });
@@ -294,10 +330,12 @@ export class DaemonConnection {
       } else {
         this.update({ lastSeqId });
       }
+      this.sync?.onEnvelope(envelope);
     };
     socket.onclose = () => {
       if (generation !== this.generation) return;
       this.socket = null;
+      this.sync?.onDisconnected();
       this.scheduleRetry("websocket closed");
     };
   }

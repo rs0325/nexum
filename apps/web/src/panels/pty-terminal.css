@@ -1,0 +1,50 @@
+.pty-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--nx-bg);
+}
+
+.pty-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--nx-space-2);
+  min-height: 32px;
+  padding: 0 var(--nx-space-2) 0 var(--nx-space-3);
+  border-bottom: 1px solid var(--nx-border);
+  background: var(--nx-surface);
+  color: var(--nx-text-muted);
+}
+
+.pty-header > svg {
+  width: 14px;
+  height: 14px;
+}
+
+.pty-cwd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pty-header .button {
+  height: 24px;
+}
+
+.pty-panel .form-error {
+  margin: var(--nx-space-1) var(--nx-space-3);
+}
+
+.pty-surface {
+  flex: 1;
+  min-height: 0;
+  padding: var(--nx-space-1) 0 0 var(--nx-space-2);
+  overflow: hidden;
+}
+
+.pty-surface .xterm {
+  height: 100%;
+}
