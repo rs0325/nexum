@@ -2,6 +2,9 @@
 //!
 //! 本クレートは Rust と TypeScript (`packages/rpc-types`) の単一正本です。
 
+use std::collections::BTreeMap;
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -312,6 +315,364 @@ pub struct WorktreeRemoveResult {
     pub removed: bool,
 }
 
+/// Worktree 差分ファイル統計。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorktreeDiffFileStat {
+    pub path: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub is_binary: bool,
+}
+
+/// `worktree.diff` RPC パラメータ型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorktreeDiffParams {
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+/// `worktree.diff` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorktreeDiffResult {
+    pub worktree_path: String,
+    pub staged: bool,
+    pub diff_text: String,
+    pub truncated: bool,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    pub files: Vec<WorktreeDiffFileStat>,
+}
+
+/// 注意項目（Attention Queue）の種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    ToolApproval,
+    ClarificationQuestion,
+    LeaseConflict,
+    SecretInput,
+    StageOrBudgetGate,
+}
+
+/// 注意項目（Attention Queue）のステータス。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionStatus {
+    Pending,
+    Resolved,
+    Dismissed,
+    Expired,
+}
+
+/// 注意項目の選択肢トーン。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionOptionTone {
+    ApproveOnce,
+    ApproveAlways,
+    Deny,
+    Neutral,
+}
+
+/// 注意項目の単一選択肢。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionOption {
+    pub option_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    pub tone: AttentionOptionTone,
+}
+
+/// 注意項目への解決決定（RPC 入力およびインメモリ直接配送用）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AttentionDecision {
+    Approve,
+    ApproveAlways,
+    Deny {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<String>,
+    },
+    SelectOption {
+        option_id: String,
+    },
+    TextResponse {
+        text: String,
+    },
+    /// 秘密情報入力（RPC 入力およびインメモリ直接配送専用。永続化・ログ出力禁止）。
+    SecretResponse {
+        value: String,
+    },
+}
+
+impl fmt::Debug for AttentionDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Approve => f.write_str("Approve"),
+            Self::ApproveAlways => f.write_str("ApproveAlways"),
+            Self::Deny { reason } => f.debug_struct("Deny").field("reason", reason).finish(),
+            Self::SelectOption { option_id } => f
+                .debug_struct("SelectOption")
+                .field("option_id", option_id)
+                .finish(),
+            Self::TextResponse { text } => f
+                .debug_struct("TextResponse")
+                .field("text_len", &text.chars().count())
+                .finish(),
+            Self::SecretResponse { .. } => f
+                .debug_struct("SecretResponse")
+                .field("value", &"[redacted]")
+                .finish(),
+        }
+    }
+}
+
+impl AttentionDecision {
+    /// 永続化・UI 表示向けの安全な解決要約文字列を生成する。
+    pub fn to_safe_resolution_summary(&self, item_kind: AttentionKind) -> String {
+        if item_kind == AttentionKind::SecretInput {
+            return match self {
+                Self::Deny { .. } => "denied".to_owned(),
+                _ => "[redacted]".to_owned(),
+            };
+        }
+
+        match self {
+            Self::Approve => "approved".to_owned(),
+            Self::ApproveAlways => "approved_always".to_owned(),
+            Self::Deny { reason } => {
+                match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(trimmed) => format!("denied: {trimmed}"),
+                    None => "denied".to_owned(),
+                }
+            }
+            Self::SelectOption { option_id } => format!("selected:{option_id}"),
+            Self::TextResponse { text } => {
+                let trimmed = text.trim();
+                let mut chars = trimmed.chars();
+                let head: String = chars.by_ref().take(120).collect();
+                if chars.next().is_some() {
+                    format!("{head}\u{2026}")
+                } else {
+                    head
+                }
+            }
+            Self::SecretResponse { .. } => "[redacted]".to_owned(),
+        }
+    }
+}
+
+/// 注意項目（Attention Queue）レコード。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionItem {
+    pub attention_id: String,
+    pub workspace_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_id: Option<String>,
+    pub kind: AttentionKind,
+    pub status: AttentionStatus,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub payload_json: Option<String>,
+    #[serde(default)]
+    pub options: Vec<AttentionOption>,
+    pub blocked_downstream_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolution_summary: Option<String>,
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub resolved_at_ms: Option<u64>,
+}
+
+/// `attention.list` RPC パラメータ型。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub status: Option<AttentionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+/// `attention.list` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionListResult {
+    pub items: Vec<AttentionItem>,
+}
+
+/// `attention.resolve` RPC パラメータ型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionResolveParams {
+    pub attention_id: String,
+    pub decision: AttentionDecision,
+}
+
+/// `attention.resolve` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionResolveResult {
+    pub item: AttentionItem,
+}
+
+/// `attention.dismiss` RPC パラメータ型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionDismissParams {
+    pub attention_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<String>,
+}
+
+/// `attention.dismiss` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionDismissResult {
+    pub item: AttentionItem,
+}
+
+/// Visual Workflow Canvas ノードの状態トーン。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowNodeTone {
+    Running,
+    Attention,
+    LeaseWait,
+    Done,
+    Error,
+}
+
+/// Canvas ノードの座標。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+pub struct CanvasPosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Canvas ビューポート状態。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+pub struct CanvasViewport {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
+/// Visual Workflow Canvas ノード。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct WorkflowNode {
+    pub node_id: String,
+    pub node_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub subtitle: Option<String>,
+    pub tone: WorkflowNodeTone,
+    pub session_status: SessionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub active_attention_id: Option<String>,
+    pub pending_attention_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub position: Option<CanvasPosition>,
+}
+
+/// Visual Workflow Canvas エッジ種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowEdgeKind {
+    ParentChild,
+    StageDependency,
+}
+
+/// Visual Workflow Canvas エッジ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkflowEdge {
+    pub edge_id: String,
+    pub workspace_id: String,
+    pub source_node_id: String,
+    pub target_node_id: String,
+    pub kind: WorkflowEdgeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<String>,
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+}
+
+/// Visual Workflow Canvas レイアウト永続化レコード。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CanvasLayout {
+    pub workspace_id: String,
+    #[ts(type = "Record<string, CanvasPosition>")]
+    pub positions: BTreeMap<String, CanvasPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub viewport: Option<CanvasViewport>,
+    #[ts(type = "number")]
+    pub updated_at_ms: u64,
+}
+
+/// `canvas.get_graph` RPC パラメータ型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CanvasGetGraphParams {
+    pub workspace_id: String,
+}
+
+/// `canvas.get_graph` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CanvasGetGraphResult {
+    pub workspace_id: String,
+    pub nodes: Vec<WorkflowNode>,
+    pub edges: Vec<WorkflowEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub layout: Option<CanvasLayout>,
+}
+
+/// `canvas.save_layout` RPC パラメータ型。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CanvasSaveLayoutParams {
+    pub workspace_id: String,
+    #[ts(type = "Record<string, CanvasPosition>")]
+    pub positions: BTreeMap<String, CanvasPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub viewport: Option<CanvasViewport>,
+}
+
+/// `canvas.save_layout` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CanvasSaveLayoutResult {
+    pub layout: CanvasLayout,
+}
+
 /// セッション状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -405,6 +766,9 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_session_id: Option<String>,
 }
 
 /// `session.send_turn` RPC パラメータ型。
@@ -491,6 +855,24 @@ pub enum NormalizedAgentEvent {
         turn_id: String,
         attention_id: String,
         reason: String,
+        #[serde(
+            rename = "attention_kind",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[ts(optional)]
+        kind: Option<AttentionKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        payload_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<AttentionOption>,
     },
     LeaseRequired {
         turn_id: String,
@@ -723,7 +1105,7 @@ pub enum PtyWsServerControl {
 }
 
 /// WebSocket サーバー配信イベント。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonEvent {
     Connected {
@@ -754,6 +1136,15 @@ pub enum DaemonEvent {
         session_id: String,
         event: NormalizedAgentEvent,
     },
+    AttentionCreated {
+        item: Box<AttentionItem>,
+    },
+    AttentionUpdated {
+        item: Box<AttentionItem>,
+    },
+    CanvasLayoutUpdated {
+        layout: Box<CanvasLayout>,
+    },
     PtyUpdated {
         pty: PtyInfo,
     },
@@ -766,7 +1157,7 @@ pub enum DaemonEvent {
 }
 
 /// WebSocket サーバー配信封筒型。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct WsServerEnvelope {
     #[ts(type = "number")]
     pub seq_id: u64,
@@ -829,6 +1220,32 @@ pub fn render_typescript_definitions() -> String {
         WorktreeCreateParams::decl(&config),
         WorktreeRemoveParams::decl(&config),
         WorktreeRemoveResult::decl(&config),
+        WorktreeDiffFileStat::decl(&config),
+        WorktreeDiffParams::decl(&config),
+        WorktreeDiffResult::decl(&config),
+        AttentionKind::decl(&config),
+        AttentionStatus::decl(&config),
+        AttentionOptionTone::decl(&config),
+        AttentionOption::decl(&config),
+        AttentionDecision::decl(&config),
+        AttentionItem::decl(&config),
+        AttentionListParams::decl(&config),
+        AttentionListResult::decl(&config),
+        AttentionResolveParams::decl(&config),
+        AttentionResolveResult::decl(&config),
+        AttentionDismissParams::decl(&config),
+        AttentionDismissResult::decl(&config),
+        WorkflowNodeTone::decl(&config),
+        CanvasPosition::decl(&config),
+        CanvasViewport::decl(&config),
+        WorkflowNode::decl(&config),
+        WorkflowEdgeKind::decl(&config),
+        WorkflowEdge::decl(&config),
+        CanvasLayout::decl(&config),
+        CanvasGetGraphParams::decl(&config),
+        CanvasGetGraphResult::decl(&config),
+        CanvasSaveLayoutParams::decl(&config),
+        CanvasSaveLayoutResult::decl(&config),
         SessionStatus::decl(&config),
         TurnStopReason::decl(&config),
         DriverTurnInput::decl(&config),
@@ -962,5 +1379,131 @@ mod tests {
         assert!(first.contains("export type NormalizedAgentEvent ="));
         assert!(first.contains("export type PtyWsClientControl ="));
         assert!(first.contains("export type DaemonRuntimeInfo ="));
+        assert!(first.contains("export type AttentionDecision ="));
+        assert!(first.contains("export type AttentionItem ="));
+        assert!(first.contains("export type WorkflowNode ="));
+        assert!(first.contains("export type CanvasLayout ="));
+        assert!(first.contains("export type WorktreeDiffResult ="));
+    }
+
+    #[test]
+    fn secret_responseのdebug出力と解決要約に平文が漏れない() {
+        let secret = "SUPER_SECRET_TOKEN_XYZ";
+        let decision = AttentionDecision::SecretResponse {
+            value: secret.to_owned(),
+        };
+
+        let debug_out = format!("{decision:?}");
+        assert!(!debug_out.contains(secret));
+        assert!(debug_out.contains("[redacted]"));
+
+        let summary_secret_input = decision.to_safe_resolution_summary(AttentionKind::SecretInput);
+        assert_eq!(summary_secret_input, "[redacted]");
+        assert!(!summary_secret_input.contains(secret));
+
+        let summary_tool_approval =
+            decision.to_safe_resolution_summary(AttentionKind::ToolApproval);
+        assert_eq!(summary_tool_approval, "[redacted]");
+        assert!(!summary_tool_approval.contains(secret));
+    }
+
+    #[test]
+    fn secret_inputに対する各決定の解決要約が安全にマスクされる() {
+        let text_decision = AttentionDecision::TextResponse {
+            text: "ANOTHER_SECRET_VALUE".to_owned(),
+        };
+        assert_eq!(
+            text_decision.to_safe_resolution_summary(AttentionKind::SecretInput),
+            "[redacted]"
+        );
+        assert_eq!(
+            AttentionDecision::Approve.to_safe_resolution_summary(AttentionKind::SecretInput),
+            "[redacted]"
+        );
+        assert_eq!(
+            AttentionDecision::Deny {
+                reason: Some("sensitive reason".to_owned()),
+            }
+            .to_safe_resolution_summary(AttentionKind::SecretInput),
+            "denied"
+        );
+        assert_eq!(
+            AttentionDecision::Deny { reason: None }
+                .to_safe_resolution_summary(AttentionKind::SecretInput),
+            "denied"
+        );
+    }
+
+    #[test]
+    fn attention_decisionの通常解決要約が正しく生成される() {
+        assert_eq!(
+            AttentionDecision::Approve.to_safe_resolution_summary(AttentionKind::ToolApproval),
+            "approved"
+        );
+        assert_eq!(
+            AttentionDecision::ApproveAlways
+                .to_safe_resolution_summary(AttentionKind::ToolApproval),
+            "approved_always"
+        );
+        assert_eq!(
+            AttentionDecision::Deny {
+                reason: Some("  not safe  ".to_owned()),
+            }
+            .to_safe_resolution_summary(AttentionKind::ToolApproval),
+            "denied: not safe"
+        );
+        assert_eq!(
+            AttentionDecision::Deny {
+                reason: Some("   ".to_owned()),
+            }
+            .to_safe_resolution_summary(AttentionKind::ToolApproval),
+            "denied"
+        );
+        assert_eq!(
+            AttentionDecision::SelectOption {
+                option_id: "opt_a".to_owned(),
+            }
+            .to_safe_resolution_summary(AttentionKind::ClarificationQuestion),
+            "selected:opt_a"
+        );
+        let long_text = "a".repeat(125);
+        let summary = AttentionDecision::TextResponse { text: long_text }
+            .to_safe_resolution_summary(AttentionKind::ClarificationQuestion);
+        assert_eq!(summary.chars().count(), 121);
+        assert!(summary.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn m1形式のattention_requiredイベントが後方互換でデシリアライズされる() {
+        let legacy_json = r#"{
+            "kind": "attention_required",
+            "turn_id": "turn_42",
+            "attention_id": "att_1",
+            "reason": "approval needed"
+        }"#;
+        let parsed: NormalizedAgentEvent =
+            serde_json::from_str(legacy_json).expect("deserialize legacy attention_required");
+        match parsed {
+            NormalizedAgentEvent::AttentionRequired {
+                turn_id,
+                attention_id,
+                reason,
+                kind,
+                title,
+                description,
+                payload_json,
+                options,
+            } => {
+                assert_eq!(turn_id, "turn_42");
+                assert_eq!(attention_id, "att_1");
+                assert_eq!(reason, "approval needed");
+                assert_eq!(kind, None);
+                assert_eq!(title, None);
+                assert_eq!(description, None);
+                assert_eq!(payload_json, None);
+                assert!(options.is_empty());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }
