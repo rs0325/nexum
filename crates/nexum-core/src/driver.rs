@@ -87,6 +87,21 @@ pub trait LiveSession: Send + Sync {
     /// 現在実行中のターンを中断する（プロセスまたはプロトコルキャンセル）。
     fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>>;
 
+    /// 待機中の注意項目（Attention Queue）を解決する。
+    fn resolve_attention<'a>(
+        &'a self,
+        attention_id: &'a str,
+        decision: nexum_contracts::AttentionDecision,
+    ) -> BoxFuture<'a, Result<(), DriverError>> {
+        let _ = decision;
+        let id = attention_id.to_owned();
+        Box::pin(async move {
+            Err(DriverError::InvalidState(format!(
+                "attention resolution is not supported or not pending: {id}"
+            )))
+        })
+    }
+
     /// セッションと背後プロセスをグレースフル終了する。
     fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>>;
 }

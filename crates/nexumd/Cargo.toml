@@ -11,8 +11,8 @@ bytes.workspace = true
 getrandom.workspace = true
 nexum-contracts.workspace = true
 nexum-core.workspace = true
-nexum-drivers = { path = "../nexum-drivers", version = "0.2.0" }
-nexum-storage = { path = "../nexum-storage", version = "0.2.0" }
+nexum-drivers = { path = "../nexum-drivers", version = "0.3.0" }
+nexum-storage = { path = "../nexum-storage", version = "0.3.0" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -65,6 +65,58 @@ export type WorktreeRemoveParams = { workspace_id: string, worktree_path: string
 
 export type WorktreeRemoveResult = { removed: boolean, };
 
+export type WorktreeDiffFileStat = { path: string, additions: number, deletions: number, is_binary: boolean, };
+
+export type WorktreeDiffParams = { workspace_id: string, worktree_path?: string, staged: boolean, };
+
+export type WorktreeDiffResult = { worktree_path: string, staged: boolean, diff_text: string, truncated: boolean, total_bytes: number, files: Array<WorktreeDiffFileStat>, };
+
+export type AttentionKind = "tool_approval" | "clarification_question" | "lease_conflict" | "secret_input" | "stage_or_budget_gate";
+
+export type AttentionStatus = "pending" | "resolved" | "dismissed" | "expired";
+
+export type AttentionOptionTone = "approve_once" | "approve_always" | "deny" | "neutral";
+
+export type AttentionOption = { option_id: string, label: string, description?: string, tone: AttentionOptionTone, };
+
+export type AttentionDecision = { "kind": "approve" } | { "kind": "approve_always" } | { "kind": "deny", reason?: string, } | { "kind": "select_option", option_id: string, } | { "kind": "text_response", text: string, } | { "kind": "secret_response", value: string, };
+
+export type AttentionItem = { attention_id: string, workspace_id: string, session_id: string, turn_id?: string, kind: AttentionKind, status: AttentionStatus, title: string, description?: string, payload_json?: string, options: Array<AttentionOption>, blocked_downstream_count: number, resolution_summary?: string, created_at_ms: number, resolved_at_ms?: number, };
+
+export type AttentionListParams = { workspace_id?: string, session_id?: string, status?: AttentionStatus, limit?: number, };
+
+export type AttentionListResult = { items: Array<AttentionItem>, };
+
+export type AttentionResolveParams = { attention_id: string, decision: AttentionDecision, };
+
+export type AttentionResolveResult = { item: AttentionItem, };
+
+export type AttentionDismissParams = { attention_id: string, reason?: string, };
+
+export type AttentionDismissResult = { item: AttentionItem, };
+
+export type WorkflowNodeTone = "running" | "attention" | "lease_wait" | "done" | "error";
+
+export type CanvasPosition = { x: number, y: number, };
+
+export type CanvasViewport = { x: number, y: number, zoom: number, };
+
+export type WorkflowNode = { node_id: string, node_type: string, session_id?: string, title: string, subtitle?: string, tone: WorkflowNodeTone, session_status: SessionStatus, worktree_path?: string, active_attention_id?: string, pending_attention_count: number, position?: CanvasPosition, };
+
+export type WorkflowEdgeKind = "parent_child" | "stage_dependency";
+
+export type WorkflowEdge = { edge_id: string, workspace_id: string, source_node_id: string, target_node_id: string, kind: WorkflowEdgeKind, label?: string, created_at_ms: number, };
+
+export type CanvasLayout = { workspace_id: string, positions: Record<string, CanvasPosition>, viewport?: CanvasViewport, updated_at_ms: number, };
+
+export type CanvasGetGraphParams = { workspace_id: string, };
+
+export type CanvasGetGraphResult = { workspace_id: string, nodes: Array<WorkflowNode>, edges: Array<WorkflowEdge>, layout?: CanvasLayout, };
+
+export type CanvasSaveLayoutParams = { workspace_id: string, positions: Record<string, CanvasPosition>, viewport?: CanvasViewport, };
+
+export type CanvasSaveLayoutResult = { layout: CanvasLayout, };
+
 export type SessionStatus = "idle" | "running" | "error" | "stopped";
 
 export type TurnStopReason = "completed" | "cancelled" | "error";
@@ -77,7 +129,7 @@ export type SessionListParams = { workspace_id?: string, };
 
 export type SessionListResult = { sessions: Array<SessionSummary>, };
 
-export type SessionCreateParams = { workspace_id: string, driver_id: string, title?: string, working_dir?: string, worktree_path?: string, resume_external_id?: string, fork_session?: boolean, model_override?: string, };
+export type SessionCreateParams = { workspace_id: string, driver_id: string, title?: string, working_dir?: string, worktree_path?: string, resume_external_id?: string, fork_session?: boolean, model_override?: string, parent_session_id?: string, };
 
 export type SessionSendTurnParams = { session_id: string, prompt: string, };
 
@@ -91,7 +143,7 @@ export type SessionStopParams = { session_id: string, };
 
 export type SessionStopResult = { stopped: boolean, };
 
-export type NormalizedAgentEvent = { "kind": "external_session_bound", external_session_id: string, } | { "kind": "user_message", turn_id: string, content: string, } | { "kind": "turn_started", turn_id: string, } | { "kind": "text_delta", turn_id: string, delta: string, } | { "kind": "thought_delta", turn_id: string, delta: string, } | { "kind": "tool_call_requested", turn_id: string, call_id: string, tool_name: string, arguments_json: string, } | { "kind": "tool_call_output_delta", turn_id: string, call_id: string, delta: string, } | { "kind": "tool_call_completed", turn_id: string, call_id: string, is_error: boolean, summary?: string, } | { "kind": "attention_required", turn_id: string, attention_id: string, reason: string, } | { "kind": "lease_required", turn_id: string, target_id: string, os_user: string, scope: string, } | { "kind": "context_compacted", summary: string, } | { "kind": "subagent_linked", child_session_id: string, role?: string, } | { "kind": "usage_reported", turn_id?: string, input_tokens: number, output_tokens: number, } | { "kind": "turn_finished", turn_id: string, stop_reason: TurnStopReason, } | { "kind": "session_error", code: string, message: string, };
+export type NormalizedAgentEvent = { "kind": "external_session_bound", external_session_id: string, } | { "kind": "user_message", turn_id: string, content: string, } | { "kind": "turn_started", turn_id: string, } | { "kind": "text_delta", turn_id: string, delta: string, } | { "kind": "thought_delta", turn_id: string, delta: string, } | { "kind": "tool_call_requested", turn_id: string, call_id: string, tool_name: string, arguments_json: string, } | { "kind": "tool_call_output_delta", turn_id: string, call_id: string, delta: string, } | { "kind": "tool_call_completed", turn_id: string, call_id: string, is_error: boolean, summary?: string, } | { "kind": "attention_required", turn_id: string, attention_id: string, reason: string, attention_kind?: AttentionKind, title?: string, description?: string, payload_json?: string, options?: Array<AttentionOption>, } | { "kind": "lease_required", turn_id: string, target_id: string, os_user: string, scope: string, } | { "kind": "context_compacted", summary: string, } | { "kind": "subagent_linked", child_session_id: string, role?: string, } | { "kind": "usage_reported", turn_id?: string, input_tokens: number, output_tokens: number, } | { "kind": "turn_finished", turn_id: string, stop_reason: TurnStopReason, } | { "kind": "session_error", code: string, message: string, };
 
 export type PersistedSessionEvent = { seq_id: number, session_id: string, turn_id?: string, event: NormalizedAgentEvent, created_at_ms: number, };
 
@@ -125,7 +177,7 @@ export type PtyWsClientControl = { "type": "resize", cols: number, rows: number,
 
 export type PtyWsServerControl = { "type": "exited", exit_code?: number, };
 
-export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, };
+export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, };
 
 export type WsServerEnvelope = { seq_id: number, timestamp_ms: number, event: DaemonEvent, };
 
