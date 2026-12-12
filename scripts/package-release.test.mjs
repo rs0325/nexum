@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -363,13 +363,26 @@ describe("package-release", () => {
       }
       assert.equal(seen.size, expectedContents.size);
 
-      // 実展開コマンド (tar -xf) でも全ファイルが正常展開できることを確認する。
+      // 実展開コマンドでも全ファイルが正常展開できることを確認する。
+      // Windows は bsdtar (tar -xf)、Linux / macOS は GNU tar が .zip 非対応のため unzip (-oq -d) を使用する。
       const extractDir = path.join(tmp, "extracted");
       mkdirSync(extractDir, { recursive: true });
-      execFileSync("tar", ["-xf", zipPath, "-C", extractDir], { stdio: ["ignore", "pipe", "pipe"] });
+      if (process.platform === "win32") {
+        execFileSync("tar", ["-xf", zipPath, "-C", extractDir], { stdio: ["ignore", "pipe", "pipe"] });
+      } else {
+        execFileSync("unzip", ["-oq", zipPath, "-d", extractDir], { stdio: ["ignore", "pipe", "pipe"] });
+      }
       for (const [rel, expectedPayload] of expectedContents.entries()) {
         const extractedPath = path.join(extractDir, ...rel.split("/"));
         assert.deepEqual(readFileSync(extractedPath), expectedPayload);
+        if (process.platform !== "win32") {
+          const mode = statSync(extractedPath).mode;
+          if (rel.endsWith(".exe")) {
+            assert.notEqual(mode & 0o100, 0, `実行ビットが復元されること: ${rel}`);
+          } else {
+            assert.equal(mode & 0o111, 0, `通常ファイルに実行ビットが付与されないこと: ${rel}`);
+          }
+        }
       }
     } finally {
       rmSync(tmp, { recursive: true, force: true });

@@ -82,7 +82,7 @@ jobs:
       matrix:
         include:
           - slug: linux-x64
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             bundle_type: deb
           - slug: windows-x64
@@ -90,11 +90,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundle_type: nsis
           - slug: macos-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             bundle_type: app
           - slug: macos-x64
-            os: macos-14
+            os: macos-15
             target: x86_64-apple-darwin
             bundle_type: app
     steps:
