@@ -435,6 +435,16 @@ textarea:focus-visible {
   display: none;
 }
 
+.studio-button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--nx-accent) 45%, transparent);
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
+}
+
+.studio-button .count-badge {
+  background: var(--nx-status-running);
+}
+
 .view-switcher button {
   display: inline-flex;
   align-items: center;

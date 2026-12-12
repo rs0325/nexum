@@ -6,6 +6,7 @@ import { Sidebar } from "./components/Sidebar";
 import {
   CoreProvider,
   CoreStore,
+  selectActiveWorkflowRunCount,
   selectPendingAttentionCount,
   useCore,
   useCoreState,
@@ -21,6 +22,7 @@ import type { DockOpenRequest, DockPanelRef } from "./views/dockTypes";
 const WorkspaceDockView = lazy(() => import("./views/WorkspaceDockView"));
 const WorkflowCanvasView = lazy(() => import("./views/WorkflowCanvasView"));
 const TriageInboxView = lazy(() => import("./views/TriageInboxView"));
+const HarnessStudioView = lazy(() => import("./views/HarnessStudioView"));
 
 const VIEWS: ActiveView[] = ["dock", "canvas", "inbox"];
 const VIEW_KEYS: Record<string, ActiveView> = { Digit1: "dock", Digit2: "canvas", Digit3: "inbox" };
@@ -309,11 +311,34 @@ function ViewSwitcher() {
   );
 }
 
+/** Harness Studio の起動ボタン。実行中・ゲート待ちのワークフロー数を併記する。 */
+function StudioButton() {
+  const { t } = useTranslation();
+  const { store } = useCore();
+  const activeView = useCoreState((s) => s.activeView);
+  const runCount = useCoreState(selectActiveWorkflowRunCount);
+  return (
+    <button
+      type="button"
+      className="button studio-button"
+      aria-pressed={activeView === "studio"}
+      onClick={() => store.setActiveView("studio")}
+    >
+      {t("harness.studio")}
+      {runCount > 0 && (
+        <span className="count-badge" aria-label={t("harness.activeRuns", { count: runCount })}>
+          {runCount}
+        </span>
+      )}
+    </button>
+  );
+}
+
 /**
  * サイドバーと 3 ビューからなるワークベンチ。
  *
  * Dock はビュー切替中もアンマウントせず `hidden` で隠し、PTY バッファ・WebSocket・分割状態を保持する。
- * Canvas と Inbox は選択中だけ描画し、初回選択時に遅延チャンクを読み込む。
+ * Canvas・Inbox・Harness Studio は選択中だけ描画し、初回選択時に遅延チャンクを読み込む。
  */
 function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; sidebarOpen: boolean }) {
   const { t } = useTranslation();
@@ -379,6 +404,19 @@ function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; si
             <Suspense fallback={loading}>
               <TriageInboxView focusAttentionId={inboxFocus} />
             </Suspense>
+          </div>
+        )}
+        {activeView === "studio" && (
+          <div className="workbench-layer" data-view="studio">
+            {activeId ? (
+              <Suspense fallback={loading}>
+                <HarnessStudioView key={activeId} workspaceId={activeId} />
+              </Suspense>
+            ) : (
+              <div className="panel-placeholder">
+                <h2>{t("dock.noWorkspaceTitle")}</h2>
+              </div>
+            )}
           </div>
         )}
       </main>
@@ -476,6 +514,7 @@ export function App({ connection }: { connection: DaemonConnection }) {
             <span className="badge mono">v{brand.version}</span>
             {hydrated && <WorkspacePicker />}
             {hydrated && <ViewSwitcher />}
+            {hydrated && <StudioButton />}
           </div>
           <div className="topbar-actions">
             <StatusPill status={snapshot.status} sync={sync} />

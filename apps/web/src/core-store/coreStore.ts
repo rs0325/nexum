@@ -7,12 +7,22 @@ import type {
   CanvasViewport,
   DaemonEvent,
   DriverDescriptor,
+  HarnessDeleteParams,
+  HarnessInspectPromptParams,
+  HarnessInspectPromptResult,
+  HarnessSaveParams,
+  HarnessSaveResult,
+  HarnessSummary,
   NormalizedAgentEvent,
+  ProviderKeyStatus,
+  ProviderPresetDescriptor,
   PtyCreateParams,
   PtyInfo,
   SessionCreateParams,
   SessionSearchHit,
   SessionSummary,
+  WorkflowRunDetail,
+  WorkflowRunParams,
   WorkspaceCreateParams,
   WorkspaceRecord,
   WorktreeCreateParams,
@@ -30,8 +40,8 @@ import { applyAgentEvent, emptyTimeline, type SessionTimeline } from "./timeline
  */
 export type SyncStatus = "offline" | "hydrating" | "replaying" | "live" | "error";
 
-/** トップバーで即時切替する 3 ビュー。 */
-export type ActiveView = "dock" | "canvas" | "inbox";
+/** トップバーで即時切替する 3 ビューと、ヘッダーの起動ボタンから開く Harness Studio。 */
+export type ActiveView = "dock" | "canvas" | "inbox" | "studio";
 
 export interface PtyView {
   info: PtyInfo;
@@ -59,6 +69,15 @@ export interface CoreState {
   canvasGraphs: Record<string, CanvasGetGraphResult>;
   /** セッションごとの未送信プロンプト。ビュー切替やパネル再配置でも入力を失わない。 */
   sessionDrafts: Record<string, string>;
+  /** `harness.list` を取得したワークスペースだけを保持する。 */
+  harnessesByWorkspace: Record<string, HarnessSummary[]>;
+  providerPresets: ProviderPresetDescriptor[];
+  providerKeyStatuses: ProviderKeyStatus[];
+  /** OS キーリングが利用可能か。`secret.list_provider_keys` の取得前は `false`。 */
+  providerKeyBackendAvailable: boolean;
+  providerKeyBackendReason?: string;
+  /** `workflow.list` の取得結果と以降の `workflow_run_updated`。作成の新しい順。 */
+  workflowRunsByWorkspace: Record<string, WorkflowRunDetail[]>;
   /** 再接続時に `last_seq_id` として渡す、取りこぼしがないと確定した `seq_id`。 */
   lastConfirmedSeqId: number;
   /** 適用済みの最大 `seq_id`。これ以下の状態変更封筒は重複として無視する。 */
@@ -89,6 +108,11 @@ function initialState(): CoreState {
     attentionItems: {},
     canvasGraphs: {},
     sessionDrafts: {},
+    harnessesByWorkspace: {},
+    providerPresets: [],
+    providerKeyStatuses: [],
+    providerKeyBackendAvailable: false,
+    workflowRunsByWorkspace: {},
     lastConfirmedSeqId: 0,
     highestSeenSeqId: 0,
     isReplaying: false,
@@ -161,6 +185,51 @@ export function selectPendingAttentionCount(state: CoreState): number {
   return Object.values(state.attentionItems).filter((item) => item.status === "pending").length;
 }
 
+const ACTIVE_WORKFLOW_STATUSES = new Set<WorkflowRunDetail["status"]>(["running", "waiting_gate"]);
+
+/** 取得済みワークスペース全体で実行中・ゲート待ちのワークフロー数。 */
+export function selectActiveWorkflowRunCount(state: CoreState): number {
+  return Object.values(state.workflowRunsByWorkspace)
+    .flat()
+    .filter((run) => ACTIVE_WORKFLOW_STATUSES.has(run.status)).length;
+}
+
+function upsertHarness(state: CoreState, workspaceId: string, summary: HarnessSummary): CoreState {
+  const list = state.harnessesByWorkspace[workspaceId];
+  if (!list) return state;
+  const index = list.findIndex((h) => h.name === summary.name);
+  const next = index < 0 ? [...list, summary] : list.map((h, i) => (i === index ? summary : h));
+  return { ...state, harnessesByWorkspace: { ...state.harnessesByWorkspace, [workspaceId]: next } };
+}
+
+function upsertProviderKey(state: CoreState, status: ProviderKeyStatus): CoreState {
+  const exists = state.providerKeyStatuses.some((s) => s.provider_id === status.provider_id);
+  return {
+    ...state,
+    providerKeyStatuses: exists
+      ? state.providerKeyStatuses.map((s) => (s.provider_id === status.provider_id ? status : s))
+      : [...state.providerKeyStatuses, status],
+  };
+}
+
+function byCreatedDesc(a: WorkflowRunDetail, b: WorkflowRunDetail): number {
+  return b.created_at_ms - a.created_at_ms;
+}
+
+/** 同じ実行は `updated_at_ms` の新しい方を残す。一覧取得中に届いたイベントを古い一覧で戻さないため。 */
+function mergeWorkflowRuns(state: CoreState, workspaceId: string, runs: WorkflowRunDetail[]): CoreState {
+  if (!state.workspaces[workspaceId]) return state;
+  const merged = new Map((state.workflowRunsByWorkspace[workspaceId] ?? []).map((run) => [run.workflow_run_id, run]));
+  for (const run of runs) {
+    const current = merged.get(run.workflow_run_id);
+    if (!current || current.updated_at_ms <= run.updated_at_ms) merged.set(run.workflow_run_id, run);
+  }
+  return {
+    ...state,
+    workflowRunsByWorkspace: { ...state.workflowRunsByWorkspace, [workspaceId]: [...merged.values()].sort(byCreatedDesc) },
+  };
+}
+
 function isFinitePosition(position: CanvasPosition): boolean {
   return Number.isFinite(position.x) && Number.isFinite(position.y);
 }
@@ -191,6 +260,10 @@ export class CoreStore implements SyncHandler {
   private readonly loadTokens = new Map<string, object>();
   /** ワークスペースごとの最新の `canvas.save_layout` 要求。先行保存の遅延応答で後続保存を上書きしない。 */
   private readonly layoutSaveTokens = new Map<string, object>();
+  /** ワークスペースごとの最新の `harness.list` 要求。先行要求の遅延応答で一覧を巻き戻さない。 */
+  private readonly harnessListTokens = new Map<string, object>();
+  /** リプレイ中にワークスペース定義が消え、完了後に一覧を取り直すワークスペース。 */
+  private readonly staleHarnessWorkspaces = new Set<string>();
 
   constructor(private readonly rpc: RpcCaller) {}
 
@@ -238,6 +311,8 @@ export class CoreStore implements SyncHandler {
       ),
       canvasGraphs: omit(state.canvasGraphs, workspaceId),
       sessionDrafts: omitKeys(state.sessionDrafts, sessionIds),
+      harnessesByWorkspace: omit(state.harnessesByWorkspace, workspaceId),
+      workflowRunsByWorkspace: omit(state.workflowRunsByWorkspace, workspaceId),
       activeWorkspaceId: state.activeWorkspaceId === workspaceId ? (workspaceOrder[0] ?? null) : state.activeWorkspaceId,
     };
   }
@@ -264,6 +339,8 @@ export class CoreStore implements SyncHandler {
           isReplaying: false,
           connectionStatus: "live",
         });
+        for (const workspaceId of this.staleHarnessWorkspaces) void this.loadHarnesses(workspaceId).catch(() => {});
+        this.staleHarnessWorkspaces.clear();
         return;
       default:
         if (this.hydrationBuffer) this.hydrationBuffer.push(envelope);
@@ -299,6 +376,8 @@ export class CoreStore implements SyncHandler {
     this.hydrationBuffer = [];
     this.loadTokens.clear();
     this.pendingAgentEvents.clear();
+    this.harnessListTokens.clear();
+    this.staleHarnessWorkspaces.clear();
     const openSessionIds = Object.keys(this.state.sessionTurns);
     this.patch({
       connectionStatus: "hydrating",
@@ -309,6 +388,12 @@ export class CoreStore implements SyncHandler {
       searchQuery: "",
       searchResults: [],
       canvasGraphs: {},
+      harnessesByWorkspace: {},
+      providerPresets: [],
+      providerKeyStatuses: [],
+      providerKeyBackendAvailable: false,
+      providerKeyBackendReason: undefined,
+      workflowRunsByWorkspace: {},
     });
     try {
       const [workspaceList, driverList, sessionList, ptyList, attentionList] = await Promise.all([
@@ -353,7 +438,10 @@ export class CoreStore implements SyncHandler {
         if (sessions[sessionId]) void this.loadSessionEvents(sessionId);
       }
       const activeId = this.state.activeWorkspaceId;
-      if (activeId) void this.refreshWorktrees(activeId).catch(() => {});
+      if (activeId) {
+        void this.refreshWorktrees(activeId).catch(() => {});
+        void this.refreshWorkflowRuns(activeId).catch(() => {});
+      }
     } catch (err) {
       if (generation !== this.syncGeneration) return;
       // 取得できなかった状態の上に差分を積むと不整合になるため、受信済み封筒は破棄して再接続を待つ。
@@ -370,12 +458,22 @@ export class CoreStore implements SyncHandler {
 
   private applyStateEnvelope(envelope: WsServerEnvelope): void {
     if (envelope.seq_id <= this.state.highestSeenSeqId) return;
-    const next = this.reduce(this.state, envelope.seq_id, envelope.event);
+    const { event } = envelope;
+    const before = this.state;
+    const next = this.reduce(before, envelope.seq_id, event);
     this.set({
       ...next,
       highestSeenSeqId: envelope.seq_id,
       lastConfirmedSeqId: next.isReplaying ? next.lastConfirmedSeqId : envelope.seq_id,
     });
+    // ワークスペース定義が消えると同名の組み込み定義が再び有効になるが、イベントには含まれないため取り直す。
+    if (
+      event.type === "harness_deleted" &&
+      next.harnessesByWorkspace[event.workspace_id]?.length !== before.harnessesByWorkspace[event.workspace_id]?.length
+    ) {
+      if (next.isReplaying) this.staleHarnessWorkspaces.add(event.workspace_id);
+      else void this.loadHarnesses(event.workspace_id).catch(() => {});
+    }
   }
 
   private reduce(state: CoreState, seqId: number, event: DaemonEvent): CoreState {
@@ -393,6 +491,23 @@ export class CoreStore implements SyncHandler {
         return applyCanvasLayout(state, event.layout);
       case "pty_updated":
         return upsertPty(state, event.pty);
+      case "harness_updated":
+        return upsertHarness(state, event.workspace_id, event.summary);
+      case "harness_deleted": {
+        const list = state.harnessesByWorkspace[event.workspace_id];
+        if (!list) return state;
+        return {
+          ...state,
+          harnessesByWorkspace: {
+            ...state.harnessesByWorkspace,
+            [event.workspace_id]: list.filter((h) => !(h.name === event.name && h.scope === "workspace")),
+          },
+        };
+      }
+      case "provider_key_updated":
+        return upsertProviderKey(state, event.status);
+      case "workflow_run_updated":
+        return mergeWorkflowRuns(state, event.run.workspace_id, [event.run]);
       case "pty_exited": {
         const pty = state.ptys[event.pty_id];
         if (!pty) return state;
@@ -491,6 +606,7 @@ export class CoreStore implements SyncHandler {
     if (!this.state.workspaces[workspaceId]) return;
     this.patch({ activeWorkspaceId: workspaceId });
     void this.refreshWorktrees(workspaceId).catch(() => {});
+    void this.refreshWorkflowRuns(workspaceId).catch(() => {});
   }
 
   async createWorkspace(params: WorkspaceCreateParams): Promise<WorkspaceRecord> {
@@ -637,5 +753,78 @@ export class CoreStore implements SyncHandler {
 
   async killPty(ptyId: string): Promise<void> {
     await this.rpc("pty.kill", { pty_id: ptyId });
+  }
+
+  // --- ハーネス・プロバイダキー・ワークフロー --------------------------------------
+
+  async loadHarnesses(workspaceId: string): Promise<void> {
+    const token = {};
+    const generation = this.syncGeneration;
+    this.harnessListTokens.set(workspaceId, token);
+    const { harnesses, providers } = await this.rpc("harness.list", { workspace_id: workspaceId });
+    if (this.harnessListTokens.get(workspaceId) !== token || generation !== this.syncGeneration) return;
+    this.harnessListTokens.delete(workspaceId);
+    if (!this.state.workspaces[workspaceId]) return;
+    this.patch({
+      harnessesByWorkspace: { ...this.state.harnessesByWorkspace, [workspaceId]: harnesses },
+      providerPresets: providers,
+    });
+  }
+
+  loadHarness(workspaceId: string, name: string) {
+    return this.rpc("harness.get", { workspace_id: workspaceId, name });
+  }
+
+  /** `validate_only` の検証結果はストアへ反映しない。 */
+  async saveHarness(params: HarnessSaveParams): Promise<HarnessSaveResult> {
+    const result = await this.rpc("harness.save", params);
+    if (!params.validate_only) this.set(upsertHarness(this.state, params.workspace_id, result.summary));
+    return result;
+  }
+
+  /** ワークスペース上書きを消すと同名の組み込み定義が再び有効になるため、一覧を取り直す。 */
+  async deleteHarness(params: HarnessDeleteParams): Promise<void> {
+    await this.rpc("harness.delete", params);
+    await this.loadHarnesses(params.workspace_id);
+  }
+
+  inspectPrompt(params: HarnessInspectPromptParams): Promise<HarnessInspectPromptResult> {
+    return this.rpc("harness.inspect_prompt", params);
+  }
+
+  async loadProviderKeys(): Promise<void> {
+    const { providers, backend_available, backend_reason } = await this.rpc("secret.list_provider_keys", {});
+    this.patch({
+      providerKeyStatuses: providers,
+      providerKeyBackendAvailable: backend_available,
+      providerKeyBackendReason: backend_reason,
+    });
+  }
+
+  /** キーはストアに保持せず、そのままデーモンへ渡す。 */
+  async setProviderKey(providerId: string, apiKey: string): Promise<void> {
+    const { status } = await this.rpc("secret.set_provider_key", { provider_id: providerId, api_key: apiKey });
+    this.set(upsertProviderKey(this.state, status));
+  }
+
+  async deleteProviderKey(providerId: string): Promise<void> {
+    const { status } = await this.rpc("secret.delete_provider_key", { provider_id: providerId });
+    this.set(upsertProviderKey(this.state, status));
+  }
+
+  async refreshWorkflowRuns(workspaceId: string): Promise<void> {
+    const { runs } = await this.rpc("workflow.list", { workspace_id: workspaceId, limit: 50 });
+    this.set(mergeWorkflowRuns(this.state, workspaceId, runs));
+  }
+
+  async runWorkflow(params: WorkflowRunParams): Promise<WorkflowRunDetail> {
+    const { run } = await this.rpc("workflow.run", params);
+    this.set(mergeWorkflowRuns(this.state, run.workspace_id, [run]));
+    return run;
+  }
+
+  async cancelWorkflow(workflowRunId: string): Promise<void> {
+    const { run } = await this.rpc("workflow.cancel", { workflow_run_id: workflowRunId });
+    this.set(mergeWorkflowRuns(this.state, run.workspace_id, [run]));
   }
 }
