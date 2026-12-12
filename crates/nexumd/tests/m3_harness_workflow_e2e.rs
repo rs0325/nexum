@@ -532,9 +532,13 @@ compactor = { provider_id = "openai", model_id = "gpt-4.1-mini" }
     assert!(inspect_res.total_estimated_tokens > 0);
     assert_eq!(inspect_res.resolved_model.model_id, "gpt-4.1");
 
-    // ワークスペースに .nexum/harnesses/compact_test.toml を保存したため、
-    // テスト対象はスクラッチ退避によるワークスペース汚染ゼロであることを検証するため .nexum/ を .gitignore に追加してコミット
-    fs::write(ws_dir.join(".gitignore"), ".nexum/\n").expect("write .gitignore");
+    // ワークスペースにブランド設定ディレクトリ配下の compact_test.toml を保存したため、
+    // テスト対象はスクラッチ退避によるワークスペース汚染ゼロであることを検証するため .gitignore に追加してコミット
+    let brand_dir_ignore = format!(
+        ".{}/\n",
+        nexum_core::brand::BrandConfig::load().data_dir_name
+    );
+    fs::write(ws_dir.join(".gitignore"), brand_dir_ignore).expect("write .gitignore");
     assert!(
         Command::new("git")
             .args(["add", ".gitignore"])
@@ -545,7 +549,7 @@ compactor = { provider_id = "openai", model_id = "gpt-4.1-mini" }
     );
     assert!(
         Command::new("git")
-            .args(["commit", "-m", "ignore .nexum"])
+            .args(["commit", "-m", "ignore brand config dir"])
             .current_dir(&ws_dir)
             .status()
             .expect("git commit")

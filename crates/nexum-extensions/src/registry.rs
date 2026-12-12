@@ -20,15 +20,3 @@ pub fn extra_cloud_connectors() -> Vec<CloudPresetDescriptor> {
 pub fn extra_importers() -> Vec<Arc<dyn SessionImporter>> {
     Vec::new()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn 既定の拡張登録フックは空を返す() {
-        assert!(extra_drivers().is_empty());
-        assert!(extra_cloud_connectors().is_empty());
-        assert!(extra_importers().is_empty());
-    }
-}

@@ -9,13 +9,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub use nexum_contracts::{
-    AuthLayer, DriverAvailability, DriverCapabilities, DriverTurnInput, ErrorCode, ExecutionTarget,
-    NormalizedAgentEvent,
+    AttentionDecision, AuthLayer, DriverAvailability, DriverCapabilities, DriverTurnInput,
+    ErrorCode, ExecutionTarget, NormalizedAgentEvent,
 };
-use tokio::sync::mpsc;
+pub use tokio::sync::mpsc;
 
 /// オブジェクト安全な `Send` 非同期戻り値型。
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// ライブセッションからデーモンへ正規化イベントを送出するチャネル送信端。
+pub type DriverEventSender = mpsc::Sender<NormalizedAgentEvent>;
 
 /// セッション開始仕様。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +129,7 @@ pub trait AgentDriver: Send + Sync {
     fn start_session<'a>(
         &'a self,
         spec: SessionStartSpec,
-        event_tx: mpsc::Sender<NormalizedAgentEvent>,
+        event_tx: DriverEventSender,
     ) -> BoxFuture<'a, Result<Arc<dyn LiveSession>, DriverError>>;
 }
 

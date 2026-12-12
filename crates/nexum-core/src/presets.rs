@@ -101,10 +101,92 @@ pub fn builtin_compaction_prompt() -> &'static str {
 mod tests {
     use std::collections::HashSet;
 
+    use crate::brand::BrandConfig;
+
     use super::*;
 
+    const UPSTREAM_BUNDLE_ID: &str = "dev.nexum.desktop";
+
+    fn is_upstream_brand() -> bool {
+        BrandConfig::load().bundle_identifier == UPSTREAM_BUNDLE_ID
+    }
+
+    // --- 全フォーク共通の構造不変条件テスト ---
+
     #[test]
-    fn 組み込み外部エージェントプリセットが全5件読み込める() {
+    fn 組み込み外部エージェントプリセットの構造不変条件を満たす() {
+        let presets = load_builtin_external_agents();
+        assert!(!presets.is_empty());
+
+        let mut seen = HashSet::new();
+        for preset in &presets {
+            assert!(!preset.id.trim().is_empty());
+            assert!(
+                seen.insert(preset.id.as_str()),
+                "duplicate external agent preset id: {}",
+                preset.id
+            );
+            assert!(!preset.display_name.trim().is_empty());
+            assert_eq!(preset.auth_layer, AuthLayer::PlanCli);
+            assert!(!preset.command.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn 組み込みプロバイダプリセットの構造不変条件を満たす() {
+        let providers = load_builtin_providers();
+        assert!(!providers.is_empty());
+
+        let mut seen = HashSet::new();
+        for provider in &providers {
+            assert!(!provider.provider_id.trim().is_empty());
+            assert!(
+                seen.insert(provider.provider_id.as_str()),
+                "duplicate provider_id: {}",
+                provider.provider_id
+            );
+            assert!(!provider.display_name.trim().is_empty());
+            assert!(!provider.models.is_empty());
+            for model in &provider.models {
+                assert!(!model.model_id.trim().is_empty());
+                assert!(!model.display_name.trim().is_empty());
+                assert!(model.context_window_tokens > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn 組み込み標準ハーネスと標準プロンプトの構造不変条件を満たす() {
+        let harness = load_builtin_default_harness();
+        assert!(harness.schema_version >= 1);
+        assert!(!harness.name.trim().is_empty());
+        assert!(!harness.display_name.trim().is_empty());
+        assert!(!harness.tools.builtin.is_empty());
+        assert!(!harness.policy.rules.is_empty());
+        assert!(!harness.models.primary.provider_id.trim().is_empty());
+        assert!(!harness.models.primary.model_id.trim().is_empty());
+
+        assert!(!builtin_base_prompt().trim().is_empty());
+        assert!(!builtin_compaction_prompt().trim().is_empty());
+    }
+
+    #[test]
+    fn 組み込み標準ハーネスtomlのラウンドトリップが一致する() {
+        let original = parse_harness_toml(builtin_default_harness_toml())
+            .expect("parse builtin default harness toml");
+        let serialized = toml::to_string_pretty(&original).expect("serialize harness to toml");
+        let reparsed = parse_harness_toml(&serialized).expect("reparse serialized harness toml");
+        assert_eq!(reparsed, original);
+    }
+
+    // --- 上流標準カタログ厳密一致テスト（フォーク差し替え時はスキップ） ---
+
+    #[test]
+    fn 上流標準外部エージェントプリセット5件が仕様通り読み込める() {
+        if !is_upstream_brand() {
+            return;
+        }
+
         let presets = load_builtin_external_agents();
         assert_eq!(presets.len(), 5);
 
@@ -120,11 +202,6 @@ mod tests {
             ]
         );
 
-        for preset in &presets {
-            assert_eq!(preset.auth_layer, AuthLayer::PlanCli);
-            assert!(!preset.command.is_empty());
-        }
-
         let codex = presets.iter().find(|p| p.id == "acp:codex").unwrap();
         assert_eq!(codex.protocol, DriverProtocol::Acp);
         assert_eq!(codex.command, "codex-acp");
@@ -138,10 +215,15 @@ mod tests {
     }
 
     #[test]
-    fn 組み込みプロバイダプリセットが全8件一意かつ必須フィールドを満たす() {
+    fn 上流標準プロバイダプリセット8件が仕様通り読み込める() {
+        if !is_upstream_brand() {
+            return;
+        }
+
         let providers = load_builtin_providers();
         assert_eq!(providers.len(), 8);
 
+        let seen: HashSet<&str> = providers.iter().map(|p| p.provider_id.as_str()).collect();
         let expected = [
             "openai",
             "anthropic",
@@ -152,52 +234,26 @@ mod tests {
             "vertex",
             "openai-compatible",
         ];
-        let mut seen = HashSet::new();
-        for provider in &providers {
-            assert!(
-                seen.insert(provider.provider_id.as_str()),
-                "duplicate provider_id: {}",
-                provider.provider_id
-            );
-            assert!(!provider.display_name.is_empty());
-            assert!(!provider.models.is_empty());
-            for model in &provider.models {
-                assert!(!model.model_id.is_empty());
-                assert!(!model.display_name.is_empty());
-                assert!(model.context_window_tokens > 0);
-            }
-        }
         for id in expected {
             assert!(seen.contains(id), "missing expected provider: {id}");
         }
     }
 
     #[test]
-    fn 組み込み標準ハーネスと標準プロンプトが正常に読み込める() {
+    fn 上流標準ハーネスカタログが仕様通り読み込める() {
+        if !is_upstream_brand() {
+            return;
+        }
+
         let harness = load_builtin_default_harness();
         assert_eq!(harness.schema_version, 1);
         assert_eq!(harness.name, "default");
-        assert!(!harness.display_name.is_empty());
         assert!(harness.prompt.autoload_agents_md);
         assert!(harness.prompt.roles.contains_key("architect"));
         assert!(harness.prompt.roles.contains_key("implementer"));
-        assert!(!harness.tools.builtin.is_empty());
-        assert!(!harness.policy.rules.is_empty());
         assert_eq!(harness.models.primary.provider_id, "openai");
         let wf = harness.workflow.expect("default harness includes workflow");
         assert_eq!(wf.id, "standard_pipeline");
         assert_eq!(wf.stages.len(), 5);
-
-        assert!(!builtin_base_prompt().trim().is_empty());
-        assert!(!builtin_compaction_prompt().trim().is_empty());
-    }
-
-    #[test]
-    fn 組み込み標準ハーネスtomlのラウンドトリップが一致する() {
-        let original = parse_harness_toml(builtin_default_harness_toml())
-            .expect("parse builtin default harness toml");
-        let serialized = toml::to_string_pretty(&original).expect("serialize harness to toml");
-        let reparsed = parse_harness_toml(&serialized).expect("reparse serialized harness toml");
-        assert_eq!(reparsed, original);
     }
 }

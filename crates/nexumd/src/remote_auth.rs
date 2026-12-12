@@ -310,7 +310,7 @@ pub struct RemoteAuthConfig {
 impl Default for RemoteAuthConfig {
     fn default() -> Self {
         Self {
-            rp_name: "Nexum".to_owned(),
+            rp_name: nexum_core::brand::BrandConfig::load().app_name,
             pairing_ttl_ms: PAIRING_TOKEN_TTL_MS,
             registration_ticket_ttl_ms: REGISTRATION_TICKET_TTL_MS,
             challenge_ttl_ms: WEBAUTHN_CHALLENGE_TTL_MS,

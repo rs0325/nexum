@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,8 +10,8 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
 const checkScript = path.join(scriptDir, "check-simver.mjs");
 
-function runChecker(rootDir) {
-  return spawnSync(process.execPath, [checkScript, "--root", rootDir], {
+function runChecker(rootDir, extraArgs = []) {
+  return spawnSync(process.execPath, [checkScript, "--root", rootDir, ...extraArgs], {
     encoding: "utf8",
   });
 }
@@ -312,6 +312,408 @@ test("単一引用符 '0.1.0' と不一致 '0.2.0'（target 依存含む）を�
     assert.match(ngRes.stderr, /crates\/desktop\/Cargo\.toml \[package\]/);
     assert.match(ngRes.stderr, /crates\/desktop\/Cargo\.toml \[target\.'cfg\(unix\)'\.dependencies\]\.core/);
     assert.match(ngRes.stderr, /0\.2\.0/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("孤立クレートディレクトリと存在しない workspace.members 定義を双方検出する", () => {
+  const dir = createValidFixture();
+  try {
+    writeFile(
+      dir,
+      "crates/orphan/Cargo.toml",
+      [
+        "[package]",
+        'name = "orphan"',
+        "version.workspace = true",
+        "",
+      ].join("\n"),
+    );
+    const orphanRes = runChecker(dir);
+    assert.notEqual(orphanRes.status, 0);
+    assert.match(orphanRes.stderr, /crates\/orphan/);
+    assert.match(orphanRes.stderr, /孤立クレート/);
+
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        "members = [",
+        '    "crates/core",',
+        '    "crates/desktop",',
+        '    "crates/orphan",',
+        '    "crates/missing",',
+        "]",
+        "",
+        "[workspace.package]",
+        'version = "0.2.0"',
+        "",
+      ].join("\n"),
+    );
+    const missingRes = runChecker(dir);
+    assert.notEqual(missingRes.status, 0);
+    assert.match(missingRes.stderr, /crates\/missing/);
+    assert.match(missingRes.stderr, /Cargo\.toml 未存在/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("複数行インライン TOML テーブルのローカル path 依存一致・不一致を判定する", () => {
+  const dir = createValidFixture();
+  try {
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        'members = ["crates/core", "crates/desktop"]',
+        "",
+        "[workspace.package]",
+        'version = "0.2.0"',
+        "",
+        "[workspace.dependencies]",
+        "core = {",
+        '    path = "crates/core",',
+        '    version = "0.2.0",',
+        '    features = ["extra"],',
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const okRes = runChecker(dir);
+    assert.equal(okRes.status, 0, `stderr: ${okRes.stderr}\nstdout: ${okRes.stdout}`);
+
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        'members = ["crates/core", "crates/desktop"]',
+        "",
+        "[workspace.package]",
+        'version = "0.2.0"',
+        "",
+        "[workspace.dependencies]",
+        "core = {",
+        '    path = "crates/core",',
+        '    version = "0.1.0",',
+        '    features = ["extra"],',
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const ngRes = runChecker(dir);
+    assert.notEqual(ngRes.status, 0);
+    assert.match(ngRes.stderr, /Cargo\.toml \[workspace\.dependencies\]\.core/);
+    assert.match(ngRes.stderr, /0\.1\.0/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Cargo.lock のローカルメンバー版数一致を検証し外部クレートは誤検知しない", () => {
+  const dir = createValidFixture();
+  try {
+    writeFile(
+      dir,
+      "Cargo.lock",
+      [
+        "version = 4",
+        "",
+        "[[package]]",
+        'name = "core"',
+        'version = "0.2.0"',
+        "",
+        "[[package]]",
+        'name = "desktop"',
+        'version = "0.2.0"',
+        "",
+        "[[package]]",
+        'name = "serde"',
+        'version = "1.0.219"',
+        'source = "registry+https://github.com/rust-lang/crates.io-index"',
+        "",
+      ].join("\n"),
+    );
+    const okRes = runChecker(dir);
+    assert.equal(okRes.status, 0, `stderr: ${okRes.stderr}\nstdout: ${okRes.stdout}`);
+
+    writeFile(
+      dir,
+      "Cargo.lock",
+      [
+        "version = 4",
+        "",
+        "[[package]]",
+        'name = "core"',
+        'version = "0.1.0"',
+        "",
+        "[[package]]",
+        'name = "serde"',
+        'version = "1.0.219"',
+        'source = "registry+https://github.com/rust-lang/crates.io-index"',
+        "",
+      ].join("\n"),
+    );
+    const ngRes = runChecker(dir);
+    assert.notEqual(ngRes.status, 0);
+    assert.match(ngRes.stderr, /Cargo\.lock \[\[package\]\] \(core\)/);
+    assert.match(ngRes.stderr, /0\.1\.0/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--expect-tag が SimVer タグ一致時に通過し、3 桁タグ・版数不一致・値欠落を拒否する", () => {
+  const repoVersion = readFileSync(path.join(repoRoot, "VERSION"), "utf8").trim();
+  const expectedTag = `v${repoVersion}`;
+  const mismatchTag = repoVersion === "0.1" ? "v0.2" : "v0.1";
+
+  const repoOk = runChecker(repoRoot, ["--expect-tag", expectedTag]);
+  assert.equal(repoOk.status, 0, `stderr: ${repoOk.stderr}\nstdout: ${repoOk.stdout}`);
+  assert.ok(repoOk.stdout.includes(`tag=${expectedTag}`), `stdout: ${repoOk.stdout}`);
+
+  const repoThreeDigit = runChecker(repoRoot, ["--expect-tag", `${expectedTag}.0`]);
+  assert.notEqual(repoThreeDigit.status, 0);
+  assert.match(repoThreeDigit.stderr, /--expect-tag/);
+
+  const repoMismatch = runChecker(repoRoot, ["--expect-tag", mismatchTag]);
+  assert.notEqual(repoMismatch.status, 0);
+  assert.match(repoMismatch.stderr, /--expect-tag/);
+
+  const repoNoPrefix = runChecker(repoRoot, ["--expect-tag", repoVersion]);
+  assert.notEqual(repoNoPrefix.status, 0);
+  assert.match(repoNoPrefix.stderr, /--expect-tag/);
+
+  const missingArg = runChecker(repoRoot, ["--expect-tag"]);
+  assert.notEqual(missingArg.status, 0);
+  assert.match(missingArg.stderr, /--expect-tag/);
+
+  const emptyEquals = runChecker(repoRoot, ["--expect-tag="]);
+  assert.notEqual(emptyEquals.status, 0);
+  assert.match(emptyEquals.stderr, /--expect-tag/);
+});
+
+test("crates/ 外の workspace.members (tools/helper) の版数不一致を検出する", () => {
+  const dir = createValidFixture();
+  try {
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        'members = ["crates/core", "crates/desktop", "tools/helper"]',
+        "",
+        "[workspace.package]",
+        'version = "0.2.0"',
+        "",
+      ].join("\n"),
+    );
+    writeFile(
+      dir,
+      "tools/helper/Cargo.toml",
+      [
+        "[package]",
+        'name = "helper"',
+        'version = "0.9.0"',
+        "",
+      ].join("\n"),
+    );
+    const ngRes = runChecker(dir);
+    assert.notEqual(ngRes.status, 0);
+    assert.match(ngRes.stderr, /tools\/helper\/Cargo\.toml \[package\]/);
+    assert.match(ngRes.stderr, /0\.9\.0/);
+
+    writeFile(
+      dir,
+      "tools/helper/Cargo.toml",
+      [
+        "[package]",
+        'name = "helper"',
+        "version.workspace = true",
+        "",
+      ].join("\n"),
+    );
+    const okRes = runChecker(dir);
+    assert.equal(okRes.status, 0, `stderr: ${okRes.stderr}\nstdout: ${okRes.stdout}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("[workspace].members の '*' glob 展開と未対応 glob エラーを正しく処理する", () => {
+  const dir = createValidFixture();
+  try {
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        'members = ["crates/*"]',
+        "",
+        "[workspace.package]",
+        'version = "0.2.0"',
+        "",
+      ].join("\n"),
+    );
+    const okRes = runChecker(dir);
+    assert.equal(okRes.status, 0, `stderr: ${okRes.stderr}\nstdout: ${okRes.stdout}`);
+
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        'members = ["crates/*", "tools/*"]',
+        "",
+        "[workspace.package]",
+        'version = "0.2.0"',
+        "",
+      ].join("\n"),
+    );
+    writeFile(
+      dir,
+      "tools/cli/Cargo.toml",
+      [
+        "[package]",
+        'name = "tool-cli"',
+        'version = "0.1.0"',
+        "",
+      ].join("\n"),
+    );
+    const ngGlobMember = runChecker(dir);
+    assert.notEqual(ngGlobMember.status, 0);
+    assert.match(ngGlobMember.stderr, /tools\/cli\/Cargo\.toml \[package\]/);
+
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        'members = ["crates/**"]',
+        "",
+        "[workspace.package]",
+        'version = "0.2.0"',
+        "",
+      ].join("\n"),
+    );
+    const unsupportedGlob = runChecker(dir);
+    assert.notEqual(unsupportedGlob.status, 0);
+    assert.match(unsupportedGlob.stderr, /未対応の glob/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("文字列内 { } # とコメント混在の複数行インラインテーブルおよび配列内ブラケット行を誤解釈しない", () => {
+  const dir = createValidFixture();
+  try {
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        'members = ["crates/core", "crates/desktop"]',
+        "",
+        "[workspace.package]",
+        'version = "0.2.0"',
+        "",
+        "[workspace.dependencies]",
+        "core = { # inline table start",
+        '    path = "crates/core", # comment with } and [section]',
+        '    package = "core-{v1}#tag",',
+        "    features = [",
+        '        "alpha",',
+        "    ],",
+        '    version = "0.2.0", # trailing comment',
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFile(
+      dir,
+      "crates/desktop/Cargo.toml",
+      [
+        "[package]",
+        'name = "desktop"',
+        "keywords = [",
+        '["not-a-section"]',
+        "]",
+        'version = "0.2.0"',
+        "",
+      ].join("\n"),
+    );
+    const okRes = runChecker(dir);
+    assert.equal(okRes.status, 0, `stderr: ${okRes.stderr}\nstdout: ${okRes.stdout}`);
+
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        'members = ["crates/core", "crates/desktop"]',
+        "",
+        "[workspace.package]",
+        'version = "0.2.0"',
+        "",
+        "[workspace.dependencies]",
+        "core = { # inline table start",
+        '    path = "crates/core", # comment with } and [section]',
+        '    package = "core-{v1}#tag",',
+        '    version = "0.1.0", # mismatch',
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const ngRes = runChecker(dir);
+    assert.notEqual(ngRes.status, 0);
+    assert.match(ngRes.stderr, /Cargo\.toml \[workspace\.dependencies\]\.core/);
+    assert.match(ngRes.stderr, /0\.1\.0/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Cargo.lock の name 欠落を拒否し非ワークスペースローカルパッケージを誤検知しない", () => {
+  const dir = createValidFixture();
+  try {
+    writeFile(
+      dir,
+      "Cargo.lock",
+      [
+        "version = 4",
+        "",
+        "[[package]]",
+        'name = "core"',
+        'version = "0.2.0"',
+        "",
+        "[[package]]",
+        'name = "non-workspace-local"',
+        'version = "9.9.9"',
+        "",
+      ].join("\n"),
+    );
+    const okRes = runChecker(dir);
+    assert.equal(okRes.status, 0, `stderr: ${okRes.stderr}\nstdout: ${okRes.stdout}`);
+
+    writeFile(
+      dir,
+      "Cargo.lock",
+      [
+        "version = 4",
+        "",
+        "[[package]]",
+        'version = "0.2.0"',
+        "",
+      ].join("\n"),
+    );
+    const ngRes = runChecker(dir);
+    assert.notEqual(ngRes.status, 0);
+    assert.match(ngRes.stderr, /Cargo\.lock \[\[package\]\]/);
+    assert.match(ngRes.stderr, /name 未定義/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

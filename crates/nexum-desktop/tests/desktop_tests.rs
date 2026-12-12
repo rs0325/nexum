@@ -39,24 +39,47 @@ impl Drop for TempDirGuard {
     }
 }
 
+const UPSTREAM_BUNDLE_ID: &str = "dev.nexum.desktop";
+
 #[test]
 fn brand_version_and_tauri_conf_are_consistent() {
     let brand = BrandConfig::load();
+    assert!(!brand.app_name.trim().is_empty());
+    assert!(!brand.daemon_name.trim().is_empty());
+    assert!(!brand.bundle_identifier.trim().is_empty());
+    assert!(brand.daemon_binary_name().starts_with(&brand.daemon_name));
+
     let conf_text = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tauri.conf.json"))
         .expect("read tauri.conf.json");
     let conf: serde_json::Value = serde_json::from_str(&conf_text).expect("parse tauri.conf.json");
 
-    assert_eq!(conf["productName"].as_str(), Some(brand.app_name.as_str()));
-    assert_eq!(
-        conf["identifier"].as_str(),
-        Some(brand.bundle_identifier.as_str())
-    );
     assert_eq!(conf["version"].as_str(), Some(manifest_version().as_str()));
     assert_eq!(
         conf["app"]["windows"].as_array().map(Vec::len),
         Some(0),
         "static windows must be empty so Rust injects bootstrap config dynamically"
     );
+
+    if brand.bundle_identifier == UPSTREAM_BUNDLE_ID {
+        assert_eq!(conf["productName"].as_str(), Some(brand.app_name.as_str()));
+        assert_eq!(
+            conf["identifier"].as_str(),
+            Some(brand.bundle_identifier.as_str())
+        );
+    } else {
+        assert!(
+            conf["productName"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "base tauri.conf.json must keep a non-empty productName for --config override"
+        );
+        assert!(
+            conf["identifier"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "base tauri.conf.json must keep a non-empty identifier for --config override"
+        );
+    }
 }
 
 #[test]
@@ -608,12 +631,12 @@ async fn daemon_reuse_and_graceful_shutdown_work() {
     assert!(try_connect_existing(&tmp.path, simver()).await.is_none());
 }
 
-fn find_daemon_binary(exe_name: &str) -> PathBuf {
+fn find_daemon_binary_by_name(exe_name: &str) -> Option<PathBuf> {
     let current_exe = std::env::current_exe().expect("current_exe");
     for ancestor in current_exe.ancestors().skip(1) {
         let candidate = ancestor.join(exe_name);
         if candidate.is_file() {
-            return candidate;
+            return Some(candidate);
         }
     }
 
@@ -622,7 +645,7 @@ fn find_daemon_binary(exe_name: &str) -> PathBuf {
         for profile in ["debug", "release"] {
             let candidate = target.join(profile).join(exe_name);
             if candidate.is_file() {
-                return candidate;
+                return Some(candidate);
             }
         }
     }
@@ -631,11 +654,30 @@ fn find_daemon_binary(exe_name: &str) -> PathBuf {
         .join("../../target/debug")
         .join(exe_name);
     if manifest_candidate.is_file() {
-        return manifest_candidate;
+        return Some(manifest_candidate);
     }
 
+    None
+}
+
+fn find_daemon_binary(exe_name: &str) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    const FALLBACK_NAME: &str = "nexumd.exe";
+    #[cfg(not(target_os = "windows"))]
+    const FALLBACK_NAME: &str = "nexumd";
+
+    if let Some(found) = find_daemon_binary_by_name(exe_name) {
+        return found;
+    }
+    if exe_name != FALLBACK_NAME
+        && let Some(found) = find_daemon_binary_by_name(FALLBACK_NAME)
+    {
+        return found;
+    }
+
+    let current_exe = std::env::current_exe().expect("current_exe");
     panic!(
-        "could not locate built daemon binary '{exe_name}' near {} (run `cargo build -p nexumd` first)",
+        "could not locate built daemon binary '{exe_name}' (or fallback '{FALLBACK_NAME}') near {} (run `cargo build -p nexumd` first)",
         current_exe.display()
     );
 }
