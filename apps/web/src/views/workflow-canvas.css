@@ -1,4 +1,5 @@
 .nx-canvas {
+  --nx-tone-lease-wait: var(--nx-status-lease-wait);
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -133,4 +134,35 @@
 
 .wf-node-attention-title {
   font-weight: 600;
+}
+
+.nx-canvas [data-tone="lease-wait"] {
+  --tone: var(--nx-tone-lease-wait);
+}
+
+.wf-node[data-tone="lease-wait"] {
+  background: color-mix(in srgb, var(--nx-tone-lease-wait) 8%, var(--nx-surface));
+}
+
+.wf-node-lease-wait {
+  color: var(--nx-tone-lease-wait);
+  font-weight: 600;
+}
+
+.wf-node-lease {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-1);
+  cursor: default;
+}
+
+.wf-lease-badge {
+  padding: 0 var(--nx-space-2);
+  border: 1px solid color-mix(in srgb, var(--nx-accent) 45%, transparent);
+  border-radius: var(--nx-radius-full);
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
+  font-size: 11px;
+  line-height: 18px;
 }

@@ -10,6 +10,56 @@ import type {
   CanvasSaveLayoutParams,
   CanvasSaveLayoutResult,
   DriverListResult,
+  CloudPresetListResult,
+  DbClassifySqlParams,
+  DbInspectSchemaParams,
+  DbProfileCreateParams,
+  DbProfileDeleteParams,
+  DbProfileDeleteResult,
+  DbProfileListParams,
+  DbProfileListResult,
+  DbProfileRecord,
+  DbQueryOutcome,
+  DbQueryParams,
+  DbSchemaSnapshot,
+  LeaseAcquireParams,
+  LeaseAcquireResult,
+  LeaseHeartbeatParams,
+  LeaseListParams,
+  LeaseListResult,
+  LeaseQueueParams,
+  LeaseQueueSnapshot,
+  LeaseRecord,
+  LeaseReleaseParams,
+  LeaseRevokeParams,
+  LeaseRevokeResult,
+  RemoteAuditListParams,
+  RemoteAuditListResult,
+  RemoteExecParams,
+  RemoteExecResult,
+  RemotePresetListParams,
+  RemoteTargetCreateParams,
+  RemoteTargetDeleteParams,
+  RemoteTargetDeleteResult,
+  RemoteTargetListParams,
+  RemoteTargetListResult,
+  RemoteTargetRecord,
+  RemoteTargetTestParams,
+  RemoteTargetTestResult,
+  RemoteTargetUpdateParams,
+  SftpEntry,
+  SftpListDirParams,
+  SftpListDirResult,
+  SftpMkdirParams,
+  SftpMutationResult,
+  SftpReadFileParams,
+  SftpReadFileResult,
+  SftpRemoveParams,
+  SftpRenameParams,
+  SftpStatParams,
+  SftpWriteFileParams,
+  SftpWriteFileResult,
+  SqlClassification,
   HarnessDeleteParams,
   HarnessDeleteResult,
   HarnessGetParams,
@@ -120,6 +170,33 @@ export interface RpcMethods {
   "workflow.cancel": [WorkflowCancelParams, WorkflowCancelResult];
   "session.compact": [SessionCompactParams, SessionCompactResult];
   "session.compactions": [SessionCompactionsParams, SessionCompactionsResult];
+  "remote.preset.list": [RemotePresetListParams, CloudPresetListResult];
+  "remote.target.list": [RemoteTargetListParams, RemoteTargetListResult];
+  "remote.target.create": [RemoteTargetCreateParams, RemoteTargetRecord];
+  "remote.target.update": [RemoteTargetUpdateParams, RemoteTargetRecord];
+  "remote.target.delete": [RemoteTargetDeleteParams, RemoteTargetDeleteResult];
+  "remote.target.test": [RemoteTargetTestParams, RemoteTargetTestResult];
+  "remote.exec": [RemoteExecParams, RemoteExecResult];
+  "remote.audit.list": [RemoteAuditListParams, RemoteAuditListResult];
+  "lease.acquire": [LeaseAcquireParams, LeaseAcquireResult];
+  "lease.heartbeat": [LeaseHeartbeatParams, LeaseRecord];
+  "lease.release": [LeaseReleaseParams, LeaseRecord];
+  "lease.revoke": [LeaseRevokeParams, LeaseRevokeResult];
+  "lease.list": [LeaseListParams, LeaseListResult];
+  "lease.queue": [LeaseQueueParams, LeaseQueueSnapshot];
+  "sftp.list_dir": [SftpListDirParams, SftpListDirResult];
+  "sftp.stat": [SftpStatParams, SftpEntry];
+  "sftp.read_file": [SftpReadFileParams, SftpReadFileResult];
+  "sftp.write_file": [SftpWriteFileParams, SftpWriteFileResult];
+  "sftp.mkdir": [SftpMkdirParams, SftpMutationResult];
+  "sftp.remove": [SftpRemoveParams, SftpMutationResult];
+  "sftp.rename": [SftpRenameParams, SftpMutationResult];
+  "db.profile.list": [DbProfileListParams, DbProfileListResult];
+  "db.profile.create": [DbProfileCreateParams, DbProfileRecord];
+  "db.profile.delete": [DbProfileDeleteParams, DbProfileDeleteResult];
+  "db.inspect_schema": [DbInspectSchemaParams, DbSchemaSnapshot];
+  "db.classify_sql": [DbClassifySqlParams, SqlClassification];
+  "db.query": [DbQueryParams, DbQueryOutcome];
 }
 
 export type RpcMethod = keyof RpcMethods;

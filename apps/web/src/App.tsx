@@ -377,7 +377,13 @@ function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; si
         <div className="workbench-layer" data-view="dock" hidden={activeView !== "dock"}>
           {activeId ? (
             <Suspense fallback={loading}>
-              <WorkspaceDockView key={activeId} workspaceId={activeId} openRequest={openRequest} onOpenHandled={handled} />
+              <WorkspaceDockView
+                key={activeId}
+                workspaceId={activeId}
+                openRequest={openRequest}
+                onOpenHandled={handled}
+                onOpenInbox={openInbox}
+              />
             </Suspense>
           ) : (
             <div className="panel-placeholder">

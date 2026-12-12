@@ -1,6 +1,11 @@
 export {
   CoreStore,
   compareAttention,
+  isLeaseEnded,
+  isLeaseHeld,
+  leaseQueueKey,
+  leaseToken,
+  REMOTE_AUDIT_LIMIT,
   selectActiveWorkflowRunCount,
   selectPendingAttentionCount,
   selectSortedAttentionItems,

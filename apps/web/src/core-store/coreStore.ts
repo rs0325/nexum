@@ -5,7 +5,13 @@ import type {
   CanvasLayout,
   CanvasPosition,
   CanvasViewport,
+  CloudPresetDescriptor,
   DaemonEvent,
+  DbClassifySqlParams,
+  DbInspectSchemaParams,
+  DbProfileCreateParams,
+  DbProfileRecord,
+  DbQueryParams,
   DriverDescriptor,
   HarnessDeleteParams,
   HarnessInspectPromptParams,
@@ -13,14 +19,31 @@ import type {
   HarnessSaveParams,
   HarnessSaveResult,
   HarnessSummary,
+  LeaseAcquireParams,
+  LeaseAcquireResult,
+  LeaseQueueSnapshot,
+  LeaseRecord,
+  LeaseState,
+  LeaseToken,
   NormalizedAgentEvent,
   ProviderKeyStatus,
   ProviderPresetDescriptor,
   PtyCreateParams,
   PtyInfo,
+  RemoteAuditListParams,
+  RemoteAuditLog,
+  RemoteTargetCreateParams,
+  RemoteTargetRecord,
+  RemoteTargetTestParams,
   SessionCreateParams,
   SessionSearchHit,
   SessionSummary,
+  SftpListDirParams,
+  SftpMkdirParams,
+  SftpReadFileParams,
+  SftpRemoveParams,
+  SftpRenameParams,
+  SftpWriteFileParams,
   WorkflowRunDetail,
   WorkflowRunParams,
   WorkspaceCreateParams,
@@ -78,6 +101,18 @@ export interface CoreState {
   providerKeyBackendReason?: string;
   /** `workflow.list` の取得結果と以降の `workflow_run_updated`。作成の新しい順。 */
   workflowRunsByWorkspace: Record<string, WorkflowRunDetail[]>;
+  /** `remote.preset.list` の取得結果。 */
+  cloudPresets: CloudPresetDescriptor[];
+  /** `remote.target.list` で取得したグローバル・ワークスペース限定のリモートターゲット。 */
+  remoteTargets: RemoteTargetRecord[];
+  /** 稼働中・待機中のリースと、終了済みリースの直近 `ENDED_LEASE_LIMIT` 件。 */
+  leases: LeaseRecord[];
+  /** `leaseQueueKey(target_id, os_user)` ごとの待機列スナップショット。 */
+  leaseQueuesByKey: Record<string, LeaseQueueSnapshot>;
+  /** マスク済み監査ログ。作成の新しい順に最大 `REMOTE_AUDIT_LIMIT` 件。 */
+  remoteAuditLogs: RemoteAuditLog[];
+  /** `db.profile.list` を取得したワークスペースだけを保持する。 */
+  dbProfilesByWorkspace: Record<string, DbProfileRecord[]>;
   /** 再接続時に `last_seq_id` として渡す、取りこぼしがないと確定した `seq_id`。 */
   lastConfirmedSeqId: number;
   /** 適用済みの最大 `seq_id`。これ以下の状態変更封筒は重複として無視する。 */
@@ -90,6 +125,26 @@ export interface CoreState {
 }
 
 const EVENTS_PAGE_LIMIT = 500;
+export const REMOTE_AUDIT_LIMIT = 500;
+const ENDED_LEASE_LIMIT = 100;
+const ENDED_LEASE_STATES = new Set<LeaseState>(["expired", "released", "revoked"]);
+
+export function leaseQueueKey(targetId: string, osUser: string): string {
+  return `${targetId}::${osUser}`;
+}
+
+export function isLeaseEnded(lease: LeaseRecord): boolean {
+  return ENDED_LEASE_STATES.has(lease.state);
+}
+
+/** フェンシングトークンを持てる（保持中の）リース。 */
+export function isLeaseHeld(lease: LeaseRecord): boolean {
+  return lease.state === "active" || lease.state === "grace_period";
+}
+
+export function leaseToken(lease: LeaseRecord): LeaseToken {
+  return { lease_id: lease.lease_id, lease_epoch: lease.lease_epoch };
+}
 
 function initialState(): CoreState {
   return {
@@ -113,12 +168,27 @@ function initialState(): CoreState {
     providerKeyStatuses: [],
     providerKeyBackendAvailable: false,
     workflowRunsByWorkspace: {},
+    ...emptyRemoteState(),
     lastConfirmedSeqId: 0,
     highestSeenSeqId: 0,
     isReplaying: false,
     hydrated: false,
     connectionStatus: "offline",
     lastError: null,
+  };
+}
+
+function emptyRemoteState(): Pick<
+  CoreState,
+  "cloudPresets" | "remoteTargets" | "leases" | "leaseQueuesByKey" | "remoteAuditLogs" | "dbProfilesByWorkspace"
+> {
+  return {
+    cloudPresets: [],
+    remoteTargets: [],
+    leases: [],
+    leaseQueuesByKey: {},
+    remoteAuditLogs: [],
+    dbProfilesByWorkspace: {},
   };
 }
 
@@ -230,6 +300,93 @@ function mergeWorkflowRuns(state: CoreState, workspaceId: string, runs: Workflow
   };
 }
 
+/**
+ * 同じリースは `updated_at_ms` の新しい方を残す。`replaceable` を渡すと、そこに含まれる稼働中リースのうち
+ * 一覧に無いものを取り除く。終了済みリースは新しい順に `ENDED_LEASE_LIMIT` 件だけ残す。
+ */
+function mergeLeases(state: CoreState, incoming: LeaseRecord[], replaceable?: ReadonlySet<string>): CoreState {
+  const merged = new Map(
+    state.leases
+      .filter((lease) => !replaceable?.has(lease.lease_id) || isLeaseEnded(lease))
+      .map((lease) => [lease.lease_id, lease]),
+  );
+  const previous = new Map(state.leases.map((lease) => [lease.lease_id, lease]));
+  for (const lease of incoming) {
+    const current = previous.get(lease.lease_id);
+    merged.set(lease.lease_id, current && current.updated_at_ms > lease.updated_at_ms ? current : lease);
+  }
+  const all = [...merged.values()];
+  const ended = all
+    .filter(isLeaseEnded)
+    .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
+    .slice(0, ENDED_LEASE_LIMIT);
+  return { ...state, leases: [...all.filter((lease) => !isLeaseEnded(lease)), ...ended] };
+}
+
+function upsertRemoteTarget(state: CoreState, target: RemoteTargetRecord): CoreState {
+  // 削除済みワークスペースへ遅れて届いたターゲットは復活させない。
+  if (target.workspace_id && !state.workspaces[target.workspace_id]) return state;
+  const current = state.remoteTargets.find((t) => t.target_id === target.target_id);
+  if (current && current.updated_at_ms > target.updated_at_ms) return state;
+  return {
+    ...state,
+    remoteTargets: current
+      ? state.remoteTargets.map((t) => (t.target_id === target.target_id ? target : t))
+      : [...state.remoteTargets, target],
+  };
+}
+
+/** ターゲットと、そのリース・待機列を取り除く。監査ログは履歴として残す。 */
+function removeRemoteTargets(state: CoreState, targetIds: Set<string>): CoreState {
+  if (targetIds.size === 0) return state;
+  return {
+    ...state,
+    remoteTargets: state.remoteTargets.filter((t) => !targetIds.has(t.target_id)),
+    leases: state.leases.filter((lease) => !targetIds.has(lease.key.target_id)),
+    leaseQueuesByKey: Object.fromEntries(
+      Object.entries(state.leaseQueuesByKey).filter(([, queue]) => !targetIds.has(queue.target_id)),
+    ),
+  };
+}
+
+function mergeAuditLogs(state: CoreState, entries: RemoteAuditLog[]): CoreState {
+  const merged = new Map(state.remoteAuditLogs.map((entry) => [entry.audit_id, entry]));
+  for (const entry of entries) merged.set(entry.audit_id, entry);
+  return {
+    ...state,
+    remoteAuditLogs: [...merged.values()]
+      .sort((a, b) => b.created_at_ms - a.created_at_ms)
+      .slice(0, REMOTE_AUDIT_LIMIT),
+  };
+}
+
+function upsertDbProfile(state: CoreState, profile: DbProfileRecord): CoreState {
+  const list = state.dbProfilesByWorkspace[profile.workspace_id];
+  if (!list || !state.workspaces[profile.workspace_id]) return state;
+  const exists = list.some((p) => p.profile_id === profile.profile_id);
+  return {
+    ...state,
+    dbProfilesByWorkspace: {
+      ...state.dbProfilesByWorkspace,
+      [profile.workspace_id]: exists
+        ? list.map((p) => (p.profile_id === profile.profile_id ? profile : p))
+        : [...list, profile],
+    },
+  };
+}
+
+function removeDbProfile(state: CoreState, workspaceId: string, profileId: string): CoreState {
+  const list = state.dbProfilesByWorkspace[workspaceId];
+  if (!list) return state;
+  return {
+    ...state,
+    dbProfilesByWorkspace: {
+      ...state.dbProfilesByWorkspace,
+      [workspaceId]: list.filter((p) => p.profile_id !== profileId),
+    },
+  };
+}
+
 function isFinitePosition(position: CanvasPosition): boolean {
   return Number.isFinite(position.x) && Number.isFinite(position.y);
 }
@@ -264,6 +421,8 @@ export class CoreStore implements SyncHandler {
   private readonly harnessListTokens = new Map<string, object>();
   /** リプレイ中にワークスペース定義が消え、完了後に一覧を取り直すワークスペース。 */
   private readonly staleHarnessWorkspaces = new Set<string>();
+  /** 一覧系 RPC ごとの最新要求。先行要求の遅延応答で一覧を巻き戻さない。 */
+  private readonly listTokens = new Map<string, object>();
 
   constructor(private readonly rpc: RpcCaller) {}
 
@@ -284,7 +443,10 @@ export class CoreStore implements SyncHandler {
     this.set({ ...this.state, ...patch });
   }
 
-  /** ワークスペースと、それに属するセッション・会話・PTY・検索結果・worktree・要対応・Canvas・下書きをまとめて取り除く。 */
+  /**
+   * ワークスペースと、それに属するセッション・会話・PTY・検索結果・worktree・要対応・Canvas・下書き・
+   * DB プロファイル・ワークスペース限定のリモートターゲット（とそのリース・待機列・監査ログ）をまとめて取り除く。
+   */
   private removeWorkspace(state: CoreState, workspaceId: string): CoreState {
     const workspaceOrder = state.workspaceOrder.filter((id) => id !== workspaceId);
     const sessionIds = new Set(
@@ -296,8 +458,18 @@ export class CoreStore implements SyncHandler {
       this.loadTokens.delete(sessionId);
       this.pendingAgentEvents.delete(sessionId);
     }
+    this.listTokens.delete(`db.profile.list:${workspaceId}`);
+    this.listTokens.delete(`remote.target.list:${workspaceId}`);
+    const targetIds = new Set(
+      state.remoteTargets.filter((t) => t.workspace_id === workspaceId).map((t) => t.target_id),
+    );
+    const remote = removeRemoteTargets(state, targetIds);
     return {
-      ...state,
+      ...remote,
+      remoteAuditLogs: state.remoteAuditLogs.filter(
+        (entry) => entry.workspace_id !== workspaceId && !targetIds.has(entry.target_id),
+      ),
+      dbProfilesByWorkspace: omit(state.dbProfilesByWorkspace, workspaceId),
       workspaces: omit(state.workspaces, workspaceId),
       workspaceOrder,
       worktreesByWorkspace: omit(state.worktreesByWorkspace, workspaceId),
@@ -378,6 +550,7 @@ export class CoreStore implements SyncHandler {
     this.pendingAgentEvents.clear();
     this.harnessListTokens.clear();
     this.staleHarnessWorkspaces.clear();
+    this.listTokens.clear();
     const openSessionIds = Object.keys(this.state.sessionTurns);
     this.patch({
       connectionStatus: "hydrating",
@@ -394,6 +567,7 @@ export class CoreStore implements SyncHandler {
       providerKeyBackendAvailable: false,
       providerKeyBackendReason: undefined,
       workflowRunsByWorkspace: {},
+      ...emptyRemoteState(),
     });
     try {
       const [workspaceList, driverList, sessionList, ptyList, attentionList] = await Promise.all([
@@ -508,6 +682,25 @@ export class CoreStore implements SyncHandler {
         return upsertProviderKey(state, event.status);
       case "workflow_run_updated":
         return mergeWorkflowRuns(state, event.run.workspace_id, [event.run]);
+      case "lease_updated":
+        return mergeLeases(state, [event.lease]);
+      case "lease_queue_updated": {
+        const { queue } = event;
+        return {
+          ...state,
+          leaseQueuesByKey: { ...state.leaseQueuesByKey, [leaseQueueKey(queue.target_id, queue.os_user)]: queue },
+        };
+      }
+      case "remote_audit_logged":
+        return mergeAuditLogs(state, [event.entry]);
+      case "remote_target_updated":
+        return upsertRemoteTarget(state, event.target);
+      case "remote_target_deleted":
+        return removeRemoteTargets(state, new Set([event.target_id]));
+      case "db_profile_updated":
+        return upsertDbProfile(state, event.profile);
+      case "db_profile_deleted":
+        return removeDbProfile(state, event.workspace_id, event.profile_id);
       case "pty_exited": {
         const pty = state.ptys[event.pty_id];
         if (!pty) return state;
@@ -826,5 +1019,132 @@ export class CoreStore implements SyncHandler {
   async cancelWorkflow(workflowRunId: string): Promise<void> {
     const { run } = await this.rpc("workflow.cancel", { workflow_run_id: workflowRunId });
     this.set(mergeWorkflowRuns(this.state, run.workspace_id, [run]));
+  }
+
+  // --- リモート・リース・SFTP・対象 DB --------------------------------------------
+
+  /** `key` ごとに最新要求の応答だけを返す。古い応答・切断前の応答は `undefined`。 */
+  private async latest<T>(key: string, request: () => Promise<T>): Promise<T | undefined> {
+    const token = {};
+    const generation = this.syncGeneration;
+    this.listTokens.set(key, token);
+    try {
+      const result = await request();
+      return this.listTokens.get(key) === token && generation === this.syncGeneration ? result : undefined;
+    } finally {
+      if (this.listTokens.get(key) === token) this.listTokens.delete(key);
+    }
+  }
+
+  async loadCloudPresets(): Promise<void> {
+    const result = await this.latest("remote.preset.list", () => this.rpc("remote.preset.list", {}));
+    if (result) this.patch({ cloudPresets: result.presets });
+  }
+
+  /** グローバルと `workspaceId` 限定のターゲットを一覧で置き換える。他ワークスペース限定のターゲットは残す。 */
+  async loadRemoteTargets(workspaceId: string): Promise<void> {
+    const result = await this.latest(`remote.target.list:${workspaceId}`, () =>
+      this.rpc("remote.target.list", { workspace_id: workspaceId }),
+    );
+    if (!result || !this.state.workspaces[workspaceId]) return;
+    const listed = new Set(result.targets.map((t) => t.target_id));
+    const remoteTargets = this.state.remoteTargets.filter(
+      (t) => (t.workspace_id && t.workspace_id !== workspaceId) || listed.has(t.target_id),
+    );
+    this.set(result.targets.reduce(upsertRemoteTarget, { ...this.state, remoteTargets }));
+  }
+
+  /** パスフレーズはストアに保持せず、そのままデーモンへ渡す。 */
+  async createRemoteTarget(params: RemoteTargetCreateParams): Promise<RemoteTargetRecord> {
+    const target = await this.rpc("remote.target.create", params);
+    this.set(upsertRemoteTarget(this.state, target));
+    return target;
+  }
+
+  async deleteRemoteTarget(targetId: string): Promise<void> {
+    await this.rpc("remote.target.delete", { target_id: targetId });
+    this.set(removeRemoteTargets(this.state, new Set([targetId])));
+  }
+
+  testRemoteTarget(params: RemoteTargetTestParams) {
+    return this.rpc("remote.target.test", params);
+  }
+
+  /** 稼働中・待機中のリースを一覧で置き換える。取得中にイベントや取得で増えたリースは一覧に無くても残す。 */
+  async loadLeases(): Promise<void> {
+    const known = new Set(this.state.leases.map((lease) => lease.lease_id));
+    const result = await this.latest("lease.list", () => this.rpc("lease.list", { include_ended: false }));
+    if (result) this.set(mergeLeases(this.state, result.leases, known));
+  }
+
+  async acquireLease(params: LeaseAcquireParams): Promise<LeaseAcquireResult> {
+    const result = await this.rpc("lease.acquire", params);
+    this.set(mergeLeases(this.state, [result.lease]));
+    return result;
+  }
+
+  async revokeLease(leaseId: string): Promise<void> {
+    const { revoked, promoted_leases } = await this.rpc("lease.revoke", { lease_id: leaseId });
+    this.set(mergeLeases(this.state, [revoked, ...promoted_leases]));
+  }
+
+  async loadRemoteAudit(params: RemoteAuditListParams): Promise<void> {
+    const result = await this.latest("remote.audit.list", () => this.rpc("remote.audit.list", params));
+    if (result) this.set(mergeAuditLogs(this.state, result.entries));
+  }
+
+  sftpListDir(params: SftpListDirParams) {
+    return this.rpc("sftp.list_dir", params);
+  }
+
+  sftpReadFile(params: SftpReadFileParams) {
+    return this.rpc("sftp.read_file", params);
+  }
+
+  sftpWriteFile(params: SftpWriteFileParams) {
+    return this.rpc("sftp.write_file", params);
+  }
+
+  sftpMkdir(params: SftpMkdirParams) {
+    return this.rpc("sftp.mkdir", params);
+  }
+
+  sftpRemove(params: SftpRemoveParams) {
+    return this.rpc("sftp.remove", params);
+  }
+
+  sftpRename(params: SftpRenameParams) {
+    return this.rpc("sftp.rename", params);
+  }
+
+  async loadDbProfiles(workspaceId: string): Promise<void> {
+    const key = `db.profile.list:${workspaceId}`;
+    const result = await this.latest(key, () => this.rpc("db.profile.list", { workspace_id: workspaceId }));
+    if (!result || !this.state.workspaces[workspaceId]) return;
+    this.patch({ dbProfilesByWorkspace: { ...this.state.dbProfilesByWorkspace, [workspaceId]: result.profiles } });
+  }
+
+  /** パスワードはストアに保持せず、そのままデーモンへ渡す（OS キーリングへ保存される）。 */
+  async createDbProfile(params: DbProfileCreateParams): Promise<DbProfileRecord> {
+    const profile = await this.rpc("db.profile.create", params);
+    this.set(upsertDbProfile(this.state, profile));
+    return profile;
+  }
+
+  async deleteDbProfile(workspaceId: string, profileId: string): Promise<void> {
+    await this.rpc("db.profile.delete", { workspace_id: workspaceId, profile_id: profileId });
+    this.set(removeDbProfile(this.state, workspaceId, profileId));
+  }
+
+  inspectDbSchema(params: DbInspectSchemaParams) {
+    return this.rpc("db.inspect_schema", params);
+  }
+
+  classifySql(params: DbClassifySqlParams) {
+    return this.rpc("db.classify_sql", params);
+  }
+
+  queryDb(params: DbQueryParams) {
+    return this.rpc("db.query", params);
   }
 }

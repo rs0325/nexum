@@ -14,7 +14,14 @@ import type {
 } from "@nexum/rpc-types";
 import { describe, expect, it, vi } from "vitest";
 import type { RpcCaller, RpcMethod } from "../daemon-client";
-import { CoreStore, selectActiveWorkflowRunCount, selectPendingAttentionCount, selectSortedAttentionItems } from "./coreStore";
+import { auditLog, dbProfile, deferred, lease, target } from "../panels/remoteTestSupport";
+import {
+  CoreStore,
+  REMOTE_AUDIT_LIMIT,
+  selectActiveWorkflowRunCount,
+  selectPendingAttentionCount,
+  selectSortedAttentionItems,
+} from "./coreStore";
 import { totalUsage } from "./timeline";
 
 const workspace: WorkspaceRecord = {
@@ -878,5 +885,156 @@ describe("CoreStore M3 状態", () => {
     await flush();
     expect(store.getState()).toMatchObject({ hydrated: false, connectionStatus: "error", harnessesByWorkspace: {} });
     expect(store.getState().workflowRunsByWorkspace).toEqual({});
+  });
+});
+
+describe("CoreStore（M4 リモート・リース・DB）", () => {
+  const queue = (epoch: number) => ({
+    target_id: "t1",
+    os_user: "deploy",
+    current_fencing_epoch: epoch,
+    active_leases: [lease("l1")],
+    queued_leases: [],
+  });
+
+  it("7 種の M4 イベントを seq_id で冪等に適用し、逆順・重複の封筒を無視する", async () => {
+    const { store } = await liveStore(0, { "db.profile.list": () => ({ profiles: [] }) });
+    await store.loadDbProfiles("w1");
+    const events: DaemonEvent[] = [
+      { type: "remote_target_updated", target: target("t1") },
+      { type: "lease_updated", lease: lease("l1") },
+      { type: "lease_queue_updated", queue: queue(3) },
+      { type: "remote_audit_logged", entry: auditLog("a1") },
+      { type: "db_profile_updated", profile: dbProfile("p1") },
+    ];
+    events.forEach((event, i) => store.onEnvelope(envelope(i + 1, event)));
+    const once = store.getState();
+    events.forEach((event, i) => store.onEnvelope(envelope(i + 1, event)));
+    store.onEnvelope(envelope(3, { type: "lease_queue_updated", queue: queue(99) }));
+    expect(store.getState()).toBe(once);
+    expect(once).toMatchObject({
+      remoteTargets: [target("t1")],
+      leases: [lease("l1")],
+      leaseQueuesByKey: { "t1::deploy": queue(3) },
+      remoteAuditLogs: [auditLog("a1")],
+      dbProfilesByWorkspace: { w1: [dbProfile("p1")] },
+      highestSeenSeqId: 5,
+    });
+
+    store.onEnvelope(envelope(6, { type: "lease_updated", lease: lease("l1", { state: "revoked", updated_at_ms: 2 }) }));
+    store.onEnvelope(envelope(7, { type: "remote_target_deleted", target_id: "t1" }));
+    store.onEnvelope(envelope(8, { type: "db_profile_deleted", workspace_id: "w1", profile_id: "p1" }));
+    expect(store.getState()).toMatchObject({
+      remoteTargets: [],
+      leases: [],
+      leaseQueuesByKey: {},
+      remoteAuditLogs: [auditLog("a1")],
+      dbProfilesByWorkspace: { w1: [] },
+    });
+  });
+
+  it("未取得ワークスペースの db_profile_updated は一覧を作らず、終了済みリースは更新の新しい方を残す", async () => {
+    const { store } = await liveStore(0, { "lease.list": () => ({ leases: [lease("l1", { updated_at_ms: 1 })] }) });
+    store.onEnvelope(envelope(1, { type: "db_profile_updated", profile: dbProfile("p1") }));
+    expect(store.getState().dbProfilesByWorkspace).toEqual({});
+
+    // 一覧取得中に届いた終了イベントを、古い一覧で稼働中へ戻さない。
+    store.onEnvelope(envelope(2, { type: "lease_updated", lease: lease("l1", { state: "revoked", updated_at_ms: 5 }) }));
+    await store.loadLeases();
+    expect(store.getState().leases).toEqual([lease("l1", { state: "revoked", updated_at_ms: 5 })]);
+  });
+
+  it(`監査ログは作成の新しい順に最大 ${REMOTE_AUDIT_LIMIT} 件まで保持する`, async () => {
+    const { store } = await liveStore();
+    for (let i = 1; i <= REMOTE_AUDIT_LIMIT + 5; i++) {
+      store.onEnvelope(envelope(i, { type: "remote_audit_logged", entry: auditLog(`a${i}`, { created_at_ms: i }) }));
+    }
+    const logs = store.getState().remoteAuditLogs;
+    expect(logs).toHaveLength(REMOTE_AUDIT_LIMIT);
+    expect(logs[0].audit_id).toBe(`a${REMOTE_AUDIT_LIMIT + 5}`);
+    expect(logs.at(-1)!.audit_id).toBe("a6");
+  });
+
+  it("再ハイドレーションで M4 状態をすべて取り直し前の状態へリセットする", async () => {
+    const { store } = await liveStore(0, {
+      "remote.preset.list": () => ({ presets: [{ preset_id: "gcp-iap" }] }),
+      "db.profile.list": () => ({ profiles: [dbProfile("p1")] }),
+    });
+    await store.loadCloudPresets();
+    await store.loadDbProfiles("w1");
+    store.onEnvelope(envelope(1, { type: "remote_target_updated", target: target("t1") }));
+    store.onEnvelope(envelope(2, { type: "lease_updated", lease: lease("l1") }));
+    store.onEnvelope(envelope(3, { type: "lease_queue_updated", queue: queue(3) }));
+    store.onEnvelope(envelope(4, { type: "remote_audit_logged", entry: auditLog("a1") }));
+    expect(store.getState().cloudPresets).toHaveLength(1);
+
+    store.onDisconnected();
+    // デーモン再起動で seq_id が巻き戻ると全量を取り直す。
+    store.onEnvelope(connected(0));
+    await flush();
+    expect(store.getState()).toMatchObject({
+      hydrated: true,
+      cloudPresets: [],
+      remoteTargets: [],
+      leases: [],
+      leaseQueuesByKey: {},
+      remoteAuditLogs: [],
+      dbProfilesByWorkspace: {},
+    });
+  });
+
+  it("ワークスペース削除で DB プロファイルと限定ターゲット（リース・待機列・監査ログ）を整理し、遅延イベントで復活させない", async () => {
+    const { store } = await liveStore(0, { "db.profile.list": () => ({ profiles: [dbProfile("p1")] }) });
+    await store.loadDbProfiles("w1");
+    const global = target("tg", { workspace_id: undefined });
+    store.onEnvelope(envelope(1, { type: "remote_target_updated", target: target("t1") }));
+    store.onEnvelope(envelope(2, { type: "remote_target_updated", target: global }));
+    store.onEnvelope(envelope(3, { type: "lease_updated", lease: lease("l1") }));
+    store.onEnvelope(
+      envelope(4, { type: "lease_updated", lease: lease("lg", { key: { target_id: "tg", os_user: "deploy", scope: "*" } }) }),
+    );
+    store.onEnvelope(envelope(5, { type: "lease_queue_updated", queue: queue(3) }));
+    store.onEnvelope(envelope(6, { type: "remote_audit_logged", entry: auditLog("a1") }));
+    store.onEnvelope(envelope(7, { type: "remote_audit_logged", entry: auditLog("a2", { target_id: "tg" }) }));
+
+    store.onEnvelope(envelope(8, { type: "workspace_deleted", workspace_id: "w1" }));
+    store.onEnvelope(envelope(9, { type: "remote_target_updated", target: target("t1", { updated_at_ms: 9 }) }));
+    store.onEnvelope(envelope(10, { type: "db_profile_updated", profile: dbProfile("p2") }));
+    const state = store.getState();
+    expect(state.remoteTargets).toEqual([global]);
+    expect(state.leases.map((l) => l.lease_id)).toEqual(["lg"]);
+    expect(state.leaseQueuesByKey).toEqual({});
+    expect(state.remoteAuditLogs.map((a) => a.audit_id)).toEqual(["a2"]);
+    expect(state.dbProfilesByWorkspace).toEqual({});
+  });
+
+  it("先行する remote.target.list の遅延応答で一覧を巻き戻さず、他ワークスペース限定のターゲットは残す", async () => {
+    const first = deferred<{ targets: ReturnType<typeof target>[] }>();
+    let call = 0;
+    const { store } = await liveStore(0, {
+      "remote.target.list": () => (++call === 1 ? first.promise : { targets: [target("t2")] }),
+    });
+    store.onEnvelope(envelope(1, { type: "remote_target_updated", target: target("t1") }));
+    store.onEnvelope(envelope(2, { type: "remote_target_updated", target: target("tg", { workspace_id: undefined }) }));
+    const stale = store.loadRemoteTargets("w1");
+    await store.loadRemoteTargets("w1");
+    first.resolve({ targets: [target("t1"), target("t3")] });
+    await stale;
+    expect(store.getState().remoteTargets.map((t) => t.target_id)).toEqual(["t2"]);
+  });
+
+  it("lease.list の取得中にイベント・取得で増えた稼働中リースを古い一覧で消さない", async () => {
+    const listed = deferred<{ leases: ReturnType<typeof lease>[] }>();
+    const { store } = await liveStore(0, {
+      "lease.list": () => listed.promise,
+      "lease.acquire": () => ({ lease: lease("l3"), token: { lease_id: "l3", lease_epoch: 3 } }),
+    });
+    store.onEnvelope(envelope(1, { type: "lease_updated", lease: lease("l0") }));
+    const loading = store.loadLeases();
+    store.onEnvelope(envelope(2, { type: "lease_updated", lease: lease("l2") }));
+    await store.acquireLease({ target_id: "t1", holder_label: "test" });
+    listed.resolve({ leases: [lease("l1")] });
+    await loading;
+    expect(store.getState().leases.map((l) => l.lease_id).sort()).toEqual(["l1", "l2", "l3"]);
   });
 });

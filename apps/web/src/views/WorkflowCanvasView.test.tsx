@@ -1,4 +1,4 @@
-import type { AttentionItem, CanvasGetGraphResult, WorkflowNode } from "@nexum/rpc-types";
+import type { AttentionItem, CanvasGetGraphResult, LeaseRecord, WorkflowLeaseBadge, WorkflowNode } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ComponentType } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -26,7 +26,7 @@ interface FlowProps {
   onMoveEnd: (event: unknown, viewport: { x: number; y: number; zoom: number }) => void;
 }
 
-const flow = vi.hoisted(() => ({ props: null as unknown as FlowProps }));
+const flow = vi.hoisted(() => ({ props: null as unknown as FlowProps, nodeEvents: [] as string[] }));
 
 vi.mock("@xyflow/react", () => ({
   ReactFlow: (props: FlowProps) => {
@@ -36,7 +36,15 @@ vi.mock("@xyflow/react", () => ({
         {props.nodes.map((node) => {
           const Component = props.nodeTypes[node.type];
           return (
-            <div key={node.id} data-testid={`node-${node.id}`} data-type={node.type}>
+            // React Flow はノード要素のポインタ操作で選択・ドラッグを始めるため、親へ届いた操作を記録する。
+            <div
+              key={node.id}
+              data-testid={`node-${node.id}`}
+              data-type={node.type}
+              onClick={(e) => flow.nodeEvents.push(e.type)}
+              onMouseDown={(e) => flow.nodeEvents.push(e.type)}
+              onPointerDown={(e) => flow.nodeEvents.push(e.type)}
+            >
               <Component id={node.id} data={node.data} selected={Boolean(node.selected)} type={node.type} />
             </div>
           );
@@ -77,6 +85,35 @@ function attention(id: string, sessionId: string, overrides: Partial<AttentionIt
   };
 }
 
+const revokedLease: LeaseRecord = {
+  lease_id: "",
+  key: { target_id: "t1", os_user: "deploy", scope: "*" },
+  state: "revoked",
+  lease_epoch: 3,
+  owner_daemon_id: "d1",
+  holder_label: "stage",
+  conflict_policy: "auto_queue",
+  ttl_ms: 1,
+  grace_period_ms: 1,
+  created_at_ms: 1,
+  updated_at_ms: 2,
+};
+
+let revokeGate: Promise<void> | null = null;
+
+function badge(overrides: Partial<WorkflowLeaseBadge> = {}): WorkflowLeaseBadge {
+  return {
+    lease_id: "l1",
+    target_id: "t1",
+    target_name: "gpu-01",
+    os_user: "deploy",
+    scope: "*",
+    state: "active",
+    lease_epoch: 3,
+    ...overrides,
+  };
+}
+
 async function setup(graph: CanvasGetGraphResult, items: AttentionItem[] = []) {
   const calls: { method: string; params: unknown }[] = [];
   const rpc = (async (method: string, params?: unknown) => {
@@ -98,6 +135,13 @@ async function setup(graph: CanvasGetGraphResult, items: AttentionItem[] = []) {
         return graph;
       case "canvas.save_layout":
         return { layout: { workspace_id: "w1", ...(params as object), updated_at_ms: 2 } };
+      case "lease.revoke":
+        if (revokeGate) await revokeGate;
+        return {
+          revoked: { ...revokedLease, lease_id: (params as { lease_id: string }).lease_id },
+          new_fencing_epoch: 4,
+          promoted_leases: [],
+        };
       case "attention.resolve": {
         const { attention_id } = params as { attention_id: string };
         return { item: { ...items.find((i) => i.attention_id === attention_id)!, status: "resolved" } };
@@ -122,7 +166,7 @@ async function setup(graph: CanvasGetGraphResult, items: AttentionItem[] = []) {
   await settle();
   const saves = () => calls.filter((c) => c.method === "canvas.save_layout").map((c) => c.params);
   const resolves = () => calls.filter((c) => c.method === "attention.resolve").map((c) => c.params);
-  return { store, view, onOpenInbox, saves, resolves, settle };
+  return { store, view, calls, onOpenInbox, saves, resolves, settle };
 }
 
 const toneOf = (id: string) => screen.getByTestId(`node-${id}`).querySelector(".wf-node")!.getAttribute("data-tone");
@@ -281,5 +325,43 @@ describe("WorkflowCanvasView", () => {
     expect(screen.getByTestId("node-g1").dataset.type).toBe("gate");
     expect(screen.getByText("gate:node g1:done")).toBeTruthy();
     expect(screen.getByTestId("node-s1").dataset.type).toBe("workflow");
+  });
+
+  it("LeaseWait ノードを紫トーンで描画し、待機順位を表示する", async () => {
+    await setup({
+      workspace_id: "w1",
+      nodes: [node("q1", { tone: "lease_wait", lease_badge: badge({ state: "queued", queue_position: 1, lease_epoch: 0 }) })],
+      edges: [],
+    });
+    expect(toneOf("q1")).toBe("lease-wait");
+    expect(screen.getByTestId("node-q1").querySelector("[data-lease-wait]")!.textContent).toBe("待機 #1: deploy@gpu-01 [*]");
+    expect(screen.getByTestId("node-q1").querySelector("[data-lease-badge]")).toBeNull();
+  });
+
+  it("保持中リースのノードにバッジと強制回収ボタンを出し、二重クリックせず回収後にグラフを取り直す", async () => {
+    let release!: () => void;
+    revokeGate = new Promise((resolve) => (release = resolve));
+    const { settle, calls } = await setup({
+      workspace_id: "w1",
+      nodes: [node("h1", { lease_badge: badge() }), node("plain")],
+      edges: [],
+    });
+    const holder = screen.getByTestId("node-h1");
+    expect(holder.querySelector(".wf-lease-badge")!.textContent).toBe("deploy@gpu-01 · epoch 3");
+    expect(screen.getByTestId("node-plain").querySelector("[data-lease-badge]")).toBeNull();
+    expect(holder.querySelector(".wf-node-lease.nodrag.nopan")).toBeTruthy();
+
+    flow.nodeEvents = [];
+    const revoke = within(holder).getByRole("button", { name: "強制回収" });
+    fireEvent.pointerDown(revoke);
+    fireEvent.mouseDown(revoke);
+    fireEvent.click(revoke);
+    expect(flow.nodeEvents).toEqual([]);
+    fireEvent.click(within(holder).getByRole("button", { name: "回収中…" }));
+    release();
+    await settle();
+    revokeGate = null;
+    expect(calls.filter((c) => c.method === "lease.revoke")).toEqual([{ method: "lease.revoke", params: { lease_id: "l1" } }]);
+    expect(calls.filter((c) => c.method === "canvas.get_graph")).toHaveLength(2);
   });
 });

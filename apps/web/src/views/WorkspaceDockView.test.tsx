@@ -113,7 +113,7 @@ async function setup(layout?: string) {
   const value = { store, connection: {} as DaemonConnection };
   const dock = (openRequest: DockOpenRequest | null, onOpenHandled: (nonce: number) => void) => (
     <CoreProvider value={value}>
-      <WorkspaceDockView workspaceId="w1" openRequest={openRequest} onOpenHandled={onOpenHandled} />
+      <WorkspaceDockView workspaceId="w1" openRequest={openRequest} onOpenHandled={onOpenHandled} onOpenInbox={vi.fn()} />
     </CoreProvider>
   );
   const renderDock = (openRequest: DockOpenRequest | null, onOpenHandled = vi.fn()) => {
