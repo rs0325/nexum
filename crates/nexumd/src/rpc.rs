@@ -1,5 +1,6 @@
-//! JSON-RPC 2.0 ハンドラ群（M0 システム制御 + M1 全 19 メソッド）。
+//! JSON-RPC 2.0 ハンドラ群（M0 システム制御 + M1/M2 全 25 メソッド）。
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,15 +10,19 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use nexum_contracts::{
+    AttentionDismissParams, AttentionDismissResult, AttentionListParams, AttentionListResult,
+    AttentionResolveParams, AttentionResolveResult, AttentionStatus, CanvasGetGraphParams,
+    CanvasGetGraphResult, CanvasLayout, CanvasSaveLayoutParams, CanvasSaveLayoutResult,
     DaemonEvent, DriverListResult, ErrorCode, ExecutionTarget, JSONRPC_VERSION, JsonRpcRequest,
     JsonRpcResponse, PtyCreateParams, PtyKillParams, PtyKillResult, PtyListParams, PtyListResult,
     PtyResizeParams, PtyResizeResult, SessionCancelTurnParams, SessionCancelTurnResult,
     SessionCreateParams, SessionEventsParams, SessionEventsResult, SessionListParams,
     SessionListResult, SessionSearchParams, SessionSearchResult, SessionSendTurnParams,
     SessionStatus, SessionStopParams, SessionStopResult, SessionSummary, SystemInfoResult,
-    SystemPingResult, SystemShutdownResult, WorkspaceCreateParams, WorkspaceDeleteParams,
-    WorkspaceDeleteResult, WorkspaceListResult, WorkspaceRecord, WorkspaceUpdateLayoutParams,
-    WorkspaceUpdateLayoutResult, WorktreeCreateParams, WorktreeListParams, WorktreeListResult,
+    SystemPingResult, SystemShutdownResult, WorkflowEdge, WorkflowEdgeKind, WorkflowNode,
+    WorkflowNodeTone, WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceDeleteResult,
+    WorkspaceListResult, WorkspaceRecord, WorkspaceUpdateLayoutParams, WorkspaceUpdateLayoutResult,
+    WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams, WorktreeListResult,
     WorktreeRemoveParams, WorktreeRemoveResult,
 };
 use nexum_core::id::{new_id, unix_time_ms};
@@ -182,6 +187,16 @@ async fn dispatch_method(
         "worktree.list" => handle_worktree_list(state, parse_params(params)?).await,
         "worktree.create" => handle_worktree_create(state, parse_params(params)?).await,
         "worktree.remove" => handle_worktree_remove(state, parse_params(params)?).await,
+        "worktree.diff" => handle_worktree_diff(state, parse_params(params)?).await,
+
+        // Attention Inbox 管理
+        "attention.list" => handle_attention_list(state, parse_optional_params(params)?).await,
+        "attention.resolve" => handle_attention_resolve(state, parse_params(params)?).await,
+        "attention.dismiss" => handle_attention_dismiss(state, parse_params(params)?).await,
+
+        // Visual Workflow Canvas 管理
+        "canvas.get_graph" => handle_canvas_get_graph(state, parse_params(params)?).await,
+        "canvas.save_layout" => handle_canvas_save_layout(state, parse_params(params)?).await,
 
         // ドライバー一覧
         "driver.list" => {
@@ -460,6 +475,223 @@ async fn handle_worktree_remove(
     to_json_value(WorktreeRemoveResult { removed: true })
 }
 
+async fn handle_worktree_diff(
+    state: &Arc<AppState>,
+    params: WorktreeDiffParams,
+) -> Result<Value, RpcError> {
+    let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
+    let target_path = match params.worktree_path.as_deref() {
+        Some(raw_path) => {
+            let worktrees = state
+                .worktrees
+                .list_worktrees(Path::new(&workspace.root_path))
+                .await?;
+            let matched = worktrees
+                .iter()
+                .find(|wt| paths_equal(Path::new(raw_path), Path::new(&wt.path)))
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::PathDenied,
+                        format!("worktree_path is not a registered worktree: {raw_path}"),
+                    )
+                })?;
+            PathBuf::from(&matched.path)
+        }
+        None => PathBuf::from(&workspace.root_path),
+    };
+
+    let diff = state
+        .worktrees
+        .diff_worktree(&target_path, params.staged)
+        .await?;
+    to_json_value(diff)
+}
+
+async fn handle_attention_list(
+    state: &Arc<AppState>,
+    params: AttentionListParams,
+) -> Result<Value, RpcError> {
+    let items = state
+        .storage
+        .list_attention_items(
+            params.workspace_id.as_deref(),
+            params.session_id.as_deref(),
+            params.status,
+            params.limit.unwrap_or(0),
+        )
+        .await?;
+    to_json_value(AttentionListResult { items })
+}
+
+async fn handle_attention_resolve(
+    state: &Arc<AppState>,
+    params: AttentionResolveParams,
+) -> Result<Value, RpcError> {
+    let item = state
+        .orchestrator
+        .resolve_attention(&params.attention_id, params.decision)
+        .await?;
+    to_json_value(AttentionResolveResult { item })
+}
+
+async fn handle_attention_dismiss(
+    state: &Arc<AppState>,
+    params: AttentionDismissParams,
+) -> Result<Value, RpcError> {
+    let item = state
+        .orchestrator
+        .dismiss_attention(&params.attention_id, params.reason)
+        .await?;
+    to_json_value(AttentionDismissResult { item })
+}
+
+async fn handle_canvas_get_graph(
+    state: &Arc<AppState>,
+    params: CanvasGetGraphParams,
+) -> Result<Value, RpcError> {
+    let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
+    let sessions = state
+        .storage
+        .list_sessions(Some(&workspace.workspace_id))
+        .await?;
+    let pending_attentions = state
+        .storage
+        .list_attention_items(
+            Some(&workspace.workspace_id),
+            None,
+            Some(AttentionStatus::Pending),
+            1000,
+        )
+        .await?;
+    let mut edges = state
+        .storage
+        .list_workflow_edges(&workspace.workspace_id)
+        .await?;
+    let layout = state
+        .storage
+        .get_canvas_layout(&workspace.workspace_id)
+        .await?;
+
+    // pending_attentions は優先度ソート済みのため、セッションごとの先頭要素が最優先 active_attention_id となる。
+    let mut session_attentions: HashMap<&str, (Option<String>, u32)> = HashMap::new();
+    for item in &pending_attentions {
+        let entry = session_attentions
+            .entry(item.session_id.as_str())
+            .or_insert_with(|| (None, 0));
+        if entry.0.is_none() {
+            entry.0 = Some(item.attention_id.clone());
+        }
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    let mut nodes = Vec::with_capacity(sessions.len());
+    let mut session_ids = HashSet::with_capacity(sessions.len());
+    for session in &sessions {
+        session_ids.insert(session.session_id.as_str());
+        let (active_attention_id, pending_attention_count) = session_attentions
+            .get(session.session_id.as_str())
+            .cloned()
+            .unwrap_or((None, 0));
+
+        let tone = if pending_attention_count > 0 {
+            WorkflowNodeTone::Attention
+        } else {
+            match session.status {
+                SessionStatus::Running => WorkflowNodeTone::Running,
+                SessionStatus::Error => WorkflowNodeTone::Error,
+                SessionStatus::Idle | SessionStatus::Stopped => WorkflowNodeTone::Done,
+            }
+        };
+
+        nodes.push(WorkflowNode {
+            node_id: session.session_id.clone(),
+            node_type: "session".to_owned(),
+            session_id: Some(session.session_id.clone()),
+            title: session.title.clone(),
+            subtitle: Some(session.driver_id.clone()),
+            tone,
+            session_status: session.status,
+            worktree_path: session.worktree_path.clone(),
+            active_attention_id,
+            pending_attention_count,
+            position: layout
+                .as_ref()
+                .and_then(|l| l.positions.get(&session.session_id).copied()),
+        });
+    }
+
+    let mut existing_edges: HashSet<(String, String, u8)> = edges
+        .iter()
+        .map(|edge| {
+            (
+                edge.source_node_id.clone(),
+                edge.target_node_id.clone(),
+                workflow_edge_kind_key(edge.kind),
+            )
+        })
+        .collect();
+
+    for session in &sessions {
+        if let Some(parent_id) = session.parent_session_id.as_deref()
+            && parent_id != session.session_id
+            && session_ids.contains(parent_id)
+            && existing_edges.insert((
+                parent_id.to_owned(),
+                session.session_id.clone(),
+                workflow_edge_kind_key(WorkflowEdgeKind::ParentChild),
+            ))
+        {
+            edges.push(WorkflowEdge {
+                edge_id: format!("derived:{parent_id}:{}", session.session_id),
+                workspace_id: workspace.workspace_id.clone(),
+                source_node_id: parent_id.to_owned(),
+                target_node_id: session.session_id.clone(),
+                kind: WorkflowEdgeKind::ParentChild,
+                label: None,
+                created_at_ms: session.created_at_ms,
+            });
+        }
+    }
+
+    to_json_value(CanvasGetGraphResult {
+        workspace_id: workspace.workspace_id,
+        nodes,
+        edges,
+        layout,
+    })
+}
+
+fn workflow_edge_kind_key(kind: WorkflowEdgeKind) -> u8 {
+    match kind {
+        WorkflowEdgeKind::ParentChild => 0,
+        WorkflowEdgeKind::StageDependency => 1,
+    }
+}
+
+async fn handle_canvas_save_layout(
+    state: &Arc<AppState>,
+    params: CanvasSaveLayoutParams,
+) -> Result<Value, RpcError> {
+    let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
+    let layout = CanvasLayout {
+        workspace_id: workspace.workspace_id,
+        positions: params.positions,
+        viewport: params.viewport,
+        updated_at_ms: unix_time_ms(),
+    };
+    let saved = state.storage.upsert_canvas_layout(&layout).await?;
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::CanvasLayoutUpdated {
+                layout: Box::new(saved.clone()),
+            },
+        )
+        .await;
+    to_json_value(CanvasSaveLayoutResult { layout: saved })
+}
+
 async fn handle_session_list(
     state: &Arc<AppState>,
     params: SessionListParams,
@@ -530,6 +762,30 @@ async fn handle_session_create(
             .unwrap_or_else(|| workspace.root_path.clone()),
     };
 
+    let validated_parent_session_id = match params
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(parent_id) => {
+            let parent = state.storage.get_session(parent_id).await?.ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("parent session not found: {parent_id}"),
+                )
+            })?;
+            if parent.workspace_id != workspace.workspace_id {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!("parent session '{parent_id}' belongs to a different workspace"),
+                ));
+            }
+            Some(parent.session_id)
+        }
+        None => None,
+    };
+
     let title = params
         .title
         .as_deref()
@@ -549,7 +805,7 @@ async fn handle_session_create(
         workspace_id: workspace.workspace_id,
         driver_id: params.driver_id,
         external_session_id: params.resume_external_id.clone(),
-        parent_session_id: None,
+        parent_session_id: validated_parent_session_id.clone(),
         title,
         status: SessionStatus::Idle,
         target: target.clone(),
@@ -562,8 +818,20 @@ async fn handle_session_create(
 
     let persisted = state
         .storage
-        .create_session(&summary, &target, None, params.model_override.as_deref())
+        .create_session(
+            &summary,
+            &target,
+            validated_parent_session_id.as_deref(),
+            params.model_override.as_deref(),
+        )
         .await?;
+
+    if let Some(parent_id) = validated_parent_session_id.as_deref() {
+        state
+            .orchestrator
+            .record_parent_child_edge(&persisted.workspace_id, parent_id, &persisted.session_id)
+            .await?;
+    }
 
     if params.fork_session == Some(true) && params.resume_external_id.is_some() {
         state.orchestrator.mark_pending_fork(&session_id).await;
