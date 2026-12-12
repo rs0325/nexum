@@ -5,12 +5,16 @@
     "connected": "接続済み",
     "reconnecting": "再接続待機",
     "unauthorized": "未認証",
-    "error": "エラー"
+    "error": "エラー",
+    "syncing": "再同期中"
   },
   "header": {
     "language": "表示言語",
     "themeToLight": "ライトテーマに切り替え",
-    "themeToDark": "ダークテーマに切り替え"
+    "themeToDark": "ダークテーマに切り替え",
+    "toggleSidebar": "サイドバーの表示を切り替え",
+    "workspace": "アクティブなワークスペース",
+    "noWorkspace": "ワークスペースなし"
   },
   "language": {
     "ja": "日本語",
@@ -44,6 +48,123 @@
     "unauthorizedBody": "{{daemon}} が再起動するとトークンは再生成されます。最新のトークンを設定してから再接続してください。",
     "reconnectingTitle": "{{daemon}} に接続できません",
     "reconnectingBody": "{{daemon}} が起動しているか確認してください。自動で再接続を試みています。",
-    "errorTitle": "{{daemon}} がエラーを返しました"
+    "errorTitle": "{{daemon}} がエラーを返しました",
+    "hydrationFailedTitle": "{{daemon}} から初期状態を取得できませんでした",
+    "hydrationRetry": "再試行"
+  },
+  "common": {
+    "close": "閉じる",
+    "create": "作成",
+    "optional": "任意"
+  },
+  "workspaces": {
+    "title": "ワークスペース",
+    "add": "ワークスペースを追加",
+    "path": "パス",
+    "pathPlaceholder": "リポジトリのルートパス",
+    "name": "表示名",
+    "namePlaceholder": "省略時はフォルダ名",
+    "delete": "{{name}} を削除",
+    "deleteConfirm": "ワークスペース「{{name}}」の登録を解除しますか？ファイルは削除されません。",
+    "empty": "ワークスペースが登録されていません。",
+    "git": "Git"
+  },
+  "worktrees": {
+    "title": "Worktree",
+    "main": "main",
+    "detached": "detached",
+    "branch": "ブランチ名",
+    "branchPlaceholder": "feature/example",
+    "createBranch": "新規ブランチを作成",
+    "add": "Worktree を追加",
+    "remove": "{{name}} を削除",
+    "removeConfirm": "Worktree「{{name}}」を削除しますか？",
+    "empty": "Worktree はありません。",
+    "notGit": "Git リポジトリではありません。"
+  },
+  "sessions": {
+    "title": "セッション",
+    "add": "セッションを追加",
+    "empty": "セッションはありません。",
+    "driver": "ドライバー",
+    "unavailable": "利用不可",
+    "worktree": "作業ツリー",
+    "worktreeNone": "ワークスペースのルート",
+    "sessionTitle": "タイトル",
+    "titlePlaceholder": "省略時は自動設定",
+    "noDrivers": "利用できるドライバーがありません。"
+  },
+  "sessionStatus": {
+    "idle": "待機中",
+    "running": "実行中",
+    "attention": "要対応",
+    "lease-wait": "リース待ち",
+    "error": "エラー",
+    "stopped": "停止"
+  },
+  "terminals": {
+    "title": "ターミナル",
+    "new": "新規ターミナル",
+    "empty": "ターミナルはありません。",
+    "alive": "実行中",
+    "exited": "終了",
+    "kill": "{{name}} を終了"
+  },
+  "search": {
+    "title": "メッセージ検索",
+    "placeholder": "全セッションのメッセージを検索",
+    "submit": "検索",
+    "empty": "一致するメッセージはありません。"
+  },
+  "dock": {
+    "loading": "ワークスペースを読み込んでいます…",
+    "emptyTitle": "パネルが開かれていません",
+    "emptyBody": "サイドバーからセッションやターミナルを開くと、ここでタブ化・分割できます。",
+    "noWorkspaceTitle": "ワークスペースを追加してください",
+    "noWorkspaceBody": "サイドバーからリポジトリのパスを登録すると、セッションとターミナルを開けます。",
+    "layoutRestoreFailed": "保存されたレイアウトを復元できなかったため、空のレイアウトで開きました。"
+  },
+  "agent": {
+    "notFound": "このセッションは存在しません。",
+    "loading": "会話履歴を読み込んでいます…",
+    "loadFailed": "会話履歴を取得できませんでした: {{message}}",
+    "retry": "再試行",
+    "emptyTimeline": "まだメッセージはありません。最初のプロンプトを送信してください。",
+    "stop": "停止",
+    "cancel": "キャンセル",
+    "send": "送信",
+    "promptLabel": "プロンプト",
+    "promptPlaceholder": "プロンプトを入力（Ctrl/⌘ + Enter で送信）",
+    "you": "あなた",
+    "assistant": "アシスタント",
+    "thinking": "思考プロセス",
+    "toolArguments": "引数",
+    "toolOutput": "出力",
+    "toolRunning": "実行中",
+    "toolOk": "成功",
+    "toolError": "エラー",
+    "usage": "入力 {{input}} / 出力 {{output}} トークン",
+    "attention": "対応が必要です: {{reason}}",
+    "lease": "{{target}} ({{user}}) のリース待ち: {{scope}}",
+    "compacted": "コンテキストを圧縮しました: {{summary}}",
+    "subagent": "サブエージェント {{session}} を接続しました",
+    "subagentRole": "サブエージェント {{session}}（{{role}}）を接続しました",
+    "sessionError": "{{code}}: {{message}}",
+    "stopReason": {
+      "completed": "完了",
+      "cancelled": "キャンセル済み",
+      "error": "エラーで終了"
+    },
+    "externalSession": "外部セッション {{id}}"
+  },
+  "pty": {
+    "notFound": "このターミナルは存在しません。",
+    "loading": "ターミナルを読み込んでいます…",
+    "exited": "終了（コード {{code}}）",
+    "exitedUnknown": "終了",
+    "running": "実行中",
+    "disconnected": "切断",
+    "restart": "再起動",
+    "close": "閉じる"
   }
 }

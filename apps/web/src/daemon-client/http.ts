@@ -25,15 +25,19 @@ export async function fetchHealth(httpUrl: string): Promise<HealthResponse> {
   return (await res.json()) as HealthResponse;
 }
 
-/** 認証付き `POST /api/rpc` で `method` を呼び出し、`result` を返す。 */
-export async function callRpc<T>(config: NexumBootstrapConfig, method: string): Promise<T> {
+/** 認証付き `POST /api/rpc` で `method` を呼び出し、`result` を返す。`params` 省略時は送信しない。 */
+export async function callRpc<TResult, TParams = unknown>(
+  config: NexumBootstrapConfig,
+  method: string,
+  params?: TParams,
+): Promise<TResult> {
   const res = await fetch(`${config.daemon_http_url}/api/rpc`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${config.auth_token}`,
     },
-    body: JSON.stringify({ jsonrpc: "2.0", id: nextRpcId++, method }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: nextRpcId++, method, params }),
   });
   if (res.status === 401) throw new DaemonUnauthorizedError();
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -42,5 +46,5 @@ export async function callRpc<T>(config: NexumBootstrapConfig, method: string): 
     if (body.error.code === "unauthorized") throw new DaemonUnauthorizedError();
     throw new DaemonRpcError(body.error);
   }
-  return body.result as T;
+  return body.result as TResult;
 }

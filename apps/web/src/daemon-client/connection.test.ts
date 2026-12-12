@@ -269,6 +269,54 @@ describe("DaemonConnection", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("同期ハンドラへ封筒・切断・系列リセットを通知し、確定 seq_id を last_seq_id に使う", async () => {
+    stubDaemon();
+    let current = config;
+    const loader = vi.fn(async () => current);
+    const sync = {
+      resumeSeqId: vi.fn(() => 2),
+      onEnvelope: vi.fn(),
+      onDisconnected: vi.fn(),
+      onSequenceReset: vi.fn(),
+    };
+    const connection = new DaemonConnection(config, loader);
+    connection.setSyncHandler(sync);
+    connection.start();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(new URL(FakeWebSocket.latest.url).searchParams.get("last_seq_id")).toBe("2");
+
+    const connectedEnvelope = {
+      seq_id: 8,
+      timestamp_ms: 1,
+      event: { type: "connected" as const, server_version: "0.2", current_seq_id: 8 },
+    };
+    FakeWebSocket.latest.emit(connectedEnvelope);
+    expect(sync.onEnvelope).toHaveBeenCalledWith(connectedEnvelope);
+
+    FakeWebSocket.latest.serverClose();
+    expect(sync.onDisconnected).toHaveBeenCalledTimes(1);
+    expect(sync.onSequenceReset).not.toHaveBeenCalled();
+
+    current = refreshedConfig;
+    await connection.resyncBootstrap();
+    expect(sync.onSequenceReset).toHaveBeenCalledTimes(1);
+    connection.stop();
+  });
+
+  it("callRpc は現在の設定で params 付きの JSON-RPC を送る", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ jsonrpc: "2.0", id: 1, result: { workspaces: [] } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const connection = new DaemonConnection(config);
+    await expect(connection.callRpc("workspace.delete", { workspace_id: "w1" })).resolves.toEqual({ workspaces: [] });
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({ method: "workspace.delete", params: { workspace_id: "w1" } });
+
+    await connection.callRpc("workspace.list");
+    const [, listInit] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(listInit.body))).not.toHaveProperty("params");
+    await expect(new DaemonConnection(null).callRpc("workspace.list")).rejects.toThrow("not configured");
+  });
+
   it("buildWsUrl は初回接続で last_seq_id を付けない", () => {
     expect(buildWsUrl(config, 0)).toBe("ws://127.0.0.1:47820/ws?token=tok%2Fen%2B1");
   });

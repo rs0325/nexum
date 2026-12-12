@@ -1,0 +1,166 @@
+import "@xterm/xterm/css/xterm.css";
+import "./pty-terminal.css";
+import type { PtyInfo } from "@nexum/rpc-types";
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal, type ITheme } from "@xterm/xterm";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useTranslation } from "react-i18next";
+import { Icon } from "../components/icons";
+import { useAction } from "../components/useAction";
+import { useCore, useCoreState } from "../core-store";
+import { connectPtySocket } from "../daemon-client/pty-socket";
+
+/** `--nx-*` トークンから端末配色を組み立てる。 */
+function terminalTheme(): ITheme {
+  const style = getComputedStyle(document.documentElement);
+  const token = (name: string) => style.getPropertyValue(name).trim();
+  return {
+    background: token("--nx-bg"),
+    foreground: token("--nx-text"),
+    cursor: token("--nx-accent"),
+    cursorAccent: token("--nx-bg"),
+    selectionBackground: token("--nx-accent-soft"),
+    red: token("--nx-status-error"),
+    green: token("--nx-status-done"),
+    yellow: token("--nx-status-attention"),
+    blue: token("--nx-status-running"),
+    magenta: token("--nx-status-lease-wait"),
+  };
+}
+
+type SocketState = { kind: "open" } | { kind: "exited"; exitCode?: number } | { kind: "disconnected" };
+
+/** `@xterm/xterm` と PTY WebSocket を接続した端末パネル。Dock から独立チャンクとして遅延ロードする。 */
+export default function PtyTerminalPanel({
+  ptyId,
+  onRestarted,
+  onClose,
+}: {
+  ptyId: string;
+  onRestarted: (pty: PtyInfo) => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const { store, connection } = useCore();
+  const pty = useCoreState((s) => s.ptys[ptyId]);
+  const hydrated = useCoreState((s) => s.hydrated);
+  const config = useSyncExternalStore(connection.subscribe, () => connection.getSnapshot().config);
+  const present = pty !== undefined;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [socketState, setSocketState] = useState<SocketState>({ kind: "open" });
+  const action = useAction();
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !config || !present) return;
+    const terminal = new Terminal({
+      fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--nx-font-mono").trim(),
+      fontSize: 12,
+      cursorBlink: true,
+      scrollback: 5000,
+      theme: terminalTheme(),
+    });
+    const fit = new FitAddon();
+    terminal.loadAddon(fit);
+    terminal.open(container);
+
+    setSocketState({ kind: "open" });
+    const socket = connectPtySocket(config, ptyId, {
+      onOutput: (data) => terminal.write(data),
+      onExit: (exitCode) => setSocketState({ kind: "exited", exitCode }),
+      onClose: () => setSocketState((prev) => (prev.kind === "exited" ? prev : { kind: "disconnected" })),
+    });
+    terminal.onData((data) => socket.sendInput(data));
+    terminal.onResize(({ cols, rows }) => socket.sendResize(cols, rows));
+
+    const refit = () => {
+      if (container.clientWidth === 0 || container.clientHeight === 0) return;
+      try {
+        fit.fit();
+      } catch {
+        // フォント未計測などで寸法を求められない間は現在の大きさを維持する。
+      }
+    };
+    refit();
+    socket.sendResize(terminal.cols, terminal.rows);
+    const resizeObserver = new ResizeObserver(refit);
+    resizeObserver.observe(container);
+    const themeObserver = new MutationObserver(() => {
+      terminal.options.theme = terminalTheme();
+    });
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+
+    return () => {
+      resizeObserver.disconnect();
+      themeObserver.disconnect();
+      socket.close();
+      terminal.dispose();
+    };
+  }, [config, ptyId, present]);
+
+  if (!pty) {
+    return (
+      <div className="panel-placeholder">
+        <p>{hydrated ? t("pty.notFound") : t("pty.loading")}</p>
+        {hydrated && (
+          <button type="button" className="button" onClick={onClose}>
+            {t("pty.close")}
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  const exitCode = socketState.kind === "exited" ? socketState.exitCode : pty.exitCode;
+  const exited = pty.exited || socketState.kind === "exited";
+  const tone = exited ? "stopped" : socketState.kind === "disconnected" ? "attention" : "running";
+  const statusLabel = exited
+    ? exitCode === undefined
+      ? t("pty.exitedUnknown")
+      : t("pty.exited", { code: exitCode })
+    : socketState.kind === "disconnected"
+      ? t("pty.disconnected")
+      : t("pty.running");
+
+  const restart = () =>
+    void action.run(async () => {
+      const next = await store.createPty({
+        workspace_id: pty.info.workspace_id,
+        cwd: pty.info.cwd,
+        shell: pty.info.shell,
+        cols: pty.info.cols,
+        rows: pty.info.rows,
+      });
+      onRestarted(next);
+    });
+
+  return (
+    <div className="pty-panel">
+      <header className="pty-header">
+        <Icon name="terminal" />
+        <span className="pty-cwd mono">{pty.info.cwd}</span>
+        <span className="tone-badge" data-tone={tone}>
+          {statusLabel}
+        </span>
+        {exited && (
+          <>
+            <button type="button" className="button" disabled={action.pending} onClick={restart}>
+              <Icon name="refresh" />
+              {t("pty.restart")}
+            </button>
+            <button type="button" className="button" onClick={onClose}>
+              <Icon name="x" />
+              {t("pty.close")}
+            </button>
+          </>
+        )}
+      </header>
+      {action.error && (
+        <p className="form-error mono" role="alert">
+          {action.error}
+        </p>
+      )}
+      <div ref={containerRef} className="pty-surface" />
+    </div>
+  );
+}

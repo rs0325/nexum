@@ -5,8 +5,44 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { DaemonConnection } from "./daemon-client";
 import i18n, { LANGUAGE_STORAGE_KEY } from "./i18n";
+import { FakeWebSocket, jsonResponse } from "./test-support";
 import { THEME_STORAGE_KEY } from "./theme";
 import { resetUiReadyForTest } from "./ui-ready";
+import type { DockOpenRequest } from "./views/dockTypes";
+
+const dockProps = vi.hoisted(() => [] as { workspaceId: string; openRequest: DockOpenRequest | null }[]);
+vi.mock("./views/WorkspaceDockView", () => ({
+  default: (props: { workspaceId: string; openRequest: DockOpenRequest | null }) => {
+    dockProps.push(props);
+    return <div data-testid="dock">{props.workspaceId}</div>;
+  },
+}));
+
+const rpcResults: Record<string, unknown> = {
+  "system.info": { app_name: "Nexum", daemon_name: "nexumd", version: "0.2", pid: 1, uptime_ms: 100 },
+  "workspace.list": {
+    workspaces: [
+      { workspace_id: "w1", name: "alpha-repo", root_path: "/work/alpha", is_git_repo: true, created_at_ms: 1, updated_at_ms: 1 },
+    ],
+  },
+  "driver.list": { drivers: [] },
+  "session.list": {
+    sessions: [
+      {
+        session_id: "s1",
+        workspace_id: "w1",
+        driver_id: "mock",
+        title: "Fix login",
+        status: "running",
+        target: { kind: "local", working_dir: "/work/alpha" },
+        created_at_ms: 1,
+        updated_at_ms: 1,
+      },
+    ],
+  },
+  "pty.list": { ptys: [] },
+  "worktree.list": { worktrees: [{ path: "/work/alpha", branch: "develop", is_main: true, is_bare: false, is_detached: false }] },
+};
 
 describe("App", () => {
   afterEach(async () => {
@@ -185,6 +221,50 @@ describe("App", () => {
       expect(loader).toHaveBeenLastCalledWith(true);
       expect(screen.getByText("http://127.0.0.1:47820")).toBeTruthy();
     });
+    connection.stop();
+  });
+
+  it("初回接続のハイドレーション後にサイドバーと遅延 Dock を表示し、セッション選択を Dock へ渡す", async () => {
+    dockProps.length = 0;
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/health")) return jsonResponse({ status: "ok", version: "0.2", pid: 1, uptime_ms: 100 });
+        const { method } = JSON.parse(String(init?.body)) as { method: string };
+        return jsonResponse({ jsonrpc: "2.0", id: 1, result: rpcResults[method] });
+      }),
+    );
+    const connection = new DaemonConnection({
+      daemon_http_url: "http://127.0.0.1:47820",
+      daemon_ws_url: "ws://127.0.0.1:47820/ws",
+      auth_token: "t",
+    });
+    render(<App connection={connection} />);
+    await vi.waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
+    act(() => {
+      FakeWebSocket.latest.emit({
+        seq_id: 3,
+        timestamp_ms: 1,
+        event: { type: "connected", server_version: "0.2", current_seq_id: 3 },
+      });
+    });
+
+    await screen.findByText("Fix login");
+    expect(screen.getAllByText("alpha-repo").length).toBeGreaterThan(0);
+    expect((screen.getByRole("combobox", { name: "アクティブなワークスペース" }) as HTMLSelectElement).value).toBe("w1");
+    expect(screen.getByRole("status").textContent).toContain("接続済み");
+    expect(await screen.findByText("develop")).toBeTruthy();
+    expect((await screen.findByTestId("dock")).textContent).toBe("w1");
+
+    fireEvent.click(screen.getByText("Fix login"));
+    await vi.waitFor(() =>
+      expect(dockProps[dockProps.length - 1].openRequest?.ref).toEqual({ kind: "session", sessionId: "s1" }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "サイドバーの表示を切り替え" }));
+    expect(screen.queryByText("Fix login")).toBeNull();
     connection.stop();
   });
 

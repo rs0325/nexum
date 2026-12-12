@@ -1,10 +1,16 @@
 import brand from "virtual:nexum-brand";
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import { Icon } from "./components/icons";
+import { Sidebar } from "./components/Sidebar";
+import { CoreProvider, CoreStore, useCore, useCoreState, type SyncStatus } from "./core-store";
 import type { ConnectionSnapshot, ConnectionStatus, DaemonConnection } from "./daemon-client";
 import { LANGUAGES } from "./i18n";
 import { applyTheme, storedTheme, type Theme } from "./theme";
 import { notifyUiReady, notifyWarmReady } from "./ui-ready";
+import type { DockOpenRequest, DockPanelRef } from "./views/dockTypes";
+
+const WorkspaceDockView = lazy(() => import("./views/WorkspaceDockView"));
 
 function formatUptime(ms: number): string {
   const total = Math.floor(ms / 1000);
@@ -53,13 +59,14 @@ function ThemeIcon({ theme }: { theme: Theme }) {
   );
 }
 
-function StatusPill({ status }: { status: ConnectionStatus }) {
+function StatusPill({ status, sync }: { status: ConnectionStatus; sync: SyncStatus }) {
   const { t } = useTranslation();
+  const shown = status === "connected" && (sync === "hydrating" || sync === "replaying") ? "syncing" : status;
   return (
-    <span className="status-pill" data-status={status} role="status">
+    <span className="status-pill" data-status={shown} role="status">
       <span className="status-dot" aria-hidden="true" />
       <span className="status-daemon">{brand.daemonName}</span>
-      {t(`status.${status}`)}
+      {t(`status.${shown}`)}
     </span>
   );
 }
@@ -115,100 +122,36 @@ function Notice({ snapshot }: { snapshot: ConnectionSnapshot }) {
   }
 }
 
-/** M0 ステータスシェル。`nexumd` 接続状態とデーモン情報を表示する。 */
-export function App({ connection }: { connection: DaemonConnection }) {
+/** ハイドレーション失敗の通知。再試行は再接続で `connected` から取り直す。 */
+function HydrationErrorNotice({ connection }: { connection: DaemonConnection }) {
+  const { t } = useTranslation();
+  const sync = useCoreState((s) => s.connectionStatus);
+  const error = useCoreState((s) => s.lastError);
+  if (sync !== "error" || !error) return null;
+  return (
+    <section className="notice" data-tone="error" role="alert">
+      <h2>{t("notice.hydrationFailedTitle", { daemon: brand.daemonName })}</h2>
+      <p className="mono">{error}</p>
+      <div>
+        <button type="button" className="button" onClick={() => connection.reconnect()}>
+          {t("notice.hydrationRetry")}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** 初期ハイドレーション前に表示するデーモン接続状態ページ。 */
+function StatusPage({ connection, snapshot }: { connection: DaemonConnection; snapshot: ConnectionSnapshot }) {
   const { t, i18n } = useTranslation();
-  const snapshot = useSyncExternalStore(connection.subscribe, connection.getSnapshot);
-  const [theme, setTheme] = useState(storedTheme);
   const now = useNow(snapshot.nextRetryAt !== null);
   const unknown = t("daemon.unknown");
-  const { info, config, bootstrapReady } = snapshot;
-
-  useEffect(() => {
-    connection.start();
-    return () => connection.stop();
-  }, [connection]);
-
-  useEffect(() => {
-    if (!bootstrapReady) return;
-    const frame = requestAnimationFrame(notifyUiReady);
-    return () => cancelAnimationFrame(frame);
-  }, [bootstrapReady]);
-
-  useEffect(() => {
-    const subscribeWarm = window.__NEXUM_ON_WARM_SHOWN__;
-    if (typeof subscribeWarm !== "function") return;
-    const pendingCancels = new Set<() => void>();
-    const unsubscribe = subscribeWarm(({ reopenSeq, hiddenBench }) => {
-      void connection.resyncBootstrap();
-      if (hiddenBench === true) {
-        let cancel: () => void;
-        const timer = setTimeout(() => {
-          pendingCancels.delete(cancel);
-          notifyWarmReady(reopenSeq);
-        }, 0);
-        cancel = () => clearTimeout(timer);
-        pendingCancels.add(cancel);
-      } else {
-        let cancel: () => void;
-        const frame = requestAnimationFrame(() => {
-          pendingCancels.delete(cancel);
-          notifyWarmReady(reopenSeq);
-        });
-        cancel = () => cancelAnimationFrame(frame);
-        pendingCancels.add(cancel);
-      }
-    });
-    return () => {
-      unsubscribe();
-      for (const cancel of pendingCancels) cancel();
-      pendingCancels.clear();
-    };
-  }, [connection]);
-
-  const toggleTheme = () => {
-    const next: Theme = theme === "dark" ? "light" : "dark";
-    applyTheme(next);
-    setTheme(next);
-  };
-
+  const { info, config } = snapshot;
   return (
-    <div className="shell">
-      <header className="topbar">
-        <div className="brand">
-          <LogoMark />
-          <span className="brand-name">{brand.appName}</span>
-          <span className="badge mono">v{brand.version}</span>
-        </div>
-        <div className="topbar-actions">
-          <StatusPill status={snapshot.status} />
-          <div className="segmented" role="group" aria-label={t("header.language")}>
-            {LANGUAGES.map((lang) => (
-              <button
-                key={lang}
-                type="button"
-                lang={lang}
-                aria-pressed={i18n.resolvedLanguage === lang}
-                onClick={() => void i18n.changeLanguage(lang)}
-              >
-                {t(`language.${lang}`)}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label={t(theme === "dark" ? "header.themeToLight" : "header.themeToDark")}
-            title={t(theme === "dark" ? "header.themeToLight" : "header.themeToDark")}
-            onClick={toggleTheme}
-          >
-            <ThemeIcon theme={theme} />
-          </button>
-        </div>
-      </header>
-
+    <div className="page">
       <main className="content">
         <Notice snapshot={snapshot} />
+        <HydrationErrorNotice connection={connection} />
         <div className="cards">
           <section className="card">
             <header className="card-header">
@@ -278,5 +221,189 @@ export function App({ connection }: { connection: DaemonConnection }) {
         </div>
       </main>
     </div>
+  );
+}
+
+function WorkspacePicker() {
+  const { t } = useTranslation();
+  const { store } = useCore();
+  const workspaces = useCoreState((s) => s.workspaces);
+  const order = useCoreState((s) => s.workspaceOrder);
+  const activeId = useCoreState((s) => s.activeWorkspaceId);
+  return (
+    <select
+      className="workspace-picker"
+      aria-label={t("header.workspace")}
+      value={activeId ?? ""}
+      disabled={order.length === 0}
+      onChange={(e) => store.setActiveWorkspace(e.target.value)}
+    >
+      {order.length === 0 && <option value="">{t("header.noWorkspace")}</option>}
+      {order.map((id) => (
+        <option key={id} value={id}>
+          {workspaces[id].name}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/** サイドバーと遅延ロードする画面分割 Dock からなるワークベンチ。 */
+function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; sidebarOpen: boolean }) {
+  const { t } = useTranslation();
+  const activeId = useCoreState((s) => s.activeWorkspaceId);
+  const [openRequest, setOpenRequest] = useState<DockOpenRequest | null>(null);
+  const open = useCallback(
+    (workspaceId: string, ref: DockPanelRef) =>
+      setOpenRequest((prev) => ({ workspaceId, ref, nonce: (prev?.nonce ?? 0) + 1 })),
+    [],
+  );
+  const handled = useCallback(
+    (nonce: number) => setOpenRequest((prev) => (prev?.nonce === nonce ? null : prev)),
+    [],
+  );
+  return (
+    <div className="workbench">
+      {sidebarOpen && <Sidebar onOpen={open} />}
+      <main className="dock-area">
+        <Notice snapshot={snapshot} />
+        {activeId ? (
+          <Suspense fallback={<div className="panel-placeholder">{t("dock.loading")}</div>}>
+            <WorkspaceDockView key={activeId} workspaceId={activeId} openRequest={openRequest} onOpenHandled={handled} />
+          </Suspense>
+        ) : (
+          <div className="panel-placeholder">
+            <h2>{t("dock.noWorkspaceTitle")}</h2>
+            <p className="muted">{t("dock.noWorkspaceBody")}</p>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+/**
+ * アプリシェル。初期ハイドレーション前は `nexumd` 接続状態を、完了後はワークベンチを表示する。
+ *
+ * 初回フレームは Dock の遅延ロードを待たずに描画し、ブートストラップ解決後の rAF で `notifyUiReady` を通知する。
+ */
+export function App({ connection }: { connection: DaemonConnection }) {
+  const { t, i18n } = useTranslation();
+  const snapshot = useSyncExternalStore(connection.subscribe, connection.getSnapshot);
+  const store = useMemo(() => new CoreStore(connection.callRpc), [connection]);
+  const sync = useSyncExternalStore(store.subscribe, () => store.getState().connectionStatus);
+  const hydrated = useSyncExternalStore(store.subscribe, () => store.getState().hydrated);
+  const [theme, setTheme] = useState(storedTheme);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const { bootstrapReady } = snapshot;
+  const coreValue = useMemo(() => ({ store, connection }), [store, connection]);
+
+  useEffect(() => {
+    connection.setSyncHandler(store);
+    connection.start();
+    return () => {
+      connection.stop();
+      connection.setSyncHandler(null);
+    };
+  }, [connection, store]);
+
+  useEffect(() => {
+    if (!bootstrapReady) return;
+    const frame = requestAnimationFrame(notifyUiReady);
+    return () => cancelAnimationFrame(frame);
+  }, [bootstrapReady]);
+
+  useEffect(() => {
+    const subscribeWarm = window.__NEXUM_ON_WARM_SHOWN__;
+    if (typeof subscribeWarm !== "function") return;
+    const pendingCancels = new Set<() => void>();
+    const unsubscribe = subscribeWarm(({ reopenSeq, hiddenBench }) => {
+      void connection.resyncBootstrap();
+      if (hiddenBench === true) {
+        let cancel: () => void;
+        const timer = setTimeout(() => {
+          pendingCancels.delete(cancel);
+          notifyWarmReady(reopenSeq);
+        }, 0);
+        cancel = () => clearTimeout(timer);
+        pendingCancels.add(cancel);
+      } else {
+        let cancel: () => void;
+        const frame = requestAnimationFrame(() => {
+          pendingCancels.delete(cancel);
+          notifyWarmReady(reopenSeq);
+        });
+        cancel = () => cancelAnimationFrame(frame);
+        pendingCancels.add(cancel);
+      }
+    });
+    return () => {
+      unsubscribe();
+      for (const cancel of pendingCancels) cancel();
+      pendingCancels.clear();
+    };
+  }, [connection]);
+
+  const toggleTheme = () => {
+    const next: Theme = theme === "dark" ? "light" : "dark";
+    applyTheme(next);
+    setTheme(next);
+  };
+
+  return (
+    <CoreProvider value={coreValue}>
+      <div className="shell">
+        <header className="topbar">
+          <div className="brand">
+            {hydrated && (
+              <button
+                type="button"
+                className="icon-button ghost"
+                aria-label={t("header.toggleSidebar")}
+                title={t("header.toggleSidebar")}
+                aria-pressed={sidebarOpen}
+                onClick={() => setSidebarOpen(!sidebarOpen)}
+              >
+                <Icon name="sidebar" />
+              </button>
+            )}
+            <LogoMark />
+            <span className="brand-name">{brand.appName}</span>
+            <span className="badge mono">v{brand.version}</span>
+            {hydrated && <WorkspacePicker />}
+          </div>
+          <div className="topbar-actions">
+            <StatusPill status={snapshot.status} sync={sync} />
+            <div className="segmented" role="group" aria-label={t("header.language")}>
+              {LANGUAGES.map((lang) => (
+                <button
+                  key={lang}
+                  type="button"
+                  lang={lang}
+                  aria-pressed={i18n.resolvedLanguage === lang}
+                  onClick={() => void i18n.changeLanguage(lang)}
+                >
+                  {t(`language.${lang}`)}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={t(theme === "dark" ? "header.themeToLight" : "header.themeToDark")}
+              title={t(theme === "dark" ? "header.themeToLight" : "header.themeToDark")}
+              onClick={toggleTheme}
+            >
+              <ThemeIcon theme={theme} />
+            </button>
+          </div>
+        </header>
+        {hydrated ? (
+          <Workbench snapshot={snapshot} sidebarOpen={sidebarOpen} />
+        ) : (
+          <StatusPage connection={connection} snapshot={snapshot} />
+        )}
+      </div>
+    </CoreProvider>
   );
 }

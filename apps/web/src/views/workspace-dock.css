@@ -1,0 +1,275 @@
+/* Dockview を --nx-* トークンへ統合する（ライト/ダークは [data-theme] の切替に追従）。 */
+
+.nx-dock {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.nx-dock-view {
+  flex: 1;
+  min-height: 0;
+}
+
+.nx-dock .dockview-theme-dark {
+  color-scheme: inherit;
+  --dv-group-view-background-color: var(--nx-bg);
+  --dv-tabs-and-actions-container-background-color: var(--nx-surface);
+  --dv-tabs-and-actions-container-height: 32px;
+  --dv-tabs-and-actions-container-font-size: 12px;
+  --dv-activegroup-visiblepanel-tab-background-color: var(--nx-bg);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--nx-surface);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--nx-bg);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--nx-surface);
+  --dv-activegroup-visiblepanel-tab-color: var(--nx-text);
+  --dv-activegroup-hiddenpanel-tab-color: var(--nx-text-muted);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--nx-text-muted);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--nx-text-muted);
+  --dv-tab-divider-color: var(--nx-border);
+  --dv-separator-border: var(--nx-border);
+  --dv-paneview-header-border-color: var(--nx-border);
+  --dv-paneview-active-outline-color: var(--nx-accent);
+  --dv-sash-color: transparent;
+  --dv-active-sash-color: var(--nx-accent);
+  --dv-drag-over-background-color: var(--nx-accent-soft);
+  --dv-drag-over-border-color: var(--nx-accent);
+  --dv-edge-dock-indicator-color: var(--nx-accent);
+  --dv-icon-hover-background-color: var(--nx-surface-hover);
+  --dv-tabs-container-scrollbar-color: var(--nx-border-strong);
+  --dv-floating-border: 1px solid var(--nx-border-strong);
+  font-family: var(--nx-font-sans);
+}
+
+.nx-dock .dv-tab {
+  border-right: 1px solid var(--nx-border);
+}
+
+.nx-dock .dv-groupview.dv-active-group > .dv-tabs-and-actions-container .dv-tab.dv-active-tab {
+  box-shadow: inset 0 2px 0 var(--nx-accent);
+}
+
+.dock-watermark {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--nx-space-2);
+  height: 100%;
+  padding: var(--nx-space-6);
+  text-align: center;
+}
+
+.dock-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nx-space-2);
+  padding: var(--nx-space-1) var(--nx-space-2) var(--nx-space-1) var(--nx-space-3);
+  border-bottom: 1px solid var(--nx-border);
+  background: color-mix(in srgb, var(--nx-status-attention) 12%, var(--nx-surface));
+  font-size: 12px;
+}
+
+/* Agent session panel */
+
+.agent-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--nx-bg);
+}
+
+.agent-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--nx-space-2);
+  min-height: 40px;
+  padding: var(--nx-space-1) var(--nx-space-3);
+  border-bottom: 1px solid var(--nx-border);
+  background: var(--nx-surface);
+}
+
+.agent-heading {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.agent-heading h2,
+.agent-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-sub,
+.agent-usage {
+  color: var(--nx-text-muted);
+  font-size: 11px;
+}
+
+.timeline {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--nx-space-3);
+  min-height: 0;
+  padding: var(--nx-space-3) var(--nx-space-4);
+  overflow-y: auto;
+}
+
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+}
+
+.message {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-1);
+  padding: var(--nx-space-2) var(--nx-space-3);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface);
+}
+
+.message[data-role="user"] {
+  border-color: color-mix(in srgb, var(--nx-accent) 35%, var(--nx-border));
+  background: var(--nx-accent-soft);
+}
+
+.message-role {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+  color: var(--nx-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.message-body {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.thought,
+.tool-card {
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-bg);
+}
+
+.thought > summary,
+.tool-card > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+  padding: 2px var(--nx-space-2);
+  color: var(--nx-text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.thought-body {
+  padding: var(--nx-space-1) var(--nx-space-2) var(--nx-space-2);
+  color: var(--nx-text-muted);
+  font-style: italic;
+  white-space: pre-wrap;
+}
+
+.tool-name {
+  color: var(--nx-text);
+}
+
+.tool-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-badge {
+  margin-left: auto;
+  padding: 0 var(--nx-space-2);
+  border-radius: var(--nx-radius-full);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.tool-badge[data-status="running"] {
+  background: color-mix(in srgb, var(--nx-status-running) 16%, transparent);
+}
+
+.tool-badge[data-status="ok"] {
+  background: color-mix(in srgb, var(--nx-status-done) 16%, transparent);
+}
+
+.tool-badge[data-status="error"] {
+  background: color-mix(in srgb, var(--nx-status-error) 18%, transparent);
+}
+
+.tool-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-1);
+  padding: 0 var(--nx-space-2) var(--nx-space-2);
+}
+
+.tool-body .code {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.tool-label {
+  color: var(--nx-text-muted);
+  font-size: 11px;
+}
+
+.inline-notice {
+  padding: var(--nx-space-1) var(--nx-space-2);
+  border-left: 3px solid var(--tone, var(--nx-border-strong));
+  color: var(--nx-text-muted);
+  font-size: 12px;
+}
+
+.turn-meta {
+  display: flex;
+  gap: var(--nx-space-3);
+  color: var(--nx-text-muted);
+  font-size: 11px;
+}
+
+.composer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  padding: var(--nx-space-2) var(--nx-space-3);
+  border-top: 1px solid var(--nx-border);
+  background: var(--nx-surface);
+}
+
+.composer .form-error {
+  margin: 0;
+}
+
+.composer textarea {
+  resize: vertical;
+  min-height: 56px;
+  max-height: 40vh;
+  padding: var(--nx-space-2);
+  line-height: 1.5;
+}
+
+.composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--nx-space-2);
+}
