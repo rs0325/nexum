@@ -1,0 +1,49 @@
+{
+  "status": {
+    "unconfigured": "未設定",
+    "connecting": "接続しています",
+    "connected": "接続済み",
+    "reconnecting": "再接続待機",
+    "unauthorized": "未認証",
+    "error": "エラー"
+  },
+  "header": {
+    "language": "表示言語",
+    "themeToLight": "ライトテーマに切り替え",
+    "themeToDark": "ダークテーマに切り替え"
+  },
+  "language": {
+    "ja": "日本語",
+    "en": "English"
+  },
+  "daemon": {
+    "title": "デーモン",
+    "name": "名前",
+    "version": "バージョン",
+    "pid": "PID",
+    "uptime": "稼働時間",
+    "lastSeqId": "最新 seq_id",
+    "lastHeartbeat": "最終ハートビート",
+    "unknown": "—"
+  },
+  "connection": {
+    "title": "接続",
+    "httpUrl": "HTTP",
+    "wsUrl": "WebSocket",
+    "attempt": "再試行回数",
+    "nextRetry": "次回再接続",
+    "nextRetryIn": "{{seconds}} 秒後",
+    "lastError": "直近のエラー",
+    "reconnect": "再接続"
+  },
+  "notice": {
+    "unconfiguredTitle": "{{daemon}} の接続先が設定されていません",
+    "unconfiguredBody": "デスクトップアプリから起動するか、ブラウザ単体で開発する場合は次の環境変数を apps/web/.env.local に設定して開発サーバーを再起動してください。",
+    "unconfiguredToken": "認証トークンは {{daemon}} が起動時に書き出す daemon.token の内容です。",
+    "unauthorizedTitle": "認証トークンが拒否されました",
+    "unauthorizedBody": "{{daemon}} が再起動するとトークンは再生成されます。最新のトークンを設定してから再接続してください。",
+    "reconnectingTitle": "{{daemon}} に接続できません",
+    "reconnectingBody": "{{daemon}} が起動しているか確認してください。自動で再接続を試みています。",
+    "errorTitle": "{{daemon}} がエラーを返しました"
+  }
+}
