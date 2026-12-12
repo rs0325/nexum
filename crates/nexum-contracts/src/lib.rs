@@ -11,14 +11,17 @@ use ts_rs::TS;
 
 pub mod harness;
 pub mod remote;
+pub mod remote_pwa;
 
 pub use harness::*;
 pub use remote::*;
+pub use remote_pwa::*;
 
 /// 全マイルストーン横断の JSON-RPC メソッド定数。
 pub mod rpc_methods {
     pub use crate::harness::rpc_methods::*;
     pub use crate::remote::rpc_methods::*;
+    pub use crate::remote_pwa::rpc_methods::*;
 }
 
 /// JSON-RPC プロトコルバージョン定数。
@@ -50,6 +53,12 @@ pub enum ErrorCode {
     LeaseConflictBlocked,
     RemoteConnectionFailed,
     DbOperationFailed,
+    PairingExpiredOrInvalid,
+    WebauthnVerificationFailed,
+    PasskeyCloneDetected,
+    ForbiddenOrigin,
+    SsrfBlocked,
+    ImportParseFailed,
 }
 
 /// JSON-RPC 2.0 リクエスト封筒。
@@ -1239,6 +1248,23 @@ pub enum DaemonEvent {
         workspace_id: String,
         profile_id: String,
     },
+    RemoteDevicePaired {
+        device: PasskeyDeviceRecord,
+    },
+    RemoteDeviceRevoked {
+        device_id: String,
+    },
+    PushSubscriptionUpdated {
+        subscription: PushSubscriptionSummary,
+    },
+    PushSubscriptionRemoved {
+        subscription_id: String,
+        reason: String,
+    },
+    SessionImported {
+        import_record: ImportedSessionRecord,
+        session: Box<SessionSummary>,
+    },
 }
 
 /// WebSocket サーバー配信封筒型。
@@ -1502,6 +1528,51 @@ pub fn render_typescript_definitions() -> String {
         DbInspectSchemaParams::decl(&config),
         DbClassifySqlParams::decl(&config),
         DbQueryParams::decl(&config),
+        RemoteAuthMode::decl(&config),
+        PasskeyDeviceRecord::decl(&config),
+        RemoteAccessStatusResult::decl(&config),
+        RemotePairingStartParams::decl(&config),
+        RemotePairingStartResult::decl(&config),
+        RemoteDeviceListResult::decl(&config),
+        RemoteDeviceRevokeParams::decl(&config),
+        RemoteDeviceRevokeResult::decl(&config),
+        PushVapidPublicKeyResult::decl(&config),
+        PushSubscribeParams::decl(&config),
+        PushSubscriptionRecord::decl(&config),
+        PushSubscriptionSummary::decl(&config),
+        PushUnsubscribeParams::decl(&config),
+        PushUnsubscribeResult::decl(&config),
+        PushSubscriptionListResult::decl(&config),
+        PushTestParams::decl(&config),
+        PushTestResult::decl(&config),
+        WebhookKind::decl(&config),
+        PushWebhookRecord::decl(&config),
+        PushWebhookListResult::decl(&config),
+        PushWebhookUpsertParams::decl(&config),
+        PushWebhookDeleteParams::decl(&config),
+        PushWebhookDeleteResult::decl(&config),
+        ImportSourceKind::decl(&config),
+        ImportDiscoverParams::decl(&config),
+        ImportCandidateSummary::decl(&config),
+        ImportDiscoverResult::decl(&config),
+        ImportPreviewParams::decl(&config),
+        ImportMessagePreview::decl(&config),
+        ImportPreviewResult::decl(&config),
+        ImportExecuteParams::decl(&config),
+        ImportedSessionRecord::decl(&config),
+        ImportExecuteResult::decl(&config),
+        SessionForkParams::decl(&config),
+        RemoteAuthStatusResponse::decl(&config),
+        PairingRedeemRequest::decl(&config),
+        PairingRedeemResponse::decl(&config),
+        WebAuthnRegisterStartRequest::decl(&config),
+        WebAuthnRegisterStartResponse::decl(&config),
+        WebAuthnRegisterFinishRequest::decl(&config),
+        WebAuthnRegisterFinishResponse::decl(&config),
+        WebAuthnLoginStartResponse::decl(&config),
+        WebAuthnLoginFinishRequest::decl(&config),
+        WebAuthnLoginFinishResponse::decl(&config),
+        RemoteAuthLogoutResponse::decl(&config),
         DaemonEvent::decl(&config),
         WsServerEnvelope::decl(&config),
         NexumBootstrapConfig::decl(&config),
@@ -1619,6 +1690,13 @@ mod tests {
         assert!(first.contains("export type SftpEntry ="));
         assert!(first.contains("export type DbQueryOutcome ="));
         assert!(first.contains("export type WorkflowLeaseBadge ="));
+        assert!(first.contains("export type PasskeyDeviceRecord ="));
+        assert!(first.contains("export type PushSubscriptionSummary ="));
+        assert!(first.contains("export type PushWebhookRecord ="));
+        assert!(first.contains("export type ImportCandidateSummary ="));
+        assert!(first.contains("export type ImportedSessionRecord ="));
+        assert!(first.contains("export type SessionForkParams ="));
+        assert!(first.contains("export type RemoteAuthStatusResponse ="));
         assert!(
             !first.contains("bigint"),
             "generated TypeScript must not contain bigint"
@@ -2435,6 +2513,223 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             })
             .unwrap()["type"],
             "db_profile_deleted"
+        );
+    }
+
+    #[test]
+    fn m5エラーコードとrpcメソッド定数が正しく定義されている() {
+        let codes = [
+            (
+                ErrorCode::PairingExpiredOrInvalid,
+                "\"pairing_expired_or_invalid\"",
+            ),
+            (
+                ErrorCode::WebauthnVerificationFailed,
+                "\"webauthn_verification_failed\"",
+            ),
+            (
+                ErrorCode::PasskeyCloneDetected,
+                "\"passkey_clone_detected\"",
+            ),
+            (ErrorCode::ForbiddenOrigin, "\"forbidden_origin\""),
+            (ErrorCode::SsrfBlocked, "\"ssrf_blocked\""),
+            (ErrorCode::ImportParseFailed, "\"import_parse_failed\""),
+        ];
+        for (code, expected) in codes {
+            assert_eq!(serde_json::to_string(&code).expect("serialize"), expected);
+        }
+
+        assert_eq!(rpc_methods::REMOTE_ACCESS_STATUS, "remote_access.status");
+        assert_eq!(
+            rpc_methods::REMOTE_ACCESS_PAIRING_START,
+            "remote_access.pairing.start"
+        );
+        assert_eq!(
+            rpc_methods::REMOTE_ACCESS_DEVICE_LIST,
+            "remote_access.device.list"
+        );
+        assert_eq!(
+            rpc_methods::REMOTE_ACCESS_DEVICE_REVOKE,
+            "remote_access.device.revoke"
+        );
+        assert_eq!(rpc_methods::PUSH_VAPID_PUBLIC_KEY, "push.vapid.public_key");
+        assert_eq!(rpc_methods::PUSH_SUBSCRIBE, "push.subscribe");
+        assert_eq!(rpc_methods::PUSH_UNSUBSCRIBE, "push.unsubscribe");
+        assert_eq!(
+            rpc_methods::PUSH_SUBSCRIPTION_LIST,
+            "push.subscription.list"
+        );
+        assert_eq!(rpc_methods::PUSH_TEST, "push.test");
+        assert_eq!(rpc_methods::PUSH_WEBHOOK_LIST, "push.webhook.list");
+        assert_eq!(rpc_methods::PUSH_WEBHOOK_UPSERT, "push.webhook.upsert");
+        assert_eq!(rpc_methods::PUSH_WEBHOOK_DELETE, "push.webhook.delete");
+        assert_eq!(rpc_methods::IMPORT_DISCOVER, "import.discover");
+        assert_eq!(rpc_methods::IMPORT_PREVIEW, "import.preview");
+        assert_eq!(rpc_methods::IMPORT_EXECUTE, "import.execute");
+        assert_eq!(rpc_methods::SESSION_FORK, "session.fork");
+    }
+
+    #[test]
+    fn m5秘密入力パラメータのdebug出力に平文が漏れない() {
+        let webhook_params = PushWebhookUpsertParams {
+            webhook_id: None,
+            kind: WebhookKind::Discord,
+            name: "ops".to_owned(),
+            url: Some("https://discord.com/api/webhooks/123456/secret-webhook-token".to_owned()),
+            bearer_token: Some("secret-ntfy-bearer-token".to_owned()),
+            enabled: true,
+            enabled_kinds: vec![AttentionKind::ToolApproval],
+        };
+        let webhook_debug = format!("{webhook_params:?}");
+        assert!(!webhook_debug.contains("secret-webhook-token"));
+        assert!(!webhook_debug.contains("secret-ntfy-bearer-token"));
+        assert!(webhook_debug.contains("[redacted]"));
+
+        let redeem_req = PairingRedeemRequest {
+            token: "secret-pairing-token-canary".to_owned(),
+        };
+        assert!(!format!("{redeem_req:?}").contains("secret-pairing-token-canary"));
+
+        let redeem_res = PairingRedeemResponse {
+            pairing_id: "pair_1".to_owned(),
+            registration_ticket: "secret-ticket-canary".to_owned(),
+            ticket_expires_at_ms: 1_700_000_120_000,
+            device_label_hint: Some("Phone".to_owned()),
+        };
+        assert!(!format!("{redeem_res:?}").contains("secret-ticket-canary"));
+
+        let reg_start = WebAuthnRegisterStartRequest {
+            registration_ticket: "secret-ticket-canary".to_owned(),
+            device_name: "Phone".to_owned(),
+        };
+        assert!(!format!("{reg_start:?}").contains("secret-ticket-canary"));
+
+        let pairing_result = RemotePairingStartResult {
+            pairing_id: "pair_1".to_owned(),
+            pairing_url: "https://host.ts.net/pair#token=secret-qr-token-canary".to_owned(),
+            qr_svg: "<svg>secret-qr-svg-canary</svg>".to_owned(),
+            expires_at_ms: 1_700_000_060_000,
+            ttl_secs: 60,
+        };
+        let pairing_debug = format!("{pairing_result:?}");
+        assert!(!pairing_debug.contains("secret-qr-token-canary"));
+        assert!(!pairing_debug.contains("secret-qr-svg-canary"));
+        assert!(pairing_debug.contains("[redacted]"));
+
+        let push_sub = PushSubscribeParams {
+            endpoint: "https://fcm.googleapis.com/fcm/send/secret-push-endpoint-canary".to_owned(),
+            p256dh_b64url: "public-p256dh-key".to_owned(),
+            auth_b64url: "secret-push-auth-canary".to_owned(),
+            enabled_kinds: Some(vec![AttentionKind::ToolApproval]),
+        };
+        let push_sub_debug = format!("{push_sub:?}");
+        assert!(!push_sub_debug.contains("secret-push-endpoint-canary"));
+        assert!(!push_sub_debug.contains("secret-push-auth-canary"));
+        assert!(push_sub_debug.contains("[redacted]"));
+
+        let push_unsub = PushUnsubscribeParams {
+            endpoint: Some("https://fcm.googleapis.com/fcm/send/secret-unsub-canary".to_owned()),
+            subscription_id: Some("sub_1".to_owned()),
+        };
+        let push_unsub_debug = format!("{push_unsub:?}");
+        assert!(!push_unsub_debug.contains("secret-unsub-canary"));
+        assert!(push_unsub_debug.contains("[redacted]"));
+    }
+
+    #[test]
+    fn m5デーモンイベント5バリアントがタグ付きでシリアライズされる() {
+        let device = PasskeyDeviceRecord {
+            device_id: "dev_1".to_owned(),
+            device_name: "Mobile".to_owned(),
+            rp_id: "host.ts.net".to_owned(),
+            aaguid: "00000000-0000-0000-0000-000000000000".to_owned(),
+            transports: vec!["internal".to_owned()],
+            created_at_ms: 1_700_000_000_000,
+            last_used_at_ms: None,
+            revoked_at_ms: None,
+            active_session_count: 1,
+        };
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::RemoteDevicePaired { device }).unwrap()["type"],
+            "remote_device_paired"
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::RemoteDeviceRevoked {
+                device_id: "dev_1".to_owned(),
+            })
+            .unwrap()["type"],
+            "remote_device_revoked"
+        );
+
+        let sub = PushSubscriptionSummary {
+            subscription_id: "sub_1".to_owned(),
+            device_id: Some("dev_1".to_owned()),
+            endpoint_masked: "https://push.example.invalid/***(a1b2c3d4)".to_owned(),
+            enabled_kinds: vec![AttentionKind::ToolApproval],
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            last_success_at_ms: None,
+            last_failure_reason: None,
+            consecutive_failures: 0,
+        };
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::PushSubscriptionUpdated { subscription: sub })
+                .unwrap()["type"],
+            "push_subscription_updated"
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::PushSubscriptionRemoved {
+                subscription_id: "sub_1".to_owned(),
+                reason: "gone_410".to_owned(),
+            })
+            .unwrap()["type"],
+            "push_subscription_removed"
+        );
+
+        let import_record = ImportedSessionRecord {
+            import_id: "imp_1".to_owned(),
+            session_id: "ses_1".to_owned(),
+            workspace_id: "ws_1".to_owned(),
+            source_kind: ImportSourceKind::Codex,
+            source_session_key: "codex:abc".to_owned(),
+            source_file_sha256: "deadbeef".to_owned(),
+            source_display_hint: "rollout-1.jsonl".to_owned(),
+            upstream_session_id: Some("abc".to_owned()),
+            native_resume_supported: true,
+            native_resume_driver_id: Some("acp:codex".to_owned()),
+            imported_turn_count: 2,
+            imported_message_count: 4,
+            imported_event_count: 6,
+            imported_at_ms: 1_700_000_000_000,
+        };
+        let session = SessionSummary {
+            session_id: "ses_1".to_owned(),
+            workspace_id: "ws_1".to_owned(),
+            driver_id: "acp:codex".to_owned(),
+            title: "Imported".to_owned(),
+            status: SessionStatus::Idle,
+            target: ExecutionTarget::Local {
+                working_dir: "/repo".to_owned(),
+            },
+            external_session_id: Some("abc".to_owned()),
+            parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            worktree_path: None,
+            model_override: None,
+            last_error: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::SessionImported {
+                import_record,
+                session: Box::new(session),
+            })
+            .unwrap()["type"],
+            "session_imported"
         );
     }
 }

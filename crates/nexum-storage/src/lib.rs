@@ -6,6 +6,7 @@ pub mod lease_scope;
 pub mod lease_types;
 pub mod postgres;
 mod remote;
+mod remote_pwa;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -33,6 +34,7 @@ pub use lease_types::{
 pub use postgres::{
     LEASE_EVENTS_CHANNEL, PgLeaseEventListener, PostgresSharedStorage, SHARED_MIGRATION_SQL,
 };
+pub use remote_pwa::*;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: u32 = 8;
@@ -226,12 +228,18 @@ impl SqliteStorage {
     // シーケンス最高水位・WS 再送ログ
     // -------------------------------------------------------------------------
 
-    /// 現在の `ws_replay_log` における最大 `seq_id` を返す（空なら `0`）。
+    /// 現在の `ws_replay_log` および `session_events` における最大 `seq_id` を返す（空なら `0`）。
     pub async fn current_max_seq_id(&self) -> Result<u64, StorageError> {
-        let max_seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq_id), 0) FROM ws_replay_log")
-            .fetch_one(&self.pool)
-            .await?;
-        i64_to_u64(max_seq, "ws_replay_log.seq_id")
+        let max_seq: i64 = sqlx::query_scalar(
+            "SELECT MAX(max_seq) FROM ( \
+                 SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM ws_replay_log \
+                 UNION ALL \
+                 SELECT COALESCE(MAX(seq_id), 0) AS max_seq FROM session_events \
+             )",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        i64_to_u64(max_seq, "current_max_seq_id")
     }
 
     /// WebSocket 再送封筒を `ws_replay_log` に追記する。

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+futures-util.workspace = true
 nexum-contracts.workspace = true
 nexum-core.workspace = true
 serde.workspace = true

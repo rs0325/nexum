@@ -9,7 +9,7 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target" | "secret_store_unavailable" | "secret_not_configured" | "auth_boundary_violation" | "invalid_harness_config" | "invalid_workflow_dag" | "hook_execution_failed" | "lease_fencing_rejected" | "lease_conflict_blocked" | "remote_connection_failed" | "db_operation_failed";
+export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target" | "secret_store_unavailable" | "secret_not_configured" | "auth_boundary_violation" | "invalid_harness_config" | "invalid_workflow_dag" | "hook_execution_failed" | "lease_fencing_rejected" | "lease_conflict_blocked" | "remote_connection_failed" | "db_operation_failed" | "pairing_expired_or_invalid" | "webauthn_verification_failed" | "passkey_clone_detected" | "forbidden_origin" | "ssrf_blocked" | "import_parse_failed";
 
 export type JsonRpcRequest = { jsonrpc: string, id: JsonValue, method: string, params?: JsonValue, };
 
@@ -479,7 +479,97 @@ export type DbClassifySqlParams = { engine: DbEngineKind, sql: string, };
 
 export type DbQueryParams = { profile_id: string, sql: string, max_rows?: number, lease_token?: LeaseToken, approval_attention_id?: string, };
 
-export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, } | { "type": "harness_updated", workspace_id: string, summary: HarnessSummary, } | { "type": "harness_deleted", workspace_id: string, name: string, } | { "type": "provider_key_updated", status: ProviderKeyStatus, } | { "type": "workflow_run_updated", run: WorkflowRunDetail, } | { "type": "lease_updated", lease: LeaseRecord, } | { "type": "lease_queue_updated", queue: LeaseQueueSnapshot, } | { "type": "remote_audit_logged", entry: RemoteAuditLog, } | { "type": "remote_target_updated", target: RemoteTargetRecord, } | { "type": "remote_target_deleted", target_id: string, } | { "type": "db_profile_updated", profile: DbProfileRecord, } | { "type": "db_profile_deleted", workspace_id: string, profile_id: string, };
+export type RemoteAuthMode = "loopback_token" | "remote_passkey" | "unauthenticated";
+
+export type PasskeyDeviceRecord = { device_id: string, device_name: string, rp_id: string, aaguid: string, transports: Array<string>, created_at_ms: number, last_used_at_ms?: number, revoked_at_ms?: number, active_session_count: number, };
+
+export type RemoteAccessStatusResult = { auth_mode: RemoteAuthMode, current_device_id?: string, active_device_count: number, recommended_tailscale_command: string, detected_rp_origins: Array<string>, };
+
+export type RemotePairingStartParams = { rp_origin: string, device_label_hint?: string, };
+
+export type RemotePairingStartResult = { pairing_id: string, pairing_url: string, qr_svg: string, expires_at_ms: number, ttl_secs: number, };
+
+export type RemoteDeviceListResult = { devices: Array<PasskeyDeviceRecord>, current_device_id?: string, };
+
+export type RemoteDeviceRevokeParams = { device_id: string, };
+
+export type RemoteDeviceRevokeResult = { revoked: boolean, disconnected_sessions: number, };
+
+export type PushVapidPublicKeyResult = { public_key_b64url: string, };
+
+export type PushSubscribeParams = { endpoint: string, p256dh_b64url: string, auth_b64url: string, enabled_kinds?: Array<AttentionKind>, };
+
+export type PushSubscriptionRecord = { subscription_id: string, device_id?: string, endpoint_masked: string, enabled_kinds: Array<AttentionKind>, created_at_ms: number, updated_at_ms: number, last_success_at_ms?: number, last_failure_reason?: string, consecutive_failures: number, };
+
+export type PushSubscriptionSummary = { subscription_id: string, device_id?: string, endpoint_masked: string, enabled_kinds: Array<AttentionKind>, created_at_ms: number, updated_at_ms: number, last_success_at_ms?: number, last_failure_reason?: string, consecutive_failures: number, };
+
+export type PushUnsubscribeParams = { endpoint?: string, subscription_id?: string, };
+
+export type PushUnsubscribeResult = { removed: boolean, };
+
+export type PushSubscriptionListResult = { subscriptions: Array<PushSubscriptionSummary>, };
+
+export type PushTestParams = { subscription_id?: string, webhook_id?: string, };
+
+export type PushTestResult = { delivered: number, removed_gone: number, failures: Array<string>, };
+
+export type WebhookKind = "discord" | "slack" | "ntfy";
+
+export type PushWebhookRecord = { webhook_id: string, kind: WebhookKind, name: string, masked_url: string, enabled: boolean, enabled_kinds: Array<AttentionKind>, last_status_code?: number, last_delivery_at_ms?: number, last_error_redacted?: string, created_at_ms: number, updated_at_ms: number, };
+
+export type PushWebhookListResult = { webhooks: Array<PushWebhookRecord>, };
+
+export type PushWebhookUpsertParams = { webhook_id?: string, kind: WebhookKind, name: string, url?: string, bearer_token?: string, enabled: boolean, enabled_kinds: Array<AttentionKind>, };
+
+export type PushWebhookDeleteParams = { webhook_id: string, };
+
+export type PushWebhookDeleteResult = { deleted: boolean, };
+
+export type ImportSourceKind = "codex" | "gemini_cli" | "opencode" | "claude_code" | "t3_code";
+
+export type ImportDiscoverParams = { source_kinds?: Array<ImportSourceKind>, custom_path?: string, limit?: number, };
+
+export type ImportCandidateSummary = { source_kind: ImportSourceKind, source_path: string, source_display_hint: string, source_session_key: string, title?: string, cwd_hint?: string, matched_workspace_id?: string, file_size_bytes: number, modified_at_ms?: number, already_imported: boolean, native_resume_available: boolean, native_resume_driver_id?: string, };
+
+export type ImportDiscoverResult = { candidates: Array<ImportCandidateSummary>, };
+
+export type ImportPreviewParams = { source_kind: ImportSourceKind, source_path: string, };
+
+export type ImportMessagePreview = { role: string, excerpt: string, timestamp_ms?: number, };
+
+export type ImportPreviewResult = { source_kind: ImportSourceKind, source_path: string, source_session_key: string, title: string, cwd_hint?: string, upstream_session_id?: string, turn_count: number, message_count: number, event_count: number, skipped_lines: number, native_resume_available: boolean, native_resume_driver_id?: string, first_messages: Array<ImportMessagePreview>, last_messages: Array<ImportMessagePreview>, };
+
+export type ImportExecuteParams = { workspace_id: string, source_kind: ImportSourceKind, source_path: string, bind_native_resume: boolean, title_override?: string, };
+
+export type ImportedSessionRecord = { import_id: string, session_id: string, workspace_id: string, source_kind: ImportSourceKind, source_session_key: string, source_file_sha256: string, source_display_hint: string, upstream_session_id?: string, native_resume_supported: boolean, native_resume_driver_id?: string, imported_turn_count: number, imported_message_count: number, imported_event_count: number, imported_at_ms: number, };
+
+export type ImportExecuteResult = { import_record: ImportedSessionRecord, session: SessionSummary, };
+
+export type SessionForkParams = { source_session_id: string, target_driver_id: string, title?: string, worktree_path?: string, model_override?: string, use_native_fork_if_supported?: boolean, };
+
+export type RemoteAuthStatusResponse = { authenticated: boolean, auth_mode: RemoteAuthMode, device_id?: string, has_registered_passkeys: boolean, };
+
+export type PairingRedeemRequest = { token: string, };
+
+export type PairingRedeemResponse = { pairing_id: string, registration_ticket: string, ticket_expires_at_ms: number, device_label_hint?: string, };
+
+export type WebAuthnRegisterStartRequest = { registration_ticket: string, device_name: string, };
+
+export type WebAuthnRegisterStartResponse = { challenge_id: string, public_key: JsonValue, };
+
+export type WebAuthnRegisterFinishRequest = { challenge_id: string, device_name: string, credential: JsonValue, };
+
+export type WebAuthnRegisterFinishResponse = { authenticated: boolean, device: PasskeyDeviceRecord, };
+
+export type WebAuthnLoginStartResponse = { challenge_id: string, public_key: JsonValue, };
+
+export type WebAuthnLoginFinishRequest = { challenge_id: string, credential: JsonValue, };
+
+export type WebAuthnLoginFinishResponse = { authenticated: boolean, device_id: string, };
+
+export type RemoteAuthLogoutResponse = { logged_out: boolean, };
+
+export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, } | { "type": "harness_updated", workspace_id: string, summary: HarnessSummary, } | { "type": "harness_deleted", workspace_id: string, name: string, } | { "type": "provider_key_updated", status: ProviderKeyStatus, } | { "type": "workflow_run_updated", run: WorkflowRunDetail, } | { "type": "lease_updated", lease: LeaseRecord, } | { "type": "lease_queue_updated", queue: LeaseQueueSnapshot, } | { "type": "remote_audit_logged", entry: RemoteAuditLog, } | { "type": "remote_target_updated", target: RemoteTargetRecord, } | { "type": "remote_target_deleted", target_id: string, } | { "type": "db_profile_updated", profile: DbProfileRecord, } | { "type": "db_profile_deleted", workspace_id: string, profile_id: string, } | { "type": "remote_device_paired", device: PasskeyDeviceRecord, } | { "type": "remote_device_revoked", device_id: string, } | { "type": "push_subscription_updated", subscription: PushSubscriptionSummary, } | { "type": "push_subscription_removed", subscription_id: string, reason: string, } | { "type": "session_imported", import_record: ImportedSessionRecord, session: SessionSummary, };
 
 export type WsServerEnvelope = { seq_id: number, timestamp_ms: number, event: DaemonEvent, };
 
