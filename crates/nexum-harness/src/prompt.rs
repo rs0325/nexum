@@ -60,41 +60,37 @@ pub fn estimate_tokens(text: &str) -> u64 {
 }
 
 /// `model_override > models.roles.<role> > models.primary` の優先順でモデルルートを解決する。
+///
+/// `provider_id::model_id`（`llm::resolve_model_route` 標準形式）および `provider_id/model_id` 形式の
+/// 双方をサポートし、プロバイダ切替時は旧 `endpoint` をクリアする。
 pub fn resolve_model_route(
     models: &ModelsAxisConfig,
     role: Option<&str>,
     model_override: Option<&str>,
 ) -> ModelRouteSpec {
-    let mut route = role
-        .and_then(|r| models.roles.get(r))
-        .unwrap_or(&models.primary)
-        .clone();
-
-    if let Some(override_raw) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some((provider, model)) = override_raw.split_once('/')
-            && !provider.trim().is_empty()
-            && !model.trim().is_empty()
-        {
-            let new_provider = provider.trim();
-            if route.provider_id != new_provider {
-                route.endpoint = None;
-            }
-            route.provider_id = new_provider.to_owned();
-            route.model_id = model.trim().to_owned();
-        } else {
-            route.model_id = override_raw.to_owned();
+    let trimmed = model_override.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(override_raw) = trimmed
+        && !override_raw.contains("::")
+        && let Some((provider, model)) = override_raw.split_once('/')
+        && !provider.trim().is_empty()
+        && !model.trim().is_empty()
+    {
+        let mut route = crate::llm::resolve_model_route(models, role, None);
+        let new_provider = provider.trim();
+        if route.provider_id != new_provider {
+            route.endpoint = None;
         }
+        route.provider_id = new_provider.to_owned();
+        route.model_id = model.trim().to_owned();
+        return route;
     }
 
-    route
+    crate::llm::resolve_model_route(models, role, trimmed)
 }
 
 /// コンパクション用モデルルートを解決する（未指定時は `models.primary` へフォールバック）。
 pub fn resolve_compactor_route(models: &ModelsAxisConfig) -> ModelRouteSpec {
-    models
-        .compactor
-        .clone()
-        .unwrap_or_else(|| models.primary.clone())
+    crate::llm::resolve_compactor_route(models)
 }
 
 /// 固定 5 層順序でシステムプロンプトを合成し、セクション別プレビューと推定トークン数を返す。

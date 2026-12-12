@@ -10,23 +10,36 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use nexum_contracts::{
-    AttentionDismissParams, AttentionDismissResult, AttentionListParams, AttentionListResult,
-    AttentionResolveParams, AttentionResolveResult, AttentionStatus, CanvasGetGraphParams,
-    CanvasGetGraphResult, CanvasLayout, CanvasSaveLayoutParams, CanvasSaveLayoutResult,
-    DaemonEvent, DriverListResult, ErrorCode, ExecutionTarget, JSONRPC_VERSION, JsonRpcRequest,
-    JsonRpcResponse, PtyCreateParams, PtyKillParams, PtyKillResult, PtyListParams, PtyListResult,
-    PtyResizeParams, PtyResizeResult, SessionCancelTurnParams, SessionCancelTurnResult,
-    SessionCreateParams, SessionEventsParams, SessionEventsResult, SessionListParams,
-    SessionListResult, SessionSearchParams, SessionSearchResult, SessionSendTurnParams,
-    SessionStatus, SessionStopParams, SessionStopResult, SessionSummary, SystemInfoResult,
-    SystemPingResult, SystemShutdownResult, WorkflowEdge, WorkflowEdgeKind, WorkflowNode,
-    WorkflowNodeTone, WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceDeleteResult,
-    WorkspaceListResult, WorkspaceRecord, WorkspaceUpdateLayoutParams, WorkspaceUpdateLayoutResult,
-    WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams, WorktreeListResult,
-    WorktreeRemoveParams, WorktreeRemoveResult,
+    AttentionDecision, AttentionDismissParams, AttentionDismissResult, AttentionKind,
+    AttentionListParams, AttentionListResult, AttentionResolveParams, AttentionResolveResult,
+    AttentionStatus, CanvasGetGraphParams, CanvasGetGraphResult, CanvasLayout,
+    CanvasSaveLayoutParams, CanvasSaveLayoutResult, DaemonEvent, DriverListResult, ErrorCode,
+    ExecutionTarget, HarnessDeleteParams, HarnessDeleteResult, HarnessGetParams, HarnessGetResult,
+    HarnessInspectPromptParams, HarnessInspectPromptResult, HarnessListParams, HarnessListResult,
+    HarnessSaveParams, HarnessSaveResult, HarnessScope, JSONRPC_VERSION, JsonRpcRequest,
+    JsonRpcResponse, NormalizedAgentEvent, ProviderAuthScheme, ProviderKeyStatus, PtyCreateParams,
+    PtyKillParams, PtyKillResult, PtyListParams, PtyListResult, PtyResizeParams, PtyResizeResult,
+    SecretDeleteProviderKeyParams, SecretDeleteProviderKeyResult, SecretListProviderKeysParams,
+    SecretListProviderKeysResult, SecretSetProviderKeyParams, SecretSetProviderKeyResult,
+    SessionCancelTurnParams, SessionCancelTurnResult, SessionCompactParams, SessionCompactResult,
+    SessionCompactionsParams, SessionCompactionsResult, SessionCreateParams, SessionEventsParams,
+    SessionEventsResult, SessionListParams, SessionListResult, SessionSearchParams,
+    SessionSearchResult, SessionSendTurnParams, SessionStatus, SessionStopParams,
+    SessionStopResult, SessionSummary, SystemInfoResult, SystemPingResult, SystemShutdownResult,
+    WorkflowCancelParams, WorkflowCancelResult, WorkflowEdge, WorkflowEdgeKind, WorkflowListParams,
+    WorkflowListResult, WorkflowNode, WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult,
+    WorkflowStatusParams, WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams,
+    WorkspaceDeleteResult, WorkspaceListResult, WorkspaceRecord, WorkspaceUpdateLayoutParams,
+    WorkspaceUpdateLayoutResult, WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams,
+    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult,
 };
 use nexum_core::id::{new_id, unix_time_ms};
+use nexum_core::secrets::{SecretStoreError, SecretString, validate_provider_id};
 use nexum_core::security::{validate_confined_workdir, validate_workspace_root};
+use nexum_harness::config::{HarnessRepository, validate_harness_config};
+use nexum_harness::dag::BUILTIN_HARNESS_DRIVER_ID;
+use nexum_harness::ports::HarnessError;
+use nexum_harness::prompt::{PromptBuildInput, build_system_prompt, resolve_model_route};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -92,6 +105,39 @@ impl From<nexum_drivers::pty::PtyError> for RpcError {
     fn from(err: nexum_drivers::pty::PtyError) -> Self {
         Self {
             code: err.error_code(),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<HarnessError> for RpcError {
+    fn from(err: HarnessError) -> Self {
+        Self {
+            code: err.error_code(),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<nexum_core::driver::DriverError> for RpcError {
+    fn from(err: nexum_core::driver::DriverError) -> Self {
+        Self {
+            code: err.error_code(),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<SecretStoreError> for RpcError {
+    fn from(err: SecretStoreError) -> Self {
+        let code = match err {
+            SecretStoreError::BackendUnavailable(_) => ErrorCode::SecretStoreUnavailable,
+            SecretStoreError::NotFound(_) => ErrorCode::SecretNotConfigured,
+            SecretStoreError::InvalidProviderId(_) => ErrorCode::InvalidParams,
+            SecretStoreError::Internal(_) => ErrorCode::InternalError,
+        };
+        Self {
+            code,
             message: err.to_string(),
         }
     }
@@ -219,6 +265,36 @@ async fn dispatch_method(
         "pty.resize" => handle_pty_resize(state, parse_params(params)?).await,
         "pty.kill" => handle_pty_kill(state, parse_params(params)?),
 
+        // M3: ハーネス管理・Prompt Inspector
+        "harness.list" => handle_harness_list(state, parse_optional_params(params)?).await,
+        "harness.get" => handle_harness_get(state, parse_params(params)?).await,
+        "harness.save" => handle_harness_save(state, parse_params(params)?).await,
+        "harness.delete" => handle_harness_delete(state, parse_params(params)?).await,
+        "harness.inspect_prompt" => {
+            handle_harness_inspect_prompt(state, parse_params(params)?).await
+        }
+
+        // M3: プロバイダ API キー管理（平文非返却・DB 非保存）
+        "secret.set_provider_key" => {
+            handle_secret_set_provider_key(state, parse_params(params)?).await
+        }
+        "secret.list_provider_keys" => {
+            handle_secret_list_provider_keys(state, parse_optional_params(params)?).await
+        }
+        "secret.delete_provider_key" => {
+            handle_secret_delete_provider_key(state, parse_params(params)?).await
+        }
+
+        // M3: ステージ DAG ワークフロー
+        "workflow.run" => handle_workflow_run(state, parse_params(params)?).await,
+        "workflow.status" => handle_workflow_status(state, parse_params(params)?).await,
+        "workflow.list" => handle_workflow_list(state, parse_params(params)?).await,
+        "workflow.cancel" => handle_workflow_cancel(state, parse_params(params)?).await,
+
+        // M3: 手動コンパクション & 履歴
+        "session.compact" => handle_session_compact(state, parse_params(params)?).await,
+        "session.compactions" => handle_session_compactions(state, parse_params(params)?).await,
+
         _ => Err(RpcError::new(
             ErrorCode::MethodNotFound,
             format!("method not found: {method}"),
@@ -304,6 +380,20 @@ async fn handle_workspace_delete(
             ErrorCode::Conflict,
             format!(
                 "workspace {} has running sessions; stop them before deleting",
+                params.workspace_id
+            ),
+        ));
+    }
+
+    if state
+        .workflows
+        .has_active_workflow_in_workspace(&params.workspace_id)
+        .await?
+    {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!(
+                "workspace {} has active workflow runs; cancel them before deleting",
                 params.workspace_id
             ),
         ));
@@ -527,10 +617,23 @@ async fn handle_attention_resolve(
     state: &Arc<AppState>,
     params: AttentionResolveParams,
 ) -> Result<Value, RpcError> {
+    let approved_gate = matches!(
+        &params.decision,
+        AttentionDecision::Approve | AttentionDecision::ApproveAlways
+    ) || matches!(
+        &params.decision,
+        AttentionDecision::SelectOption { option_id } if option_id == "approve"
+    );
     let item = state
         .orchestrator
         .resolve_attention(&params.attention_id, params.decision)
         .await?;
+    if item.kind == AttentionKind::StageOrBudgetGate {
+        state
+            .workflows
+            .notify_gate_decision(&item.attention_id, approved_gate)
+            .await;
+    }
     to_json_value(AttentionResolveResult { item })
 }
 
@@ -542,6 +645,12 @@ async fn handle_attention_dismiss(
         .orchestrator
         .dismiss_attention(&params.attention_id, params.reason)
         .await?;
+    if item.kind == AttentionKind::StageOrBudgetGate {
+        state
+            .workflows
+            .notify_gate_decision(&item.attention_id, false)
+            .await;
+    }
     to_json_value(AttentionDismissResult { item })
 }
 
@@ -708,6 +817,19 @@ async fn handle_session_create(
     params: SessionCreateParams,
 ) -> Result<Value, RpcError> {
     let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
+
+    // 認証二層分離: 外部 PlanCli / Mock ドライバーへ内蔵ハーネス設定・役割を混在指定することを禁止
+    if params.driver_id != BUILTIN_HARNESS_DRIVER_ID
+        && (params.harness_name.is_some() || params.harness_role.is_some())
+    {
+        return Err(RpcError::new(
+            ErrorCode::AuthBoundaryViolation,
+            format!(
+                "external driver '{}' must not specify harness_name or harness_role",
+                params.driver_id
+            ),
+        ));
+    }
 
     let driver = state.drivers.get(&params.driver_id).ok_or_else(|| {
         RpcError::new(
@@ -967,6 +1089,493 @@ async fn handle_pty_resize(
 fn handle_pty_kill(state: &Arc<AppState>, params: PtyKillParams) -> Result<Value, RpcError> {
     let killed = state.pty_manager.kill(&params.pty_id)?;
     to_json_value(PtyKillResult { killed })
+}
+
+// -----------------------------------------------------------------------------
+// M3: ハーネス管理・Prompt Inspector
+// -----------------------------------------------------------------------------
+
+async fn handle_harness_list(
+    state: &Arc<AppState>,
+    params: HarnessListParams,
+) -> Result<Value, RpcError> {
+    let ws_root = match params.workspace_id.as_deref() {
+        Some(ws_id) => {
+            let ws = get_workspace_or_not_found(state, ws_id).await?;
+            Some(PathBuf::from(ws.root_path))
+        }
+        None => None,
+    };
+    let harnesses = HarnessRepository::new(ws_root).list()?;
+    to_json_value(HarnessListResult {
+        harnesses,
+        providers: state.providers.clone(),
+    })
+}
+
+async fn handle_harness_get(
+    state: &Arc<AppState>,
+    params: HarnessGetParams,
+) -> Result<Value, RpcError> {
+    let ws_root = match params.workspace_id.as_deref() {
+        Some(ws_id) => {
+            let ws = get_workspace_or_not_found(state, ws_id).await?;
+            Some(PathBuf::from(ws.root_path))
+        }
+        None => None,
+    };
+    let loaded = HarnessRepository::new(ws_root).get(&params.name)?;
+    to_json_value(HarnessGetResult {
+        summary: loaded.summary,
+        config: loaded.config,
+        raw_toml: loaded.raw_toml,
+    })
+}
+
+async fn handle_harness_save(
+    state: &Arc<AppState>,
+    params: HarnessSaveParams,
+) -> Result<Value, RpcError> {
+    let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
+    let repo = HarnessRepository::new(Some(PathBuf::from(&workspace.root_path)));
+    let saved = repo.save(&params.name, &params.source, params.validate_only)?;
+
+    if !params.validate_only {
+        let _ = state
+            .events
+            .publish_daemon_event(
+                None,
+                DaemonEvent::HarnessUpdated {
+                    workspace_id: workspace.workspace_id,
+                    summary: Box::new(saved.summary.clone()),
+                },
+            )
+            .await;
+    }
+
+    to_json_value(HarnessSaveResult {
+        summary: saved.summary,
+        config: saved.config,
+        raw_toml: saved.raw_toml,
+        warnings: saved.warnings,
+    })
+}
+
+async fn handle_harness_delete(
+    state: &Arc<AppState>,
+    params: HarnessDeleteParams,
+) -> Result<Value, RpcError> {
+    let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
+    let repo = HarnessRepository::new(Some(PathBuf::from(&workspace.root_path)));
+    let deleted = repo.delete(&params.name)?;
+
+    if deleted {
+        let _ = state
+            .events
+            .publish_daemon_event(
+                None,
+                DaemonEvent::HarnessDeleted {
+                    workspace_id: workspace.workspace_id,
+                    name: params.name,
+                },
+            )
+            .await;
+    }
+
+    to_json_value(HarnessDeleteResult { deleted })
+}
+
+async fn handle_harness_inspect_prompt(
+    state: &Arc<AppState>,
+    params: HarnessInspectPromptParams,
+) -> Result<Value, RpcError> {
+    let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
+    let ws_root = PathBuf::from(&workspace.root_path);
+
+    let working_dir = match params.working_dir.as_deref() {
+        Some(raw_wd) => {
+            let allowed_roots = allowed_roots_for_workspace(state, &workspace).await;
+            validate_confined_workdir(Path::new(raw_wd), &allowed_roots)?
+        }
+        None => ws_root.clone(),
+    };
+
+    let (config, scope) = match params.config_override {
+        Some(override_cfg) => {
+            validate_harness_config(&override_cfg, Some(&ws_root))?;
+            (*override_cfg, HarnessScope::Workspace)
+        }
+        None => {
+            let name = params.harness_name.as_deref().unwrap_or("default");
+            let loaded = HarnessRepository::new(Some(ws_root.clone())).get(name)?;
+            (loaded.config, loaded.summary.scope)
+        }
+    };
+
+    let git_branch = if workspace.is_git_repo {
+        state
+            .worktrees
+            .list_worktrees(&ws_root)
+            .await
+            .ok()
+            .and_then(|wts| {
+                wts.into_iter()
+                    .find(|wt| paths_equal(Path::new(&wt.path), &working_dir))
+                    .and_then(|wt| wt.branch)
+            })
+    } else {
+        None
+    };
+
+    let target = ExecutionTarget::Local {
+        working_dir: working_dir.to_string_lossy().into_owned(),
+    };
+
+    let prompt_output = build_system_prompt(&PromptBuildInput {
+        workspace_root: &ws_root,
+        working_dir: &working_dir,
+        target,
+        git_branch,
+        config: &config,
+        role: params.role.as_deref(),
+        harness_scope: scope,
+    })?;
+
+    let resolved_model = resolve_model_route(&config.models, params.role.as_deref(), None);
+
+    to_json_value(HarnessInspectPromptResult {
+        combined_prompt: prompt_output.combined_prompt,
+        total_estimated_tokens: prompt_output.total_estimated_tokens,
+        sections: prompt_output.sections,
+        resolved_model,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// M3: プロバイダ API キー管理（平文非返却・DB 非保存）
+// -----------------------------------------------------------------------------
+
+fn build_provider_key_status(
+    state: &AppState,
+    provider_id: &str,
+    configured: bool,
+    updated_at_ms: Option<u64>,
+) -> ProviderKeyStatus {
+    if let Some(preset) = state
+        .providers
+        .iter()
+        .find(|p| p.provider_id == provider_id)
+    {
+        ProviderKeyStatus {
+            provider_id: preset.provider_id.clone(),
+            display_name: preset.display_name.clone(),
+            auth_scheme: preset.auth_scheme,
+            configured,
+            updated_at_ms,
+        }
+    } else {
+        ProviderKeyStatus {
+            provider_id: provider_id.to_owned(),
+            display_name: provider_id.to_owned(),
+            auth_scheme: ProviderAuthScheme::KeyringApiKey,
+            configured,
+            updated_at_ms,
+        }
+    }
+}
+
+async fn handle_secret_set_provider_key(
+    state: &Arc<AppState>,
+    params: SecretSetProviderKeyParams,
+) -> Result<Value, RpcError> {
+    validate_provider_id(&params.provider_id)?;
+    if params.api_key.trim().is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "api_key must not be empty",
+        ));
+    }
+
+    state
+        .secret_store
+        .set_provider_key(&params.provider_id, SecretString::new(params.api_key))?;
+    let now = unix_time_ms();
+    state
+        .storage
+        .upsert_provider_key_registry(&params.provider_id, now)
+        .await?;
+
+    let status = build_provider_key_status(state, &params.provider_id, true, Some(now));
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::ProviderKeyUpdated {
+                status: status.clone(),
+            },
+        )
+        .await;
+
+    to_json_value(SecretSetProviderKeyResult { status })
+}
+
+async fn handle_secret_list_provider_keys(
+    state: &Arc<AppState>,
+    _params: SecretListProviderKeysParams,
+) -> Result<Value, RpcError> {
+    let (backend_available, backend_reason) = match state.secret_store.is_available() {
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
+
+    let registry_map: HashMap<String, u64> = state
+        .storage
+        .list_provider_key_registry()
+        .await?
+        .into_iter()
+        .collect();
+
+    let mut statuses = Vec::with_capacity(state.providers.len() + registry_map.len());
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for preset in &state.providers {
+        seen.insert(preset.provider_id.clone());
+        let configured = if backend_available {
+            state
+                .secret_store
+                .get_provider_key(&preset.provider_id)
+                .ok()
+                .flatten()
+                .is_some_and(|s| !s.is_empty())
+        } else {
+            false
+        };
+        let updated_at_ms = if configured {
+            registry_map.get(&preset.provider_id).copied()
+        } else {
+            None
+        };
+        statuses.push(ProviderKeyStatus {
+            provider_id: preset.provider_id.clone(),
+            display_name: preset.display_name.clone(),
+            auth_scheme: preset.auth_scheme,
+            configured,
+            updated_at_ms,
+        });
+    }
+
+    let mut extra_ids: Vec<(&String, &u64)> = registry_map
+        .iter()
+        .filter(|(pid, _)| !seen.contains(*pid))
+        .collect();
+    extra_ids.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (pid, updated_at) in extra_ids {
+        let configured = if backend_available {
+            state
+                .secret_store
+                .get_provider_key(pid)
+                .ok()
+                .flatten()
+                .is_some_and(|s| !s.is_empty())
+        } else {
+            false
+        };
+        statuses.push(build_provider_key_status(
+            state,
+            pid,
+            configured,
+            configured.then_some(*updated_at),
+        ));
+    }
+
+    to_json_value(SecretListProviderKeysResult {
+        providers: statuses,
+        backend_available,
+        backend_reason,
+    })
+}
+
+async fn handle_secret_delete_provider_key(
+    state: &Arc<AppState>,
+    params: SecretDeleteProviderKeyParams,
+) -> Result<Value, RpcError> {
+    validate_provider_id(&params.provider_id)?;
+    let deleted_secret = state
+        .secret_store
+        .delete_provider_key(&params.provider_id)?;
+    let deleted_registry = state
+        .storage
+        .delete_provider_key_registry(&params.provider_id)
+        .await?;
+    let deleted = deleted_secret || deleted_registry;
+
+    let status = build_provider_key_status(state, &params.provider_id, false, None);
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::ProviderKeyUpdated {
+                status: status.clone(),
+            },
+        )
+        .await;
+
+    to_json_value(SecretDeleteProviderKeyResult { deleted, status })
+}
+
+// -----------------------------------------------------------------------------
+// M3: ステージ DAG ワークフロー
+// -----------------------------------------------------------------------------
+
+async fn handle_workflow_run(
+    state: &Arc<AppState>,
+    params: WorkflowRunParams,
+) -> Result<Value, RpcError> {
+    let run = state
+        .workflows
+        .start_workflow(
+            &params.workspace_id,
+            &params.harness_name,
+            &params.goal_prompt,
+        )
+        .await?;
+    to_json_value(WorkflowRunResult { run })
+}
+
+async fn handle_workflow_status(
+    state: &Arc<AppState>,
+    params: WorkflowStatusParams,
+) -> Result<Value, RpcError> {
+    let run = state
+        .storage
+        .get_workflow_run_detail(&params.workflow_run_id)
+        .await?
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("workflow run not found: {}", params.workflow_run_id),
+            )
+        })?;
+    to_json_value(WorkflowStatusResult { run })
+}
+
+async fn handle_workflow_list(
+    state: &Arc<AppState>,
+    params: WorkflowListParams,
+) -> Result<Value, RpcError> {
+    let _ = get_workspace_or_not_found(state, &params.workspace_id).await?;
+    let runs = state
+        .storage
+        .list_workflow_runs(&params.workspace_id, params.limit.unwrap_or(0))
+        .await?;
+    to_json_value(WorkflowListResult { runs })
+}
+
+async fn handle_workflow_cancel(
+    state: &Arc<AppState>,
+    params: WorkflowCancelParams,
+) -> Result<Value, RpcError> {
+    let (cancelled, run) = state
+        .workflows
+        .cancel_workflow(&params.workflow_run_id)
+        .await?;
+    to_json_value(WorkflowCancelResult { cancelled, run })
+}
+
+// -----------------------------------------------------------------------------
+// M3: 手動コンパクション & 履歴参照
+// -----------------------------------------------------------------------------
+
+async fn handle_session_compact(
+    state: &Arc<AppState>,
+    params: SessionCompactParams,
+) -> Result<Value, RpcError> {
+    let session = state
+        .storage
+        .get_session(&params.session_id)
+        .await?
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("session not found: {}", params.session_id),
+            )
+        })?;
+
+    if session.driver_id != BUILTIN_HARNESS_DRIVER_ID {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "session.compact is only supported for '{}' sessions",
+                BUILTIN_HARNESS_DRIVER_ID
+            ),
+        ));
+    }
+
+    if session.status == SessionStatus::Running {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!(
+                "cannot compact session {} while a turn is running",
+                params.session_id
+            ),
+        ));
+    }
+
+    let next_seq_hint = state.events.current_seq_id().saturating_add(1);
+    let record_opt = state
+        .harness_driver
+        .manual_compact(
+            &params.session_id,
+            params.custom_instructions.as_deref(),
+            next_seq_hint,
+        )
+        .await?;
+
+    let Some(mut record) = record_opt else {
+        return to_json_value(SessionCompactResult {
+            compacted: false,
+            record: None,
+        });
+    };
+
+    if let Ok(env) = state
+        .events
+        .publish_agent_event(
+            &params.session_id,
+            NormalizedAgentEvent::ContextCompacted {
+                summary: record.summary_text.clone(),
+            },
+        )
+        .await
+    {
+        record.seq_id = env.seq_id;
+    }
+
+    state.storage.insert_session_compaction(&record).await?;
+
+    to_json_value(SessionCompactResult {
+        compacted: true,
+        record: Some(record),
+    })
+}
+
+async fn handle_session_compactions(
+    state: &Arc<AppState>,
+    params: SessionCompactionsParams,
+) -> Result<Value, RpcError> {
+    let session = state.storage.get_session(&params.session_id).await?;
+    if session.is_none() {
+        return Err(RpcError::new(
+            ErrorCode::NotFound,
+            format!("session not found: {}", params.session_id),
+        ));
+    }
+    let records = state
+        .storage
+        .list_session_compactions(&params.session_id)
+        .await?;
+    to_json_value(SessionCompactionsResult { records })
 }
 
 async fn get_workspace_or_not_found(

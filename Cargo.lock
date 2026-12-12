@@ -2884,6 +2884,7 @@ dependencies = [
 name = "nexumd"
 version = "0.4.0"
 dependencies = [
+ "async-trait",
  "axum",
  "bytes",
  "futures-util",
@@ -2891,6 +2892,7 @@ dependencies = [
  "nexum-contracts",
  "nexum-core",
  "nexum-drivers",
+ "nexum-harness",
  "nexum-storage",
  "serde",
  "serde_json",

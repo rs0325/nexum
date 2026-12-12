@@ -297,11 +297,102 @@ impl BuiltinToolExecutor {
         canonical_roots
     }
 
+    fn try_resolve_scratch_relative_file(
+        &self,
+        raw_path: &str,
+    ) -> Result<Option<PathBuf>, HarnessError> {
+        let Some(scratch_dir) = self.context.scratch_dir.as_ref() else {
+            return Ok(None);
+        };
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || Path::new(trimmed).is_absolute() {
+            return Ok(None);
+        }
+
+        let normalized = trimmed.replace('\\', "/");
+        let normalized_rel = normalized.strip_prefix("./").unwrap_or(&normalized);
+        let Some(after_scratch) = normalized_rel.strip_prefix("scratch/") else {
+            return Ok(None);
+        };
+
+        // `scratch/` 配下の相対パスに `..` が含まれる場合は即座に拒否する
+        if Path::new(after_scratch).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(HarnessError::PathDenied(format!(
+                "scratch path escapes allowed boundary: {raw_path}"
+            )));
+        }
+
+        let Some(session_dir_name) = scratch_dir.file_name().and_then(|n| n.to_str()) else {
+            return Ok(None);
+        };
+
+        if let Some(rel_in_session) = after_scratch
+            .strip_prefix(session_dir_name)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            if rel_in_session.is_empty() {
+                return Err(HarnessError::PathDenied(format!(
+                    "scratch path must reference a file: {raw_path}"
+                )));
+            }
+            let rel_path = Path::new(rel_in_session);
+            reject_reserved_device_names(rel_path, raw_path)?;
+
+            let canonical_scratch = fs::canonicalize(scratch_dir).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    HarnessError::ToolExecutionFailed(format!("file not found: {raw_path}"))
+                } else {
+                    HarnessError::PathDenied(format!("cannot access scratch directory: {err}"))
+                }
+            })?;
+            let candidate = scratch_dir.join(rel_path);
+            let canonical = fs::canonicalize(&candidate).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    HarnessError::ToolExecutionFailed(format!("file not found: {raw_path}"))
+                } else {
+                    HarnessError::PathDenied(format!("cannot access path '{raw_path}': {err}"))
+                }
+            })?;
+            if !canonical.starts_with(&canonical_scratch) {
+                return Err(HarnessError::PathDenied(format!(
+                    "scratch path escapes session scratch boundary: {raw_path}"
+                )));
+            }
+            if !canonical.is_file() {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "path is not a regular file: {raw_path}"
+                )));
+            }
+            return Ok(Some(strip_windows_verbatim_prefix(canonical)));
+        }
+
+        // 他セッションのスクラッチ参照（`scratch/<other_session>/...`）はワークスペースに実在しない限り PathDenied で拒否する
+        let workspace_candidate = self.context.working_dir.join(trimmed);
+        if !workspace_candidate.exists() {
+            return Err(HarnessError::PathDenied(format!(
+                "path is outside current session scratch boundary: {raw_path}"
+            )));
+        }
+
+        Ok(None)
+    }
+
     fn validate_existing_file(
         &self,
         raw_path: &str,
         allow_scratch: bool,
     ) -> Result<PathBuf, HarnessError> {
+        if allow_scratch
+            && let Some(resolved_scratch) = self.try_resolve_scratch_relative_file(raw_path)?
+        {
+            return Ok(resolved_scratch);
+        }
+
         let candidate = self.resolve_candidate_path(raw_path)?;
         let canonical = fs::canonicalize(&candidate).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
@@ -1337,5 +1428,94 @@ mod tests {
         for def in &defs {
             assert_eq!(def.input_schema["type"], "object");
         }
+    }
+
+    #[tokio::test]
+    async fn fs_readは自セッションの相対スクラッチパスのみ許可し他セッションやトラバーサルを拒否する()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "nexum-tools-scratch-rel-{}",
+            nexum_core::id::new_id("tmp")
+        ));
+        let ws = root.join("workspace");
+        let scratch_base = root.join("data").join("scratch");
+        let own_scratch = scratch_base.join("ses_alpha");
+        let other_scratch = scratch_base.join("ses_beta");
+        fs::create_dir_all(&ws).expect("create ws");
+        fs::create_dir_all(&own_scratch).expect("create own scratch");
+        fs::create_dir_all(&other_scratch).expect("create other scratch");
+
+        fs::write(
+            own_scratch.join("call_1.txt"),
+            "alpha-1\nalpha-2\nalpha-3\n",
+        )
+        .expect("write own scratch file");
+        fs::write(other_scratch.join("call_2.txt"), "beta-secret\n")
+            .expect("write other scratch file");
+
+        let mut ctx = ToolExecutionContext::local(ws.clone(), ws.clone());
+        ctx.scratch_dir = Some(own_scratch.clone());
+        let executor = BuiltinToolExecutor::with_all_tools(ctx);
+
+        // 自セッションの相対スクラッチパスは行指定付きで読取可能
+        let ok = executor
+            .execute_tool(ToolCallRequest {
+                call_id: "c1".to_owned(),
+                tool_name: "fs_read".to_owned(),
+                arguments_json: json!({
+                    "path": "scratch/ses_alpha/call_1.txt",
+                    "start_line": 2,
+                    "end_line": 2,
+                })
+                .to_string(),
+            })
+            .await
+            .expect("own relative scratch read must succeed");
+        assert_eq!(ok.content, "2: alpha-2");
+
+        // 他セッションのスクラッチ相対パスは PathDenied
+        let other_err = executor
+            .execute_tool(ToolCallRequest {
+                call_id: "c2".to_owned(),
+                tool_name: "fs_read".to_owned(),
+                arguments_json: json!({
+                    "path": "scratch/ses_beta/call_2.txt"
+                })
+                .to_string(),
+            })
+            .await
+            .expect_err("other session scratch must be denied");
+        assert!(matches!(other_err, HarnessError::PathDenied(_)));
+
+        // `..` 脱出は PathDenied
+        let escape_err = executor
+            .execute_tool(ToolCallRequest {
+                call_id: "c3".to_owned(),
+                tool_name: "fs_read".to_owned(),
+                arguments_json: json!({
+                    "path": "scratch/ses_alpha/../ses_beta/call_2.txt"
+                })
+                .to_string(),
+            })
+            .await
+            .expect_err("parent dir escape must be denied");
+        assert!(matches!(escape_err, HarnessError::PathDenied(_)));
+
+        // fs_edit は絶対スクラッチパスに対して引き続き PathDenied
+        let edit_err = executor
+            .execute_tool(ToolCallRequest {
+                call_id: "c4".to_owned(),
+                tool_name: "fs_edit".to_owned(),
+                arguments_json: json!({
+                    "path": own_scratch.join("call_1.txt").to_string_lossy(),
+                    "new_text": "overwrite"
+                })
+                .to_string(),
+            })
+            .await
+            .expect_err("fs_edit on scratch must be denied");
+        assert!(matches!(edit_err, HarnessError::PathDenied(_)));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

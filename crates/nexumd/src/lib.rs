@@ -5,10 +5,13 @@ pub mod drivers;
 pub mod events;
 pub mod orchestrator;
 mod rpc;
+pub mod workflow;
 mod ws;
 
 pub use nexum_core::brand;
 
+use std::collections::HashMap;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -20,11 +23,15 @@ use axum::extract::State;
 use axum::http::{HeaderValue, Method, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use nexum_contracts::{DaemonEvent, DaemonRuntimeInfo, HealthResponse};
+use nexum_contracts::{DaemonEvent, DaemonRuntimeInfo, HealthResponse, ProviderPresetDescriptor};
 use nexum_core::driver::AgentDriver;
 use nexum_core::id::unix_time_ms;
+use nexum_core::presets::load_builtin_providers;
+use nexum_core::secrets::{OsKeyringSecretStore, SecretStore};
 use nexum_drivers::pty::{PtyLifecycleEvent, PtyManager};
 use nexum_drivers::worktree::GitWorktreeManager;
+use nexum_harness::driver::NexumHarnessDriver;
+use nexum_harness::llm::{GenaiTransport, LlmTransport};
 use nexum_storage::SqliteStorage;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -36,6 +43,10 @@ pub use nexum_core::brand::{BrandConfig, default_data_dir, simver};
 use crate::drivers::DriverRegistry;
 use crate::events::EventBus;
 use crate::orchestrator::SessionOrchestrator;
+use crate::workflow::{
+    DaemonSubagentSpawner, StorageCompactionRecorder, StorageWorkspaceRootResolver,
+    WorkflowCoordinator,
+};
 
 /// 既定の WebSocket ハートビート間隔。
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -61,6 +72,33 @@ impl ServerConfig {
             data_dir: default_data_dir(brand),
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         }
+    }
+}
+
+/// 内蔵ハーネス・シークレットストア等の高度な起動オプション（テスト DI・ローカルゲートウェイ用）。
+#[derive(Clone, Default)]
+pub struct DaemonOptions {
+    /// プロバイダ API キー保管ストア（未指定時は `OsKeyringSecretStore::from_brand()`）。
+    pub secret_store: Option<Arc<dyn SecretStore>>,
+    /// テスト用 `LlmTransport` 上書き注入。
+    pub harness_transport_override: Option<Arc<dyn LlmTransport>>,
+    /// `GenaiTransport` のプロバイダ別エンドポイント上書き（ローカルモック SSE サーバー接続用）。
+    pub provider_endpoint_overrides: HashMap<String, String>,
+}
+
+impl fmt::Debug for DaemonOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonOptions")
+            .field("has_custom_secret_store", &self.secret_store.is_some())
+            .field(
+                "has_harness_transport_override",
+                &self.harness_transport_override.is_some(),
+            )
+            .field(
+                "provider_endpoint_overrides_count",
+                &self.provider_endpoint_overrides.len(),
+            )
+            .finish()
     }
 }
 
@@ -116,6 +154,10 @@ pub struct AppState {
     pub orchestrator: SessionOrchestrator,
     pub pty_manager: PtyManager,
     pub worktrees: GitWorktreeManager,
+    pub secret_store: Arc<dyn SecretStore>,
+    pub providers: Vec<ProviderPresetDescriptor>,
+    pub harness_driver: Arc<NexumHarnessDriver>,
+    pub workflows: WorkflowCoordinator,
 }
 
 impl AppState {
@@ -231,6 +273,15 @@ pub async fn start_daemon_with_drivers(
     config: ServerConfig,
     extra_drivers: Vec<Arc<dyn AgentDriver>>,
 ) -> io::Result<RunningDaemon> {
+    start_daemon_with_options(config, extra_drivers, DaemonOptions::default()).await
+}
+
+/// 追加ドライバーおよびシークレットストア・エンドポイント上書き等の詳細オプションを注入してデーモンを起動する。
+pub async fn start_daemon_with_options(
+    config: ServerConfig,
+    extra_drivers: Vec<Arc<dyn AgentDriver>>,
+    options: DaemonOptions,
+) -> io::Result<RunningDaemon> {
     let brand = BrandConfig::load();
     let version = simver().to_owned();
     let ip: IpAddr = config.host.parse().map_err(|err| {
@@ -271,6 +322,18 @@ pub async fn start_daemon_with_drivers(
             "startup attention recovery failed: {err}"
         )));
     }
+    if let Err(err) = storage
+        .recover_running_workflows_on_startup(
+            recovery_ts,
+            "前回プロセス終了時に実行中だったため自動リカバリしました",
+        )
+        .await
+    {
+        storage.close().await;
+        return Err(io::Error::other(format!(
+            "startup workflow recovery failed: {err}"
+        )));
+    }
 
     let max_seq_id = match storage.current_max_seq_id().await {
         Ok(seq) => seq,
@@ -282,12 +345,71 @@ pub async fn start_daemon_with_drivers(
         }
     };
 
-    // 4. イベントバス・ドライバーレジストリ・オーケストレータ・PTY/Worktree マネージャを初期化する。
+    // 4. イベントバス・シークレットストア・内蔵ハーネス・ドライバーレジストリ・オーケストレータ・ワークフロー・PTY/Worktree マネージャを初期化する。
     let events = EventBus::new(storage.clone(), max_seq_id);
-    let drivers = DriverRegistry::with_builtin_and_extra(extra_drivers);
+    let providers = load_builtin_providers();
+    let secret_store: Arc<dyn SecretStore> = options
+        .secret_store
+        .clone()
+        .unwrap_or_else(|| Arc::new(OsKeyringSecretStore::from_brand()));
+
+    let transport: Arc<dyn LlmTransport> = match options.harness_transport_override.clone() {
+        Some(custom) => custom,
+        None => {
+            let mut genai = GenaiTransport::new(providers.clone(), Arc::clone(&secret_store));
+            for (provider_id, endpoint) in &options.provider_endpoint_overrides {
+                genai = genai.with_endpoint_override(provider_id.clone(), endpoint.clone());
+            }
+            Arc::new(genai)
+        }
+    };
+
+    let harness_driver = Arc::new(
+        NexumHarnessDriver::new(
+            config.data_dir.clone(),
+            Arc::clone(&secret_store),
+            providers.clone(),
+            transport,
+        )
+        .with_compaction_recorder(Arc::new(StorageCompactionRecorder::new(
+            storage.clone(),
+            events.clone(),
+        )))
+        .with_workspace_root_resolver(Arc::new(StorageWorkspaceRootResolver::new(storage.clone()))),
+    );
+
+    let mut all_extra_drivers: Vec<Arc<dyn AgentDriver>> =
+        Vec::with_capacity(extra_drivers.len() + 1);
+    all_extra_drivers.push(Arc::clone(&harness_driver) as Arc<dyn AgentDriver>);
+    all_extra_drivers.extend(extra_drivers);
+
+    let drivers = DriverRegistry::with_builtin_and_extra(all_extra_drivers);
     let orchestrator = SessionOrchestrator::new(storage.clone(), events.clone(), drivers.clone());
+
+    {
+        let storage_for_sub = storage.clone();
+        let events_for_sub = events.clone();
+        let orchestrator_for_sub = orchestrator.clone();
+        harness_driver.set_subagent_spawner_factory(Arc::new(move |parent_session_id| {
+            Arc::new(DaemonSubagentSpawner::new(
+                parent_session_id,
+                storage_for_sub.clone(),
+                events_for_sub.clone(),
+                orchestrator_for_sub.clone(),
+            ))
+        }));
+    }
+
     let pty_manager = PtyManager::new();
     let worktrees = GitWorktreeManager::new();
+    let workflows = WorkflowCoordinator::new(
+        storage.clone(),
+        events.clone(),
+        drivers.clone(),
+        orchestrator.clone(),
+        worktrees.clone(),
+        config.data_dir.join("worktrees"),
+    );
 
     // 5. 認証トークンと稼働情報ファイルをアトミックに書き出す（失敗時はトークンをロールバック）。
     let token_path = config.data_dir.join("daemon.token");
@@ -372,6 +494,10 @@ pub async fn start_daemon_with_drivers(
         orchestrator,
         pty_manager,
         worktrees,
+        secret_store,
+        providers,
+        harness_driver,
+        workflows,
     });
 
     let state_for_shutdown = Arc::clone(&state);
@@ -396,7 +522,8 @@ pub async fn start_daemon_with_drivers(
             })
             .await;
 
-        // グレースフルシャットダウン: 稼働セッション・PTY・監視タスク・SQLite を順に安全終了
+        // グレースフルシャットダウン: ワークフロー・稼働セッション・PTY・監視タスク・SQLite を順に安全終了
+        state_for_shutdown.workflows.shutdown_all().await;
         state_for_shutdown.orchestrator.shutdown_all().await;
         let pty_mgr = state_for_shutdown.pty_manager.clone();
         let _ = tokio::task::spawn_blocking(move || pty_mgr.shutdown_all()).await;
