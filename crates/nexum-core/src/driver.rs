@@ -28,6 +28,10 @@ pub struct SessionStartSpec {
     /// フォーク再開フラグ（Claude `--fork-session` 等）。
     pub fork_session: bool,
     pub model_override: Option<String>,
+    /// 内蔵ハーネス利用時のハーネス名（外部 CLI ドライバーでは `None`）。
+    pub harness_name: Option<String>,
+    /// 内蔵ハーネス利用時の役割名（外部 CLI ドライバーでは `None`）。
+    pub harness_role: Option<String>,
 }
 
 /// ドライバー実行エラー。
@@ -41,6 +45,7 @@ pub enum DriverError {
     Cancelled,
     Io(String),
     Internal(String),
+    Coded { code: ErrorCode, message: String },
 }
 
 impl DriverError {
@@ -50,6 +55,7 @@ impl DriverError {
             Self::UnsupportedTarget(_) => ErrorCode::UnsupportedTarget,
             Self::Unavailable(_) => ErrorCode::DriverUnavailable,
             Self::InvalidState(_) => ErrorCode::Conflict,
+            Self::Coded { code, .. } => *code,
             Self::ProcessFailed(_)
             | Self::ProtocolError(_)
             | Self::Cancelled
@@ -70,6 +76,7 @@ impl fmt::Display for DriverError {
             Self::Cancelled => write!(f, "driver operation cancelled"),
             Self::Io(msg) => write!(f, "driver I/O error: {msg}"),
             Self::Internal(msg) => write!(f, "driver internal error: {msg}"),
+            Self::Coded { message, .. } => write!(f, "{message}"),
         }
     }
 }

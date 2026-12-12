@@ -1,0 +1,153 @@
+# フォーク境界 #2: 標準内蔵ハーネス定義（7 軸完全表現）
+schema_version = 1
+name = "default"
+display_name = "Default Built-in Harness"
+description = "7軸カスタマイズ対応の標準内蔵ハーネス"
+
+[prompt]
+base_prompt_file = "prompts/base.md"
+autoload_agents_md = true
+workspace_rules_files = [".nexum/rules.md"]
+include_environment_facts = true
+
+[prompt.roles.architect]
+system_append = "実装コードの直接編集は行わず、契約と分割計画の策定に専念すること。"
+
+[prompt.roles.implementer]
+system_append = "割り当てられたファイル境界内のみを編集し、検証コマンドを通過させること。"
+
+[context]
+max_tool_output_bytes = 32768
+max_tool_output_lines = 400
+scratch_offload_enabled = true
+auto_compact_threshold_tokens = 80000
+strategy = "structured_summary"
+keep_recent_turns = 6
+summary_prompt_file = "prompts/compaction.md"
+pinned_files = ["AGENTS.md", "docs/architecture.md"]
+
+[tools]
+builtin = ["fs_read", "fs_edit", "fs_list", "code_search", "shell_exec", "ask_user", "subagent_spawn"]
+mcp_allow = ["*"]
+mcp_deny = []
+
+[[tools.mcp_servers]]
+id = "local_tools"
+enabled = false
+transport = { kind = "stdio", command = "mcp-server", args = [], env = {} }
+startup_timeout_ms = 10000
+call_timeout_ms = 30000
+
+[tools.roles.architect]
+builtin = ["fs_read", "fs_list", "code_search", "ask_user"]
+mcp_allow = ["mcp:local_tools:read_*"]
+mcp_deny = ["mcp:*:write_*", "mcp:*:delete_*"]
+
+[policy]
+default_decision = "ask"
+
+[policy.budget]
+max_turns = 30
+max_input_tokens = 500000
+max_cost_usd = 5.0
+
+[[policy.rules]]
+tool = "fs_read"
+target_kind = "any"
+path_glob = "**"
+decision = "allow"
+
+[[policy.rules]]
+tool = "fs_list"
+target_kind = "any"
+path_glob = "**"
+decision = "allow"
+
+[[policy.rules]]
+tool = "code_search"
+target_kind = "any"
+path_glob = "**"
+decision = "allow"
+
+[[policy.rules]]
+tool = "fs_edit"
+target_kind = "local"
+path_glob = "src/**"
+decision = "allow"
+
+[[policy.rules]]
+tool = "shell_exec"
+target_kind = "any"
+command_regex = "^(rm\\s+-rf|git\\s+push\\s+--force|git\\s+reset\\s+--hard)"
+decision = "deny"
+reason = "破壊的コマンドはポリシーで禁止されています"
+
+[[policy.rules]]
+tool = "shell_exec"
+target_kind = "local"
+command_regex = "^(cargo\\s+(test|check|clippy|fmt)|pnpm\\s+)"
+decision = "allow"
+
+[hooks]
+max_stop_check_retries = 3
+
+[models]
+primary = { provider_id = "openai", model_id = "gpt-4.1", reasoning_effort = "medium" }
+compactor = { provider_id = "openai", model_id = "gpt-4.1-mini", reasoning_effort = "low" }
+
+[models.roles.architect]
+provider_id = "anthropic"
+model_id = "claude-sonnet-4-5"
+reasoning_effort = "high"
+
+[workflow]
+id = "standard_pipeline"
+display_name = "Design -> Gate -> Parallel Implement -> Review"
+fail_fast = true
+
+[[workflow.stages]]
+id = "design"
+display_name = "Architecture Design"
+kind = "agent"
+driver_id = "nexum-harness"
+harness_name = "default"
+role = "architect"
+depends_on = []
+worktree = { mode = "shared" }
+prompt_template = "{{workflow_goal}}\n\n設計と分割計画を作成してください。"
+
+[[workflow.stages]]
+id = "human_gate"
+display_name = "Design Approval"
+kind = "human_gate"
+depends_on = ["design"]
+gate_prompt = "設計出力を承認して並列実装ステージを開始しますか？"
+
+[[workflow.stages]]
+id = "impl_core"
+display_name = "Core Implementation"
+kind = "agent"
+driver_id = "acp:codex"
+depends_on = ["human_gate"]
+worktree = { mode = "isolated", branch_prefix = "wf" }
+prompt_template = "承認済み設計に基づきコア層を実装:\n{{stages.design.output}}"
+
+[[workflow.stages]]
+id = "impl_ui"
+display_name = "UI Implementation"
+kind = "agent"
+driver_id = "nexum-harness"
+harness_name = "default"
+role = "implementer"
+depends_on = ["human_gate"]
+worktree = { mode = "isolated", branch_prefix = "wf" }
+prompt_template = "承認済み設計に基づきUI層を実装:\n{{stages.design.output}}"
+
+[[workflow.stages]]
+id = "review"
+display_name = "Integration Review"
+kind = "agent"
+driver_id = "claude-cli"
+depends_on = ["impl_core", "impl_ui"]
+worktree = { mode = "shared" }
+prompt_template = "Core結果:\n{{stages.impl_core.output}}\n\nUI結果:\n{{stages.impl_ui.output}}\n\n統合レビューを行ってください。"

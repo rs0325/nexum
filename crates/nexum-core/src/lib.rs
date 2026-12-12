@@ -7,6 +7,7 @@ pub mod brand;
 pub mod driver;
 pub mod id;
 pub mod presets;
+pub mod secrets;
 pub mod security;
 
 pub use nexum_contracts::{ExecutionTarget, LeaseToken};

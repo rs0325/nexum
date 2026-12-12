@@ -310,6 +310,10 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -345,6 +349,10 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -531,6 +539,10 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -549,6 +561,10 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -1101,6 +1117,10 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -1400,6 +1420,10 @@ async fn live_session異常終了時にrunning永久スタックせずerror遷�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -1623,6 +1647,10 @@ async fn session_stop実行時にコンシューマ競合でidle上書きされ�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -1792,6 +1820,10 @@ async fn 同一セッションへの同時send_turnが直列化され二重起�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -1905,6 +1937,10 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -1925,6 +1961,10 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -1947,6 +1987,10 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;

@@ -9,7 +9,7 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target";
+export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target" | "secret_store_unavailable" | "secret_not_configured" | "auth_boundary_violation" | "invalid_harness_config" | "invalid_workflow_dag" | "hook_execution_failed";
 
 export type JsonRpcRequest = { jsonrpc: string, id: JsonValue, method: string, params?: JsonValue, };
 
@@ -123,13 +123,13 @@ export type TurnStopReason = "completed" | "cancelled" | "error";
 
 export type DriverTurnInput = { turn_id: string, prompt: string, };
 
-export type SessionSummary = { session_id: string, workspace_id: string, driver_id: string, external_session_id?: string, parent_session_id?: string, title: string, status: SessionStatus, target: ExecutionTarget, worktree_path?: string, model_override?: string, last_error?: string, created_at_ms: number, updated_at_ms: number, };
+export type SessionSummary = { session_id: string, workspace_id: string, driver_id: string, external_session_id?: string, parent_session_id?: string, title: string, status: SessionStatus, target: ExecutionTarget, worktree_path?: string, model_override?: string, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, last_error?: string, created_at_ms: number, updated_at_ms: number, };
 
 export type SessionListParams = { workspace_id?: string, };
 
 export type SessionListResult = { sessions: Array<SessionSummary>, };
 
-export type SessionCreateParams = { workspace_id: string, driver_id: string, title?: string, working_dir?: string, worktree_path?: string, resume_external_id?: string, fork_session?: boolean, model_override?: string, parent_session_id?: string, };
+export type SessionCreateParams = { workspace_id: string, driver_id: string, title?: string, working_dir?: string, worktree_path?: string, resume_external_id?: string, fork_session?: boolean, model_override?: string, parent_session_id?: string, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, };
 
 export type SessionSendTurnParams = { session_id: string, prompt: string, };
 
@@ -177,7 +177,149 @@ export type PtyWsClientControl = { "type": "resize", cols: number, rows: number,
 
 export type PtyWsServerControl = { "type": "exited", exit_code?: number, };
 
-export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, };
+export type HarnessScope = "builtin" | "workspace";
+
+export type HarnessSummary = { name: string, display_name: string, description: string, scope: HarnessScope, has_workflow: boolean, roles: Array<string>, file_path?: string, updated_at_ms?: number, };
+
+export type HarnessConfig = { schema_version: number, name: string, display_name: string, description: string, prompt: PromptAxisConfig, context: ContextAxisConfig, tools: ToolsAxisConfig, policy: PolicyAxisConfig, hooks: HooksAxisConfig, models: ModelsAxisConfig, workflow?: WorkflowAxisConfig, };
+
+export type RolePromptOverride = { system_replace?: string, system_append?: string, };
+
+export type PromptAxisConfig = { base_prompt?: string, base_prompt_file?: string, autoload_agents_md: boolean, workspace_rules_files: Array<string>, workspace_rules_text?: string, include_environment_facts: boolean, roles: Record<string, RolePromptOverride>, };
+
+export type PromptSectionKind = "base" | "global_rules" | "workspace_rules" | "environment_facts" | "role_override";
+
+export type PromptSectionPreview = { kind: PromptSectionKind, label: string, source_path?: string, content: string, char_count: number, estimated_tokens: number, };
+
+export type CompactionStrategy = "sliding_window" | "structured_summary";
+
+export type ContextAxisConfig = { max_tool_output_bytes: number, max_tool_output_lines: number, scratch_offload_enabled: boolean, auto_compact_threshold_tokens: number, strategy: CompactionStrategy, keep_recent_turns: number, summary_prompt?: string, summary_prompt_file?: string, pinned_files: Array<string>, };
+
+export type ScratchFileRef = { call_id: string, tool_name: string, relative_path: string, byte_len: number, line_count: number, };
+
+export type CompactionTriggerKind = "auto_threshold" | "manual";
+
+export type SessionCompactionRecord = { compaction_id: string, session_id: string, turn_id?: string, trigger_kind: CompactionTriggerKind, strategy: CompactionStrategy, compactor_model?: string, tokens_before: number, tokens_after: number, evicted_messages_count: number, pinned_files: Array<string>, scratch_files: Array<ScratchFileRef>, summary_text: string, seq_id: number, created_at_ms: number, };
+
+export type BuiltinToolKind = "fs_read" | "fs_edit" | "fs_list" | "code_search" | "shell_exec" | "ask_user" | "subagent_spawn";
+
+export type McpTransportConfig = { "kind": "stdio", command: string, args: Array<string>, env: Record<string, string>, } | { "kind": "streamable_http", url: string, headers: Record<string, string>, };
+
+export type McpServerConfig = { id: string, enabled: boolean, transport: McpTransportConfig, startup_timeout_ms: number, call_timeout_ms: number, };
+
+export type RoleToolsOverride = { builtin?: Array<BuiltinToolKind>, mcp_allow?: Array<string>, mcp_deny: Array<string>, };
+
+export type ToolsAxisConfig = { builtin: Array<BuiltinToolKind>, mcp_allow: Array<string>, mcp_deny: Array<string>, mcp_servers: Array<McpServerConfig>, roles: Record<string, RoleToolsOverride>, };
+
+export type PolicyTargetKind = "any" | "local" | "ssh_lease";
+
+export type PolicyDecision = "allow" | "ask" | "deny";
+
+export type BudgetPolicyConfig = { max_turns?: number, max_input_tokens?: number, max_cost_usd?: number, };
+
+export type PolicyRule = { tool: string, target_kind: PolicyTargetKind, path_glob?: string, command_regex?: string, decision: PolicyDecision, reason?: string, };
+
+export type PolicyAxisConfig = { default_decision: PolicyDecision, budget: BudgetPolicyConfig, rules: Array<PolicyRule>, };
+
+export type HookEventKind = "on_session_start" | "pre_model_call" | "pre_tool_use" | "post_tool_use" | "pre_compact" | "on_stop_check";
+
+export type HookSpec = { executable: string, args: Array<string>, timeout_ms: number, max_output_bytes: number, fail_closed: boolean, };
+
+export type HooksAxisConfig = { max_stop_check_retries: number, on_session_start?: HookSpec, pre_model_call?: HookSpec, pre_tool_use?: HookSpec, post_tool_use?: HookSpec, pre_compact?: HookSpec, on_stop_check?: HookSpec, };
+
+export type ReasoningEffort = "low" | "medium" | "high";
+
+export type ModelRouteSpec = { provider_id: string, model_id: string, endpoint?: string, reasoning_effort?: ReasoningEffort, temperature?: number, max_output_tokens?: number, };
+
+export type ModelsAxisConfig = { primary: ModelRouteSpec, compactor?: ModelRouteSpec, roles: Record<string, ModelRouteSpec>, };
+
+export type ProviderAdapterKind = "open_ai" | "anthropic" | "gemini" | "open_router" | "ollama" | "bedrock" | "vertex" | "open_ai_compatible";
+
+export type ProviderAuthScheme = "keyring_api_key" | "cloud_iam" | "none_local_only";
+
+export type ProviderModelPreset = { model_id: string, display_name: string, context_window_tokens: number, input_cost_per_million_usd?: number, output_cost_per_million_usd?: number, supports_reasoning: boolean, };
+
+export type ProviderPresetDescriptor = { provider_id: string, display_name: string, adapter_kind: ProviderAdapterKind, auth_scheme: ProviderAuthScheme, default_endpoint?: string, models: Array<ProviderModelPreset>, };
+
+export type WorkflowStageKind = "agent" | "human_gate";
+
+export type StageWorktreePolicy = { "mode": "shared" } | { "mode": "isolated", branch_prefix?: string, };
+
+export type StageLeaseRequirement = { target_id: string, os_user: string, scope?: string, };
+
+export type WorkflowStageSpec = { id: string, display_name: string, kind: WorkflowStageKind, driver_id?: string, harness_name?: string, role?: string, depends_on: Array<string>, worktree: StageWorktreePolicy, lease?: StageLeaseRequirement, prompt_template?: string, gate_prompt?: string, };
+
+export type WorkflowAxisConfig = { id: string, display_name: string, fail_fast: boolean, stages: Array<WorkflowStageSpec>, };
+
+export type WorkflowRunStatus = "running" | "waiting_gate" | "completed" | "failed" | "cancelled";
+
+export type WorkflowStageRunStatus = "pending" | "running" | "waiting_gate" | "completed" | "failed" | "skipped" | "cancelled";
+
+export type WorkflowStageRunSummary = { stage_id: string, display_name: string, stage_kind: WorkflowStageKind, driver_id: string, harness_name?: string, role?: string, status: WorkflowStageRunStatus, depends_on: Array<string>, session_id?: string, worktree_path?: string, active_attention_id?: string, output_summary?: string, last_error?: string, started_at_ms?: number, finished_at_ms?: number, updated_at_ms: number, };
+
+export type WorkflowRunDetail = { workflow_run_id: string, workspace_id: string, harness_name: string, workflow_id: string, display_name: string, goal_prompt: string, status: WorkflowRunStatus, last_error?: string, stages: Array<WorkflowStageRunSummary>, created_at_ms: number, updated_at_ms: number, finished_at_ms?: number, };
+
+export type HarnessListParams = { workspace_id?: string, };
+
+export type HarnessListResult = { harnesses: Array<HarnessSummary>, providers: Array<ProviderPresetDescriptor>, };
+
+export type HarnessGetParams = { workspace_id?: string, name: string, };
+
+export type HarnessGetResult = { summary: HarnessSummary, config: HarnessConfig, raw_toml: string, };
+
+export type HarnessSaveSource = { "kind": "config", config: HarnessConfig, } | { "kind": "raw_toml", raw_toml: string, };
+
+export type HarnessSaveParams = { workspace_id: string, name: string, source: HarnessSaveSource, validate_only: boolean, };
+
+export type HarnessSaveResult = { summary: HarnessSummary, config: HarnessConfig, raw_toml: string, warnings: Array<string>, };
+
+export type HarnessDeleteParams = { workspace_id: string, name: string, };
+
+export type HarnessDeleteResult = { deleted: boolean, };
+
+export type HarnessInspectPromptParams = { workspace_id: string, harness_name?: string, config_override?: HarnessConfig, role?: string, working_dir?: string, };
+
+export type HarnessInspectPromptResult = { combined_prompt: string, total_estimated_tokens: number, sections: Array<PromptSectionPreview>, resolved_model: ModelRouteSpec, };
+
+export type ProviderKeyStatus = { provider_id: string, display_name: string, auth_scheme: ProviderAuthScheme, configured: boolean, updated_at_ms?: number, };
+
+export type SecretSetProviderKeyParams = { provider_id: string, api_key: string, };
+
+export type SecretSetProviderKeyResult = { status: ProviderKeyStatus, };
+
+export type SecretListProviderKeysParams = Record<string, never>;
+
+export type SecretListProviderKeysResult = { providers: Array<ProviderKeyStatus>, backend_available: boolean, backend_reason?: string, };
+
+export type SecretDeleteProviderKeyParams = { provider_id: string, };
+
+export type SecretDeleteProviderKeyResult = { deleted: boolean, status: ProviderKeyStatus, };
+
+export type WorkflowRunParams = { workspace_id: string, harness_name: string, goal_prompt: string, };
+
+export type WorkflowRunResult = { run: WorkflowRunDetail, };
+
+export type WorkflowStatusParams = { workflow_run_id: string, };
+
+export type WorkflowStatusResult = { run: WorkflowRunDetail, };
+
+export type WorkflowListParams = { workspace_id: string, limit?: number, };
+
+export type WorkflowListResult = { runs: Array<WorkflowRunDetail>, };
+
+export type WorkflowCancelParams = { workflow_run_id: string, };
+
+export type WorkflowCancelResult = { cancelled: boolean, run: WorkflowRunDetail, };
+
+export type SessionCompactParams = { session_id: string, custom_instructions?: string, };
+
+export type SessionCompactResult = { compacted: boolean, record?: SessionCompactionRecord, };
+
+export type SessionCompactionsParams = { session_id: string, };
+
+export type SessionCompactionsResult = { records: Array<SessionCompactionRecord>, };
+
+export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, } | { "type": "harness_updated", workspace_id: string, summary: HarnessSummary, } | { "type": "harness_deleted", workspace_id: string, name: string, } | { "type": "provider_key_updated", status: ProviderKeyStatus, } | { "type": "workflow_run_updated", run: WorkflowRunDetail, };
 
 export type WsServerEnvelope = { seq_id: number, timestamp_ms: number, event: DaemonEvent, };
 

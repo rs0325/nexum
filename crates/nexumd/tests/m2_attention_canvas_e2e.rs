@@ -394,6 +394,10 @@ async fn 並列待機と優先度ソートと回答再開と二重解決競合�
             fork_session: None,
             model_override: None,
             parent_session_id,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         };
 
     let sess_a: SessionSummary = rpc_ok(
@@ -793,6 +797,10 @@ async fn 実サブプロセスacpドライバーの承認ブリッジがe2eで�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -925,6 +933,10 @@ async fn secret_input解決後のsqlite全ファイルおよびrpcとwsに平文
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -1102,6 +1114,10 @@ async fn canvas_save_layoutとworktree_diffとattention_dismissおよび起動�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
@@ -1424,6 +1440,10 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
                 fork_session: None,
                 model_override: None,
                 parent_session_id: None,
+                harness_name: None,
+                harness_role: None,
+                workflow_run_id: None,
+                workflow_stage_id: None,
             }),
         )
         .await;
@@ -1527,6 +1547,10 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
             fork_session: None,
             model_override: None,
             parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
         }),
     )
     .await;
