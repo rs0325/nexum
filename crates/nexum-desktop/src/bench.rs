@@ -1,4 +1,4 @@
-//! `--bench-startup` コールド起動・Warm 再表示計測ロジック。
+//! `--bench-startup` コールド起動・Warm 再表示・Stage 2 解放計測ロジック。
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -12,6 +12,8 @@ pub struct StartupBenchReport {
     pub cold_start_ms: u64,
     pub warm_reopen_ms: u64,
     pub daemon_spawned: bool,
+    pub stage2_release_ms: u64,
+    pub webview_released: bool,
 }
 
 impl StartupBenchReport {
@@ -27,7 +29,10 @@ pub enum BenchPhase {
     Disabled,
     ColdStart(Instant),
     WaitingWarmReopen,
-    WarmReopen(Instant),
+    WarmReopen {
+        started_at: Instant,
+        expected_reopen_seq: u64,
+    },
     Completed,
 }
 
@@ -36,6 +41,7 @@ pub struct BenchTimings {
     pub cold_start_ms: Option<u64>,
     pub warm_reopen_ms: Option<u64>,
     pub last_ui_ready_epoch_ms: Option<u64>,
+    pub last_warm_ready_epoch_ms: Option<u64>,
 }
 
 struct BenchInner {
@@ -87,38 +93,64 @@ impl BenchState {
         )
     }
 
-    /// Warm 再表示計測を開始する。
-    pub fn begin_warm_reopen(&self, started_at: Instant) {
+    /// Warm 再表示計測を開始し、照合対象の `expected_reopen_seq` を記録する。
+    pub fn begin_warm_reopen(&self, started_at: Instant, expected_reopen_seq: u64) {
         let mut inner = self.inner.lock().expect("bench mutex poisoned");
         if inner.phase != BenchPhase::Disabled {
-            inner.phase = BenchPhase::WarmReopen(started_at);
+            inner.phase = BenchPhase::WarmReopen {
+                started_at,
+                expected_reopen_seq,
+            };
         }
     }
 
-    /// WebView の `report_ui_ready` 通知を受け取り、経過ミリ秒を記録する。
+    /// WebView の `report_ui_ready` 通知を受け取り、コールド起動の経過ミリ秒を記録する。
     pub fn record_ui_ready(&self, ui_ready_epoch_ms: Option<u64>) -> Option<u64> {
         let now = Instant::now();
         let mut inner = self.inner.lock().expect("bench mutex poisoned");
-        if let Some(epoch_ms) = ui_ready_epoch_ms {
-            inner.timings.last_ui_ready_epoch_ms = Some(epoch_ms);
-        }
 
         match inner.phase {
             BenchPhase::ColdStart(started_at) => {
                 let elapsed = duration_to_ms(now.saturating_duration_since(started_at));
                 inner.timings.cold_start_ms = Some(elapsed);
+                if let Some(epoch_ms) = ui_ready_epoch_ms {
+                    inner.timings.last_ui_ready_epoch_ms = Some(epoch_ms);
+                }
                 inner.phase = BenchPhase::WaitingWarmReopen;
                 let _ = self.cold_done_tx.send(Some(elapsed));
                 Some(elapsed)
             }
-            BenchPhase::WarmReopen(started_at) => {
+            BenchPhase::Disabled
+            | BenchPhase::WaitingWarmReopen
+            | BenchPhase::WarmReopen { .. }
+            | BenchPhase::Completed => None,
+        }
+    }
+
+    /// WebView の `report_warm_ready` 通知を受け取り、`reopen_seq` 一致時のみ Warm 再表示時間を記録する。
+    pub fn record_warm_ready(
+        &self,
+        reopen_seq: u64,
+        warm_ready_epoch_ms: Option<u64>,
+    ) -> Option<u64> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("bench mutex poisoned");
+
+        match inner.phase {
+            BenchPhase::WarmReopen {
+                started_at,
+                expected_reopen_seq,
+            } if reopen_seq == expected_reopen_seq => {
                 let elapsed = duration_to_ms(now.saturating_duration_since(started_at));
                 inner.timings.warm_reopen_ms = Some(elapsed);
+                if let Some(epoch_ms) = warm_ready_epoch_ms {
+                    inner.timings.last_warm_ready_epoch_ms = Some(epoch_ms);
+                }
                 inner.phase = BenchPhase::Completed;
                 let _ = self.warm_done_tx.send(Some(elapsed));
                 Some(elapsed)
             }
-            BenchPhase::Disabled | BenchPhase::WaitingWarmReopen | BenchPhase::Completed => None,
+            _ => None,
         }
     }
 

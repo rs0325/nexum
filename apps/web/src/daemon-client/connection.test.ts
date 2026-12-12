@@ -8,6 +8,11 @@ const config: NexumBootstrapConfig = {
   daemon_ws_url: "ws://127.0.0.1:47820/ws",
   auth_token: "tok/en+1",
 };
+const refreshedConfig: NexumBootstrapConfig = {
+  daemon_http_url: "http://127.0.0.1:47821",
+  daemon_ws_url: "ws://127.0.0.1:47821/ws",
+  auth_token: "new-token-2",
+};
 const health = { status: "ok", version: "0.1", pid: 42, uptime_ms: 1000 };
 const info = { app_name: "Nexum", daemon_name: "nexumd", version: "0.1", pid: 42, uptime_ms: 1000 };
 
@@ -48,6 +53,7 @@ describe("DaemonConnection", () => {
     expect(JSON.parse(String(rpcInit.body))).toMatchObject({ jsonrpc: "2.0", method: "system.info" });
     expect(new URL(FakeWebSocket.latest.url).searchParams.get("token")).toBe("tok/en+1");
     expect(connection.getSnapshot().info).toEqual(info);
+    expect(connection.getSnapshot().bootstrapReady).toBe(true);
 
     FakeWebSocket.latest.emit({
       seq_id: 5,
@@ -61,7 +67,82 @@ describe("DaemonConnection", () => {
     connection.stop();
   });
 
-  it("401 は未認証として自動再接続しない", async () => {
+  it("非同期ブートストラップ待機中は connecting / bootstrapReady=false とし解決後に接続する", async () => {
+    stubDaemon();
+    let resolveLoader!: (cfg: NexumBootstrapConfig | null) => void;
+    const loader = vi.fn(() => new Promise<NexumBootstrapConfig | null>((r) => (resolveLoader = r)));
+    const connection = new DaemonConnection(null, loader);
+
+    expect(connection.getSnapshot()).toMatchObject({
+      status: "connecting",
+      bootstrapReady: false,
+      config: null,
+    });
+
+    connection.start();
+    expect(loader).toHaveBeenCalledWith(false);
+
+    resolveLoader(config);
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(connection.getSnapshot()).toMatchObject({
+      bootstrapReady: true,
+      config,
+    });
+    connection.stop();
+  });
+
+  it("非同期ブートストラップ失敗時は status=error / bootstrapReady=false を維持し reconnect() で復旧できる", async () => {
+    stubDaemon();
+    let attempt = 0;
+    const loader = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) throw new Error("daemon start failed");
+      return refreshedConfig;
+    });
+    const connection = new DaemonConnection(null, loader);
+    connection.start();
+
+    await vi.waitFor(() => expect(connection.getSnapshot().status).toBe("error"));
+    expect(connection.getSnapshot().bootstrapReady).toBe(false);
+    expect(connection.getSnapshot().lastError).toBe("daemon start failed");
+
+    connection.reconnect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(loader).toHaveBeenCalledTimes(2);
+    expect(loader).toHaveBeenLastCalledWith(true);
+    expect(connection.getSnapshot()).toMatchObject({
+      bootstrapReady: true,
+      config: refreshedConfig,
+    });
+    expect(new URL(FakeWebSocket.latest.url).searchParams.get("token")).toBe("new-token-2");
+    connection.stop();
+  });
+
+  it("bootstrapLoader がある状態で reconnect() を呼ぶと最新トークン・ポートを再取得して再接続する", async () => {
+    stubDaemon();
+    let current = config;
+    const loader = vi.fn(async () => current);
+    const connection = new DaemonConnection(config, loader);
+    connection.start();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    FakeWebSocket.latest.emit({
+      seq_id: 9,
+      timestamp_ms: 1,
+      event: { type: "connected", server_version: "0.1", current_seq_id: 9 },
+    });
+
+    current = refreshedConfig;
+    connection.reconnect();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    expect(loader).toHaveBeenCalledWith(true);
+    expect(connection.getSnapshot().config).toEqual(refreshedConfig);
+    expect(connection.getSnapshot().lastSeqId).toBe(0);
+    expect(new URL(FakeWebSocket.latest.url).searchParams.get("token")).toBe("new-token-2");
+    expect(new URL(FakeWebSocket.latest.url).searchParams.get("last_seq_id")).toBeNull();
+    connection.stop();
+  });
+
+  it("401 はローダなしの場合に未認証として自動再接続しない", async () => {
     stubDaemon(401);
     const connection = new DaemonConnection(config);
     connection.start();
@@ -69,6 +150,72 @@ describe("DaemonConnection", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(FakeWebSocket.instances).toHaveLength(0);
     expect(connection.getSnapshot().nextRetryAt).toBeNull();
+  });
+
+  it("401 検知時に bootstrapLoader(true) で 1 回だけ最新トークンを再取得して即再接続する", async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/health")) return jsonResponse(health);
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (auth === "Bearer new-token-2") {
+        return jsonResponse({ jsonrpc: "2.0", id: 1, result: info });
+      }
+      return jsonResponse({ jsonrpc: "2.0", id: 1, error: { code: "unauthorized", message: "stale" } }, 401);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const loader = vi.fn(async () => refreshedConfig);
+    const connection = new DaemonConnection(config, loader);
+    connection.start();
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(loader).toHaveBeenCalledWith(true);
+    expect(connection.getSnapshot().config).toEqual(refreshedConfig);
+    expect(new URL(FakeWebSocket.latest.url).searchParams.get("token")).toBe("new-token-2");
+    expect(new URL(FakeWebSocket.latest.url).searchParams.get("last_seq_id")).toBeNull();
+    connection.stop();
+  });
+
+  it("401 後のトークン再取得でも 401 が続く場合は unauthorized に遷移する", async () => {
+    stubDaemon(401);
+    const loader = vi.fn(async () => refreshedConfig);
+    const connection = new DaemonConnection(config, loader);
+    connection.start();
+
+    await vi.waitFor(() => expect(connection.getSnapshot().status).toBe("unauthorized"));
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    connection.stop();
+  });
+
+  it("resyncBootstrap は設定変化時に lastSeqId=0 で即再接続し、不変かつ接続中なら既存 WS を維持する", async () => {
+    stubDaemon();
+    let current = config;
+    const loader = vi.fn(async () => current);
+    const connection = new DaemonConnection(config, loader);
+    connection.start();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    FakeWebSocket.latest.emit({
+      seq_id: 7,
+      timestamp_ms: 1,
+      event: { type: "connected", server_version: "0.1", current_seq_id: 7 },
+    });
+    expect(connection.getSnapshot()).toMatchObject({ status: "connected", lastSeqId: 7 });
+
+    // 設定不変かつ接続中なら既存 WS を維持する
+    await connection.resyncBootstrap();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(FakeWebSocket.latest.closed).toBe(false);
+
+    // 外部再起動でトークン・ポートが変化したら lastSeqId=0 で即再接続する
+    current = refreshedConfig;
+    await connection.resyncBootstrap();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    expect(FakeWebSocket.instances[0].closed).toBe(true);
+    expect(connection.getSnapshot().lastSeqId).toBe(0);
+    expect(new URL(FakeWebSocket.latest.url).searchParams.get("token")).toBe("new-token-2");
+    expect(new URL(FakeWebSocket.latest.url).searchParams.get("last_seq_id")).toBeNull();
+    connection.stop();
   });
 
   it("切断後は指数バックオフで再接続し last_seq_id を付与する", async () => {
@@ -118,6 +265,7 @@ describe("DaemonConnection", () => {
     const connection = new DaemonConnection(null);
     connection.start();
     expect(connection.getSnapshot().status).toBe("unconfigured");
+    expect(connection.getSnapshot().bootstrapReady).toBe(true);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

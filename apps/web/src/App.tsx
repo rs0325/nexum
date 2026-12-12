@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { ConnectionSnapshot, ConnectionStatus, DaemonConnection } from "./daemon-client";
 import { LANGUAGES } from "./i18n";
 import { applyTheme, storedTheme, type Theme } from "./theme";
-import { notifyUiReady } from "./ui-ready";
+import { notifyUiReady, notifyWarmReady } from "./ui-ready";
 
 function formatUptime(ms: number): string {
   const total = Math.floor(ms / 1000);
@@ -122,8 +122,7 @@ export function App({ connection }: { connection: DaemonConnection }) {
   const [theme, setTheme] = useState(storedTheme);
   const now = useNow(snapshot.nextRetryAt !== null);
   const unknown = t("daemon.unknown");
-  const { info } = snapshot;
-  const { config } = connection;
+  const { info, config, bootstrapReady } = snapshot;
 
   useEffect(() => {
     connection.start();
@@ -131,9 +130,41 @@ export function App({ connection }: { connection: DaemonConnection }) {
   }, [connection]);
 
   useEffect(() => {
+    if (!bootstrapReady) return;
     const frame = requestAnimationFrame(notifyUiReady);
     return () => cancelAnimationFrame(frame);
-  }, []);
+  }, [bootstrapReady]);
+
+  useEffect(() => {
+    const subscribeWarm = window.__NEXUM_ON_WARM_SHOWN__;
+    if (typeof subscribeWarm !== "function") return;
+    const pendingCancels = new Set<() => void>();
+    const unsubscribe = subscribeWarm(({ reopenSeq, hiddenBench }) => {
+      void connection.resyncBootstrap();
+      if (hiddenBench === true) {
+        let cancel: () => void;
+        const timer = setTimeout(() => {
+          pendingCancels.delete(cancel);
+          notifyWarmReady(reopenSeq);
+        }, 0);
+        cancel = () => clearTimeout(timer);
+        pendingCancels.add(cancel);
+      } else {
+        let cancel: () => void;
+        const frame = requestAnimationFrame(() => {
+          pendingCancels.delete(cancel);
+          notifyWarmReady(reopenSeq);
+        });
+        cancel = () => cancelAnimationFrame(frame);
+        pendingCancels.add(cancel);
+      }
+    });
+    return () => {
+      unsubscribe();
+      for (const cancel of pendingCancels) cancel();
+      pendingCancels.clear();
+    };
+  }, [connection]);
 
   const toggleTheme = () => {
     const next: Theme = theme === "dark" ? "light" : "dark";
@@ -210,7 +241,12 @@ export function App({ connection }: { connection: DaemonConnection }) {
           <section className="card">
             <header className="card-header">
               <h2>{t("connection.title")}</h2>
-              <button type="button" className="button" disabled={!config} onClick={() => connection.reconnect()}>
+              <button
+                type="button"
+                className="button"
+                disabled={snapshot.status === "unconfigured"}
+                onClick={() => connection.reconnect()}
+              >
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" />
                 </svg>

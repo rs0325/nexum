@@ -1,5 +1,6 @@
+import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it } from "vitest";
-import i18n from "./i18n";
+import i18n, { LANGUAGE_STORAGE_KEY } from "./i18n";
 import en from "./locales/en/common.json";
 import ja from "./locales/ja/common.json";
 
@@ -23,10 +24,11 @@ describe("i18n", () => {
     expect(document.documentElement.lang).toBe("ja");
   });
 
-  it("切替で html の lang と localStorage を同期する", async () => {
+  it("切替で html の lang と brand.cliName 由来の localStorage キーを同期する", async () => {
+    expect(LANGUAGE_STORAGE_KEY).toBe(`${brand.cliName}.language`);
     await i18n.changeLanguage("en");
     expect(i18n.t("status.connected")).toBe("Connected");
     expect(document.documentElement.lang).toBe("en");
-    expect(localStorage.getItem("nexum.language")).toBe("en");
+    expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe("en");
   });
 });

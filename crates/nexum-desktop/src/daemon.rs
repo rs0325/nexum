@@ -20,7 +20,13 @@ use crate::state::current_epoch_ms;
 /// 既存デーモン確認時の HTTP タイムアウト。
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// 自動起動後のヘルスチェックポーリング間隔。
+/// 自動起動直後の高速ヘルスチェックポーリング間隔。
+const STARTUP_FAST_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// 高速ポーリングを行う初期回数（20 回 × 5 ms = 100 ms）。
+const STARTUP_FAST_POLL_ATTEMPTS: usize = 20;
+
+/// 初期高速ポーリング以降のヘルスチェックポーリング間隔。
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// 自動起動時の最大待機時間。
@@ -31,6 +37,42 @@ const SHUTDOWN_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// ループバック HTTP レスポンスの最大許容サイズ（256 KiB）。
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// `daemon.json` の最大許容サイズ（16 KiB）。
+pub(crate) const MAX_DAEMON_JSON_BYTES: u64 = 16 * 1024;
+
+/// `daemon.token` の最大許容サイズ（4 KiB）。
+pub(crate) const MAX_DAEMON_TOKEN_BYTES: u64 = 4 * 1024;
+
+/// `data_dir_canon` 配下の通常ファイルを正規化パス・サイズ上限付きで安全に読み取る。
+///
+/// シンボリックリンクで `data_dir` 外を指すパスや、通常ファイル以外・サイズ超過ファイルは拒否する。
+pub(crate) fn read_confined_regular_file(
+    data_dir_canon: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Option<String> {
+    use std::io::Read;
+
+    let canon = fs::canonicalize(path).ok()?;
+    if !canon.starts_with(data_dir_canon) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+
+    let file = fs::File::open(&canon).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
 
 /// Windows でバックグラウンド起動時にコンソールウィンドウを表示しないフラグ。
 #[cfg(target_os = "windows")]
@@ -79,6 +121,7 @@ pub async fn ensure_daemon_running_with_binary(
     let mut child = spawn_daemon_process(binary, data_dir, port_override)?;
 
     let deadline = Instant::now() + timeout;
+    let mut attempts = 0usize;
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
             return Err(io::Error::other(format!(
@@ -91,7 +134,13 @@ pub async fn ensure_daemon_running_with_binary(
                 daemon_spawned: true,
             });
         }
-        tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+        let interval = if attempts < STARTUP_FAST_POLL_ATTEMPTS {
+            STARTUP_FAST_POLL_INTERVAL
+        } else {
+            STARTUP_POLL_INTERVAL
+        };
+        attempts = attempts.saturating_add(1);
+        tokio::time::sleep(interval).await;
     }
 
     Err(io::Error::new(
@@ -109,8 +158,9 @@ pub async fn try_connect_existing(
     data_dir: &Path,
     expected_version: &str,
 ) -> Option<NexumBootstrapConfig> {
+    let data_dir_canon = fs::canonicalize(data_dir).ok()?;
     let info_path = data_dir.join("daemon.json");
-    let info_text = fs::read_to_string(&info_path).ok()?;
+    let info_text = read_confined_regular_file(&data_dir_canon, &info_path, MAX_DAEMON_JSON_BYTES)?;
     let info: DaemonRuntimeInfo = serde_json::from_str(&info_text).ok()?;
 
     // http_url と ws_url のスキーム・ループバック・ホスト・ポート・パスを厳格検証する。
@@ -121,14 +171,14 @@ pub async fn try_connect_existing(
     }
 
     // token_path が data_dir/daemon.token であることを正規化パスで検証する。
-    let data_dir_canon = fs::canonicalize(data_dir).ok()?;
     let expected_token_path = fs::canonicalize(data_dir.join("daemon.token")).ok()?;
     let actual_token_path = fs::canonicalize(Path::new(&info.token_path)).ok()?;
     if !actual_token_path.starts_with(&data_dir_canon) || actual_token_path != expected_token_path {
         return None;
     }
 
-    let token = fs::read_to_string(&actual_token_path).ok()?;
+    let token =
+        read_confined_regular_file(&data_dir_canon, &actual_token_path, MAX_DAEMON_TOKEN_BYTES)?;
     if !is_valid_bearer_token(&token) {
         return None;
     }

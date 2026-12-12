@@ -65,6 +65,7 @@ git diff --exit-code packages/rpc-types
 # Rust フォーマット / Lint / テスト / ライセンス検査
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo build -p nexumd
 cargo test --workspace
 cargo deny check licenses
 

@@ -1,4 +1,5 @@
 import type { NexumBootstrapConfig, SystemInfoResult, WsServerEnvelope } from "@nexum/rpc-types";
+import type { BootstrapLoader } from "./bootstrap";
 import { DaemonRpcError, DaemonUnauthorizedError, callRpc, fetchHealth } from "./http";
 
 export type ConnectionStatus =
@@ -11,6 +12,9 @@ export type ConnectionStatus =
 
 export interface ConnectionSnapshot {
   status: ConnectionStatus;
+  config: NexumBootstrapConfig | null;
+  /** ブートストラップ設定の解決が完了しているか（デスクトップ初回計測の発火条件）。 */
+  bootstrapReady: boolean;
   info: SystemInfoResult | null;
   /** 最新の稼働時間。ハートビート受信ごとに更新する。 */
   uptimeMs: number | null;
@@ -37,6 +41,16 @@ export function buildWsUrl(config: NexumBootstrapConfig, lastSeqId: number): str
   return url.toString();
 }
 
+function isSameConfig(a: NexumBootstrapConfig | null, b: NexumBootstrapConfig | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.daemon_http_url === b.daemon_http_url &&
+    a.daemon_ws_url === b.daemon_ws_url &&
+    a.auth_token === b.auth_token
+  );
+}
+
 /**
  * `nexumd` との接続（/health → system.info → /ws 購読）を管理する。
  *
@@ -45,6 +59,7 @@ export function buildWsUrl(config: NexumBootstrapConfig, lastSeqId: number): str
  * `subscribe` / `getSnapshot` は React の `useSyncExternalStore` にそのまま渡せる。
  */
 export class DaemonConnection {
+  private _config: NexumBootstrapConfig | null;
   private snapshot: ConnectionSnapshot;
   private readonly listeners = new Set<() => void>();
   private socket: WebSocket | null = null;
@@ -52,9 +67,16 @@ export class DaemonConnection {
   /** `stop` / 手動再接続で古い非同期処理の結果を破棄するための世代番号。 */
   private generation = 0;
 
-  constructor(readonly config: NexumBootstrapConfig | null) {
+  constructor(
+    initialConfig: NexumBootstrapConfig | null,
+    private readonly bootstrapLoader?: BootstrapLoader,
+  ) {
+    this._config = initialConfig;
+    const waitingBootstrap = initialConfig === null && bootstrapLoader != null;
     this.snapshot = {
-      status: config ? "connecting" : "unconfigured",
+      status: initialConfig || waitingBootstrap ? "connecting" : "unconfigured",
+      config: initialConfig,
+      bootstrapReady: !waitingBootstrap,
       info: null,
       uptimeMs: null,
       lastSeqId: 0,
@@ -65,6 +87,10 @@ export class DaemonConnection {
     };
   }
 
+  get config(): NexumBootstrapConfig | null {
+    return this._config;
+  }
+
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -73,21 +99,130 @@ export class DaemonConnection {
   getSnapshot = (): ConnectionSnapshot => this.snapshot;
 
   start(): void {
-    if (!this.config) return;
     this.teardown();
-    void this.connect(this.generation);
+    if (this._config) {
+      void this.connect(this.generation, false);
+    } else if (this.bootstrapLoader) {
+      void this.resolveInitialBootstrap(this.generation);
+    }
   }
 
   stop(): void {
     this.teardown();
   }
 
-  /** 待機中のバックオフを破棄し、即座に接続をやり直す。 */
+  /** 待機中のバックオフを破棄し、即座に接続をやり直す（デスクトップ時は最新設定も再取得する）。 */
   reconnect(): void {
-    if (!this.config) return;
+    if (this.bootstrapLoader) {
+      this.teardown();
+      this.update({ status: "connecting", retryAttempt: 0, nextRetryAt: null, lastError: null });
+      if (!this._config) {
+        void this.resolveInitialBootstrap(this.generation, true);
+      } else {
+        void this.reconnectWithBootstrapRefresh(this.generation);
+      }
+      return;
+    }
+    if (!this._config) return;
     this.teardown();
     this.update({ retryAttempt: 0, nextRetryAt: null });
-    void this.connect(this.generation);
+    void this.connect(this.generation, false);
+  }
+
+  /**
+   * Warm 再表示時などに最新のブートストラップ設定を再同期する。
+   *
+   * 接続先またはトークンが変化していれば `lastSeqId = 0` で即再接続し、
+   * 不変でも未接続・バックオフ待機中なら即再接続する。既に接続中かつ不変なら既存 WS を維持する。
+   */
+  async resyncBootstrap(): Promise<void> {
+    if (!this.bootstrapLoader) {
+      if (this._config && this.snapshot.status !== "connected" && this.snapshot.status !== "connecting") {
+        this.reconnect();
+      }
+      return;
+    }
+
+    const generationAtStart = this.generation;
+    let fresh: NexumBootstrapConfig | null;
+    try {
+      fresh = await this.bootstrapLoader(true);
+    } catch {
+      if (
+        generationAtStart === this.generation &&
+        this._config &&
+        this.snapshot.status !== "connected" &&
+        this.snapshot.status !== "connecting"
+      ) {
+        this.reconnect();
+      }
+      return;
+    }
+
+    if (generationAtStart !== this.generation || !fresh) return;
+
+    if (!isSameConfig(this._config, fresh)) {
+      this._config = fresh;
+      this.teardown();
+      this.update({
+        config: fresh,
+        bootstrapReady: true,
+        lastSeqId: 0,
+        retryAttempt: 0,
+        nextRetryAt: null,
+        lastError: null,
+      });
+      void this.connect(this.generation, false);
+    } else if (this.snapshot.status !== "connected" && this.snapshot.status !== "connecting") {
+      this.reconnect();
+    }
+  }
+
+  private async reconnectWithBootstrapRefresh(generation: number): Promise<void> {
+    try {
+      const fresh = await this.bootstrapLoader!(true);
+      if (generation !== this.generation) return;
+      if (fresh) {
+        const changed = !isSameConfig(this._config, fresh);
+        this._config = fresh;
+        this.update({
+          config: fresh,
+          bootstrapReady: true,
+          ...(changed ? { lastSeqId: 0 } : {}),
+          lastError: null,
+        });
+        void this.connect(generation, true);
+        return;
+      }
+    } catch {
+      if (generation !== this.generation) return;
+    }
+    if (this._config) {
+      void this.connect(generation, false);
+    }
+  }
+
+  private async resolveInitialBootstrap(generation: number, refresh = false): Promise<void> {
+    this.update({ status: "connecting", nextRetryAt: null });
+    try {
+      const cfg = await this.bootstrapLoader!(refresh);
+      if (generation !== this.generation) return;
+      if (!cfg) {
+        this._config = null;
+        this.update({ status: "unconfigured", config: null, bootstrapReady: true, lastError: null });
+        return;
+      }
+      this._config = cfg;
+      this.update({ config: cfg, bootstrapReady: true, lastError: null });
+      void this.connect(generation, false);
+    } catch (err) {
+      if (generation !== this.generation) return;
+      this.update({
+        status: "error",
+        bootstrapReady: false,
+        lastError: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private teardown(): void {
@@ -106,8 +241,8 @@ export class DaemonConnection {
     for (const listener of this.listeners) listener();
   }
 
-  private async connect(generation: number): Promise<void> {
-    const config = this.config!;
+  private async connect(generation: number, tokenRefreshed: boolean): Promise<void> {
+    const config = this._config!;
     this.update({ status: this.snapshot.retryAttempt > 0 ? "reconnecting" : "connecting", nextRetryAt: null });
     try {
       await fetchHealth(config.daemon_http_url);
@@ -118,6 +253,25 @@ export class DaemonConnection {
     } catch (err) {
       if (generation !== this.generation) return;
       if (err instanceof DaemonUnauthorizedError) {
+        if (!tokenRefreshed && this.bootstrapLoader) {
+          try {
+            const fresh = await this.bootstrapLoader(true);
+            if (generation !== this.generation) return;
+            if (fresh) {
+              const changed = !isSameConfig(this._config, fresh);
+              this._config = fresh;
+              this.update({
+                config: fresh,
+                bootstrapReady: true,
+                ...(changed ? { lastSeqId: 0 } : {}),
+              });
+              await this.connect(generation, true);
+              return;
+            }
+          } catch {
+            if (generation !== this.generation) return;
+          }
+        }
         this.update({ status: "unauthorized", lastError: null });
       } else if (err instanceof DaemonRpcError) {
         this.update({ status: "error", lastError: err.message });
@@ -153,7 +307,7 @@ export class DaemonConnection {
     this.update({ status: "reconnecting", retryAttempt, nextRetryAt: Date.now() + delay, lastError: reason });
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
-      void this.connect(generation);
+      void this.connect(generation, false);
     }, delay);
   }
 }

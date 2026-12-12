@@ -36,7 +36,7 @@
 ### 1.3 ライセンス方針（純 MIT 維持とサードパーティ通知）
 
 1. **ソースリポジトリの純 MIT 維持**: `LICENSE` は MIT 単一とし、Apache-2.0 / MPL-2.0 / GPL 系プロジェクトからのソースコード転載・ベンダリングを禁止する。
-2. **依存パッケージ検査の CI 自動化**: `deny.toml`（`cargo-deny`）およびフロントエンドライセンス検査で、許可リスト以外のライセンス（`GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL-*`, `MPL-2.0`、商用パッケージ等）を自動拒否する。
+2. **依存パッケージ検査の CI 自動化**: `deny.toml`（`cargo-deny`）およびフロントエンドライセンス検査で、許可リスト以外のライセンス（`GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL-*`, `MPL-2.0`、商用パッケージ等）を自動拒否する。なお、`MPL-2.0` は原則拒否としつつ、Tauri v2 の必須推移依存 5 クレート（`option-ext`, `cssparser`, `cssparser-macros`, `dtoa-short`, `selectors`、いずれも未改変の crates.io 依存）に限定したクレート単位例外（`[[licenses.exceptions]]`）のみを許可し、本リポジトリ自身の純 MIT を維持したうえで配布時に `THIRD_PARTY_NOTICES.html` へ明記する。
 3. **配布バイナリでの通知同梱**: リリースビルド時に `cargo-about` / `pnpm licenses` から **`THIRD_PARTY_NOTICES.html`**（各ライセンス全文・`NOTICE` を統合）を自動生成し、配布物同梱かつアプリ内画面から閲覧可能にする。
 
 ---
@@ -82,10 +82,10 @@ flowchart LR
 
 ### 高速起動・省メモリの設計原則
 
-1. **ウィンドウ閉鎖 = WebView 解放**: ウィンドウを閉じても `nexumd`（アイドル時 RSS 目標 `< 30MB`）のみが常駐し、WebView メモリは即座に OS へ返却される。
-2. **トレイからの即時復帰（Warm Start `< 200ms` 目標）**: `nexumd` が稼働済みのため、再表示時は軽量初期シェル（`< 150KB` gzip 目標）を描画して `seq_id` 差分購読で復帰する。
+1. **2 段階トレイ常駐（Warm 即時復帰とアイドル時 WebView 解放の両立）**: ウィンドウ閉鎖直後は Stage 1 として即座に非表示化（`hide`）し、短時間内の再表示を `< 200ms` で復帰できるようにする。アイドルタイムアウト（既定 `300` 秒、`--idle-release-secs 0` で即時解放）到達時、またはトレイメニューの「WebView メモリを今すぐ解放」選択時に Stage 2 として WebView を完全破棄して OS へメモリを返却し、`nexumd`（アイドル時 RSS 目標 `< 30MB`）とトレイのみ常駐を維持する。
+2. **トレイからの即時復帰（Warm Start `< 200ms` 目標）**: `nexumd` が稼働済みかつ Stage 1 非表示時は WebView を再生成せず即座に再表示して最新トークン再同期・`seq_id` 差分購読で復帰する。Stage 2 解放後の再表示時も軽量初期シェル（`< 150KB` gzip 目標）から動的に再生成する。
 3. **遅延ロード徹底**: `@xyflow/react`、`@xterm/xterm`、差分ビューア、SFTP / DB パネルは初期バンドルから分離し、利用時に動的読込する。
-4. **コールドスタート並列化**: `nexum-desktop` が `nexumd` を非表示（Windows は `CREATE_NO_WINDOW`、Unix 系は独立セッション）で非同期起動しつつ、並行して WebView を初期化する。Linux サーバーでは GUI なしの `nexumd` 単体バイナリで稼働可能。
+4. **コールドスタート並列化**: `nexum-desktop` が `nexumd` を非表示（Windows は `CREATE_NO_WINDOW`、Unix 系は独立セッション）で非同期並列起動しつつ、並行して WebView を初期化し非同期ブートストラップ解決で接続を確立する。Linux サーバーでは GUI なしの `nexumd` 単体バイナリで稼働可能。
 
 ---
 
