@@ -187,42 +187,57 @@ function collectPathVariants(rawDir) {
   ];
 }
 
+const PATH_START_BOUNDARY = "(?<![A-Za-z0-9_./\\\\-])";
+const PATH_TAIL_CHARS = "[^\\s\"'`<>|;,)]*";
+
 /**
  * 文字列に含まれるローカル絶対パス（Windows / macOS / Linux・リポジトリルート・ホーム・一時ディレクトリ等）を
  * 匿名化プレースホルダへ置換し、個人環境パスがレポートへ残留しないようにする。
  */
-export function sanitizePathString(input, rootDir = repoRoot) {
+export function sanitizePathString(input, rootDir = repoRoot, options = {}) {
   if (typeof input !== "string" || input.length === 0) {
     return input;
   }
 
+  const homeDir = options?.homeDir ?? os.homedir();
+  const tmpDir = options?.tmpDir ?? os.tmpdir();
   let out = input;
 
   for (const variant of collectPathVariants(rootDir)) {
-    const re = new RegExp(escapeRegExp(variant), "gi");
+    const re = new RegExp(`${PATH_START_BOUNDARY}${escapeRegExp(variant)}`, "gi");
     out = out.replace(re, "<repo>");
-  }
-
-  // 実行環境の os.homedir() / os.tmpdir() を長い順に明示置換する。
-  const runtimeDirs = [
-    ...collectPathVariants(os.tmpdir()),
-    ...collectPathVariants(os.homedir()),
-  ].sort((a, b) => b.length - a.length);
-  for (const variant of runtimeDirs) {
-    const re = new RegExp(`${escapeRegExp(variant)}[^\\s"'\`<>|;,)]*`, "gi");
-    out = out.replace(re, "<redacted-path>");
   }
 
   // Windows 拡張パス（\\?\C:\..., \\?\UNC\..., \\.\...）
   out = out.replace(/\\\\[?.]\\[^\s"'`<>|;,)]*/g, "<redacted-path>");
   // Windows 絶対パス（ドライブレター + バックスラッシュまたはスラッシュ）
-  out = out.replace(/[A-Za-z]:\\[^\s"'`<>|;,)]*/g, "<redacted-path>");
-  out = out.replace(/[A-Za-z]:\/[^\s"'`<>|;,)]*/g, "<redacted-path>");
+  out = out.replace(/(?<![A-Za-z0-9_./\\-])[A-Za-z]:\\[^\s"'`<>|;,)]*/g, "<redacted-path>");
+  out = out.replace(/(?<![A-Za-z0-9_./\\-])[A-Za-z]:\/[^\s"'`<>|;,)]*/g, "<redacted-path>");
   // Windows UNC パス
-  out = out.replace(/\\\\[A-Za-z0-9._-]+\\[^\s"'`<>|;,)]*/g, "<redacted-path>");
-  // macOS / Linux のユーザーホーム・root・一時ディレクトリ絶対パス
+  out = out.replace(/(?<![A-Za-z0-9_./\\-])\\\\[A-Za-z0-9._-]+\\[^\s"'`<>|;,)]*/g, "<redacted-path>");
+
+  // macOS / Linux の長い既知プレフィックスを /tmp より先に適用する（最長一致優先）。
   out = out.replace(
-    /\/(?:Users|home|root|private\/var\/folders|var\/folders|var\/tmp|tmp)\/[^\s"'`<>|;,)]*/g,
+    /(?<![A-Za-z0-9_./\\-])\/(?:private\/var\/folders|private\/var|private\/tmp|var\/folders|var\/tmp|Users|home|root)\/[^\s"'`<>|;,)]*/g,
+    "<redacted-path>",
+  );
+
+  // 実行環境の homeDir / tmpDir を長い順に明示置換する（先頭境界を要求し部分一致を防ぐ）。
+  const runtimeDirs = [
+    ...collectPathVariants(tmpDir),
+    ...collectPathVariants(homeDir),
+  ].sort((a, b) => b.length - a.length);
+  for (const variant of runtimeDirs) {
+    const re = new RegExp(
+      `${PATH_START_BOUNDARY}${escapeRegExp(variant)}(?=$|[\\\\/\\s"'\`<>|;,):])${PATH_TAIL_CHARS}`,
+      "gi",
+    );
+    out = out.replace(re, "<redacted-path>");
+  }
+
+  // /tmp 配下の絶対パス（上記より短いプレフィックスのため後段で適用）。
+  out = out.replace(
+    /(?<![A-Za-z0-9_./\\-])\/tmp\/[^\s"'`<>|;,)]*/g,
     "<redacted-path>",
   );
 
@@ -232,17 +247,17 @@ export function sanitizePathString(input, rootDir = repoRoot) {
 /**
  * ベンチマーク出力レポート全体を再帰的に走査し、すべての文字列値から個人環境パスを除去する。
  */
-export function sanitizeBenchReport(value, rootDir = repoRoot) {
+export function sanitizeBenchReport(value, rootDir = repoRoot, options = {}) {
   if (typeof value === "string") {
-    return sanitizePathString(value, rootDir);
+    return sanitizePathString(value, rootDir, options);
   }
   if (Array.isArray(value)) {
-    return value.map((item) => sanitizeBenchReport(item, rootDir));
+    return value.map((item) => sanitizeBenchReport(item, rootDir, options));
   }
   if (value && typeof value === "object") {
     const sanitized = {};
     for (const [key, val] of Object.entries(value)) {
-      sanitized[key] = sanitizeBenchReport(val, rootDir);
+      sanitized[key] = sanitizeBenchReport(val, rootDir, options);
     }
     return sanitized;
   }

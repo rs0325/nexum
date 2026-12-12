@@ -131,6 +131,36 @@ describe("bench-startup", () => {
     );
   });
 
+  it("sanitizePathString: Linux 環境 (tmpDir=/tmp, homeDir=/home/runner) で /var/tmp や /private/tmp に部分一致しない", () => {
+    const linuxRepo = "/home/runner/work/nexum/nexum";
+    const linuxEnv = { homeDir: "/home/runner", tmpDir: "/tmp" };
+    const samples = [
+      "/var/tmp/nexum-bench-999/daemon.json",
+      "/tmp/nexum-bench-999/daemon.json",
+      "/private/tmp/nexum-bench-1",
+      "/private/var/folders/ab/cd/T/nexum/daemon.json",
+      "/home/runner/.nexum/daemon.json",
+    ];
+
+    for (const sample of samples) {
+      const sanitized = sanitizePathString(sample, linuxRepo, linuxEnv);
+      assert.equal(sanitized, "<redacted-path>", `Linux 環境で完全匿名化されること: ${sample} -> ${sanitized}`);
+    }
+
+    assert.equal(
+      sanitizePathString("/home/runner/work/nexum/nexum/target/release/nexumd", linuxRepo, linuxEnv),
+      "<repo>/target/release/nexumd",
+    );
+    assert.equal(
+      sanitizePathString(
+        "failed at /var/tmp/nexum-bench-999/daemon.json and /tmp/nexum-bench-999/daemon.json",
+        linuxRepo,
+        linuxEnv,
+      ),
+      "failed at <redacted-path> and <redacted-path>",
+    );
+  });
+
   it("CLI --help: 実機ベンチマークを起動せずヘルプのみ出力して終了コード 0 で返る", () => {
     const res = spawnSync(process.execPath, [SCRIPT_PATH, "--help"], { encoding: "utf8" });
     assert.equal(res.status, 0, res.stderr);
