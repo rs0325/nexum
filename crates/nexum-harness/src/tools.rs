@@ -1,1 +1,1341 @@
-//! 軸 3a: 7 ネイティブツール実行器・`ExecutionTarget` 境界閉じ込め（M3-4 専有実装予定）。
+//! 軸 3a: 7 ネイティブツール実行器と `ExecutionTarget` 境界閉じ込め。
+//!
+//! 組み込み 7 ツール（`fs_read`, `fs_edit`, `fs_list`, `code_search`, `shell_exec`,
+//! `ask_user`, `subagent_spawn`）を提供する。
+//! すべてのファイル・シェル操作は `nexum_core::security` の境界検証を通過させ、
+//! `fs_read` に限り対象セッション自身の `scratch_dir` 配下を読取専用許可する。
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use glob::Pattern;
+use nexum_contracts::{
+    AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, BuiltinToolKind,
+    ExecutionTarget,
+};
+use nexum_core::security::{
+    sanitize_plan_cli_env, strip_windows_verbatim_prefix, validate_confined_workdir,
+};
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use walkdir::{DirEntry, WalkDir};
+
+use crate::ports::{
+    AttentionBridge, AttentionRequest, HarnessError, SubagentSpawnRequest, SubagentSpawner,
+    ToolCallRequest, ToolDefinition, ToolExecutionOutput, ToolExecutor,
+};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LIST_ENTRIES: usize = 500;
+const DEFAULT_LIST_MAX_DEPTH: usize = 4;
+const MAX_LIST_DEPTH: usize = 16;
+const DEFAULT_SEARCH_MAX_RESULTS: usize = 100;
+const MAX_SEARCH_RESULTS: usize = 1000;
+const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;
+const MAX_SHELL_TIMEOUT_MS: u64 = 300_000;
+const MAX_SHELL_OUTPUT_BYTES: usize = 256 * 1024;
+const STREAM_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+type StreamBuffer = Arc<Mutex<(Vec<u8>, bool)>>;
+
+enum SearchTarget {
+    File(PathBuf),
+    Directory(PathBuf),
+}
+
+const IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target"];
+
+/// ツール実行コンテキスト。
+#[derive(Clone)]
+pub struct ToolExecutionContext {
+    pub workspace_root: PathBuf,
+    pub working_dir: PathBuf,
+    pub target: ExecutionTarget,
+    /// 当該セッション専用のスクラッチディレクトリ（`fs_read` のみ読取専用許可、`fs_edit` 不可）。
+    pub scratch_dir: Option<PathBuf>,
+    pub attention_bridge: Option<Arc<dyn AttentionBridge>>,
+    pub subagent_spawner: Option<Arc<dyn SubagentSpawner>>,
+    /// `shell_exec` の逐次出力配信チャネル `(call_id, chunk)`。
+    pub output_delta_tx: Option<mpsc::UnboundedSender<(String, String)>>,
+    /// `ask_user` 等で Attention 起票時に紐づけるアクティブターン ID。
+    pub turn_id: Option<String>,
+}
+
+impl ToolExecutionContext {
+    /// ローカル実行用の最小コンテキストを構築する。
+    pub fn local(workspace_root: PathBuf, working_dir: PathBuf) -> Self {
+        let target = ExecutionTarget::Local {
+            working_dir: working_dir.to_string_lossy().into_owned(),
+        };
+        Self {
+            workspace_root,
+            working_dir,
+            target,
+            scratch_dir: None,
+            attention_bridge: None,
+            subagent_spawner: None,
+            output_delta_tx: None,
+            turn_id: None,
+        }
+    }
+
+    fn allowed_workspace_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.workspace_root.clone()];
+        if self.working_dir != self.workspace_root {
+            roots.push(self.working_dir.clone());
+        }
+        roots
+    }
+}
+
+/// `BuiltinToolKind` を標準ツール名文字列へ変換する。
+pub fn builtin_tool_name(kind: BuiltinToolKind) -> &'static str {
+    match kind {
+        BuiltinToolKind::FsRead => "fs_read",
+        BuiltinToolKind::FsEdit => "fs_edit",
+        BuiltinToolKind::FsList => "fs_list",
+        BuiltinToolKind::CodeSearch => "code_search",
+        BuiltinToolKind::ShellExec => "shell_exec",
+        BuiltinToolKind::AskUser => "ask_user",
+        BuiltinToolKind::SubagentSpawn => "subagent_spawn",
+    }
+}
+
+/// 有効化された組み込みツールの JSON Schema 付き `ToolDefinition` 一覧を生成する。
+pub fn builtin_tool_definitions(enabled: &[BuiltinToolKind]) -> Vec<ToolDefinition> {
+    enabled
+        .iter()
+        .map(|kind| match kind {
+            BuiltinToolKind::FsRead => ToolDefinition {
+                name: "fs_read".to_owned(),
+                description: "Read a UTF-8 text file within the workspace (or the current session scratch directory).".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path relative to working_dir or absolute path inside allowed boundary." },
+                        "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-based inclusive start line." },
+                        "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-based inclusive end line." }
+                    },
+                    "required": ["path"]
+                }),
+            },
+            BuiltinToolKind::FsEdit => ToolDefinition {
+                name: "fs_edit".to_owned(),
+                description: "Create or edit a text file within the workspace boundary.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path relative to working_dir or absolute path inside workspace." },
+                        "old_text": { "type": "string", "description": "Optional existing text snippet to replace. If omitted, replaces full file content." },
+                        "new_text": { "type": "string", "description": "Replacement text or full file content." },
+                        "create_if_missing": { "type": "boolean", "description": "Allow creating the file and parent directories if missing." }
+                    },
+                    "required": ["path", "new_text"]
+                }),
+            },
+            BuiltinToolKind::FsList => ToolDefinition {
+                name: "fs_list".to_owned(),
+                description: "List files and directories inside the workspace.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional directory path relative to working_dir." },
+                        "max_depth": { "type": "integer", "minimum": 1, "maximum": 16, "description": "Maximum traversal depth." },
+                        "glob": { "type": "string", "description": "Optional glob pattern to filter relative paths." }
+                    }
+                }),
+            },
+            BuiltinToolKind::CodeSearch => ToolDefinition {
+                name: "code_search".to_owned(),
+                description: "Search text or regex patterns across text files in the workspace.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Substring or regex pattern to search." },
+                        "path": { "type": "string", "description": "Optional subdirectory or file path within the workspace." },
+                        "is_regex": { "type": "boolean", "description": "Interpret pattern as a regular expression when true." },
+                        "max_results": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum number of matching lines to return." }
+                    },
+                    "required": ["pattern"]
+                }),
+            },
+            BuiltinToolKind::ShellExec => ToolDefinition {
+                name: "shell_exec".to_owned(),
+                description: "Execute a shell command inside the workspace with sanitized environment variables.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command to execute." },
+                        "cwd": { "type": "string", "description": "Optional working directory inside the workspace." },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "description": "Execution timeout in milliseconds." }
+                    },
+                    "required": ["command"]
+                }),
+            },
+            BuiltinToolKind::AskUser => ToolDefinition {
+                name: "ask_user".to_owned(),
+                description: "Ask the user a clarification question via the Attention Queue and wait for an answer.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string", "description": "Question prompt for the user." },
+                        "options": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of suggested choices."
+                        }
+                    },
+                    "required": ["question"]
+                }),
+            },
+            BuiltinToolKind::SubagentSpawn => ToolDefinition {
+                name: "subagent_spawn".to_owned(),
+                description: "Spawn a child agent session for a specialized role and wait for its summary.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "role": { "type": "string", "description": "Role name for the child session." },
+                        "prompt": { "type": "string", "description": "Task prompt for the child session." },
+                        "title": { "type": "string", "description": "Optional display title for the child session." }
+                    },
+                    "required": ["role", "prompt"]
+                }),
+            },
+        })
+        .collect()
+}
+
+/// 7 ネイティブツールを実行する `ToolExecutor` 実装。
+pub struct BuiltinToolExecutor {
+    context: ToolExecutionContext,
+    enabled_tools: Vec<BuiltinToolKind>,
+}
+
+impl BuiltinToolExecutor {
+    /// 指定されたコンテキストと有効ツール一覧で実行器を構築する。
+    pub fn new(context: ToolExecutionContext, enabled_tools: Vec<BuiltinToolKind>) -> Self {
+        Self {
+            context,
+            enabled_tools,
+        }
+    }
+
+    /// 全 7 組み込みツールを有効化した実行器を構築する。
+    pub fn with_all_tools(context: ToolExecutionContext) -> Self {
+        Self::new(
+            context,
+            vec![
+                BuiltinToolKind::FsRead,
+                BuiltinToolKind::FsEdit,
+                BuiltinToolKind::FsList,
+                BuiltinToolKind::CodeSearch,
+                BuiltinToolKind::ShellExec,
+                BuiltinToolKind::AskUser,
+                BuiltinToolKind::SubagentSpawn,
+            ],
+        )
+    }
+
+    fn ensure_local_target(&self) -> Result<(), HarnessError> {
+        match &self.context.target {
+            ExecutionTarget::Local { .. } => Ok(()),
+            ExecutionTarget::SshLease { target_id, .. } => Err(HarnessError::UnsupportedTarget(
+                format!("SSH lease execution target '{target_id}' is not supported in M3"),
+            )),
+        }
+    }
+
+    fn is_enabled(&self, kind: BuiltinToolKind) -> bool {
+        self.enabled_tools.contains(&kind)
+    }
+
+    fn resolve_candidate_path(&self, raw: &str) -> Result<PathBuf, HarnessError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(HarnessError::PathDenied(
+                "path must not be empty".to_owned(),
+            ));
+        }
+        let path = PathBuf::from(trimmed);
+        reject_reserved_device_names(&path, trimmed)?;
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            Ok(self.context.working_dir.join(path))
+        }
+    }
+
+    fn canonical_allowed_roots(&self, include_scratch: bool) -> Vec<PathBuf> {
+        let mut canonical_roots = Vec::new();
+        for root in self.context.allowed_workspace_roots() {
+            if let Ok(canon) = fs::canonicalize(&root)
+                && canon.is_dir()
+            {
+                canonical_roots.push(canon);
+            }
+        }
+        if include_scratch
+            && let Some(scratch) = self.context.scratch_dir.as_ref()
+            && let Ok(canon) = fs::canonicalize(scratch)
+            && canon.is_dir()
+        {
+            canonical_roots.push(canon);
+        }
+        canonical_roots
+    }
+
+    fn validate_existing_file(
+        &self,
+        raw_path: &str,
+        allow_scratch: bool,
+    ) -> Result<PathBuf, HarnessError> {
+        let candidate = self.resolve_candidate_path(raw_path)?;
+        let canonical = fs::canonicalize(&candidate).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HarnessError::ToolExecutionFailed(format!("file not found: {raw_path}"))
+            } else {
+                HarnessError::PathDenied(format!("cannot access path '{raw_path}': {err}"))
+            }
+        })?;
+
+        let allowed_roots = self.canonical_allowed_roots(allow_scratch);
+        if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+            return Err(HarnessError::PathDenied(format!(
+                "path is outside allowed boundary: {raw_path}"
+            )));
+        }
+
+        if !canonical.is_file() {
+            return Err(HarnessError::ToolExecutionFailed(format!(
+                "path is not a regular file: {raw_path}"
+            )));
+        }
+
+        Ok(strip_windows_verbatim_prefix(canonical))
+    }
+
+    fn validate_write_target(&self, raw_path: &str) -> Result<(PathBuf, bool), HarnessError> {
+        let candidate = self.resolve_candidate_path(raw_path)?;
+        let allowed_roots = self.canonical_allowed_roots(false);
+
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                let canonical = fs::canonicalize(&candidate).map_err(|err| {
+                    HarnessError::PathDenied(format!(
+                        "symlink target cannot be resolved safely for '{raw_path}': {err}"
+                    ))
+                })?;
+                if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+                    return Err(HarnessError::PathDenied(format!(
+                        "symlink escapes workspace boundary: {raw_path}"
+                    )));
+                }
+                if canonical.is_dir() {
+                    return Err(HarnessError::ToolExecutionFailed(format!(
+                        "cannot edit directory path: {raw_path}"
+                    )));
+                }
+                return Ok((strip_windows_verbatim_prefix(canonical), true));
+            }
+
+            let canonical = fs::canonicalize(&candidate).map_err(|err| {
+                HarnessError::PathDenied(format!("cannot canonicalize '{raw_path}': {err}"))
+            })?;
+            if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+                return Err(HarnessError::PathDenied(format!(
+                    "write target is outside workspace boundary: {raw_path}"
+                )));
+            }
+            if canonical.is_dir() {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "cannot edit directory path: {raw_path}"
+                )));
+            }
+            return Ok((strip_windows_verbatim_prefix(canonical), true));
+        }
+
+        // 新規ファイル作成時: 実在する最も近い親（壊れたシンボリックリンクを含む）を
+        // `symlink_metadata` で検出して境界検証し、未作成サフィックスに `..` が含まれないことを強制する。
+        let mut existing_ancestor = candidate.clone();
+        let mut tail_components: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if fs::symlink_metadata(&existing_ancestor).is_ok() {
+                break;
+            }
+            let Some(file_name) = existing_ancestor.file_name() else {
+                return Err(HarnessError::PathDenied(format!(
+                    "write target has no valid ancestor inside workspace: {raw_path}"
+                )));
+            };
+            tail_components.push(file_name.to_os_string());
+            let Some(parent) = existing_ancestor.parent() else {
+                return Err(HarnessError::PathDenied(format!(
+                    "write target escapes workspace boundary: {raw_path}"
+                )));
+            };
+            existing_ancestor = parent.to_path_buf();
+        }
+
+        for part in &tail_components {
+            if part == ".." || part == "." {
+                return Err(HarnessError::PathDenied(format!(
+                    "invalid path component in write target: {raw_path}"
+                )));
+            }
+        }
+
+        let canonical_ancestor = fs::canonicalize(&existing_ancestor).map_err(|err| {
+            HarnessError::PathDenied(format!("cannot resolve ancestor for '{raw_path}': {err}"))
+        })?;
+        if !allowed_roots
+            .iter()
+            .any(|root| canonical_ancestor.starts_with(root))
+        {
+            return Err(HarnessError::PathDenied(format!(
+                "write target is outside workspace boundary: {raw_path}"
+            )));
+        }
+
+        let mut resolved = canonical_ancestor;
+        for part in tail_components.into_iter().rev() {
+            resolved.push(part);
+        }
+
+        Ok((strip_windows_verbatim_prefix(resolved), false))
+    }
+
+    fn validate_confined_dir(&self, raw_path: Option<&str>) -> Result<PathBuf, HarnessError> {
+        let candidate = match raw_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => self.resolve_candidate_path(p)?,
+            None => self.context.working_dir.clone(),
+        };
+        let roots = self.context.allowed_workspace_roots();
+        validate_confined_workdir(&candidate, &roots)
+            .map_err(|err| HarnessError::PathDenied(err.to_string()))
+    }
+
+    fn resolve_search_target(&self, raw_path: Option<&str>) -> Result<SearchTarget, HarnessError> {
+        let Some(trimmed) = raw_path.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(SearchTarget::Directory(self.validate_confined_dir(None)?));
+        };
+
+        let candidate = self.resolve_candidate_path(trimmed)?;
+        let canonical = fs::canonicalize(&candidate).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HarnessError::ToolExecutionFailed(format!("search path not found: {trimmed}"))
+            } else {
+                HarnessError::PathDenied(format!("cannot access search path '{trimmed}': {err}"))
+            }
+        })?;
+
+        let allowed_roots = self.canonical_allowed_roots(false);
+        if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+            return Err(HarnessError::PathDenied(format!(
+                "search path is outside workspace boundary: {trimmed}"
+            )));
+        }
+
+        if canonical.is_file() {
+            Ok(SearchTarget::File(strip_windows_verbatim_prefix(canonical)))
+        } else if canonical.is_dir() {
+            Ok(SearchTarget::Directory(
+                self.validate_confined_dir(Some(trimmed))?,
+            ))
+        } else {
+            Err(HarnessError::ToolExecutionFailed(format!(
+                "search path is neither a regular file nor a directory: {trimmed}"
+            )))
+        }
+    }
+
+    async fn exec_fs_read(
+        &self,
+        call_id: &str,
+        args: Value,
+    ) -> Result<ToolExecutionOutput, HarnessError> {
+        #[derive(Deserialize)]
+        struct Args {
+            path: String,
+            start_line: Option<usize>,
+            end_line: Option<usize>,
+        }
+        let parsed: Args = serde_json::from_value(args).map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("invalid fs_read args: {err}"))
+        })?;
+
+        let resolved = self.validate_existing_file(&parsed.path, true)?;
+        let bytes = read_file_bounded_async(&resolved, MAX_READ_FILE_BYTES).await?;
+        if bytes.contains(&0) {
+            return Err(HarnessError::ToolExecutionFailed(
+                "cannot read binary file as text".to_owned(),
+            ));
+        }
+
+        let content = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = content.lines().collect();
+        let total = lines.len();
+
+        let output = if parsed.start_line.is_some() || parsed.end_line.is_some() {
+            let start = parsed.start_line.unwrap_or(1).max(1);
+            let end = parsed.end_line.unwrap_or(total).min(total);
+            if start > end || total == 0 {
+                String::new()
+            } else {
+                lines[(start - 1)..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, line)| format!("{}: {line}", start + idx))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        } else {
+            content.into_owned()
+        };
+
+        Ok(ToolExecutionOutput {
+            call_id: call_id.to_owned(),
+            tool_name: "fs_read".to_owned(),
+            content: output,
+            is_error: false,
+            summary: Some(format!("read {} ({total} lines)", parsed.path)),
+        })
+    }
+
+    async fn exec_fs_edit(
+        &self,
+        call_id: &str,
+        args: Value,
+    ) -> Result<ToolExecutionOutput, HarnessError> {
+        #[derive(Deserialize)]
+        struct Args {
+            path: String,
+            old_text: Option<String>,
+            new_text: String,
+            #[serde(default)]
+            create_if_missing: bool,
+        }
+        let parsed: Args = serde_json::from_value(args).map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("invalid fs_edit args: {err}"))
+        })?;
+
+        let (resolved, exists) = self.validate_write_target(&parsed.path)?;
+        if !exists {
+            if !parsed.create_if_missing {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "file does not exist and create_if_missing is false: {}",
+                    parsed.path
+                )));
+            }
+            if let Some(parent) = resolved.parent() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|err| HarnessError::Io(err.to_string()))?;
+            }
+            tokio::fs::write(&resolved, parsed.new_text.as_bytes())
+                .await
+                .map_err(|err| HarnessError::Io(err.to_string()))?;
+            return Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: "fs_edit".to_owned(),
+                content: format!("created {}", parsed.path),
+                is_error: false,
+                summary: Some(format!("created {}", parsed.path)),
+            });
+        }
+
+        let updated = if let Some(old_text) = parsed.old_text.as_deref() {
+            let current = tokio::fs::read_to_string(&resolved)
+                .await
+                .map_err(|err| HarnessError::Io(err.to_string()))?;
+            if !current.contains(old_text) {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "old_text not found in {}",
+                    parsed.path
+                )));
+            }
+            current.replacen(old_text, &parsed.new_text, 1)
+        } else {
+            parsed.new_text
+        };
+
+        tokio::fs::write(&resolved, updated.as_bytes())
+            .await
+            .map_err(|err| HarnessError::Io(err.to_string()))?;
+
+        Ok(ToolExecutionOutput {
+            call_id: call_id.to_owned(),
+            tool_name: "fs_edit".to_owned(),
+            content: format!("updated {}", parsed.path),
+            is_error: false,
+            summary: Some(format!("updated {}", parsed.path)),
+        })
+    }
+
+    async fn exec_fs_list(
+        &self,
+        call_id: &str,
+        args: Value,
+    ) -> Result<ToolExecutionOutput, HarnessError> {
+        #[derive(Deserialize, Default)]
+        struct Args {
+            path: Option<String>,
+            max_depth: Option<usize>,
+            glob: Option<String>,
+        }
+        let parsed: Args = serde_json::from_value(args).map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("invalid fs_list args: {err}"))
+        })?;
+
+        let root_dir = self.validate_confined_dir(parsed.path.as_deref())?;
+        let max_depth = parsed
+            .max_depth
+            .unwrap_or(DEFAULT_LIST_MAX_DEPTH)
+            .clamp(1, MAX_LIST_DEPTH);
+        let pattern = match parsed
+            .glob
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pat) => Some(Pattern::new(pat).map_err(|err| {
+                HarnessError::ToolExecutionFailed(format!("invalid glob pattern '{pat}': {err}"))
+            })?),
+            None => None,
+        };
+
+        let mut entries = Vec::new();
+        let mut truncated = false;
+
+        for entry in WalkDir::new(&root_dir)
+            .max_depth(max_depth)
+            .into_iter()
+            .filter_entry(is_not_ignored_dir)
+            .flatten()
+        {
+            if entry.path() == root_dir {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(&root_dir) else {
+                continue;
+            };
+            let rel_str = normalize_rel_path(rel);
+            if let Some(pat) = &pattern
+                && !pat.matches(&rel_str)
+            {
+                continue;
+            }
+            let formatted = if entry.file_type().is_dir() {
+                format!("{rel_str}/")
+            } else {
+                rel_str
+            };
+            entries.push(formatted);
+            if entries.len() >= MAX_LIST_ENTRIES {
+                truncated = true;
+                break;
+            }
+        }
+
+        entries.sort();
+        let mut content = entries.join("\n");
+        if truncated {
+            content.push_str(&format!("\n... (truncated at {MAX_LIST_ENTRIES} entries)"));
+        }
+
+        Ok(ToolExecutionOutput {
+            call_id: call_id.to_owned(),
+            tool_name: "fs_list".to_owned(),
+            content,
+            is_error: false,
+            summary: Some(format!("listed {} entries", entries.len())),
+        })
+    }
+
+    async fn exec_code_search(
+        &self,
+        call_id: &str,
+        args: Value,
+    ) -> Result<ToolExecutionOutput, HarnessError> {
+        #[derive(Deserialize)]
+        struct Args {
+            pattern: String,
+            path: Option<String>,
+            #[serde(default)]
+            is_regex: bool,
+            max_results: Option<usize>,
+        }
+        let parsed: Args = serde_json::from_value(args).map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("invalid code_search args: {err}"))
+        })?;
+
+        if parsed.pattern.is_empty() {
+            return Err(HarnessError::ToolExecutionFailed(
+                "search pattern must not be empty".to_owned(),
+            ));
+        }
+
+        let regex_src = if parsed.is_regex {
+            parsed.pattern.clone()
+        } else {
+            regex::escape(&parsed.pattern)
+        };
+        let re = Regex::new(&regex_src).map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("invalid search regex: {err}"))
+        })?;
+
+        let max_results = parsed
+            .max_results
+            .unwrap_or(DEFAULT_SEARCH_MAX_RESULTS)
+            .clamp(1, MAX_SEARCH_RESULTS);
+
+        let target = self.resolve_search_target(parsed.path.as_deref())?;
+        let mut matches = Vec::new();
+
+        match target {
+            SearchTarget::File(file_path) => {
+                let display_rel = fs::canonicalize(&self.context.working_dir)
+                    .ok()
+                    .map(strip_windows_verbatim_prefix)
+                    .and_then(|base| file_path.strip_prefix(&base).ok().map(normalize_rel_path))
+                    .unwrap_or_else(|| {
+                        file_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| normalize_rel_path(&file_path))
+                    });
+                search_single_file(&file_path, &display_rel, &re, max_results, &mut matches);
+            }
+            SearchTarget::Directory(search_root) => {
+                for entry in WalkDir::new(&search_root)
+                    .into_iter()
+                    .filter_entry(is_not_ignored_dir)
+                    .flatten()
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let rel = entry
+                        .path()
+                        .strip_prefix(&search_root)
+                        .map(normalize_rel_path)
+                        .unwrap_or_else(|_| entry.path().to_string_lossy().into_owned());
+                    search_single_file(entry.path(), &rel, &re, max_results, &mut matches);
+                    if matches.len() >= max_results {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let content = matches.join("\n");
+        Ok(ToolExecutionOutput {
+            call_id: call_id.to_owned(),
+            tool_name: "code_search".to_owned(),
+            content,
+            is_error: false,
+            summary: Some(format!("found {} matches", matches.len())),
+        })
+    }
+
+    async fn exec_shell_exec(
+        &self,
+        call_id: &str,
+        args: Value,
+    ) -> Result<ToolExecutionOutput, HarnessError> {
+        #[derive(Deserialize)]
+        struct Args {
+            command: String,
+            cwd: Option<String>,
+            timeout_ms: Option<u64>,
+        }
+        let parsed: Args = serde_json::from_value(args).map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("invalid shell_exec args: {err}"))
+        })?;
+
+        if parsed.command.trim().is_empty() {
+            return Err(HarnessError::ToolExecutionFailed(
+                "shell command must not be empty".to_owned(),
+            ));
+        }
+
+        let resolved_cwd = self.validate_confined_dir(parsed.cwd.as_deref())?;
+        let timeout_ms = parsed
+            .timeout_ms
+            .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS)
+            .clamp(100, MAX_SHELL_TIMEOUT_MS);
+
+        let mut cmd = build_shell_command(&parsed.command);
+        cmd.current_dir(&resolved_cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        // 従量課金 API キー・クラウド課金変数・NEXUM_* 環境変数をすべて除去する。
+        sanitize_plan_cli_env(&mut cmd);
+
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("failed to spawn shell command: {err}"))
+        })?;
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let stdout_buf: StreamBuffer = Arc::new(Mutex::new((Vec::new(), false)));
+        let stderr_buf: StreamBuffer = Arc::new(Mutex::new((Vec::new(), false)));
+
+        let delta_tx = self.context.output_delta_tx.clone();
+        let call_id_stdout = call_id.to_owned();
+        let stdout_buf_task = Arc::clone(&stdout_buf);
+        let mut stdout_task = tokio::spawn(async move {
+            read_bounded_stream(
+                stdout,
+                call_id_stdout,
+                delta_tx,
+                MAX_SHELL_OUTPUT_BYTES,
+                stdout_buf_task,
+            )
+            .await
+        });
+
+        let delta_tx_err = self.context.output_delta_tx.clone();
+        let call_id_stderr = call_id.to_owned();
+        let stderr_buf_task = Arc::clone(&stderr_buf);
+        let mut stderr_task = tokio::spawn(async move {
+            read_bounded_stream(
+                stderr,
+                call_id_stderr,
+                delta_tx_err,
+                MAX_SHELL_OUTPUT_BYTES,
+                stderr_buf_task,
+            )
+            .await
+        });
+
+        let wait_result =
+            tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+
+        let (timed_out, exit_code) = match wait_result {
+            Ok(Ok(status)) => (false, status.code()),
+            Ok(Err(err)) => {
+                terminate_process_tree(&mut child).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "failed waiting for shell command: {err}"
+                )));
+            }
+            Err(_) => {
+                terminate_process_tree(&mut child).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+                (true, None)
+            }
+        };
+
+        if tokio::time::timeout(STREAM_DRAIN_GRACE, &mut stdout_task)
+            .await
+            .is_err()
+        {
+            stdout_task.abort();
+        }
+        if tokio::time::timeout(STREAM_DRAIN_GRACE, &mut stderr_task)
+            .await
+            .is_err()
+        {
+            stderr_task.abort();
+        }
+
+        let (stdout_text, stdout_trunc) = take_stream_buffer(&stdout_buf);
+        let (stderr_text, stderr_trunc) = take_stream_buffer(&stderr_buf);
+
+        let mut combined = String::new();
+        if !stdout_text.is_empty() {
+            combined.push_str(&stdout_text);
+        }
+        if !stderr_text.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&stderr_text);
+        }
+        if stdout_trunc || stderr_trunc {
+            combined.push_str("\n... (output truncated)");
+        }
+        if timed_out {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&format!("command timed out after {timeout_ms}ms"));
+        }
+
+        let is_error = timed_out || exit_code != Some(0);
+        let summary = if timed_out {
+            format!("timed out after {timeout_ms}ms")
+        } else {
+            format!("exit_code={}", exit_code.unwrap_or(-1))
+        };
+
+        Ok(ToolExecutionOutput {
+            call_id: call_id.to_owned(),
+            tool_name: "shell_exec".to_owned(),
+            content: combined,
+            is_error,
+            summary: Some(summary),
+        })
+    }
+
+    async fn exec_ask_user(
+        &self,
+        call_id: &str,
+        args: Value,
+    ) -> Result<ToolExecutionOutput, HarnessError> {
+        #[derive(Deserialize)]
+        struct Args {
+            question: String,
+            #[serde(default)]
+            options: Vec<String>,
+        }
+        let parsed: Args = serde_json::from_value(args).map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("invalid ask_user args: {err}"))
+        })?;
+
+        let question = parsed.question.trim();
+        if question.is_empty() {
+            return Err(HarnessError::ToolExecutionFailed(
+                "ask_user question must not be empty".to_owned(),
+            ));
+        }
+
+        let bridge = self.context.attention_bridge.as_ref().ok_or_else(|| {
+            HarnessError::ToolExecutionFailed("attention_bridge is not configured".to_owned())
+        })?;
+
+        let mut option_labels = HashMap::with_capacity(parsed.options.len());
+        let options = parsed
+            .options
+            .iter()
+            .enumerate()
+            .map(|(idx, label)| {
+                let option_id = format!("opt_{}", idx + 1);
+                option_labels.insert(option_id.clone(), label.clone());
+                AttentionOption {
+                    option_id,
+                    label: label.clone(),
+                    description: None,
+                    tone: AttentionOptionTone::Neutral,
+                }
+            })
+            .collect();
+
+        let req = AttentionRequest {
+            turn_id: self
+                .context
+                .turn_id
+                .clone()
+                .unwrap_or_else(|| "active_turn".to_owned()),
+            kind: AttentionKind::ClarificationQuestion,
+            title: question.to_owned(),
+            reason: "Agent requested clarification via ask_user tool".to_owned(),
+            description: Some(question.to_owned()),
+            payload_json: None,
+            options,
+        };
+
+        let decision = bridge.request_attention(req).await?;
+        let answer = match decision {
+            AttentionDecision::TextResponse { text } => text,
+            AttentionDecision::SelectOption { option_id } => {
+                option_labels.remove(&option_id).unwrap_or(option_id)
+            }
+            AttentionDecision::Approve => "approved".to_owned(),
+            AttentionDecision::ApproveAlways => "approved_always".to_owned(),
+            AttentionDecision::Deny { reason } => match reason {
+                Some(r) if !r.trim().is_empty() => format!("denied: {r}"),
+                _ => "denied".to_owned(),
+            },
+            AttentionDecision::SecretResponse { .. } => "[redacted]".to_owned(),
+        };
+
+        Ok(ToolExecutionOutput {
+            call_id: call_id.to_owned(),
+            tool_name: "ask_user".to_owned(),
+            content: answer,
+            is_error: false,
+            summary: Some("received user answer".to_owned()),
+        })
+    }
+
+    async fn exec_subagent_spawn(
+        &self,
+        call_id: &str,
+        args: Value,
+    ) -> Result<ToolExecutionOutput, HarnessError> {
+        #[derive(Deserialize)]
+        struct Args {
+            role: String,
+            prompt: String,
+            title: Option<String>,
+        }
+        let parsed: Args = serde_json::from_value(args).map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("invalid subagent_spawn args: {err}"))
+        })?;
+
+        let role = parsed.role.trim();
+        if role.is_empty() {
+            return Err(HarnessError::ToolExecutionFailed(
+                "subagent_spawn role must not be empty".to_owned(),
+            ));
+        }
+        let prompt = parsed.prompt.trim();
+        if prompt.is_empty() {
+            return Err(HarnessError::ToolExecutionFailed(
+                "subagent_spawn prompt must not be empty".to_owned(),
+            ));
+        }
+
+        let spawner = self.context.subagent_spawner.as_ref().ok_or_else(|| {
+            HarnessError::ToolExecutionFailed("subagent_spawner is not configured".to_owned())
+        })?;
+
+        let result = spawner
+            .spawn_subagent(SubagentSpawnRequest {
+                role: role.to_owned(),
+                prompt: prompt.to_owned(),
+                title: parsed.title,
+            })
+            .await?;
+
+        let content = serde_json::to_string(&json!({
+            "child_session_id": result.child_session_id,
+            "summary": result.summary,
+        }))
+        .map_err(|err| HarnessError::Internal(err.to_string()))?;
+
+        Ok(ToolExecutionOutput {
+            call_id: call_id.to_owned(),
+            tool_name: "subagent_spawn".to_owned(),
+            content,
+            is_error: false,
+            summary: Some(format!("subagent({role}) completed")),
+        })
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for BuiltinToolExecutor {
+    async fn list_tools(&self) -> Vec<ToolDefinition> {
+        builtin_tool_definitions(&self.enabled_tools)
+    }
+
+    async fn execute_tool(
+        &self,
+        call: ToolCallRequest,
+    ) -> Result<ToolExecutionOutput, HarnessError> {
+        self.ensure_local_target()?;
+
+        let kind = match call.tool_name.as_str() {
+            "fs_read" => BuiltinToolKind::FsRead,
+            "fs_edit" => BuiltinToolKind::FsEdit,
+            "fs_list" => BuiltinToolKind::FsList,
+            "code_search" => BuiltinToolKind::CodeSearch,
+            "shell_exec" => BuiltinToolKind::ShellExec,
+            "ask_user" => BuiltinToolKind::AskUser,
+            "subagent_spawn" => BuiltinToolKind::SubagentSpawn,
+            other => {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "unknown builtin tool: {other}"
+                )));
+            }
+        };
+
+        if !self.is_enabled(kind) {
+            return Err(HarnessError::ToolExecutionFailed(format!(
+                "builtin tool '{}' is disabled by harness configuration",
+                call.tool_name
+            )));
+        }
+
+        let args: Value = if call.arguments_json.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&call.arguments_json).map_err(|err| {
+                HarnessError::ToolExecutionFailed(format!(
+                    "invalid JSON arguments for '{}': {err}",
+                    call.tool_name
+                ))
+            })?
+        };
+
+        match kind {
+            BuiltinToolKind::FsRead => self.exec_fs_read(&call.call_id, args).await,
+            BuiltinToolKind::FsEdit => self.exec_fs_edit(&call.call_id, args).await,
+            BuiltinToolKind::FsList => self.exec_fs_list(&call.call_id, args).await,
+            BuiltinToolKind::CodeSearch => self.exec_code_search(&call.call_id, args).await,
+            BuiltinToolKind::ShellExec => self.exec_shell_exec(&call.call_id, args).await,
+            BuiltinToolKind::AskUser => self.exec_ask_user(&call.call_id, args).await,
+            BuiltinToolKind::SubagentSpawn => self.exec_subagent_spawn(&call.call_id, args).await,
+        }
+    }
+}
+
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let cleaned = stem.trim_end_matches([' ', '.']);
+    matches!(
+        cleaned.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn reject_reserved_device_names(path: &Path, raw_path: &str) -> Result<(), HarnessError> {
+    for comp in path.components() {
+        if let Component::Normal(os_str) = comp
+            && let Some(name) = os_str.to_str()
+            && is_windows_reserved_device_name(name)
+        {
+            return Err(HarnessError::PathDenied(format!(
+                "path contains reserved device name '{name}': {raw_path}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn read_file_bounded_async(path: &Path, max_bytes: u64) -> Result<Vec<u8>, HarnessError> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|err| HarnessError::Io(err.to_string()))?;
+    let mut limited = file.take(max_bytes + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| HarnessError::Io(err.to_string()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(HarnessError::ToolExecutionFailed(format!(
+            "file exceeds maximum readable size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn read_file_bounded_sync(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut limited = file.take(max_bytes + 1);
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn search_single_file(
+    file_path: &Path,
+    display_rel: &str,
+    re: &Regex,
+    max_results: usize,
+    matches: &mut Vec<String>,
+) {
+    let Some(bytes) = read_file_bounded_sync(file_path, MAX_READ_FILE_BYTES) else {
+        return;
+    };
+    // バイナリファイル（NUL バイト含有）を除外する。
+    if bytes.contains(&0) {
+        return;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    for (idx, line) in text.lines().enumerate() {
+        if re.is_match(line) {
+            matches.push(format!("{display_rel}:{}:{line}", idx + 1));
+            if matches.len() >= max_results {
+                break;
+            }
+        }
+    }
+}
+
+fn is_not_ignored_dir(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return true;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return true;
+    };
+    !IGNORED_DIRS.contains(&name)
+}
+
+fn normalize_rel_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn build_shell_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(command);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(command);
+        cmd
+    }
+}
+
+async fn terminate_process_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(windows)]
+        {
+            let mut kill_cmd = Command::new("taskkill");
+            kill_cmd
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let _ = tokio::time::timeout(Duration::from_secs(2), kill_cmd.status()).await;
+        }
+        #[cfg(unix)]
+        {
+            let mut kill_cmd = Command::new("kill");
+            kill_cmd
+                .args(["-9", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = tokio::time::timeout(Duration::from_secs(2), kill_cmd.status()).await;
+        }
+    }
+    let _ = child.kill().await;
+}
+
+fn take_stream_buffer(buffer: &StreamBuffer) -> (String, bool) {
+    let guard = buffer
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (bytes, truncated) = &*guard;
+    (String::from_utf8_lossy(bytes).into_owned(), *truncated)
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+    call_id: String,
+    delta_tx: Option<mpsc::UnboundedSender<(String, String)>>,
+    max_bytes: usize,
+    buffer: StreamBuffer,
+) {
+    let Some(mut reader) = stream else {
+        return;
+    };
+
+    let mut buf = [0u8; 4096];
+
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &buf[..n];
+                if let Some(tx) = &delta_tx {
+                    let chunk = String::from_utf8_lossy(slice).into_owned();
+                    let _ = tx.send((call_id.clone(), chunk));
+                }
+                let mut guard = buffer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (collected, truncated) = &mut *guard;
+                if collected.len() < max_bytes {
+                    let remaining = max_bytes - collected.len();
+                    let take = remaining.min(n);
+                    collected.extend_from_slice(&slice[..take]);
+                    if take < n {
+                        *truncated = true;
+                    }
+                } else {
+                    *truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_tool_definitionsが全7ツールのスキーマを生成する() {
+        let all = [
+            BuiltinToolKind::FsRead,
+            BuiltinToolKind::FsEdit,
+            BuiltinToolKind::FsList,
+            BuiltinToolKind::CodeSearch,
+            BuiltinToolKind::ShellExec,
+            BuiltinToolKind::AskUser,
+            BuiltinToolKind::SubagentSpawn,
+        ];
+        let defs = builtin_tool_definitions(&all);
+        assert_eq!(defs.len(), 7);
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "fs_read",
+                "fs_edit",
+                "fs_list",
+                "code_search",
+                "shell_exec",
+                "ask_user",
+                "subagent_spawn",
+            ]
+        );
+        for def in &defs {
+            assert_eq!(def.input_schema["type"], "object");
+        }
+    }
+}
