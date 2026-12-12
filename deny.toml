@@ -24,7 +24,28 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
-exceptions = []
+
+# Tauri v2 の必須推移依存（未改変 crates.io 依存）に限定した MPL-2.0 例外。
+# Nexum 本体ソースは純 MIT を維持し、配布時の THIRD_PARTY_NOTICES.html へ明記する。
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "option-ext"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cssparser"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cssparser-macros"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "dtoa-short"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "selectors"
 
 [bans]
 multiple-versions = "warn"

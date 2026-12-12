@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/nexum-contracts",
     "crates/nexumd",
+    "crates/nexum-desktop",
 ]
 
 [workspace.package]
