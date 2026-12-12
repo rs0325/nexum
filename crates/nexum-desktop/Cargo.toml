@@ -1,0 +1,21 @@
+[package]
+name = "nexum-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+nexum-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-single-instance = "2"
+tokio.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+nexumd = { path = "../nexumd", version = "0.1.0" }

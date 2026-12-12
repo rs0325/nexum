@@ -1,0 +1,617 @@
+//! `nexumd` の稼働検出・自動起動・軽量ループバック HTTP/1.1 通信。
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nexum_contracts::{
+    DaemonRuntimeInfo, HealthResponse, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse,
+    NexumBootstrapConfig,
+};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::brand::{BrandConfig, simver};
+use crate::state::current_epoch_ms;
+
+/// 既存デーモン確認時の HTTP タイムアウト。
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 自動起動後のヘルスチェックポーリング間隔。
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// 自動起動時の最大待機時間。
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 明示終了 RPC 送信時のタイムアウト。
+const SHUTDOWN_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// ループバック HTTP レスポンスの最大許容サイズ（256 KiB）。
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// Windows でバックグラウンド起動時にコンソールウィンドウを表示しないフラグ。
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// デーモン接続確立結果。
+#[derive(Debug, Clone)]
+pub struct DaemonSession {
+    pub bootstrap: NexumBootstrapConfig,
+    pub daemon_spawned: bool,
+}
+
+/// 既存稼働中の `nexumd` を再利用し、未起動であれば自動起動する。
+pub async fn ensure_daemon_running(
+    brand: &BrandConfig,
+    data_dir: &Path,
+) -> io::Result<DaemonSession> {
+    let expected_version = simver();
+    if let Some(bootstrap) = try_connect_existing(data_dir, expected_version).await {
+        return Ok(DaemonSession {
+            bootstrap,
+            daemon_spawned: false,
+        });
+    }
+
+    let binary = resolve_daemon_binary(brand)?;
+    ensure_daemon_running_with_binary(&binary, data_dir, None, expected_version, STARTUP_TIMEOUT)
+        .await
+}
+
+/// 指定バイナリとタイムアウトでデーモンの再利用または自動起動を行う（結合テストからも利用可能）。
+pub async fn ensure_daemon_running_with_binary(
+    binary: &Path,
+    data_dir: &Path,
+    port_override: Option<u16>,
+    expected_version: &str,
+    timeout: Duration,
+) -> io::Result<DaemonSession> {
+    if let Some(bootstrap) = try_connect_existing(data_dir, expected_version).await {
+        return Ok(DaemonSession {
+            bootstrap,
+            daemon_spawned: false,
+        });
+    }
+
+    let mut child = spawn_daemon_process(binary, data_dir, port_override)?;
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Err(io::Error::other(format!(
+                "daemon process exited prematurely with status {status}"
+            )));
+        }
+        if let Some(bootstrap) = try_connect_existing(data_dir, expected_version).await {
+            return Ok(DaemonSession {
+                bootstrap,
+                daemon_spawned: true,
+            });
+        }
+        tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "timed out after {:?} waiting for daemon health in {}",
+            timeout,
+            data_dir.display()
+        ),
+    ))
+}
+
+/// `<data_dir>/daemon.json` とトークンを厳格に検証・読み取り、`/health` が正常なら起動設定を返す。
+pub async fn try_connect_existing(
+    data_dir: &Path,
+    expected_version: &str,
+) -> Option<NexumBootstrapConfig> {
+    let info_path = data_dir.join("daemon.json");
+    let info_text = fs::read_to_string(&info_path).ok()?;
+    let info: DaemonRuntimeInfo = serde_json::from_str(&info_text).ok()?;
+
+    // http_url と ws_url のスキーム・ループバック・ホスト・ポート・パスを厳格検証する。
+    let http_ep = parse_loopback_http_url(&info.http_url).ok()?;
+    let ws_ep = parse_loopback_ws_url(&info.ws_url).ok()?;
+    if http_ep.canonical_host != ws_ep.canonical_host || http_ep.port != ws_ep.port {
+        return None;
+    }
+
+    // token_path が data_dir/daemon.token であることを正規化パスで検証する。
+    let data_dir_canon = fs::canonicalize(data_dir).ok()?;
+    let expected_token_path = fs::canonicalize(data_dir.join("daemon.token")).ok()?;
+    let actual_token_path = fs::canonicalize(Path::new(&info.token_path)).ok()?;
+    if !actual_token_path.starts_with(&data_dir_canon) || actual_token_path != expected_token_path {
+        return None;
+    }
+
+    let token = fs::read_to_string(&actual_token_path).ok()?;
+    if !is_valid_bearer_token(&token) {
+        return None;
+    }
+
+    let health = fetch_health(&info.http_url, HEALTH_CHECK_TIMEOUT)
+        .await
+        .ok()?;
+    if health.status != "ok" || health.version != expected_version {
+        return None;
+    }
+
+    Some(NexumBootstrapConfig {
+        daemon_http_url: info.http_url,
+        daemon_ws_url: info.ws_url,
+        auth_token: token,
+        launched_at_epoch_ms: Some(current_epoch_ms()),
+    })
+}
+
+/// `nexumd` バイナリのパスを同一実行ディレクトリ（または開発時の親ディレクトリ）から解決する。
+pub fn resolve_daemon_binary(brand: &BrandConfig) -> io::Result<PathBuf> {
+    let exe_name = brand.daemon_binary_name();
+    let current_exe = std::env::current_exe()?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "current_exe has no parent"))?;
+
+    let mut candidates = vec![exe_dir.join(&exe_name)];
+    if let Some(parent) = exe_dir.parent() {
+        candidates.push(parent.join(&exe_name));
+    }
+
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "could not locate daemon binary '{exe_name}' near {}",
+                    exe_dir.display()
+                ),
+            )
+        })
+}
+
+fn spawn_daemon_process(
+    binary: &Path,
+    data_dir: &Path,
+    port_override: Option<u16>,
+) -> io::Result<Child> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--data-dir")
+        .arg(data_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(port) = port_override {
+        cmd.arg("--port").arg(port.to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    cmd.spawn()
+}
+
+/// `GET /health` を呼び出して応答をデシリアライズする。
+pub async fn fetch_health(base_http_url: &str, timeout: Duration) -> io::Result<HealthResponse> {
+    let (status, body) =
+        loopback_http_request(base_http_url, "GET", "/health", None, None, timeout).await?;
+    if status != 200 {
+        return Err(io::Error::other(format!(
+            "health endpoint returned HTTP {status}"
+        )));
+    }
+    serde_json::from_slice(&body)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("invalid health: {err}")))
+}
+
+/// `POST /api/rpc` で `system.shutdown` を送信し、デーモンをグレースフル終了させる。
+pub async fn shutdown_daemon(bootstrap: &NexumBootstrapConfig) -> io::Result<JsonRpcResponse> {
+    let req = JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: Value::from(1),
+        method: "system.shutdown".to_owned(),
+        params: None,
+    };
+    let payload = serde_json::to_vec(&req)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+
+    let (status, body) = loopback_http_request(
+        &bootstrap.daemon_http_url,
+        "POST",
+        "/api/rpc",
+        Some(&bootstrap.auth_token),
+        Some(&payload),
+        SHUTDOWN_RPC_TIMEOUT,
+    )
+    .await?;
+
+    if status != 200 {
+        return Err(io::Error::other(format!(
+            "system.shutdown returned HTTP {status}"
+        )));
+    }
+
+    serde_json::from_slice(&body).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid rpc response: {err}"),
+        )
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoopbackEndpoint {
+    connect_addr: String,
+    host_header: String,
+    canonical_host: String,
+    port: u16,
+}
+
+fn is_valid_bearer_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|c| !c.is_ascii_control() && !c.is_whitespace())
+}
+
+fn parse_loopback_http_url(base_url: &str) -> io::Result<LoopbackEndpoint> {
+    let (ep, path) = parse_loopback_endpoint(base_url, "http")?;
+    if !path.is_empty() && path != "/" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unexpected path in daemon HTTP URL: {base_url}"),
+        ));
+    }
+    Ok(ep)
+}
+
+fn parse_loopback_ws_url(ws_url: &str) -> io::Result<LoopbackEndpoint> {
+    let (ep, path) = parse_loopback_endpoint(ws_url, "ws")?;
+    if path != "/ws" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("daemon WS URL path must be /ws: {ws_url}"),
+        ));
+    }
+    Ok(ep)
+}
+
+/// ループバック URL (`http`/`ws` × `127.0.0.1` / `localhost` / `[::1]`) を厳格解析する。
+fn parse_loopback_endpoint<'a>(
+    url: &'a str,
+    expected_scheme: &str,
+) -> io::Result<(LoopbackEndpoint, &'a str)> {
+    let prefix = format!("{expected_scheme}://");
+    let rest = url.strip_prefix(&prefix).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported daemon URL scheme: {url}"),
+        )
+    })?;
+
+    if rest.contains(['@', '?', '#'])
+        || rest
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("daemon URL contains disallowed characters: {url}"),
+        ));
+    }
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+
+    let (connect_host, canonical_host, port_str) = if let Some(p) = authority.strip_prefix("[::1]:")
+    {
+        ("[::1]", "[::1]", p)
+    } else if let Some(p) = authority.strip_prefix("127.0.0.1:") {
+        ("127.0.0.1", "127.0.0.1", p)
+    } else if let Some(p) = authority.strip_prefix("localhost:") {
+        ("127.0.0.1", "localhost", p)
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing non-loopback daemon URL: {url}"),
+        ));
+    };
+
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid port in daemon URL: {url}"),
+        ));
+    }
+
+    let port: u16 = port_str.parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid port in daemon URL: {url}"),
+        )
+    })?;
+    if port == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("port must be greater than 0 in daemon URL: {url}"),
+        ));
+    }
+
+    Ok((
+        LoopbackEndpoint {
+            connect_addr: format!("{connect_host}:{port}"),
+            host_header: format!("{canonical_host}:{port}"),
+            canonical_host: canonical_host.to_owned(),
+            port,
+        },
+        path,
+    ))
+}
+
+async fn loopback_http_request(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> io::Result<(u16, Vec<u8>)> {
+    let ep = parse_loopback_http_url(base_url)?;
+    if let Some(token) = bearer_token
+        && !is_valid_bearer_token(token)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid bearer token",
+        ));
+    }
+    let body_bytes = body.unwrap_or(&[]);
+
+    tokio::time::timeout(timeout, async move {
+        let mut stream = TcpStream::connect(&ep.connect_addr).await?;
+        let mut request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            ep.host_header
+        );
+        if let Some(token) = bearer_token {
+            request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        if !body_bytes.is_empty() {
+            request.push_str("Content-Type: application/json\r\n");
+            request.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        }
+        request.push_str("\r\n");
+
+        stream.write_all(request.as_bytes()).await?;
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).await?;
+        }
+        stream.flush().await?;
+
+        let mut raw = Vec::new();
+        stream
+            .take((MAX_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+            .await?;
+        if raw.len() > MAX_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "loopback HTTP response exceeded size limit",
+            ));
+        }
+        parse_http_response(&raw)
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback HTTP request timed out"))?
+}
+
+fn parse_http_response(raw: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    if raw.len() > MAX_RESPONSE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "loopback HTTP response exceeded size limit",
+        ));
+    }
+
+    let sep = b"\r\n\r\n";
+    let header_end = raw
+        .windows(sep.len())
+        .position(|w| w == sep)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
+
+    let header_text = std::str::from_utf8(&raw[..header_end])
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "empty HTTP status line"))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status code"))?
+        .parse()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name_lower = name.trim().to_ascii_lowercase();
+            let value_trimmed = value.trim();
+            if name_lower == "transfer-encoding"
+                && value_trimmed.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if name_lower == "content-length" {
+                let parsed = value_trimmed.parse::<usize>().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
+                })?;
+                content_length = Some(parsed);
+            }
+        }
+    }
+
+    let body_slice = &raw[header_end + sep.len()..];
+    let body = if is_chunked {
+        decode_chunked_body(body_slice)?
+    } else if let Some(len) = content_length {
+        if body_slice.len() < len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated HTTP response body",
+            ));
+        }
+        body_slice[..len].to_vec()
+    } else {
+        body_slice.to_vec()
+    };
+
+    Ok((status, body))
+}
+
+fn decode_chunked_body(input: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut saw_terminator = false;
+    while pos < input.len() {
+        let rem = &input[pos..];
+        let line_end = rem
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk header"))?;
+        let size_str = std::str::from_utf8(&rem[..line_end])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        pos += line_end + 2;
+        if size == 0 {
+            saw_terminator = true;
+            break;
+        }
+        let end = pos
+            .checked_add(size)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))?;
+        if end > input.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated chunk body",
+            ));
+        }
+        out.extend_from_slice(&input[pos..end]);
+        pos = end;
+        let next_pos = pos
+            .checked_add(2)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "chunk framing overflow"))?;
+        if input.get(pos..next_pos) != Some(b"\r\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "missing CRLF after chunk body",
+            ));
+        }
+        pos = next_pos;
+    }
+
+    if !saw_terminator {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "missing terminating chunk",
+        ));
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_loopback_rejects_invalid_ports_and_normalizes_host() {
+        assert!(parse_loopback_http_url("http://127.0.0.1:+47820").is_err());
+        assert!(parse_loopback_http_url("http://127.0.0.1:0").is_err());
+        assert!(parse_loopback_http_url("http://127.0.0.1:abc").is_err());
+        assert!(parse_loopback_http_url("http://evil.example:47820").is_err());
+        assert!(parse_loopback_http_url("https://127.0.0.1:47820").is_err());
+        assert!(parse_loopback_http_url("http://user@127.0.0.1:47820").is_err());
+        assert!(parse_loopback_http_url("http://127.0.0.1:47820?x=1").is_err());
+        assert!(parse_loopback_http_url("http://127.0.0.1:47820#frag").is_err());
+
+        let v4 = parse_loopback_http_url("http://127.0.0.1:47820/").expect("ipv4");
+        assert_eq!(v4.connect_addr, "127.0.0.1:47820");
+        assert_eq!(v4.host_header, "127.0.0.1:47820");
+
+        let local = parse_loopback_http_url("http://localhost:47820").expect("localhost");
+        assert_eq!(local.connect_addr, "127.0.0.1:47820");
+        assert_eq!(local.host_header, "localhost:47820");
+
+        let v6 = parse_loopback_http_url("http://[::1]:47820").expect("ipv6");
+        assert_eq!(v6.connect_addr, "[::1]:47820");
+        assert_eq!(v6.host_header, "[::1]:47820");
+
+        let ws = parse_loopback_ws_url("ws://127.0.0.1:47820/ws").expect("ws");
+        assert_eq!(ws.canonical_host, "127.0.0.1");
+        assert_eq!(ws.port, 47820);
+        assert!(parse_loopback_ws_url("ws://127.0.0.1:47820/other").is_err());
+        assert!(parse_loopback_ws_url("ws://127.0.0.1:47820/ws?token=abc").is_err());
+        assert!(parse_loopback_ws_url("ws://127.0.0.1:47820/ws#h").is_err());
+        assert!(parse_loopback_ws_url("wss://127.0.0.1:47820/ws").is_err());
+    }
+
+    #[test]
+    fn bearer_token_validation_rejects_crlf_and_whitespace() {
+        assert!(is_valid_bearer_token("deadbeef01234567"));
+        assert!(!is_valid_bearer_token(""));
+        assert!(!is_valid_bearer_token("abc\r\nX-Evil: 1"));
+        assert!(!is_valid_bearer_token("abc\n"));
+        assert!(!is_valid_bearer_token("abc def"));
+        assert!(!is_valid_bearer_token("abc\tdef"));
+        assert!(!is_valid_bearer_token("abc\0def"));
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_overflow_and_missing_terminator() {
+        let err = decode_chunked_body(b"ffffffffffffffff\r\nabcd\r\n0\r\n\r\n")
+            .expect_err("must reject overflow");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let err = decode_chunked_body(b"4\r\nabcd\r\n")
+            .expect_err("must reject missing terminating chunk");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let err = decode_chunked_body(b"4\r\nab").expect_err("must reject truncated chunk body");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let decoded = decode_chunked_body(b"2\r\nhi\r\n0\r\n\r\n").expect("valid chunked body");
+        assert_eq!(decoded, b"hi");
+    }
+
+    #[test]
+    fn http_response_rejects_truncated_content_length_and_oversized_body() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n12345";
+        let err = parse_http_response(raw).expect_err("must reject truncated body");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut oversized = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        oversized.resize(MAX_RESPONSE_BYTES + 1, b'a');
+        let err = parse_http_response(&oversized).expect_err("must reject oversized response");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}
