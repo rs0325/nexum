@@ -1,5 +1,5 @@
 import type { PasskeyDeviceRecord, PushWebhookRecord, RemoteAccessStatusResult } from "@nexum/rpc-types";
-import { cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mountPanel, settle } from "../panels/remoteTestSupport";
 import RemoteSettingsModal from "./RemoteSettingsModal";
@@ -59,7 +59,7 @@ describe("RemoteSettingsModal", () => {
   });
 
   it("Tailscale 案内をコピーでき、60 秒 QR を img の data URI で XSS 安全に描画してカウントダウン後に期限切れにする", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     vi.setSystemTime(1_000_000);
     const writeText = vi.fn(async () => {});
     setNavigator("clipboard", { writeText });
@@ -87,10 +87,10 @@ describe("RemoteSettingsModal", () => {
     expect(document.querySelector("script")).toBeNull();
     expect(screen.getByRole("timer").textContent).toBe("残り 60 秒");
 
-    vi.setSystemTime(1_030_000);
-    await vi.waitFor(() => expect(screen.getByRole("timer").textContent).toBe("残り 30 秒"), { timeout: 2000 });
-    vi.setSystemTime(1_061_000);
-    await screen.findByText("QR の有効期限が切れました。再生成してください。", {}, { timeout: 2000 });
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(screen.getByRole("timer").textContent).toBe("残り 30 秒");
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(screen.getByText("QR の有効期限が切れました。再生成してください。")).toBeTruthy();
     expect(screen.queryByAltText("ペアリング用 QR コード")).toBeNull();
     delete (navigator as { clipboard?: unknown }).clipboard;
   });
