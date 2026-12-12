@@ -25,7 +25,11 @@ export async function fetchHealth(httpUrl: string): Promise<HealthResponse> {
   return (await res.json()) as HealthResponse;
 }
 
-/** 認証付き `POST /api/rpc` で `method` を呼び出し、`result` を返す。`params` 省略時は送信しない。 */
+/**
+ * 認証付き `POST /api/rpc` で `method` を呼び出し、`result` を返す。`params` 省略時は送信しない。
+ *
+ * トークンが空（同一オリジン Cookie モード）の場合は `Authorization` ヘッダを付けず Cookie だけで認証する。
+ */
 export async function callRpc<TResult, TParams = unknown>(
   config: NexumBootstrapConfig,
   method: string,
@@ -33,9 +37,10 @@ export async function callRpc<TResult, TParams = unknown>(
 ): Promise<TResult> {
   const res = await fetch(`${config.daemon_http_url}/api/rpc`, {
     method: "POST",
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${config.auth_token}`,
+      ...(config.auth_token ? { Authorization: `Bearer ${config.auth_token}` } : {}),
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: nextRpcId++, method, params }),
   });

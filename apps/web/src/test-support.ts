@@ -4,7 +4,7 @@ import type { WsServerEnvelope } from "@nexum/rpc-types";
 export class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
   onmessage: ((event: { data: string }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
   closed = false;
 
   constructor(readonly url: string) {
@@ -19,8 +19,9 @@ export class FakeWebSocket {
     this.onmessage?.({ data: JSON.stringify(envelope) });
   }
 
-  serverClose(): void {
-    this.onclose?.();
+  /** サーバー側からの切断。`code` 省略時は異常切断（`1006`）。 */
+  serverClose(code = 1006): void {
+    this.onclose?.({ code });
   }
 
   close(): void {

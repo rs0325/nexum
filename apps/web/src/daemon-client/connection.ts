@@ -1,5 +1,5 @@
 import type { NexumBootstrapConfig, SystemInfoResult, WsServerEnvelope } from "@nexum/rpc-types";
-import type { BootstrapLoader } from "./bootstrap";
+import { isCookieMode, type BootstrapLoader } from "./bootstrap";
 import { DaemonRpcError, DaemonUnauthorizedError, callRpc, fetchHealth } from "./http";
 import type { RpcCaller } from "./rpc-methods";
 
@@ -34,10 +34,13 @@ export function retryDelayMs(attempt: number): number {
   return Math.min(BASE_RETRY_MS * 2 ** (attempt - 1), MAX_RETRY_MS);
 }
 
-/** `last_seq_id` は再接続時（`lastSeqId > 0`）だけ付与する。 */
+/** 端末失効でデーモンが WS を閉じるときの Close コード（`device_revoked`）。 */
+export const DEVICE_REVOKED_CLOSE_CODE = 4401;
+
+/** `last_seq_id` は再接続時（`lastSeqId > 0`）だけ、`token` は空でない（Cookie モードでない）場合だけ付与する。 */
 export function buildWsUrl(config: NexumBootstrapConfig, lastSeqId: number): string {
   const url = new URL(config.daemon_ws_url);
-  url.searchParams.set("token", config.auth_token);
+  if (config.auth_token) url.searchParams.set("token", config.auth_token);
   if (lastSeqId > 0) url.searchParams.set("last_seq_id", String(lastSeqId));
   return url.toString();
 }
@@ -282,7 +285,8 @@ export class DaemonConnection {
     } catch (err) {
       if (generation !== this.generation) return;
       if (err instanceof DaemonUnauthorizedError) {
-        if (!tokenRefreshed && this.bootstrapLoader) {
+        // Cookie モードは再取得しても同じ設定になるため、再取得せず未認証として扱う。
+        if (!tokenRefreshed && this.bootstrapLoader && !isCookieMode(config)) {
           try {
             const fresh = await this.bootstrapLoader(true);
             if (generation !== this.generation) return;
@@ -332,11 +336,16 @@ export class DaemonConnection {
       }
       this.sync?.onEnvelope(envelope);
     };
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (generation !== this.generation) return;
       this.socket = null;
       this.sync?.onDisconnected();
-      this.scheduleRetry("websocket closed");
+      // 端末失効は再接続しても回復しないため、再試行を止めて未認証として扱う。
+      if (event.code === DEVICE_REVOKED_CLOSE_CODE) {
+        this.update({ status: "unauthorized", retryAttempt: 0, nextRetryAt: null, lastError: "device_revoked" });
+      } else {
+        this.scheduleRetry("websocket closed");
+      }
     };
   }
 

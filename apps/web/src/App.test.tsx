@@ -1,5 +1,5 @@
 import type { NexumBootstrapConfig } from "@nexum/rpc-types";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useEffect } from "react";
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -34,7 +34,29 @@ vi.mock("./views/WorkflowCanvasView", () => ({
   default: ({ workspaceId }: { workspaceId: string }) => <div data-testid="canvas">{workspaceId}</div>,
 }));
 vi.mock("./views/TriageInboxView", () => ({
-  default: () => <div data-testid="inbox" />,
+  default: ({ focusAttentionId }: { focusAttentionId?: string | null }) => (
+    <div data-testid="inbox">{focusAttentionId ?? ""}</div>
+  ),
+}));
+vi.mock("./views/RemoteAuthGate", () => ({
+  default: (props: { pairingToken: string | null; revoked: boolean; onAuthenticated: () => void }) => (
+    <div data-testid="remote-auth-gate" data-revoked={props.revoked}>
+      {props.pairingToken}
+      <button type="button" onClick={props.onAuthenticated}>
+        gate-done
+      </button>
+    </div>
+  ),
+}));
+vi.mock("./views/RemoteSettingsModal", () => ({
+  default: () => <div data-testid="remote-settings" />,
+}));
+vi.mock("./views/SessionImportModal", () => ({
+  default: ({ onOpenSession }: { onOpenSession: (workspaceId: string, sessionId: string) => void }) => (
+    <button type="button" data-testid="session-import" onClick={() => onOpenSession("w1", "s1")}>
+      import-open
+    </button>
+  ),
 }));
 vi.mock("./views/HarnessStudioView", () => ({
   default: ({ workspaceId }: { workspaceId: string }) => (
@@ -286,7 +308,7 @@ describe("App", () => {
     connection.stop();
   });
 
-  async function renderHydrated() {
+  async function renderHydrated(authToken = "t", props: { initialAttentionId?: string } = {}) {
     dockProps.length = 0;
     dockLifecycle.mounts = 0;
     dockLifecycle.unmounts = 0;
@@ -303,9 +325,9 @@ describe("App", () => {
     const connection = new DaemonConnection({
       daemon_http_url: "http://127.0.0.1:47820",
       daemon_ws_url: "ws://127.0.0.1:47820/ws",
-      auth_token: "t",
+      auth_token: authToken,
     });
-    render(<App connection={connection} />);
+    render(<App connection={connection} {...props} />);
     await vi.waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
     act(() => {
       FakeWebSocket.latest.emit({
@@ -344,7 +366,7 @@ describe("App", () => {
     expect(dockLifecycle.mounts).toBe(1);
 
     // Inbox ボタンとサイドバーのセッション行に未処理件数のバッジを出す
-    const inboxButton = screen.getByRole("button", { name: /Inbox/ });
+    const inboxButton = within(screen.getByRole("group", { name: "表示ビュー" })).getByRole("button", { name: /Inbox/ });
     expect(inboxButton.textContent).toContain("1");
     expect(screen.getByTitle("未処理の要対応 1 件").textContent).toBe("1");
 
@@ -401,6 +423,72 @@ describe("App", () => {
     expect(screen.queryByTestId("studio")).toBeNull();
     expect(dockLifecycle.unmounts).toBe(0);
     connection.stop();
+  });
+
+  it("モバイル下部ナビで Inbox・会話・ワークスペースドロワー・遠隔設定/取り込みを切り替える", async () => {
+    const connection = await renderHydrated();
+    const nav = within(screen.getByRole("navigation", { name: "モバイルナビゲーション" }));
+    const inbox = nav.getByRole("button", { name: /Inbox/ });
+    expect(within(inbox).getByLabelText("未処理 1 件").textContent).toBe("1");
+
+    fireEvent.click(inbox);
+    await screen.findByTestId("inbox");
+    expect(inbox.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(nav.getByRole("button", { name: "会話" }));
+    expect(screen.queryByTestId("inbox")).toBeNull();
+
+    const drawer = nav.getByRole("button", { name: "ワークスペース" });
+    expect(drawer.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "サイドバーを閉じる" }));
+    expect(drawer.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByText("Fix login")).toBeNull();
+    fireEvent.click(drawer);
+    expect(screen.getByText("Fix login")).toBeTruthy();
+
+    fireEvent.click(nav.getByRole("button", { name: "その他" }));
+    fireEvent.click(nav.getByRole("button", { name: "遠隔アクセス設定" }));
+    await screen.findByTestId("remote-settings");
+    fireEvent.click(screen.getByRole("button", { name: "セッションを取り込む" }));
+    fireEvent.click(await screen.findByTestId("session-import"));
+    expect(screen.queryByTestId("session-import")).toBeNull();
+    await vi.waitFor(() =>
+      expect(dockProps[dockProps.length - 1].openRequest?.ref).toEqual({ kind: "session", sessionId: "s1" }),
+    );
+    connection.stop();
+  });
+
+  it("起動 URL の要対応と Service Worker の nexum:open-attention で Triage Inbox の該当カードを開く", async () => {
+    const container = new EventTarget();
+    Object.defineProperty(navigator, "serviceWorker", { value: container, configurable: true });
+    const connection = await renderHydrated("t", { initialAttentionId: "a1" });
+    expect((await screen.findByTestId("inbox")).textContent).toBe("a1");
+
+    fireEvent.click(within(screen.getByRole("group", { name: "表示ビュー" })).getByRole("button", { name: /Dock/ }));
+    expect(screen.queryByTestId("inbox")).toBeNull();
+    act(() => {
+      container.dispatchEvent(new MessageEvent("message", { data: { type: "nexum:open-attention", attentionId: "a9" } }));
+    });
+    expect((await screen.findByTestId("inbox")).textContent).toBe("a9");
+    delete (navigator as { serviceWorker?: unknown }).serviceWorker;
+    connection.stop();
+  });
+
+  it("Cookie モードで WS Close 4401 を受けると遠隔認証画面へ戻り、認証完了で再接続する", async () => {
+    const connection = await renderHydrated("");
+    const reconnect = vi.spyOn(connection, "reconnect");
+    act(() => FakeWebSocket.latest.serverClose(4401));
+
+    const gate = await screen.findByTestId("remote-auth-gate");
+    expect(gate.dataset.revoked).toBe("true");
+    expect(screen.queryByTestId("dock")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "gate-done" }));
+    expect(reconnect).toHaveBeenCalledTimes(1);
+    connection.stop();
+  });
+
+  it("ペアリングトークンを受け取った場合は接続状態に関わらず遠隔認証画面を表示する", async () => {
+    render(<App connection={new DaemonConnection(null)} pairingToken="pair-tok" />);
+    expect((await screen.findByTestId("remote-auth-gate")).textContent).toContain("pair-tok");
   });
 
   it("ブランド名と SimVer を表示し、未設定時は接続案内を出す", () => {

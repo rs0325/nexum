@@ -245,7 +245,15 @@ function WorktreeSection({ workspaceId, onOpen }: { workspaceId: string; onOpen:
   );
 }
 
-function SessionSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: OpenPanel }) {
+function SessionSection({
+  workspaceId,
+  onOpen,
+  onImport,
+}: {
+  workspaceId: string;
+  onOpen: OpenPanel;
+  onImport: () => void;
+}) {
   const { t } = useTranslation();
   const { store } = useCore();
   const sessionMap = useCoreState((s) => s.sessions);
@@ -294,7 +302,20 @@ function SessionSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: 
   return (
     <Section
       title={t("sessions.title")}
-      action={<AddToggle label={t("sessions.add")} open={open} onToggle={() => setOpen(!open)} />}
+      action={
+        <span className="side-section-actions">
+          <button
+            type="button"
+            className="icon-button ghost"
+            aria-label={t("sessionImport.open")}
+            title={t("sessionImport.open")}
+            onClick={onImport}
+          >
+            <Icon name="import" />
+          </button>
+          <AddToggle label={t("sessions.add")} open={open} onToggle={() => setOpen(!open)} />
+        </span>
+      }
     >
       {open && (
         <form className="side-form" onSubmit={submit}>
@@ -533,7 +554,7 @@ function RemoteSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: O
 }
 
 /** ワークスペース・worktree・セッション・ターミナル・リモート・検索をまとめた左サイドバー。 */
-export function Sidebar({ onOpen }: { onOpen: OpenPanel }) {
+export function Sidebar({ onOpen, onImport }: { onOpen: OpenPanel; onImport: () => void }) {
   const activeId = useCoreState((s) => s.activeWorkspaceId);
   return (
     <aside className="sidebar">
@@ -541,7 +562,7 @@ export function Sidebar({ onOpen }: { onOpen: OpenPanel }) {
       {activeId && (
         <>
           <WorktreeSection key={`worktrees:${activeId}`} workspaceId={activeId} onOpen={onOpen} />
-          <SessionSection key={`sessions:${activeId}`} workspaceId={activeId} onOpen={onOpen} />
+          <SessionSection key={`sessions:${activeId}`} workspaceId={activeId} onOpen={onOpen} onImport={onImport} />
           <TerminalSection key={`terminals:${activeId}`} workspaceId={activeId} onOpen={onOpen} />
           <RemoteSection workspaceId={activeId} onOpen={onOpen} />
         </>

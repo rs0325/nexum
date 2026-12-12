@@ -2,6 +2,7 @@ import brand from "virtual:nexum-brand";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "./components/icons";
+import { MobileNav } from "./components/MobileNav";
 import { Sidebar } from "./components/Sidebar";
 import {
   CoreProvider,
@@ -13,7 +14,8 @@ import {
   type ActiveView,
   type SyncStatus,
 } from "./core-store";
-import type { ConnectionSnapshot, ConnectionStatus, DaemonConnection } from "./daemon-client";
+import { isCookieMode, type ConnectionSnapshot, type ConnectionStatus, type DaemonConnection } from "./daemon-client";
+import { subscribeOpenAttention } from "./deep-link";
 import { LANGUAGES } from "./i18n";
 import { applyTheme, storedTheme, type Theme } from "./theme";
 import { notifyUiReady, notifyWarmReady } from "./ui-ready";
@@ -23,6 +25,18 @@ const WorkspaceDockView = lazy(() => import("./views/WorkspaceDockView"));
 const WorkflowCanvasView = lazy(() => import("./views/WorkflowCanvasView"));
 const TriageInboxView = lazy(() => import("./views/TriageInboxView"));
 const HarnessStudioView = lazy(() => import("./views/HarnessStudioView"));
+const RemoteAuthGate = lazy(() => import("./views/RemoteAuthGate"));
+const RemoteSettingsModal = lazy(() => import("./views/RemoteSettingsModal"));
+const SessionImportModal = lazy(() => import("./views/SessionImportModal"));
+
+/** トップバー・サイドバー・モバイルナビから開く遅延ロードのモーダル。 */
+export type AppModal = "remote" | "import";
+
+const MOBILE_QUERY = "(max-width: 767px)";
+
+function isMobileViewport(): boolean {
+  return window.matchMedia?.(MOBILE_QUERY).matches === true;
+}
 
 const VIEWS: ActiveView[] = ["dock", "canvas", "inbox"];
 const VIEW_KEYS: Record<string, ActiveView> = { Digit1: "dock", Digit2: "canvas", Digit3: "inbox" };
@@ -334,13 +348,33 @@ function StudioButton() {
   );
 }
 
+interface WorkbenchProps {
+  snapshot: ConnectionSnapshot;
+  sidebarOpen: boolean;
+  onSidebarOpenChange: (open: boolean) => void;
+  modal: AppModal | null;
+  onModal: (modal: AppModal | null) => void;
+  /** 起動 URL の `?view=triage&attention=<id>` で指定された要対応。開いた後に `onInitialAttentionConsumed` を呼ぶ。 */
+  initialAttentionId: string | null;
+  onInitialAttentionConsumed: () => void;
+}
+
 /**
  * サイドバーと 3 ビューからなるワークベンチ。
  *
  * Dock はビュー切替中もアンマウントせず `hidden` で隠し、PTY バッファ・WebSocket・分割状態を保持する。
  * Canvas・Inbox・Harness Studio は選択中だけ描画し、初回選択時に遅延チャンクを読み込む。
+ * モバイル幅ではサイドバーをドロワーとして重ね、下部ナビゲーションを表示する。
  */
-function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; sidebarOpen: boolean }) {
+function Workbench({
+  snapshot,
+  sidebarOpen,
+  onSidebarOpenChange,
+  modal,
+  onModal,
+  initialAttentionId,
+  onInitialAttentionConsumed,
+}: WorkbenchProps) {
   const { t } = useTranslation();
   const { store } = useCore();
   const activeId = useCoreState((s) => s.activeWorkspaceId);
@@ -351,8 +385,9 @@ function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; si
     (workspaceId: string, ref: DockPanelRef) => {
       store.setActiveView("dock");
       setOpenRequest((prev) => ({ workspaceId, ref, nonce: (prev?.nonce ?? 0) + 1 }));
+      if (isMobileViewport()) onSidebarOpenChange(false);
     },
-    [store],
+    [store, onSidebarOpenChange],
   );
   const openInbox = useCallback(
     (attentionId: string) => {
@@ -364,6 +399,12 @@ function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; si
   useEffect(() => {
     if (activeView !== "inbox") setInboxFocus(null);
   }, [activeView]);
+  useEffect(() => {
+    if (!initialAttentionId) return;
+    openInbox(initialAttentionId);
+    onInitialAttentionConsumed();
+  }, [initialAttentionId, openInbox, onInitialAttentionConsumed]);
+  useEffect(() => subscribeOpenAttention(openInbox), [openInbox]);
   const loading = <div className="panel-placeholder">{t("dock.loading")}</div>;
   const handled = useCallback(
     (nonce: number) => setOpenRequest((prev) => (prev?.nonce === nonce ? null : prev)),
@@ -371,7 +412,17 @@ function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; si
   );
   return (
     <div className="workbench">
-      {sidebarOpen && <Sidebar onOpen={open} />}
+      {sidebarOpen && (
+        <>
+          <Sidebar onOpen={open} onImport={() => onModal("import")} />
+          <button
+            type="button"
+            className="drawer-backdrop"
+            aria-label={t("mobileNav.closeDrawer")}
+            onClick={() => onSidebarOpenChange(false)}
+          />
+        </>
+      )}
       <main className="dock-area">
         <Notice snapshot={snapshot} />
         <div className="workbench-layer" data-view="dock" hidden={activeView !== "dock"}>
@@ -426,23 +477,62 @@ function Workbench({ snapshot, sidebarOpen }: { snapshot: ConnectionSnapshot; si
           </div>
         )}
       </main>
+      {modal && (
+        <Suspense fallback={null}>
+          {modal === "remote" ? (
+            <RemoteSettingsModal onClose={() => onModal(null)} />
+          ) : (
+            <SessionImportModal
+              onClose={() => onModal(null)}
+              onOpenSession={(workspaceId, sessionId) => {
+                onModal(null);
+                open(workspaceId, { kind: "session", sessionId });
+              }}
+            />
+          )}
+        </Suspense>
+      )}
+      <MobileNav
+        drawerOpen={sidebarOpen}
+        onToggleDrawer={() => onSidebarOpenChange(!sidebarOpen)}
+        onModal={onModal}
+      />
     </div>
   );
+}
+
+interface AppProps {
+  connection: DaemonConnection;
+  /** 起動 URL の `#pair=<token>` から回収したペアリングトークン。 */
+  pairingToken?: string | null;
+  initialAttentionId?: string | null;
 }
 
 /**
  * アプリシェル。初期ハイドレーション前は `nexumd` 接続状態を、完了後はワークベンチを表示する。
  *
+ * ペアリングトークンを受け取った場合と、同一オリジン Cookie モードで未認証になった場合（端末失効を含む）は
+ * 遅延ロードの遠隔認証画面を表示し、認証完了後に再接続する。
  * 初回フレームは Dock の遅延ロードを待たずに描画し、ブートストラップ解決後の rAF で `notifyUiReady` を通知する。
  */
-export function App({ connection }: { connection: DaemonConnection }) {
+export function App({ connection, pairingToken = null, initialAttentionId = null }: AppProps) {
   const { t, i18n } = useTranslation();
   const snapshot = useSyncExternalStore(connection.subscribe, connection.getSnapshot);
   const store = useMemo(() => new CoreStore(connection.callRpc), [connection]);
   const sync = useSyncExternalStore(store.subscribe, () => store.getState().connectionStatus);
   const hydrated = useSyncExternalStore(store.subscribe, () => store.getState().hydrated);
   const [theme, setTheme] = useState(storedTheme);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !isMobileViewport());
+  const [pendingPairing, setPendingPairing] = useState(pairingToken);
+  const [modal, setModal] = useState<AppModal | null>(null);
+  const [attentionId, setAttentionId] = useState(initialAttentionId);
+  const consumeAttention = useCallback(() => setAttentionId(null), []);
+  const remoteGate =
+    pendingPairing !== null || (snapshot.status === "unauthorized" && isCookieMode(snapshot.config));
+  // 再認証画面へ移ったら開いていたモーダルを閉じ、認証後に再表示させない。
+  useEffect(() => {
+    if (remoteGate) setModal(null);
+  }, [remoteGate]);
   const { bootstrapReady } = snapshot;
   const coreValue = useMemo(() => ({ store, connection }), [store, connection]);
 
@@ -492,6 +582,11 @@ export function App({ connection }: { connection: DaemonConnection }) {
     };
   }, [connection]);
 
+  const authenticated = useCallback(() => {
+    setPendingPairing(null);
+    connection.reconnect();
+  }, [connection]);
+
   const toggleTheme = () => {
     const next: Theme = theme === "dark" ? "light" : "dark";
     applyTheme(next);
@@ -523,6 +618,17 @@ export function App({ connection }: { connection: DaemonConnection }) {
             {hydrated && <StudioButton />}
           </div>
           <div className="topbar-actions">
+            {hydrated && !remoteGate && (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={t("remoteSettings.open")}
+                title={t("remoteSettings.open")}
+                onClick={() => setModal("remote")}
+              >
+                <Icon name="remote" />
+              </button>
+            )}
             <StatusPill status={snapshot.status} sync={sync} />
             <div className="segmented" role="group" aria-label={t("header.language")}>
               {LANGUAGES.map((lang) => (
@@ -548,8 +654,24 @@ export function App({ connection }: { connection: DaemonConnection }) {
             </button>
           </div>
         </header>
-        {hydrated ? (
-          <Workbench snapshot={snapshot} sidebarOpen={sidebarOpen} />
+        {remoteGate ? (
+          <Suspense fallback={<div className="panel-placeholder">{t("dock.loading")}</div>}>
+            <RemoteAuthGate
+              pairingToken={pendingPairing}
+              revoked={snapshot.lastError === "device_revoked"}
+              onAuthenticated={authenticated}
+            />
+          </Suspense>
+        ) : hydrated ? (
+          <Workbench
+            snapshot={snapshot}
+            sidebarOpen={sidebarOpen}
+            onSidebarOpenChange={setSidebarOpen}
+            modal={modal}
+            onModal={setModal}
+            initialAttentionId={attentionId}
+            onInitialAttentionConsumed={consumeAttention}
+          />
         ) : (
           <StatusPage connection={connection} snapshot={snapshot} />
         )}

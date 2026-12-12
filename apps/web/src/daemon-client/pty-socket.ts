@@ -24,7 +24,7 @@ export interface PtySocket {
 
 export function buildPtyWsUrl(config: NexumBootstrapConfig, ptyId: string): string {
   const url = new URL(`/ws/pty/${encodeURIComponent(ptyId)}`, config.daemon_ws_url);
-  url.searchParams.set("token", config.auth_token);
+  if (config.auth_token) url.searchParams.set("token", config.auth_token);
   return url.toString();
 }
 

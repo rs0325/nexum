@@ -499,6 +499,10 @@ textarea:focus-visible {
   height: 24px;
 }
 
+.side-section-actions {
+  display: inline-flex;
+}
+
 .side-empty {
   padding: 0 var(--nx-space-3) var(--nx-space-3);
   color: var(--nx-text-muted);
@@ -733,5 +737,131 @@ textarea:focus-visible {
   .field {
     grid-template-columns: 1fr;
     gap: 0;
+  }
+}
+
+/* Mobile (375px〜430px を想定): 下部ナビ・ドロワー型サイドバー・44px タッチターゲット・Safe Area */
+
+.mobile-nav,
+.drawer-backdrop {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .topbar {
+    padding-top: max(var(--nx-space-2), env(safe-area-inset-top));
+    padding-left: max(var(--nx-space-3), env(safe-area-inset-left));
+    padding-right: max(var(--nx-space-3), env(safe-area-inset-right));
+  }
+
+  .topbar .view-switcher,
+  .topbar .studio-button,
+  .topbar .badge,
+  .status-daemon {
+    display: none;
+  }
+
+  .workspace-picker {
+    max-width: 40vw;
+  }
+
+  .topbar .icon-button,
+  .topbar .segmented button,
+  .side-item-main,
+  .side-section-header .icon-button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 11;
+    width: min(320px, 85vw);
+    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left);
+    box-shadow: 0 0 24px rgb(0 0 0 / 35%);
+  }
+
+  .drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    border: 0;
+    background: color-mix(in srgb, var(--nx-bg) 60%, transparent);
+  }
+
+  .mobile-nav {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 9;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    border-top: 1px solid var(--nx-border);
+    background: var(--nx-surface);
+  }
+
+  .mobile-nav > button,
+  .mobile-nav-menu > button {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-height: 56px;
+    border: 0;
+    background: none;
+    color: var(--nx-text-muted);
+    font-size: 11px;
+  }
+
+  .mobile-nav > button {
+    flex-direction: column;
+  }
+
+  .mobile-nav > button[aria-pressed="true"],
+  .mobile-nav > button[aria-expanded="true"] {
+    color: var(--nx-accent);
+  }
+
+  .mobile-nav svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .mobile-nav .count-badge {
+    position: absolute;
+    top: 6px;
+    left: calc(50% + 6px);
+  }
+
+  .mobile-nav-menu {
+    position: absolute;
+    right: var(--nx-space-2);
+    bottom: calc(100% + var(--nx-space-2));
+    display: flex;
+    flex-direction: column;
+    min-width: 200px;
+    border: 1px solid var(--nx-border);
+    border-radius: var(--nx-radius-md);
+    background: var(--nx-surface-elevated);
+  }
+
+  .mobile-nav-menu > button {
+    justify-content: flex-start;
+    gap: var(--nx-space-2);
+    min-height: 44px;
+    padding: 0 var(--nx-space-3);
+    color: var(--nx-text);
+    font-size: 13px;
+  }
+
+  .dock-area {
+    padding-bottom: calc(56px + env(safe-area-inset-bottom));
   }
 }
