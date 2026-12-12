@@ -1,0 +1,20 @@
+{
+  "thread": {
+    "id": "t3-thread-001",
+    "title": "T3 Code 引き継ぎテスト",
+    "cwd": "workspace/demo-repo"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "この設計を別のエージェントで続けたい",
+      "timestamp": "2026-04-10T04:00:00Z"
+    },
+    {
+      "role": "assistant",
+      "content": "層 1 正規化ログとして引き継げます。",
+      "reasoning": "native resume は非対応",
+      "timestamp": "2026-04-10T04:00:05Z"
+    }
+  ]
+}

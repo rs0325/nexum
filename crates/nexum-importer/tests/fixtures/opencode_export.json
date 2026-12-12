@@ -1,0 +1,32 @@
+{
+  "info": {
+    "id": "opencode-sess-001",
+    "directory": "workspace/demo-repo",
+    "title": "OpenCode リファクタ相談",
+    "time_created": 1775786400,
+    "time_updated": 1775786460
+  },
+  "messages": [
+    {
+      "info": { "role": "user", "time": { "created": 1775786401 } },
+      "parts": [
+        { "type": "text", "text": "エラー型を統一したい" }
+      ]
+    },
+    {
+      "info": { "role": "assistant", "time": { "created": 1775786405 } },
+      "parts": [
+        { "type": "reasoning", "text": "既存エラー列挙型を確認" },
+        { "type": "text", "text": "共通エラー列挙型へ集約します。" },
+        {
+          "type": "tool",
+          "tool": "grep",
+          "state": {
+            "input": { "pattern": "ErrorCode" },
+            "output": "3 matches found"
+          }
+        }
+      ]
+    }
+  ]
+}

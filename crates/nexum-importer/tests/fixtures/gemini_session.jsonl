@@ -1,0 +1,3 @@
+{"type":"meta","sessionId":"gemini-sess-jsonl-002","cwd":"workspace/demo-repo","title":"Gemini JSONL テスト"}
+{"role":"user","parts":[{"text":"キャッシュ設計を見直して"}],"timestamp":"2026-04-10T02:10:00Z"}
+{"role":"model","parts":[{"text":"TTL 付き LRU を提案します。"}],"thoughts":"要件を整理","timestamp":"2026-04-10T02:10:03Z"}

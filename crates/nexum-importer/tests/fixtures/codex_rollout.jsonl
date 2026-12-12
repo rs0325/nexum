@@ -1,0 +1,6 @@
+{"type":"session_meta","timestamp":"2026-04-10T01:00:00Z","payload":{"id":"codex-sess-001","cwd":"workspace/demo-repo"}}
+{"type":"response_item","timestamp":"2026-04-10T01:00:01Z","payload":{"role":"user","content":[{"type":"input_text","text":"README を日本語で整理して"}]}}
+{"type":"response_item","timestamp":"2026-04-10T01:00:02Z","payload":{"role":"assistant","reasoning":"構成を確認する","content":[{"type":"output_text","text":"まず構成を確認します。"}]}}
+{"type":"response_item","timestamp":"2026-04-10T01:00:03Z","payload":{"type":"function_call","name":"read_file","arguments":{"path":"README.md"}}}
+{"type":"response_item","timestamp":"2026-04-10T01:00:04Z","payload":{"type":"function_call_output","name":"read_file","output":"# Demo Repo"}}
+{"type":"event_msg","timestamp":"2026-04-10T01:00:05Z","payload":{"type":"agent_message","message":"README の整理案を作成しました。"}}

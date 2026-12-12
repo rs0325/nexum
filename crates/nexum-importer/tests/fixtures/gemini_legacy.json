@@ -1,0 +1,27 @@
+{
+  "sessionId": "gemini-sess-json-001",
+  "projectHash": "workspace/demo-repo",
+  "title": "Gemini 旧形式テスト",
+  "messages": [
+    {
+      "type": "user",
+      "content": "テスト構成を提案して",
+      "timestamp": "2026-04-10T02:00:00Z"
+    },
+    {
+      "type": "gemini",
+      "content": "統合テストを追加するのが良いです。",
+      "thoughts": [
+        { "description": "既存テストを確認する" }
+      ],
+      "toolCalls": [
+        {
+          "name": "list_dir",
+          "args": { "path": "tests" },
+          "result": "ok"
+        }
+      ],
+      "timestamp": "2026-04-10T02:00:02Z"
+    }
+  ]
+}
