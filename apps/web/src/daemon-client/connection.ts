@@ -289,8 +289,10 @@ export class DaemonConnection {
       const lastSeqId = Math.max(this.snapshot.lastSeqId, envelope.seq_id);
       if (envelope.event.type === "connected") {
         this.update({ status: "connected", lastSeqId, retryAttempt: 0, lastError: null });
-      } else {
+      } else if (envelope.event.type === "heartbeat") {
         this.update({ lastSeqId, uptimeMs: envelope.event.uptime_ms, lastHeartbeatAt: envelope.timestamp_ms });
+      } else {
+        this.update({ lastSeqId });
       }
     };
     socket.onclose = () => {

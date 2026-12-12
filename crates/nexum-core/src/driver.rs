@@ -1,0 +1,137 @@
+//! 共有契約 #2: `AgentDriver` / `LiveSession` トレイト契約。
+//!
+//! 外部ドライバー（ACP / Claude CLI / モック）と将来の内蔵ハーネスが共通実装する
+//! `Send + Sync` かつ `dyn` オブジェクト安全な最小非同期契約。
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+pub use nexum_contracts::{
+    AuthLayer, DriverAvailability, DriverCapabilities, DriverTurnInput, ErrorCode, ExecutionTarget,
+    NormalizedAgentEvent,
+};
+use tokio::sync::mpsc;
+
+/// オブジェクト安全な `Send` 非同期戻り値型。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// セッション開始仕様。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStartSpec {
+    pub session_id: String,
+    pub driver_id: String,
+    pub target: ExecutionTarget,
+    /// 再開時に引き継ぐ外部ネイティブセッション ID（ACP sessionId / Claude `--resume <id>`）。
+    pub resume_external_id: Option<String>,
+    /// フォーク再開フラグ（Claude `--fork-session` 等）。
+    pub fork_session: bool,
+    pub model_override: Option<String>,
+}
+
+/// ドライバー実行エラー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverError {
+    UnsupportedTarget(String),
+    Unavailable(String),
+    InvalidState(String),
+    ProcessFailed(String),
+    ProtocolError(String),
+    Cancelled,
+    Io(String),
+    Internal(String),
+}
+
+impl DriverError {
+    /// JSON-RPC の構造化エラーコードへ写像する。
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::UnsupportedTarget(_) => ErrorCode::UnsupportedTarget,
+            Self::Unavailable(_) => ErrorCode::DriverUnavailable,
+            Self::InvalidState(_) => ErrorCode::Conflict,
+            Self::ProcessFailed(_)
+            | Self::ProtocolError(_)
+            | Self::Cancelled
+            | Self::Io(_)
+            | Self::Internal(_) => ErrorCode::InternalError,
+        }
+    }
+}
+
+impl fmt::Display for DriverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedTarget(msg) => write!(f, "unsupported execution target: {msg}"),
+            Self::Unavailable(msg) => write!(f, "driver unavailable: {msg}"),
+            Self::InvalidState(msg) => write!(f, "invalid driver state: {msg}"),
+            Self::ProcessFailed(msg) => write!(f, "driver process failed: {msg}"),
+            Self::ProtocolError(msg) => write!(f, "driver protocol error: {msg}"),
+            Self::Cancelled => write!(f, "driver operation cancelled"),
+            Self::Io(msg) => write!(f, "driver I/O error: {msg}"),
+            Self::Internal(msg) => write!(f, "driver internal error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for DriverError {}
+
+/// 起動済みライブセッション操作契約。
+pub trait LiveSession: Send + Sync {
+    /// 外部エージェントが採番した再開用セッション ID を返す（未確定時は `None`）。
+    fn external_session_id(&self) -> Option<String>;
+
+    /// 新規ターン入力を送信する。以降の出力は `start_session` 時の `event_tx` へ非同期送出される。
+    fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>>;
+
+    /// 現在実行中のターンを中断する（プロセスまたはプロトコルキャンセル）。
+    fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// セッションと背後プロセスをグレースフル終了する。
+    fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>>;
+}
+
+/// 外部エージェント・内蔵ハーネス共通ドライバー契約。
+pub trait AgentDriver: Send + Sync {
+    fn driver_id(&self) -> &str;
+    fn display_name(&self) -> &str;
+    fn capabilities(&self) -> DriverCapabilities;
+
+    /// 課金通信を一切行わず、CLI 実行ファイルの解決可否のみを検査する。
+    fn check_availability(&self) -> BoxFuture<'_, DriverAvailability>;
+
+    /// ライブセッションを開始し、正規化イベント送出先チャネルへ接続する。
+    fn start_session<'a>(
+        &'a self,
+        spec: SessionStartSpec,
+        event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> BoxFuture<'a, Result<Arc<dyn LiveSession>, DriverError>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn トレイトがオブジェクト安全かつsend_syncを満たす() {
+        fn assert_object_safe<T: ?Sized + Send + Sync>() {}
+        assert_object_safe::<dyn AgentDriver>();
+        assert_object_safe::<dyn LiveSession>();
+    }
+
+    #[test]
+    fn ドライバーエラーが適切なrpcエラーコードへ写像される() {
+        assert_eq!(
+            DriverError::UnsupportedTarget("ssh".to_owned()).error_code(),
+            ErrorCode::UnsupportedTarget
+        );
+        assert_eq!(
+            DriverError::Unavailable("missing cli".to_owned()).error_code(),
+            ErrorCode::DriverUnavailable
+        );
+        assert_eq!(
+            DriverError::InvalidState("busy".to_owned()).error_code(),
+            ErrorCode::Conflict
+        );
+    }
+}

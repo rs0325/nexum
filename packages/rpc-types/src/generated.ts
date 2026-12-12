@@ -9,7 +9,7 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error";
+export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target";
 
 export type JsonRpcRequest = { jsonrpc: string, id: JsonValue, method: string, params?: JsonValue, };
 
@@ -25,7 +25,107 @@ export type SystemInfoResult = { app_name: string, daemon_name: string, version:
 
 export type SystemShutdownResult = { shutting_down: boolean, };
 
-export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, };
+export type LeaseToken = { lease_id: string, lease_epoch: number, };
+
+export type ExecutionTarget = { "kind": "local", working_dir: string, } | { "kind": "ssh_lease", target_id: string, os_user: string, working_dir: string, lease: LeaseToken, };
+
+export type AuthLayer = "plan_cli" | "api_key_or_iam" | "mock";
+
+export type DriverCapabilities = { supports_streaming: boolean, supports_native_resume: boolean, supports_fork_session: boolean, supports_cancel: boolean, supports_remote_target: boolean, auth_layer: AuthLayer, };
+
+export type DriverAvailability = { available: boolean, resolved_command?: string, reason?: string, };
+
+export type DriverDescriptor = { driver_id: string, display_name: string, capabilities: DriverCapabilities, availability: DriverAvailability, };
+
+export type DriverListResult = { drivers: Array<DriverDescriptor>, };
+
+export type WorkspaceRecord = { workspace_id: string, name: string, root_path: string, is_git_repo: boolean, dock_layout_json?: string, created_at_ms: number, updated_at_ms: number, };
+
+export type WorkspaceListResult = { workspaces: Array<WorkspaceRecord>, };
+
+export type WorkspaceCreateParams = { name?: string, root_path: string, };
+
+export type WorkspaceDeleteParams = { workspace_id: string, };
+
+export type WorkspaceDeleteResult = { deleted: boolean, };
+
+export type WorkspaceUpdateLayoutParams = { workspace_id: string, dock_layout_json: string, };
+
+export type WorkspaceUpdateLayoutResult = { updated: boolean, };
+
+export type WorktreeInfo = { path: string, branch?: string, head_commit?: string, is_main: boolean, is_bare: boolean, is_detached: boolean, };
+
+export type WorktreeListParams = { workspace_id: string, };
+
+export type WorktreeListResult = { worktrees: Array<WorktreeInfo>, };
+
+export type WorktreeCreateParams = { workspace_id: string, branch: string, base_ref?: string, create_branch: boolean, };
+
+export type WorktreeRemoveParams = { workspace_id: string, worktree_path: string, force: boolean, };
+
+export type WorktreeRemoveResult = { removed: boolean, };
+
+export type SessionStatus = "idle" | "running" | "error" | "stopped";
+
+export type TurnStopReason = "completed" | "cancelled" | "error";
+
+export type DriverTurnInput = { turn_id: string, prompt: string, };
+
+export type SessionSummary = { session_id: string, workspace_id: string, driver_id: string, external_session_id?: string, parent_session_id?: string, title: string, status: SessionStatus, target: ExecutionTarget, worktree_path?: string, model_override?: string, last_error?: string, created_at_ms: number, updated_at_ms: number, };
+
+export type SessionListParams = { workspace_id?: string, };
+
+export type SessionListResult = { sessions: Array<SessionSummary>, };
+
+export type SessionCreateParams = { workspace_id: string, driver_id: string, title?: string, working_dir?: string, worktree_path?: string, resume_external_id?: string, fork_session?: boolean, model_override?: string, };
+
+export type SessionSendTurnParams = { session_id: string, prompt: string, };
+
+export type SessionSendTurnResult = { turn_id: string, accepted_seq_id: number, };
+
+export type SessionCancelTurnParams = { session_id: string, };
+
+export type SessionCancelTurnResult = { cancelled: boolean, };
+
+export type SessionStopParams = { session_id: string, };
+
+export type SessionStopResult = { stopped: boolean, };
+
+export type NormalizedAgentEvent = { "kind": "external_session_bound", external_session_id: string, } | { "kind": "user_message", turn_id: string, content: string, } | { "kind": "turn_started", turn_id: string, } | { "kind": "text_delta", turn_id: string, delta: string, } | { "kind": "thought_delta", turn_id: string, delta: string, } | { "kind": "tool_call_requested", turn_id: string, call_id: string, tool_name: string, arguments_json: string, } | { "kind": "tool_call_output_delta", turn_id: string, call_id: string, delta: string, } | { "kind": "tool_call_completed", turn_id: string, call_id: string, is_error: boolean, summary?: string, } | { "kind": "attention_required", turn_id: string, attention_id: string, reason: string, } | { "kind": "lease_required", turn_id: string, target_id: string, os_user: string, scope: string, } | { "kind": "context_compacted", summary: string, } | { "kind": "subagent_linked", child_session_id: string, role?: string, } | { "kind": "usage_reported", turn_id?: string, input_tokens: number, output_tokens: number, } | { "kind": "turn_finished", turn_id: string, stop_reason: TurnStopReason, } | { "kind": "session_error", code: string, message: string, };
+
+export type PersistedSessionEvent = { seq_id: number, session_id: string, turn_id?: string, event: NormalizedAgentEvent, created_at_ms: number, };
+
+export type SessionEventsParams = { session_id: string, after_seq_id?: number, limit?: number, };
+
+export type SessionEventsResult = { events: Array<PersistedSessionEvent>, has_more: boolean, };
+
+export type SessionSearchParams = { workspace_id?: string, query: string, limit?: number, };
+
+export type SessionSearchHit = { session_id: string, workspace_id: string, session_title: string, turn_id: string, role: string, snippet: string, seq_id: number, created_at_ms: number, };
+
+export type SessionSearchResult = { hits: Array<SessionSearchHit>, };
+
+export type PtyInfo = { pty_id: string, workspace_id: string, cwd: string, shell: string, cols: number, rows: number, alive: boolean, created_at_ms: number, };
+
+export type PtyCreateParams = { workspace_id: string, cwd?: string, cols: number, rows: number, shell?: string, };
+
+export type PtyListParams = { workspace_id?: string, };
+
+export type PtyListResult = { ptys: Array<PtyInfo>, };
+
+export type PtyResizeParams = { pty_id: string, cols: number, rows: number, };
+
+export type PtyResizeResult = { resized: boolean, };
+
+export type PtyKillParams = { pty_id: string, };
+
+export type PtyKillResult = { killed: boolean, };
+
+export type PtyWsClientControl = { "type": "resize", cols: number, rows: number, };
+
+export type PtyWsServerControl = { "type": "exited", exit_code?: number, };
+
+export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, };
 
 export type WsServerEnvelope = { seq_id: number, timestamp_ms: number, event: DaemonEvent, };
 
