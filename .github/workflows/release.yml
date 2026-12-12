@@ -1,0 +1,316 @@
+name: Release
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - "v*.*"
+    tags-ignore:
+      - "v*.*.*"
+      - "v*-*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "リハーサル専用（workflow_dispatch では false を指定しても GitHub Release 公開は行わず、v*.* タグ push 時のみ公開します）"
+        type: boolean
+        default: true
+
+jobs:
+  preflight:
+    name: Preflight Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Verify SimVer (tag push)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/check-simver.mjs --expect-tag "$GITHUB_REF_NAME"
+
+      - name: Verify SimVer (workflow_dispatch)
+        if: github.event_name != 'push'
+        run: |
+          echo "workflow_dispatch はリハーサル専用です（dry_run=${{ inputs.dry_run }}）。GitHub Release 公開は v*.* タグ push 時のみ実行されます。"
+          node scripts/check-simver.mjs
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check cargo-deny (advisories, bans, licenses, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: ""
+
+      - name: Install Web dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify THIRD_PARTY_NOTICES.html
+        run: node scripts/generate-third-party-notices.mjs --check
+
+      - name: Test Web
+        run: pnpm --dir apps/web test
+
+      - name: Build Web
+        run: pnpm --dir apps/web build
+
+      - name: Check Web bundle size
+        run: node apps/web/scripts/check-bundle-size.mjs
+
+      - name: Test release packager
+        run: node --test scripts/package-release.test.mjs
+
+  build-release:
+    name: Build (${{ matrix.slug }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundle_type: deb
+          - slug: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundle_type: nsis
+          - slug: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            bundle_type: app
+          - slug: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            bundle_type: app
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Tauri Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            pkg-config \
+            patchelf \
+            build-essential \
+            curl \
+            wget \
+            file
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Web dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Web frontend
+        run: pnpm --dir apps/web build
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.slug }}
+
+      - name: Build release binaries
+        run: >-
+          cargo build --release
+          --target ${{ matrix.target }}
+          -p nexumd --bins
+          -p nexum-desktop --bins
+
+      - name: Stage nexumd sidecar binary for Tauri externalBin
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          SRC="target/${{ matrix.target }}/release/nexumd${EXT}"
+          DST="crates/nexum-desktop/binaries/nexumd-${{ matrix.target }}${EXT}"
+          mkdir -p crates/nexum-desktop/binaries
+          cp "${SRC}" "${DST}"
+          if [ "${RUNNER_OS}" != "Windows" ]; then
+            chmod +x "${DST}"
+          fi
+
+      - name: Generate Tauri brand override config
+        run: >-
+          node scripts/resolve-tauri-brand-config.mjs
+          --external-bin binaries/nexumd
+          --out target/tauri-brand-override.json
+
+      - name: Build Tauri bundle
+        working-directory: crates/nexum-desktop
+        run: >-
+          npx --yes @tauri-apps/cli@2.13.1 build
+          --target ${{ matrix.target }}
+          --bundles ${{ matrix.bundle_type }}
+          --config ../../target/tauri-brand-override.json
+
+      - name: Package macOS .dmg with bundled daemon
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="target/${{ matrix.target }}/release/bundle"
+          APP_PATH="$(find "${BUNDLE_DIR}/macos" -maxdepth 1 -name '*.app' -print -quit)"
+          if [ -z "${APP_PATH}" ]; then
+            echo "macOS .app バンドルが見つかりません" >&2
+            exit 1
+          fi
+          if [ ! -x "${APP_PATH}/Contents/MacOS/nexumd" ]; then
+            echo "macOS .app 内に externalBin の nexumd が配置されていません: ${APP_PATH}/Contents/MacOS/nexumd" >&2
+            exit 1
+          fi
+          if [ -f "target/${{ matrix.target }}/release/nexum" ]; then
+            cp "target/${{ matrix.target }}/release/nexum" "${APP_PATH}/Contents/MacOS/nexum"
+            chmod +x "${APP_PATH}/Contents/MacOS/nexum"
+          fi
+          PRODUCT_NAME="$(node -e 'const c = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(c.productName);' target/tauri-brand-override.json)"
+          if [ -z "${PRODUCT_NAME}" ]; then
+            echo "target/tauri-brand-override.json から productName を取得できません" >&2
+            exit 1
+          fi
+          DMG_STAGE="$(mktemp -d)"
+          trap 'rm -rf "${DMG_STAGE}"' EXIT
+          cp -R "${APP_PATH}" "${DMG_STAGE}/"
+          cp LICENSE "${DMG_STAGE}/LICENSE"
+          cp THIRD_PARTY_NOTICES.html "${DMG_STAGE}/THIRD_PARTY_NOTICES.html"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          mkdir -p "${BUNDLE_DIR}/dmg"
+          DMG_OUT="${BUNDLE_DIR}/dmg/${PRODUCT_NAME}.dmg"
+          for attempt in 1 2 3; do
+            if hdiutil create \
+              -volname "${PRODUCT_NAME}" \
+              -srcfolder "${DMG_STAGE}" \
+              -ov \
+              -format UDZO \
+              "${DMG_OUT}"; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "hdiutil create が 3 回連続で失敗しました" >&2
+              exit 1
+            fi
+            echo "hdiutil create 失敗 (attempt ${attempt}/3)。5 秒後にリトライします..." >&2
+            sleep 5
+          done
+
+      - name: Package and audit release archives
+        run: >-
+          node scripts/package-release.mjs
+          --target ${{ matrix.target }}
+          --out-dir dist-release
+          --bin-dir target/${{ matrix.target }}/release
+          --bundle-dir target/${{ matrix.target }}/release/bundle
+          --require-installer
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.slug }}
+          path: dist-release/*
+          if-no-files-found: error
+
+  checksums:
+    name: Generate & Verify Checksums
+    needs: [preflight, build-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and bundle THIRD_PARTY_NOTICES.html
+        run: >-
+          node scripts/package-release.mjs
+          --checksums-only
+          --dir dist-release
+          --notices-src THIRD_PARTY_NOTICES.html
+
+      - name: Verify SHA256SUMS.txt
+        working-directory: dist-release
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Upload combined release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-all
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: checksums
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download combined release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-all
+          path: dist-release
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist-release/* --repo "$GH_REPO" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist-release/* \
+              --repo "$GH_REPO" \
+              --title "Nexum $GITHUB_REF_NAME" \
+              --generate-notes
+          fi

@@ -19,6 +19,7 @@ export const LAZY_LIBRARIES = [
   { name: "remote-auth-gate", fileName: /RemoteAuthGate/i, signature: "data-remote-auth-gate-root" },
   { name: "remote-settings", fileName: /RemoteSettingsModal/i, signature: "data-remote-settings-root" },
   { name: "session-import", fileName: /SessionImportModal/i, signature: "data-session-import-root" },
+  { name: "about-notices", fileName: /AboutNoticesModal/i, signature: "data-about-notices-root" },
   { name: "remote-auth", fileName: /remote-auth/i, signature: "webauthn/register/start" },
 ];
 

@@ -199,3 +199,56 @@ test("単一引用符内の不正クォートや未閉鎖文字列を拒否す�
     }
   }
 });
+
+test("--external-bin 指定時のみ bundle.externalBin を出力し、未指定時は後方互換出力を維持する", () => {
+  const dir = createForkFixture();
+  try {
+    // 未指定時は bundle キーを含まない。
+    const plainRes = runResolver(["--root", dir]);
+    assert.equal(plainRes.status, 0, `stderr: ${plainRes.stderr}`);
+    const plainParsed = JSON.parse(plainRes.stdout);
+    assert.equal("bundle" in plainParsed, false);
+
+    // 単一 --external-bin + --out 指定時
+    const outFile = path.join(dir, "out", "override.json");
+    const singleRes = runResolver([
+      "--root",
+      dir,
+      "--external-bin",
+      "binaries/nexumd",
+      "--out",
+      outFile,
+    ]);
+    assert.equal(singleRes.status, 0, `stderr: ${singleRes.stderr}`);
+    const singleParsed = JSON.parse(readFileSync(outFile, "utf8"));
+    assert.deepEqual(singleParsed, {
+      productName: "AcmeForge",
+      version: "1.0.0",
+      identifier: "com.example.acmeforge",
+      bundle: {
+        externalBin: ["binaries/nexumd"],
+      },
+    });
+
+    // 複数 --external-bin 指定時
+    const multiRes = runResolver([
+      "--root",
+      dir,
+      "--external-bin=binaries/nexumd",
+      "--external-bin",
+      "binaries/nexum",
+    ]);
+    assert.equal(multiRes.status, 0, `stderr: ${multiRes.stderr}`);
+    const multiParsed = JSON.parse(multiRes.stdout);
+    assert.deepEqual(multiParsed.bundle, {
+      externalBin: ["binaries/nexumd", "binaries/nexum"],
+    });
+
+    // 値欠落時は非ゼロ終了する。
+    const missingVal = runResolver(["--root", dir, "--external-bin"]);
+    assert.notEqual(missingVal.status, 0);
+    assert.match(missingVal.stderr, /--external-bin/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

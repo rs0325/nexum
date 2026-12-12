@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Lightweight desktop shell for local and remote AI agent orchestration"
+authors = ["Nexum Contributors"]
 
 [build-dependencies]
 tauri-build = "2"
