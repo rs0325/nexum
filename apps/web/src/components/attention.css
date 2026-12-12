@@ -1,0 +1,36 @@
+.attention-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--nx-space-1);
+}
+
+.attention-button {
+  padding: 0 var(--nx-space-2);
+  font-size: 12px;
+}
+
+.attention-button[data-decision="approve"] {
+  border-color: color-mix(in srgb, var(--nx-status-done) 55%, transparent);
+  background: color-mix(in srgb, var(--nx-status-done) 16%, transparent);
+}
+
+.attention-button[data-decision="deny"] {
+  border-color: color-mix(in srgb, var(--nx-status-error) 55%, transparent);
+  background: color-mix(in srgb, var(--nx-status-error) 14%, transparent);
+}
+
+.attention-button kbd {
+  padding: 0 4px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-sm);
+  color: var(--nx-text-muted);
+  font-family: var(--nx-font-mono);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.ghost-text {
+  border-color: transparent;
+  background: transparent;
+  color: var(--nx-text-muted);
+}

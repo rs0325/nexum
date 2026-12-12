@@ -1,21 +1,31 @@
 import type { WorkspaceRecord } from "@nexum/rpc-types";
 import { act, cleanup, render, screen } from "@testing-library/react";
-import { useEffect } from "react";
+import { useEffect, useState, type ComponentType } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
+import { registerDockPanelExtension, unregisterDockPanelExtension } from "../extensions";
+import "../i18n";
 import type { DockOpenRequest } from "./dockTypes";
 import WorkspaceDockView from "./WorkspaceDockView";
+
+interface PanelOptions {
+  id: string;
+  component: string;
+  params: Record<string, unknown>;
+}
 
 class FakeDockApi {
   static latest: FakeDockApi;
   panels = new Map<string, { api: { setActive: () => void } }>();
   layoutListeners = new Set<() => void>();
+  onAdd: (options: PanelOptions) => void = () => {};
   fromJSON = vi.fn((_layout: unknown) => {});
   clear = vi.fn();
   toJSON = vi.fn((): unknown => ({ grid: "ok" }));
-  addPanel = vi.fn((options: { id: string }) => {
+  addPanel = vi.fn((options: PanelOptions) => {
     this.panels.set(options.id, { api: { setActive: vi.fn() } });
+    this.onAdd(options);
   });
 
   constructor() {
@@ -38,9 +48,31 @@ class FakeDockApi {
 
 vi.mock("dockview-react", () => ({
   themeDark: {},
-  DockviewReact: ({ onReady }: { onReady: (event: { api: FakeDockApi }) => void }) => {
-    useEffect(() => onReady({ api: new FakeDockApi() }), []);
-    return <div data-testid="dockview" />;
+  DockviewReact: ({
+    onReady,
+    components,
+  }: {
+    onReady: (event: { api: FakeDockApi }) => void;
+    components: Record<string, ComponentType<{ params: Record<string, unknown> }>>;
+  }) => {
+    const [added, setAdded] = useState<PanelOptions[]>([]);
+    useEffect(() => {
+      const api = new FakeDockApi();
+      api.onAdd = (options) => setAdded((current) => [...current, options]);
+      onReady({ api });
+    }, []);
+    return (
+      <div data-testid="dockview">
+        {added.map((options) => {
+          const Component = components[options.component];
+          return (
+            <div key={options.id} data-testid={`panel-${options.id}`}>
+              <Component params={options.params} />
+            </div>
+          );
+        })}
+      </div>
+    );
   },
 }));
 
@@ -67,6 +99,8 @@ async function setup(layout?: string) {
         return { sessions: [] };
       case "pty.list":
         return { ptys: [] };
+      case "attention.list":
+        return { items: [] };
       default:
         return {};
     }
@@ -93,6 +127,7 @@ describe("WorkspaceDockView", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    unregisterDockPanelExtension("notes");
   });
 
   it("破損したレイアウト JSON は空レイアウトで開き、復元失敗を通知する", async () => {
@@ -141,5 +176,24 @@ describe("WorkspaceDockView", () => {
     vi.advanceTimersByTime(500);
     expect(calls.filter((c) => c.method === "workspace.update_layout")).toHaveLength(1);
     expect(store.getState().workspaces.w1.dock_layout_json).toBe('{"grid":"ok"}');
+  });
+
+  it("フォーク境界 #4 に登録した拡張パネルをワークスペース ID と引数付きで描画し、未登録なら案内を表示する", async () => {
+    registerDockPanelExtension({
+      panelTypeId: "notes",
+      title: "Notes",
+      component: ({ workspaceId, instanceId, params }) => <span>{`notes:${workspaceId}:${instanceId}:${params.topic}`}</span>,
+    });
+    const { renderDock } = await setup();
+    const view = renderDock({
+      workspaceId: "w1",
+      ref: { kind: "extension", panelTypeId: "notes", instanceId: "i1", params: { topic: "t" } },
+      nonce: 1,
+    });
+    expect(FakeDockApi.latest.addPanel).toHaveBeenCalledWith(expect.objectContaining({ title: "Notes" }));
+    expect(screen.getByText("notes:w1:i1:t")).toBeTruthy();
+
+    act(() => view.request({ workspaceId: "w1", ref: { kind: "extension", panelTypeId: "missing", instanceId: "i2" }, nonce: 2 }));
+    expect(screen.getByTestId("panel-extension:missing:i2").textContent).toBe("拡張パネル missing が登録されていません。");
   });
 });

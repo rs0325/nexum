@@ -329,6 +329,10 @@ textarea:focus-visible {
   --tone: var(--nx-status-running);
 }
 
+[data-tone="done"] {
+  --tone: var(--nx-status-done);
+}
+
 [data-tone="attention"] {
   --tone: var(--nx-status-attention);
 }
@@ -417,6 +421,37 @@ textarea:focus-visible {
 
 .dock-area > .notice {
   margin: var(--nx-space-2);
+}
+
+.workbench-layer {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.workbench-layer[hidden] {
+  display: none;
+}
+
+.view-switcher button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nx-space-1);
+}
+
+.count-badge {
+  flex: none;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: var(--nx-radius-full);
+  background: var(--nx-status-attention);
+  color: var(--nx-text-inverse);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
 }
 
 .sidebar {
@@ -537,10 +572,6 @@ textarea:focus-visible {
   border: 0;
   background: transparent;
   text-align: left;
-}
-
-.side-item-main.static {
-  cursor: default;
 }
 
 .side-item-title {

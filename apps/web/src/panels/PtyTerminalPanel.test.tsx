@@ -3,6 +3,7 @@ import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { ConnectionSnapshot, DaemonConnection, RpcCaller } from "../daemon-client";
+import "../i18n";
 import PtyTerminalPanel from "./PtyTerminalPanel";
 
 const mocks = vi.hoisted(() => ({
@@ -67,6 +68,7 @@ async function renderPanel() {
       "workspace.list": { workspaces: [] },
       "driver.list": { drivers: [] },
       "session.list": { sessions: [] },
+      "attention.list": { items: [] },
       "pty.list": {
         ptys: [{ pty_id: "p1", workspace_id: "w1", cwd: "/w", shell: "bash", cols: 80, rows: 24, alive: true, created_at_ms: 1 }],
       },

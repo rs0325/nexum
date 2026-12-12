@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, type FormEvent, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
 import { sessionTone } from "../components/sessionTone";
@@ -68,7 +68,7 @@ function Turn({ turn }: { turn: TurnView }) {
           })}
           {turn.attention.map((item) => (
             <p key={item.attentionId} className="inline-notice" data-tone="attention">
-              {t("agent.attention", { reason: item.reason })}
+              {t("agent.attention", { reason: item.title ?? item.reason })}
             </p>
           ))}
           {turn.leases.map((lease, index) => (
@@ -122,7 +122,8 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
   const timeline = useCoreState((s) => s.sessionTurns[sessionId]);
   const loadError = useCoreState((s) => s.sessionLoadErrors[sessionId]);
   const hydrated = useCoreState((s) => s.hydrated);
-  const [prompt, setPrompt] = useState("");
+  const prompt = useCoreState((s) => s.sessionDrafts[sessionId] ?? "");
+  const setPrompt = (draft: string) => store.setSessionDraft(sessionId, draft);
   const action = useAction();
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);

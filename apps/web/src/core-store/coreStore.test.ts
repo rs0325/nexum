@@ -1,4 +1,6 @@
 import type {
+  AttentionItem,
+  CanvasGetGraphResult,
   DaemonEvent,
   NormalizedAgentEvent,
   PersistedSessionEvent,
@@ -9,7 +11,7 @@ import type {
 } from "@nexum/rpc-types";
 import { describe, expect, it, vi } from "vitest";
 import type { RpcCaller, RpcMethod } from "../daemon-client";
-import { CoreStore } from "./coreStore";
+import { CoreStore, selectPendingAttentionCount, selectSortedAttentionItems } from "./coreStore";
 import { totalUsage } from "./timeline";
 
 const workspace: WorkspaceRecord = {
@@ -40,6 +42,7 @@ function fakeRpc(overrides: Handlers = {}) {
     "driver.list": () => ({ drivers: [] }),
     "session.list": () => ({ sessions: [session] }),
     "pty.list": () => ({ ptys: [] }),
+    "attention.list": () => ({ items: [] }),
     "worktree.list": () => ({ worktrees: [] }),
     "session.events": () => ({ events: [], has_more: false }),
     ...overrides,
@@ -92,7 +95,7 @@ describe("CoreStore", () => {
     const { store, calls } = await liveStore(4);
     const state = store.getState();
     expect(calls.map((c) => c.method)).toEqual(
-      expect.arrayContaining(["workspace.list", "driver.list", "session.list", "pty.list", "worktree.list"]),
+      expect.arrayContaining(["workspace.list", "driver.list", "session.list", "pty.list", "attention.list", "worktree.list"]),
     );
     expect(state).toMatchObject({
       hydrated: true,
@@ -510,5 +513,179 @@ describe("CoreStore", () => {
     await flush();
     expect(calls.filter((c) => c.method === "session.events").length).toBe(before);
     expect(store.getState().sessionTurns).toEqual({});
+  });
+});
+
+function attention(id: string, overrides: Partial<AttentionItem> = {}): AttentionItem {
+  return {
+    attention_id: id,
+    workspace_id: "w1",
+    session_id: "s1",
+    kind: "tool_approval",
+    status: "pending",
+    title: id,
+    options: [],
+    blocked_downstream_count: 0,
+    created_at_ms: 10,
+    ...overrides,
+  };
+}
+
+const graph: CanvasGetGraphResult = {
+  workspace_id: "w1",
+  nodes: [
+    {
+      node_id: "n1",
+      node_type: "session",
+      session_id: "s1",
+      title: "Session 1",
+      tone: "running",
+      session_status: "running",
+      pending_attention_count: 0,
+    },
+  ],
+  edges: [],
+  layout: { workspace_id: "w1", positions: { n1: { x: 1, y: 2 } }, updated_at_ms: 1 },
+};
+
+describe("CoreStore: 要対応・Canvas・下書き", () => {
+  it("ハイドレーションで attention.list を取得し、Created / Updated を seq_id で冪等に適用する", async () => {
+    const { store } = await liveStore(0, { "attention.list": () => ({ items: [attention("a0")] }) });
+    expect(Object.keys(store.getState().attentionItems)).toEqual(["a0"]);
+
+    store.onEnvelope(envelope(1, { type: "attention_created", item: attention("a1") }));
+    store.onEnvelope(envelope(2, { type: "attention_updated", item: attention("a1", { status: "resolved" }) }));
+    // 重複・古い seq_id の封筒で状態が巻き戻らない
+    store.onEnvelope(envelope(1, { type: "attention_created", item: attention("a1") }));
+    expect(store.getState().attentionItems.a1.status).toBe("resolved");
+    expect(selectPendingAttentionCount(store.getState())).toBe(1);
+    expect(store.getState().highestSeenSeqId).toBe(2);
+  });
+
+  it("Pending 優先 → blocked_downstream_count 降順 → created_at_ms 昇順 → attention_id 昇順で並べ、同じ状態には同一参照を返す", async () => {
+    const { store } = await liveStore();
+    const items = [
+      attention("done", { status: "resolved", blocked_downstream_count: 9 }),
+      attention("b-late", { created_at_ms: 20 }),
+      attention("b-early", { created_at_ms: 5 }),
+      attention("c", { created_at_ms: 5 }),
+      attention("top", { blocked_downstream_count: 3, created_at_ms: 99 }),
+    ];
+    items.forEach((item, index) => store.onEnvelope(envelope(index + 1, { type: "attention_created", item })));
+    const state = store.getState();
+    expect(selectSortedAttentionItems(state).map((item) => item.attention_id)).toEqual([
+      "top",
+      "b-early",
+      "c",
+      "b-late",
+      "done",
+    ]);
+    expect(selectSortedAttentionItems(state)).toBe(selectSortedAttentionItems(store.getState()));
+  });
+
+  it("resolveAttention / dismissAttention は結果の項目で更新する", async () => {
+    const { store, calls } = await liveStore(0, {
+      "attention.list": () => ({ items: [attention("a1"), attention("a2")] }),
+      "attention.resolve": () => ({ item: attention("a1", { status: "resolved" }) }),
+      "attention.dismiss": () => ({ item: attention("a2", { status: "dismissed" }) }),
+    });
+    await store.resolveAttention("a1", { kind: "approve" });
+    await store.dismissAttention("a2");
+    expect(calls.find((c) => c.method === "attention.resolve")?.params).toEqual({
+      attention_id: "a1",
+      decision: { kind: "approve" },
+    });
+    expect(calls.find((c) => c.method === "attention.dismiss")?.params).toEqual({ attention_id: "a2" });
+    expect(selectPendingAttentionCount(store.getState())).toBe(0);
+  });
+
+  it("CanvasLayoutUpdated を取得済みグラフへ反映し、saveCanvasLayout は非有限値を除いて送る", async () => {
+    const { store, calls } = await liveStore(0, {
+      "canvas.get_graph": () => graph,
+      "canvas.save_layout": (params) => ({
+        layout: { ...(params as { positions: object }), workspace_id: "w1", updated_at_ms: 9 },
+      }),
+    });
+    // 未取得のワークスペースのレイアウト更新は無視する
+    store.onEnvelope(envelope(1, { type: "canvas_layout_updated", layout: { ...graph.layout!, workspace_id: "w9" } }));
+    expect(store.getState().canvasGraphs).toEqual({});
+
+    await store.loadCanvasGraph("w1");
+    store.onEnvelope(
+      envelope(2, {
+        type: "canvas_layout_updated",
+        layout: { workspace_id: "w1", positions: { n1: { x: 5, y: 6 } }, updated_at_ms: 2 },
+      }),
+    );
+    expect(store.getState().canvasGraphs.w1.layout?.positions.n1).toEqual({ x: 5, y: 6 });
+
+    await store.saveCanvasLayout("w1", { n1: { x: 7, y: 8 }, bad: { x: Number.NaN, y: 0 } }, { x: 0, y: 0, zoom: 0 });
+    expect(calls.find((c) => c.method === "canvas.save_layout")?.params).toEqual({
+      workspace_id: "w1",
+      positions: { n1: { x: 7, y: 8 } },
+    });
+    expect(store.getState().canvasGraphs.w1.layout).toMatchObject({ positions: { n1: { x: 7, y: 8 } }, updated_at_ms: 9 });
+
+    store.onEnvelope(envelope(3, { type: "workspace_deleted", workspace_id: "w1" }));
+    await store.saveCanvasLayout("w1", { n1: { x: 1, y: 1 } });
+    expect(calls.filter((c) => c.method === "canvas.save_layout")).toHaveLength(1);
+  });
+
+  it("saveCanvasLayout は先行保存の遅延応答で後続保存の結果を上書きしない", async () => {
+    const resolvers: (() => void)[] = [];
+    const { store } = await liveStore(0, {
+      "canvas.get_graph": () => graph,
+      "canvas.save_layout": (params) =>
+        new Promise((resolve) =>
+          resolvers.push(() =>
+            resolve({ layout: { ...(params as { positions: object }), workspace_id: "w1", updated_at_ms: resolvers.length } }),
+          ),
+        ),
+    });
+    await store.loadCanvasGraph("w1");
+    const first = store.saveCanvasLayout("w1", { n1: { x: 1, y: 1 } });
+    const second = store.saveCanvasLayout("w1", { n1: { x: 2, y: 2 } });
+    await Promise.resolve();
+    resolvers[1]();
+    await second;
+    resolvers[0]();
+    await first;
+    expect(store.getState().canvasGraphs.w1.layout?.positions.n1).toEqual({ x: 2, y: 2 });
+  });
+
+  it("sessionDrafts をビュー切替後も保持し、空文字で取り除く", async () => {
+    const { store } = await liveStore();
+    store.setSessionDraft("s1", "draft text");
+    store.setActiveView("canvas");
+    store.setActiveView("dock");
+    expect(store.getState()).toMatchObject({ activeView: "dock", sessionDrafts: { s1: "draft text" } });
+    store.setSessionDraft("s1", "");
+    expect(store.getState().sessionDrafts).toEqual({});
+  });
+
+  it("WorkspaceDeleted で attentionItems / canvasGraphs / sessionDrafts を一括清掃し、遅れて届いた要対応を復活させない", async () => {
+    const other = { ...workspace, workspace_id: "w2", name: "other" };
+    const otherSession = { ...session, session_id: "s2", workspace_id: "w2" };
+    const { store } = await liveStore(0, {
+      "workspace.list": () => ({ workspaces: [workspace, other] }),
+      "session.list": () => ({ sessions: [session, otherSession] }),
+      "attention.list": () => ({
+        items: [attention("a1"), attention("a2", { workspace_id: "w2", session_id: "s2" })],
+      }),
+      "canvas.get_graph": (params) => ({ ...graph, workspace_id: (params as { workspace_id: string }).workspace_id }),
+    });
+    await store.loadCanvasGraph("w1");
+    await store.loadCanvasGraph("w2");
+    store.setSessionDraft("s1", "lost");
+    store.setSessionDraft("s2", "kept");
+
+    store.onEnvelope(envelope(1, { type: "workspace_deleted", workspace_id: "w1" }));
+    const state = store.getState();
+    expect(Object.keys(state.attentionItems)).toEqual(["a2"]);
+    expect(Object.keys(state.canvasGraphs)).toEqual(["w2"]);
+    expect(state.sessionDrafts).toEqual({ s2: "kept" });
+
+    store.onEnvelope(envelope(2, { type: "attention_updated", item: attention("a1") }));
+    expect(store.getState().attentionItems.a1).toBeUndefined();
   });
 });

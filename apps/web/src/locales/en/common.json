@@ -80,7 +80,8 @@
     "remove": "Remove {{name}}",
     "removeConfirm": "Remove worktree \"{{name}}\"?",
     "empty": "No worktrees.",
-    "notGit": "Not a Git repository."
+    "notGit": "Not a Git repository.",
+    "openDiff": "Open diff"
   },
   "sessions": {
     "title": "Sessions",
@@ -92,7 +93,8 @@
     "worktreeNone": "Workspace root",
     "sessionTitle": "Title",
     "titlePlaceholder": "Set automatically if empty",
-    "noDrivers": "No drivers available."
+    "noDrivers": "No drivers available.",
+    "pendingAttention": "{{count}} pending attention items"
   },
   "sessionStatus": {
     "idle": "Idle",
@@ -122,7 +124,8 @@
     "emptyBody": "Open a session or terminal from the sidebar to tab and split it here.",
     "noWorkspaceTitle": "Add a workspace",
     "noWorkspaceBody": "Register a repository path from the sidebar to open sessions and terminals.",
-    "layoutRestoreFailed": "The saved layout could not be restored, so an empty layout was opened."
+    "layoutRestoreFailed": "The saved layout could not be restored, so an empty layout was opened.",
+    "extensionMissing": "Extension panel {{id}} is not registered."
   },
   "agent": {
     "notFound": "This session does not exist.",
@@ -166,5 +169,84 @@
     "disconnected": "Disconnected",
     "restart": "Restart",
     "close": "Close"
+  },
+  "views": {
+    "label": "View",
+    "dock": "Dock",
+    "canvas": "Canvas",
+    "inbox": "Inbox",
+    "shortcut": "{{view}} (Alt+{{key}})",
+    "pendingCount": "{{count}} pending"
+  },
+  "diff": {
+    "title": "Diff: {{name}}",
+    "loading": "Loading diff…",
+    "mode": "Diff target",
+    "unstaged": "Unstaged",
+    "staged": "Staged",
+    "reload": "Reload",
+    "truncated": "The diff is large; showing the first {{limit}} (total {{total}}).",
+    "loadFailed": "Could not load the diff: {{message}}",
+    "empty": "No changes.",
+    "files": "Changed files",
+    "binary": "Binary"
+  },
+  "attention": {
+    "approve": "Approve",
+    "approveAlways": "Always approve",
+    "deny": "Deny",
+    "kind": {
+      "tool_approval": "Tool approval",
+      "clarification_question": "Question",
+      "lease_conflict": "Lease conflict",
+      "secret_input": "Secret input",
+      "stage_or_budget_gate": "Stage/budget gate"
+    },
+    "status": {
+      "pending": "Pending",
+      "resolved": "Resolved",
+      "dismissed": "Dismissed",
+      "expired": "Expired"
+    }
+  },
+  "inbox": {
+    "title": "Attention items",
+    "statusFilter": "Filter by status",
+    "filterPending": "Pending",
+    "filterAll": "All",
+    "workspaceFilter": "Filter by workspace",
+    "allWorkspaces": "All workspaces",
+    "empty": "Nothing needs your attention.",
+    "noSelection": "Select an item.",
+    "back": "Back to list",
+    "blocked": "Blocking {{count}} downstream",
+    "blockedShort": "Blocks {{count}}",
+    "dismiss": "Dismiss",
+    "secretLabel": "Secret (input is hidden)",
+    "secretSubmit": "Submit",
+    "textLabel": "Answer",
+    "textSubmit": "Send answer",
+    "elapsedJustNow": "just now",
+    "elapsedMinutes": "{{count}} min ago",
+    "elapsedHours": "{{count}} h ago",
+    "elapsedDays": "{{count}} d ago"
+  },
+  "canvas": {
+    "legend": "Status legend",
+    "reload": "Reload",
+    "loading": "Loading workflow…",
+    "loadFailed": "Could not load the workflow: {{message}}",
+    "emptyTitle": "No workflow yet",
+    "emptyBody": "Create a session to see parent/child links and stage dependencies here.",
+    "openSecretInInbox": "Enter in Inbox (masked)",
+    "replyInInbox": "Reply in Inbox",
+    "pendingCount": "{{count}} pending",
+    "tone": {
+      "running": "Running",
+      "attention": "Attention",
+      "lease_wait": "Lease wait",
+      "done": "Done",
+      "error": "Error"
+    }
   }
 }

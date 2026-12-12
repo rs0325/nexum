@@ -1,0 +1,221 @@
+import type { AttentionItem } from "@nexum/rpc-types";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import { CoreProvider, CoreStore } from "../core-store";
+import "../i18n";
+import type { DaemonConnection, RpcCaller } from "../daemon-client";
+import TriageInboxView from "./TriageInboxView";
+
+function attention(id: string, overrides: Partial<AttentionItem> = {}): AttentionItem {
+  return {
+    attention_id: id,
+    workspace_id: "w1",
+    session_id: "s1",
+    kind: "tool_approval",
+    status: "pending",
+    title: `item ${id}`,
+    options: [],
+    blocked_downstream_count: 0,
+    created_at_ms: Date.now(),
+    ...overrides,
+  };
+}
+
+const workspace = (id: string, name: string) => ({
+  workspace_id: id,
+  name,
+  root_path: `/${id}`,
+  is_git_repo: false,
+  created_at_ms: 1,
+  updated_at_ms: 1,
+});
+
+async function setup(
+  items: AttentionItem[],
+  {
+    workspaces = [workspace("w1", "repo")],
+    hold,
+    failIds = [],
+  }: { workspaces?: ReturnType<typeof workspace>[]; hold?: Promise<void>; failIds?: string[] } = {},
+) {
+  const resolved: { attention_id: string; decision: unknown }[] = [];
+  const rpc = (async (method: string, params?: unknown) => {
+    switch (method) {
+      case "workspace.list":
+        return { workspaces };
+      case "driver.list":
+        return { drivers: [] };
+      case "session.list":
+        return { sessions: [] };
+      case "pty.list":
+        return { ptys: [] };
+      case "attention.list":
+        return { items };
+      case "attention.resolve": {
+        const request = params as { attention_id: string; decision: unknown };
+        resolved.push(request);
+        await hold;
+        if (failIds.includes(request.attention_id)) throw new Error("denied");
+        const item = items.find((i) => i.attention_id === request.attention_id)!;
+        return { item: { ...item, status: "resolved" } };
+      }
+      default:
+        throw new Error(`unexpected rpc ${method}`);
+    }
+  }) as RpcCaller;
+  const store = new CoreStore(rpc);
+  store.onEnvelope({ seq_id: 1, timestamp_ms: 1, event: { type: "connected", server_version: "0.3", current_seq_id: 1 } });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  render(
+    <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
+      <TriageInboxView />
+    </CoreProvider>,
+  );
+  return { store, resolved };
+}
+
+const titles = () => screen.getAllByRole("button", { name: /^item / }).map((b) => b.querySelector(".inbox-item-title")!.textContent);
+const detail = () => screen.getByRole("article");
+
+async function press(key: string, target: Element | Window = window, init: KeyboardEventInit = {}) {
+  await act(async () => {
+    fireEvent.keyDown(target, { key, ...init });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+describe("TriageInboxView", () => {
+  afterEach(cleanup);
+
+  it("優先度順に並べ、解決後は次の最優先 Pending へ自動で移る", async () => {
+    const { resolved } = await setup([
+      attention("old", { created_at_ms: Date.now() - 3 * 60_000 }),
+      attention("blocker", { blocked_downstream_count: 4 }),
+      attention("done", { status: "resolved" }),
+    ]);
+    expect(titles()).toEqual(["item blocker", "item old"]);
+    expect(within(detail()).getByRole("heading").textContent).toBe("item blocker");
+    expect(screen.getByText("後続 4")).toBeTruthy();
+    expect(screen.getAllByText("3 分前").length).toBeGreaterThan(0);
+
+    await press("y");
+    expect(resolved).toEqual([{ attention_id: "blocker", decision: { kind: "approve" } }]);
+    expect(titles()).toEqual(["item old"]);
+    expect(within(detail()).getByRole("heading").textContent).toBe("item old");
+
+    fireEvent.click(screen.getByRole("button", { name: "すべて" }));
+    expect(titles()).toHaveLength(3);
+  });
+
+  it("y / a / n / 1-9 のワンキーで回答する", async () => {
+    const { resolved } = await setup([
+      attention("t1", { blocked_downstream_count: 3 }),
+      attention("t2", { blocked_downstream_count: 2 }),
+      attention("q", {
+        kind: "clarification_question",
+        blocked_downstream_count: 1,
+        options: [
+          { option_id: "o1", label: "First", tone: "neutral" },
+          { option_id: "o2", label: "Second", tone: "approve_once" },
+        ],
+      }),
+    ]);
+    await press("a");
+    await press("n");
+    await press("2");
+    expect(resolved).toEqual([
+      { attention_id: "t1", decision: { kind: "approve_always" } },
+      { attention_id: "t2", decision: { kind: "deny" } },
+      { attention_id: "q", decision: { kind: "select_option", option_id: "o2" } },
+    ]);
+  });
+
+  it("テキスト入力フォーカス中・IME 変換中・修飾キー併用時はワンキーを発火しない", async () => {
+    const { resolved } = await setup([
+      attention("q", { kind: "clarification_question", options: [{ option_id: "o1", label: "Yes", tone: "neutral" }] }),
+    ]);
+    const textarea = within(detail()).getByRole("textbox");
+    await press("1", textarea);
+    await press("1", window, { isComposing: true });
+    await press("1", window, { ctrlKey: true });
+    await press("1", window, { altKey: true });
+    expect(resolved).toEqual([]);
+
+    await press("1");
+    expect(resolved).toEqual([{ attention_id: "q", decision: { kind: "select_option", option_id: "o1" } }]);
+  });
+
+  it("キー長押しの自動リピートでは次の項目へ連続回答しない", async () => {
+    const { resolved } = await setup([attention("t1", { blocked_downstream_count: 1 }), attention("t2")]);
+    await press("y");
+    await press("y", window, { repeat: true });
+    await press("y", window, { repeat: true });
+    expect(resolved).toEqual([{ attention_id: "t1", decision: { kind: "approve" } }]);
+  });
+
+  it("自由記述の回答は送信中に入力欄と送信ボタンを無効化し、二重送信しない", async () => {
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => (release = resolve));
+    const { resolved } = await setup([attention("q", { kind: "clarification_question" })], { hold });
+    const textarea = within(detail()).getByRole("textbox") as HTMLTextAreaElement;
+    const submit = within(detail()).getByRole("button", { name: "回答を送信" }) as HTMLButtonElement;
+    fireEvent.change(textarea, { target: { value: "answer" } });
+    await act(async () => {
+      fireEvent.submit(submit.form!);
+      fireEvent.submit(submit.form!);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(textarea.disabled).toBe(true);
+    expect(submit.disabled).toBe(true);
+    await press("y");
+    expect(resolved).toEqual([{ attention_id: "q", decision: { kind: "text_response", text: "answer" } }]);
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(resolved).toHaveLength(1);
+  });
+
+  it("選択中のワークスペースが削除されたら全ワークスペース表示へ戻す", async () => {
+    const { store } = await setup([attention("a1"), attention("a2", { workspace_id: "w2" })], {
+      workspaces: [workspace("w1", "repo"), workspace("w2", "other")],
+    });
+    const select = screen.getByRole("combobox") as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "w2" } });
+    expect(titles()).toEqual(["item a2"]);
+    act(() => store.onEnvelope({ seq_id: 2, timestamp_ms: 2, event: { type: "workspace_deleted", workspace_id: "w2" } }));
+    expect(select.value).toBe("");
+    expect(titles()).toEqual(["item a1"]);
+  });
+
+  it("前の項目の操作エラーを別の項目へ持ち越さない", async () => {
+    await setup([attention("a1", { blocked_downstream_count: 1 }), attention("a2")], { failIds: ["a1"] });
+    await press("y");
+    expect(within(detail()).getByRole("alert").textContent).toBe("denied");
+    fireEvent.click(screen.getByRole("button", { name: /^item a2/ }));
+    expect(within(detail()).getByRole("heading").textContent).toBe("item a2");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("SecretInput はマスク入力で送信し、送信後に state と DOM の値を即座に空にする。選択中はワンキーを抑止する", async () => {
+    const { store, resolved } = await setup([attention("secret", { kind: "secret_input" })]);
+    await press("y");
+    expect(resolved).toEqual([]);
+
+    const input = detail().querySelector("input")!;
+    expect(input.type).toBe("password");
+    expect(input.autocomplete).toBe("new-password");
+    fireEvent.change(input, { target: { value: "s3cr3t" } });
+    expect(input.value).toBe("s3cr3t");
+
+    await act(async () => {
+      fireEvent.click(within(detail()).getByRole("button", { name: "送信" }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(resolved).toEqual([{ attention_id: "secret", decision: { kind: "secret_response", value: "s3cr3t" } }]);
+    expect(input.value).toBe("");
+    expect(JSON.stringify(store.getState())).not.toContain("s3cr3t");
+  });
+});

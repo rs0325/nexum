@@ -1,0 +1,337 @@
+import "./triage-inbox.css";
+import type { AttentionDecision, AttentionItem } from "@nexum/rpc-types";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useTranslation } from "react-i18next";
+import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision } from "../components/attention";
+import { useAction } from "../components/useAction";
+import { selectSortedAttentionItems, useCore, useCoreState } from "../core-store";
+
+const ALL_WORKSPACES = "";
+const ELAPSED_TICK_MS = 15_000;
+
+function useElapsedClock(): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), ELAPSED_TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
+}
+
+function Elapsed({ since, now }: { since: number; now: number }) {
+  const { t } = useTranslation();
+  const minutes = Math.max(0, Math.floor((now - since) / 60_000));
+  const label =
+    minutes < 1
+      ? t("inbox.elapsedJustNow")
+      : minutes < 60
+        ? t("inbox.elapsedMinutes", { count: minutes })
+        : minutes < 1440
+          ? t("inbox.elapsedHours", { count: Math.floor(minutes / 60) })
+          : t("inbox.elapsedDays", { count: Math.floor(minutes / 1440) });
+  return <span className="inbox-elapsed">{label}</span>;
+}
+
+/**
+ * 秘密情報のマスク入力。値はこのコンポーネントの局所 state だけに置き、
+ * 送信の成否・選択切替・アンマウントのいずれでも state と DOM の入力値を空にする。
+ */
+function SecretInput({ onSubmit }: { onSubmit: (value: string) => Promise<boolean> }) {
+  const { t } = useTranslation();
+  const [value, setValue] = useState("");
+  const [pending, setPending] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const input = inputRef.current!;
+    return () => {
+      input.value = "";
+    };
+  }, []);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!value || pending) return;
+    const input = inputRef.current!;
+    setPending(true);
+    try {
+      await onSubmit(value);
+    } finally {
+      setValue("");
+      input.value = "";
+      setPending(false);
+    }
+  };
+
+  return (
+    <form className="inbox-reply" onSubmit={submit}>
+      <label>
+        <span>{t("inbox.secretLabel")}</span>
+        <input
+          ref={inputRef}
+          type="password"
+          autoComplete="new-password"
+          spellCheck={false}
+          value={value}
+          disabled={pending}
+          onChange={(e) => setValue(e.target.value)}
+        />
+      </label>
+      <button type="submit" className="button primary" disabled={!value || pending}>
+        {t("inbox.secretSubmit")}
+      </button>
+    </form>
+  );
+}
+
+function TextReply({ onSubmit, pending }: { onSubmit: (text: string) => Promise<boolean>; pending: boolean }) {
+  const { t } = useTranslation();
+  const [text, setText] = useState("");
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!pending && text.trim() && (await onSubmit(text.trim()))) setText("");
+  };
+  return (
+    <form className="inbox-reply" onSubmit={submit}>
+      <label>
+        <span>{t("inbox.textLabel")}</span>
+        <textarea rows={3} value={text} disabled={pending} onChange={(e) => setText(e.target.value)} />
+      </label>
+      <button type="submit" className="button primary" disabled={!text.trim() || pending}>
+        {t("inbox.textSubmit")}
+      </button>
+    </form>
+  );
+}
+
+function AttentionDetail({
+  item,
+  onDecide,
+  onDismiss,
+  onBack,
+  pending,
+  error,
+  now,
+}: {
+  item: AttentionItem;
+  onDecide: (decision: AttentionDecision) => Promise<boolean>;
+  onDismiss: () => void;
+  onBack: () => void;
+  pending: boolean;
+  error: string | null;
+  now: number;
+}) {
+  const { t } = useTranslation();
+  const session = useCoreState((s) => s.sessions[item.session_id]);
+  const workspace = useCoreState((s) => s.workspaces[item.workspace_id]);
+  const isPending = item.status === "pending";
+  return (
+    <article className="inbox-detail" aria-label={item.title}>
+      <button type="button" className="button inbox-back" onClick={onBack}>
+        {t("inbox.back")}
+      </button>
+      <header className="inbox-detail-header">
+        <span className="tone-badge" data-tone={isPending ? "attention" : "idle"}>
+          {t(`attention.kind.${item.kind}`)}
+        </span>
+        <h2>{item.title}</h2>
+        <span className="inbox-meta">
+          {workspace?.name} · {session?.title ?? item.session_id} · <Elapsed since={item.created_at_ms} now={now} />
+        </span>
+        {item.blocked_downstream_count > 0 && (
+          <span className="tag accent">{t("inbox.blocked", { count: item.blocked_downstream_count })}</span>
+        )}
+      </header>
+      {item.description && <p className="inbox-description">{item.description}</p>}
+      {item.payload_json && item.kind !== "secret_input" && <pre className="code">{item.payload_json}</pre>}
+      {error && (
+        <p className="form-error mono" role="alert">
+          {error}
+        </p>
+      )}
+      {isPending ? (
+        <div className="inbox-answer">
+          {item.kind === "secret_input" ? (
+            <SecretInput key={item.attention_id} onSubmit={(value) => onDecide({ kind: "secret_response", value })} />
+          ) : (
+            <>
+              <AttentionQuickActions item={item} pending={pending} onDecide={(d) => void onDecide(d)} showKeys />
+              {item.kind === "clarification_question" && (
+                <TextReply key={item.attention_id} pending={pending} onSubmit={(text) => onDecide({ kind: "text_response", text })} />
+              )}
+            </>
+          )}
+          <button type="button" className="button ghost-text" disabled={pending} onClick={onDismiss}>
+            {t("inbox.dismiss")}
+          </button>
+        </div>
+      ) : (
+        <p className="inbox-resolution">
+          {t(`attention.status.${item.status}`)}
+          {item.resolution_summary && ` · ${item.resolution_summary}`}
+        </p>
+      )}
+    </article>
+  );
+}
+
+/**
+ * 要対応を優先度順に並べるトリアージ受信箱。デスクトップ幅は一覧＋詳細の 2 ペイン、
+ * 768px 未満は一覧と詳細を切り替える 1 ペインで表示する。
+ */
+export default function TriageInboxView({ focusAttentionId }: { focusAttentionId?: string | null }) {
+  const { t } = useTranslation();
+  const { store } = useCore();
+  const sorted = useCoreState(selectSortedAttentionItems);
+  const workspaces = useCoreState((s) => s.workspaces);
+  const workspaceOrder = useCoreState((s) => s.workspaceOrder);
+  const sessions = useCoreState((s) => s.sessions);
+  const [statusFilter, setStatusFilter] = useState<"pending" | "all">("pending");
+  const [workspaceFilter, setWorkspaceFilter] = useState(ALL_WORKSPACES);
+  const [selectedId, setSelectedId] = useState<string | null>(focusAttentionId ?? null);
+  const [showDetail, setShowDetail] = useState(Boolean(focusAttentionId));
+  const action = useAction();
+  const now = useElapsedClock();
+
+  useEffect(() => {
+    if (!focusAttentionId) return;
+    setStatusFilter("all");
+    setSelectedId(focusAttentionId);
+    setShowDetail(true);
+  }, [focusAttentionId]);
+
+  // 選択中のワークスペースが削除されたら全ワークスペース表示へ戻す。
+  const effectiveWorkspaceFilter = workspaces[workspaceFilter] ? workspaceFilter : ALL_WORKSPACES;
+  const items = useMemo(
+    () =>
+      sorted.filter(
+        (item) =>
+          (statusFilter === "all" || item.status === "pending") &&
+          (effectiveWorkspaceFilter === ALL_WORKSPACES || item.workspace_id === effectiveWorkspaceFilter),
+      ),
+    [sorted, statusFilter, effectiveWorkspaceFilter],
+  );
+  const selected = items.find((item) => item.attention_id === selectedId) ?? items[0];
+  const selectedAttentionId = selected?.attention_id;
+  const { clearError } = action;
+
+  useEffect(clearError, [selectedAttentionId]);
+
+  /** 解決直後に、絞り込み条件で最優先の `Pending` へフォーカスを移す。 */
+  const focusNext = () => {
+    const next = selectSortedAttentionItems(store.getState()).find(
+      (item) =>
+        item.status === "pending" &&
+        (effectiveWorkspaceFilter === ALL_WORKSPACES || item.workspace_id === effectiveWorkspaceFilter),
+    );
+    setSelectedId(next?.attention_id ?? null);
+  };
+
+  const decide = async (item: AttentionItem, decision: AttentionDecision): Promise<boolean> => {
+    const ok = await action.run(() => store.resolveAttention(item.attention_id, decision));
+    if (ok) focusNext();
+    return ok;
+  };
+
+  const dismiss = async (item: AttentionItem) => {
+    if (await action.run(() => store.dismissAttention(item.attention_id))) focusNext();
+  };
+
+  const decideRef = useRef(decide);
+  decideRef.current = decide;
+  const pendingRef = useRef(action.pending);
+  pendingRef.current = action.pending;
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!selected || pendingRef.current || isOneKeyBlocked(event)) return;
+      const decision = oneKeyDecision(selected, event.key);
+      if (!decision) return;
+      event.preventDefault();
+      void decideRef.current(selected, decision);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selected]);
+
+  return (
+    <div className="inbox" data-pane={showDetail && selected ? "detail" : "list"}>
+      <section className="inbox-list-pane" aria-label={t("inbox.title")}>
+        <header className="inbox-toolbar">
+          <div className="segmented" role="group" aria-label={t("inbox.statusFilter")}>
+            <button type="button" aria-pressed={statusFilter === "pending"} onClick={() => setStatusFilter("pending")}>
+              {t("inbox.filterPending")}
+            </button>
+            <button type="button" aria-pressed={statusFilter === "all"} onClick={() => setStatusFilter("all")}>
+              {t("inbox.filterAll")}
+            </button>
+          </div>
+          <select
+            aria-label={t("inbox.workspaceFilter")}
+            value={effectiveWorkspaceFilter}
+            onChange={(e) => setWorkspaceFilter(e.target.value)}
+          >
+            <option value={ALL_WORKSPACES}>{t("inbox.allWorkspaces")}</option>
+            {workspaceOrder.map((id) => (
+              <option key={id} value={id}>
+                {workspaces[id].name}
+              </option>
+            ))}
+          </select>
+        </header>
+        {items.length === 0 ? (
+          <p className="panel-placeholder">{t("inbox.empty")}</p>
+        ) : (
+          <ul className="inbox-list">
+            {items.map((item) => (
+              <li key={item.attention_id}>
+                <button
+                  type="button"
+                  className="inbox-item"
+                  aria-current={item === selected}
+                  data-status={item.status}
+                  onClick={() => {
+                    setSelectedId(item.attention_id);
+                    setShowDetail(true);
+                  }}
+                >
+                  <span className="inbox-item-title">
+                    <span className="tone-dot" data-tone={item.status === "pending" ? "attention" : "idle"} />
+                    {item.title}
+                  </span>
+                  <span className="inbox-item-sub">
+                    {t(`attention.kind.${item.kind}`)} · {sessions[item.session_id]?.title ?? item.session_id}
+                  </span>
+                  <span className="inbox-item-meta">
+                    {item.blocked_downstream_count > 0 && (
+                      <span className="tag accent" title={t("inbox.blocked", { count: item.blocked_downstream_count })}>
+                        {t("inbox.blockedShort", { count: item.blocked_downstream_count })}
+                      </span>
+                    )}
+                    <Elapsed since={item.created_at_ms} now={now} />
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <section className="inbox-detail-pane">
+        {selected ? (
+          <AttentionDetail
+            key={selected.attention_id}
+            item={selected}
+            pending={action.pending}
+            error={action.error}
+            now={now}
+            onDecide={(decision) => decide(selected, decision)}
+            onDismiss={() => void dismiss(selected)}
+            onBack={() => setShowDetail(false)}
+          />
+        ) : (
+          <p className="panel-placeholder">{t("inbox.noSelection")}</p>
+        )}
+      </section>
+    </div>
+  );
+}
