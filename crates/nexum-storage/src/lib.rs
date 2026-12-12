@@ -10,9 +10,11 @@ use std::time::Duration;
 
 use nexum_contracts::{
     AttentionItem, AttentionKind, AttentionOption, AttentionStatus, CanvasLayout, CanvasPosition,
-    CanvasViewport, ExecutionTarget, NormalizedAgentEvent, PersistedSessionEvent, SessionSearchHit,
-    SessionStatus, SessionSummary, WorkflowEdge, WorkflowEdgeKind, WorkspaceRecord,
-    WsServerEnvelope,
+    CanvasViewport, CompactionStrategy, CompactionTriggerKind, ExecutionTarget,
+    NormalizedAgentEvent, PersistedSessionEvent, ScratchFileRef, SessionCompactionRecord,
+    SessionSearchHit, SessionStatus, SessionSummary, WorkflowEdge, WorkflowEdgeKind,
+    WorkflowRunDetail, WorkflowRunStatus, WorkflowStageKind, WorkflowStageRunStatus,
+    WorkflowStageRunSummary, WorkspaceRecord, WsServerEnvelope,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
@@ -27,6 +29,8 @@ const MAX_SEARCH_LIMIT: u32 = 100;
 const MAX_SEARCH_QUERY_CHARS: usize = 1024;
 const MAX_ATTENTION_LIST_LIMIT: u32 = 1000;
 const DEFAULT_ATTENTION_LIST_LIMIT: u32 = 500;
+const MAX_WORKFLOW_LIST_LIMIT: u32 = 500;
+const DEFAULT_WORKFLOW_LIST_LIMIT: u32 = 100;
 const MAX_CANVAS_LAYOUT_BYTES: usize = 1024 * 1024;
 /// Canvas レイアウトの `positions` マップで許容する最大エントリ数。
 pub const MAX_CANVAS_LAYOUT_ENTRIES: usize = 4096;
@@ -34,6 +38,84 @@ const SNIPPET_CONTEXT_CHARS: usize = 48;
 const RECOVERY_REASON: &str = "前回プロセス終了時に実行中だったため自動リカバリしました";
 const ATTENTION_RECOVERY_REASON: &str =
     "前回プロセス終了時に未解決だったため自動期限切れにしました";
+
+/// ワークフローステージ状態更新パラメータ。
+///
+/// 各任意フィールドは 3 値を表す:
+/// - `None`: 既存値を保持（未更新）
+/// - `Some(None)`: `NULL` にクリア
+/// - `Some(Some(value))`: 指定値で更新
+#[derive(Debug, Clone)]
+pub struct WorkflowStageStatusUpdate<'a> {
+    pub status: WorkflowStageRunStatus,
+    pub session_id: Option<Option<&'a str>>,
+    pub worktree_path: Option<Option<&'a str>>,
+    pub active_attention_id: Option<Option<&'a str>>,
+    pub output_summary: Option<Option<&'a str>>,
+    pub last_error: Option<Option<&'a str>>,
+    pub started_at_ms: Option<Option<u64>>,
+    pub finished_at_ms: Option<Option<u64>>,
+    pub updated_at_ms: u64,
+}
+
+impl<'a> WorkflowStageStatusUpdate<'a> {
+    /// 必須項目のみ指定した部分更新パラメータを生成する（任意項目はすべて未更新）。
+    pub fn new(status: WorkflowStageRunStatus, updated_at_ms: u64) -> Self {
+        Self {
+            status,
+            session_id: None,
+            worktree_path: None,
+            active_attention_id: None,
+            output_summary: None,
+            last_error: None,
+            started_at_ms: None,
+            finished_at_ms: None,
+            updated_at_ms,
+        }
+    }
+
+    /// `session_id` を設定またはクリアする。
+    pub fn with_session_id(mut self, session_id: Option<&'a str>) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    /// `worktree_path` を設定またはクリアする。
+    pub fn with_worktree_path(mut self, worktree_path: Option<&'a str>) -> Self {
+        self.worktree_path = Some(worktree_path);
+        self
+    }
+
+    /// `active_attention_id` を設定またはクリアする。
+    pub fn with_active_attention_id(mut self, active_attention_id: Option<&'a str>) -> Self {
+        self.active_attention_id = Some(active_attention_id);
+        self
+    }
+
+    /// `output_summary` を設定またはクリアする。
+    pub fn with_output_summary(mut self, output_summary: Option<&'a str>) -> Self {
+        self.output_summary = Some(output_summary);
+        self
+    }
+
+    /// `last_error` を設定またはクリアする。
+    pub fn with_last_error(mut self, last_error: Option<&'a str>) -> Self {
+        self.last_error = Some(last_error);
+        self
+    }
+
+    /// `started_at_ms` を設定またはクリアする。
+    pub fn with_started_at_ms(mut self, started_at_ms: Option<u64>) -> Self {
+        self.started_at_ms = Some(started_at_ms);
+        self
+    }
+
+    /// `finished_at_ms` を設定またはクリアする。
+    pub fn with_finished_at_ms(mut self, finished_at_ms: Option<u64>) -> Self {
+        self.finished_at_ms = Some(finished_at_ms);
+        self
+    }
+}
 
 /// SQLite ベースの Nexum 永続化ストア。
 #[derive(Clone, Debug)]
@@ -408,8 +490,9 @@ impl SqliteStorage {
         sqlx::query(
             "INSERT INTO sessions \
              (session_id, workspace_id, driver_id, external_session_id, parent_session_id, title, \
-              status, target_json, worktree_path, model_override, last_error, created_at_ms, updated_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              status, target_json, worktree_path, model_override, harness_name, harness_role, \
+              workflow_run_id, workflow_stage_id, last_error, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )
         .bind(&summary.session_id)
         .bind(&summary.workspace_id)
@@ -421,6 +504,10 @@ impl SqliteStorage {
         .bind(target_json)
         .bind(&summary.worktree_path)
         .bind(effective_model_override)
+        .bind(&summary.harness_name)
+        .bind(&summary.harness_role)
+        .bind(&summary.workflow_run_id)
+        .bind(&summary.workflow_stage_id)
         .bind(&summary.last_error)
         .bind(created_at_ms)
         .bind(updated_at_ms)
@@ -434,6 +521,36 @@ impl SqliteStorage {
         Ok(persisted)
     }
 
+    /// セッションに紐づく内蔵ハーネス・ワークフロー属性を更新する。
+    pub async fn update_session_harness_metadata(
+        &self,
+        session_id: &str,
+        harness_name: Option<&str>,
+        harness_role: Option<&str>,
+        workflow_run_id: Option<&str>,
+        workflow_stage_id: Option<&str>,
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        let updated_at = u64_to_i64(updated_at_ms, "updated_at_ms")?;
+
+        let result = sqlx::query(
+            "UPDATE sessions \
+             SET harness_name = ?1, harness_role = ?2, workflow_run_id = ?3, \
+                 workflow_stage_id = ?4, updated_at_ms = ?5 \
+             WHERE session_id = ?6",
+        )
+        .bind(harness_name)
+        .bind(harness_role)
+        .bind(workflow_run_id)
+        .bind(workflow_stage_id)
+        .bind(updated_at)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     /// `session_id` でセッション概要を取得する。
     pub async fn get_session(
         &self,
@@ -441,7 +558,8 @@ impl SqliteStorage {
     ) -> Result<Option<SessionSummary>, StorageError> {
         let row: Option<SessionRow> = sqlx::query_as(
             "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
-                    title, status, target_json, worktree_path, model_override, last_error, \
+                    title, status, target_json, worktree_path, model_override, harness_name, \
+                    harness_role, workflow_run_id, workflow_stage_id, last_error, \
                     created_at_ms, updated_at_ms \
              FROM sessions WHERE session_id = ?1",
         )
@@ -474,7 +592,8 @@ impl SqliteStorage {
             Some(ws_id) => {
                 sqlx::query_as(
                     "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
-                            title, status, target_json, worktree_path, model_override, last_error, \
+                            title, status, target_json, worktree_path, model_override, harness_name, \
+                            harness_role, workflow_run_id, workflow_stage_id, last_error, \
                             created_at_ms, updated_at_ms \
                      FROM sessions WHERE workspace_id = ?1 \
                      ORDER BY updated_at_ms DESC, session_id ASC",
@@ -486,7 +605,8 @@ impl SqliteStorage {
             None => {
                 sqlx::query_as(
                     "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
-                            title, status, target_json, worktree_path, model_override, last_error, \
+                            title, status, target_json, worktree_path, model_override, harness_name, \
+                            harness_role, workflow_run_id, workflow_stage_id, last_error, \
                             created_at_ms, updated_at_ms \
                      FROM sessions \
                      ORDER BY updated_at_ms DESC, session_id ASC",
@@ -557,7 +677,8 @@ impl SqliteStorage {
              SET status = 'idle', last_error = ?1, updated_at_ms = ?2 \
              WHERE status = 'running' \
              RETURNING session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
-                       title, status, target_json, worktree_path, model_override, last_error, \
+                       title, status, target_json, worktree_path, model_override, harness_name, \
+                       harness_role, workflow_run_id, workflow_stage_id, last_error, \
                        created_at_ms, updated_at_ms",
         )
         .bind(RECOVERY_REASON)
@@ -1222,6 +1343,537 @@ impl SqliteStorage {
 
         Ok(layout.clone())
     }
+
+    // -------------------------------------------------------------------------
+    // Workflow Runs & Stage Runs (M3-2)
+    // -------------------------------------------------------------------------
+
+    /// 単一トランザクションで `workflow_runs` と全 `workflow_stage_runs` を原子的に作成する。
+    pub async fn create_workflow_run_with_stages(
+        &self,
+        run: &WorkflowRunDetail,
+        dag_snapshot_json: &str,
+    ) -> Result<WorkflowRunDetail, StorageError> {
+        if run.workflow_run_id.trim().is_empty()
+            || run.workspace_id.trim().is_empty()
+            || run.harness_name.trim().is_empty()
+            || run.workflow_id.trim().is_empty()
+        {
+            return Err(StorageError::InvalidData(
+                "workflow run identifiers must not be empty".to_owned(),
+            ));
+        }
+
+        let created_at_ms = u64_to_i64(run.created_at_ms, "workflow_run.created_at_ms")?;
+        let updated_at_ms = u64_to_i64(run.updated_at_ms, "workflow_run.updated_at_ms")?;
+        let finished_at_ms = run
+            .finished_at_ms
+            .map(|ts| u64_to_i64(ts, "workflow_run.finished_at_ms"))
+            .transpose()?;
+        let status = workflow_run_status_to_str(run.status);
+
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO workflow_runs \
+             (workflow_run_id, workspace_id, harness_name, workflow_id, display_name, \
+              goal_prompt, status, dag_snapshot_json, last_error, created_at_ms, updated_at_ms, \
+              finished_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )
+        .bind(&run.workflow_run_id)
+        .bind(&run.workspace_id)
+        .bind(&run.harness_name)
+        .bind(&run.workflow_id)
+        .bind(&run.display_name)
+        .bind(&run.goal_prompt)
+        .bind(status)
+        .bind(dag_snapshot_json)
+        .bind(&run.last_error)
+        .bind(created_at_ms)
+        .bind(updated_at_ms)
+        .bind(finished_at_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        for stage in &run.stages {
+            if stage.stage_id.trim().is_empty() {
+                return Err(StorageError::InvalidData(
+                    "workflow stage_id must not be empty".to_owned(),
+                ));
+            }
+            if let Some(sid) = stage.session_id.as_deref() {
+                ensure_session_in_workspace(
+                    &mut tx,
+                    sid,
+                    &run.workspace_id,
+                    "workflow_stage_runs.session_id",
+                )
+                .await?;
+            }
+            let depends_on_json = serde_json::to_string(&stage.depends_on)?;
+            let started_at_ms = stage
+                .started_at_ms
+                .map(|ts| u64_to_i64(ts, "workflow_stage.started_at_ms"))
+                .transpose()?;
+            let stage_finished_at_ms = stage
+                .finished_at_ms
+                .map(|ts| u64_to_i64(ts, "workflow_stage.finished_at_ms"))
+                .transpose()?;
+            let stage_updated_at_ms =
+                u64_to_i64(stage.updated_at_ms, "workflow_stage.updated_at_ms")?;
+
+            sqlx::query(
+                "INSERT INTO workflow_stage_runs \
+                 (workflow_run_id, stage_id, display_name, stage_kind, driver_id, harness_name, \
+                  role, status, depends_on_json, session_id, worktree_path, active_attention_id, \
+                  output_summary, last_error, started_at_ms, finished_at_ms, updated_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            )
+            .bind(&run.workflow_run_id)
+            .bind(&stage.stage_id)
+            .bind(&stage.display_name)
+            .bind(workflow_stage_kind_to_str(stage.stage_kind))
+            .bind(&stage.driver_id)
+            .bind(&stage.harness_name)
+            .bind(&stage.role)
+            .bind(workflow_stage_run_status_to_str(stage.status))
+            .bind(depends_on_json)
+            .bind(&stage.session_id)
+            .bind(&stage.worktree_path)
+            .bind(&stage.active_attention_id)
+            .bind(&stage.output_summary)
+            .bind(&stage.last_error)
+            .bind(started_at_ms)
+            .bind(stage_finished_at_ms)
+            .bind(stage_updated_at_ms)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(run.clone())
+    }
+
+    /// `workflow_run_id` でワークフロー実行詳細（全ステージ含む）を取得する。
+    pub async fn get_workflow_run_detail(
+        &self,
+        workflow_run_id: &str,
+    ) -> Result<Option<WorkflowRunDetail>, StorageError> {
+        let row: Option<WorkflowRunRow> = sqlx::query_as(
+            "SELECT workflow_run_id, workspace_id, harness_name, workflow_id, display_name, \
+                    goal_prompt, status, last_error, created_at_ms, updated_at_ms, finished_at_ms \
+             FROM workflow_runs \
+             WHERE workflow_run_id = ?1",
+        )
+        .bind(workflow_run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(run_row) = row else {
+            return Ok(None);
+        };
+
+        let stage_rows: Vec<WorkflowStageRunRow> = sqlx::query_as(
+            "SELECT workflow_run_id, stage_id, display_name, stage_kind, driver_id, harness_name, \
+                    role, status, depends_on_json, session_id, worktree_path, active_attention_id, \
+                    output_summary, last_error, started_at_ms, finished_at_ms, updated_at_ms \
+             FROM workflow_stage_runs \
+             WHERE workflow_run_id = ?1 \
+             ORDER BY rowid ASC",
+        )
+        .bind(workflow_run_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let stages = stage_rows
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        run_row.into_detail(stages).map(Some)
+    }
+
+    /// 指定ワークスペースのワークフロー実行一覧を更新日時降順で取得する。
+    ///
+    /// `limit` が `0` の場合は既定 100 件、それ以外は `1..=500` にクランプする。
+    pub async fn list_workflow_runs(
+        &self,
+        workspace_id: &str,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRunDetail>, StorageError> {
+        let effective_limit = if limit == 0 {
+            DEFAULT_WORKFLOW_LIST_LIMIT
+        } else {
+            limit.clamp(1, MAX_WORKFLOW_LIST_LIMIT)
+        };
+
+        let run_rows: Vec<WorkflowRunRow> = sqlx::query_as(
+            "SELECT workflow_run_id, workspace_id, harness_name, workflow_id, display_name, \
+                    goal_prompt, status, last_error, created_at_ms, updated_at_ms, finished_at_ms \
+             FROM workflow_runs \
+             WHERE workspace_id = ?1 \
+             ORDER BY updated_at_ms DESC, workflow_run_id ASC \
+             LIMIT ?2",
+        )
+        .bind(workspace_id)
+        .bind(i64::from(effective_limit))
+        .fetch_all(&self.pool)
+        .await?;
+
+        if run_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT workflow_run_id, stage_id, display_name, stage_kind, driver_id, harness_name, \
+                    role, status, depends_on_json, session_id, worktree_path, active_attention_id, \
+                    output_summary, last_error, started_at_ms, finished_at_ms, updated_at_ms \
+             FROM workflow_stage_runs \
+             WHERE workflow_run_id IN (",
+        );
+        let mut separated = qb.separated(", ");
+        for run in &run_rows {
+            separated.push_bind(&run.workflow_run_id);
+        }
+        separated.push_unseparated(") ORDER BY rowid ASC");
+
+        let stage_rows: Vec<WorkflowStageRunRow> =
+            qb.build_query_as().fetch_all(&self.pool).await?;
+
+        let mut stages_by_run: HashMap<String, Vec<WorkflowStageRunSummary>> = HashMap::new();
+        for stage_row in stage_rows {
+            let run_id = stage_row.workflow_run_id.clone();
+            let summary: WorkflowStageRunSummary = stage_row.try_into()?;
+            stages_by_run.entry(run_id).or_default().push(summary);
+        }
+
+        run_rows
+            .into_iter()
+            .map(|row| {
+                let stages = stages_by_run
+                    .remove(&row.workflow_run_id)
+                    .unwrap_or_default();
+                row.into_detail(stages)
+            })
+            .collect()
+    }
+
+    /// ステージの実行状態と付随メタデータを部分更新し、親 `workflow_runs.updated_at_ms` も逆行しないよう同一トランザクションで更新する。
+    pub async fn update_workflow_stage_status(
+        &self,
+        workflow_run_id: &str,
+        stage_id: &str,
+        update: WorkflowStageStatusUpdate<'_>,
+    ) -> Result<bool, StorageError> {
+        let updated_at_ms = u64_to_i64(update.updated_at_ms, "workflow_stage.updated_at_ms")?;
+        let started_at_ms = match update.started_at_ms {
+            Some(Some(ts)) => Some(Some(u64_to_i64(ts, "workflow_stage.started_at_ms")?)),
+            Some(None) => Some(None),
+            None => None,
+        };
+        let finished_at_ms = match update.finished_at_ms {
+            Some(Some(ts)) => Some(Some(u64_to_i64(ts, "workflow_stage.finished_at_ms")?)),
+            Some(None) => Some(None),
+            None => None,
+        };
+
+        let mut tx = self.pool.begin().await?;
+
+        if let Some(Some(sid)) = update.session_id {
+            let workspace_id: Option<String> = sqlx::query_scalar(
+                "SELECT workspace_id FROM workflow_runs WHERE workflow_run_id = ?1",
+            )
+            .bind(workflow_run_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(ws_id) = workspace_id {
+                ensure_session_in_workspace(&mut tx, sid, &ws_id, "workflow_stage_runs.session_id")
+                    .await?;
+            }
+        }
+
+        let mut qb = QueryBuilder::<Sqlite>::new("UPDATE workflow_stage_runs SET status = ");
+        qb.push_bind(workflow_stage_run_status_to_str(update.status));
+        if let Some(session_id) = update.session_id {
+            qb.push(", session_id = ");
+            qb.push_bind(session_id);
+        }
+        if let Some(worktree_path) = update.worktree_path {
+            qb.push(", worktree_path = ");
+            qb.push_bind(worktree_path);
+        }
+        if let Some(active_attention_id) = update.active_attention_id {
+            qb.push(", active_attention_id = ");
+            qb.push_bind(active_attention_id);
+        }
+        if let Some(output_summary) = update.output_summary {
+            qb.push(", output_summary = ");
+            qb.push_bind(output_summary);
+        }
+        if let Some(last_error) = update.last_error {
+            qb.push(", last_error = ");
+            qb.push_bind(last_error);
+        }
+        if let Some(started_at) = started_at_ms {
+            qb.push(", started_at_ms = ");
+            qb.push_bind(started_at);
+        }
+        if let Some(finished_at) = finished_at_ms {
+            qb.push(", finished_at_ms = ");
+            qb.push_bind(finished_at);
+        }
+        qb.push(", updated_at_ms = ");
+        qb.push_bind(updated_at_ms);
+        qb.push(" WHERE workflow_run_id = ");
+        qb.push_bind(workflow_run_id);
+        qb.push(" AND stage_id = ");
+        qb.push_bind(stage_id);
+
+        let result = qb.build().execute(&mut *tx).await?;
+
+        let updated = result.rows_affected() > 0;
+        if updated {
+            sqlx::query(
+                "UPDATE workflow_runs \
+                 SET updated_at_ms = MAX(updated_at_ms, ?1) \
+                 WHERE workflow_run_id = ?2",
+            )
+            .bind(updated_at_ms)
+            .bind(workflow_run_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// ワークフロー実行本体のステータス・エラー・終了日時を更新する。
+    pub async fn update_workflow_run_status(
+        &self,
+        workflow_run_id: &str,
+        status: WorkflowRunStatus,
+        last_error: Option<&str>,
+        updated_at_ms: u64,
+        finished_at_ms: Option<u64>,
+    ) -> Result<bool, StorageError> {
+        let updated_at = u64_to_i64(updated_at_ms, "workflow_run.updated_at_ms")?;
+        let finished_at = finished_at_ms
+            .map(|ts| u64_to_i64(ts, "workflow_run.finished_at_ms"))
+            .transpose()?;
+
+        let result = sqlx::query(
+            "UPDATE workflow_runs \
+             SET status = ?1, last_error = ?2, updated_at_ms = ?3, finished_at_ms = ?4 \
+             WHERE workflow_run_id = ?5",
+        )
+        .bind(workflow_run_status_to_str(status))
+        .bind(last_error)
+        .bind(updated_at)
+        .bind(finished_at)
+        .bind(workflow_run_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 起動時に前回異常終了で `running` / `waiting_gate` のまま残ったワークフローを安全に復旧する。
+    ///
+    /// - 対象ランを `failed` へ遷移させ、`running` / `waiting_gate` ステージを `failed`、
+    ///   `pending` ステージを `cancelled` へ更新する。
+    /// - 既に `completed` / `failed` / `cancelled` のランおよび完了済みステージには触れない。
+    pub async fn recover_running_workflows_on_startup(
+        &self,
+        now_ms: u64,
+        reason: &str,
+    ) -> Result<u64, StorageError> {
+        let now = u64_to_i64(now_ms, "workflow_recovery.now_ms")?;
+        let mut tx = self.pool.begin().await?;
+
+        let run_ids: Vec<String> = sqlx::query_scalar(
+            "UPDATE workflow_runs \
+             SET status = 'failed', last_error = ?1, updated_at_ms = ?2, \
+                 finished_at_ms = COALESCE(finished_at_ms, ?2) \
+             WHERE status IN ('running', 'waiting_gate') \
+             RETURNING workflow_run_id",
+        )
+        .bind(reason)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if run_ids.is_empty() {
+            tx.commit().await?;
+            return Ok(0);
+        }
+
+        for chunk in run_ids.chunks(500) {
+            let mut fail_qb = QueryBuilder::<Sqlite>::new(
+                "UPDATE workflow_stage_runs \
+                 SET status = 'failed', last_error = ",
+            );
+            fail_qb.push_bind(reason);
+            fail_qb.push(", active_attention_id = NULL, updated_at_ms = ");
+            fail_qb.push_bind(now);
+            fail_qb.push(", finished_at_ms = COALESCE(finished_at_ms, ");
+            fail_qb.push_bind(now);
+            fail_qb.push(") WHERE status IN ('running', 'waiting_gate') AND workflow_run_id IN (");
+            let mut sep = fail_qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            fail_qb.build().execute(&mut *tx).await?;
+
+            let mut cancel_qb = QueryBuilder::<Sqlite>::new(
+                "UPDATE workflow_stage_runs \
+                 SET status = 'cancelled', active_attention_id = NULL, updated_at_ms = ",
+            );
+            cancel_qb.push_bind(now);
+            cancel_qb.push(", finished_at_ms = COALESCE(finished_at_ms, ");
+            cancel_qb.push_bind(now);
+            cancel_qb.push(") WHERE status = 'pending' AND workflow_run_id IN (");
+            let mut sep = cancel_qb.separated(", ");
+            for id in chunk {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            cancel_qb.build().execute(&mut *tx).await?;
+        }
+
+        tx.commit().await?;
+        Ok(run_ids.len() as u64)
+    }
+
+    // -------------------------------------------------------------------------
+    // Session Compactions (M3-2)
+    // -------------------------------------------------------------------------
+
+    /// セッションコンパクション履歴レコードを保存する。
+    pub async fn insert_session_compaction(
+        &self,
+        record: &SessionCompactionRecord,
+    ) -> Result<(), StorageError> {
+        if record.compaction_id.trim().is_empty() || record.session_id.trim().is_empty() {
+            return Err(StorageError::InvalidData(
+                "compaction_id and session_id must not be empty".to_owned(),
+            ));
+        }
+
+        let tokens_before = u64_to_i64(record.tokens_before, "compaction.tokens_before")?;
+        let tokens_after = u64_to_i64(record.tokens_after, "compaction.tokens_after")?;
+        let evicted_messages_count = i64::from(record.evicted_messages_count);
+        let pinned_files_json = serde_json::to_string(&record.pinned_files)?;
+        let scratch_files_json = serde_json::to_string(&record.scratch_files)?;
+        let seq_id = u64_to_i64(record.seq_id, "compaction.seq_id")?;
+        let created_at_ms = u64_to_i64(record.created_at_ms, "compaction.created_at_ms")?;
+
+        sqlx::query(
+            "INSERT INTO session_compactions \
+             (compaction_id, session_id, turn_id, trigger_kind, strategy, compactor_model, \
+              tokens_before, tokens_after, evicted_messages_count, pinned_files_json, \
+              scratch_files_json, summary_text, seq_id, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )
+        .bind(&record.compaction_id)
+        .bind(&record.session_id)
+        .bind(&record.turn_id)
+        .bind(compaction_trigger_kind_to_str(record.trigger_kind))
+        .bind(compaction_strategy_to_str(record.strategy))
+        .bind(&record.compactor_model)
+        .bind(tokens_before)
+        .bind(tokens_after)
+        .bind(evicted_messages_count)
+        .bind(pinned_files_json)
+        .bind(scratch_files_json)
+        .bind(&record.summary_text)
+        .bind(seq_id)
+        .bind(created_at_ms)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// 指定セッションのコンパクション履歴を作成日時昇順で取得する。
+    pub async fn list_session_compactions(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionCompactionRecord>, StorageError> {
+        let rows: Vec<SessionCompactionRow> = sqlx::query_as(
+            "SELECT compaction_id, session_id, turn_id, trigger_kind, strategy, compactor_model, \
+                    tokens_before, tokens_after, evicted_messages_count, pinned_files_json, \
+                    scratch_files_json, summary_text, seq_id, created_at_ms \
+             FROM session_compactions \
+             WHERE session_id = ?1 \
+             ORDER BY created_at_ms ASC, seq_id ASC, compaction_id ASC",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // Provider Key Registry (M3-2: 公開メタデータのみ・秘密値は一切保持しない)
+    // -------------------------------------------------------------------------
+
+    /// プロバイダキー台帳に `provider_id` と更新日時を upsert する（秘密値は受け取らない）。
+    pub async fn upsert_provider_key_registry(
+        &self,
+        provider_id: &str,
+        updated_at_ms: u64,
+    ) -> Result<(), StorageError> {
+        nexum_core::secrets::validate_provider_id(provider_id)
+            .map_err(|err| StorageError::InvalidData(err.to_string()))?;
+        let updated_at = u64_to_i64(updated_at_ms, "provider_key_registry.updated_at_ms")?;
+
+        sqlx::query(
+            "INSERT INTO provider_key_registry (provider_id, updated_at_ms) \
+             VALUES (?1, ?2) \
+             ON CONFLICT(provider_id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(provider_id)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// プロバイダキー台帳から `provider_id` を削除する。
+    pub async fn delete_provider_key_registry(
+        &self,
+        provider_id: &str,
+    ) -> Result<bool, StorageError> {
+        let result = sqlx::query("DELETE FROM provider_key_registry WHERE provider_id = ?1")
+            .bind(provider_id)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// 登録済みプロバイダキー台帳を `provider_id` 昇順で返す。
+    pub async fn list_provider_key_registry(&self) -> Result<Vec<(String, u64)>, StorageError> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT provider_id, updated_at_ms \
+             FROM provider_key_registry \
+             ORDER BY provider_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(|(provider_id, ts)| {
+                let updated_at_ms = i64_to_u64(ts, "provider_key_registry.updated_at_ms")?;
+                Ok((provider_id, updated_at_ms))
+            })
+            .collect()
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1267,6 +1919,10 @@ struct SessionRow {
     target_json: String,
     worktree_path: Option<String>,
     model_override: Option<String>,
+    harness_name: Option<String>,
+    harness_role: Option<String>,
+    workflow_run_id: Option<String>,
+    workflow_stage_id: Option<String>,
     last_error: Option<String>,
     created_at_ms: i64,
     updated_at_ms: i64,
@@ -1289,10 +1945,10 @@ impl TryFrom<SessionRow> for SessionSummary {
             target,
             worktree_path: row.worktree_path,
             model_override: row.model_override,
-            harness_name: None,
-            harness_role: None,
-            workflow_run_id: None,
-            workflow_stage_id: None,
+            harness_name: row.harness_name,
+            harness_role: row.harness_role,
+            workflow_run_id: row.workflow_run_id,
+            workflow_stage_id: row.workflow_stage_id,
             last_error: row.last_error,
             created_at_ms: i64_to_u64(row.created_at_ms, "sessions.created_at_ms")?,
             updated_at_ms: i64_to_u64(row.updated_at_ms, "sessions.updated_at_ms")?,
@@ -1462,6 +2118,267 @@ impl TryFrom<CanvasLayoutRow> for CanvasLayout {
             viewport,
             updated_at_ms,
         })
+    }
+}
+
+#[derive(FromRow)]
+struct WorkflowRunRow {
+    workflow_run_id: String,
+    workspace_id: String,
+    harness_name: String,
+    workflow_id: String,
+    display_name: String,
+    goal_prompt: String,
+    status: String,
+    last_error: Option<String>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+    finished_at_ms: Option<i64>,
+}
+
+impl WorkflowRunRow {
+    fn into_detail(
+        self,
+        stages: Vec<WorkflowStageRunSummary>,
+    ) -> Result<WorkflowRunDetail, StorageError> {
+        let status = parse_workflow_run_status(&self.status)?;
+        let created_at_ms = i64_to_u64(self.created_at_ms, "workflow_runs.created_at_ms")?;
+        let updated_at_ms = i64_to_u64(self.updated_at_ms, "workflow_runs.updated_at_ms")?;
+        let finished_at_ms = self
+            .finished_at_ms
+            .map(|ts| i64_to_u64(ts, "workflow_runs.finished_at_ms"))
+            .transpose()?;
+
+        Ok(WorkflowRunDetail {
+            workflow_run_id: self.workflow_run_id,
+            workspace_id: self.workspace_id,
+            harness_name: self.harness_name,
+            workflow_id: self.workflow_id,
+            display_name: self.display_name,
+            goal_prompt: self.goal_prompt,
+            status,
+            last_error: self.last_error,
+            stages,
+            created_at_ms,
+            updated_at_ms,
+            finished_at_ms,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct WorkflowStageRunRow {
+    workflow_run_id: String,
+    stage_id: String,
+    display_name: String,
+    stage_kind: String,
+    driver_id: String,
+    harness_name: Option<String>,
+    role: Option<String>,
+    status: String,
+    depends_on_json: String,
+    session_id: Option<String>,
+    worktree_path: Option<String>,
+    active_attention_id: Option<String>,
+    output_summary: Option<String>,
+    last_error: Option<String>,
+    started_at_ms: Option<i64>,
+    finished_at_ms: Option<i64>,
+    updated_at_ms: i64,
+}
+
+impl TryFrom<WorkflowStageRunRow> for WorkflowStageRunSummary {
+    type Error = StorageError;
+
+    fn try_from(row: WorkflowStageRunRow) -> Result<Self, Self::Error> {
+        let stage_kind = parse_workflow_stage_kind(&row.stage_kind)?;
+        let status = parse_workflow_stage_run_status(&row.status)?;
+        let depends_on: Vec<String> = serde_json::from_str(&row.depends_on_json)?;
+        let started_at_ms = row
+            .started_at_ms
+            .map(|ts| i64_to_u64(ts, "workflow_stage_runs.started_at_ms"))
+            .transpose()?;
+        let finished_at_ms = row
+            .finished_at_ms
+            .map(|ts| i64_to_u64(ts, "workflow_stage_runs.finished_at_ms"))
+            .transpose()?;
+        let updated_at_ms = i64_to_u64(row.updated_at_ms, "workflow_stage_runs.updated_at_ms")?;
+
+        Ok(Self {
+            stage_id: row.stage_id,
+            display_name: row.display_name,
+            stage_kind,
+            driver_id: row.driver_id,
+            harness_name: row.harness_name,
+            role: row.role,
+            status,
+            depends_on,
+            session_id: row.session_id,
+            worktree_path: row.worktree_path,
+            active_attention_id: row.active_attention_id,
+            output_summary: row.output_summary,
+            last_error: row.last_error,
+            started_at_ms,
+            finished_at_ms,
+            updated_at_ms,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct SessionCompactionRow {
+    compaction_id: String,
+    session_id: String,
+    turn_id: Option<String>,
+    trigger_kind: String,
+    strategy: String,
+    compactor_model: Option<String>,
+    tokens_before: i64,
+    tokens_after: i64,
+    evicted_messages_count: i64,
+    pinned_files_json: String,
+    scratch_files_json: String,
+    summary_text: String,
+    seq_id: i64,
+    created_at_ms: i64,
+}
+
+impl TryFrom<SessionCompactionRow> for SessionCompactionRecord {
+    type Error = StorageError;
+
+    fn try_from(row: SessionCompactionRow) -> Result<Self, Self::Error> {
+        let trigger_kind = parse_compaction_trigger_kind(&row.trigger_kind)?;
+        let strategy = parse_compaction_strategy(&row.strategy)?;
+        let tokens_before = i64_to_u64(row.tokens_before, "session_compactions.tokens_before")?;
+        let tokens_after = i64_to_u64(row.tokens_after, "session_compactions.tokens_after")?;
+        let evicted_messages_count = u32::try_from(row.evicted_messages_count).map_err(|_| {
+            StorageError::InvalidData(format!(
+                "session_compactions.evicted_messages_count out of u32 range: {}",
+                row.evicted_messages_count
+            ))
+        })?;
+        let pinned_files: Vec<String> = serde_json::from_str(&row.pinned_files_json)?;
+        let scratch_files: Vec<ScratchFileRef> = serde_json::from_str(&row.scratch_files_json)?;
+        let seq_id = i64_to_u64(row.seq_id, "session_compactions.seq_id")?;
+        let created_at_ms = i64_to_u64(row.created_at_ms, "session_compactions.created_at_ms")?;
+
+        Ok(Self {
+            compaction_id: row.compaction_id,
+            session_id: row.session_id,
+            turn_id: row.turn_id,
+            trigger_kind,
+            strategy,
+            compactor_model: row.compactor_model,
+            tokens_before,
+            tokens_after,
+            evicted_messages_count,
+            pinned_files,
+            scratch_files,
+            summary_text: row.summary_text,
+            seq_id,
+            created_at_ms,
+        })
+    }
+}
+
+fn workflow_run_status_to_str(status: WorkflowRunStatus) -> &'static str {
+    match status {
+        WorkflowRunStatus::Running => "running",
+        WorkflowRunStatus::WaitingGate => "waiting_gate",
+        WorkflowRunStatus::Completed => "completed",
+        WorkflowRunStatus::Failed => "failed",
+        WorkflowRunStatus::Cancelled => "cancelled",
+    }
+}
+
+fn parse_workflow_run_status(raw: &str) -> Result<WorkflowRunStatus, StorageError> {
+    match raw {
+        "running" => Ok(WorkflowRunStatus::Running),
+        "waiting_gate" => Ok(WorkflowRunStatus::WaitingGate),
+        "completed" => Ok(WorkflowRunStatus::Completed),
+        "failed" => Ok(WorkflowRunStatus::Failed),
+        "cancelled" => Ok(WorkflowRunStatus::Cancelled),
+        _ => Err(StorageError::InvalidData(format!(
+            "unknown workflow run status: {raw}"
+        ))),
+    }
+}
+
+fn workflow_stage_kind_to_str(kind: WorkflowStageKind) -> &'static str {
+    match kind {
+        WorkflowStageKind::Agent => "agent",
+        WorkflowStageKind::HumanGate => "human_gate",
+    }
+}
+
+fn parse_workflow_stage_kind(raw: &str) -> Result<WorkflowStageKind, StorageError> {
+    match raw {
+        "agent" => Ok(WorkflowStageKind::Agent),
+        "human_gate" => Ok(WorkflowStageKind::HumanGate),
+        _ => Err(StorageError::InvalidData(format!(
+            "unknown workflow stage kind: {raw}"
+        ))),
+    }
+}
+
+fn workflow_stage_run_status_to_str(status: WorkflowStageRunStatus) -> &'static str {
+    match status {
+        WorkflowStageRunStatus::Pending => "pending",
+        WorkflowStageRunStatus::Running => "running",
+        WorkflowStageRunStatus::WaitingGate => "waiting_gate",
+        WorkflowStageRunStatus::Completed => "completed",
+        WorkflowStageRunStatus::Failed => "failed",
+        WorkflowStageRunStatus::Skipped => "skipped",
+        WorkflowStageRunStatus::Cancelled => "cancelled",
+    }
+}
+
+fn parse_workflow_stage_run_status(raw: &str) -> Result<WorkflowStageRunStatus, StorageError> {
+    match raw {
+        "pending" => Ok(WorkflowStageRunStatus::Pending),
+        "running" => Ok(WorkflowStageRunStatus::Running),
+        "waiting_gate" => Ok(WorkflowStageRunStatus::WaitingGate),
+        "completed" => Ok(WorkflowStageRunStatus::Completed),
+        "failed" => Ok(WorkflowStageRunStatus::Failed),
+        "skipped" => Ok(WorkflowStageRunStatus::Skipped),
+        "cancelled" => Ok(WorkflowStageRunStatus::Cancelled),
+        _ => Err(StorageError::InvalidData(format!(
+            "unknown workflow stage run status: {raw}"
+        ))),
+    }
+}
+
+fn compaction_trigger_kind_to_str(kind: CompactionTriggerKind) -> &'static str {
+    match kind {
+        CompactionTriggerKind::AutoThreshold => "auto_threshold",
+        CompactionTriggerKind::Manual => "manual",
+    }
+}
+
+fn parse_compaction_trigger_kind(raw: &str) -> Result<CompactionTriggerKind, StorageError> {
+    match raw {
+        "auto_threshold" => Ok(CompactionTriggerKind::AutoThreshold),
+        "manual" => Ok(CompactionTriggerKind::Manual),
+        _ => Err(StorageError::InvalidData(format!(
+            "unknown compaction trigger kind: {raw}"
+        ))),
+    }
+}
+
+fn compaction_strategy_to_str(strategy: CompactionStrategy) -> &'static str {
+    match strategy {
+        CompactionStrategy::SlidingWindow => "sliding_window",
+        CompactionStrategy::StructuredSummary => "structured_summary",
+    }
+}
+
+fn parse_compaction_strategy(raw: &str) -> Result<CompactionStrategy, StorageError> {
+    match raw {
+        "sliding_window" => Ok(CompactionStrategy::SlidingWindow),
+        "structured_summary" => Ok(CompactionStrategy::StructuredSummary),
+        _ => Err(StorageError::InvalidData(format!(
+            "unknown compaction strategy: {raw}"
+        ))),
     }
 }
 
