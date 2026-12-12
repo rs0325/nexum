@@ -9,17 +9,22 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
 
-use nexum_contracts::{ErrorCode, WorktreeInfo};
+use nexum_contracts::{ErrorCode, WorktreeDiffFileStat, WorktreeDiffResult, WorktreeInfo};
 use nexum_core::security::{strip_windows_verbatim_prefix, validate_git_branch_name};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 /// Git CLI 実行の既定タイムアウト（30 秒）。
 pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// `diff_worktree` が返却する統一 diff テキストの最大バイト数（512 KiB）。
+pub const MAX_WORKTREE_DIFF_BYTES: usize = 512 * 1024;
+
 const MAX_WORKTREE_SLUG_LEN: usize = 64;
+const MAX_DIFF_STDERR_BYTES: usize = 64 * 1024;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -318,30 +323,73 @@ impl GitWorktreeManager {
         Ok(())
     }
 
-    async fn run_git(&self, repo_root: &Path, args: &[&OsStr]) -> Result<Output, WorktreeError> {
-        let mut cmd = Command::new("git");
-        cmd.args(["-c", "core.quotePath=false"]);
-        cmd.arg("-C").arg(repo_root);
-        cmd.args(args);
-        cmd.env("GIT_TERMINAL_PROMPT", "0");
-        cmd.env("LC_ALL", "C");
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        cmd.kill_on_drop(true);
-
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(CREATE_NO_WINDOW);
+    /// 指定 worktree の差分統計および統一 diff テキスト（最大 512 KiB）を取得する。
+    pub async fn diff_worktree(
+        &self,
+        worktree_path: &Path,
+        staged: bool,
+    ) -> Result<WorktreeDiffResult, WorktreeError> {
+        if !self.is_git_repository(worktree_path).await? {
+            return Err(WorktreeError::NotGitRepository(
+                worktree_path.to_string_lossy().into_owned(),
+            ));
         }
 
-        let command_label = format!(
-            "git {}",
-            args.iter()
-                .map(|a| a.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        let mut numstat_args: Vec<&OsStr> = vec![OsStr::new("diff")];
+        if staged {
+            numstat_args.push(OsStr::new("--cached"));
+        }
+        numstat_args.extend_from_slice(&[
+            OsStr::new("--numstat"),
+            OsStr::new("--no-color"),
+            OsStr::new("--no-ext-diff"),
+        ]);
+
+        let numstat_output = self.run_git(worktree_path, &numstat_args).await?;
+        if !numstat_output.status.success() {
+            return Err(git_failed_error("diff --numstat", &numstat_output));
+        }
+        let files = parse_diff_numstat(&String::from_utf8_lossy(&numstat_output.stdout));
+
+        let mut diff_args: Vec<&OsStr> = vec![OsStr::new("diff")];
+        if staged {
+            diff_args.push(OsStr::new("--cached"));
+        }
+        diff_args.extend_from_slice(&[
+            OsStr::new("--no-color"),
+            OsStr::new("--no-ext-diff"),
+            OsStr::new("--unified=3"),
+        ]);
+
+        let diff_output = self
+            .run_git_bounded_stdout(worktree_path, &diff_args, MAX_WORKTREE_DIFF_BYTES)
+            .await?;
+        if !diff_output.status.success() {
+            return Err(WorktreeError::GitFailed {
+                command: "diff --unified=3".to_owned(),
+                code: diff_output.status.code(),
+                stderr: String::from_utf8_lossy(&diff_output.stderr).into_owned(),
+            });
+        }
+
+        let (diff_text, prefix_truncated) =
+            truncate_utf8_bytes(&diff_output.stdout_prefix, MAX_WORKTREE_DIFF_BYTES);
+        let truncated =
+            prefix_truncated || diff_output.total_stdout_bytes > MAX_WORKTREE_DIFF_BYTES as u64;
+
+        Ok(WorktreeDiffResult {
+            worktree_path: normalize_worktree_display_path(&worktree_path.to_string_lossy()),
+            staged,
+            diff_text,
+            truncated,
+            total_bytes: diff_output.total_stdout_bytes,
+            files,
+        })
+    }
+
+    async fn run_git(&self, repo_root: &Path, args: &[&OsStr]) -> Result<Output, WorktreeError> {
+        let mut cmd = build_git_command(repo_root, args);
+        let command_label = format_git_command_label(args);
 
         let output = tokio::time::timeout(self.timeout, cmd.output())
             .await
@@ -353,6 +401,235 @@ impl GitWorktreeManager {
 
         Ok(output)
     }
+
+    async fn run_git_bounded_stdout(
+        &self,
+        repo_root: &Path,
+        args: &[&OsStr],
+        max_stdout_bytes: usize,
+    ) -> Result<BoundedGitOutput, WorktreeError> {
+        let mut cmd = build_git_command(repo_root, args);
+        let command_label = format_git_command_label(args);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| WorktreeError::Io(format!("{command_label}: {err}")))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| WorktreeError::Io(format!("{command_label}: failed to pipe stdout")))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| WorktreeError::Io(format!("{command_label}: failed to pipe stderr")))?;
+
+        // 境界判定のため最大 4 バイト余裕を持って先頭チャンクのみメモリ保持し、残りは総バイト数だけ数えて破棄する。
+        let capture_limit = max_stdout_bytes.saturating_add(4);
+        let work = async {
+            let stdout_fut = read_bounded_and_count(stdout, capture_limit);
+            let stderr_fut = read_bounded_and_count(stderr, MAX_DIFF_STDERR_BYTES);
+            let wait_fut = child.wait();
+            let (stdout_res, stderr_res, status_res) =
+                tokio::join!(stdout_fut, stderr_fut, wait_fut);
+            let (stdout_prefix, total_stdout_bytes) = stdout_res?;
+            let (stderr_bytes, _) = stderr_res?;
+            let status = status_res?;
+            Ok::<BoundedGitOutput, std::io::Error>(BoundedGitOutput {
+                status,
+                stdout_prefix,
+                total_stdout_bytes,
+                stderr: stderr_bytes,
+            })
+        };
+
+        tokio::time::timeout(self.timeout, work)
+            .await
+            .map_err(|_| WorktreeError::Timeout {
+                command: command_label.clone(),
+                timeout_secs: self.timeout.as_secs(),
+            })?
+            .map_err(|err| WorktreeError::Io(format!("{command_label}: {err}")))
+    }
+}
+
+struct BoundedGitOutput {
+    status: ExitStatus,
+    stdout_prefix: Vec<u8>,
+    total_stdout_bytes: u64,
+    stderr: Vec<u8>,
+}
+
+fn build_git_command(repo_root: &Path, args: &[&OsStr]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.quotePath=false"]);
+    cmd.arg("-C").arg(repo_root);
+    cmd.args(args);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("LC_ALL", "C");
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd
+}
+
+fn format_git_command_label(args: &[&OsStr]) -> String {
+    format!(
+        "git {}",
+        args.iter()
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+async fn read_bounded_and_count<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    capture_limit: usize,
+) -> std::io::Result<(Vec<u8>, u64)> {
+    let mut captured = Vec::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if captured.len() < capture_limit {
+            let remaining = capture_limit - captured.len();
+            let take = remaining.min(n);
+            captured.extend_from_slice(&buf[..take]);
+        }
+    }
+    Ok((captured, total))
+}
+
+/// `git diff --numstat` の標準出力を解析する純粋関数。
+///
+/// 各行 `<additions>\t<deletions>\t<path>` を `WorktreeDiffFileStat` に変換する。
+/// バイナリファイル行（`-\t-\t<path>`）は `is_binary = true`、増減行数は `0` として扱う。
+pub fn parse_diff_numstat(output: &str) -> Vec<WorktreeDiffFileStat> {
+    let mut stats = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let (Some(add_str), Some(del_str), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        if add_str == "-" && del_str == "-" {
+            stats.push(WorktreeDiffFileStat {
+                path: path.to_owned(),
+                additions: 0,
+                deletions: 0,
+                is_binary: true,
+            });
+        } else {
+            let additions = add_str
+                .parse::<u64>()
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+                .unwrap_or(0);
+            let deletions = del_str
+                .parse::<u64>()
+                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+                .unwrap_or(0);
+            stats.push(WorktreeDiffFileStat {
+                path: path.to_owned(),
+                additions,
+                deletions,
+                is_binary: false,
+            });
+        }
+    }
+    stats
+}
+
+/// バイト列を UTF-8 文字境界を壊さずに最大 `max_bytes` バイト以内へ安全に切り詰める純粋関数。
+///
+/// 返り値の 2 要素目は切り詰めが発生した場合に `true` となる。
+pub fn truncate_utf8_bytes(bytes: &[u8], max_bytes: usize) -> (String, bool) {
+    if max_bytes == 0 {
+        return (String::new(), !bytes.is_empty());
+    }
+
+    if bytes.len() <= max_bytes {
+        let text = String::from_utf8_lossy(bytes);
+        if text.len() <= max_bytes {
+            return (text.into_owned(), false);
+        }
+        return (truncate_str_on_char_boundary(&text, max_bytes), true);
+    }
+
+    let prefix = &bytes[..max_bytes];
+    match std::str::from_utf8(prefix) {
+        Ok(valid) => (valid.to_owned(), true),
+        Err(err) if err.error_len().is_none() => {
+            // 末尾でマルチバイト UTF-8 文字が分断されただけなので直前の完全文字境界で切る。
+            let valid = std::str::from_utf8(&prefix[..err.valid_up_to()]).unwrap_or("");
+            (valid.to_owned(), true)
+        }
+        Err(_) => {
+            // 不正 UTF-8 バイトを含む場合は末尾の不完全シーケンスを除外したうえで lossy 変換し、
+            // 文字境界かつ max_bytes 以内へ収める。
+            let trimmed = strip_trailing_incomplete_utf8(prefix);
+            let lossy = String::from_utf8_lossy(trimmed);
+            (truncate_str_on_char_boundary(&lossy, max_bytes), true)
+        }
+    }
+}
+
+fn truncate_str_on_char_boundary(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn strip_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
+    let mut len = bytes.len();
+    let mut inspected = 0usize;
+    while len > 0 && inspected < 4 {
+        let start = len - 1;
+        let b = bytes[start];
+        if b & 0b1100_0000 != 0b1000_0000 {
+            let expected_len = if b < 0x80 {
+                1
+            } else if b & 0b1110_0000 == 0b1100_0000 {
+                2
+            } else if b & 0b1111_0000 == 0b1110_0000 {
+                3
+            } else if b & 0b1111_1000 == 0b1111_0000 {
+                4
+            } else {
+                1
+            };
+            let actual_len = bytes.len() - start;
+            if actual_len < expected_len {
+                return &bytes[..start];
+            }
+            return bytes;
+        }
+        len -= 1;
+        inspected += 1;
+    }
+    bytes
 }
 
 /// `git worktree list --porcelain` の標準出力を解析する純粋関数。
@@ -895,5 +1172,81 @@ bare
                 Path::new(&long_child_plain),
             ));
         }
+    }
+
+    #[test]
+    fn parse_diff_numstatが通常ファイルとバイナリファイルと空白パスとrenameとパス内タブを正確に解析する()
+     {
+        let sample = "\
+12\t3\tsrc/main.rs\r\n\
+-\t-\tassets/logo image.png\n\
+0\t5\tREADME.md\n\
+1\t1\tsrc/{old.rs => new.rs}\n\
+1\t0\tdir/a\tb.txt\n\
+invalid_line_without_tabs\n";
+
+        let stats = parse_diff_numstat(sample);
+        assert_eq!(stats.len(), 5);
+
+        assert_eq!(stats[0].path, "src/main.rs");
+        assert_eq!(stats[0].additions, 12);
+        assert_eq!(stats[0].deletions, 3);
+        assert!(!stats[0].is_binary);
+
+        assert_eq!(stats[1].path, "assets/logo image.png");
+        assert_eq!(stats[1].additions, 0);
+        assert_eq!(stats[1].deletions, 0);
+        assert!(stats[1].is_binary);
+
+        assert_eq!(stats[2].path, "README.md");
+        assert_eq!(stats[2].additions, 0);
+        assert_eq!(stats[2].deletions, 5);
+        assert!(!stats[2].is_binary);
+
+        assert_eq!(stats[3].path, "src/{old.rs => new.rs}");
+        assert_eq!(stats[3].additions, 1);
+        assert_eq!(stats[3].deletions, 1);
+        assert!(!stats[3].is_binary);
+
+        assert_eq!(stats[4].path, "dir/a\tb.txt");
+        assert_eq!(stats[4].additions, 1);
+        assert_eq!(stats[4].deletions, 0);
+        assert!(!stats[4].is_binary);
+    }
+
+    #[test]
+    fn truncate_utf8_bytesが日本語マルチバイト境界を壊さず安全に切り詰める() {
+        // 「あいうえお」= 3 bytes * 5 = 15 bytes
+        let jp = "あいうえお";
+        assert_eq!(jp.len(), 15);
+
+        // ちょうど収まる場合は切り詰めなし
+        let (exact, trunc_exact) = truncate_utf8_bytes(jp.as_bytes(), 15);
+        assert_eq!(exact, jp);
+        assert!(!trunc_exact);
+
+        // 7 バイト指定 -> 2 文字（6 バイト）で安全に切り詰め
+        let (cut7, trunc7) = truncate_utf8_bytes(jp.as_bytes(), 7);
+        assert_eq!(cut7, "あい");
+        assert!(trunc7);
+        assert!(cut7.len() <= 7);
+
+        // 8 バイト指定 -> 2 文字（6 バイト）で安全に切り詰め
+        let (cut8, trunc8) = truncate_utf8_bytes(jp.as_bytes(), 8);
+        assert_eq!(cut8, "あい");
+        assert!(trunc8);
+        assert!(cut8.len() <= 8);
+
+        // 4 バイト絵文字境界
+        let emoji = "🦀🚀🎉";
+        let (cut_emoji, trunc_emoji) = truncate_utf8_bytes(emoji.as_bytes(), 5);
+        assert_eq!(cut_emoji, "🦀");
+        assert!(trunc_emoji);
+        assert!(cut_emoji.len() <= 5);
+
+        // max_bytes == 0
+        let (empty, trunc_zero) = truncate_utf8_bytes(b"abc", 0);
+        assert!(empty.is_empty());
+        assert!(trunc_zero);
     }
 }

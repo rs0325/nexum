@@ -11,7 +11,9 @@ use nexum_drivers::pty::{
     PTY_MAX_COLS, PTY_MAX_ROWS, PTY_MAX_WRITE_BYTES, PTY_SCROLLBACK_LIMIT, PtyError,
     PtyLifecycleEvent, PtyManager, ScrollbackRingBuffer,
 };
-use nexum_drivers::worktree::{GitWorktreeManager, WorktreeError, parse_worktree_porcelain};
+use nexum_drivers::worktree::{
+    GitWorktreeManager, MAX_WORKTREE_DIFF_BYTES, WorktreeError, parse_worktree_porcelain,
+};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::{Instant, timeout};
 
@@ -703,4 +705,118 @@ async fn pty自然終了時のexit_code0と1回限りのイベント発火と終
     assert!(manager.remove_exited_pty(&info.pty_id));
     assert!(!manager.remove_exited_pty(&info.pty_id));
     assert!(manager.get_pty(&info.pty_id).is_none());
+}
+
+#[tokio::test]
+async fn git_worktree_diffがunstagedとstagedとバイナリと512kib超過マルチバイトと非gitを正しく処理する()
+ {
+    let temp = TempDirGuard::new("wt-diff");
+    let repo_dir = temp.path().join("repo");
+    let non_git_dir = temp.path().join("non-git");
+    fs::create_dir_all(&repo_dir).expect("create repo_dir");
+    fs::create_dir_all(&non_git_dir).expect("create non_git_dir");
+    init_test_git_repo(&repo_dir);
+
+    // 初期コミットにバイナリファイルとテキストファイルを追加
+    fs::write(repo_dir.join("notes.txt"), "line1\nline2\nline3\n").expect("write notes.txt");
+    fs::write(repo_dir.join("icon.bin"), [0u8, 1, 2, 3, 0, 255]).expect("write icon.bin");
+    run_git_sync(&repo_dir, &["add", "notes.txt", "icon.bin"]);
+    run_git_sync(&repo_dir, &["commit", "-m", "chore: add fixtures"]);
+
+    let manager = GitWorktreeManager::new();
+
+    // 1. 非 Git ディレクトリは NotGitRepository エラー
+    let non_git_err = manager
+        .diff_worktree(&non_git_dir, false)
+        .await
+        .expect_err("non-git dir must fail");
+    assert!(matches!(non_git_err, WorktreeError::NotGitRepository(_)));
+
+    // 2. unstaged 変更（テキスト 1 削除・2 追加 + バイナリ変更）
+    fs::write(
+        repo_dir.join("notes.txt"),
+        "line1\nline2-updated\nline3\nline4-added\n",
+    )
+    .expect("modify notes.txt");
+    fs::write(repo_dir.join("icon.bin"), [0u8, 9, 8, 7, 0, 254, 128]).expect("modify icon.bin");
+
+    let unstaged = manager
+        .diff_worktree(&repo_dir, false)
+        .await
+        .expect("diff unstaged");
+    assert!(!unstaged.staged);
+    assert!(!unstaged.truncated);
+    assert!(unstaged.total_bytes > 0);
+    assert_eq!(unstaged.diff_text.len() as u64, unstaged.total_bytes);
+    assert!(unstaged.diff_text.contains("line2-updated"));
+    assert!(unstaged.diff_text.contains("line4-added"));
+    assert_eq!(
+        normalize_cmp(Path::new(&unstaged.worktree_path)),
+        normalize_cmp(&repo_dir)
+    );
+
+    let notes_stat = unstaged
+        .files
+        .iter()
+        .find(|f| f.path == "notes.txt")
+        .expect("notes.txt stat");
+    assert_eq!(notes_stat.additions, 2);
+    assert_eq!(notes_stat.deletions, 1);
+    assert!(!notes_stat.is_binary);
+
+    let bin_stat = unstaged
+        .files
+        .iter()
+        .find(|f| f.path == "icon.bin")
+        .expect("icon.bin stat");
+    assert_eq!(bin_stat.additions, 0);
+    assert_eq!(bin_stat.deletions, 0);
+    assert!(bin_stat.is_binary);
+
+    // まだ stage していないので staged=true は空
+    let staged_empty = manager
+        .diff_worktree(&repo_dir, true)
+        .await
+        .expect("diff staged empty");
+    assert!(staged_empty.staged);
+    assert!(!staged_empty.truncated);
+    assert_eq!(staged_empty.total_bytes, 0);
+    assert!(staged_empty.diff_text.is_empty());
+    assert!(staged_empty.files.is_empty());
+
+    // 3. git add 後は staged=true に差分が現れ、unstaged は空になる
+    run_git_sync(&repo_dir, &["add", "notes.txt", "icon.bin"]);
+    let staged = manager
+        .diff_worktree(&repo_dir, true)
+        .await
+        .expect("diff staged");
+    assert!(staged.staged);
+    assert!(!staged.truncated);
+    assert!(staged.diff_text.contains("line2-updated"));
+    assert_eq!(staged.files.len(), 2);
+
+    let unstaged_after_add = manager
+        .diff_worktree(&repo_dir, false)
+        .await
+        .expect("diff unstaged after add");
+    assert_eq!(unstaged_after_add.total_bytes, 0);
+    assert!(unstaged_after_add.files.is_empty());
+
+    // 4. 512 KiB 超過のマルチバイト日本語テキスト diff が文字境界を壊さず安全に切り詰められる
+    let jp_line = "日本語テスト行あいうえおかきくけこさしすせそ\n";
+    let mut big_content = String::with_capacity(MAX_WORKTREE_DIFF_BYTES + 128 * 1024);
+    while big_content.len() < MAX_WORKTREE_DIFF_BYTES + 64 * 1024 {
+        big_content.push_str(jp_line);
+    }
+    fs::write(repo_dir.join("notes.txt"), &big_content).expect("write large jp notes.txt");
+
+    let large_diff = manager
+        .diff_worktree(&repo_dir, false)
+        .await
+        .expect("diff large multibyte");
+    assert!(large_diff.truncated);
+    assert!(large_diff.diff_text.len() <= MAX_WORKTREE_DIFF_BYTES);
+    assert!(large_diff.total_bytes > MAX_WORKTREE_DIFF_BYTES as u64);
+    assert!(std::str::from_utf8(large_diff.diff_text.as_bytes()).is_ok());
+    assert!(!large_diff.diff_text.contains('\u{FFFD}'));
 }

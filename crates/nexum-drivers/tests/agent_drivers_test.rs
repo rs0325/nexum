@@ -12,7 +12,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use nexum_contracts::{
-    AuthLayer, DriverTurnInput, ExecutionTarget, LeaseToken, NormalizedAgentEvent, TurnStopReason,
+    AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, AuthLayer,
+    DriverTurnInput, ExecutionTarget, LeaseToken, NormalizedAgentEvent, TurnStopReason,
 };
 use nexum_core::driver::{AgentDriver, DriverError, SessionStartSpec};
 use nexum_core::id::new_id;
@@ -1115,4 +1116,673 @@ async fn check_availabilityが空文字とディレクトリと拡張子なし�
     let claude_shim = ClaudeCliDriver::new("claude:shim", "Claude Shim", shim_str, vec![]);
     assert!(!acp_shim.check_availability().await.available);
     assert!(!claude_shim.check_availability().await.available);
+}
+
+async fn wait_for_attention_required(
+    rx: &mut mpsc::Receiver<NormalizedAgentEvent>,
+    target_turn_id: &str,
+) -> (
+    String,
+    Option<AttentionKind>,
+    Option<String>,
+    Option<String>,
+    Vec<AttentionOption>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for AttentionRequired")
+            .expect("event channel closed before AttentionRequired");
+        if let NormalizedAgentEvent::AttentionRequired {
+            turn_id,
+            attention_id,
+            kind,
+            title,
+            payload_json,
+            options,
+            ..
+        } = event
+            && turn_id == target_turn_id
+        {
+            return (attention_id, kind, title, payload_json, options);
+        }
+    }
+}
+
+#[tokio::test]
+async fn acpドライバーの双方向承認ブリッジが承認と拒否と不正決定保護とキャンセルとタイムアウトを処理する()
+ {
+    let _env_read = ENV_LOCK.read().await;
+    let workdir = make_temp_workdir("acp-permission");
+    let bin = mock_cli_binary().to_string_lossy().into_owned();
+    let driver = AcpDriver::new(
+        "acp:perm",
+        "ACP Perm",
+        bin.clone(),
+        vec!["--mode".to_owned(), "acp".to_owned()],
+    );
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let session = driver
+        .start_session(local_spec("acp:perm", &workdir), tx)
+        .await
+        .expect("start acp perm session");
+
+    // 1. Approve (AllowOnce)
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "perm-1".to_owned(),
+            prompt: "[PERMISSION] allow once".to_owned(),
+        })
+        .await
+        .expect("send perm-1");
+    let (att_id, kind, title, payload_json, options) =
+        wait_for_attention_required(&mut rx, "perm-1").await;
+    assert_eq!(kind, Some(AttentionKind::ToolApproval));
+    assert_eq!(title.as_deref(), Some("run_shell_command"));
+    assert!(
+        payload_json
+            .as_deref()
+            .is_some_and(|p| p.contains("tc-perm-1") && p.contains("echo hi"))
+    );
+    assert_eq!(options.len(), 3);
+    assert_eq!(options[0].tone, AttentionOptionTone::ApproveOnce);
+    assert_eq!(options[1].tone, AttentionOptionTone::ApproveAlways);
+    assert_eq!(options[2].tone, AttentionOptionTone::Deny);
+
+    // 不適合決定（SecretResponse）は InvalidState を返すが Responder を喪失させない
+    let bad_err = session
+        .resolve_attention(
+            &att_id,
+            AttentionDecision::SecretResponse {
+                value: "should-not-consume".to_owned(),
+            },
+        )
+        .await
+        .expect_err("SecretResponse must be rejected for ACP permission");
+    assert!(matches!(bad_err, DriverError::InvalidState(_)));
+
+    // 同じ attention_id へ Approve で再回答して完走できる
+    session
+        .resolve_attention(&att_id, AttentionDecision::Approve)
+        .await
+        .expect("resolve perm-1 with Approve");
+    let (ev1, stop1) = collect_until_turn_finished(&mut rx, "perm-1").await;
+    assert_eq!(stop1, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev1), "perm:selected:allow_once");
+
+    // 2. ApproveAlways
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "perm-2".to_owned(),
+            prompt: "[PERMISSION] allow always".to_owned(),
+        })
+        .await
+        .expect("send perm-2");
+    let (att_id2, ..) = wait_for_attention_required(&mut rx, "perm-2").await;
+    session
+        .resolve_attention(&att_id2, AttentionDecision::ApproveAlways)
+        .await
+        .expect("resolve perm-2 with ApproveAlways");
+    let (ev2, stop2) = collect_until_turn_finished(&mut rx, "perm-2").await;
+    assert_eq!(stop2, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev2), "perm:selected:allow_always");
+
+    // 3. Deny (RejectOnce へ写像)
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "perm-3".to_owned(),
+            prompt: "[PERMISSION] deny".to_owned(),
+        })
+        .await
+        .expect("send perm-3");
+    let (att_id3, ..) = wait_for_attention_required(&mut rx, "perm-3").await;
+    session
+        .resolve_attention(
+            &att_id3,
+            AttentionDecision::Deny {
+                reason: Some("unsafe command".to_owned()),
+            },
+        )
+        .await
+        .expect("resolve perm-3 with Deny");
+    let (ev3, stop3) = collect_until_turn_finished(&mut rx, "perm-3").await;
+    assert_eq!(stop3, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev3), "perm:selected:reject_once");
+
+    // 4. SelectOption
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "perm-4".to_owned(),
+            prompt: "[PERMISSION] select option".to_owned(),
+        })
+        .await
+        .expect("send perm-4");
+    let (att_id4, ..) = wait_for_attention_required(&mut rx, "perm-4").await;
+    session
+        .resolve_attention(
+            &att_id4,
+            AttentionDecision::SelectOption {
+                option_id: "reject_once".to_owned(),
+            },
+        )
+        .await
+        .expect("resolve perm-4 with SelectOption");
+    let (ev4, stop4) = collect_until_turn_finished(&mut rx, "perm-4").await;
+    assert_eq!(stop4, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev4), "perm:selected:reject_once");
+
+    // 5. 承認待ち中の cancel_turn でハングせず Cancelled 終了する
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "perm-cancel".to_owned(),
+            prompt: "[PERMISSION] cancel while waiting".to_owned(),
+        })
+        .await
+        .expect("send perm-cancel");
+    let (att_cancel_id, ..) = wait_for_attention_required(&mut rx, "perm-cancel").await;
+    session
+        .cancel_turn()
+        .await
+        .expect("cancel_turn during pending permission");
+    let (_ev_cancel, stop_cancel) = collect_until_turn_finished(&mut rx, "perm-cancel").await;
+    assert_eq!(stop_cancel, TurnStopReason::Cancelled);
+    // キャンセル済み attention_id はマップから解放済み
+    assert!(matches!(
+        session
+            .resolve_attention(&att_cancel_id, AttentionDecision::Approve)
+            .await,
+        Err(DriverError::InvalidState(_))
+    ));
+    session.shutdown().await.expect("shutdown perm session");
+
+    // 6. 短縮タイムアウト注入で未解決権限要求が自動的に Cancelled 解放される
+    let timeout_driver = AcpDriver::new(
+        "acp:perm-timeout",
+        "ACP Perm Timeout",
+        bin,
+        vec!["--mode".to_owned(), "acp".to_owned()],
+    )
+    .with_permission_timeout(Duration::from_millis(120));
+    let (tx_to, mut rx_to) = mpsc::channel(128);
+    let to_session = timeout_driver
+        .start_session(local_spec("acp:perm-timeout", &workdir), tx_to)
+        .await
+        .expect("start timeout acp session");
+    to_session
+        .send_turn(DriverTurnInput {
+            turn_id: "perm-timeout".to_owned(),
+            prompt: "[PERMISSION] wait timeout".to_owned(),
+        })
+        .await
+        .expect("send perm-timeout");
+    let (att_to_id, ..) = wait_for_attention_required(&mut rx_to, "perm-timeout").await;
+    let (ev_to, stop_to) = collect_until_turn_finished(&mut rx_to, "perm-timeout").await;
+    assert_eq!(stop_to, TurnStopReason::Cancelled);
+    assert_eq!(collect_text(&ev_to), "perm:cancelled");
+    assert!(matches!(
+        to_session
+            .resolve_attention(&att_to_id, AttentionDecision::Approve)
+            .await,
+        Err(DriverError::InvalidState(_))
+    ));
+    to_session
+        .shutdown()
+        .await
+        .expect("shutdown timeout session");
+}
+
+#[tokio::test]
+async fn mockドライバーが3種attention待機と機密非漏洩とキャンセルを正しく処理する() {
+    let _env_read = ENV_LOCK.read().await;
+    let workdir = make_temp_workdir("mock-attention");
+    let mock = MockDriver::new();
+    let (tx, mut rx) = mpsc::channel(128);
+    let session = mock
+        .start_session(local_spec("mock", &workdir), tx)
+        .await
+        .expect("start mock attention session");
+
+    // 1. ToolApproval
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "m-att-1".to_owned(),
+            prompt: "[APPROVAL] run tool".to_owned(),
+        })
+        .await
+        .expect("send approval turn");
+    let (att1, kind1, _, _, opts1) = wait_for_attention_required(&mut rx, "m-att-1").await;
+    assert_eq!(kind1, Some(AttentionKind::ToolApproval));
+    assert_eq!(opts1.len(), 3);
+    assert_eq!(opts1[0].tone, AttentionOptionTone::ApproveOnce);
+    assert_eq!(opts1[1].tone, AttentionOptionTone::ApproveAlways);
+    assert_eq!(opts1[2].tone, AttentionOptionTone::Deny);
+
+    // 不適合決定は消費されずにエラー
+    assert!(matches!(
+        session
+            .resolve_attention(
+                &att1,
+                AttentionDecision::SecretResponse {
+                    value: "nope".to_owned(),
+                },
+            )
+            .await,
+        Err(DriverError::InvalidState(_))
+    ));
+
+    session
+        .resolve_attention(&att1, AttentionDecision::ApproveAlways)
+        .await
+        .expect("resolve approval");
+    let (ev1, stop1) = collect_until_turn_finished(&mut rx, "m-att-1").await;
+    assert_eq!(stop1, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev1), "approved_always");
+    assert!(ev1.iter().any(|e| matches!(
+        e,
+        NormalizedAgentEvent::ToolCallCompleted {
+            is_error: false,
+            summary: Some(s),
+            ..
+        } if s == "approved_always"
+    )));
+
+    // 2. ClarificationQuestion
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "m-att-2".to_owned(),
+            prompt: "[QUESTION] choose option".to_owned(),
+        })
+        .await
+        .expect("send question turn");
+    let (att2, kind2, _, _, opts2) = wait_for_attention_required(&mut rx, "m-att-2").await;
+    assert_eq!(kind2, Some(AttentionKind::ClarificationQuestion));
+    assert_eq!(opts2.len(), 2);
+    assert_eq!(opts2[0].option_id, "opt_1");
+    assert_eq!(opts2[1].option_id, "opt_2");
+    assert_eq!(opts2[0].tone, AttentionOptionTone::Neutral);
+
+    session
+        .resolve_attention(
+            &att2,
+            AttentionDecision::TextResponse {
+                text: "use option B".to_owned(),
+            },
+        )
+        .await
+        .expect("resolve question");
+    let (ev2, stop2) = collect_until_turn_finished(&mut rx, "m-att-2").await;
+    assert_eq!(stop2, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev2), "question_answered:use option B");
+
+    // 3. SecretInput（平文秘密値が全イベント列に一切含まれないことを厳密検証）
+    let secret_plaintext = "SUPER_SECRET_CREDENTIAL_99887766";
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "m-att-3".to_owned(),
+            prompt: "[SECRET] provide token".to_owned(),
+        })
+        .await
+        .expect("send secret turn");
+    let (att3, kind3, _, _, opts3) = wait_for_attention_required(&mut rx, "m-att-3").await;
+    assert_eq!(kind3, Some(AttentionKind::SecretInput));
+    assert!(opts3.is_empty());
+
+    // Approve 等は SecretInput に不適合
+    assert!(matches!(
+        session
+            .resolve_attention(&att3, AttentionDecision::Approve)
+            .await,
+        Err(DriverError::InvalidState(_))
+    ));
+
+    session
+        .resolve_attention(
+            &att3,
+            AttentionDecision::SecretResponse {
+                value: secret_plaintext.to_owned(),
+            },
+        )
+        .await
+        .expect("resolve secret");
+    let (ev3, stop3) = collect_until_turn_finished(&mut rx, "m-att-3").await;
+    assert_eq!(stop3, TurnStopReason::Completed);
+    assert_eq!(
+        collect_text(&ev3),
+        format!("secret_accepted=true (len={})", secret_plaintext.len())
+    );
+    for ev in &ev3 {
+        let serialized = serde_json::to_string(ev).expect("serialize event");
+        assert!(
+            !serialized.contains(secret_plaintext),
+            "secret plaintext leaked in event: {serialized}"
+        );
+    }
+
+    // 4. 待機中 cancel_turn で即座に Cancelled 終了する
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "m-att-cancel".to_owned(),
+            prompt: "[APPROVAL] cancel me".to_owned(),
+        })
+        .await
+        .expect("send cancel attention turn");
+    let (att_c, ..) = wait_for_attention_required(&mut rx, "m-att-cancel").await;
+    session
+        .cancel_turn()
+        .await
+        .expect("cancel during mock attention wait");
+    let (_ev_c, stop_c) = collect_until_turn_finished(&mut rx, "m-att-cancel").await;
+    assert_eq!(stop_c, TurnStopReason::Cancelled);
+    assert!(matches!(
+        session
+            .resolve_attention(&att_c, AttentionDecision::Approve)
+            .await,
+        Err(DriverError::InvalidState(_))
+    ));
+
+    session.shutdown().await.expect("shutdown mock attention");
+}
+
+#[tokio::test]
+async fn acpドライバーがゼロタイムアウト権限要求で喪失ハングせずcancelled終了する() {
+    let _env_read = ENV_LOCK.read().await;
+    let workdir = make_temp_workdir("acp-perm-zero-timeout");
+    let bin = mock_cli_binary().to_string_lossy().into_owned();
+    let driver = AcpDriver::new(
+        "acp:perm-zero-timeout",
+        "ACP Perm Zero Timeout",
+        bin,
+        vec!["--mode".to_owned(), "acp".to_owned()],
+    )
+    .with_permission_timeout(Duration::ZERO);
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let session = driver
+        .start_session(local_spec("acp:perm-zero-timeout", &workdir), tx)
+        .await
+        .expect("start zero-timeout acp session");
+
+    // 複数回連続実行し、ロック保持下 spawn により map.insert 前発火レースが起きないことを検証する
+    for i in 0..5 {
+        let turn_id = format!("perm-zero-{i}");
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: turn_id.clone(),
+                prompt: format!("[PERMISSION] zero timeout {i}"),
+            })
+            .await
+            .expect("send zero-timeout permission turn");
+
+        let (events, stop) = collect_until_turn_finished(&mut rx, &turn_id).await;
+        assert_eq!(stop, TurnStopReason::Cancelled);
+        assert_eq!(collect_text(&events), "perm:cancelled");
+
+        for ev in &events {
+            if let NormalizedAgentEvent::AttentionRequired { attention_id, .. } = ev {
+                assert!(matches!(
+                    session
+                        .resolve_attention(attention_id, AttentionDecision::Approve)
+                        .await,
+                    Err(DriverError::InvalidState(_))
+                ));
+            }
+        }
+    }
+
+    session
+        .shutdown()
+        .await
+        .expect("shutdown zero-timeout session");
+}
+
+#[tokio::test]
+async fn acpドライバーのevent_tx満杯と受信側クローズ時に権限要求がdispatchループをブロックせずcancelled返却する()
+ {
+    let _env_read = ENV_LOCK.read().await;
+    let workdir = make_temp_workdir("acp-perm-backpressure");
+    let bin = mock_cli_binary().to_string_lossy().into_owned();
+    let driver = AcpDriver::new(
+        "acp:perm-backpressure",
+        "ACP Perm Backpressure",
+        bin,
+        vec!["--mode".to_owned(), "acp".to_owned()],
+    );
+
+    // 1. event_tx が満杯（capacity=1 が TurnStarted で埋まった状態）
+    let (tx_full, mut rx_full) = mpsc::channel(1);
+    let session_full = driver
+        .start_session(local_spec("acp:perm-backpressure", &workdir), tx_full)
+        .await
+        .expect("start full-channel acp session");
+    let bound = rx_full.recv().await.expect("ExternalSessionBound");
+    assert!(matches!(
+        bound,
+        NormalizedAgentEvent::ExternalSessionBound { .. }
+    ));
+
+    // send_turn が TurnStarted を 1 件投入してチャネルを満杯にする
+    session_full
+        .send_turn(DriverTurnInput {
+            turn_id: "perm-full".to_owned(),
+            prompt: "[PERMISSION] full channel".to_owned(),
+        })
+        .await
+        .expect("send perm-full");
+
+    // PERMISSION_EVENT_SEND_TIMEOUT (200ms) を超えるまで受信せず満杯状態を維持する
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let (ev_full, stop_full) = collect_until_turn_finished(&mut rx_full, "perm-full").await;
+    assert_eq!(stop_full, TurnStopReason::Cancelled);
+    assert_eq!(collect_text(&ev_full), "perm:cancelled");
+    assert!(
+        !ev_full
+            .iter()
+            .any(|e| matches!(e, NormalizedAgentEvent::AttentionRequired { .. })),
+        "AttentionRequired must not be emitted when event_tx timed out full"
+    );
+
+    // dispatch ループが生存しており後続の通常ターンを処理できること
+    session_full
+        .send_turn(DriverTurnInput {
+            turn_id: "after-full".to_owned(),
+            prompt: "alive".to_owned(),
+        })
+        .await
+        .expect("send follow-up turn after full channel");
+    let (ev_after, stop_after) = collect_until_turn_finished(&mut rx_full, "after-full").await;
+    assert_eq!(stop_after, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev_after), "acp-chunk-1 acp-chunk-2:alive");
+    session_full
+        .shutdown()
+        .await
+        .expect("shutdown full-channel session");
+
+    // 2. event_tx 受信側がクローズ済みの場合も即 Cancelled 返却しマップ清掃・ハングなし
+    let (tx_closed, rx_closed) = mpsc::channel(8);
+    let session_closed = driver
+        .start_session(local_spec("acp:perm-backpressure", &workdir), tx_closed)
+        .await
+        .expect("start closed-channel acp session");
+    drop(rx_closed);
+
+    session_closed
+        .send_turn(DriverTurnInput {
+            turn_id: "perm-closed".to_owned(),
+            prompt: "[PERMISSION] closed channel".to_owned(),
+        })
+        .await
+        .expect("send perm-closed");
+
+    // 権限要求が即 Cancelled 返却されてターンが完了するため、短時間で次ターン送信が可能になる
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match session_closed
+            .send_turn(DriverTurnInput {
+                turn_id: "perm-closed-followup".to_owned(),
+                prompt: "still responsive".to_owned(),
+            })
+            .await
+        {
+            Ok(()) => break,
+            Err(DriverError::InvalidState(_)) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(err) => panic!("expected first turn to finish via Cancelled, got: {err}"),
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), session_closed.shutdown())
+        .await
+        .expect("shutdown closed-channel session must not hang")
+        .expect("shutdown closed-channel session");
+}
+
+#[tokio::test]
+async fn mockドライバーの設定フラグ経由3種attention待機と待機中shutdown即時キャンセルを検証する() {
+    let _env_read = ENV_LOCK.read().await;
+    let workdir = make_temp_workdir("mock-attention-flags");
+
+    // 1. require_approval フラグ経由（プロンプト接頭辞なし）
+    let approval_mock = MockDriver::with_config(MockDriverConfig {
+        require_approval: true,
+        ..MockDriverConfig::default()
+    });
+    let (tx_a, mut rx_a) = mpsc::channel(64);
+    let sess_a = approval_mock
+        .start_session(local_spec("mock", &workdir), tx_a)
+        .await
+        .expect("start require_approval mock");
+    sess_a
+        .send_turn(DriverTurnInput {
+            turn_id: "flag-approval".to_owned(),
+            prompt: "ordinary prompt without prefix".to_owned(),
+        })
+        .await
+        .expect("send flag-approval");
+    let (att_a, kind_a, ..) = wait_for_attention_required(&mut rx_a, "flag-approval").await;
+    assert_eq!(kind_a, Some(AttentionKind::ToolApproval));
+    sess_a
+        .resolve_attention(&att_a, AttentionDecision::Approve)
+        .await
+        .expect("resolve flag-approval");
+    let (ev_a, stop_a) = collect_until_turn_finished(&mut rx_a, "flag-approval").await;
+    assert_eq!(stop_a, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev_a), "approved");
+    sess_a.shutdown().await.expect("shutdown require_approval");
+
+    // 2. require_question フラグ経由（プロンプト接頭辞なし）
+    let question_mock = MockDriver::with_config(MockDriverConfig {
+        require_question: true,
+        ..MockDriverConfig::default()
+    });
+    let (tx_q, mut rx_q) = mpsc::channel(64);
+    let sess_q = question_mock
+        .start_session(local_spec("mock", &workdir), tx_q)
+        .await
+        .expect("start require_question mock");
+    sess_q
+        .send_turn(DriverTurnInput {
+            turn_id: "flag-question".to_owned(),
+            prompt: "ordinary prompt without prefix".to_owned(),
+        })
+        .await
+        .expect("send flag-question");
+    let (att_q, kind_q, ..) = wait_for_attention_required(&mut rx_q, "flag-question").await;
+    assert_eq!(kind_q, Some(AttentionKind::ClarificationQuestion));
+    sess_q
+        .resolve_attention(
+            &att_q,
+            AttentionDecision::SelectOption {
+                option_id: "opt_1".to_owned(),
+            },
+        )
+        .await
+        .expect("resolve flag-question");
+    let (ev_q, stop_q) = collect_until_turn_finished(&mut rx_q, "flag-question").await;
+    assert_eq!(stop_q, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev_q), "question_selected:opt_1");
+    sess_q.shutdown().await.expect("shutdown require_question");
+
+    // 3. require_secret フラグ経由（プロンプト接頭辞なし・平文非漏洩）
+    let secret_mock = MockDriver::with_config(MockDriverConfig {
+        require_secret: true,
+        ..MockDriverConfig::default()
+    });
+    let (tx_s, mut rx_s) = mpsc::channel(64);
+    let sess_s = secret_mock
+        .start_session(local_spec("mock", &workdir), tx_s)
+        .await
+        .expect("start require_secret mock");
+    sess_s
+        .send_turn(DriverTurnInput {
+            turn_id: "flag-secret".to_owned(),
+            prompt: "ordinary prompt without prefix".to_owned(),
+        })
+        .await
+        .expect("send flag-secret");
+    let (att_s, kind_s, ..) = wait_for_attention_required(&mut rx_s, "flag-secret").await;
+    assert_eq!(kind_s, Some(AttentionKind::SecretInput));
+    let secret_val = "FLAG_SECRET_TOKEN_123456";
+    sess_s
+        .resolve_attention(
+            &att_s,
+            AttentionDecision::SecretResponse {
+                value: secret_val.to_owned(),
+            },
+        )
+        .await
+        .expect("resolve flag-secret");
+    let (ev_s, stop_s) = collect_until_turn_finished(&mut rx_s, "flag-secret").await;
+    assert_eq!(stop_s, TurnStopReason::Completed);
+    assert_eq!(
+        collect_text(&ev_s),
+        format!("secret_accepted=true (len={})", secret_val.len())
+    );
+    for ev in &ev_s {
+        let serialized = serde_json::to_string(ev).expect("serialize event");
+        assert!(!serialized.contains(secret_val));
+    }
+    sess_s.shutdown().await.expect("shutdown require_secret");
+
+    // 4. Attention 待機中の shutdown() で即座にキャンセル解除されること
+    let (tx_sd, mut rx_sd) = mpsc::channel(64);
+    let sess_sd = approval_mock
+        .start_session(local_spec("mock", &workdir), tx_sd)
+        .await
+        .expect("start shutdown-during-attention mock");
+    sess_sd
+        .send_turn(DriverTurnInput {
+            turn_id: "flag-shutdown".to_owned(),
+            prompt: "wait for shutdown".to_owned(),
+        })
+        .await
+        .expect("send flag-shutdown");
+    let (att_sd, ..) = wait_for_attention_required(&mut rx_sd, "flag-shutdown").await;
+
+    tokio::time::timeout(Duration::from_secs(2), sess_sd.shutdown())
+        .await
+        .expect("shutdown during mock attention wait must complete promptly")
+        .expect("shutdown during mock attention wait");
+
+    let (_ev_sd, stop_sd) = collect_until_turn_finished(&mut rx_sd, "flag-shutdown").await;
+    assert_eq!(stop_sd, TurnStopReason::Cancelled);
+    assert!(matches!(
+        sess_sd
+            .resolve_attention(&att_sd, AttentionDecision::Approve)
+            .await,
+        Err(DriverError::InvalidState(_))
+    ));
+    assert!(matches!(
+        sess_sd
+            .send_turn(DriverTurnInput {
+                turn_id: "after-shutdown".to_owned(),
+                prompt: "should fail".to_owned(),
+            })
+            .await,
+        Err(DriverError::InvalidState(_))
+    ));
 }
