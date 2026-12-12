@@ -5,22 +5,24 @@ pub mod drivers;
 pub mod events;
 pub mod m4;
 pub mod orchestrator;
+mod pwa;
 pub mod remote_auth;
 mod rpc;
 mod rpc_m4;
+mod rpc_m5;
 pub mod web_push;
 pub mod workflow;
 mod ws;
 
 pub use nexum_core::brand;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -107,6 +109,14 @@ pub struct DaemonOptions {
     pub lease_reaper_interval: Option<Duration>,
     /// 自デーモンの `owner_daemon_id` 上書き（未指定時は一意 ID を採番）。
     pub owner_daemon_id: Option<String>,
+    /// ビルド済み PWA (`apps/web/dist`) 配信ディレクトリ（未指定時は環境変数 `NEXUM_WEB_DIST_DIR` を参照）。
+    pub web_dist_dir: Option<PathBuf>,
+    /// 追加許可するリモート RP Origin 一覧（`https://...`、環境変数 `NEXUM_REMOTE_ORIGINS` と合成）。
+    pub allowed_remote_origins: Vec<String>,
+    /// テスト用: Web Push / Webhook のループバック宛て送信を許可する（本番では必ず `false`）。
+    pub push_allow_loopback_for_tests: bool,
+    /// テスト用: Web Push / Webhook の HTTP タイムアウト上書き。
+    pub push_request_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for DaemonOptions {
@@ -127,6 +137,16 @@ impl fmt::Debug for DaemonOptions {
             )
             .field("lease_reaper_interval", &self.lease_reaper_interval)
             .field("owner_daemon_id", &self.owner_daemon_id)
+            .field("has_web_dist_dir", &self.web_dist_dir.is_some())
+            .field(
+                "allowed_remote_origins_count",
+                &self.allowed_remote_origins.len(),
+            )
+            .field(
+                "push_allow_loopback_for_tests",
+                &self.push_allow_loopback_for_tests,
+            )
+            .field("push_request_timeout", &self.push_request_timeout)
             .finish()
     }
 }
@@ -192,6 +212,12 @@ pub struct AppState {
     pub remote_manager: Arc<FencedRemoteManager>,
     pub db_inspector: Arc<DbInspectorService>,
     pub sql_approval_requester: Arc<DaemonSqlApprovalRequester>,
+    pub bound_port: u16,
+    pub web_dist_dir: Option<PathBuf>,
+    pub known_rp_origins: Arc<Mutex<HashSet<String>>>,
+    pub remote_auth: remote_auth::RemoteAuthService,
+    pub remote_sessions: remote_auth::RemoteSessionRegistry,
+    pub push_service: Arc<web_push::PushService>,
 }
 
 impl AppState {
@@ -308,8 +334,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(handle_health))
         .route("/api/rpc", post(rpc::handle_rpc))
+        .route("/api/auth/status", get(pwa::handle_auth_status))
+        .route("/api/auth/pairing/redeem", post(pwa::handle_pairing_redeem))
+        .route(
+            "/api/auth/webauthn/register/start",
+            post(pwa::handle_webauthn_register_start),
+        )
+        .route(
+            "/api/auth/webauthn/register/finish",
+            post(pwa::handle_webauthn_register_finish),
+        )
+        .route(
+            "/api/auth/webauthn/login/start",
+            post(pwa::handle_webauthn_login_start),
+        )
+        .route(
+            "/api/auth/webauthn/login/finish",
+            post(pwa::handle_webauthn_login_finish),
+        )
+        .route("/api/auth/logout", post(pwa::handle_logout))
+        .route("/manifest.webmanifest", get(pwa::handle_manifest))
+        .route("/sw.js", get(pwa::handle_service_worker))
         .route("/ws", get(ws::handle_ws))
         .route("/ws/pty/{pty_id}", get(ws::handle_pty_ws))
+        .fallback(pwa::handle_spa_or_static)
         .layer(cors)
         .with_state(state)
 }
@@ -547,6 +595,86 @@ pub async fn start_daemon_with_options(
         config.data_dir.join("worktrees"),
     );
 
+    // 4.5 M5: VAPID Web Push・バックグラウンドディスパッチャ・リモート Passkey 認証基盤を初期化する。
+    let mut push_svc = match web_push::PushService::initialize(
+        storage.clone(),
+        Arc::clone(&secret_store),
+        config.data_dir.clone(),
+        web_push::default_vapid_subject(),
+    )
+    .await
+    {
+        Ok(svc) => svc,
+        Err(err) => {
+            ledger.close_postgres_if_shared().await;
+            storage.close().await;
+            return Err(io::Error::other(format!(
+                "failed to initialize push service: {err}"
+            )));
+        }
+    };
+    if options.push_allow_loopback_for_tests {
+        push_svc = push_svc
+            .with_allow_loopback_for_tests(true)
+            .map_err(|err| io::Error::other(format!("push loopback config failed: {err}")))?;
+    }
+    if let Some(timeout) = options.push_request_timeout {
+        push_svc = push_svc
+            .with_request_timeout(timeout)
+            .map_err(|err| io::Error::other(format!("push timeout config failed: {err}")))?;
+    }
+    let push_service = Arc::new(push_svc);
+
+    let push_cancel = CancellationToken::new();
+    let events_for_push_cb = events.clone();
+    let rt_handle = tokio::runtime::Handle::current();
+    let on_sub_removed: web_push::SubscriptionRemovedCallback =
+        Arc::new(move |subscription_id: String, reason: String| {
+            let events_clone = events_for_push_cb.clone();
+            rt_handle.spawn(async move {
+                let _ = events_clone
+                    .publish_daemon_event(
+                        None,
+                        DaemonEvent::PushSubscriptionRemoved {
+                            subscription_id,
+                            reason,
+                        },
+                    )
+                    .await;
+            });
+        });
+    let push_dispatcher = web_push::PushDispatcher::spawn(
+        Arc::clone(&push_service),
+        push_cancel,
+        Some(on_sub_removed),
+    );
+    events.set_push_dispatcher(push_dispatcher);
+
+    let mut initial_rp_origins = HashSet::new();
+    for raw in &options.allowed_remote_origins {
+        if let Ok(normalized) = remote_auth::validate_rp_origin(raw.trim()) {
+            initial_rp_origins.insert(normalized.origin);
+        }
+    }
+    if let Ok(env_origins) = std::env::var("NEXUM_REMOTE_ORIGINS") {
+        for raw in env_origins.split(',') {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && let Ok(normalized) = remote_auth::validate_rp_origin(trimmed)
+            {
+                initial_rp_origins.insert(normalized.origin);
+            }
+        }
+    }
+    let known_rp_origins = Arc::new(Mutex::new(initial_rp_origins));
+    let remote_auth = remote_auth::RemoteAuthService::with_rp_name(brand.app_name.clone());
+    let remote_sessions = remote_auth::RemoteSessionRegistry::new();
+    let web_dist_dir = options.web_dist_dir.clone().or_else(|| {
+        std::env::var_os("NEXUM_WEB_DIST_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+
     // 5. 認証トークンと稼働情報ファイルをアトミックに書き出す（失敗時はトークンをロールバック）。
     let token_path = config.data_dir.join("daemon.token");
     let runtime_info_path = config.data_dir.join("daemon.json");
@@ -662,6 +790,12 @@ pub async fn start_daemon_with_options(
         remote_manager,
         db_inspector,
         sql_approval_requester,
+        bound_port: port,
+        web_dist_dir,
+        known_rp_origins,
+        remote_auth,
+        remote_sessions,
+        push_service,
     });
 
     let state_for_shutdown = Arc::clone(&state);
@@ -676,17 +810,21 @@ pub async fn start_daemon_with_options(
 
     let task = tokio::spawn(async move {
         let _guard = files_guard;
-        let serve_result = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                while !*shutdown_rx.borrow() {
-                    if shutdown_rx.changed().await.is_err() {
-                        break;
-                    }
+        let serve_result = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            while !*shutdown_rx.borrow() {
+                if shutdown_rx.changed().await.is_err() {
+                    break;
                 }
-            })
-            .await;
+            }
+        })
+        .await;
 
-        // グレースフルシャットダウン: M4 Reaper/Listener・SQL 承認待機・リモート接続・ワークフロー・セッション・PTY・DB を順に安全終了
+        // グレースフルシャットダウン: Push ディスパッチャ・M4 Reaper/Listener・SQL 承認待機・リモート接続・ワークフロー・セッション・PTY・DB を順に安全終了
+        state_for_shutdown.events.shutdown_push_dispatcher().await;
         m4_cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), reaper_task).await;
         if let Some(pg_task) = pg_listener_task {

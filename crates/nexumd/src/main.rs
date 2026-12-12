@@ -3,10 +3,16 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nexumd::{BrandConfig, ServerConfig, start_daemon};
+use nexumd::{BrandConfig, DaemonOptions, ServerConfig, start_daemon_with_options};
 
-fn parse_args(brand: &BrandConfig) -> Result<Option<ServerConfig>, String> {
+struct CliArgs {
+    config: ServerConfig,
+    options: DaemonOptions,
+}
+
+fn parse_args(brand: &BrandConfig) -> Result<Option<CliArgs>, String> {
     let mut config = ServerConfig::from_brand(brand);
+    let mut options = DaemonOptions::default();
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -30,9 +36,36 @@ fn parse_args(brand: &BrandConfig) -> Result<Option<ServerConfig>, String> {
                     .ok_or_else(|| "--data-dir requires a value".to_owned())?;
                 config.data_dir = PathBuf::from(raw);
             }
+            "--web-dist-dir" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--web-dist-dir requires a value".to_owned())?;
+                options.web_dist_dir = Some(PathBuf::from(raw));
+            }
+            "--remote-origin" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--remote-origin requires a value".to_owned())?;
+                let mut added = 0usize;
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let normalized = nexumd::remote_auth::validate_rp_origin(trimmed)
+                        .map_err(|err| format!("invalid --remote-origin '{trimmed}': {err}"))?;
+                    options.allowed_remote_origins.push(normalized.origin);
+                    added += 1;
+                }
+                if added == 0 {
+                    return Err(
+                        "--remote-origin requires at least one valid https origin".to_owned()
+                    );
+                }
+            }
             "-h" | "--help" => {
                 println!(
-                    "{} ({}) - usage: {} [--host <addr>] [--port <u16>] [--data-dir <path>]",
+                    "{} ({}) - usage: {} [--host <addr>] [--port <u16>] [--data-dir <path>] [--web-dist-dir <path>] [--remote-origin <url>]",
                     brand.daemon_name, brand.app_name, brand.daemon_name
                 );
                 return Ok(None);
@@ -43,7 +76,7 @@ fn parse_args(brand: &BrandConfig) -> Result<Option<ServerConfig>, String> {
         }
     }
 
-    Ok(Some(config))
+    Ok(Some(CliArgs { config, options }))
 }
 
 async fn wait_for_termination_signal() {
@@ -67,8 +100,8 @@ async fn wait_for_termination_signal() {
 #[tokio::main]
 async fn main() -> ExitCode {
     let brand = BrandConfig::load();
-    let config = match parse_args(&brand) {
-        Ok(Some(cfg)) => cfg,
+    let cli = match parse_args(&brand) {
+        Ok(Some(cli)) => cli,
         Ok(None) => return ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("{}: {msg}", brand.daemon_name);
@@ -76,7 +109,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let daemon = match start_daemon(config).await {
+    let daemon = match start_daemon_with_options(cli.config, Vec::new(), cli.options).await {
         Ok(daemon) => daemon,
         Err(err) => {
             eprintln!("{}: failed to start: {err}", brand.daemon_name);

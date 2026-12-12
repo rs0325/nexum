@@ -227,8 +227,27 @@ fn discoverとpreviewがsqliteをスキップし上限とプレビュー要約�
     assert_eq!(preview.message_count, 2);
     assert!(!preview.native_resume_available);
     assert_eq!(preview.native_resume_driver_id, None);
-    assert!(!preview.first_messages.is_empty());
-    assert!(!preview.last_messages.is_empty());
+    assert_eq!(preview.first_messages.len(), 2);
+    assert!(preview.last_messages.is_empty());
+
+    // 4 件以上（プレビュー対象 4 メッセージ）では first_messages (3件) と重複しない末尾 1 件のみ last_messages に入る
+    let codex_preview = registry
+        .preview(
+            ImportSourceKind::Codex,
+            &fixture_path("codex_rollout.jsonl"),
+        )
+        .expect("codex preview should succeed");
+    assert_eq!(codex_preview.first_messages.len(), 3);
+    assert_eq!(codex_preview.last_messages.len(), 1);
+    for tail in &codex_preview.last_messages {
+        assert!(
+            !codex_preview
+                .first_messages
+                .iter()
+                .any(|head| head.excerpt == tail.excerpt && head.role == tail.role),
+            "last_messages must not duplicate first_messages"
+        );
+    }
 }
 
 #[test]

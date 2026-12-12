@@ -1,13 +1,14 @@
 //! JSON-RPC 2.0 ハンドラ群（M0 システム制御 + M1/M2 全 25 メソッド）。
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use nexum_contracts::{
     AttentionDecision, AttentionDismissParams, AttentionDismissResult, AttentionKind,
@@ -146,19 +147,25 @@ impl From<SecretStoreError> for RpcError {
 /// `POST /api/rpc` エンドポイント。
 pub(crate) async fn handle_rpc(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Result<Json<JsonRpcRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let candidate = auth::extract_bearer_token(&headers);
-    if !auth::verify_token(&state.token, candidate) {
-        let resp = JsonRpcResponse::err(
-            Value::Null,
-            ErrorCode::Unauthorized,
-            "missing or invalid bearer token",
-            None,
-        );
-        return (StatusCode::UNAUTHORIZED, Json(resp)).into_response();
-    }
+    let auth_ctx =
+        match auth::authenticate_http_request(&state, Some(peer_addr), &headers, &Method::POST)
+            .await
+        {
+            Ok(ctx) => ctx,
+            Err(rejection) => {
+                let resp = JsonRpcResponse::err(
+                    Value::Null,
+                    rejection.error_code(),
+                    rejection.message(),
+                    None,
+                );
+                return (rejection.status_code(), Json(resp)).into_response();
+            }
+        };
 
     let Json(req) = match body {
         Ok(req) => req,
@@ -183,7 +190,7 @@ pub(crate) async fn handle_rpc(
         return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
     }
 
-    let result = dispatch_method(&state, &req.method, req.params).await;
+    let result = dispatch_method(&state, &auth_ctx, &req.method, req.params).await;
     let response = match result {
         Ok(value) => JsonRpcResponse::ok(req.id, value),
         Err(err) => JsonRpcResponse::err(req.id, err.code, err.message, None),
@@ -194,6 +201,7 @@ pub(crate) async fn handle_rpc(
 
 async fn dispatch_method(
     state: &Arc<AppState>,
+    auth_ctx: &auth::AuthContext,
     method: &str,
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
@@ -296,7 +304,11 @@ async fn dispatch_method(
         "session.compactions" => handle_session_compactions(state, parse_params(params)?).await,
 
         _ => {
-            if let Some(m4_result) =
+            if let Some(m5_result) =
+                crate::rpc_m5::try_dispatch_m5_method(state, auth_ctx, method, params.clone()).await
+            {
+                m5_result
+            } else if let Some(m4_result) =
                 crate::rpc_m4::try_dispatch_m4_method(state, method, params).await
             {
                 m4_result

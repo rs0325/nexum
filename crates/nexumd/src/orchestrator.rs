@@ -15,7 +15,7 @@ use nexum_core::driver::{DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_db_inspector::DbInspectorService;
 use nexum_lease::LeaseEngine;
-use nexum_storage::{SqliteStorage, StorageError};
+use nexum_storage::{SessionMessageEntry, SqliteStorage, StorageError};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
@@ -29,6 +29,7 @@ const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const CONSUMER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_ASSISTANT_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ASSISTANT_BUFFER_ENTRIES: usize = 64;
+const FORK_HANDOVER_CONTEXT_MAX_BYTES: usize = 32 * 1024;
 const UNEXPECTED_TERMINATION_ERROR: &str = "agent session terminated unexpectedly";
 
 type KeyedLockMap = Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>;
@@ -69,6 +70,7 @@ pub struct SessionOrchestrator {
     session_locks: KeyedLockMap,
     attention_locks: KeyedLockMap,
     pending_forks: Arc<Mutex<HashSet<String>>>,
+    pending_handover_forks: Arc<Mutex<HashSet<String>>>,
     lease_context: Option<(Arc<LeaseEngine>, SharedLedgerStore)>,
     sql_approval_context: Option<(Arc<DaemonSqlApprovalRequester>, Arc<DbInspectorService>)>,
 }
@@ -84,6 +86,7 @@ impl SessionOrchestrator {
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             attention_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_forks: Arc::new(Mutex::new(HashSet::new())),
+            pending_handover_forks: Arc::new(Mutex::new(HashSet::new())),
             lease_context: None,
             sql_approval_context: None,
         }
@@ -125,6 +128,14 @@ impl SessionOrchestrator {
     /// 初回起動時にフォーク再開を行うセッションとしてマークする。
     pub async fn mark_pending_fork(&self, session_id: &str) {
         self.pending_forks
+            .lock()
+            .await
+            .insert(session_id.to_owned());
+    }
+
+    /// 層 1 フォーク（非ネイティブ再開）の初回ターンで親会話コンテキストを注入するセッションとしてマークする。
+    pub async fn mark_pending_handover_fork(&self, session_id: &str) {
+        self.pending_handover_forks
             .lock()
             .await
             .insert(session_id.to_owned());
@@ -252,6 +263,39 @@ impl SessionOrchestrator {
             ));
         };
 
+        // 層 1 フォークセッション（`session.fork` の非ネイティブ経路で明示登録されたもののみ）の
+        // 初回ターンに限り、親セッション履歴（ラッパー・行プレフィックス込み最大 32 KiB 厳密上限）を
+        // DriverTurnInput.prompt の先頭にのみ前置注入する（UI UserMessage・DB session_messages は汚さない）。
+        let is_pending_handover = self
+            .pending_handover_forks
+            .lock()
+            .await
+            .contains(session_id);
+        let driver_prompt = if is_pending_handover
+            && session.harness_role.is_none()
+            && session.workflow_run_id.is_none()
+            && session.external_session_id.is_none()
+            && let Some(parent_id) = session.parent_session_id.as_deref()
+        {
+            let parent_messages = self
+                .storage
+                .list_session_messages_tail(parent_id, FORK_HANDOVER_CONTEXT_MAX_BYTES)
+                .await
+                .unwrap_or_default();
+            if let Some(handover_block) =
+                build_fork_handover_block(&parent_messages, FORK_HANDOVER_CONTEXT_MAX_BYTES)
+            {
+                let mut combined = String::with_capacity(handover_block.len() + prompt.len());
+                combined.push_str(&handover_block);
+                combined.push_str(&prompt);
+                combined
+            } else {
+                prompt.clone()
+            }
+        } else {
+            prompt.clone()
+        };
+
         let turn_id = new_id("turn");
         let user_env = match self
             .events
@@ -296,7 +340,7 @@ impl SessionOrchestrator {
         if let Err(driver_err) = live
             .send_turn(DriverTurnInput {
                 turn_id: turn_id.clone(),
-                prompt,
+                prompt: driver_prompt,
             })
             .await
         {
@@ -309,6 +353,11 @@ impl SessionOrchestrator {
                 .update_and_emit_status(session_id, SessionStatus::Error, Some(&msg))
                 .await;
             return Err(OrchestratorError::new(driver_err.error_code(), msg));
+        }
+
+        // 初回ターン送信が成功した後にのみ引き継ぎ待機マークを解除する（送信失敗時の再送で履歴を失わないため）。
+        if is_pending_handover {
+            self.pending_handover_forks.lock().await.remove(session_id);
         }
 
         Ok(SessionSendTurnResult {
@@ -1564,4 +1613,111 @@ fn is_daemon_managed_attention(item: &AttentionItem) -> bool {
         return true;
     }
     false
+}
+
+/// 親セッションの履歴行から `<prior_conversation_context>` ブロックを組み立てる。
+///
+/// ラッパー文字列（`<prior_conversation_context>\n` と `</prior_conversation_context>\n\n`）および
+/// 各行の `[role] \n` フォーマット分を含めた全体バイト数を必ず `max_bytes` 以下に厳密収束させる。
+fn build_fork_handover_block(
+    parent_messages: &[SessionMessageEntry],
+    max_bytes: usize,
+) -> Option<String> {
+    const PREFIX: &str = "<prior_conversation_context>\n";
+    const SUFFIX: &str = "</prior_conversation_context>\n\n";
+
+    if parent_messages.is_empty() {
+        return None;
+    }
+    let wrapper_bytes = PREFIX.len() + SUFFIX.len();
+    if max_bytes <= wrapper_bytes {
+        return None;
+    }
+    let body_budget = max_bytes - wrapper_bytes;
+
+    let mut selected_rev: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+
+    for msg in parent_messages.iter().rev() {
+        let line_prefix_len = msg.role.len() + 3; // "[" + role + "] "
+        let line_total_len = line_prefix_len + msg.content.len() + 1; // + "\n"
+        if used_bytes + line_total_len <= body_budget {
+            let mut line = String::with_capacity(line_total_len);
+            line.push('[');
+            line.push_str(&msg.role);
+            line.push_str("] ");
+            line.push_str(&msg.content);
+            line.push('\n');
+            used_bytes += line.len();
+            selected_rev.push(line);
+        } else {
+            // 最新 1 件だけで上限を超える場合でも UTF-8 境界で安全に切り詰めて最新履歴を残す。
+            if selected_rev.is_empty() && body_budget > line_prefix_len + 1 {
+                let avail_content_bytes = body_budget - line_prefix_len - 1;
+                let mut end = avail_content_bytes.min(msg.content.len());
+                while end > 0 && !msg.content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end > 0 {
+                    let mut line = String::with_capacity(line_prefix_len + end + 1);
+                    line.push('[');
+                    line.push_str(&msg.role);
+                    line.push_str("] ");
+                    line.push_str(&msg.content[..end]);
+                    line.push('\n');
+                    used_bytes += line.len();
+                    selected_rev.push(line);
+                }
+            }
+            break;
+        }
+    }
+
+    if selected_rev.is_empty() {
+        return None;
+    }
+
+    let mut block = String::with_capacity(wrapper_bytes + used_bytes);
+    block.push_str(PREFIX);
+    for line in selected_rev.into_iter().rev() {
+        block.push_str(&line);
+    }
+    block.push_str(SUFFIX);
+    debug_assert!(block.len() <= max_bytes);
+    Some(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_msg(id: i64, role: &str, content: &str) -> SessionMessageEntry {
+        SessionMessageEntry {
+            message_id: id,
+            session_id: "ses_parent".to_owned(),
+            turn_id: format!("turn_{id}"),
+            role: role.to_owned(),
+            content: content.to_owned(),
+            seq_id: id as u64,
+            created_at_ms: 1_700_000_000_000 + id as u64,
+        }
+    }
+
+    #[test]
+    fn fork_handover_blockはラッパーと行プレフィックス込みで32kib以下に厳密収束する() {
+        let messages: Vec<SessionMessageEntry> = (1..=400)
+            .map(|i| sample_msg(i, "assistant", &"あ".repeat(60)))
+            .collect();
+        let block = build_fork_handover_block(&messages, FORK_HANDOVER_CONTEXT_MAX_BYTES)
+            .expect("handover block should be produced");
+        assert!(block.len() <= FORK_HANDOVER_CONTEXT_MAX_BYTES);
+        assert!(block.starts_with("<prior_conversation_context>\n"));
+        assert!(block.ends_with("</prior_conversation_context>\n\n"));
+
+        // 単一メッセージが 32 KiB を超える場合でも UTF-8 境界で切り詰めて厳密上限内に収める
+        let huge = vec![sample_msg(1, "user", &"漢".repeat(15_000))];
+        let block_huge = build_fork_handover_block(&huge, FORK_HANDOVER_CONTEXT_MAX_BYTES)
+            .expect("huge single message should still produce truncated block");
+        assert!(block_huge.len() <= FORK_HANDOVER_CONTEXT_MAX_BYTES);
+    }
 }

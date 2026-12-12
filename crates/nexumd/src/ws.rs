@@ -1,10 +1,11 @@
 //! WebSocket エンドポイント（イベントストリーム `GET /ws` とバイナリ PTY `GET /ws/pty/{pty_id}`）。
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use nexum_contracts::{DaemonEvent, PtyWsClientControl, PtyWsServerControl, WsServerEnvelope};
 use nexum_core::id::unix_time_ms;
@@ -12,10 +13,13 @@ use nexum_drivers::pty::{PTY_MAX_WRITE_BYTES, PtyAttachment, PtyError};
 use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 
-use crate::{AppState, MIN_HEARTBEAT_INTERVAL, auth, is_allowed_origin};
+use crate::auth::{RemoteSessionGuard, WsAuthContext};
+use crate::{AppState, MIN_HEARTBEAT_INTERVAL, auth};
 
 const REPLAY_CATCHUP_BATCH: u32 = 500;
 const MAX_CATCHUP_BATCHES: usize = 200;
+const WS_CLOSE_CODE_DEVICE_REVOKED: u16 = 4401;
+const WS_CLOSE_REASON_DEVICE_REVOKED: &str = "device_revoked";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WsQuery {
@@ -31,19 +35,17 @@ pub(crate) struct PtyWsQuery {
 /// `GET /ws` 欠損ゼロ再送対応イベントストリーム。
 pub(crate) async fn handle_ws(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     query: Result<Query<WsQuery>, axum::extract::rejection::QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !check_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-
     let query_token = query.as_ref().ok().and_then(|q| q.0.token.as_deref());
-    let candidate = auth::extract_bearer_token(&headers).or(query_token);
-    if !auth::verify_token(&state.token, candidate) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let auth_ctx =
+        match auth::authenticate_ws_upgrade(&state, Some(peer_addr), &headers, query_token).await {
+            Ok(ctx) => ctx,
+            Err(status) => return status.into_response(),
+        };
 
     let Ok(Query(parsed_query)) = query else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -53,7 +55,21 @@ pub(crate) async fn handle_ws(
     let broadcast_rx = state.events.subscribe();
     let last_seq_id = parsed_query.last_seq_id;
 
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state, broadcast_rx, last_seq_id))
+    let (remote_guard, revoke_rx) = match auth_ctx {
+        WsAuthContext::Loopback => (None, None),
+        WsAuthContext::RemotePasskey { guard, revoke_rx } => (Some(guard), Some(revoke_rx)),
+    };
+
+    ws.on_upgrade(move |socket| {
+        handle_ws_connection(
+            socket,
+            state,
+            broadcast_rx,
+            last_seq_id,
+            remote_guard,
+            revoke_rx,
+        )
+    })
 }
 
 async fn handle_ws_connection(
@@ -61,8 +77,14 @@ async fn handle_ws_connection(
     state: Arc<AppState>,
     mut broadcast_rx: broadcast::Receiver<WsServerEnvelope>,
     last_seq_id: Option<u64>,
+    _remote_guard: Option<RemoteSessionGuard>,
+    mut revoke_rx: Option<watch::Receiver<bool>>,
 ) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
+    if is_revoked(&revoke_rx) {
+        let _ = send_revoked_close(&mut socket).await;
+        return;
+    }
     if *shutdown_rx.borrow() {
         let _ = socket.send(Message::Close(None)).await;
         return;
@@ -89,6 +111,10 @@ async fn handle_ws_connection(
         let mut replayed_count = 0u64;
 
         while cursor < watermark {
+            if is_revoked(&revoke_rx) {
+                let _ = send_revoked_close(&mut socket).await;
+                return;
+            }
             if *shutdown_rx.borrow() {
                 let _ = socket.send(Message::Close(None)).await;
                 return;
@@ -119,6 +145,10 @@ async fn handle_ws_connection(
                 if env.seq_id <= cursor {
                     continue;
                 }
+                if is_revoked(&revoke_rx) {
+                    let _ = send_revoked_close(&mut socket).await;
+                    return;
+                }
                 if *shutdown_rx.borrow() {
                     let _ = socket.send(Message::Close(None)).await;
                     return;
@@ -135,6 +165,10 @@ async fn handle_ws_connection(
             }
         }
 
+        if is_revoked(&revoke_rx) {
+            let _ = send_revoked_close(&mut socket).await;
+            return;
+        }
         if *shutdown_rx.borrow() {
             let _ = socket.send(Message::Close(None)).await;
             return;
@@ -160,6 +194,19 @@ async fn handle_ws_connection(
 
     loop {
         tokio::select! {
+            biased;
+            revoked = wait_revoked(&mut revoke_rx) => {
+                if revoked {
+                    let _ = send_revoked_close(&mut socket).await;
+                    break;
+                }
+            }
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             recv = broadcast_rx.recv() => {
                 match recv {
                     Ok(env) => {
@@ -178,6 +225,7 @@ async fn handle_ws_connection(
                             &state,
                             &mut last_sent_seq_id,
                             &shutdown_rx,
+                            &revoke_rx,
                         )
                         .await
                         .is_err()
@@ -206,12 +254,6 @@ async fn handle_ws_connection(
                     Some(Ok(_)) => {}
                 }
             }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = socket.send(Message::Close(None)).await;
-                    break;
-                }
-            }
         }
     }
 }
@@ -221,9 +263,14 @@ async fn catchup_from_storage(
     state: &Arc<AppState>,
     last_sent_seq_id: &mut u64,
     shutdown_rx: &watch::Receiver<bool>,
+    revoke_rx: &Option<watch::Receiver<bool>>,
 ) -> Result<(), ()> {
     let target_seq_id = state.orchestrator.current_seq_id();
     for _ in 0..MAX_CATCHUP_BATCHES {
+        if is_revoked(revoke_rx) {
+            let _ = send_revoked_close(socket).await;
+            return Err(());
+        }
         if *shutdown_rx.borrow() {
             let _ = socket.send(Message::Close(None)).await;
             return Err(());
@@ -238,6 +285,10 @@ async fn catchup_from_storage(
             break;
         }
         for env in batch {
+            if is_revoked(revoke_rx) {
+                let _ = send_revoked_close(socket).await;
+                return Err(());
+            }
             if *shutdown_rx.borrow() {
                 let _ = socket.send(Message::Close(None)).await;
                 return Err(());
@@ -259,34 +310,38 @@ async fn catchup_from_storage(
 pub(crate) async fn handle_pty_ws(
     State(state): State<Arc<AppState>>,
     AxumPath(pty_id): AxumPath<String>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     query: Result<Query<PtyWsQuery>, axum::extract::rejection::QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // 1. Origin 検証
-    if !check_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-
-    // 2. トークン検証（pty_id 存在判定より必ず先に実行し、未認証プローブを防ぐ）
+    // 1. 二層認証検証（pty_id 存在判定より必ず先に実行し、未認証プローブを防ぐ）
     let query_token = query.as_ref().ok().and_then(|q| q.0.token.as_deref());
-    let candidate = auth::extract_bearer_token(&headers).or(query_token);
-    if !auth::verify_token(&state.token, candidate) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    let auth_ctx =
+        match auth::authenticate_ws_upgrade(&state, Some(peer_addr), &headers, query_token).await {
+            Ok(ctx) => ctx,
+            Err(status) => return status.into_response(),
+        };
 
     if query.is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    // 3. PTY アタッチ（スクロールバック + broadcast 購読を原子取得）
+    // 2. PTY アタッチ（スクロールバック + broadcast 購読を原子取得）
     let attachment = match state.pty_manager.attach(&pty_id) {
         Ok(att) => att,
         Err(PtyError::NotFound(_)) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
-    ws.on_upgrade(move |socket| handle_pty_ws_connection(socket, state, pty_id, attachment))
+    let (remote_guard, revoke_rx) = match auth_ctx {
+        WsAuthContext::Loopback => (None, None),
+        WsAuthContext::RemotePasskey { guard, revoke_rx } => (Some(guard), Some(revoke_rx)),
+    };
+
+    ws.on_upgrade(move |socket| {
+        handle_pty_ws_connection(socket, state, pty_id, attachment, remote_guard, revoke_rx)
+    })
 }
 
 async fn handle_pty_ws_connection(
@@ -294,8 +349,14 @@ async fn handle_pty_ws_connection(
     state: Arc<AppState>,
     pty_id: String,
     mut attachment: PtyAttachment,
+    _remote_guard: Option<RemoteSessionGuard>,
+    mut revoke_rx: Option<watch::Receiver<bool>>,
 ) {
     let mut shutdown_rx = state.shutdown_tx.subscribe();
+    if is_revoked(&revoke_rx) {
+        let _ = send_revoked_close(&mut socket).await;
+        return;
+    }
     if *shutdown_rx.borrow() {
         let _ = socket.send(Message::Close(None)).await;
         return;
@@ -322,6 +383,12 @@ async fn handle_pty_ws_connection(
     loop {
         tokio::select! {
             biased;
+            revoked = wait_revoked(&mut revoke_rx) => {
+                if revoked {
+                    let _ = send_revoked_close(&mut socket).await;
+                    break;
+                }
+            }
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     let _ = socket.send(Message::Close(None)).await;
@@ -397,11 +464,37 @@ async fn handle_pty_ws_connection(
     }
 }
 
-fn check_origin(headers: &HeaderMap) -> bool {
-    match headers.get(header::ORIGIN) {
-        Some(origin_val) => origin_val.to_str().is_ok_and(is_allowed_origin),
-        None => true,
+fn is_revoked(revoke_rx: &Option<watch::Receiver<bool>>) -> bool {
+    revoke_rx.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_revoked(revoke_rx: &mut Option<watch::Receiver<bool>>) -> bool {
+    match revoke_rx {
+        Some(rx) => {
+            if *rx.borrow() {
+                return true;
+            }
+            loop {
+                if rx.changed().await.is_err() {
+                    return true;
+                }
+                if *rx.borrow() {
+                    return true;
+                }
+            }
+        }
+        None => std::future::pending().await,
     }
+}
+
+async fn send_revoked_close(socket: &mut WebSocket) -> Result<(), ()> {
+    socket
+        .send(Message::Close(Some(CloseFrame {
+            code: WS_CLOSE_CODE_DEVICE_REVOKED,
+            reason: WS_CLOSE_REASON_DEVICE_REVOKED.into(),
+        })))
+        .await
+        .map_err(|_| ())
 }
 
 async fn send_envelope(socket: &mut WebSocket, env: &WsServerEnvelope) -> Result<(), ()> {
