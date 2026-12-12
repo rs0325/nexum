@@ -1,0 +1,49 @@
+{
+  "status": {
+    "unconfigured": "Not configured",
+    "connecting": "Connecting",
+    "connected": "Connected",
+    "reconnecting": "Waiting to reconnect",
+    "unauthorized": "Unauthorized",
+    "error": "Error"
+  },
+  "header": {
+    "language": "Display language",
+    "themeToLight": "Switch to light theme",
+    "themeToDark": "Switch to dark theme"
+  },
+  "language": {
+    "ja": "日本語",
+    "en": "English"
+  },
+  "daemon": {
+    "title": "Daemon",
+    "name": "Name",
+    "version": "Version",
+    "pid": "PID",
+    "uptime": "Uptime",
+    "lastSeqId": "Latest seq_id",
+    "lastHeartbeat": "Last heartbeat",
+    "unknown": "—"
+  },
+  "connection": {
+    "title": "Connection",
+    "httpUrl": "HTTP",
+    "wsUrl": "WebSocket",
+    "attempt": "Retry attempts",
+    "nextRetry": "Next reconnect",
+    "nextRetryIn": "in {{seconds}}s",
+    "lastError": "Last error",
+    "reconnect": "Reconnect"
+  },
+  "notice": {
+    "unconfiguredTitle": "No {{daemon}} endpoint is configured",
+    "unconfiguredBody": "Launch from the desktop app, or for browser-only development set the following variables in apps/web/.env.local and restart the dev server.",
+    "unconfiguredToken": "The auth token is the content of daemon.token written by {{daemon}} on startup.",
+    "unauthorizedTitle": "The auth token was rejected",
+    "unauthorizedBody": "{{daemon}} regenerates its token on every restart. Set the latest token and reconnect.",
+    "reconnectingTitle": "Cannot reach {{daemon}}",
+    "reconnectingBody": "Make sure {{daemon}} is running. Reconnecting automatically.",
+    "errorTitle": "{{daemon}} returned an error"
+  }
+}
