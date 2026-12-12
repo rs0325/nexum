@@ -3,16 +3,19 @@
 
 mod error;
 
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use nexum_contracts::{
-    ExecutionTarget, NormalizedAgentEvent, PersistedSessionEvent, SessionSearchHit, SessionStatus,
-    SessionSummary, WorkspaceRecord, WsServerEnvelope,
+    AttentionItem, AttentionKind, AttentionOption, AttentionStatus, CanvasLayout, CanvasPosition,
+    CanvasViewport, ExecutionTarget, NormalizedAgentEvent, PersistedSessionEvent, SessionSearchHit,
+    SessionStatus, SessionSummary, WorkflowEdge, WorkflowEdgeKind, WorkspaceRecord,
+    WsServerEnvelope,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
 pub use error::StorageError;
 
@@ -22,8 +25,15 @@ const MAX_SESSION_EVENTS_LIMIT: u32 = 1000;
 const MAX_REPLAY_LIMIT: u32 = 1000;
 const MAX_SEARCH_LIMIT: u32 = 100;
 const MAX_SEARCH_QUERY_CHARS: usize = 1024;
+const MAX_ATTENTION_LIST_LIMIT: u32 = 1000;
+const DEFAULT_ATTENTION_LIST_LIMIT: u32 = 500;
+const MAX_CANVAS_LAYOUT_BYTES: usize = 1024 * 1024;
+/// Canvas レイアウトの `positions` マップで許容する最大エントリ数。
+pub const MAX_CANVAS_LAYOUT_ENTRIES: usize = 4096;
 const SNIPPET_CONTEXT_CHARS: usize = 48;
 const RECOVERY_REASON: &str = "前回プロセス終了時に実行中だったため自動リカバリしました";
+const ATTENTION_RECOVERY_REASON: &str =
+    "前回プロセス終了時に未解決だったため自動期限切れにしました";
 
 /// SQLite ベースの Nexum 永続化ストア。
 #[derive(Clone, Debug)]
@@ -747,6 +757,471 @@ impl SqliteStorage {
 
         rows.into_iter().map(|row| row.into_hit(trimmed)).collect()
     }
+
+    // -------------------------------------------------------------------------
+    // Attention Inbox CRUD・優先度ソート・原子解決・リカバリ
+    // -------------------------------------------------------------------------
+
+    /// 注意項目を新規作成する（`SecretInput` の平文要約は拒否）。
+    pub async fn create_attention_item(
+        &self,
+        item: &AttentionItem,
+    ) -> Result<AttentionItem, StorageError> {
+        validate_secret_summary(item.kind, item.resolution_summary.as_deref())?;
+        let created_at_ms = u64_to_i64(item.created_at_ms, "attention.created_at_ms")?;
+        let resolved_at_ms = item
+            .resolved_at_ms
+            .map(|ts| u64_to_i64(ts, "attention.resolved_at_ms"))
+            .transpose()?;
+        let kind = attention_kind_to_str(item.kind);
+        let status = attention_status_to_str(item.status);
+        let options_json = serde_json::to_string(&item.options)?;
+        let blocked_downstream_count = i64::from(item.blocked_downstream_count);
+
+        let mut tx = self.pool.begin().await?;
+        ensure_session_in_workspace(
+            &mut tx,
+            &item.session_id,
+            &item.workspace_id,
+            "attention.session_id",
+        )
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO attention_items \
+             (attention_id, workspace_id, session_id, turn_id, kind, status, title, \
+              description, payload_json, options_json, blocked_downstream_count, \
+              resolution_summary, created_at_ms, resolved_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )
+        .bind(&item.attention_id)
+        .bind(&item.workspace_id)
+        .bind(&item.session_id)
+        .bind(&item.turn_id)
+        .bind(kind)
+        .bind(status)
+        .bind(&item.title)
+        .bind(&item.description)
+        .bind(&item.payload_json)
+        .bind(options_json)
+        .bind(blocked_downstream_count)
+        .bind(&item.resolution_summary)
+        .bind(created_at_ms)
+        .bind(resolved_at_ms)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(item.clone())
+    }
+
+    /// `attention_id` で注意項目を取得する。
+    pub async fn get_attention_item(
+        &self,
+        attention_id: &str,
+    ) -> Result<Option<AttentionItem>, StorageError> {
+        let row: Option<AttentionItemRow> = sqlx::query_as(
+            "SELECT attention_id, workspace_id, session_id, turn_id, kind, status, title, \
+                    description, payload_json, options_json, blocked_downstream_count, \
+                    resolution_summary, created_at_ms, resolved_at_ms \
+             FROM attention_items WHERE attention_id = ?1",
+        )
+        .bind(attention_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(TryInto::try_into).transpose()
+    }
+
+    /// 注意項目を優先度順（`pending` 優先 → `blocked_downstream_count DESC` → `created_at_ms ASC` → `attention_id ASC`）で一覧取得する。
+    ///
+    /// `limit` は `0` 指定時に既定 500 件、それ以外は `1..=1000` にクランプする。
+    pub async fn list_attention_items(
+        &self,
+        workspace_id: Option<&str>,
+        session_id: Option<&str>,
+        status: Option<AttentionStatus>,
+        limit: u32,
+    ) -> Result<Vec<AttentionItem>, StorageError> {
+        let effective_limit = if limit == 0 {
+            DEFAULT_ATTENTION_LIST_LIMIT
+        } else {
+            limit.clamp(1, MAX_ATTENTION_LIST_LIMIT)
+        };
+
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT attention_id, workspace_id, session_id, turn_id, kind, status, title, \
+                    description, payload_json, options_json, blocked_downstream_count, \
+                    resolution_summary, created_at_ms, resolved_at_ms \
+             FROM attention_items",
+        );
+
+        let mut has_where = false;
+        if let Some(ws_id) = workspace_id {
+            qb.push(" WHERE workspace_id = ");
+            qb.push_bind(ws_id);
+            has_where = true;
+        }
+        if let Some(sid) = session_id {
+            qb.push(if has_where {
+                " AND session_id = "
+            } else {
+                " WHERE session_id = "
+            });
+            qb.push_bind(sid);
+            has_where = true;
+        }
+        if let Some(st) = status {
+            qb.push(if has_where {
+                " AND status = "
+            } else {
+                " WHERE status = "
+            });
+            qb.push_bind(attention_status_to_str(st));
+        }
+
+        qb.push(
+            " ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END ASC, \
+              blocked_downstream_count DESC, created_at_ms ASC, attention_id ASC \
+              LIMIT ",
+        );
+        qb.push_bind(i64::from(effective_limit));
+
+        let rows: Vec<AttentionItemRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// 未解決（`pending`）の注意項目を原子的に解決・却下・期限切れへ遷移させる。
+    ///
+    /// - `new_status` が `Pending` の場合は `StorageError::InvalidData`
+    /// - 対象が存在しない場合は `StorageError::NotFound`
+    /// - `SecretInput` に許可外の要約が指定された場合は `StorageError::InvalidData`
+    /// - 既に解決済みなど二重解決となった場合は `StorageError::Conflict`
+    pub async fn resolve_attention_item(
+        &self,
+        attention_id: &str,
+        new_status: AttentionStatus,
+        resolution_summary: Option<&str>,
+        resolved_at_ms: u64,
+    ) -> Result<AttentionItem, StorageError> {
+        if new_status == AttentionStatus::Pending {
+            return Err(StorageError::InvalidData(
+                "cannot resolve attention item to pending status".to_owned(),
+            ));
+        }
+        let resolved_at = u64_to_i64(resolved_at_ms, "attention.resolved_at_ms")?;
+
+        let mut tx = self.pool.begin().await?;
+        let existing_kind: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM attention_items WHERE attention_id = ?1")
+                .bind(attention_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(raw_kind) = existing_kind else {
+            return Err(StorageError::NotFound(format!(
+                "attention item not found: {attention_id}"
+            )));
+        };
+
+        validate_secret_summary(parse_attention_kind(&raw_kind)?, resolution_summary)?;
+
+        let row: Option<AttentionItemRow> = sqlx::query_as(
+            "UPDATE attention_items \
+             SET status = ?1, resolution_summary = ?2, resolved_at_ms = ?3 \
+             WHERE attention_id = ?4 AND status = 'pending' \
+             RETURNING attention_id, workspace_id, session_id, turn_id, kind, status, title, \
+                       description, payload_json, options_json, blocked_downstream_count, \
+                       resolution_summary, created_at_ms, resolved_at_ms",
+        )
+        .bind(attention_status_to_str(new_status))
+        .bind(resolution_summary)
+        .bind(resolved_at)
+        .bind(attention_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(updated_row) = row else {
+            return Err(StorageError::Conflict(format!(
+                "attention item is already resolved: {attention_id}"
+            )));
+        };
+
+        tx.commit().await?;
+        updated_row.try_into()
+    }
+
+    /// 指定セッションの未解決（`pending`）注意項目を一括で `expired` 化する。
+    ///
+    /// `secret_input` 項目の `resolution_summary` は常に `"[redacted]"` とし平文混入を防ぐ。
+    pub async fn expire_pending_attentions_for_session(
+        &self,
+        session_id: &str,
+        resolved_at_ms: u64,
+        summary: &str,
+    ) -> Result<Vec<AttentionItem>, StorageError> {
+        let resolved_at = u64_to_i64(resolved_at_ms, "attention.resolved_at_ms")?;
+
+        let mut rows: Vec<AttentionItemRow> = sqlx::query_as(
+            "UPDATE attention_items \
+             SET status = 'expired', \
+                 resolution_summary = CASE WHEN kind = 'secret_input' THEN '[redacted]' ELSE ?1 END, \
+                 resolved_at_ms = ?2 \
+             WHERE session_id = ?3 AND status = 'pending' \
+             RETURNING attention_id, workspace_id, session_id, turn_id, kind, status, title, \
+                       description, payload_json, options_json, blocked_downstream_count, \
+                       resolution_summary, created_at_ms, resolved_at_ms",
+        )
+        .bind(summary)
+        .bind(resolved_at)
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        sort_attention_rows_by_priority(&mut rows);
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// 起動時に残存したすべての未解決（`pending`）注意項目を `expired` へ一括リカバリする。
+    ///
+    /// `secret_input` 項目の `resolution_summary` は常に `"[redacted]"` とし平文混入を防ぐ。
+    pub async fn recover_pending_attentions_on_startup(
+        &self,
+        resolved_at_ms: u64,
+    ) -> Result<Vec<AttentionItem>, StorageError> {
+        let resolved_at = u64_to_i64(resolved_at_ms, "attention.resolved_at_ms")?;
+
+        let mut rows: Vec<AttentionItemRow> = sqlx::query_as(
+            "UPDATE attention_items \
+             SET status = 'expired', \
+                 resolution_summary = CASE WHEN kind = 'secret_input' THEN '[redacted]' ELSE ?1 END, \
+                 resolved_at_ms = ?2 \
+             WHERE status = 'pending' \
+             RETURNING attention_id, workspace_id, session_id, turn_id, kind, status, title, \
+                       description, payload_json, options_json, blocked_downstream_count, \
+                       resolution_summary, created_at_ms, resolved_at_ms",
+        )
+        .bind(ATTENTION_RECOVERY_REASON)
+        .bind(resolved_at)
+        .fetch_all(&self.pool)
+        .await?;
+
+        sort_attention_rows_by_priority(&mut rows);
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    // -------------------------------------------------------------------------
+    // 下流ブロック数算出（循環耐性 BFS）
+    // -------------------------------------------------------------------------
+
+    /// 親子セッション関係と `workflow_edges` を合成した有向グラフ上で、
+    /// `root_session_id` から到達可能な下流ノード総数（自分自身を除く）を返す。
+    pub async fn count_downstream_dependents(
+        &self,
+        workspace_id: &str,
+        root_session_id: &str,
+    ) -> Result<u32, StorageError> {
+        let mut conn = self.pool.acquire().await?;
+        let adjacency = build_workspace_adjacency_on_conn(&mut conn, workspace_id).await?;
+        Ok(count_reachable_downstream(&adjacency, root_session_id))
+    }
+
+    /// ワークスペース内の全 `pending` 注意項目について `blocked_downstream_count` を再計算し、
+    /// 値が変化した項目のみ更新して返す。
+    pub async fn recompute_pending_blocked_counts(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<AttentionItem>, StorageError> {
+        let mut tx = self.pool.begin().await?;
+        let adjacency = build_workspace_adjacency_on_conn(&mut tx, workspace_id).await?;
+        let pending_rows: Vec<AttentionItemRow> = sqlx::query_as(
+            "SELECT attention_id, workspace_id, session_id, turn_id, kind, status, title, \
+                    description, payload_json, options_json, blocked_downstream_count, \
+                    resolution_summary, created_at_ms, resolved_at_ms \
+             FROM attention_items \
+             WHERE workspace_id = ?1 AND status = 'pending' \
+             ORDER BY blocked_downstream_count DESC, created_at_ms ASC, attention_id ASC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut changed = Vec::new();
+        for row in pending_rows {
+            let mut item: AttentionItem = row.try_into()?;
+            let computed = count_reachable_downstream(&adjacency, &item.session_id);
+            if computed != item.blocked_downstream_count {
+                let result = sqlx::query(
+                    "UPDATE attention_items \
+                     SET blocked_downstream_count = ?1 \
+                     WHERE attention_id = ?2 AND status = 'pending'",
+                )
+                .bind(i64::from(computed))
+                .bind(&item.attention_id)
+                .execute(&mut *tx)
+                .await?;
+                if result.rows_affected() > 0 {
+                    item.blocked_downstream_count = computed;
+                    changed.push(item);
+                }
+            }
+        }
+        tx.commit().await?;
+
+        Ok(changed)
+    }
+
+    // -------------------------------------------------------------------------
+    // Workflow Edges & Canvas Layouts
+    // -------------------------------------------------------------------------
+
+    /// ワークフローエッジを冪等に保存する（自己ループ・空 ID・別ワークスペース参照は `StorageError::InvalidData` で拒否）。
+    pub async fn upsert_workflow_edge(
+        &self,
+        edge: &WorkflowEdge,
+        source_session_id: Option<&str>,
+        target_session_id: Option<&str>,
+    ) -> Result<WorkflowEdge, StorageError> {
+        if edge.edge_id.trim().is_empty()
+            || edge.source_node_id.trim().is_empty()
+            || edge.target_node_id.trim().is_empty()
+        {
+            return Err(StorageError::InvalidData(
+                "workflow edge IDs must not be empty".to_owned(),
+            ));
+        }
+        if edge.source_node_id == edge.target_node_id {
+            return Err(StorageError::InvalidData(
+                "workflow edge cannot be a self-loop".to_owned(),
+            ));
+        }
+
+        let created_at_ms = u64_to_i64(edge.created_at_ms, "workflow_edge.created_at_ms")?;
+        let edge_kind = workflow_edge_kind_to_str(edge.kind);
+
+        let mut tx = self.pool.begin().await?;
+        if let Some(src_sid) = source_session_id {
+            ensure_session_in_workspace(
+                &mut tx,
+                src_sid,
+                &edge.workspace_id,
+                "workflow_edge.source_session_id",
+            )
+            .await?;
+        }
+        if let Some(dst_sid) = target_session_id {
+            ensure_session_in_workspace(
+                &mut tx,
+                dst_sid,
+                &edge.workspace_id,
+                "workflow_edge.target_session_id",
+            )
+            .await?;
+        }
+
+        let row: WorkflowEdgeRow = sqlx::query_as(
+            "INSERT INTO workflow_edges \
+             (edge_id, workspace_id, source_node_id, target_node_id, \
+              source_session_id, target_session_id, edge_kind, label, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT(workspace_id, source_node_id, target_node_id, edge_kind) DO UPDATE SET \
+                 label = excluded.label, \
+                 source_session_id = excluded.source_session_id, \
+                 target_session_id = excluded.target_session_id \
+             RETURNING edge_id, workspace_id, source_node_id, target_node_id, \
+                       edge_kind, label, created_at_ms",
+        )
+        .bind(&edge.edge_id)
+        .bind(&edge.workspace_id)
+        .bind(&edge.source_node_id)
+        .bind(&edge.target_node_id)
+        .bind(source_session_id)
+        .bind(target_session_id)
+        .bind(edge_kind)
+        .bind(&edge.label)
+        .bind(created_at_ms)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        row.try_into()
+    }
+
+    /// 指定ワークスペースのワークフローエッジを作成日時昇順で取得する。
+    pub async fn list_workflow_edges(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<WorkflowEdge>, StorageError> {
+        let rows: Vec<WorkflowEdgeRow> = sqlx::query_as(
+            "SELECT edge_id, workspace_id, source_node_id, target_node_id, \
+                    edge_kind, label, created_at_ms \
+             FROM workflow_edges \
+             WHERE workspace_id = ?1 \
+             ORDER BY created_at_ms ASC, edge_id ASC",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
+    /// 指定ワークスペースの Canvas レイアウトを取得する。
+    pub async fn get_canvas_layout(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Option<CanvasLayout>, StorageError> {
+        let row: Option<CanvasLayoutRow> = sqlx::query_as(
+            "SELECT workspace_id, positions_json, viewport_json, updated_at_ms \
+             FROM canvas_layouts \
+             WHERE workspace_id = ?1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(TryInto::try_into).transpose()
+    }
+
+    /// Canvas レイアウトを検証のうえで保存（upsert）する。
+    ///
+    /// - すべての座標とビューポートは有限数値であり、`zoom > 0.0` でなければならない。
+    /// - `positions_json` と `viewport_json` の合計サイズが 1 MiB を超える場合は拒否する。
+    pub async fn upsert_canvas_layout(
+        &self,
+        layout: &CanvasLayout,
+    ) -> Result<CanvasLayout, StorageError> {
+        validate_canvas_layout(layout)?;
+        let positions_json = serde_json::to_string(&layout.positions)?;
+        let viewport_json = layout
+            .viewport
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let total_bytes = positions_json.len() + viewport_json.as_deref().map_or(0, str::len);
+        if total_bytes > MAX_CANVAS_LAYOUT_BYTES {
+            return Err(StorageError::InvalidData(format!(
+                "canvas layout exceeds maximum size of {MAX_CANVAS_LAYOUT_BYTES} bytes (got {total_bytes})"
+            )));
+        }
+        let updated_at_ms = u64_to_i64(layout.updated_at_ms, "canvas_layout.updated_at_ms")?;
+
+        sqlx::query(
+            "INSERT INTO canvas_layouts (workspace_id, positions_json, viewport_json, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(workspace_id) DO UPDATE SET \
+                 positions_json = excluded.positions_json, \
+                 viewport_json = excluded.viewport_json, \
+                 updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(&layout.workspace_id)
+        .bind(positions_json)
+        .bind(viewport_json)
+        .bind(updated_at_ms)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(layout.clone())
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -869,6 +1344,317 @@ impl SearchHitRow {
             seq_id: i64_to_u64(self.seq_id, "session_messages.seq_id")?,
             created_at_ms: i64_to_u64(self.created_at_ms, "session_messages.created_at_ms")?,
         })
+    }
+}
+
+#[derive(FromRow)]
+struct AttentionItemRow {
+    attention_id: String,
+    workspace_id: String,
+    session_id: String,
+    turn_id: Option<String>,
+    kind: String,
+    status: String,
+    title: String,
+    description: Option<String>,
+    payload_json: Option<String>,
+    options_json: String,
+    blocked_downstream_count: i64,
+    resolution_summary: Option<String>,
+    created_at_ms: i64,
+    resolved_at_ms: Option<i64>,
+}
+
+impl TryFrom<AttentionItemRow> for AttentionItem {
+    type Error = StorageError;
+
+    fn try_from(row: AttentionItemRow) -> Result<Self, Self::Error> {
+        let kind = parse_attention_kind(&row.kind)?;
+        let status = parse_attention_status(&row.status)?;
+        let options: Vec<AttentionOption> = serde_json::from_str(&row.options_json)?;
+        let blocked_downstream_count =
+            u32::try_from(row.blocked_downstream_count).map_err(|_| {
+                StorageError::InvalidData(format!(
+                    "attention_items.blocked_downstream_count out of u32 range: {}",
+                    row.blocked_downstream_count
+                ))
+            })?;
+        let created_at_ms = i64_to_u64(row.created_at_ms, "attention_items.created_at_ms")?;
+        let resolved_at_ms = row
+            .resolved_at_ms
+            .map(|ts| i64_to_u64(ts, "attention_items.resolved_at_ms"))
+            .transpose()?;
+
+        Ok(Self {
+            attention_id: row.attention_id,
+            workspace_id: row.workspace_id,
+            session_id: row.session_id,
+            turn_id: row.turn_id,
+            kind,
+            status,
+            title: row.title,
+            description: row.description,
+            payload_json: row.payload_json,
+            options,
+            blocked_downstream_count,
+            resolution_summary: row.resolution_summary,
+            created_at_ms,
+            resolved_at_ms,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct WorkflowEdgeRow {
+    edge_id: String,
+    workspace_id: String,
+    source_node_id: String,
+    target_node_id: String,
+    edge_kind: String,
+    label: Option<String>,
+    created_at_ms: i64,
+}
+
+impl TryFrom<WorkflowEdgeRow> for WorkflowEdge {
+    type Error = StorageError;
+
+    fn try_from(row: WorkflowEdgeRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            edge_id: row.edge_id,
+            workspace_id: row.workspace_id,
+            source_node_id: row.source_node_id,
+            target_node_id: row.target_node_id,
+            kind: parse_workflow_edge_kind(&row.edge_kind)?,
+            label: row.label,
+            created_at_ms: i64_to_u64(row.created_at_ms, "workflow_edges.created_at_ms")?,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct CanvasLayoutRow {
+    workspace_id: String,
+    positions_json: String,
+    viewport_json: Option<String>,
+    updated_at_ms: i64,
+}
+
+impl TryFrom<CanvasLayoutRow> for CanvasLayout {
+    type Error = StorageError;
+
+    fn try_from(row: CanvasLayoutRow) -> Result<Self, Self::Error> {
+        let positions: BTreeMap<String, CanvasPosition> =
+            serde_json::from_str(&row.positions_json)?;
+        let viewport: Option<CanvasViewport> = row
+            .viewport_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?;
+        let updated_at_ms = i64_to_u64(row.updated_at_ms, "canvas_layouts.updated_at_ms")?;
+
+        Ok(Self {
+            workspace_id: row.workspace_id,
+            positions,
+            viewport,
+            updated_at_ms,
+        })
+    }
+}
+
+fn validate_secret_summary(kind: AttentionKind, summary: Option<&str>) -> Result<(), StorageError> {
+    if kind == AttentionKind::SecretInput {
+        match summary {
+            None | Some("[redacted]") | Some("denied") => Ok(()),
+            Some(_) => Err(StorageError::InvalidData(
+                "secret_input resolution_summary must be None, \"[redacted]\", or \"denied\""
+                    .to_owned(),
+            )),
+        }
+    } else {
+        Ok(())
+    }
+}
+
+async fn ensure_session_in_workspace(
+    conn: &mut SqliteConnection,
+    session_id: &str,
+    workspace_id: &str,
+    field: &str,
+) -> Result<(), StorageError> {
+    let session_ws: Option<String> =
+        sqlx::query_scalar("SELECT workspace_id FROM sessions WHERE session_id = ?1")
+            .bind(session_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(ws) = session_ws
+        && ws != workspace_id
+    {
+        return Err(StorageError::InvalidData(format!(
+            "{field} '{session_id}' belongs to workspace '{ws}', not '{workspace_id}'"
+        )));
+    }
+    Ok(())
+}
+
+async fn build_workspace_adjacency_on_conn(
+    conn: &mut SqliteConnection,
+    workspace_id: &str,
+) -> Result<HashMap<String, Vec<String>>, StorageError> {
+    let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+
+    let parent_child_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.parent_session_id, c.session_id \
+         FROM sessions c \
+         JOIN sessions p ON p.session_id = c.parent_session_id \
+         WHERE c.workspace_id = ?1 AND p.workspace_id = ?1",
+    )
+    .bind(workspace_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (parent_id, child_id) in parent_child_rows {
+        adjacency.entry(parent_id).or_default().push(child_id);
+    }
+
+    let edge_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT COALESCE(e.source_session_id, e.source_node_id), \
+                COALESCE(e.target_session_id, e.target_node_id) \
+         FROM workflow_edges e \
+         LEFT JOIN sessions s_src ON s_src.session_id = e.source_session_id \
+         LEFT JOIN sessions s_dst ON s_dst.session_id = e.target_session_id \
+         WHERE e.workspace_id = ?1 \
+           AND (e.source_session_id IS NULL OR s_src.workspace_id = e.workspace_id) \
+           AND (e.target_session_id IS NULL OR s_dst.workspace_id = e.workspace_id)",
+    )
+    .bind(workspace_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (source_id, target_id) in edge_rows {
+        adjacency.entry(source_id).or_default().push(target_id);
+    }
+
+    Ok(adjacency)
+}
+
+fn validate_canvas_layout(layout: &CanvasLayout) -> Result<(), StorageError> {
+    if layout.positions.len() > MAX_CANVAS_LAYOUT_ENTRIES {
+        return Err(StorageError::InvalidData(format!(
+            "canvas layout exceeds maximum entry count of {MAX_CANVAS_LAYOUT_ENTRIES} (got {})",
+            layout.positions.len()
+        )));
+    }
+    for (node_id, pos) in &layout.positions {
+        if node_id.trim().is_empty() {
+            return Err(StorageError::InvalidData(
+                "canvas position node_id must not be empty".to_owned(),
+            ));
+        }
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return Err(StorageError::InvalidData(format!(
+                "canvas position for node '{node_id}' must have finite coordinates"
+            )));
+        }
+    }
+    if let Some(viewport) = layout.viewport
+        && (!viewport.x.is_finite()
+            || !viewport.y.is_finite()
+            || !viewport.zoom.is_finite()
+            || viewport.zoom <= 0.0)
+    {
+        return Err(StorageError::InvalidData(
+            "canvas viewport must have finite coordinates and positive finite zoom".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn count_reachable_downstream(adjacency: &HashMap<String, Vec<String>>, root: &str) -> u32 {
+    let mut visited = HashSet::<&str>::new();
+    let mut queue = VecDeque::<&str>::new();
+    visited.insert(root);
+    queue.push_back(root);
+
+    let mut count: u32 = 0;
+    while let Some(current) = queue.pop_front() {
+        if let Some(neighbors) = adjacency.get(current) {
+            for next in neighbors {
+                if visited.insert(next.as_str()) {
+                    count = count.saturating_add(1);
+                    queue.push_back(next.as_str());
+                }
+            }
+        }
+    }
+
+    count
+}
+
+fn sort_attention_rows_by_priority(rows: &mut [AttentionItemRow]) {
+    rows.sort_by(|a, b| {
+        b.blocked_downstream_count
+            .cmp(&a.blocked_downstream_count)
+            .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+            .then_with(|| a.attention_id.cmp(&b.attention_id))
+    });
+}
+
+fn attention_kind_to_str(kind: AttentionKind) -> &'static str {
+    match kind {
+        AttentionKind::ToolApproval => "tool_approval",
+        AttentionKind::ClarificationQuestion => "clarification_question",
+        AttentionKind::LeaseConflict => "lease_conflict",
+        AttentionKind::SecretInput => "secret_input",
+        AttentionKind::StageOrBudgetGate => "stage_or_budget_gate",
+    }
+}
+
+fn parse_attention_kind(raw: &str) -> Result<AttentionKind, StorageError> {
+    match raw {
+        "tool_approval" => Ok(AttentionKind::ToolApproval),
+        "clarification_question" => Ok(AttentionKind::ClarificationQuestion),
+        "lease_conflict" => Ok(AttentionKind::LeaseConflict),
+        "secret_input" => Ok(AttentionKind::SecretInput),
+        "stage_or_budget_gate" => Ok(AttentionKind::StageOrBudgetGate),
+        _ => Err(StorageError::InvalidData(format!(
+            "unknown attention kind: {raw}"
+        ))),
+    }
+}
+
+fn attention_status_to_str(status: AttentionStatus) -> &'static str {
+    match status {
+        AttentionStatus::Pending => "pending",
+        AttentionStatus::Resolved => "resolved",
+        AttentionStatus::Dismissed => "dismissed",
+        AttentionStatus::Expired => "expired",
+    }
+}
+
+fn parse_attention_status(raw: &str) -> Result<AttentionStatus, StorageError> {
+    match raw {
+        "pending" => Ok(AttentionStatus::Pending),
+        "resolved" => Ok(AttentionStatus::Resolved),
+        "dismissed" => Ok(AttentionStatus::Dismissed),
+        "expired" => Ok(AttentionStatus::Expired),
+        _ => Err(StorageError::InvalidData(format!(
+            "unknown attention status: {raw}"
+        ))),
+    }
+}
+
+fn workflow_edge_kind_to_str(kind: WorkflowEdgeKind) -> &'static str {
+    match kind {
+        WorkflowEdgeKind::ParentChild => "parent_child",
+        WorkflowEdgeKind::StageDependency => "stage_dependency",
+    }
+}
+
+fn parse_workflow_edge_kind(raw: &str) -> Result<WorkflowEdgeKind, StorageError> {
+    match raw {
+        "parent_child" => Ok(WorkflowEdgeKind::ParentChild),
+        "stage_dependency" => Ok(WorkflowEdgeKind::StageDependency),
+        _ => Err(StorageError::InvalidData(format!(
+            "unknown workflow edge kind: {raw}"
+        ))),
     }
 }
 
