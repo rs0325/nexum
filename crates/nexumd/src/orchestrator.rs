@@ -773,6 +773,8 @@ impl SessionOrchestrator {
             resume_external_id: session.external_session_id.clone(),
             fork_session,
             model_override: session.model_override.clone(),
+            harness_name: session.harness_name.clone(),
+            harness_role: session.harness_role.clone(),
         };
 
         let live = match driver.start_session(spec, event_tx).await {

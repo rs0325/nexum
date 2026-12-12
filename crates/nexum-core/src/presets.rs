@@ -1,9 +1,17 @@
-//! フォーク境界 #2: `presets/drivers/external-agents.toml` の宣言的ローダ。
+//! フォーク境界 #2: `presets/` 配下の宣言的プリセットローダ。
+//!
+//! 外部エージェント CLI 定義・標準 LLM プロバイダ定義・標準内蔵ハーネス定義・
+//! および標準プロンプトテンプレートを `include_str!` でバイナリ単体同梱する。
 
-use nexum_contracts::AuthLayer;
+use nexum_contracts::{AuthLayer, HarnessConfig, ProviderPresetDescriptor};
 use serde::{Deserialize, Serialize};
 
 const EXTERNAL_AGENTS_TOML: &str = include_str!("../../../presets/drivers/external-agents.toml");
+const PROVIDERS_DEFAULT_TOML: &str = include_str!("../../../presets/providers/default.toml");
+const HARNESS_DEFAULT_TOML: &str = include_str!("../../../presets/harnesses/default.toml");
+const HARNESS_BASE_PROMPT_MD: &str = include_str!("../../../presets/harnesses/prompts/base.md");
+const HARNESS_COMPACTION_PROMPT_MD: &str =
+    include_str!("../../../presets/harnesses/prompts/compaction.md");
 
 /// 外部エージェント CLI との通信プロトコル種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +42,11 @@ struct ExternalAgentsFile {
     drivers: Vec<ExternalAgentPreset>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ProvidersFile {
+    providers: Vec<ProviderPresetDescriptor>,
+}
+
 /// 埋め込み済み `presets/drivers/external-agents.toml` を読み込む。
 pub fn load_builtin_external_agents() -> Vec<ExternalAgentPreset> {
     parse_external_agents_toml(EXTERNAL_AGENTS_TOML)
@@ -46,8 +59,48 @@ pub fn parse_external_agents_toml(raw: &str) -> Result<Vec<ExternalAgentPreset>,
     Ok(parsed.drivers)
 }
 
+/// 埋め込み済み `presets/providers/default.toml` を読み込む。
+pub fn load_builtin_providers() -> Vec<ProviderPresetDescriptor> {
+    parse_providers_toml(PROVIDERS_DEFAULT_TOML)
+        .expect("presets/providers/default.toml must be valid TOML")
+}
+
+/// 任意のプロバイダ定義 TOML を解析する。
+pub fn parse_providers_toml(raw: &str) -> Result<Vec<ProviderPresetDescriptor>, toml::de::Error> {
+    let parsed: ProvidersFile = toml::from_str(raw)?;
+    Ok(parsed.providers)
+}
+
+/// 埋め込み済み `presets/harnesses/default.toml` の生 TOML 文字列を返す。
+pub fn builtin_default_harness_toml() -> &'static str {
+    HARNESS_DEFAULT_TOML
+}
+
+/// 埋め込み済み `presets/harnesses/default.toml` を `HarnessConfig` として読み込む。
+pub fn load_builtin_default_harness() -> HarnessConfig {
+    parse_harness_toml(HARNESS_DEFAULT_TOML)
+        .expect("presets/harnesses/default.toml must be valid HarnessConfig TOML")
+}
+
+/// 任意のハーネス定義 TOML を解析する。
+pub fn parse_harness_toml(raw: &str) -> Result<HarnessConfig, toml::de::Error> {
+    toml::from_str(raw)
+}
+
+/// 埋め込み済み標準ベースプロンプト (`presets/harnesses/prompts/base.md`) を返す。
+pub fn builtin_base_prompt() -> &'static str {
+    HARNESS_BASE_PROMPT_MD
+}
+
+/// 埋め込み済み標準コンパクション要約プロンプト (`presets/harnesses/prompts/compaction.md`) を返す。
+pub fn builtin_compaction_prompt() -> &'static str {
+    HARNESS_COMPACTION_PROMPT_MD
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -82,5 +135,69 @@ mod tests {
         assert_eq!(claude.command, "claude");
         assert!(claude.supports_fork_session);
         assert!(claude.args.contains(&"stream-json".to_owned()));
+    }
+
+    #[test]
+    fn 組み込みプロバイダプリセットが全8件一意かつ必須フィールドを満たす() {
+        let providers = load_builtin_providers();
+        assert_eq!(providers.len(), 8);
+
+        let expected = [
+            "openai",
+            "anthropic",
+            "gemini",
+            "openrouter",
+            "ollama",
+            "bedrock",
+            "vertex",
+            "openai-compatible",
+        ];
+        let mut seen = HashSet::new();
+        for provider in &providers {
+            assert!(
+                seen.insert(provider.provider_id.as_str()),
+                "duplicate provider_id: {}",
+                provider.provider_id
+            );
+            assert!(!provider.display_name.is_empty());
+            assert!(!provider.models.is_empty());
+            for model in &provider.models {
+                assert!(!model.model_id.is_empty());
+                assert!(!model.display_name.is_empty());
+                assert!(model.context_window_tokens > 0);
+            }
+        }
+        for id in expected {
+            assert!(seen.contains(id), "missing expected provider: {id}");
+        }
+    }
+
+    #[test]
+    fn 組み込み標準ハーネスと標準プロンプトが正常に読み込める() {
+        let harness = load_builtin_default_harness();
+        assert_eq!(harness.schema_version, 1);
+        assert_eq!(harness.name, "default");
+        assert!(!harness.display_name.is_empty());
+        assert!(harness.prompt.autoload_agents_md);
+        assert!(harness.prompt.roles.contains_key("architect"));
+        assert!(harness.prompt.roles.contains_key("implementer"));
+        assert!(!harness.tools.builtin.is_empty());
+        assert!(!harness.policy.rules.is_empty());
+        assert_eq!(harness.models.primary.provider_id, "openai");
+        let wf = harness.workflow.expect("default harness includes workflow");
+        assert_eq!(wf.id, "standard_pipeline");
+        assert_eq!(wf.stages.len(), 5);
+
+        assert!(!builtin_base_prompt().trim().is_empty());
+        assert!(!builtin_compaction_prompt().trim().is_empty());
+    }
+
+    #[test]
+    fn 組み込み標準ハーネスtomlのラウンドトリップが一致する() {
+        let original = parse_harness_toml(builtin_default_harness_toml())
+            .expect("parse builtin default harness toml");
+        let serialized = toml::to_string_pretty(&original).expect("serialize harness to toml");
+        let reparsed = parse_harness_toml(&serialized).expect("reparse serialized harness toml");
+        assert_eq!(reparsed, original);
     }
 }

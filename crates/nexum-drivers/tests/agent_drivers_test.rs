@@ -103,6 +103,8 @@ fn local_spec(driver_id: &str, workdir: &Path) -> SessionStartSpec {
         resume_external_id: None,
         fork_session: false,
         model_override: None,
+        harness_name: None,
+        harness_role: None,
     }
 }
 
@@ -787,6 +789,8 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
         resume_external_id: None,
         fork_session: false,
         model_override: None,
+        harness_name: None,
+        harness_role: None,
     };
 
     for drv in [

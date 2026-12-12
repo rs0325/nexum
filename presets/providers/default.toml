@@ -1,0 +1,159 @@
+# フォーク境界 #2: 標準 LLM プロバイダ定義（内蔵ハーネス用）
+# 認証方式は OS キーリング API キー / クラウド IAM / ローカル無認証のみとし、
+# 定額プラン CLI 認証（AuthLayer::PlanCli）とは完全に分離する。
+
+[[providers]]
+provider_id = "openai"
+display_name = "OpenAI"
+adapter_kind = "open_ai"
+auth_scheme = "keyring_api_key"
+default_endpoint = "https://api.openai.com/v1"
+
+[[providers.models]]
+model_id = "gpt-4.1"
+display_name = "GPT-4.1"
+context_window_tokens = 1047576
+input_cost_per_million_usd = 2.0
+output_cost_per_million_usd = 8.0
+supports_reasoning = false
+
+[[providers.models]]
+model_id = "gpt-4.1-mini"
+display_name = "GPT-4.1 mini"
+context_window_tokens = 1047576
+input_cost_per_million_usd = 0.4
+output_cost_per_million_usd = 1.6
+supports_reasoning = false
+
+[[providers.models]]
+model_id = "o3"
+display_name = "o3"
+context_window_tokens = 200000
+input_cost_per_million_usd = 2.0
+output_cost_per_million_usd = 8.0
+supports_reasoning = true
+
+[[providers]]
+provider_id = "anthropic"
+display_name = "Anthropic"
+adapter_kind = "anthropic"
+auth_scheme = "keyring_api_key"
+default_endpoint = "https://api.anthropic.com/v1"
+
+[[providers.models]]
+model_id = "claude-sonnet-4-5"
+display_name = "Claude Sonnet 4.5"
+context_window_tokens = 200000
+input_cost_per_million_usd = 3.0
+output_cost_per_million_usd = 15.0
+supports_reasoning = true
+
+[[providers.models]]
+model_id = "claude-haiku-4-5"
+display_name = "Claude Haiku 4.5"
+context_window_tokens = 200000
+input_cost_per_million_usd = 0.8
+output_cost_per_million_usd = 4.0
+supports_reasoning = false
+
+[[providers]]
+provider_id = "gemini"
+display_name = "Google Gemini"
+adapter_kind = "gemini"
+auth_scheme = "keyring_api_key"
+default_endpoint = "https://generativelanguage.googleapis.com/v1beta"
+
+[[providers.models]]
+model_id = "gemini-2.5-pro"
+display_name = "Gemini 2.5 Pro"
+context_window_tokens = 1048576
+input_cost_per_million_usd = 1.25
+output_cost_per_million_usd = 10.0
+supports_reasoning = true
+
+[[providers.models]]
+model_id = "gemini-2.5-flash"
+display_name = "Gemini 2.5 Flash"
+context_window_tokens = 1048576
+input_cost_per_million_usd = 0.15
+output_cost_per_million_usd = 0.6
+supports_reasoning = true
+
+[[providers]]
+provider_id = "openrouter"
+display_name = "OpenRouter"
+adapter_kind = "open_router"
+auth_scheme = "keyring_api_key"
+default_endpoint = "https://openrouter.ai/api/v1"
+
+[[providers.models]]
+model_id = "openai/gpt-4.1"
+display_name = "OpenRouter: GPT-4.1"
+context_window_tokens = 1047576
+input_cost_per_million_usd = 2.0
+output_cost_per_million_usd = 8.0
+supports_reasoning = false
+
+[[providers.models]]
+model_id = "anthropic/claude-sonnet-4.5"
+display_name = "OpenRouter: Claude Sonnet 4.5"
+context_window_tokens = 200000
+input_cost_per_million_usd = 3.0
+output_cost_per_million_usd = 15.0
+supports_reasoning = true
+
+[[providers]]
+provider_id = "ollama"
+display_name = "Ollama (Local)"
+adapter_kind = "ollama"
+auth_scheme = "none_local_only"
+default_endpoint = "http://127.0.0.1:11434/v1"
+
+[[providers.models]]
+model_id = "qwen2.5-coder:14b"
+display_name = "Qwen 2.5 Coder 14B"
+context_window_tokens = 32768
+input_cost_per_million_usd = 0.0
+output_cost_per_million_usd = 0.0
+supports_reasoning = false
+
+[[providers]]
+provider_id = "bedrock"
+display_name = "Amazon Bedrock"
+adapter_kind = "bedrock"
+auth_scheme = "cloud_iam"
+
+[[providers.models]]
+model_id = "anthropic.claude-sonnet-4-5-v1:0"
+display_name = "Bedrock: Claude Sonnet 4.5"
+context_window_tokens = 200000
+input_cost_per_million_usd = 3.0
+output_cost_per_million_usd = 15.0
+supports_reasoning = true
+
+[[providers]]
+provider_id = "vertex"
+display_name = "Google Cloud Vertex AI"
+adapter_kind = "vertex"
+auth_scheme = "cloud_iam"
+
+[[providers.models]]
+model_id = "gemini-2.5-pro"
+display_name = "Vertex: Gemini 2.5 Pro"
+context_window_tokens = 1048576
+input_cost_per_million_usd = 1.25
+output_cost_per_million_usd = 10.0
+supports_reasoning = true
+
+[[providers]]
+provider_id = "openai-compatible"
+display_name = "OpenAI-Compatible Endpoint"
+adapter_kind = "open_ai_compatible"
+auth_scheme = "keyring_api_key"
+default_endpoint = "http://127.0.0.1:8080/v1"
+
+[[providers.models]]
+model_id = "custom-model"
+display_name = "Custom Model"
+context_window_tokens = 128000
+supports_reasoning = false

@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+pub mod harness;
+pub use harness::*;
+
 /// JSON-RPC プロトコルバージョン定数。
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -28,6 +31,12 @@ pub enum ErrorCode {
     GitOperationFailed,
     PtyError,
     UnsupportedTarget,
+    SecretStoreUnavailable,
+    SecretNotConfigured,
+    AuthBoundaryViolation,
+    InvalidHarnessConfig,
+    InvalidWorkflowDag,
+    HookExecutionFailed,
 }
 
 /// JSON-RPC 2.0 リクエスト封筒。
@@ -722,6 +731,18 @@ pub struct SessionSummary {
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub harness_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_stage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub last_error: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: u64,
@@ -769,6 +790,18 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workflow_stage_id: Option<String>,
 }
 
 /// `session.send_turn` RPC パラメータ型。
@@ -1154,6 +1187,20 @@ pub enum DaemonEvent {
         #[ts(optional)]
         exit_code: Option<i32>,
     },
+    HarnessUpdated {
+        workspace_id: String,
+        summary: Box<HarnessSummary>,
+    },
+    HarnessDeleted {
+        workspace_id: String,
+        name: String,
+    },
+    ProviderKeyUpdated {
+        status: ProviderKeyStatus,
+    },
+    WorkflowRunUpdated {
+        run: Box<WorkflowRunDetail>,
+    },
 }
 
 /// WebSocket サーバー配信封筒型。
@@ -1276,6 +1323,77 @@ pub fn render_typescript_definitions() -> String {
         PtyKillResult::decl(&config),
         PtyWsClientControl::decl(&config),
         PtyWsServerControl::decl(&config),
+        HarnessScope::decl(&config),
+        HarnessSummary::decl(&config),
+        HarnessConfig::decl(&config),
+        RolePromptOverride::decl(&config),
+        PromptAxisConfig::decl(&config),
+        PromptSectionKind::decl(&config),
+        PromptSectionPreview::decl(&config),
+        CompactionStrategy::decl(&config),
+        ContextAxisConfig::decl(&config),
+        ScratchFileRef::decl(&config),
+        CompactionTriggerKind::decl(&config),
+        SessionCompactionRecord::decl(&config),
+        BuiltinToolKind::decl(&config),
+        McpTransportConfig::decl(&config),
+        McpServerConfig::decl(&config),
+        RoleToolsOverride::decl(&config),
+        ToolsAxisConfig::decl(&config),
+        PolicyTargetKind::decl(&config),
+        PolicyDecision::decl(&config),
+        BudgetPolicyConfig::decl(&config),
+        PolicyRule::decl(&config),
+        PolicyAxisConfig::decl(&config),
+        HookEventKind::decl(&config),
+        HookSpec::decl(&config),
+        HooksAxisConfig::decl(&config),
+        ReasoningEffort::decl(&config),
+        ModelRouteSpec::decl(&config),
+        ModelsAxisConfig::decl(&config),
+        ProviderAdapterKind::decl(&config),
+        ProviderAuthScheme::decl(&config),
+        ProviderModelPreset::decl(&config),
+        ProviderPresetDescriptor::decl(&config),
+        WorkflowStageKind::decl(&config),
+        StageWorktreePolicy::decl(&config),
+        StageLeaseRequirement::decl(&config),
+        WorkflowStageSpec::decl(&config),
+        WorkflowAxisConfig::decl(&config),
+        WorkflowRunStatus::decl(&config),
+        WorkflowStageRunStatus::decl(&config),
+        WorkflowStageRunSummary::decl(&config),
+        WorkflowRunDetail::decl(&config),
+        HarnessListParams::decl(&config),
+        HarnessListResult::decl(&config),
+        HarnessGetParams::decl(&config),
+        HarnessGetResult::decl(&config),
+        HarnessSaveSource::decl(&config),
+        HarnessSaveParams::decl(&config),
+        HarnessSaveResult::decl(&config),
+        HarnessDeleteParams::decl(&config),
+        HarnessDeleteResult::decl(&config),
+        HarnessInspectPromptParams::decl(&config),
+        HarnessInspectPromptResult::decl(&config),
+        ProviderKeyStatus::decl(&config),
+        SecretSetProviderKeyParams::decl(&config),
+        SecretSetProviderKeyResult::decl(&config),
+        SecretListProviderKeysParams::decl(&config),
+        SecretListProviderKeysResult::decl(&config),
+        SecretDeleteProviderKeyParams::decl(&config),
+        SecretDeleteProviderKeyResult::decl(&config),
+        WorkflowRunParams::decl(&config),
+        WorkflowRunResult::decl(&config),
+        WorkflowStatusParams::decl(&config),
+        WorkflowStatusResult::decl(&config),
+        WorkflowListParams::decl(&config),
+        WorkflowListResult::decl(&config),
+        WorkflowCancelParams::decl(&config),
+        WorkflowCancelResult::decl(&config),
+        SessionCompactParams::decl(&config),
+        SessionCompactResult::decl(&config),
+        SessionCompactionsParams::decl(&config),
+        SessionCompactionsResult::decl(&config),
         DaemonEvent::decl(&config),
         WsServerEnvelope::decl(&config),
         NexumBootstrapConfig::decl(&config),
@@ -1384,6 +1502,407 @@ mod tests {
         assert!(first.contains("export type WorkflowNode ="));
         assert!(first.contains("export type CanvasLayout ="));
         assert!(first.contains("export type WorktreeDiffResult ="));
+        assert!(first.contains("export type HarnessConfig ="));
+        assert!(first.contains("export type WorkflowRunDetail ="));
+        assert!(first.contains("export type ProviderKeyStatus ="));
+        assert!(first.contains("export type SessionCompactionRecord ="));
+    }
+
+    #[test]
+    fn m3エラーコードとrpcメソッド定数が正しく定義されている() {
+        let codes = [
+            (
+                ErrorCode::SecretStoreUnavailable,
+                "\"secret_store_unavailable\"",
+            ),
+            (ErrorCode::SecretNotConfigured, "\"secret_not_configured\""),
+            (
+                ErrorCode::AuthBoundaryViolation,
+                "\"auth_boundary_violation\"",
+            ),
+            (
+                ErrorCode::InvalidHarnessConfig,
+                "\"invalid_harness_config\"",
+            ),
+            (ErrorCode::InvalidWorkflowDag, "\"invalid_workflow_dag\""),
+            (ErrorCode::HookExecutionFailed, "\"hook_execution_failed\""),
+        ];
+        for (code, expected) in codes {
+            assert_eq!(serde_json::to_string(&code).expect("serialize"), expected);
+        }
+
+        assert_eq!(rpc_methods::HARNESS_LIST, "harness.list");
+        assert_eq!(rpc_methods::HARNESS_GET, "harness.get");
+        assert_eq!(rpc_methods::HARNESS_SAVE, "harness.save");
+        assert_eq!(rpc_methods::HARNESS_DELETE, "harness.delete");
+        assert_eq!(
+            rpc_methods::HARNESS_INSPECT_PROMPT,
+            "harness.inspect_prompt"
+        );
+        assert_eq!(
+            rpc_methods::SECRET_SET_PROVIDER_KEY,
+            "secret.set_provider_key"
+        );
+        assert_eq!(
+            rpc_methods::SECRET_LIST_PROVIDER_KEYS,
+            "secret.list_provider_keys"
+        );
+        assert_eq!(
+            rpc_methods::SECRET_DELETE_PROVIDER_KEY,
+            "secret.delete_provider_key"
+        );
+        assert_eq!(rpc_methods::WORKFLOW_RUN, "workflow.run");
+        assert_eq!(rpc_methods::WORKFLOW_STATUS, "workflow.status");
+        assert_eq!(rpc_methods::WORKFLOW_LIST, "workflow.list");
+        assert_eq!(rpc_methods::WORKFLOW_CANCEL, "workflow.cancel");
+        assert_eq!(rpc_methods::SESSION_COMPACT, "session.compact");
+        assert_eq!(rpc_methods::SESSION_COMPACTIONS, "session.compactions");
+    }
+
+    #[test]
+    fn secret_set_provider_key_paramsのdebug出力にapiキーが漏れない() {
+        let secret = "sk-test-canary-secret-12345";
+        let params = SecretSetProviderKeyParams {
+            provider_id: "openai".to_owned(),
+            api_key: secret.to_owned(),
+        };
+        let debug_out = format!("{params:?}");
+        assert!(!debug_out.contains(secret));
+        assert!(debug_out.contains("openai"));
+        assert!(debug_out.contains("[redacted]"));
+    }
+
+    #[test]
+    fn 七軸harness_configがtomlとjsonでラウンドトリップする() {
+        let raw_toml = r#"
+schema_version = 1
+name = "default"
+display_name = "Default Built-in Harness"
+description = "7軸カスタマイズ対応の標準内蔵ハーネス"
+
+[prompt]
+base_prompt_file = "prompts/base.md"
+autoload_agents_md = true
+workspace_rules_files = [".nexum/rules.md"]
+include_environment_facts = true
+
+[prompt.roles.architect]
+system_append = "設計に専念すること。"
+
+[context]
+max_tool_output_bytes = 32768
+max_tool_output_lines = 400
+scratch_offload_enabled = true
+auto_compact_threshold_tokens = 80000
+strategy = "structured_summary"
+keep_recent_turns = 6
+summary_prompt_file = "prompts/compaction.md"
+pinned_files = ["AGENTS.md"]
+
+[tools]
+builtin = ["fs_read", "fs_edit", "fs_list", "code_search", "shell_exec", "ask_user", "subagent_spawn"]
+mcp_allow = ["*"]
+mcp_deny = []
+
+[[tools.mcp_servers]]
+id = "local_tools"
+enabled = false
+transport = { kind = "stdio", command = "mcp-server", args = [], env = {} }
+startup_timeout_ms = 10000
+call_timeout_ms = 30000
+
+[tools.roles.architect]
+builtin = ["fs_read", "fs_list", "code_search", "ask_user"]
+mcp_allow = ["mcp:local_tools:read_*"]
+mcp_deny = ["mcp:*:write_*"]
+
+[policy]
+default_decision = "ask"
+
+[policy.budget]
+max_turns = 30
+max_input_tokens = 500000
+max_cost_usd = 5.0
+
+[[policy.rules]]
+tool = "shell_exec"
+target_kind = "local"
+command_regex = "^cargo\\s+test"
+decision = "allow"
+
+[hooks]
+max_stop_check_retries = 3
+
+[models]
+primary = { provider_id = "openai", model_id = "gpt-4.1", reasoning_effort = "medium" }
+compactor = { provider_id = "openai", model_id = "gpt-4.1-mini", reasoning_effort = "low" }
+
+[models.roles.architect]
+provider_id = "anthropic"
+model_id = "claude-sonnet-4-5"
+reasoning_effort = "high"
+
+[workflow]
+id = "standard_pipeline"
+display_name = "Standard Pipeline"
+fail_fast = true
+
+[[workflow.stages]]
+id = "design"
+display_name = "Design"
+kind = "agent"
+driver_id = "nexum-harness"
+harness_name = "default"
+role = "architect"
+depends_on = []
+worktree = { mode = "shared" }
+prompt_template = "{{workflow_goal}}"
+
+[[workflow.stages]]
+id = "gate"
+display_name = "Gate"
+kind = "human_gate"
+depends_on = ["design"]
+gate_prompt = "承認しますか？"
+
+[[workflow.stages]]
+id = "impl"
+display_name = "Impl"
+kind = "agent"
+driver_id = "acp:codex"
+depends_on = ["gate"]
+worktree = { mode = "isolated", branch_prefix = "wf" }
+"#;
+
+        let parsed: HarnessConfig = toml::from_str(raw_toml).expect("parse harness toml");
+        assert_eq!(parsed.name, "default");
+        assert_eq!(
+            parsed.context.strategy,
+            CompactionStrategy::StructuredSummary
+        );
+        assert_eq!(parsed.tools.mcp_servers.len(), 1);
+        assert_eq!(parsed.policy.rules.len(), 1);
+        assert_eq!(parsed.workflow.as_ref().unwrap().stages.len(), 3);
+
+        let json_val = serde_json::to_value(&parsed).expect("to json");
+        let from_json: HarnessConfig = serde_json::from_value(json_val).expect("from json");
+        assert_eq!(from_json, parsed);
+
+        let re_toml = toml::to_string_pretty(&from_json).expect("to toml");
+        let reparsed: HarnessConfig = toml::from_str(&re_toml).expect("reparse toml");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn harness_configの全フックとstreamable_httpとleaseとmcp_allow区別がラウンドトリップする() {
+        let raw_toml = r#"
+schema_version = 1
+name = "full-coverage"
+display_name = "Full Coverage Harness"
+description = "HookSpec 6種 / StreamableHttp / Isolated(None) / StageLeaseRequirement / RoleToolsOverride"
+
+[tools]
+builtin = ["fs_read"]
+mcp_allow = ["*"]
+mcp_deny = []
+
+[[tools.mcp_servers]]
+id = "remote_docs"
+enabled = true
+transport = { kind = "streamable_http", url = "https://example.invalid/mcp", headers = { Authorization = "Bearer placeholder" } }
+startup_timeout_ms = 5000
+call_timeout_ms = 15000
+
+[tools.roles.inherit_mcp]
+builtin = ["fs_read"]
+
+[tools.roles.deny_all_mcp]
+builtin = ["fs_read"]
+mcp_allow = []
+mcp_deny = []
+
+[hooks]
+max_stop_check_retries = 2
+
+[hooks.on_session_start]
+executable = "nexum-hook"
+args = ["start"]
+timeout_ms = 5000
+max_output_bytes = 4096
+fail_closed = true
+
+[hooks.pre_model_call]
+executable = "nexum-hook"
+args = ["pre-model"]
+timeout_ms = 5000
+max_output_bytes = 4096
+fail_closed = false
+
+[hooks.pre_tool_use]
+executable = "nexum-hook"
+args = ["pre-tool"]
+timeout_ms = 5000
+max_output_bytes = 4096
+fail_closed = true
+
+[hooks.post_tool_use]
+executable = "nexum-hook"
+args = ["post-tool"]
+timeout_ms = 5000
+max_output_bytes = 4096
+fail_closed = false
+
+[hooks.pre_compact]
+executable = "nexum-hook"
+args = ["pre-compact"]
+timeout_ms = 10000
+max_output_bytes = 8192
+fail_closed = true
+
+[hooks.on_stop_check]
+executable = "nexum-hook"
+args = ["stop-check"]
+timeout_ms = 15000
+max_output_bytes = 16384
+fail_closed = true
+
+[models]
+primary = { provider_id = "openai", model_id = "gpt-4.1" }
+
+[workflow]
+id = "remote_pipeline"
+display_name = "Remote Pipeline"
+fail_fast = true
+
+[[workflow.stages]]
+id = "isolated_no_prefix"
+display_name = "Isolated Without Prefix"
+kind = "agent"
+driver_id = "nexum-harness"
+worktree = { mode = "isolated" }
+lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
+"#;
+
+        let parsed: HarnessConfig = toml::from_str(raw_toml).expect("parse full harness toml");
+
+        // 全 6 フックの存在と設定値
+        assert!(parsed.hooks.on_session_start.is_some());
+        assert!(parsed.hooks.pre_model_call.is_some());
+        assert!(parsed.hooks.pre_tool_use.is_some());
+        assert!(parsed.hooks.post_tool_use.is_some());
+        assert!(parsed.hooks.pre_compact.is_some());
+        assert!(parsed.hooks.on_stop_check.is_some());
+
+        // StreamableHttp
+        assert!(matches!(
+            &parsed.tools.mcp_servers[0].transport,
+            McpTransportConfig::StreamableHttp { url, headers }
+                if url == "https://example.invalid/mcp"
+                    && headers.get("Authorization").map(String::as_str) == Some("Bearer placeholder")
+        ));
+
+        // RoleToolsOverride: 未指定(継承) vs Some(vec![])(全拒否)
+        assert_eq!(parsed.tools.roles["inherit_mcp"].mcp_allow, None);
+        assert_eq!(parsed.tools.roles["deny_all_mcp"].mcp_allow, Some(vec![]));
+
+        // StageWorktreePolicy::Isolated { branch_prefix: None } & StageLeaseRequirement
+        let stage = &parsed.workflow.as_ref().unwrap().stages[0];
+        assert_eq!(
+            stage.worktree,
+            StageWorktreePolicy::Isolated {
+                branch_prefix: None
+            }
+        );
+        assert_eq!(
+            stage.lease,
+            Some(StageLeaseRequirement {
+                target_id: "dev-host".to_owned(),
+                os_user: "worker".to_owned(),
+                scope: Some("repo-build".to_owned()),
+            })
+        );
+
+        // JSON 往復
+        let json_val = serde_json::to_value(&parsed).expect("to json");
+        assert!(json_val["tools"]["roles"]["inherit_mcp"]["mcp_allow"].is_null());
+        assert_eq!(
+            json_val["tools"]["roles"]["deny_all_mcp"]["mcp_allow"],
+            serde_json::json!([])
+        );
+        let from_json: HarnessConfig = serde_json::from_value(json_val).expect("from json");
+        assert_eq!(from_json, parsed);
+
+        // TOML 往復
+        let re_toml = toml::to_string_pretty(&from_json).expect("to toml");
+        let reparsed: HarnessConfig = toml::from_str(&re_toml).expect("reparse toml");
+        assert_eq!(reparsed, parsed);
+        assert_eq!(reparsed.tools.roles["inherit_mcp"].mcp_allow, None);
+        assert_eq!(reparsed.tools.roles["deny_all_mcp"].mcp_allow, Some(vec![]));
+    }
+
+    #[test]
+    fn m3デーモンイベント4バリアントがタグ付きでシリアライズされる() {
+        let updated = DaemonEvent::HarnessUpdated {
+            workspace_id: "ws_1".to_owned(),
+            summary: Box::new(HarnessSummary {
+                name: "default".to_owned(),
+                display_name: "Default".to_owned(),
+                description: "desc".to_owned(),
+                scope: HarnessScope::Workspace,
+                has_workflow: true,
+                roles: vec!["architect".to_owned()],
+                file_path: Some(".nexum/harnesses/default.toml".to_owned()),
+                updated_at_ms: Some(1_700_000_000_000),
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap()["type"],
+            "harness_updated"
+        );
+
+        let deleted = DaemonEvent::HarnessDeleted {
+            workspace_id: "ws_1".to_owned(),
+            name: "custom".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(&deleted).unwrap()["type"],
+            "harness_deleted"
+        );
+
+        let key_updated = DaemonEvent::ProviderKeyUpdated {
+            status: ProviderKeyStatus {
+                provider_id: "openai".to_owned(),
+                display_name: "OpenAI".to_owned(),
+                auth_scheme: ProviderAuthScheme::KeyringApiKey,
+                configured: true,
+                updated_at_ms: Some(1_700_000_000_000),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&key_updated).unwrap()["type"],
+            "provider_key_updated"
+        );
+
+        let wf_updated = DaemonEvent::WorkflowRunUpdated {
+            run: Box::new(WorkflowRunDetail {
+                workflow_run_id: "wfr_1".to_owned(),
+                workspace_id: "ws_1".to_owned(),
+                harness_name: "default".to_owned(),
+                workflow_id: "standard_pipeline".to_owned(),
+                display_name: "Standard Pipeline".to_owned(),
+                goal_prompt: "goal".to_owned(),
+                status: WorkflowRunStatus::Running,
+                last_error: None,
+                stages: Vec::new(),
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+                finished_at_ms: None,
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&wf_updated).unwrap()["type"],
+            "workflow_run_updated"
+        );
     }
 
     #[test]
