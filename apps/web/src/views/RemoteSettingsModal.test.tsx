@@ -1,5 +1,5 @@
 import type { PasskeyDeviceRecord, PushWebhookRecord, RemoteAccessStatusResult } from "@nexum/rpc-types";
-import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mountPanel, settle } from "../panels/remoteTestSupport";
 import RemoteSettingsModal from "./RemoteSettingsModal";
@@ -152,6 +152,9 @@ describe("RemoteSettingsModal", () => {
     expect(new Uint8Array(options.applicationServerKey as ArrayBuffer)).toEqual(new Uint8Array([1, 2, 3]));
     expect(callsOf("push.subscribe")).toEqual([{ endpoint: "https://push.example/ep1", p256dh_b64url: "BPk", auth_b64url: "QUE" }]);
 
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "テスト送信" }) as HTMLButtonElement).disabled).toBe(false);
+    });
     fireEvent.click(screen.getByRole("button", { name: "テスト送信" }));
     expect((await screen.findByText(/配信 1 件/)).textContent).toContain("無効購読の削除 0 件");
     expect(callsOf("push.test")).toEqual([{ subscription_id: "ps1" }]);

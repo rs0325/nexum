@@ -198,7 +198,43 @@ pub async fn try_connect_existing(
     })
 }
 
+/// 開発ビルド時のフォールバック用デーモンバイナリ名。
+#[cfg(target_os = "windows")]
+const FALLBACK_DAEMON_BINARY_NAME: &str = "nexumd.exe";
+#[cfg(not(target_os = "windows"))]
+const FALLBACK_DAEMON_BINARY_NAME: &str = "nexumd";
+
+/// 指定ディレクトリ群からブランド既定デーモンバイナリを第一候補として探索し、
+/// 未存在時は開発ビルド用 `nexumd`（Windows は `nexumd.exe`）へフォールバックする。
+pub(crate) fn resolve_daemon_binary_in_dirs(
+    brand: &BrandConfig,
+    search_dirs: &[&Path],
+) -> Option<PathBuf> {
+    let primary_name = brand.daemon_binary_name();
+    if let Some(found) = search_dirs
+        .iter()
+        .map(|dir| dir.join(&primary_name))
+        .find(|path| path.is_file())
+    {
+        return Some(found);
+    }
+
+    if primary_name != FALLBACK_DAEMON_BINARY_NAME
+        && let Some(found) = search_dirs
+            .iter()
+            .map(|dir| dir.join(FALLBACK_DAEMON_BINARY_NAME))
+            .find(|path| path.is_file())
+    {
+        return Some(found);
+    }
+
+    None
+}
+
 /// `nexumd` バイナリのパスを同一実行ディレクトリ（または開発時の親ディレクトリ）から解決する。
+///
+/// リリース配布物では `brand.daemon_binary_name()` を第一候補とし、開発ビルド環境で
+/// リネーム済みバイナリが未存在の場合は Cargo ターゲット既定の `nexumd[.exe]` へフォールバックする。
 pub fn resolve_daemon_binary(brand: &BrandConfig) -> io::Result<PathBuf> {
     let exe_name = brand.daemon_binary_name();
     let current_exe = std::env::current_exe()?;
@@ -206,23 +242,20 @@ pub fn resolve_daemon_binary(brand: &BrandConfig) -> io::Result<PathBuf> {
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "current_exe has no parent"))?;
 
-    let mut candidates = vec![exe_dir.join(&exe_name)];
+    let mut search_dirs = vec![exe_dir];
     if let Some(parent) = exe_dir.parent() {
-        candidates.push(parent.join(&exe_name));
+        search_dirs.push(parent);
     }
 
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "could not locate daemon binary '{exe_name}' near {}",
-                    exe_dir.display()
-                ),
-            )
-        })
+    resolve_daemon_binary_in_dirs(brand, &search_dirs).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "could not locate daemon binary '{exe_name}' (or fallback '{FALLBACK_DAEMON_BINARY_NAME}') near {}",
+                exe_dir.display()
+            ),
+        )
+    })
 }
 
 fn spawn_daemon_process(
@@ -663,5 +696,44 @@ mod tests {
         oversized.resize(MAX_RESPONSE_BYTES + 1, b'a');
         let err = parse_http_response(&oversized).expect_err("must reject oversized response");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn resolve_daemon_binary_prefers_brand_name_and_falls_back_to_dev_nexumd() {
+        let base =
+            std::env::temp_dir().join(format!("nexum-daemon-resolve-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create temp dir");
+
+        let fork_brand = BrandConfig {
+            app_name: "AcmeForge".to_owned(),
+            cli_name: "acmeforge".to_owned(),
+            daemon_name: "acmeforged".to_owned(),
+            bundle_identifier: "com.example.acmeforge".to_owned(),
+            repo_url: "https://example.com/acmeforge".to_owned(),
+            data_dir_name: "acmeforge".to_owned(),
+            default_daemon_port: 48920,
+        };
+
+        // どちらも未存在なら None
+        assert!(resolve_daemon_binary_in_dirs(&fork_brand, &[base.as_path()]).is_none());
+
+        // 開発ビルド用 nexumd[.exe] のみ存在時はフォールバックで解決する
+        let fallback_path = base.join(FALLBACK_DAEMON_BINARY_NAME);
+        fs::write(&fallback_path, b"dev").expect("write fallback binary");
+        assert_eq!(
+            resolve_daemon_binary_in_dirs(&fork_brand, &[base.as_path()]),
+            Some(fallback_path.clone())
+        );
+
+        // ブランド名バイナリが存在する場合は第一候補として優先する
+        let brand_path = base.join(fork_brand.daemon_binary_name());
+        fs::write(&brand_path, b"branded").expect("write brand binary");
+        assert_eq!(
+            resolve_daemon_binary_in_dirs(&fork_brand, &[base.as_path()]),
+            Some(brand_path)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

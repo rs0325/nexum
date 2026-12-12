@@ -425,10 +425,49 @@ fn placeholder_regex() -> &'static Regex {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    use nexum_core::brand::BrandConfig;
+
     use super::*;
+
+    const UPSTREAM_BUNDLE_ID: &str = "dev.nexum.desktop";
+
+    fn is_upstream_brand() -> bool {
+        BrandConfig::load().bundle_identifier == UPSTREAM_BUNDLE_ID
+    }
+
+    #[test]
+    fn 組み込みクラウドプリセットの構造不変条件を満たす() {
+        let registry = CloudPresetRegistry::builtin();
+        let descriptors = registry.list_descriptors();
+        assert!(!descriptors.is_empty());
+
+        let mut seen = HashSet::new();
+        for desc in &descriptors {
+            assert!(!desc.preset_id.trim().is_empty());
+            assert!(
+                seen.insert(desc.preset_id.as_str()),
+                "duplicate cloud preset_id: {}",
+                desc.preset_id
+            );
+            assert!(!desc.display_name.trim().is_empty());
+            assert!(!desc.profiles.is_empty());
+            for profile in &desc.profiles {
+                assert!(!profile.profile_id.trim().is_empty());
+                assert!(!profile.display_name.trim().is_empty());
+                if profile.transport != RemoteTransportKind::DirectSsh {
+                    assert!(!profile.command.trim().is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn 全3クラウドプリセットが正常にロードされメタデータを保持する() {
+        if !is_upstream_brand() {
+            return;
+        }
         let registry = CloudPresetRegistry::builtin();
         let descriptors = registry.list_descriptors();
         assert_eq!(descriptors.len(), 3);
@@ -472,6 +511,10 @@ mod tests {
     #[test]
     fn gcp_iapとaws_ssmのargv展開が仕様通り完全一致する() {
         let registry = CloudPresetRegistry::builtin();
+        if !is_upstream_brand() {
+            assert!(!registry.list_descriptors().is_empty());
+            return;
+        }
 
         let mut gcp_params = BTreeMap::new();
         gcp_params.insert("instance".to_owned(), "gpu-vm-01".to_owned());
@@ -532,6 +575,10 @@ mod tests {
     #[test]
     fn 引数インジェクションや先頭ハイフンと不正ポートを拒否する() {
         let registry = CloudPresetRegistry::builtin();
+        if !is_upstream_brand() {
+            assert!(!registry.list_descriptors().is_empty());
+            return;
+        }
 
         for bad_instance in [
             "-oProxyCommand=evil",

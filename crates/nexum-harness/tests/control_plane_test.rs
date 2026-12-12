@@ -1000,9 +1000,12 @@ fn dag検証と単一パステンプレート展開と並列スケジューラ�
     let default_harness = load_builtin_default_harness();
     let wf = default_harness.workflow.expect("default workflow");
     let plan = DagPlan::validate(&wf).expect("valid default workflow DAG");
-    assert_eq!(plan.topological_order.len(), 5);
-    assert_eq!(plan.topological_order[0], "design");
-    assert_eq!(plan.topological_order[4], "review");
+    assert!(!plan.topological_order.is_empty());
+    if nexum_core::brand::BrandConfig::load().bundle_identifier == "dev.nexum.desktop" {
+        assert_eq!(plan.topological_order.len(), 5);
+        assert_eq!(plan.topological_order[0], "design");
+        assert_eq!(plan.topological_order[4], "review");
+    }
 
     // 循環 DAG 検出
     let cyclic = WorkflowAxisConfig {

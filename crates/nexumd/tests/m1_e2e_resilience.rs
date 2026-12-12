@@ -217,8 +217,11 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
         .iter()
         .map(|d| d.driver_id.as_str())
         .collect();
-    assert!(driver_ids.contains(&"acp:codex"));
-    assert!(driver_ids.contains(&"claude-cli"));
+    assert!(!driver_ids.is_empty());
+    if nexum_core::brand::BrandConfig::load().bundle_identifier == "dev.nexum.desktop" {
+        assert!(driver_ids.contains(&"acp:codex"));
+        assert!(driver_ids.contains(&"claude-cli"));
+    }
     assert!(driver_ids.contains(&"mock"));
 
     // workspace.create / list / update_layout

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,6 +17,7 @@ use nexum_contracts::{
     NormalizedAgentEvent, PolicyDecision, PolicyTargetKind, ProviderAuthScheme,
     ProviderPresetDescriptor, ScratchFileRef, SessionCompactionRecord, TurnStopReason,
 };
+use nexum_core::brand::BrandConfig;
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::new_id;
 use nexum_core::lease::RemoteTargetExecPort;
@@ -46,7 +47,10 @@ use crate::ports::{
 use crate::prompt::{PromptBuildInput, build_system_prompt, resolve_model_route};
 use crate::tools::{BuiltinToolExecutor, ToolExecutionContext, builtin_tool_definitions};
 
-const DISPLAY_NAME: &str = "Nexum Built-in Harness";
+fn builtin_display_name() -> &'static str {
+    static DISPLAY_NAME: OnceLock<String> = OnceLock::new();
+    DISPLAY_NAME.get_or_init(|| format!("{} Built-in Harness", BrandConfig::load().app_name))
+}
 
 /// 自動コンパクション実行結果をデーモン永続化層へ通知するためのコールバックポート。
 #[async_trait]
@@ -212,7 +216,7 @@ impl AgentDriver for NexumHarnessDriver {
     }
 
     fn display_name(&self) -> &str {
-        DISPLAY_NAME
+        builtin_display_name()
     }
 
     fn capabilities(&self) -> DriverCapabilities {
@@ -2083,7 +2087,8 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let ws = tmp.path().join("ws");
         let data_dir = tmp.path().join("data");
-        std::fs::create_dir_all(ws.join(".nexum").join("harnesses")).expect("create harnesses dir");
+        let harnesses_dir = crate::config::workspace_harnesses_dir(&ws);
+        std::fs::create_dir_all(&harnesses_dir).expect("create harnesses dir");
         std::fs::create_dir_all(&data_dir).expect("create data_dir");
 
         // ケース 1: tools.mcp_deny = ["*"]
@@ -2097,11 +2102,8 @@ description = "test"
 mcp_allow = ["*"]
 mcp_deny = ["*"]
 "#;
-        std::fs::write(
-            ws.join(".nexum").join("harnesses").join("deny_all_db.toml"),
-            deny_all_toml,
-        )
-        .expect("write deny_all_db.toml");
+        std::fs::write(harnesses_dir.join("deny_all_db.toml"), deny_all_toml)
+            .expect("write deny_all_db.toml");
 
         // ケース 2: ロール locked で mcp_allow = []
         let role_locked_toml = r#"
@@ -2117,13 +2119,8 @@ mcp_deny = []
 [tools.roles.locked]
 mcp_allow = []
 "#;
-        std::fs::write(
-            ws.join(".nexum")
-                .join("harnesses")
-                .join("role_locked_db.toml"),
-            role_locked_toml,
-        )
-        .expect("write role_locked_db.toml");
+        std::fs::write(harnesses_dir.join("role_locked_db.toml"), role_locked_toml)
+            .expect("write role_locked_db.toml");
 
         for (harness_name, role, tool_name) in [
             ("deny_all_db", None, "nexum_db_schema"),
