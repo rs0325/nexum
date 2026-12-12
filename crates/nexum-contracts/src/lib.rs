@@ -10,7 +10,16 @@ use serde_json::Value;
 use ts_rs::TS;
 
 pub mod harness;
+pub mod remote;
+
 pub use harness::*;
+pub use remote::*;
+
+/// 全マイルストーン横断の JSON-RPC メソッド定数。
+pub mod rpc_methods {
+    pub use crate::harness::rpc_methods::*;
+    pub use crate::remote::rpc_methods::*;
+}
 
 /// JSON-RPC プロトコルバージョン定数。
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -37,6 +46,10 @@ pub enum ErrorCode {
     InvalidHarnessConfig,
     InvalidWorkflowDag,
     HookExecutionFailed,
+    LeaseFencingRejected,
+    LeaseConflictBlocked,
+    RemoteConnectionFailed,
+    DbOperationFailed,
 }
 
 /// JSON-RPC 2.0 リクエスト封筒。
@@ -610,6 +623,9 @@ pub struct WorkflowNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub position: Option<CanvasPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub lease_badge: Option<WorkflowLeaseBadge>,
 }
 
 /// Visual Workflow Canvas エッジ種別。
@@ -1201,6 +1217,28 @@ pub enum DaemonEvent {
     WorkflowRunUpdated {
         run: Box<WorkflowRunDetail>,
     },
+    LeaseUpdated {
+        lease: Box<LeaseRecord>,
+    },
+    LeaseQueueUpdated {
+        queue: Box<LeaseQueueSnapshot>,
+    },
+    RemoteAuditLogged {
+        entry: Box<RemoteAuditLog>,
+    },
+    RemoteTargetUpdated {
+        target: Box<RemoteTargetRecord>,
+    },
+    RemoteTargetDeleted {
+        target_id: String,
+    },
+    DbProfileUpdated {
+        profile: Box<DbProfileRecord>,
+    },
+    DbProfileDeleted {
+        workspace_id: String,
+        profile_id: String,
+    },
 }
 
 /// WebSocket サーバー配信封筒型。
@@ -1394,6 +1432,76 @@ pub fn render_typescript_definitions() -> String {
         SessionCompactResult::decl(&config),
         SessionCompactionsParams::decl(&config),
         SessionCompactionsResult::decl(&config),
+        LeaseKey::decl(&config),
+        LeaseState::decl(&config),
+        LeaseConflictPolicy::decl(&config),
+        LeaseRecord::decl(&config),
+        LeaseQueueSnapshot::decl(&config),
+        WorkflowLeaseBadge::decl(&config),
+        RemoteTransportKind::decl(&config),
+        RemoteAuthConfig::decl(&config),
+        HostKeyPolicy::decl(&config),
+        RemoteTargetRecord::decl(&config),
+        RemoteAuditAction::decl(&config),
+        RemoteAuditOutcome::decl(&config),
+        RemoteAuditLog::decl(&config),
+        CloudPresetProfile::decl(&config),
+        CloudPresetDescriptor::decl(&config),
+        SftpEntryKind::decl(&config),
+        SftpEntry::decl(&config),
+        DbEngineKind::decl(&config),
+        DbTunnelConfig::decl(&config),
+        DbProfileRecord::decl(&config),
+        WriteGateReason::decl(&config),
+        SqlClassification::decl(&config),
+        DbColumnInfo::decl(&config),
+        DbForeignKeyInfo::decl(&config),
+        DbIndexInfo::decl(&config),
+        DbTableSchema::decl(&config),
+        DbSchemaSnapshot::decl(&config),
+        DbQueryOutcome::decl(&config),
+        RemotePresetListParams::decl(&config),
+        CloudPresetListResult::decl(&config),
+        RemoteTargetListParams::decl(&config),
+        RemoteTargetListResult::decl(&config),
+        RemoteTargetCreateParams::decl(&config),
+        RemoteTargetUpdateParams::decl(&config),
+        RemoteTargetDeleteParams::decl(&config),
+        RemoteTargetDeleteResult::decl(&config),
+        RemoteTargetTestParams::decl(&config),
+        RemoteTargetTestResult::decl(&config),
+        RemoteExecParams::decl(&config),
+        RemoteExecResult::decl(&config),
+        RemoteAuditListParams::decl(&config),
+        RemoteAuditListResult::decl(&config),
+        LeaseAcquireParams::decl(&config),
+        LeaseAcquireResult::decl(&config),
+        LeaseHeartbeatParams::decl(&config),
+        LeaseReleaseParams::decl(&config),
+        LeaseRevokeParams::decl(&config),
+        LeaseRevokeResult::decl(&config),
+        LeaseListParams::decl(&config),
+        LeaseListResult::decl(&config),
+        LeaseQueueParams::decl(&config),
+        SftpListDirParams::decl(&config),
+        SftpListDirResult::decl(&config),
+        SftpStatParams::decl(&config),
+        SftpReadFileParams::decl(&config),
+        SftpReadFileResult::decl(&config),
+        SftpWriteFileParams::decl(&config),
+        SftpWriteFileResult::decl(&config),
+        SftpMkdirParams::decl(&config),
+        SftpRemoveParams::decl(&config),
+        SftpRenameParams::decl(&config),
+        SftpMutationResult::decl(&config),
+        DbProfileListParams::decl(&config),
+        DbProfileListResult::decl(&config),
+        DbProfileCreateParams::decl(&config),
+        DbProfileDeleteParams::decl(&config),
+        DbProfileDeleteResult::decl(&config),
+        DbInspectSchemaParams::decl(&config),
+        DbClassifySqlParams::decl(&config),
+        DbQueryParams::decl(&config),
         DaemonEvent::decl(&config),
         WsServerEnvelope::decl(&config),
         NexumBootstrapConfig::decl(&config),
@@ -1506,6 +1614,19 @@ mod tests {
         assert!(first.contains("export type WorkflowRunDetail ="));
         assert!(first.contains("export type ProviderKeyStatus ="));
         assert!(first.contains("export type SessionCompactionRecord ="));
+        assert!(first.contains("export type LeaseRecord ="));
+        assert!(first.contains("export type RemoteTargetRecord ="));
+        assert!(first.contains("export type SftpEntry ="));
+        assert!(first.contains("export type DbQueryOutcome ="));
+        assert!(first.contains("export type WorkflowLeaseBadge ="));
+        assert!(
+            !first.contains("bigint"),
+            "generated TypeScript must not contain bigint"
+        );
+        assert!(
+            !first.contains("Record<symbol, never>"),
+            "generated TypeScript must not contain Record<symbol, never>"
+        );
     }
 
     #[test]
@@ -2024,5 +2145,296 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+    }
+
+    #[test]
+    fn m4エラーコードとrpcメソッド定数が正しく定義されている() {
+        let codes = [
+            (
+                ErrorCode::LeaseFencingRejected,
+                "\"lease_fencing_rejected\"",
+            ),
+            (
+                ErrorCode::LeaseConflictBlocked,
+                "\"lease_conflict_blocked\"",
+            ),
+            (
+                ErrorCode::RemoteConnectionFailed,
+                "\"remote_connection_failed\"",
+            ),
+            (ErrorCode::DbOperationFailed, "\"db_operation_failed\""),
+        ];
+        for (code, expected) in codes {
+            assert_eq!(serde_json::to_string(&code).expect("serialize"), expected);
+        }
+
+        assert_eq!(rpc_methods::REMOTE_PRESET_LIST, "remote.preset.list");
+        assert_eq!(rpc_methods::REMOTE_TARGET_LIST, "remote.target.list");
+        assert_eq!(rpc_methods::REMOTE_TARGET_CREATE, "remote.target.create");
+        assert_eq!(rpc_methods::REMOTE_TARGET_UPDATE, "remote.target.update");
+        assert_eq!(rpc_methods::REMOTE_TARGET_DELETE, "remote.target.delete");
+        assert_eq!(rpc_methods::REMOTE_TARGET_TEST, "remote.target.test");
+        assert_eq!(rpc_methods::REMOTE_EXEC, "remote.exec");
+        assert_eq!(rpc_methods::REMOTE_AUDIT_LIST, "remote.audit.list");
+        assert_eq!(rpc_methods::LEASE_ACQUIRE, "lease.acquire");
+        assert_eq!(rpc_methods::LEASE_HEARTBEAT, "lease.heartbeat");
+        assert_eq!(rpc_methods::LEASE_RELEASE, "lease.release");
+        assert_eq!(rpc_methods::LEASE_REVOKE, "lease.revoke");
+        assert_eq!(rpc_methods::LEASE_LIST, "lease.list");
+        assert_eq!(rpc_methods::LEASE_QUEUE, "lease.queue");
+        assert_eq!(rpc_methods::SFTP_LIST_DIR, "sftp.list_dir");
+        assert_eq!(rpc_methods::SFTP_STAT, "sftp.stat");
+        assert_eq!(rpc_methods::SFTP_READ_FILE, "sftp.read_file");
+        assert_eq!(rpc_methods::SFTP_WRITE_FILE, "sftp.write_file");
+        assert_eq!(rpc_methods::SFTP_MKDIR, "sftp.mkdir");
+        assert_eq!(rpc_methods::SFTP_REMOVE, "sftp.remove");
+        assert_eq!(rpc_methods::SFTP_RENAME, "sftp.rename");
+        assert_eq!(rpc_methods::DB_PROFILE_LIST, "db.profile.list");
+        assert_eq!(rpc_methods::DB_PROFILE_CREATE, "db.profile.create");
+        assert_eq!(rpc_methods::DB_PROFILE_DELETE, "db.profile.delete");
+        assert_eq!(rpc_methods::DB_INSPECT_SCHEMA, "db.inspect_schema");
+        assert_eq!(rpc_methods::DB_CLASSIFY_SQL, "db.classify_sql");
+        assert_eq!(rpc_methods::DB_QUERY, "db.query");
+    }
+
+    #[test]
+    fn m4秘密入力パラメータのdebug出力に平文が漏れない() {
+        let passphrase = "secret-ssh-passphrase-canary";
+        let private_key = "-----BEGIN OPENSSH PRIVATE KEY-----\ncanary-key-body\n-----END OPENSSH PRIVATE KEY-----";
+        let create_remote = RemoteTargetCreateParams {
+            workspace_id: Some("ws_1".to_owned()),
+            name: "gpu-01".to_owned(),
+            transport: RemoteTransportKind::DirectSsh,
+            host: "10.0.0.10".to_owned(),
+            port: 22,
+            default_os_user: "deploy".to_owned(),
+            allow_subscopes: false,
+            default_conflict_policy: LeaseConflictPolicy::AutoQueue,
+            default_ttl_ms: 1_800_000,
+            default_grace_period_ms: 30_000,
+            auth: RemoteAuthConfig::SshAgent,
+            host_key_policy: HostKeyPolicy::StrictKnownHosts,
+            jump_target_id: None,
+            proxy_command_argv: Vec::new(),
+            cloud_preset_id: None,
+            cloud_params: BTreeMap::new(),
+            passphrase: Some(passphrase.to_owned()),
+            private_key_pem: Some(private_key.to_owned()),
+        };
+        let create_debug = format!("{create_remote:?}");
+        assert!(!create_debug.contains(passphrase));
+        assert!(!create_debug.contains("canary-key-body"));
+        assert!(create_debug.contains("[redacted]"));
+
+        let update_remote = RemoteTargetUpdateParams {
+            target_id: "tgt_1".to_owned(),
+            name: None,
+            transport: None,
+            host: None,
+            port: None,
+            default_os_user: None,
+            allow_subscopes: None,
+            default_conflict_policy: None,
+            default_ttl_ms: None,
+            default_grace_period_ms: None,
+            auth: None,
+            host_key_policy: None,
+            jump_target_id: None,
+            proxy_command_argv: None,
+            cloud_preset_id: None,
+            cloud_params: None,
+            passphrase: Some(passphrase.to_owned()),
+            private_key_pem: Some(private_key.to_owned()),
+        };
+        let update_debug = format!("{update_remote:?}");
+        assert!(!update_debug.contains(passphrase));
+        assert!(!update_debug.contains("canary-key-body"));
+        assert!(update_debug.contains("[redacted]"));
+
+        let db_password = "super-secret-db-password-canary";
+        let create_db = DbProfileCreateParams {
+            workspace_id: "ws_1".to_owned(),
+            name: "prod-ro".to_owned(),
+            engine: DbEngineKind::Postgres,
+            host: Some("db.internal".to_owned()),
+            port: Some(5432),
+            database_name: "app".to_owned(),
+            username: Some("readonly".to_owned()),
+            sqlite_path: None,
+            password: Some(db_password.to_owned()),
+            tunnel: DbTunnelConfig::Direct,
+            read_only_mode: true,
+        };
+        let db_debug = format!("{create_db:?}");
+        assert!(!db_debug.contains(db_password));
+        assert!(db_debug.contains("[redacted]"));
+    }
+
+    #[test]
+    fn workflow_nodeのlease_badge省略時の後方互換とラウンドトリップが成立する() {
+        let legacy_json = r#"{
+            "node_id": "node_1",
+            "node_type": "session",
+            "title": "Worker",
+            "tone": "running",
+            "session_status": "running",
+            "pending_attention_count": 0
+        }"#;
+        let legacy: WorkflowNode =
+            serde_json::from_str(legacy_json).expect("deserialize legacy WorkflowNode");
+        assert_eq!(legacy.lease_badge, None);
+
+        let with_badge = WorkflowNode {
+            lease_badge: Some(WorkflowLeaseBadge {
+                lease_id: "lse_1".to_owned(),
+                target_id: "tgt_1".to_owned(),
+                target_name: "gpu-01".to_owned(),
+                os_user: "deploy".to_owned(),
+                scope: "*".to_owned(),
+                state: LeaseState::Active,
+                lease_epoch: 3,
+                queue_position: None,
+            }),
+            ..legacy
+        };
+        let encoded = serde_json::to_value(&with_badge).expect("serialize");
+        assert_eq!(encoded["lease_badge"]["lease_epoch"], 3);
+        let decoded: WorkflowNode = serde_json::from_value(encoded).expect("deserialize");
+        assert_eq!(decoded, with_badge);
+    }
+
+    #[test]
+    fn m4デーモンイベント7バリアントがタグ付きでシリアライズされる() {
+        let lease = LeaseRecord {
+            lease_id: "lse_1".to_owned(),
+            key: LeaseKey {
+                target_id: "tgt_1".to_owned(),
+                os_user: "deploy".to_owned(),
+                scope: "*".to_owned(),
+            },
+            state: LeaseState::Active,
+            lease_epoch: 1,
+            owner_daemon_id: "dmn_1".to_owned(),
+            workspace_id: Some("ws_1".to_owned()),
+            session_id: Some("ses_1".to_owned()),
+            holder_label: "agent-1".to_owned(),
+            conflict_policy: LeaseConflictPolicy::AutoQueue,
+            queue_position: None,
+            conflict_attention_id: None,
+            ttl_ms: 1_800_000,
+            grace_period_ms: 30_000,
+            acquired_at_ms: Some(1_700_000_000_000),
+            expires_at_ms: Some(1_700_001_800_000),
+            grace_until_ms: None,
+            ended_at_ms: None,
+            end_reason: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::LeaseUpdated {
+                lease: Box::new(lease.clone()),
+            })
+            .unwrap()["type"],
+            "lease_updated"
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::LeaseQueueUpdated {
+                queue: Box::new(LeaseQueueSnapshot {
+                    target_id: "tgt_1".to_owned(),
+                    os_user: "deploy".to_owned(),
+                    current_fencing_epoch: 1,
+                    active_leases: vec![lease],
+                    queued_leases: Vec::new(),
+                }),
+            })
+            .unwrap()["type"],
+            "lease_queue_updated"
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::RemoteAuditLogged {
+                entry: Box::new(RemoteAuditLog {
+                    audit_id: "aud_1".to_owned(),
+                    target_id: "tgt_1".to_owned(),
+                    os_user: "deploy".to_owned(),
+                    scope: "*".to_owned(),
+                    lease_id: Some("lse_1".to_owned()),
+                    lease_epoch: Some(1),
+                    workspace_id: Some("ws_1".to_owned()),
+                    session_id: Some("ses_1".to_owned()),
+                    action: RemoteAuditAction::RemoteExec,
+                    command_or_path_masked: "echo [REDACTED]".to_owned(),
+                    outcome: RemoteAuditOutcome::Ok,
+                    duration_ms: Some(42),
+                    created_at_ms: 1_700_000_000_000,
+                }),
+            })
+            .unwrap()["type"],
+            "remote_audit_logged"
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::RemoteTargetUpdated {
+                target: Box::new(RemoteTargetRecord {
+                    target_id: "tgt_1".to_owned(),
+                    workspace_id: Some("ws_1".to_owned()),
+                    name: "gpu-01".to_owned(),
+                    transport: RemoteTransportKind::DirectSsh,
+                    host: "10.0.0.10".to_owned(),
+                    port: 22,
+                    default_os_user: "deploy".to_owned(),
+                    allow_subscopes: false,
+                    default_conflict_policy: LeaseConflictPolicy::AutoQueue,
+                    default_ttl_ms: 1_800_000,
+                    default_grace_period_ms: 30_000,
+                    auth: RemoteAuthConfig::SshAgent,
+                    host_key_policy: HostKeyPolicy::StrictKnownHosts,
+                    jump_target_id: None,
+                    proxy_command_argv: Vec::new(),
+                    cloud_preset_id: None,
+                    cloud_params: BTreeMap::new(),
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_000_000,
+                }),
+            })
+            .unwrap()["type"],
+            "remote_target_updated"
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::RemoteTargetDeleted {
+                target_id: "tgt_1".to_owned(),
+            })
+            .unwrap()["type"],
+            "remote_target_deleted"
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::DbProfileUpdated {
+                profile: Box::new(DbProfileRecord {
+                    profile_id: "dbp_1".to_owned(),
+                    workspace_id: "ws_1".to_owned(),
+                    name: "local-sqlite".to_owned(),
+                    engine: DbEngineKind::Sqlite,
+                    host: None,
+                    port: None,
+                    database_name: "main".to_owned(),
+                    username: None,
+                    sqlite_path: Some("/tmp/test.db".to_owned()),
+                    password_keyring_ref: None,
+                    tunnel: DbTunnelConfig::Direct,
+                    read_only_mode: true,
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_000_000,
+                }),
+            })
+            .unwrap()["type"],
+            "db_profile_updated"
+        );
+        assert_eq!(
+            serde_json::to_value(DaemonEvent::DbProfileDeleted {
+                workspace_id: "ws_1".to_owned(),
+                profile_id: "dbp_1".to_owned(),
+            })
+            .unwrap()["type"],
+            "db_profile_deleted"
+        );
     }
 }
