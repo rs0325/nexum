@@ -1,7 +1,7 @@
 //! Nexum 最小常駐デーモン本体。
 
 pub mod auth;
-pub mod brand;
+pub use nexum_core::brand;
 
 use std::fs;
 use std::io;
@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -28,7 +28,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-pub use brand::{BrandConfig, simver};
+pub use nexum_core::brand::{BrandConfig, default_data_dir, simver};
+use nexum_core::id::unix_time_ms;
 
 /// 既定の WebSocket ハートビート間隔。
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -55,41 +56,6 @@ impl ServerConfig {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         }
     }
-}
-
-/// OS 標準のローカルデータディレクトリ配下にあるデータ保存先を返す。
-pub fn default_data_dir(brand: &BrandConfig) -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(dir).join(&brand.data_dir_name);
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join(&brand.data_dir_name);
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            return PathBuf::from(xdg).join(&brand.data_dir_name);
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join(&brand.data_dir_name);
-        }
-    }
-
-    std::env::temp_dir().join(&brand.data_dir_name)
 }
 
 /// 許可されるブラウザ / Tauri オリジンかどうかを判定する。
@@ -524,12 +490,4 @@ async fn send_envelope(socket: &mut WebSocket, env: &WsServerEnvelope) -> Result
         .send(Message::Text(text.into()))
         .await
         .map_err(|_| ())
-}
-
-fn unix_time_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0)
 }

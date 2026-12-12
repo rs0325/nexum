@@ -10,12 +10,12 @@ tauri-build = "2"
 
 [dependencies]
 nexum-contracts.workspace = true
+nexum-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 tokio.workspace = true
-toml.workspace = true
 
 [dev-dependencies]
-nexumd = { path = "../nexumd", version = "0.1.0" }
+nexumd = { path = "../nexumd", version = "0.2.0" }
