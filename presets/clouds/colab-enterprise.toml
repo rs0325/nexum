@@ -1,0 +1,41 @@
+preset_id = "colab-enterprise"
+display_name = "Colab Enterprise & Self-Hosted Jupyter"
+description = "GCP Colab Enterprise ランタイム VM への IAP SSH トンネル、および自前 GPU VM 上の Jupyter Server 向けローカルポートフォワードを提供します。"
+transport_mode = "stdio_ssh_tunnel"
+auth_layer = "api_key_or_iam"
+supports_sftp = true
+required_binaries = ["gcloud"]
+unsupported_notice_i18n_key = "clouds.colabFreeUnsupported"
+
+[[profiles]]
+profile_id = "colab-enterprise-iap"
+display_name = "GCP Colab Enterprise (IAP SSH + Jupyter)"
+transport = "gcp_iap"
+supports_sftp = true
+command = "gcloud"
+args = [
+    "compute",
+    "start-iap-tunnel",
+    "{instance}",
+    "{port}",
+    "--listen-on-stdin",
+    "--project={project}",
+    "--zone={zone}",
+    "--verbosity=warning",
+]
+required_params = ["instance", "project", "zone"]
+default_port = 22
+jupyter_remote_host = "127.0.0.1"
+jupyter_remote_port = 8888
+
+[[profiles]]
+profile_id = "self-hosted-jupyter-ssh"
+display_name = "Self-Hosted GPU VM (SSH + Jupyter Forward)"
+transport = "direct_ssh"
+supports_sftp = true
+command = ""
+args = []
+required_params = []
+default_port = 22
+jupyter_remote_host = "127.0.0.1"
+jupyter_remote_port = 8888

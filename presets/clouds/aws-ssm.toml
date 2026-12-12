@@ -1,0 +1,44 @@
+preset_id = "aws-ssm"
+display_name = "AWS EC2 Systems Manager (SSM)"
+description = "AWS Systems Manager Session Manager 経由でプライベート EC2 インスタンスへ SSH/SFTP またはシェル接続します。"
+transport_mode = "stdio_ssh_tunnel"
+auth_layer = "api_key_or_iam"
+supports_sftp = true
+required_binaries = ["aws", "session-manager-plugin"]
+
+[[profiles]]
+profile_id = "aws-ssm-ssh"
+display_name = "AWS SSM (SSH / SFTP)"
+transport = "aws_ssm_ssh"
+supports_sftp = true
+command = "aws"
+args = [
+    "ssm",
+    "start-session",
+    "--target",
+    "{instance_id}",
+    "--document-name",
+    "AWS-StartSSHSession",
+    "--parameters",
+    "portNumber={port}",
+    "--region",
+    "{region}",
+]
+required_params = ["instance_id", "region"]
+default_port = 22
+
+[[profiles]]
+profile_id = "aws-ssm-shell"
+display_name = "AWS SSM (Shell Only)"
+transport = "aws_ssm_shell"
+supports_sftp = false
+command = "aws"
+args = [
+    "ssm",
+    "start-session",
+    "--target",
+    "{instance_id}",
+    "--region",
+    "{region}",
+]
+required_params = ["instance_id", "region"]

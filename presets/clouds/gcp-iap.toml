@@ -1,0 +1,26 @@
+preset_id = "gcp-iap"
+display_name = "GCP Compute Engine (IAP Tunnel)"
+description = "Google Cloud Identity-Aware Proxy (IAP) 経由で GCE VM へ標準入出力 SSH/SFTP トンネル接続します。"
+transport_mode = "stdio_ssh_tunnel"
+auth_layer = "api_key_or_iam"
+supports_sftp = true
+required_binaries = ["gcloud"]
+
+[[profiles]]
+profile_id = "gcp-iap"
+display_name = "GCP IAP SSH Tunnel"
+transport = "gcp_iap"
+supports_sftp = true
+command = "gcloud"
+args = [
+    "compute",
+    "start-iap-tunnel",
+    "{instance}",
+    "{port}",
+    "--listen-on-stdin",
+    "--project={project}",
+    "--zone={zone}",
+    "--verbosity=warning",
+]
+required_params = ["instance", "project", "zone"]
+default_port = 22
