@@ -1,0 +1,10 @@
+[package]
+name = "nexum-extensions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nexum-contracts.workspace = true
+nexum-core.workspace = true

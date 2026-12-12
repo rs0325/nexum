@@ -9,7 +9,7 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target" | "secret_store_unavailable" | "secret_not_configured" | "auth_boundary_violation" | "invalid_harness_config" | "invalid_workflow_dag" | "hook_execution_failed";
+export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target" | "secret_store_unavailable" | "secret_not_configured" | "auth_boundary_violation" | "invalid_harness_config" | "invalid_workflow_dag" | "hook_execution_failed" | "lease_fencing_rejected" | "lease_conflict_blocked" | "remote_connection_failed" | "db_operation_failed";
 
 export type JsonRpcRequest = { jsonrpc: string, id: JsonValue, method: string, params?: JsonValue, };
 
@@ -101,7 +101,7 @@ export type CanvasPosition = { x: number, y: number, };
 
 export type CanvasViewport = { x: number, y: number, zoom: number, };
 
-export type WorkflowNode = { node_id: string, node_type: string, session_id?: string, title: string, subtitle?: string, tone: WorkflowNodeTone, session_status: SessionStatus, worktree_path?: string, active_attention_id?: string, pending_attention_count: number, position?: CanvasPosition, };
+export type WorkflowNode = { node_id: string, node_type: string, session_id?: string, title: string, subtitle?: string, tone: WorkflowNodeTone, session_status: SessionStatus, worktree_path?: string, active_attention_id?: string, pending_attention_count: number, position?: CanvasPosition, lease_badge?: WorkflowLeaseBadge, };
 
 export type WorkflowEdgeKind = "parent_child" | "stage_dependency";
 
@@ -319,7 +319,167 @@ export type SessionCompactionsParams = { session_id: string, };
 
 export type SessionCompactionsResult = { records: Array<SessionCompactionRecord>, };
 
-export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, } | { "type": "harness_updated", workspace_id: string, summary: HarnessSummary, } | { "type": "harness_deleted", workspace_id: string, name: string, } | { "type": "provider_key_updated", status: ProviderKeyStatus, } | { "type": "workflow_run_updated", run: WorkflowRunDetail, };
+export type LeaseKey = { target_id: string, os_user: string, scope: string, };
+
+export type LeaseState = "queued" | "active" | "grace_period" | "expired" | "released" | "revoked";
+
+export type LeaseConflictPolicy = "auto_queue" | "ask_attention" | "fail_fast";
+
+export type LeaseRecord = { lease_id: string, key: LeaseKey, state: LeaseState, lease_epoch: number, owner_daemon_id: string, workspace_id?: string, session_id?: string, holder_label: string, conflict_policy: LeaseConflictPolicy, queue_position?: number, conflict_attention_id?: string, ttl_ms: number, grace_period_ms: number, acquired_at_ms?: number, expires_at_ms?: number, grace_until_ms?: number, ended_at_ms?: number, end_reason?: string, created_at_ms: number, updated_at_ms: number, };
+
+export type LeaseQueueSnapshot = { target_id: string, os_user: string, current_fencing_epoch: number, active_leases: Array<LeaseRecord>, queued_leases: Array<LeaseRecord>, };
+
+export type WorkflowLeaseBadge = { lease_id: string, target_id: string, target_name: string, os_user: string, scope: string, state: LeaseState, lease_epoch: number, queue_position?: number, };
+
+export type RemoteTransportKind = "direct_ssh" | "proxy_jump" | "proxy_command" | "gcp_iap" | "aws_ssm_ssh" | "aws_ssm_shell";
+
+export type RemoteAuthConfig = { "kind": "ssh_agent" } | { "kind": "private_key_file", key_path: string, passphrase_keyring_ref?: string, } | { "kind": "keyring_private_key", keyring_ref: string, } | { "kind": "cloud_iam_cli" };
+
+export type HostKeyPolicy = { "kind": "strict_known_hosts" } | { "kind": "accept_new" } | { "kind": "pinned_sha256", fingerprint: string, };
+
+export type RemoteTargetRecord = { target_id: string, workspace_id?: string, name: string, transport: RemoteTransportKind, host: string, port: number, default_os_user: string, allow_subscopes: boolean, default_conflict_policy: LeaseConflictPolicy, default_ttl_ms: number, default_grace_period_ms: number, auth: RemoteAuthConfig, host_key_policy: HostKeyPolicy, jump_target_id?: string, proxy_command_argv: Array<string>, cloud_preset_id?: string, cloud_params: Record<string, string>, created_at_ms: number, updated_at_ms: number, };
+
+export type RemoteAuditAction = "lease_acquire" | "lease_heartbeat" | "lease_release" | "lease_revoke" | "lease_expire" | "target_test" | "remote_exec" | "sftp_list_dir" | "sftp_stat" | "sftp_read_file" | "sftp_write_file" | "sftp_mkdir" | "sftp_remove" | "sftp_rename" | "port_forward_open" | "port_forward_close" | "db_schema_inspect" | "db_query_execute";
+
+export type RemoteAuditOutcome = "ok" | "denied" | "fenced" | "error";
+
+export type RemoteAuditLog = { audit_id: string, target_id: string, os_user: string, scope: string, lease_id?: string, lease_epoch?: number, workspace_id?: string, session_id?: string, action: RemoteAuditAction, command_or_path_masked: string, outcome: RemoteAuditOutcome, duration_ms?: number, created_at_ms: number, };
+
+export type CloudPresetProfile = { profile_id: string, display_name: string, transport: RemoteTransportKind, supports_sftp: boolean, command: string, args_template: Array<string>, required_params: Array<string>, default_port?: number, };
+
+export type CloudPresetDescriptor = { preset_id: string, display_name: string, description: string, auth_layer: AuthLayer, required_binaries: Array<string>, available: boolean, missing_binaries: Array<string>, profiles: Array<CloudPresetProfile>, unsupported_notice_i18n_key?: string, };
+
+export type SftpEntryKind = "file" | "directory" | "symlink" | "other";
+
+export type SftpEntry = { name: string, path: string, kind: SftpEntryKind, size_bytes: number, permissions?: number, modified_at_ms?: number, };
+
+export type DbEngineKind = "sqlite" | "postgres" | "mysql";
+
+export type DbTunnelConfig = { "kind": "direct" } | { "kind": "via_ssh_lease", target_id: string, os_user: string, scope: string, remote_host: string, remote_port: number, };
+
+export type DbProfileRecord = { profile_id: string, workspace_id: string, name: string, engine: DbEngineKind, host?: string, port?: number, database_name: string, username?: string, sqlite_path?: string, password_keyring_ref?: string, tunnel: DbTunnelConfig, read_only_mode: boolean, created_at_ms: number, updated_at_ms: number, };
+
+export type WriteGateReason = "mutating_dml" | "ddl_statement" | "multi_statement" | "cte_with_mutation" | "select_into" | "locking_read" | "administrative_or_side_effect" | "parse_failed";
+
+export type SqlClassification = { "kind": "read_only", statement_kind: string, } | { "kind": "write_gated", reason: WriteGateReason, statement_kinds: Array<string>, };
+
+export type DbColumnInfo = { name: string, data_type: string, nullable: boolean, is_primary_key: boolean, default_expr?: string, };
+
+export type DbForeignKeyInfo = { name?: string, columns: Array<string>, referenced_table: string, referenced_columns: Array<string>, };
+
+export type DbIndexInfo = { name: string, columns: Array<string>, unique: boolean, };
+
+export type DbTableSchema = { schema?: string, name: string, columns: Array<DbColumnInfo>, foreign_keys: Array<DbForeignKeyInfo>, indexes: Array<DbIndexInfo>, };
+
+export type DbSchemaSnapshot = { profile_id: string, engine: DbEngineKind, tables: Array<DbTableSchema>, inspected_at_ms: number, };
+
+export type DbQueryOutcome = { "status": "executed", columns: Array<DbColumnInfo>, rows: JsonValue[][], rows_affected?: number, truncated: boolean, elapsed_ms: number, } | { "status": "approval_pending", attention_id: string, classification: SqlClassification, sql_sha256: string, };
+
+export type RemotePresetListParams = Record<string, never>;
+
+export type CloudPresetListResult = { presets: Array<CloudPresetDescriptor>, };
+
+export type RemoteTargetListParams = { workspace_id?: string, };
+
+export type RemoteTargetListResult = { targets: Array<RemoteTargetRecord>, };
+
+export type RemoteTargetCreateParams = { workspace_id?: string, name: string, transport: RemoteTransportKind, host: string, port: number, default_os_user: string, allow_subscopes: boolean, default_conflict_policy: LeaseConflictPolicy, default_ttl_ms: number, default_grace_period_ms: number, auth: RemoteAuthConfig, host_key_policy: HostKeyPolicy, jump_target_id?: string, proxy_command_argv: Array<string>, cloud_preset_id?: string, cloud_params: Record<string, string>, 
+/**
+ * OS キーリング保存用の一時パスフレーズ（DB 保存・RPC 返却禁止）。
+ */
+passphrase?: string, 
+/**
+ * OS キーリング保存用の一時秘密鍵 PEM（DB 保存・RPC 返却禁止）。
+ */
+private_key_pem?: string, };
+
+export type RemoteTargetUpdateParams = { target_id: string, name?: string, transport?: RemoteTransportKind, host?: string, port?: number, default_os_user?: string, allow_subscopes?: boolean, default_conflict_policy?: LeaseConflictPolicy, default_ttl_ms?: number, default_grace_period_ms?: number, auth?: RemoteAuthConfig, host_key_policy?: HostKeyPolicy, jump_target_id?: string, proxy_command_argv?: Array<string>, cloud_preset_id?: string, cloud_params?: Record<string, string>, 
+/**
+ * OS キーリング更新用の一時パスフレーズ（DB 保存・RPC 返却禁止）。
+ */
+passphrase?: string, 
+/**
+ * OS キーリング更新用の一時秘密鍵 PEM（DB 保存・RPC 返却禁止）。
+ */
+private_key_pem?: string, };
+
+export type RemoteTargetDeleteParams = { target_id: string, };
+
+export type RemoteTargetDeleteResult = { deleted: boolean, };
+
+export type RemoteTargetTestParams = { target_id: string, os_user?: string, timeout_ms?: number, };
+
+export type RemoteTargetTestResult = { reachable: boolean, server_fingerprint_sha256?: string, latency_ms: number, message?: string, };
+
+export type RemoteExecParams = { target_id: string, os_user: string, scope: string, lease_token: LeaseToken, command: string, working_dir?: string, timeout_ms?: number, };
+
+export type RemoteExecResult = { exit_code: number, stdout: string, stderr: string, duration_ms: number, truncated: boolean, };
+
+export type RemoteAuditListParams = { target_id?: string, lease_id?: string, workspace_id?: string, limit?: number, before_created_at_ms?: number, };
+
+export type RemoteAuditListResult = { entries: Array<RemoteAuditLog>, has_more: boolean, };
+
+export type LeaseAcquireParams = { target_id: string, os_user?: string, scope?: string, workspace_id?: string, session_id?: string, holder_label: string, conflict_policy?: LeaseConflictPolicy, ttl_ms?: number, grace_period_ms?: number, };
+
+export type LeaseAcquireResult = { lease: LeaseRecord, token?: LeaseToken, queue_position?: number, conflict_attention_id?: string, };
+
+export type LeaseHeartbeatParams = { token: LeaseToken, extend_ttl_ms?: number, };
+
+export type LeaseReleaseParams = { token: LeaseToken, reason?: string, };
+
+export type LeaseRevokeParams = { lease_id: string, reason?: string, };
+
+export type LeaseRevokeResult = { revoked: LeaseRecord, new_fencing_epoch: number, promoted_leases: Array<LeaseRecord>, };
+
+export type LeaseListParams = { target_id?: string, os_user?: string, workspace_id?: string, session_id?: string, state?: LeaseState, include_ended: boolean, };
+
+export type LeaseListResult = { leases: Array<LeaseRecord>, };
+
+export type LeaseQueueParams = { target_id: string, os_user: string, };
+
+export type SftpListDirParams = { target_id: string, os_user: string, scope: string, lease_token: LeaseToken, path: string, };
+
+export type SftpListDirResult = { path: string, entries: Array<SftpEntry>, };
+
+export type SftpStatParams = { target_id: string, os_user: string, scope: string, lease_token: LeaseToken, path: string, };
+
+export type SftpReadFileParams = { target_id: string, os_user: string, scope: string, lease_token: LeaseToken, path: string, offset?: number, max_bytes?: number, };
+
+export type SftpReadFileResult = { path: string, content_base64: string, bytes_read: number, total_size_bytes: number, eof: boolean, };
+
+export type SftpWriteFileParams = { target_id: string, os_user: string, scope: string, lease_token: LeaseToken, path: string, content_base64: string, create_parents: boolean, atomic: boolean, };
+
+export type SftpWriteFileResult = { path: string, bytes_written: number, };
+
+export type SftpMkdirParams = { target_id: string, os_user: string, scope: string, lease_token: LeaseToken, path: string, recursive: boolean, };
+
+export type SftpRemoveParams = { target_id: string, os_user: string, scope: string, lease_token: LeaseToken, path: string, recursive: boolean, };
+
+export type SftpRenameParams = { target_id: string, os_user: string, scope: string, lease_token: LeaseToken, from_path: string, to_path: string, };
+
+export type SftpMutationResult = { ok: boolean, path: string, };
+
+export type DbProfileListParams = { workspace_id: string, };
+
+export type DbProfileListResult = { profiles: Array<DbProfileRecord>, };
+
+export type DbProfileCreateParams = { workspace_id: string, name: string, engine: DbEngineKind, host?: string, port?: number, database_name: string, username?: string, sqlite_path?: string, 
+/**
+ * OS キーリング保存用の一時パスワード（DB 保存・RPC 返却禁止）。
+ */
+password?: string, tunnel: DbTunnelConfig, read_only_mode: boolean, };
+
+export type DbProfileDeleteParams = { workspace_id: string, profile_id: string, };
+
+export type DbProfileDeleteResult = { deleted: boolean, };
+
+export type DbInspectSchemaParams = { profile_id: string, table_filter?: string, lease_token?: LeaseToken, };
+
+export type DbClassifySqlParams = { engine: DbEngineKind, sql: string, };
+
+export type DbQueryParams = { profile_id: string, sql: string, max_rows?: number, lease_token?: LeaseToken, approval_attention_id?: string, };
+
+export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, } | { "type": "harness_updated", workspace_id: string, summary: HarnessSummary, } | { "type": "harness_deleted", workspace_id: string, name: string, } | { "type": "provider_key_updated", status: ProviderKeyStatus, } | { "type": "workflow_run_updated", run: WorkflowRunDetail, } | { "type": "lease_updated", lease: LeaseRecord, } | { "type": "lease_queue_updated", queue: LeaseQueueSnapshot, } | { "type": "remote_audit_logged", entry: RemoteAuditLog, } | { "type": "remote_target_updated", target: RemoteTargetRecord, } | { "type": "remote_target_deleted", target_id: string, } | { "type": "db_profile_updated", profile: DbProfileRecord, } | { "type": "db_profile_deleted", workspace_id: string, profile_id: string, };
 
 export type WsServerEnvelope = { seq_id: number, timestamp_ms: number, event: DaemonEvent, };
 

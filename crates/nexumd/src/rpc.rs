@@ -726,6 +726,7 @@ async fn handle_canvas_get_graph(
             position: layout
                 .as_ref()
                 .and_then(|l| l.positions.get(&session.session_id).copied()),
+            lease_badge: None,
         });
     }
 
