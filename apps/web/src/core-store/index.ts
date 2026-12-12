@@ -1,6 +1,7 @@
 export {
   CoreStore,
   compareAttention,
+  selectActiveWorkflowRunCount,
   selectPendingAttentionCount,
   selectSortedAttentionItems,
   type ActiveView,

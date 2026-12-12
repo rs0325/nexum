@@ -248,5 +248,246 @@
       "done": "Done",
       "error": "Error"
     }
+  },
+  "harness": {
+    "studio": "Harness Studio",
+    "activeRuns": "{{count}} active workflow runs",
+    "list": "Harnesses",
+    "reload": "Reload list",
+    "loading": "Loading harnesses…",
+    "empty": "No harnesses found.",
+    "scope": {
+      "builtin": "Built-in",
+      "workspace": "Workspace"
+    },
+    "hasWorkflow": "Workflow",
+    "createOverride": "Create workspace override",
+    "delete": "Delete",
+    "deleteConfirm": "Delete workspace harness \"{{name}}\"?",
+    "builtinDeleteDisabled": "Built-in harnesses cannot be deleted",
+    "duplicate": "Duplicate",
+    "duplicateName": "New harness name",
+    "duplicateNeedsSync": "Validate TOML changes before duplicating",
+    "discardConfirm": "Discard unsaved changes and open another harness?",
+    "noSelectionTitle": "Select a harness",
+    "noSelectionBody": "Choose a harness from the list to edit.",
+    "dirty": "Unsaved",
+    "validate": "Validate",
+    "save": "Save",
+    "saveOverride": "Save as workspace override",
+    "syncing": "Validating with the daemon…",
+    "meta": {
+      "displayName": "Display name",
+      "description": "Description"
+    },
+    "notice": {
+      "validated": "Validation passed",
+      "saved": "Saved"
+    },
+    "warnings": "Warnings",
+    "mode": {
+      "label": "Editor mode",
+      "form": "Form",
+      "toml": "TOML",
+      "tomlSource": "TOML source"
+    },
+    "tabs": {
+      "label": "Seven harness axes",
+      "prompt": "Prompt",
+      "context": "Context",
+      "tools": "Tools & MCP",
+      "policy": "Policy & Budget",
+      "hooks": "Hooks (6)",
+      "models": "Models",
+      "workflow": "Workflow DAG"
+    },
+    "form": {
+      "addRole": "Add role",
+      "roleName": "Role name",
+      "removeItem": "Remove {{name}}",
+      "inherit": "Inherit",
+      "linesHint": "One item per line",
+      "pairsHint": "One KEY=VALUE per line"
+    },
+    "prompt": {
+      "base": "Base prompt",
+      "basePrompt": "Base prompt text",
+      "basePromptFile": "Base prompt file",
+      "rules": "Rules and environment",
+      "autoloadAgentsMd": "Auto-load AGENTS.md",
+      "environmentFacts": "Include environment facts",
+      "rulesFiles": "Workspace rules files",
+      "rulesText": "Workspace rules text",
+      "roles": "Per-role prompt overrides",
+      "systemReplace": "system_replace",
+      "systemAppend": "system_append"
+    },
+    "context": {
+      "toolOutput": "Tool output",
+      "maxBytes": "Max output (bytes)",
+      "maxLines": "Max output (lines)",
+      "scratchOffload": "Offload overflow to scratch",
+      "compaction": "Auto compaction",
+      "threshold": "Threshold (tokens)",
+      "strategy": "Strategy",
+      "keepRecentTurns": "Recent turns to keep",
+      "summaryPromptFile": "Summary prompt file",
+      "summaryPrompt": "Summary prompt",
+      "pinnedFiles": "Pinned files"
+    },
+    "tools": {
+      "builtin": "Native tools",
+      "mcpFilter": "MCP allow / deny",
+      "patternHint": "One pattern per line (e.g. mcp:server:read_*)",
+      "denyAllHint": "Leave empty to deny every MCP tool",
+      "servers": "MCP servers",
+      "addServer": "Add server",
+      "serverId": "Server ID",
+      "transport": "Transport",
+      "enabled": "Enabled",
+      "command": "Command",
+      "args": "Arguments",
+      "env": "Environment",
+      "url": "URL",
+      "headers": "Headers",
+      "startupTimeout": "Startup timeout (ms)",
+      "callTimeout": "Call timeout (ms)",
+      "roles": "Per-role tool overrides",
+      "overrideBuiltin": "Override native tools",
+      "overrideMcpAllow": "Override mcp_allow"
+    },
+    "policy": {
+      "defaults": "Defaults",
+      "defaultDecision": "Default decision",
+      "decision": {
+        "allow": "Allow",
+        "ask": "Ask",
+        "deny": "Deny"
+      },
+      "budget": "Budget limits",
+      "rules": "Rules",
+      "addRule": "Add rule",
+      "tool": "Tool",
+      "targetKind": "Target",
+      "decisionLabel": "Decision",
+      "reason": "Reason"
+    },
+    "hooks": {
+      "general": "General",
+      "enabled": "Enabled",
+      "executable": "Executable",
+      "failClosed": "Fail closed",
+      "events": {
+        "on_session_start": "When a session starts",
+        "pre_model_call": "Before each model call",
+        "pre_tool_use": "Before each tool call",
+        "post_tool_use": "After each tool call",
+        "pre_compact": "Before context compaction",
+        "on_stop_check": "On stop check (retries on failure)"
+      }
+    },
+    "models": {
+      "provider": "Provider",
+      "model": "Model",
+      "useCompactor": "Use a dedicated compactor",
+      "compactorInherit": "Falls back to primary when unset.",
+      "roles": "Per-role routing"
+    },
+    "workflow": {
+      "definition": "Workflow definition",
+      "enabled": "Define",
+      "disabledHint": "This harness has no workflow.",
+      "id": "Workflow ID",
+      "displayName": "Display name",
+      "stages": "Stages",
+      "addStage": "Add stage",
+      "stageId": "Stage ID",
+      "kind": "Kind",
+      "driver": "Driver",
+      "harness": "Harness",
+      "role": "Role",
+      "worktree": "Worktree",
+      "worktreeShared": "Shared",
+      "worktreeIsolated": "Isolated",
+      "dependsOn": "Depends on",
+      "noOtherStages": "No other stages",
+      "promptTemplate": "Prompt template",
+      "templateHint": "Supports {{goal}} and {{output}}",
+      "gatePrompt": "Gate prompt"
+    },
+    "inspector": {
+      "title": "Prompt Inspector",
+      "updating": "Updating…",
+      "role": "Role",
+      "empty": "Select a harness to preview the assembled prompt.",
+      "totalTokens": "Estimated tokens",
+      "model": "Resolved model",
+      "tokens": "{{count}} tokens",
+      "chars": "{{count}} chars",
+      "combined": "Combined prompt",
+      "kind": {
+        "base": "Base",
+        "global_rules": "Global rules",
+        "workspace_rules": "Workspace rules",
+        "environment_facts": "Environment facts",
+        "role_override": "Role override"
+      }
+    }
+  },
+  "secret": {
+    "title": "Provider API keys",
+    "description": "Keys are stored in the OS keyring and never shown again.",
+    "backendUnavailable": "The OS keyring is unavailable, so keys cannot be stored.",
+    "empty": "No providers.",
+    "configured": "Configured",
+    "notConfigured": "Not configured",
+    "scheme": {
+      "keyring_api_key": "API key",
+      "cloud_iam": "Cloud IAM",
+      "none_local_only": "Local (no auth)"
+    },
+    "updatedAt": "Updated {{time}}",
+    "keyLabel": "{{name}} API key",
+    "keyPlaceholder": "Enter API key",
+    "replacePlaceholder": "Replace with a new key",
+    "save": "Save",
+    "delete": "Delete {{name}} key",
+    "deleteConfirm": "Delete the {{name}} API key from the OS keyring?"
+  },
+  "workflow": {
+    "recentRuns": "Workflow runs",
+    "noRuns": "No runs yet.",
+    "goal": "Goal prompt",
+    "goalPlaceholder": "What this workflow should accomplish",
+    "run": "Run workflow",
+    "saveFirst": "Save before running",
+    "cancel": "Cancel {{name}}",
+    "status": {
+      "running": "Running",
+      "waiting_gate": "Waiting for approval",
+      "completed": "Completed",
+      "failed": "Failed",
+      "cancelled": "Cancelled"
+    }
+  },
+  "error": {
+    "unauthorized": "Unauthorized",
+    "invalid_request": "Invalid request",
+    "method_not_found": "Method not found",
+    "invalid_params": "Invalid parameters",
+    "internal_error": "Internal error",
+    "not_found": "Not found",
+    "conflict": "Conflict",
+    "path_denied": "Path denied",
+    "driver_unavailable": "Driver unavailable",
+    "git_operation_failed": "Git operation failed",
+    "pty_error": "Terminal error",
+    "unsupported_target": "Unsupported target",
+    "secret_store_unavailable": "Secret store unavailable",
+    "secret_not_configured": "API key not configured",
+    "auth_boundary_violation": "Auth boundary violation",
+    "invalid_harness_config": "Invalid harness configuration",
+    "invalid_workflow_dag": "Invalid workflow DAG",
+    "hook_execution_failed": "Hook execution failed"
   }
 }

@@ -36,6 +36,18 @@ vi.mock("./views/WorkflowCanvasView", () => ({
 vi.mock("./views/TriageInboxView", () => ({
   default: () => <div data-testid="inbox" />,
 }));
+vi.mock("./views/HarnessStudioView", () => ({
+  default: ({ workspaceId }: { workspaceId: string }) => (
+    <div data-testid="studio">
+      {workspaceId}
+      <input aria-label="studio-input" />
+      <textarea aria-label="studio-textarea" />
+      <select aria-label="studio-select">
+        <option value="a" />
+      </select>
+    </div>
+  ),
+}));
 
 const rpcResults: Record<string, unknown> = {
   "system.info": { app_name: "Nexum", daemon_name: "nexumd", version: "0.2", pid: 1, uptime_ms: 100 },
@@ -72,6 +84,22 @@ const rpcResults: Record<string, unknown> = {
         options: [],
         blocked_downstream_count: 0,
         created_at_ms: 1,
+      },
+    ],
+  },
+  "workflow.list": {
+    runs: [
+      {
+        workflow_run_id: "r1",
+        workspace_id: "w1",
+        harness_name: "default",
+        workflow_id: "pipeline",
+        display_name: "Pipeline",
+        goal_prompt: "goal",
+        status: "running",
+        stages: [],
+        created_at_ms: 1,
+        updated_at_ms: 1,
       },
     ],
   },
@@ -342,6 +370,35 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: /Canvas/ }));
     fireEvent.click(screen.getByText("Fix login"));
     expect(screen.queryByTestId("canvas")).toBeNull();
+    expect(dockLifecycle.unmounts).toBe(0);
+    connection.stop();
+  });
+
+  it("ヘッダの Harness Studio ボタンで遅延ビューを開き、実行中ワークフロー数を示し、Alt+数字の 3 ビュー切替も維持する", async () => {
+    const connection = await renderHydrated();
+    const studioButton = screen.getByRole("button", { name: /Harness Studio/ });
+    await vi.waitFor(() => expect(screen.getByLabelText("実行中のワークフロー 1 件").textContent).toBe("1"));
+    expect(screen.queryByTestId("studio")).toBeNull();
+
+    fireEvent.click(studioButton);
+    expect((await screen.findByTestId("studio")).textContent).toBe("w1");
+    expect(studioButton.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("dock").closest(".workbench-layer")?.hasAttribute("hidden")).toBe(true);
+
+    // Studio の入力欄にフォーカスがある間の Alt+数字はビューを切り替えない。
+    for (const label of ["studio-input", "studio-textarea", "studio-select"]) {
+      const field = screen.getByLabelText(label);
+      field.focus();
+      for (const [key, code] of [["1", "Digit1"], ["2", "Digit2"], ["3", "Digit3"]]) {
+        fireEvent.keyDown(field, { key, code, altKey: true });
+      }
+    }
+    expect(screen.getByTestId("studio")).toBeTruthy();
+    expect(studioButton.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.keyDown(window, { key: "2", code: "Digit2", altKey: true });
+    await screen.findByTestId("canvas");
+    expect(screen.queryByTestId("studio")).toBeNull();
     expect(dockLifecycle.unmounts).toBe(0);
     connection.stop();
   });

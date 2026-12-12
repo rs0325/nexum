@@ -5,11 +5,12 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const LIMIT_BYTES = 150 * 1024;
-// 遅延チャンクにだけ含まれるべきライブラリ。ファイル名と本文の固有文字列で混入を検出する。
+// 遅延チャンクにだけ含まれるべきライブラリ・画面。ファイル名と本文の固有文字列で混入を検出する。
 const LAZY_LIBRARIES = [
   { name: "dockview", fileName: /dockview/i, signature: "dv-tabs-and-actions-container" },
   { name: "xterm", fileName: /xterm/i, signature: "xterm-helper-textarea" },
   { name: "xyflow", fileName: /xyflow|react-flow/i, signature: "react-flow__attribution" },
+  { name: "harness-studio", fileName: /HarnessStudio/i, signature: "data-harness-studio-root" },
 ];
 const distDir = fileURLToPath(new URL("../dist/", import.meta.url));
 const html = readFileSync(`${distDir}index.html`, "utf8");

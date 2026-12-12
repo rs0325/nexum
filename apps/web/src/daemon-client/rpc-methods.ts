@@ -10,6 +10,16 @@ import type {
   CanvasSaveLayoutParams,
   CanvasSaveLayoutResult,
   DriverListResult,
+  HarnessDeleteParams,
+  HarnessDeleteResult,
+  HarnessGetParams,
+  HarnessGetResult,
+  HarnessInspectPromptParams,
+  HarnessInspectPromptResult,
+  HarnessListParams,
+  HarnessListResult,
+  HarnessSaveParams,
+  HarnessSaveResult,
   PtyCreateParams,
   PtyInfo,
   PtyKillParams,
@@ -20,6 +30,10 @@ import type {
   PtyResizeResult,
   SessionCancelTurnParams,
   SessionCancelTurnResult,
+  SessionCompactionsParams,
+  SessionCompactionsResult,
+  SessionCompactParams,
+  SessionCompactResult,
   SessionCreateParams,
   SessionEventsParams,
   SessionEventsResult,
@@ -32,7 +46,21 @@ import type {
   SessionStopParams,
   SessionStopResult,
   SessionSummary,
+  SecretDeleteProviderKeyParams,
+  SecretDeleteProviderKeyResult,
+  SecretListProviderKeysParams,
+  SecretListProviderKeysResult,
+  SecretSetProviderKeyParams,
+  SecretSetProviderKeyResult,
   SystemInfoResult,
+  WorkflowCancelParams,
+  WorkflowCancelResult,
+  WorkflowListParams,
+  WorkflowListResult,
+  WorkflowRunParams,
+  WorkflowRunResult,
+  WorkflowStatusParams,
+  WorkflowStatusResult,
   WorkspaceCreateParams,
   WorkspaceDeleteParams,
   WorkspaceDeleteResult,
@@ -78,6 +106,20 @@ export interface RpcMethods {
   "attention.dismiss": [AttentionDismissParams, AttentionDismissResult];
   "canvas.get_graph": [CanvasGetGraphParams, CanvasGetGraphResult];
   "canvas.save_layout": [CanvasSaveLayoutParams, CanvasSaveLayoutResult];
+  "harness.list": [HarnessListParams, HarnessListResult];
+  "harness.get": [HarnessGetParams, HarnessGetResult];
+  "harness.save": [HarnessSaveParams, HarnessSaveResult];
+  "harness.delete": [HarnessDeleteParams, HarnessDeleteResult];
+  "harness.inspect_prompt": [HarnessInspectPromptParams, HarnessInspectPromptResult];
+  "secret.set_provider_key": [SecretSetProviderKeyParams, SecretSetProviderKeyResult];
+  "secret.list_provider_keys": [SecretListProviderKeysParams, SecretListProviderKeysResult];
+  "secret.delete_provider_key": [SecretDeleteProviderKeyParams, SecretDeleteProviderKeyResult];
+  "workflow.run": [WorkflowRunParams, WorkflowRunResult];
+  "workflow.status": [WorkflowStatusParams, WorkflowStatusResult];
+  "workflow.list": [WorkflowListParams, WorkflowListResult];
+  "workflow.cancel": [WorkflowCancelParams, WorkflowCancelResult];
+  "session.compact": [SessionCompactParams, SessionCompactResult];
+  "session.compactions": [SessionCompactionsParams, SessionCompactionsResult];
 }
 
 export type RpcMethod = keyof RpcMethods;

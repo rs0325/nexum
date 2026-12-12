@@ -248,5 +248,246 @@
       "done": "完了",
       "error": "エラー"
     }
+  },
+  "harness": {
+    "studio": "Harness Studio",
+    "activeRuns": "実行中のワークフロー {{count}} 件",
+    "list": "ハーネス",
+    "reload": "一覧を再読込",
+    "loading": "ハーネスを読み込んでいます…",
+    "empty": "ハーネスがありません。",
+    "scope": {
+      "builtin": "Built-in",
+      "workspace": "Workspace"
+    },
+    "hasWorkflow": "Workflow",
+    "createOverride": "ワークスペースへ上書き作成",
+    "delete": "削除",
+    "deleteConfirm": "ワークスペースのハーネス「{{name}}」を削除しますか？",
+    "builtinDeleteDisabled": "組み込みハーネスは削除できません",
+    "duplicate": "複製",
+    "duplicateName": "複製先の名前",
+    "duplicateNeedsSync": "TOML の変更を検証してから複製してください",
+    "discardConfirm": "未保存の変更を破棄して別のハーネスを開きますか？",
+    "noSelectionTitle": "ハーネスを選択してください",
+    "noSelectionBody": "左の一覧から編集するハーネスを選びます。",
+    "dirty": "未保存",
+    "validate": "検証",
+    "save": "保存",
+    "saveOverride": "ワークスペースへ上書き保存",
+    "syncing": "デーモンで検証しています…",
+    "meta": {
+      "displayName": "表示名",
+      "description": "説明"
+    },
+    "notice": {
+      "validated": "検証に成功しました",
+      "saved": "保存しました"
+    },
+    "warnings": "警告",
+    "mode": {
+      "label": "編集モード",
+      "form": "フォーム",
+      "toml": "TOML",
+      "tomlSource": "TOML ソース"
+    },
+    "tabs": {
+      "label": "ハーネスの 7 軸",
+      "prompt": "Prompt",
+      "context": "Context",
+      "tools": "Tools & MCP",
+      "policy": "Policy & Budget",
+      "hooks": "Hooks (6)",
+      "models": "Models",
+      "workflow": "Workflow DAG"
+    },
+    "form": {
+      "addRole": "役割を追加",
+      "roleName": "役割名",
+      "removeItem": "{{name}} を削除",
+      "inherit": "継承",
+      "linesHint": "1 行に 1 項目",
+      "pairsHint": "1 行に KEY=VALUE"
+    },
+    "prompt": {
+      "base": "ベースプロンプト",
+      "basePrompt": "ベースプロンプト本文",
+      "basePromptFile": "ベースプロンプトファイル",
+      "rules": "規約と環境",
+      "autoloadAgentsMd": "AGENTS.md を自動読込",
+      "environmentFacts": "環境ファクトを含める",
+      "rulesFiles": "ワークスペース規約ファイル",
+      "rulesText": "ワークスペース規約テキスト",
+      "roles": "役割別プロンプト上書き",
+      "systemReplace": "system_replace（置換）",
+      "systemAppend": "system_append（追記）"
+    },
+    "context": {
+      "toolOutput": "ツール出力",
+      "maxBytes": "出力上限 (bytes)",
+      "maxLines": "出力上限 (lines)",
+      "scratchOffload": "超過分をスクラッチへ退避",
+      "compaction": "自動圧縮",
+      "threshold": "圧縮閾値 (tokens)",
+      "strategy": "圧縮戦略",
+      "keepRecentTurns": "保持する直近ターン数",
+      "summaryPromptFile": "要約プロンプトファイル",
+      "summaryPrompt": "要約プロンプト",
+      "pinnedFiles": "固定ファイル"
+    },
+    "tools": {
+      "builtin": "ネイティブツール",
+      "mcpFilter": "MCP 許可・拒否",
+      "patternHint": "1 行に 1 パターン（例: mcp:server:read_*）",
+      "denyAllHint": "空欄ならすべての MCP ツールを拒否",
+      "servers": "MCP サーバー",
+      "addServer": "サーバーを追加",
+      "serverId": "サーバー ID",
+      "transport": "トランスポート",
+      "enabled": "有効",
+      "command": "コマンド",
+      "args": "引数",
+      "env": "環境変数",
+      "url": "URL",
+      "headers": "ヘッダー",
+      "startupTimeout": "起動タイムアウト (ms)",
+      "callTimeout": "呼出タイムアウト (ms)",
+      "roles": "役割別ツール上書き",
+      "overrideBuiltin": "ネイティブツールを上書き",
+      "overrideMcpAllow": "mcp_allow を上書き"
+    },
+    "policy": {
+      "defaults": "既定",
+      "defaultDecision": "既定の判定",
+      "decision": {
+        "allow": "許可 (allow)",
+        "ask": "確認 (ask)",
+        "deny": "拒否 (deny)"
+      },
+      "budget": "予算上限",
+      "rules": "ルール",
+      "addRule": "ルールを追加",
+      "tool": "ツール",
+      "targetKind": "実行先",
+      "decisionLabel": "判定",
+      "reason": "理由"
+    },
+    "hooks": {
+      "general": "全般",
+      "enabled": "有効",
+      "executable": "実行ファイル",
+      "failClosed": "失敗時に停止 (fail_closed)",
+      "events": {
+        "on_session_start": "セッション開始時",
+        "pre_model_call": "モデル呼出の直前",
+        "pre_tool_use": "ツール実行の直前",
+        "post_tool_use": "ツール実行の直後",
+        "pre_compact": "コンテキスト圧縮の直前",
+        "on_stop_check": "停止判定時（失敗で再試行）"
+      }
+    },
+    "models": {
+      "provider": "プロバイダ",
+      "model": "モデル",
+      "useCompactor": "圧縮専用モデルを使う",
+      "compactorInherit": "未設定時は primary で圧縮します。",
+      "roles": "役割別ルーティング"
+    },
+    "workflow": {
+      "definition": "ワークフロー定義",
+      "enabled": "定義する",
+      "disabledHint": "このハーネスにはワークフローがありません。",
+      "id": "ワークフロー ID",
+      "displayName": "表示名",
+      "stages": "ステージ",
+      "addStage": "ステージを追加",
+      "stageId": "ステージ ID",
+      "kind": "種別",
+      "driver": "ドライバー",
+      "harness": "ハーネス",
+      "role": "役割",
+      "worktree": "worktree",
+      "worktreeShared": "共有 (shared)",
+      "worktreeIsolated": "分離 (isolated)",
+      "dependsOn": "依存ステージ",
+      "noOtherStages": "他のステージがありません",
+      "promptTemplate": "プロンプトテンプレート",
+      "templateHint": "{{goal}} と {{output}} を埋め込めます",
+      "gatePrompt": "承認メッセージ"
+    },
+    "inspector": {
+      "title": "Prompt Inspector",
+      "updating": "更新中…",
+      "role": "役割",
+      "empty": "ハーネスを選ぶと組み立て後のプロンプトを表示します。",
+      "totalTokens": "推定トークン合計",
+      "model": "解決済みモデル",
+      "tokens": "{{count}} tokens",
+      "chars": "{{count}} 文字",
+      "combined": "結合後の全文",
+      "kind": {
+        "base": "ベース",
+        "global_rules": "グローバル規約",
+        "workspace_rules": "ワークスペース規約",
+        "environment_facts": "環境ファクト",
+        "role_override": "役割上書き"
+      }
+    }
+  },
+  "secret": {
+    "title": "プロバイダ API キー",
+    "description": "キーは OS キーリングに保存され、画面には再表示されません。",
+    "backendUnavailable": "OS キーリングを利用できないため、キーを登録できません。",
+    "empty": "プロバイダがありません。",
+    "configured": "Configured",
+    "notConfigured": "Not configured",
+    "scheme": {
+      "keyring_api_key": "API キー",
+      "cloud_iam": "クラウド IAM",
+      "none_local_only": "ローカル（認証不要）"
+    },
+    "updatedAt": "更新: {{time}}",
+    "keyLabel": "{{name}} の API キー",
+    "keyPlaceholder": "API キーを入力",
+    "replacePlaceholder": "新しいキーで置き換え",
+    "save": "登録",
+    "delete": "{{name}} のキーを削除",
+    "deleteConfirm": "{{name}} の API キーを OS キーリングから削除しますか？"
+  },
+  "workflow": {
+    "recentRuns": "ワークフロー実行",
+    "noRuns": "実行履歴はありません。",
+    "goal": "目標プロンプト",
+    "goalPlaceholder": "このワークフローで達成したいこと",
+    "run": "ワークフロー実行",
+    "saveFirst": "保存してから実行してください",
+    "cancel": "{{name}} を中止",
+    "status": {
+      "running": "実行中",
+      "waiting_gate": "承認待ち",
+      "completed": "完了",
+      "failed": "失敗",
+      "cancelled": "中止"
+    }
+  },
+  "error": {
+    "unauthorized": "認証エラー",
+    "invalid_request": "不正な要求",
+    "method_not_found": "未対応のメソッド",
+    "invalid_params": "不正なパラメータ",
+    "internal_error": "内部エラー",
+    "not_found": "見つかりません",
+    "conflict": "競合",
+    "path_denied": "パスへのアクセスが拒否されました",
+    "driver_unavailable": "ドライバーを利用できません",
+    "git_operation_failed": "Git 操作に失敗しました",
+    "pty_error": "端末エラー",
+    "unsupported_target": "未対応の実行先",
+    "secret_store_unavailable": "OS キーリングを利用できません",
+    "secret_not_configured": "API キーが未登録です",
+    "auth_boundary_violation": "認証境界の違反",
+    "invalid_harness_config": "ハーネス設定が不正です",
+    "invalid_workflow_dag": "ワークフロー DAG が不正です",
+    "hook_execution_failed": "フックの実行に失敗しました"
   }
 }

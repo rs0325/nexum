@@ -2,16 +2,19 @@ import type {
   AttentionItem,
   CanvasGetGraphResult,
   DaemonEvent,
+  HarnessSummary,
   NormalizedAgentEvent,
   PersistedSessionEvent,
+  ProviderKeyStatus,
   SessionEventsParams,
   SessionSummary,
+  WorkflowRunDetail,
   WorkspaceRecord,
   WsServerEnvelope,
 } from "@nexum/rpc-types";
 import { describe, expect, it, vi } from "vitest";
 import type { RpcCaller, RpcMethod } from "../daemon-client";
-import { CoreStore, selectPendingAttentionCount, selectSortedAttentionItems } from "./coreStore";
+import { CoreStore, selectActiveWorkflowRunCount, selectPendingAttentionCount, selectSortedAttentionItems } from "./coreStore";
 import { totalUsage } from "./timeline";
 
 const workspace: WorkspaceRecord = {
@@ -687,5 +690,193 @@ describe("CoreStore: 要対応・Canvas・下書き", () => {
 
     store.onEnvelope(envelope(2, { type: "attention_updated", item: attention("a1") }));
     expect(store.getState().attentionItems.a1).toBeUndefined();
+  });
+});
+
+function harness(name: string, overrides: Partial<HarnessSummary> = {}): HarnessSummary {
+  return { name, display_name: name, description: "", scope: "workspace", has_workflow: false, roles: [], ...overrides };
+}
+
+function run(id: string, overrides: Partial<WorkflowRunDetail> = {}): WorkflowRunDetail {
+  return {
+    workflow_run_id: id,
+    workspace_id: "w1",
+    harness_name: "default",
+    workflow_id: "pipeline",
+    display_name: "Pipeline",
+    goal_prompt: "goal",
+    status: "running",
+    stages: [],
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    ...overrides,
+  };
+}
+
+const keyStatus = (configured: boolean, updated?: number): ProviderKeyStatus => ({
+  provider_id: "openai",
+  display_name: "OpenAI",
+  auth_scheme: "keyring_api_key",
+  configured,
+  ...(updated === undefined ? {} : { updated_at_ms: updated }),
+});
+
+describe("CoreStore M3 状態", () => {
+  const m3Handlers: Handlers = {
+    "harness.list": () => ({ harnesses: [harness("default", { scope: "builtin" })], providers: [] }),
+    "workflow.list": () => ({ runs: [run("r1")] }),
+  };
+
+  it("harness_updated / harness_deleted を seq_id 冪等に適用し、未取得ワークスペースへは反映しない", async () => {
+    const { store } = await liveStore(1, m3Handlers);
+    await store.loadHarnesses("w1");
+    const updated = envelope(2, { type: "harness_updated", workspace_id: "w1", summary: harness("custom") });
+    store.onEnvelope(updated);
+    store.onEnvelope(updated);
+    store.onEnvelope(envelope(3, { type: "harness_updated", workspace_id: "w2", summary: harness("other") }));
+    expect(store.getState().harnessesByWorkspace.w1.map((h) => h.name)).toEqual(["default", "custom"]);
+    expect(store.getState().harnessesByWorkspace.w2).toBeUndefined();
+
+    store.onEnvelope(envelope(4, { type: "harness_deleted", workspace_id: "w1", name: "custom" }));
+    // 組み込み定義は harness_deleted で消さない。
+    store.onEnvelope(envelope(5, { type: "harness_deleted", workspace_id: "w1", name: "default" }));
+    // seq_id が逆行した封筒は無視する。
+    store.onEnvelope(envelope(3, { type: "harness_updated", workspace_id: "w1", summary: harness("stale") }));
+    expect(store.getState().harnessesByWorkspace.w1.map((h) => h.name)).toEqual(["default"]);
+  });
+
+  it("harness_deleted でワークスペース定義が消えたら一覧を取り直して同名の組み込み定義を復帰させ、リプレイ中は完了後に取り直す", async () => {
+    let listed = [harness("default")];
+    const { store, calls } = await liveStore(1, {
+      ...m3Handlers,
+      "harness.list": () => ({ harnesses: listed, providers: [] }),
+    });
+    const listCalls = () => calls.filter((c) => c.method === "harness.list").length;
+    await store.loadHarnesses("w1");
+    listed = [harness("default", { scope: "builtin" })];
+    store.onEnvelope(envelope(2, { type: "harness_deleted", workspace_id: "w1", name: "default" }));
+    expect(store.getState().harnessesByWorkspace.w1).toEqual([]);
+    await flush();
+    expect(listCalls()).toBe(2);
+    expect(store.getState().harnessesByWorkspace.w1).toEqual([harness("default", { scope: "builtin" })]);
+
+    // 組み込み定義しか残っていなければ取り直さない。
+    store.onEnvelope(envelope(3, { type: "harness_deleted", workspace_id: "w1", name: "default" }));
+    await flush();
+    expect(listCalls()).toBe(2);
+
+    store.onEnvelope(envelope(4, { type: "harness_updated", workspace_id: "w1", summary: harness("custom") }));
+    store.onDisconnected();
+    store.onEnvelope(connected(6));
+    expect(store.getState().isReplaying).toBe(true);
+    store.onEnvelope(envelope(5, { type: "harness_deleted", workspace_id: "w1", name: "custom" }));
+    await flush();
+    expect(listCalls()).toBe(2);
+    store.onEnvelope(envelope(6, { type: "replay_completed", replayed_count: 1, up_to_seq_id: 6 }));
+    await flush();
+    expect(listCalls()).toBe(3);
+  });
+
+  it("loadHarnesses は先行要求の遅延応答と切断前の応答で一覧を上書きしない", async () => {
+    const pending: ((value: unknown) => void)[] = [];
+    const { store } = await liveStore(1, {
+      "harness.list": () => new Promise((resolve) => pending.push(resolve)),
+    });
+    const first = store.loadHarnesses("w1");
+    const second = store.loadHarnesses("w1");
+    pending[1]({ harnesses: [harness("new")], providers: [] });
+    await second;
+    pending[0]({ harnesses: [harness("old")], providers: [] });
+    await first;
+    expect(store.getState().harnessesByWorkspace.w1.map((h) => h.name)).toEqual(["new"]);
+
+    const stale = store.loadHarnesses("w1");
+    store.onDisconnected();
+    pending[2]({ harnesses: [harness("stale")], providers: [] });
+    await stale;
+    expect(store.getState().harnessesByWorkspace.w1.map((h) => h.name)).toEqual(["new"]);
+  });
+
+  it("再ハイドレーションでプロバイダプリセットとキー状態を初期化する", async () => {
+    const { store } = await liveStore(5, {
+      "harness.list": () => ({ harnesses: [], providers: [{ provider_id: "openai" }] }),
+      "secret.list_provider_keys": () => ({ providers: [keyStatus(true, 1)], backend_available: true, backend_reason: "x" }),
+    });
+    await store.loadHarnesses("w1");
+    await store.loadProviderKeys();
+    expect(store.getState().providerKeyStatuses).toHaveLength(1);
+
+    store.onDisconnected();
+    store.onEnvelope(connected(1));
+    await flush();
+    expect(store.getState()).toMatchObject({
+      hydrated: true,
+      providerPresets: [],
+      providerKeyStatuses: [],
+      providerKeyBackendAvailable: false,
+    });
+    expect(store.getState().providerKeyBackendReason).toBeUndefined();
+  });
+
+  it("provider_key_updated を上書き適用し、登録したキー文字列をストアに残さない", async () => {
+    const { store, calls } = await liveStore(1, {
+      "secret.list_provider_keys": () => ({ providers: [keyStatus(false)], backend_available: true }),
+      "secret.set_provider_key": () => ({ status: keyStatus(true, 10) }),
+    });
+    await store.loadProviderKeys();
+    expect(store.getState().providerKeyBackendAvailable).toBe(true);
+    await store.setProviderKey("openai", "sk-test-secret");
+    expect(calls.find((c) => c.method === "secret.set_provider_key")?.params).toEqual({
+      provider_id: "openai",
+      api_key: "sk-test-secret",
+    });
+    expect(JSON.stringify(store.getState())).not.toContain("sk-test-secret");
+    expect(store.getState().providerKeyStatuses).toEqual([keyStatus(true, 10)]);
+
+    store.onEnvelope(envelope(2, { type: "provider_key_updated", status: keyStatus(false, 20) }));
+    store.onEnvelope(envelope(2, { type: "provider_key_updated", status: keyStatus(true, 30) }));
+    expect(store.getState().providerKeyStatuses).toEqual([keyStatus(false, 20)]);
+  });
+
+  it("workflow_run_updated を実行単位で統合し、古い更新では戻さず、ワークスペース削除で破棄する", async () => {
+    const { store, calls } = await liveStore(1, m3Handlers);
+    expect(calls.some((c) => c.method === "workflow.list")).toBe(true);
+    expect(store.getState().workflowRunsByWorkspace.w1.map((r) => r.workflow_run_id)).toEqual(["r1"]);
+    expect(selectActiveWorkflowRunCount(store.getState())).toBe(1);
+
+    store.onEnvelope(envelope(2, { type: "workflow_run_updated", run: run("r1", { status: "completed", updated_at_ms: 5 }) }));
+    store.onEnvelope(envelope(3, { type: "workflow_run_updated", run: run("r2", { created_at_ms: 9, updated_at_ms: 9 }) }));
+    store.onEnvelope(envelope(4, { type: "workflow_run_updated", run: run("r1", { status: "running", updated_at_ms: 4 }) }));
+    store.onEnvelope(envelope(5, { type: "workflow_run_updated", run: run("x", { workspace_id: "w2" }) }));
+    const runs = store.getState().workflowRunsByWorkspace;
+    expect(runs.w1.map((r) => [r.workflow_run_id, r.status])).toEqual([
+      ["r2", "running"],
+      ["r1", "completed"],
+    ]);
+    expect(runs.w2).toBeUndefined();
+    expect(selectActiveWorkflowRunCount(store.getState())).toBe(1);
+
+    store.onEnvelope(envelope(6, { type: "workspace_deleted", workspace_id: "w1" }));
+    expect(store.getState().workflowRunsByWorkspace).toEqual({});
+  });
+
+  it("系列が巻き戻った再ハイドレーションでハーネス・ワークフロー状態を取り直し、失敗時は hydrated を落とす", async () => {
+    let failList = false;
+    const { store } = await liveStore(5, {
+      ...m3Handlers,
+      "workspace.list": () => {
+        if (failList) throw new Error("boom");
+        return { workspaces: [workspace] };
+      },
+    });
+    await store.loadHarnesses("w1");
+    expect(store.getState().harnessesByWorkspace.w1).toHaveLength(1);
+
+    failList = true;
+    store.onDisconnected();
+    store.onEnvelope(connected(1));
+    await flush();
+    expect(store.getState()).toMatchObject({ hydrated: false, connectionStatus: "error", harnessesByWorkspace: {} });
+    expect(store.getState().workflowRunsByWorkspace).toEqual({});
   });
 });
