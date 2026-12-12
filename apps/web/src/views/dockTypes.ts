@@ -3,7 +3,10 @@ export type DockPanelRef =
   | { kind: "session"; sessionId: string }
   | { kind: "pty"; ptyId: string }
   | { kind: "diff"; workspaceId: string; worktreePath?: string }
-  | { kind: "extension"; panelTypeId: string; instanceId: string; params?: Record<string, string> };
+  | { kind: "extension"; panelTypeId: string; instanceId: string; params?: Record<string, string> }
+  | { kind: "lease-monitor"; targetId?: string }
+  | { kind: "sftp"; targetId?: string; leaseId?: string }
+  | { kind: "db-inspector"; profileId?: string };
 
 /** サイドバーから Dock へのパネル表示要求。`nonce` で同じ参照の再要求を区別する。 */
 export interface DockOpenRequest {
@@ -23,5 +26,11 @@ export function dockPanelId(ref: DockPanelRef): string {
       return `diff:${ref.worktreePath ?? ""}`;
     case "extension":
       return `extension:${ref.panelTypeId}:${ref.instanceId}`;
+    case "lease-monitor":
+      return `lease-monitor:${ref.targetId ?? ""}`;
+    case "sftp":
+      return `sftp:${ref.targetId ?? ""}:${ref.leaseId ?? ""}`;
+    case "db-inspector":
+      return `db-inspector:${ref.profileId ?? ""}`;
   }
 }

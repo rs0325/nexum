@@ -8,7 +8,7 @@ import {
   type DockviewReadyEvent,
   type IDockviewPanelProps,
 } from "dockview-react";
-import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useState } from "react";
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
@@ -19,6 +19,9 @@ import { dockPanelId, type DockOpenRequest, type DockPanelRef } from "./dockType
 
 const PtyTerminalPanel = lazy(() => import("../panels/PtyTerminalPanel"));
 const DiffViewerPanel = lazy(() => import("../panels/DiffViewerPanel"));
+const LeaseMonitorPanel = lazy(() => import("../panels/LeaseMonitorPanel"));
+const SftpExplorerPanel = lazy(() => import("../panels/SftpExplorerPanel"));
+const DbInspectorPanel = lazy(() => import("../panels/DbInspectorPanel"));
 
 const LAYOUT_SAVE_DEBOUNCE_MS = 400;
 
@@ -72,6 +75,12 @@ function panelOptions(ref: DockPanelRef, state: CoreState, t: TFunction): PanelS
         params: { panelTypeId: ref.panelTypeId, instanceId: ref.instanceId, params: ref.params ?? {} },
         title: getDockPanelExtension(ref.panelTypeId)?.title ?? ref.panelTypeId,
       };
+    case "lease-monitor":
+      return { id, component: ref.kind, params: { targetId: ref.targetId }, title: t("leases.title") };
+    case "sftp":
+      return { id, component: ref.kind, params: { targetId: ref.targetId, leaseId: ref.leaseId }, title: t("sftp.title") };
+    case "db-inspector":
+      return { id, component: ref.kind, params: { profileId: ref.profileId }, title: t("dbInspector.title") };
   }
 }
 
@@ -119,6 +128,39 @@ function ExtensionPanelHost({
   return <Component workspaceId={workspaceId} instanceId={params.instanceId} params={params.params} />;
 }
 
+function RemotePanelSuspense({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
+  return <Suspense fallback={<div className="panel-placeholder">{t("remotes.loading")}</div>}>{children}</Suspense>;
+}
+
+function LeaseMonitorPanelHost({ params }: IDockviewPanelProps<{ targetId?: string }>) {
+  const workspaceId = useContext(DockWorkspaceContext);
+  return (
+    <RemotePanelSuspense>
+      <LeaseMonitorPanel workspaceId={workspaceId} targetId={params.targetId} />
+    </RemotePanelSuspense>
+  );
+}
+
+function SftpPanelHost({ params }: IDockviewPanelProps<{ targetId?: string; leaseId?: string }>) {
+  const workspaceId = useContext(DockWorkspaceContext);
+  return (
+    <RemotePanelSuspense>
+      <SftpExplorerPanel workspaceId={workspaceId} targetId={params.targetId} leaseId={params.leaseId} />
+    </RemotePanelSuspense>
+  );
+}
+
+function DbInspectorPanelHost({ params }: IDockviewPanelProps<{ profileId?: string }>) {
+  const workspaceId = useContext(DockWorkspaceContext);
+  const openInbox = useContext(DockInboxContext);
+  return (
+    <RemotePanelSuspense>
+      <DbInspectorPanel workspaceId={workspaceId} profileId={params.profileId} onOpenInbox={openInbox} />
+    </RemotePanelSuspense>
+  );
+}
+
 function Watermark() {
   const { t } = useTranslation();
   return (
@@ -130,8 +172,17 @@ function Watermark() {
 }
 
 const DockWorkspaceContext = createContext("");
+const DockInboxContext = createContext<(attentionId: string) => void>(() => {});
 
-const components = { session: SessionPanelHost, pty: PtyPanelHost, diff: DiffPanelHost, extension: ExtensionPanelHost };
+const components = {
+  session: SessionPanelHost,
+  pty: PtyPanelHost,
+  diff: DiffPanelHost,
+  extension: ExtensionPanelHost,
+  "lease-monitor": LeaseMonitorPanelHost,
+  sftp: SftpPanelHost,
+  "db-inspector": DbInspectorPanelHost,
+};
 
 /**
  * ワークスペース単位の画面分割 Dock。
@@ -143,10 +194,12 @@ export default function WorkspaceDockView({
   workspaceId,
   openRequest,
   onOpenHandled,
+  onOpenInbox,
 }: {
   workspaceId: string;
   openRequest: DockOpenRequest | null;
   onOpenHandled: (nonce: number) => void;
+  onOpenInbox: (attentionId: string) => void;
 }) {
   const { t } = useTranslation();
   const { store } = useCore();
@@ -217,13 +270,15 @@ export default function WorkspaceDockView({
         </div>
       )}
       <DockWorkspaceContext.Provider value={workspaceId}>
-        <DockviewReact
-          className="nx-dock-view"
-          theme={themeDark}
-          components={components}
-          watermarkComponent={Watermark}
-          onReady={onReady}
-        />
+        <DockInboxContext.Provider value={onOpenInbox}>
+          <DockviewReact
+            className="nx-dock-view"
+            theme={themeDark}
+            components={components}
+            watermarkComponent={Watermark}
+            onReady={onReady}
+          />
+        </DockInboxContext.Provider>
       </DockWorkspaceContext.Provider>
     </div>
   );

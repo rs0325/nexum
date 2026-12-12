@@ -5,6 +5,7 @@ import type {
   AttentionItem,
   CanvasLayout,
   SessionSummary,
+  WorkflowLeaseBadge,
   WorkflowNode,
   WorkflowNodeTone,
 } from "@nexum/rpc-types";
@@ -38,6 +39,7 @@ import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { compareAttention, useCore, useCoreState } from "../core-store";
 import { listCanvasNodeExtensions, type CanvasNodeExtensionProps } from "../extensions";
+import { RevokeLeaseButton } from "../panels/remoteShared";
 import { autoLayout } from "./canvasLayout";
 
 const LAYOUT_SAVE_DEBOUNCE_MS = 400;
@@ -56,6 +58,8 @@ type FlowNode = Node<FlowNodeData>;
 interface CanvasActions {
   decide: (item: AttentionItem, decision: AttentionDecision) => void;
   openInbox: (attentionId: string) => void;
+  /** 強制回収後にリース表示を取り直す。 */
+  reload: () => void;
   pending: boolean;
 }
 
@@ -95,11 +99,35 @@ function NodeAttention({ item }: { item: AttentionItem }) {
   );
 }
 
+/** 待機中は待機順位、保持中は `os_user@target · epoch N` のバッジと強制回収ボタンを出す。 */
+function NodeLease({ badge, tone }: { badge: WorkflowLeaseBadge; tone: WorkflowNodeTone }) {
+  const { t } = useTranslation();
+  const actions = useContext(CanvasActionsContext)!;
+  const vars = { osUser: badge.os_user, target: badge.target_name, scope: badge.scope, epoch: badge.lease_epoch };
+  if (tone === "lease_wait" || badge.state === "queued") {
+    return (
+      <span className="wf-node-lease-wait mono" data-lease-wait={badge.lease_id}>
+        {t("leases.waitLabel", { ...vars, position: badge.queue_position ?? "?" })}
+      </span>
+    );
+  }
+  if (badge.state !== "active" && badge.state !== "grace_period") return null;
+  return (
+    <div className="wf-node-lease nodrag nopan" data-lease-badge={badge.lease_id}>
+      <span className="wf-lease-badge mono" title={t(`leases.state.${badge.state}`)}>
+        {t("leases.badge", vars)}
+      </span>
+      <RevokeLeaseButton leaseId={badge.lease_id} onRevoked={actions.reload} />
+    </div>
+  );
+}
+
 function NodeFrame({ data, children }: { data: FlowNodeData; children: ReactNode }) {
   return (
     <div className="wf-node" data-tone={toneAttr(data.tone)} data-node-id={data.node.node_id}>
       <Handle type="target" position={Position.Top} isConnectable={false} />
       {children}
+      {data.node.lease_badge && <NodeLease badge={data.node.lease_badge} tone={data.tone} />}
       {data.attention && <NodeAttention item={data.attention} />}
       <Handle type="source" position={Position.Bottom} isConnectable={false} />
     </div>
@@ -271,7 +299,7 @@ export default function WorkflowCanvasView({
 
   const decide = (item: AttentionItem, decision: AttentionDecision) =>
     void action.run(() => store.resolveAttention(item.attention_id, decision));
-  const actions: CanvasActions = { decide, openInbox: onOpenInbox, pending: action.pending };
+  const actions: CanvasActions = { decide, openInbox: onOpenInbox, reload, pending: action.pending };
 
   const selectedAttention = nodes.find((node) => node.selected)?.data.attention;
   useEffect(() => {

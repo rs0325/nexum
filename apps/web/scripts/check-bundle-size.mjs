@@ -11,6 +11,9 @@ const LAZY_LIBRARIES = [
   { name: "xterm", fileName: /xterm/i, signature: "xterm-helper-textarea" },
   { name: "xyflow", fileName: /xyflow|react-flow/i, signature: "react-flow__attribution" },
   { name: "harness-studio", fileName: /HarnessStudio/i, signature: "data-harness-studio-root" },
+  { name: "lease-monitor", fileName: /LeaseMonitorPanel/i, signature: "data-lease-monitor-panel-root" },
+  { name: "sftp-explorer", fileName: /SftpExplorerPanel/i, signature: "data-sftp-explorer-panel-root" },
+  { name: "db-inspector", fileName: /DbInspectorPanel/i, signature: "data-db-inspector-panel-root" },
 ];
 const distDir = fileURLToPath(new URL("../dist/", import.meta.url));
 const html = readFileSync(`${distDir}index.html`, "utf8");

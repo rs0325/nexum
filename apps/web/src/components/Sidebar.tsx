@@ -506,7 +506,33 @@ function SearchSection({ onOpen }: { onOpen: OpenPanel }) {
   );
 }
 
-/** ワークスペース・worktree・セッション・ターミナル・検索をまとめた左サイドバー。 */
+/** リース監視・SFTP・対象 DB の各パネルを Dock に開く。パネル本体は Dock 側で遅延ロードする。 */
+function RemoteSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: OpenPanel }) {
+  const { t } = useTranslation();
+  const entries = [
+    { icon: "server", label: t("leases.title"), ref: { kind: "lease-monitor" } },
+    { icon: "folder", label: t("sftp.title"), ref: { kind: "sftp" } },
+    { icon: "database", label: t("dbInspector.title"), ref: { kind: "db-inspector" } },
+  ] as const;
+  return (
+    <Section title={t("remotes.title")}>
+      <ul className="side-list">
+        {entries.map((entry) => (
+          <li key={entry.ref.kind} className="side-item">
+            <span className="side-item-icon">
+              <Icon name={entry.icon} />
+            </span>
+            <button type="button" className="side-item-main" onClick={() => onOpen(workspaceId, entry.ref)}>
+              <span className="side-item-title">{entry.label}</span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </Section>
+  );
+}
+
+/** ワークスペース・worktree・セッション・ターミナル・リモート・検索をまとめた左サイドバー。 */
 export function Sidebar({ onOpen }: { onOpen: OpenPanel }) {
   const activeId = useCoreState((s) => s.activeWorkspaceId);
   return (
@@ -517,6 +543,7 @@ export function Sidebar({ onOpen }: { onOpen: OpenPanel }) {
           <WorktreeSection key={`worktrees:${activeId}`} workspaceId={activeId} onOpen={onOpen} />
           <SessionSection key={`sessions:${activeId}`} workspaceId={activeId} onOpen={onOpen} />
           <TerminalSection key={`terminals:${activeId}`} workspaceId={activeId} onOpen={onOpen} />
+          <RemoteSection workspaceId={activeId} onOpen={onOpen} />
         </>
       )}
       <SearchSection onOpen={onOpen} />
