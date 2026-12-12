@@ -4,6 +4,7 @@ pub mod auth;
 pub mod drivers;
 pub mod events;
 pub mod m4;
+mod notices;
 pub mod orchestrator;
 mod pwa;
 pub mod remote_auth;
@@ -355,6 +356,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/auth/logout", post(pwa::handle_logout))
         .route("/manifest.webmanifest", get(pwa::handle_manifest))
         .route("/sw.js", get(pwa::handle_service_worker))
+        .route("/notices", get(notices::handle_third_party_notices))
+        .route(
+            "/third-party-notices.html",
+            get(notices::handle_third_party_notices),
+        )
         .route("/ws", get(ws::handle_ws))
         .route("/ws/pty/{pty_id}", get(ws::handle_pty_ws))
         .fallback(pwa::handle_spa_or_static)

@@ -17,6 +17,7 @@ const PATHS = {
   menu: "M4 7h16M4 12h16M4 17h16",
   remote: "M8 3h8v18H8zM11 18h2",
   import: "M12 4v11M7 10l5 5 5-5M5 20h14",
+  info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 11v5M12 8h.01",
 } as const;
 
 export type IconName = keyof typeof PATHS;

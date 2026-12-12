@@ -1,11 +1,14 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
-import type { Plugin } from "vite";
+import type { Connect, Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 
 const brandTomlPath = fileURLToPath(new URL("../../branding/brand.toml", import.meta.url));
 const versionPath = fileURLToPath(new URL("../../VERSION", import.meta.url));
+const noticesPath = fileURLToPath(new URL("../../THIRD_PARTY_NOTICES.html", import.meta.url));
+const noticesFileName = "third-party-notices.html";
+const noticesRoutes = new Set([`/${noticesFileName}`, "/notices"]);
 const virtualId = "virtual:nexum-brand";
 const resolvedVirtualId = `\0${virtualId}`;
 
@@ -50,8 +53,51 @@ function nexumBrand(): Plugin {
   };
 }
 
+/** `THIRD_PARTY_NOTICES.html` を開発・プレビューサーバーで配信し、ビルド時に `dist/third-party-notices.html` として出力する。 */
+function nexumNotices(): Plugin {
+  const middleware: Connect.NextHandleFunction = (req, res, next) => {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return next();
+    }
+    let pathname: string;
+    try {
+      pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+    } catch {
+      return next();
+    }
+    if (!noticesRoutes.has(pathname)) {
+      return next();
+    }
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    );
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    res.end(readFileSync(noticesPath));
+  };
+
+  return {
+    name: "nexum-notices",
+    configureServer(server) {
+      server.middlewares.use(middleware);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(middleware);
+    },
+    generateBundle() {
+      this.emitFile({ type: "asset", fileName: noticesFileName, source: readFileSync(noticesPath, "utf8") });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), nexumBrand()],
+  plugins: [react(), nexumBrand(), nexumNotices()],
   test: {
     environment: "jsdom",
   },

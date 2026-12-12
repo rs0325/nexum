@@ -14,7 +14,8 @@
     "themeToDark": "ダークテーマに切り替え",
     "toggleSidebar": "サイドバーの表示を切り替え",
     "workspace": "アクティブなワークスペース",
-    "noWorkspace": "ワークスペースなし"
+    "noWorkspace": "ワークスペースなし",
+    "aboutAndNotices": "アプリ情報とライセンス"
   },
   "language": {
     "ja": "日本語",
@@ -782,5 +783,15 @@
     "forkSource": "引き継ぐセッション",
     "forkDriver": "引き継ぎ先ドライバー",
     "fork": "フォークを開始"
+  },
+  "about": {
+    "title": "{{app}} について",
+    "appInfo": "アプリ情報",
+    "name": "名前",
+    "version": "バージョン",
+    "license": "ソースコードのライセンス",
+    "repository": "リポジトリ",
+    "thirdPartyNotices": "サードパーティライセンス",
+    "openInNewTab": "新しいタブで開く"
   }
 }

@@ -28,6 +28,7 @@ const HarnessStudioView = lazy(() => import("./views/HarnessStudioView"));
 const RemoteAuthGate = lazy(() => import("./views/RemoteAuthGate"));
 const RemoteSettingsModal = lazy(() => import("./views/RemoteSettingsModal"));
 const SessionImportModal = lazy(() => import("./views/SessionImportModal"));
+const AboutNoticesModal = lazy(() => import("./components/AboutNoticesModal"));
 
 /** トップバー・サイドバー・モバイルナビから開く遅延ロードのモーダル。 */
 export type AppModal = "remote" | "import";
@@ -525,6 +526,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   const [sidebarOpen, setSidebarOpen] = useState(() => !isMobileViewport());
   const [pendingPairing, setPendingPairing] = useState(pairingToken);
   const [modal, setModal] = useState<AppModal | null>(null);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [attentionId, setAttentionId] = useState(initialAttentionId);
   const consumeAttention = useCallback(() => setAttentionId(null), []);
   const remoteGate =
@@ -646,6 +648,15 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
             <button
               type="button"
               className="icon-button"
+              aria-label={t("header.aboutAndNotices")}
+              title={t("header.aboutAndNotices")}
+              onClick={() => setAboutOpen(true)}
+            >
+              <Icon name="info" />
+            </button>
+            <button
+              type="button"
+              className="icon-button"
               aria-label={t(theme === "dark" ? "header.themeToLight" : "header.themeToDark")}
               title={t(theme === "dark" ? "header.themeToLight" : "header.themeToDark")}
               onClick={toggleTheme}
@@ -674,6 +685,11 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
           />
         ) : (
           <StatusPage connection={connection} snapshot={snapshot} />
+        )}
+        {aboutOpen && (
+          <Suspense fallback={null}>
+            <AboutNoticesModal onClose={() => setAboutOpen(false)} />
+          </Suspense>
         )}
       </div>
     </CoreProvider>
