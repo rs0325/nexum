@@ -1,81 +1,228 @@
 # Nexum
 
+[English](README.en.md) | **日本語**
+
+`v1.0` | **MIT License** | Windows / macOS / Linux
+
 軽量・高速起動を重視したマルチ AI エージェント統合管理アプリケーションです。
 常駐デーモン **`nexumd`**（Rust 単一バイナリ）、**Tauri v2** 薄型デスクトップシェル、およびデスクトップ / モバイル PWA 共通の **単一 React UI** で構成されます。
 
-## 主な特徴
+## アーキテクチャ概要
 
-- **外部エージェント統合 & 内蔵カスタム可能ハーネス**
-  - ACP（Agent Client Protocol）および CLI ブリッジで外部エージェント（`codex-acp` / `gemini` / `opencode` / `agy` / Claude Code 等）を統一インターフェースで管理
-  - Rust 内蔵のカスタム可能ハーネス（`nexum-harness`）により、プロンプト合成・コンテキスト圧縮・ツール/MCP 選択・承認ポリシー & 予算制限・6 箇所のライフサイクルフック・モデルルーティング・軽量ステージ DAG ワークフローを宣言的 TOML と GUI で設定可能
-- **OS ユーザー単位の SSH/SFTP 排他貸出 & クラウド連携**
-  - `russh` / `russh-sftp` による非同期 SSH/SFTP と、`host + os_user [+ scope]` 単位の排他 Lease 制御（フェンシングトークン、待機キュー、切断猶予、強制回収、監査ログ）
-  - 標準 SSH / Tailscale / `ProxyJump` / `ProxyCommand` に加え、GCP IAP（`gcloud`）、AWS SSM（`aws` + `session-manager-plugin`）、Colab Enterprise / 自前 VM・ローカル Jupyter に対応
-- **2 層 DB 対応**
-  - Nexum 永続化・共有 DB: 既定は組込 **SQLite (WAL + FTS5)**、複数 PC・チーム共有時は **PostgreSQL** に切替可能
-  - ワークスペース対象 DB 管理: SSH リースと連動した DB Inspector パネルおよび承認ゲート付き内蔵 MCP ツール（`sqlparser` による読取/更新判定）
-- **Attention Inbox & 3 ビュー即時切替**
-  - 承認要求・質問・リース競合・秘密情報入力・ステージ/予算ゲートを **Attention Inbox** で一元管理し、後続ブロック数と経過時間で優先度ソート
-  - **Workspace Dock**（分割タブ UI）・**Visual Workflow Canvas**（DAG・リース状態の可視化）・**Triage Inbox**（ワンキー回答）を単一状態ストアから即時切替
-- **App Store 不要のスマホ遠隔 PWA & VAPID Web Push**
-  - Tailscale（`tailscale serve` HTTPS）等の上で動作するレスポンシブ PWA、60 秒ワンタイム QR ペアリング + WebAuthn Passkey 認証、自己完結型 ECDSA P-256 **VAPID Web Push** 通知
-- **他ツールからのセッション移植**
-  - Codex / Gemini CLI / OpenCode / Claude Code / T3 Code の会話ログを正規化インポートして閲覧・全文検索・別エージェントでのフォーク継続が可能（非公開 DB の書き換えなし）
-- **フォーク拡張性**
-  - ブランド定義・宣言的プリセット・バックエンド登録点・UI 拡張点の 4 境界にカスタマイズ箇所を隔離し、上流追従時のコンフリクトを最小化
-- **多言語対応（i18n）**
-  - 日本語（`ja`）および英語（`en`）を初期同梱
+エージェント実行・SSH/SFTP・排他 Lease・永続化 DB を GUI プロセスから分離し、表示クライアント（Tauri v2 デスクトップシェル / スマホ PWA）は単一の常駐デーモン `nexumd` へ接続します。
 
-## ロードマップ概要
+```mermaid
+flowchart LR
+  subgraph Clients["クライアント層 (apps/web: Vite + React)"]
+    Desktop["Tauri v2 Shell (nexum-desktop)\nOS WebView + システムトレイ"]
+    Mobile["モバイル / 遠隔 PC (PWA)\nTailscale HTTPS 推奨"]
+  end
 
-SimVer（`MAJOR.MINOR`）で段階的に開発を進めます。
+  subgraph Daemon["nexumd (Rust 常駐デーモン)"]
+    RPC["HTTP / JSON-RPC / WebSocket\n(seq_id 同期 / Binary PTY)"]
+    Auth["二層認証 & Web Push\n(Loopback / QR + Passkey / VAPID)"]
+    Core["Orchestrator / Attention Inbox\n(nexum-core)"]
+    Lease["Lease Engine\n(nexum-lease)"]
+    Drivers["AgentDriver 統合層\n(nexum-drivers / nexum-harness)"]
+    Storage["永続化 DB\n(nexum-storage: SQLite / PostgreSQL)"]
+  end
 
-| バージョン | マイルストーン | 概要 |
+  Desktop <-->|"127.0.0.1 Token + WS"| RPC
+  Mobile <-->|"HTTPS + __Host- Cookie + WS"| RPC
+  RPC --> Auth --> Core
+  Core <--> Lease
+  Core <--> Drivers
+  Core <--> Storage
+  Lease <--> Storage
+  Drivers --> Remote["SSH / SFTP / クラウドトンネル\n(nexum-remote / nexum-db-inspector)"]
+```
+
+### ワークスペース構成（12 クレート + 共有型 + 単一 Web UI）
+
+| パス | 役割 |
+| :--- | :--- |
+| `crates/nexum-contracts` | 共有 RPC / イベント / Lease / Harness / PWA 契約型（TS 型自動生成の単一正本） |
+| `crates/nexum-core` | セッション管理、Attention Inbox、設定・ブランドローダ、`AgentDriver` / `SessionImporter` トレイト |
+| `crates/nexum-storage` | `sqlx` 永続化層（SQLite WAL + FTS5 既定 / PostgreSQL 共有台帳モード）、マイグレーション `0001`〜`0005`・PG `0001` |
+| `crates/nexum-drivers` | 外部エージェント接続（ACP 4 種 + Claude Code CLI + Mock）、`portable-pty` 端末管理、Git worktree 管理 |
+| `crates/nexum-harness` | 7 軸カスタマイズ対応の内蔵ハーネス（`genai` SSE、`rmcp` MCP、6 フック、ステージ DAG 実行） |
+| `crates/nexum-lease` | `host + os_user + scope` 排他 Lease エンジン、`lease_epoch` フェンシング、待機キュー、秘密マスク監査ログ |
+| `crates/nexum-remote` | `russh` / `russh-sftp` 通信、ポートフォワード、`ProxyJump` / `ProxyCommand` / GCP IAP / AWS SSM 接続 |
+| `crates/nexum-db-inspector` | 対象ワークスペース DB 接続（SQLite / PostgreSQL / MySQL）、`sqlparser` Fail-Closed 分類・承認ゲート付き内蔵 DB MCP |
+| `crates/nexum-importer` | 既存ツールの読み取り専用セッションインポート（Codex / Gemini CLI / OpenCode / Claude Code / T3 Code） |
+| `crates/nexum-extensions` | **フォーク境界 #3**: 追加 `AgentDriver` / `CloudConnector` / `SessionImporter` の登録点（`registry.rs`） |
+| `crates/nexumd` | 常駐デーモン（HTTP / JSON-RPC / WS / PWA 配信 / QR + Passkey 認証 / 自己完結 VAPID Web Push） |
+| `crates/nexum-desktop` | Tauri v2 薄型デスクトップシェル（2 段階トレイ常駐・単一インスタンス・デーモン自動起動） |
+| `packages/rpc-types` | `nexum-contracts` から自動生成された TypeScript 型パッケージ（手編集禁止） |
+| `apps/web` | デスクトップ / モバイル PWA 共通の単一 React + Vite UI（**フォーク境界 #4**: `src/extensions/`） |
+
+詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
+
+## 主要機能（v1.0）
+
+1. **外部エージェント統合 & PTY / Worktree 管理**
+   - 統一 `AgentDriver` 契約で外部エージェント（`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`）を接続（[presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)）。
+   - `portable-pty` + `@xterm/xterm` によるローカル端末、および Git worktree による並列作業ブランチ分離に対応。
+2. **7 軸カスタマイズ内蔵ハーネス（`nexum-harness`）**
+   - Rust プロセス内完結の内蔵ハーネス（`genai` SSE + `rmcp` MCP クライアント）。
+   - 7 軸: `[prompt]` プロンプト合成 & Prompt Inspector / `[context]` 圧縮 & 退避 / `[tools]` ネイティブツール & MCP 選択 / `[policy]` 承認ルール & 予算サーキットブレーカー / `[hooks]` 6 箇所の `stdio JSON` フック / `[models]` 役割別ルーティング / `[workflow]` ステージ DAG 実行。
+3. **リモート SSH/SFTP・クラウド接続 & 排他 Lease エンジン**
+   - `russh` / `russh-sftp` による非同期 SSH/SFTP、標準 SSH・Tailscale・`ProxyJump` / `ProxyCommand`、GCP IAP（`gcloud`）、AWS SSM（`aws` + `session-manager-plugin`）、Colab Enterprise プリセットに対応。
+   - `host + os_user + scope` 単位の排他 Lease 制御（`lease_epoch` フェンシング、待機キュー、切断猶予、強制回収、監査ログ）。SQLite 単体利用に加え、複数 PC 共有時は PostgreSQL 共有台帳モードへ切替可能。
+4. **ワークスペース DB Inspector & 承認ゲート付き内蔵 DB MCP**
+   - ワークスペース対象 DB（PostgreSQL / MySQL / SQLite）の閲覧パネルと、`nexum_db_schema` / `nexum_db_query` MCP ツールを提供。
+   - `sqlparser` による Fail-Closed 静的分類で更新・DDL・複文クエリを検出し、SHA-256 承認ゲート経由で Attention Inbox へ起票。
+5. **Attention Inbox & 3 ビュー即時切替**
+   - 承認要求・質問・リース競合・秘密情報入力・ステージ/予算ゲートを **Attention Inbox** で一元管理し、後続ブロック数と経過時間で優先度ソート。
+   - **Workspace Dock**（`dockview-react` 分割タブ）、**Workflow Canvas**（`@xyflow/react` DAG・リース状態可視化）、**Triage Inbox**（ワンキー回答）を単一正規化ストアから即時切替。
+6. **スマホ遠隔 PWA & 自己完結 Web Push**
+   - **Tailscale HTTPS（`tailscale serve`）推奨**のレスポンシブ PWA（`/manifest.webmanifest`, `/sw.js`）。
+   - 60 秒単回 QR ペアリング、純 Rust WebAuthn Passkey、`__Host-` HttpOnly Cookie セッション、端末即時失効（WS `4401` 切断）。
+   - 自己完結 ECDSA P-256 **VAPID Web Push**（RFC 8291/8292、`410 Gone` 自動掃除）および補助 Webhook（Discord / Slack / ntfy）を搭載。
+7. **既存ツールの読み取り専用セッション移植**
+   - Codex / Gemini CLI / OpenCode / Claude Code / T3 Code の会話ログを非破壊で読み取り専用インポートし、閲覧・全文検索・別エージェントへのフォーク継続が可能。
+
+## 認証の二層分離ポリシー
+
+- **内蔵ハーネス（`AuthLayer::ApiKeyOrIam`）**: OS キーリングに保持した API キーまたはクラウド IAM に直結します。
+- **定額プラン CLI（`AuthLayer::PlanCli`）**: 公式 CLI 経由での認証に完全分離しています。
+- **無断フォールバック禁止**: 定額プラン認証が失敗した際に、従量課金 API へ無断フォールバックする実装を行いません。
+
+## インストール（3 OS 対応）
+
+### 1. デスクトップ版・ヘッドレス版の配布物
+
+GitHub Releases から各 OS 向けの配布アーカイブを取得できます。
+
+| OS | デスクトップ版（Tauri v2 + `nexumd`） | ヘッドレス常駐デーモン |
 | :--- | :--- | :--- |
-| `0.1` | M0 | リポジトリ骨格、最小 `nexumd` + Tauri v2 + React、起動速度・メモリ実測 |
-| `0.2` | M1 | SQLite WAL + WS `seq_id` 同期、外部エージェント接続、PTY & Git worktree、Dock UI & i18n |
-| `0.3` | M2 | Attention Inbox、Visual Workflow Canvas、Triage Inbox、3 ビュー即時切替 |
-| `0.4` | M3 | 内蔵カスタム可能ハーネス（7 軸カスタマイズ）、GUI エディタ & Prompt Inspector |
-| `0.5` | M4 | SSH/SFTP・クラウド接続・OS ユーザー排他 Lease、PostgreSQL 共有モード、DB Inspector & 承認 MCP |
-| `0.6` | M5 | モバイル遠隔 PWA、QR ペアリング & Passkey、VAPID Web Push、セッション移植 |
-| `1.0` | M6 | Windows / macOS / Linux 配布ビルド、サードパーティ通知同梱、フォーク拡張検証、正式公開 |
-| `1.1+` | Post-v1.0 | 汎用仮想画面確認システム（`nexum-display`）を非破壊追加予定 |
+| **Windows (x64)** | MSI / NSIS インストーラ | `nexumd.exe` 単体バイナリ |
+| **macOS (Apple Silicon / Intel)** | DMG / `.app` バンドル | `nexumd` 単体バイナリ |
+| **Linux (x64)** | AppImage / `.deb` | `nexumd` 単体バイナリ |
 
-詳細な設計は [docs/architecture.md](docs/architecture.md) を参照してください。
+配布パッケージには依存ライセンス全文を統合した `THIRD_PARTY_NOTICES.html` が同梱されます。
 
-## 開発前提環境
+### 2. ソースビルド
 
-- **Rust**（stable ツールチェーン）
-- **Node.js**（LTS）
-- **pnpm**
-- **各 OS の Tauri v2 前提パッケージ**（Windows: WebView2 / Build Tools、macOS: Xcode Command Line Tools、Linux: WebKitGTK・GTK 等）
+#### 前提ツール
 
-### 基本検証コマンド
+- **Rust**（stable toolchain、`rustfmt` / `clippy` 含む）
+- **Node.js**（24 以上推奨）
+- **pnpm**（`corepack enable` で有効化可能）
+- **OS 別システム依存**:
+  - **Windows**: Visual Studio Build Tools（MSVC）、WebView2 ランタイム
+  - **macOS**: Xcode Command Line Tools（`xcode-select --install`）
+  - **Linux (Debian / Ubuntu 系)**:
+    ```bash
+    sudo apt-get update
+    sudo apt-get install -y \
+      build-essential pkg-config libssl-dev \
+      libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+      librsvg2-dev libgtk-3-dev patchelf
+    ```
 
-※ 各スクリプト・クレート・フロントエンドパッケージは M0 で順次整備されます。
+#### ビルド手順
+
+```bash
+# Web フロントエンドビルド
+pnpm install --frozen-lockfile
+pnpm --dir apps/web build
+
+# 常駐デーモン + デスクトップシェル（Release ビルド）
+cargo build --release -p nexumd -p nexum-desktop
+```
+
+## クイックスタート
+
+### デスクトップ起動
+
+`nexum-desktop` を起動すると、同一ディレクトリ内の `nexumd` をバックグラウンドで自動起動し、2 段階トレイ常駐モードで動作します。ウィンドウ閉鎖後は Stage 1（非表示・即座復帰）となり、一定時間経過後またはトレイメニューから Stage 2（WebView 解放・`nexumd` のみ常駐）へ移行します。
+
+※ `v1.0` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
+
+### ヘッドレス起動（`nexumd`）
+
+```bash
+nexumd \
+  --host 127.0.0.1 \
+  --port 47820 \
+  --data-dir /path/to/nexum-data \
+  --web-dist-dir apps/web/dist
+```
+
+主な CLI オプション:
+
+| オプション | 説明 |
+| :--- | :--- |
+| `--host <addr>` | リッスンアドレス（既定: `127.0.0.1`） |
+| `--port <u16>` | リッスンポート（既定: `47820`） |
+| `--data-dir <path>` | SQLite DB・認証トークン・設定の保存先ディレクトリ |
+| `--web-dist-dir <path>` | PWA / Web UI 静的配信ディレクトリ（`apps/web/dist` 等） |
+| `--remote-origin <url>` | リモートアクセスで許可する HTTPS オリジン（カンマ区切りで複数指定可） |
+| `-h`, `--help` | ヘルプ表示 |
+
+主な HTTP エンドポイント:
+
+- `GET /health`: ヘルスチェック
+- `POST /api/rpc`: JSON-RPC 2.0 エンドポイント
+- `GET /ws`, `GET /ws/pty/{pty_id}`: イベントストリーム / PTY バイナリストリーム
+- `GET /manifest.webmanifest`, `GET /sw.js`: PWA マニフェスト / Service Worker
+- `GET /notices`, `GET /third-party-notices.html`: サードパーティライセンス通知表示（Web UI トップバーの About モーダルからも閲覧可能）
+
+### スマホ遠隔接続（Tailscale HTTPS 推奨）
+
+1. ホスト PC で `tailscale serve` を用い、ローカル `nexumd` へ HTTPS オリジンを公開します。
+2. `nexumd` に `--remote-origin https://<your-host>.<tailnet>.ts.net` と `--web-dist-dir apps/web/dist` を指定して起動します。
+3. デスクトップ UI の遠隔設定画面から 60 秒単回 QR コードを表示し、スマートフォンのカメラで開いて WebAuthn Passkey を登録します。
+4. iOS Safari / Android Chrome で「ホーム画面に追加」を実行すると、PWA として VAPID Web Push 通知を受信できます。
+
+## フォーク・独自ブランディング
+
+Nexum はコア層への変更を最小限に抑え、以下の **フォーク境界 4 箇所** だけで独自ブランド・プリセット・ドライバー・UI 拡張を追加できる構成です。
+
+1. `branding/`（`brand.toml`, `theme.css`）
+2. `presets/`（ハーネス・プロバイダ・外部エージェント・クラウド接続テンプレート）
+3. `crates/nexum-extensions/src/registry.rs`（追加 `AgentDriver` / `CloudConnector` / `SessionImporter`）
+4. `apps/web/src/extensions/`（追加 Dock パネル / カスタム Canvas ノード）
+
+具体的なカスタマイズ手順と上流追従フローは [docs/forking-guide.md](docs/forking-guide.md) を参照してください。
+
+## 開発・検証コマンド
 
 ```bash
 # SimVer 一致検証
 node scripts/check-simver.mjs
 
-# 共有契約型エクスポート & 差分チェック
+# 共有契約型エクスポート & 差分ゼロ検証
 cargo run -p nexum-contracts --bin export-types
 git diff --exit-code packages/rpc-types
 
-# Rust フォーマット / Lint / テスト / ライセンス検査
+# Rust フォーマット / Lint / テスト / ライセンス監査
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo build -p nexumd
 cargo test --workspace
 cargo deny check licenses
 
-# Web 型チェック / テスト / ビルド
+# サードパーティ通知 HTML 生成 / 一致検証
+node scripts/generate-third-party-notices.mjs --check
+
+# Web 型チェック / テスト / ビルド / 初期バンドルサイズ検証
 pnpm --dir apps/web typecheck
 pnpm --dir apps/web test
 pnpm --dir apps/web build
+node apps/web/scripts/check-bundle-size.mjs
+
+# フォーク境界スモークテスト
+node scripts/test-fork-smoke.mjs
 ```
 
-## ライセンス方針
+起動性能ベンチマークのベースライン記録は [docs/benchmarks/m0-startup.md](docs/benchmarks/m0-startup.md) を参照してください。
 
-本リポジトリのソースコードは **MIT License**（[LICENSE](LICENSE)）の下で公開されています。
-バイナリ配布時には、`Apache-2.0` 等の依存サードパーティパッケージに関するライセンス全文および通知をまとめた `THIRD_PARTY_NOTICES.html` を同梱します。
+## ライセンスと関連ドキュメント
+
+- 本リポジトリ自身のソースコードは **100% 純 MIT License**（[LICENSE](LICENSE)）で公開されています。
+- 依存サードパーティのライセンス全文と通知は `THIRD_PARTY_NOTICES.html`、`nexumd` の `/notices`（`/third-party-notices.html`）、および Web UI トップバーの **About / サードパーティライセンス** モーダルから確認できます。
+- [CHANGELOG.md](CHANGELOG.md): `0.1`〜`1.0` のリリース履歴
+- [CONTRIBUTING.md](CONTRIBUTING.md): 開発環境・規約・検証手順
+- [docs/forking-guide.md](docs/forking-guide.md): フォーク境界 4 箇所の拡張ガイド
+- [docs/architecture.md](docs/architecture.md): アーキテクチャ設計正本

@@ -1,0 +1,125 @@
+# Changelog
+
+Nexum は **SimVer（`MAJOR.MINOR`）** でバージョンを管理しています。
+
+- 単一正本: [VERSION](VERSION)（例: `1.0`、先頭 `v` なし）
+- 3 桁必須マニフェスト（`Cargo.toml` / ルート `package.json` / `apps/web/package.json` / `packages/rpc-types/package.json` / `crates/nexum-desktop/tauri.conf.json`）: `MAJOR.MINOR.0`（例: `1.0.0`）
+- 検証コマンド: `node scripts/check-simver.mjs`
+
+---
+
+## `1.0` — M6: 3OS 横断検証・ライセンス通知・フォーク検証・正式公開
+
+### バージョン / リリース基盤
+- `VERSION` を `1.0`、全マニフェストを `1.0.0` へ確定し、`scripts/check-simver.mjs` の `--expect-tag` 検査を強化
+- `.github/workflows/ci.yml` および `.github/workflows/release.yml` による 3OS（Windows / macOS / Linux）検証・配布パイプラインを整備
+- `scripts/package-release.mjs` による配布パッケージング基盤を追加
+
+### ライセンス通知 / 配布同梱
+- 純 Node.js による `scripts/generate-third-party-notices.mjs`（`--check` モード付き）で `THIRD_PARTY_NOTICES.html` を自動生成
+- `nexumd` の `GET /notices` / `GET /third-party-notices.html` 配信および Web UI トップバーの About / サードパーティライセンスモーダルを追加
+- `deny.toml` における Tauri v2 未改変推移依存 `MPL-2.0` 5 クレート例外を `THIRD_PARTY_NOTICES.html` へ明記
+
+### フォーク境界検証 / ドキュメント完備
+- `scripts/test-fork-smoke.mjs` およびコア層のブランド非結合ガードを整備
+- `README.md`、`README.en.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、`docs/forking-guide.md`、`docs/architecture.md` の 6 点を `v1.0` 正式版へ同期
+
+---
+
+## `0.6` — M5: スマホ遠隔 PWA・Passkey・VAPID Web Push・セッション移植
+
+### DB マイグレーション
+- SQLite マイグレーション `0005_remote_pwa_and_imports.sql` を追加
+
+### クレート / バックエンド
+- `crates/nexum-importer` を新設（Codex / Gemini CLI / OpenCode / Claude Code / T3 Code の 5 ソース読み取り専用アダプター）
+- 60 秒単回 QR ペアリング、純 Rust WebAuthn Passkey RP 検証、`__Host-` HttpOnly Cookie セッション、端末失効時の即時 WS `4401` 切断を `crates/nexumd/src/remote_auth.rs` / `pwa.rs` へ実装
+- 自己完結 ECDSA P-256 VAPID Web Push（RFC 8291/8292、`410 Gone` 自動削除）および補助 Webhook（Discord / Slack / ntfy）配信基盤を `crates/nexumd/src/web_push.rs` へ実装
+- SSRF 検証・M5 RPC（`rpc_m5.rs`）・PWA 配信（`/manifest.webmanifest`, `/sw.js`）を追加
+
+### UI / テスト基盤
+- モバイル最適化 PWA（Service Worker）、Cookie 認証モード、遅延ロード遠隔認証・設定・セッション移植 UI、日英 i18n を追加
+- 決定論的フィクスチャ検証、`webauthn_pairing_test`、`web_push_webhook_test`、`m5_e2e_remote_push_import` を整備
+
+---
+
+## `0.5` — M4: SSH/SFTP・クラウド接続・排他 Lease・PostgreSQL 共有・DB Inspector
+
+### DB マイグレーション
+- SQLite マイグレーション `0004_leases_and_remotes.sql` を追加
+- PostgreSQL 共有台帳マイグレーション `migrations_pg/0001_shared_leases_and_remotes.sql` を追加
+
+### クレート / バックエンド
+- `crates/nexum-lease` を新設（`host + os_user + scope` 排他制御、`lease_epoch` フェンシング、待機キュー、切断猶予、強制回収、秘密マスク監査ログ）
+- `crates/nexum-remote` を新設（`russh` / `russh-sftp`、ポートフォワード、`ProxyJump` / `ProxyCommand`、GCP IAP、AWS SSM、Colab Enterprise プリセット）
+- `crates/nexum-db-inspector` を新設（`sqlparser` Fail-Closed 静的分類、SHA-256 承認ゲート、内蔵 DB MCP ツール `nexum_db_schema` / `nexum_db_query`）
+- `crates/nexum-storage/src/postgres.rs` による PostgreSQL 共有台帳モード、`nexumd` の M4 RPC（`rpc_m4.rs`）・`nexum-harness`・`nexum-extensions` 統合を実装
+
+### UI / テスト基盤
+- 遅延ロード Lease Monitor / SFTP Explorer / DB Inspector および Workflow Canvas の `LeaseWait` 表示を追加
+- `lease_engine_test`、`remote_ssh_sftp_test`、`db_inspector_test`、`postgres_shared_test`、`m4_e2e_lease_remote_db` を整備
+
+---
+
+## `0.4` — M3: 内蔵カスタム可能ハーネス（7 軸カスタマイズ）& ワークフロー DAG
+
+### DB マイグレーション
+- SQLite マイグレーション `0003_harness_and_workflows.sql` を追加
+
+### クレート / バックエンド
+- `crates/nexum-harness` を新設（`genai` SSE 正規化、`rmcp` MCP クライアント、7 ネイティブツール、プロンプト合成、コンテキスト圧縮・退避、承認ポリシー & 予算サーキットブレーカー、6 箇所の `stdio JSON` ライフサイクルフック、ステージ DAG 実行）
+- `nexum-core` に `SecretStore`（OS キーリング連携）・プリセットローダを追加、`presets/harnesses/`・`presets/providers/` を整備
+- `nexumd` へ `NexumHarnessDriver`、14 RPC、`WorkflowCoordinator` を統合
+
+### UI / テスト基盤
+- `React.lazy` による 7 軸 GUI ハーネスエディタ、Prompt Inspector、プロバイダキー管理 UI を追加
+- `control_plane_test`、`llm_tools_mcp_test`、`harness_workflow_storage_test`、`m3_harness_workflow_e2e` を整備
+
+---
+
+## `0.3` — M2: Attention Inbox・3 ビュー即時切替・フォーク UI 拡張点
+
+### DB マイグレーション
+- SQLite マイグレーション `0002_attention_and_canvas.sql` を追加
+
+### クレート / バックエンド
+- `crates/nexum-contracts` / `LiveSession` 契約を拡張
+- `AcpDriver` 承認ブリッジ、`MockDriver` 待機制御、`diff_worktree` を実装
+- `nexumd` へ `AttentionInbox` 永続化・優先度ソート・新規 6 RPC を統合
+
+### UI / テスト基盤
+- Workspace Dock / Workflow Canvas（`@xyflow/react`）/ Triage Inbox の 3 ビュー即時切替 UI、DiffViewer を追加
+- **フォーク境界 #4** `apps/web/src/extensions/`（`registerDockPanelExtension` / `registerCanvasNodeExtension`）を整備
+- `attention_canvas_test`、`m2_attention_canvas_e2e` を整備
+
+---
+
+## `0.2` — M1: コア永続化・外部エージェント統合・PTY & Worktree・Dock UI
+
+### DB マイグレーション
+- SQLite マイグレーション `0001_init.sql` を追加（WAL + FTS5 + `seq_id` イベント永続化）
+
+### クレート / バックエンド
+- `crates/nexum-storage` に SQLite WAL・FTS5・`seq_id` 永続化層を実装
+- `crates/nexum-drivers` に `AcpDriver`、`ClaudeCliDriver`、`MockDriver`、`portable-pty` 端末管理、Git worktree ラッパーを実装
+- `nexumd` へ M1 全機能を統合し、WS `seq_id` 欠損ゼロ復帰を実現
+
+### UI / テスト基盤
+- Web 正規化 `seq_id` ストア、遅延ロード Workspace Dock（`dockview-react`）、`@xterm/xterm` PTY UI、日英 `i18next` を実装
+- `sqlite_storage_test`、`agent_drivers_test`、`pty_worktree_test`、`m1_e2e_resilience` を整備
+
+---
+
+## `0.1` — M0: リポジトリ骨格・最小 `nexumd` + Tauri v2・起動性能実測
+
+### 基盤構築
+- 純 MIT リポジトリ骨格（`LICENSE`, `deny.toml`, `VERSION`, `branding/`）および `AGENTS.md` 規約を確立
+- `crates/nexum-contracts` → `packages/rpc-types` 自動生成パイプライン、`scripts/check-simver.mjs`、`scripts/resolve-tauri-brand-config.mjs` を整備
+- 最小 `nexumd` + `nexum-desktop`（Tauri v2、2 段階トレイ常駐・コールド起動並列化）+ React 初期シェルを構築
+
+### ベンチマーク
+- `scripts/bench-startup.mjs` および `apps/web/scripts/check-bundle-size.mjs` による実測（[docs/benchmarks/m0-startup.md](docs/benchmarks/m0-startup.md)）:
+  - `nexumd` アイドル RSS 中央値 `10.89 MB`（基準 `< 30 MB`）
+  - デスクトップ コールド起動中央値 `788 ms`（基準 `< 800 ms`）
+  - トレイ Warm 再表示中央値 `7 ms`（基準 `< 200 ms`）
+  - Web 初期バンドル gzip 合計 `90.86 KB`（上限 `150 KB`）
