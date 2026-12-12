@@ -7,12 +7,13 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use nexum_contracts::{
-    DaemonEvent, DriverTurnInput, ErrorCode, ExecutionTarget, NormalizedAgentEvent,
-    SessionSendTurnResult, SessionStatus, TurnStopReason,
+    AttentionDecision, AttentionItem, AttentionKind, AttentionStatus, DaemonEvent, DriverTurnInput,
+    ErrorCode, ExecutionTarget, NormalizedAgentEvent, SessionSendTurnResult, SessionStatus,
+    TurnStopReason, WorkflowEdge, WorkflowEdgeKind,
 };
-use nexum_core::driver::{LiveSession, SessionStartSpec};
+use nexum_core::driver::{DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
-use nexum_storage::SqliteStorage;
+use nexum_storage::{SqliteStorage, StorageError};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
@@ -25,6 +26,8 @@ const CONSUMER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_ASSISTANT_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ASSISTANT_BUFFER_ENTRIES: usize = 64;
 const UNEXPECTED_TERMINATION_ERROR: &str = "agent session terminated unexpectedly";
+
+type KeyedLockMap = Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>;
 
 /// オーケストレータ操作の構造化エラー。
 #[derive(Debug, Clone)]
@@ -59,7 +62,8 @@ pub struct SessionOrchestrator {
     events: EventBus,
     drivers: DriverRegistry,
     active_sessions: Arc<Mutex<HashMap<String, Arc<ActiveSessionEntry>>>>,
-    session_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+    session_locks: KeyedLockMap,
+    attention_locks: KeyedLockMap,
     pending_forks: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -72,23 +76,17 @@ impl SessionOrchestrator {
             drivers,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
+            attention_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_forks: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
     async fn session_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
-        let mut map = self.session_locks.lock().await;
-        if let Some(weak) = map.get(session_id)
-            && let Some(lock) = weak.upgrade()
-        {
-            return lock;
-        }
-        if map.len() > 256 {
-            map.retain(|_, v| v.strong_count() > 0);
-        }
-        let lock = Arc::new(Mutex::new(()));
-        map.insert(session_id.to_owned(), Arc::downgrade(&lock));
-        lock
+        acquire_weak_lock(&self.session_locks, session_id).await
+    }
+
+    async fn attention_session_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        acquire_weak_lock(&self.attention_locks, session_id).await
     }
 
     /// 現在のイベント最高水位を返す。
@@ -329,6 +327,8 @@ impl SessionOrchestrator {
         live.cancel_turn()
             .await
             .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+        self.expire_session_attentions(session_id, "turn cancelled")
+            .await;
         Ok(true)
     }
 
@@ -349,19 +349,286 @@ impl SessionOrchestrator {
             ));
         }
 
-        let removed = {
-            let mut guard = self.active_sessions.lock().await;
-            guard.remove(session_id)
+        let existing = {
+            let guard = self.active_sessions.lock().await;
+            guard.get(session_id).cloned()
         };
 
-        if let Some(entry) = removed {
+        if let Some(entry) = existing {
+            entry.stopping.store(true, Ordering::SeqCst);
+            // stopping 標示直後・shutdown_entry 前に先行して Pending を Expired 化し、
+            // 停止進行中の attention.resolve がドライバ未配送の虚偽 Resolved を返す競合を防ぐ。
+            self.expire_session_attentions(session_id, "session stopped")
+                .await;
+            self.remove_entry_if_same(session_id, &entry).await;
             shutdown_entry(&entry).await;
         }
+
+        // shutdown_entry 中にコンシューマが追加した残存分も確実に回収する。
+        self.expire_session_attentions(session_id, "session stopped")
+            .await;
 
         self.update_and_emit_status(session_id, SessionStatus::Stopped, None)
             .await?;
 
         Ok(true)
+    }
+
+    /// 親子セッションのワークフローエッジを登録し、上流の未解決注意項目の下流ブロック数を再計算・配信する。
+    pub async fn record_parent_child_edge(
+        &self,
+        workspace_id: &str,
+        parent_session_id: &str,
+        child_session_id: &str,
+    ) -> Result<(), OrchestratorError> {
+        if parent_session_id == child_session_id {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "parent_session_id cannot equal child_session_id",
+            ));
+        }
+
+        let edge = WorkflowEdge {
+            edge_id: new_id("edge"),
+            workspace_id: workspace_id.to_owned(),
+            source_node_id: parent_session_id.to_owned(),
+            target_node_id: child_session_id.to_owned(),
+            kind: WorkflowEdgeKind::ParentChild,
+            label: None,
+            created_at_ms: unix_time_ms(),
+        };
+
+        retry_sqlite_busy(|| {
+            let storage = self.storage.clone();
+            let edge = edge.clone();
+            async move {
+                storage
+                    .upsert_workflow_edge(&edge, Some(parent_session_id), Some(child_session_id))
+                    .await
+            }
+        })
+        .await
+        .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+        self.recompute_and_emit_blocked_counts(workspace_id).await
+    }
+
+    /// ワークスペース内の未解決注意項目の `blocked_downstream_count` を再計算し、変化分をイベント配信する。
+    pub async fn recompute_and_emit_blocked_counts(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(), OrchestratorError> {
+        recompute_and_emit_blocked_counts_inner(
+            &self.storage,
+            &self.events,
+            &self.attention_locks,
+            workspace_id,
+        )
+        .await
+    }
+
+    /// 指定セッションの未解決注意項目をすべて `Expired` 化し、各更新をイベント配信する。
+    pub async fn expire_session_attentions(&self, session_id: &str, reason: &str) {
+        expire_session_attentions_inner(
+            &self.storage,
+            &self.events,
+            &self.attention_locks,
+            session_id,
+            reason,
+        )
+        .await;
+    }
+
+    /// 待機中の注意項目を解決する（稼働中 `LiveSession` へのインメモリ直接配送を先行実行）。
+    ///
+    /// `SecretInput` / `SecretResponse` の平文は DB・イベント・ログへ一切保存しない。
+    pub async fn resolve_attention(
+        &self,
+        attention_id: &str,
+        decision: AttentionDecision,
+    ) -> Result<AttentionItem, OrchestratorError> {
+        let initial = self
+            .storage
+            .get_attention_item(attention_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("attention item not found: {attention_id}"),
+                )
+            })?;
+
+        let lock = self.attention_session_lock(&initial.session_id).await;
+        let _guard = lock.lock().await;
+
+        let item = self
+            .storage
+            .get_attention_item(attention_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("attention item not found: {attention_id}"),
+                )
+            })?;
+
+        if item.status != AttentionStatus::Pending {
+            return Err(OrchestratorError::new(
+                ErrorCode::Conflict,
+                format!("attention item is already resolved: {attention_id}"),
+            ));
+        }
+
+        validate_decision_for_item(&item, &decision)?;
+
+        let live = {
+            let entry = {
+                let guard = self.active_sessions.lock().await;
+                guard.get(&item.session_id).cloned()
+            };
+            match entry {
+                Some(entry) => entry.live.lock().await.clone(),
+                None => None,
+            }
+        };
+
+        if let Some(live) = live
+            && let Err(driver_err) = live.resolve_attention(attention_id, decision.clone()).await
+        {
+            return Err(map_attention_driver_error(&driver_err, item.kind));
+        }
+
+        let summary = decision.to_safe_resolution_summary(item.kind);
+        let resolved_at = unix_time_ms();
+        let updated = retry_sqlite_busy(|| {
+            let storage = self.storage.clone();
+            let summary = summary.clone();
+            async move {
+                storage
+                    .resolve_attention_item(
+                        attention_id,
+                        AttentionStatus::Resolved,
+                        Some(&summary),
+                        resolved_at,
+                    )
+                    .await
+            }
+        })
+        .await
+        .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+        let _ = self
+            .events
+            .publish_daemon_event(
+                Some(&updated.session_id),
+                DaemonEvent::AttentionUpdated {
+                    item: Box::new(updated.clone()),
+                },
+            )
+            .await;
+
+        Ok(updated)
+    }
+
+    /// 待機中の注意項目を却下（`Dismissed`）し、稼働中 `LiveSession` があれば待機を安全解除する。
+    pub async fn dismiss_attention(
+        &self,
+        attention_id: &str,
+        reason: Option<String>,
+    ) -> Result<AttentionItem, OrchestratorError> {
+        let initial = self
+            .storage
+            .get_attention_item(attention_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("attention item not found: {attention_id}"),
+                )
+            })?;
+
+        let lock = self.attention_session_lock(&initial.session_id).await;
+        let _guard = lock.lock().await;
+
+        let item = self
+            .storage
+            .get_attention_item(attention_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("attention item not found: {attention_id}"),
+                )
+            })?;
+
+        if item.status != AttentionStatus::Pending {
+            return Err(OrchestratorError::new(
+                ErrorCode::Conflict,
+                format!("attention item is already resolved: {attention_id}"),
+            ));
+        }
+
+        let live = {
+            let entry = {
+                let guard = self.active_sessions.lock().await;
+                guard.get(&item.session_id).cloned()
+            };
+            match entry {
+                Some(entry) => entry.live.lock().await.clone(),
+                None => None,
+            }
+        };
+
+        if let Some(live) = live {
+            let _ = live
+                .resolve_attention(
+                    attention_id,
+                    AttentionDecision::Deny {
+                        reason: reason.clone(),
+                    },
+                )
+                .await;
+        }
+
+        let summary = if item.kind == AttentionKind::SecretInput {
+            "denied".to_owned()
+        } else {
+            AttentionDecision::Deny { reason }.to_safe_resolution_summary(item.kind)
+        };
+
+        let resolved_at = unix_time_ms();
+        let updated = retry_sqlite_busy(|| {
+            let storage = self.storage.clone();
+            let summary = summary.clone();
+            async move {
+                storage
+                    .resolve_attention_item(
+                        attention_id,
+                        AttentionStatus::Dismissed,
+                        Some(&summary),
+                        resolved_at,
+                    )
+                    .await
+            }
+        })
+        .await
+        .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+        let _ = self
+            .events
+            .publish_daemon_event(
+                Some(&updated.session_id),
+                DaemonEvent::AttentionUpdated {
+                    item: Box::new(updated.clone()),
+                },
+            )
+            .await;
+
+        Ok(updated)
     }
 
     /// 指定 worktree パス配下を保持するアイドル状態の `LiveSession` をシャットダウン・回収する。
@@ -490,6 +757,7 @@ impl SessionOrchestrator {
 
         let (event_tx, event_rx) = mpsc::channel::<NormalizedAgentEvent>(EVENT_CHANNEL_CAPACITY);
         let consumer_handle = self.spawn_event_consumer(
+            session.workspace_id.clone(),
             session.session_id.clone(),
             event_rx,
             Arc::downgrade(&entry),
@@ -529,6 +797,7 @@ impl SessionOrchestrator {
 
     fn spawn_event_consumer(
         &self,
+        workspace_id: String,
         session_id: String,
         mut event_rx: mpsc::Receiver<NormalizedAgentEvent>,
         entry_weak: Weak<ActiveSessionEntry>,
@@ -538,6 +807,7 @@ impl SessionOrchestrator {
         let storage = self.storage.clone();
         let events = self.events.clone();
         let active_sessions = Arc::clone(&self.active_sessions);
+        let attention_locks = Arc::clone(&self.attention_locks);
 
         tokio::spawn(async move {
             let mut assistant_buffers: HashMap<String, String> = HashMap::new();
@@ -577,6 +847,117 @@ impl SessionOrchestrator {
                         }
                         let _ = events.publish_agent_event(&session_id, event).await;
                     }
+                    NormalizedAgentEvent::AttentionRequired {
+                        turn_id,
+                        attention_id,
+                        reason,
+                        kind,
+                        title,
+                        description,
+                        payload_json,
+                        options,
+                    } => {
+                        let turn_id_owned = turn_id.clone();
+                        let attention_id_owned = attention_id.clone();
+                        let reason_owned = reason.clone();
+                        let kind_val = kind.unwrap_or(AttentionKind::ToolApproval);
+                        let title_owned = title.clone().unwrap_or(reason_owned);
+                        let description_owned = description.clone();
+                        let payload_json_owned = payload_json.clone();
+                        let options_owned = options.clone();
+
+                        let _ = events.publish_agent_event(&session_id, event).await;
+
+                        {
+                            let lock = acquire_weak_lock(&attention_locks, &session_id).await;
+                            let _guard = lock.lock().await;
+
+                            let blocked_downstream_count = storage
+                                .count_downstream_dependents(&workspace_id, &session_id)
+                                .await
+                                .unwrap_or(0);
+
+                            let item = AttentionItem {
+                                attention_id: attention_id_owned,
+                                workspace_id: workspace_id.clone(),
+                                session_id: session_id.clone(),
+                                turn_id: Some(turn_id_owned),
+                                kind: kind_val,
+                                status: AttentionStatus::Pending,
+                                title: title_owned,
+                                description: description_owned,
+                                payload_json: payload_json_owned,
+                                options: options_owned,
+                                blocked_downstream_count,
+                                resolution_summary: None,
+                                created_at_ms: unix_time_ms(),
+                                resolved_at_ms: None,
+                            };
+
+                            if let Ok(created) = retry_sqlite_busy(|| {
+                                let storage = storage.clone();
+                                let item = item.clone();
+                                async move { storage.create_attention_item(&item).await }
+                            })
+                            .await
+                            {
+                                let _ = events
+                                    .publish_daemon_event(
+                                        Some(&session_id),
+                                        DaemonEvent::AttentionCreated {
+                                            item: Box::new(created),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    NormalizedAgentEvent::SubagentLinked {
+                        child_session_id,
+                        role,
+                    } => {
+                        let child_id = child_session_id.clone();
+                        let label = role.clone();
+
+                        let _ = events.publish_agent_event(&session_id, event).await;
+
+                        if child_id != session_id
+                            && let Ok(Some(child_session)) = storage.get_session(&child_id).await
+                            && child_session.workspace_id == workspace_id
+                        {
+                            let edge = WorkflowEdge {
+                                edge_id: new_id("edge"),
+                                workspace_id: workspace_id.clone(),
+                                source_node_id: session_id.clone(),
+                                target_node_id: child_id.clone(),
+                                kind: WorkflowEdgeKind::ParentChild,
+                                label,
+                                created_at_ms: unix_time_ms(),
+                            };
+                            if retry_sqlite_busy(|| {
+                                let storage = storage.clone();
+                                let edge = edge.clone();
+                                let src = session_id.clone();
+                                let dst = child_id.clone();
+                                async move {
+                                    storage
+                                        .upsert_workflow_edge(&edge, Some(&src), Some(&dst))
+                                        .await
+                                }
+                            })
+                            .await
+                            .is_ok()
+                            {
+                                let _ = recompute_and_emit_blocked_counts_inner(
+                                    &storage,
+                                    &events,
+                                    &attention_locks,
+                                    &workspace_id,
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     NormalizedAgentEvent::SessionError { code, message } => {
                         last_error_msg = Some(format!("{code}: {message}"));
                         let _ = events.publish_agent_event(&session_id, event).await;
@@ -608,6 +989,20 @@ impl SessionOrchestrator {
                                 )
                                 .await;
                         }
+
+                        let expire_reason = match stop {
+                            TurnStopReason::Cancelled => "turn cancelled",
+                            TurnStopReason::Error => "turn failed",
+                            TurnStopReason::Completed => "turn finished",
+                        };
+                        expire_session_attentions_inner(
+                            &storage,
+                            &events,
+                            &attention_locks,
+                            &session_id,
+                            expire_reason,
+                        )
+                        .await;
 
                         turn_in_progress.store(false, Ordering::Release);
 
@@ -659,6 +1054,15 @@ impl SessionOrchestrator {
 
             // 異常終了（stop_session 経由でないチャネルクローズ）時のクリーンアップと状態復旧。
             if !stopping.load(Ordering::Acquire) {
+                expire_session_attentions_inner(
+                    &storage,
+                    &events,
+                    &attention_locks,
+                    &session_id,
+                    UNEXPECTED_TERMINATION_ERROR,
+                )
+                .await;
+
                 if let Some(self_entry) = entry_weak.upgrade() {
                     let mut guard = active_sessions.lock().await;
                     if guard
@@ -743,6 +1147,208 @@ impl SessionOrchestrator {
         }
         Ok(())
     }
+}
+
+async fn acquire_weak_lock(locks: &KeyedLockMap, key: &str) -> Arc<Mutex<()>> {
+    let mut map = locks.lock().await;
+    if let Some(weak) = map.get(key)
+        && let Some(lock) = weak.upgrade()
+    {
+        return lock;
+    }
+    if map.len() > 256 {
+        map.retain(|_, v| v.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+async fn retry_sqlite_busy<T, F, Fut>(mut op: F) -> Result<T, StorageError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, StorageError>>,
+{
+    const MAX_ATTEMPTS: usize = 20;
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(StorageError::Database(msg))
+                if attempt + 1 < MAX_ATTEMPTS
+                    && (msg.contains("database is locked")
+                        || msg.contains("database table is locked")) =>
+            {
+                attempt += 1;
+                let delay_ms = 5u64.saturating_mul((attempt as u64).min(5));
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn recompute_and_emit_blocked_counts_inner(
+    storage: &SqliteStorage,
+    events: &EventBus,
+    attention_locks: &KeyedLockMap,
+    workspace_id: &str,
+) -> Result<(), OrchestratorError> {
+    let changed = retry_sqlite_busy(|| {
+        let storage = storage.clone();
+        async move { storage.recompute_pending_blocked_counts(workspace_id).await }
+    })
+    .await
+    .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+    for item in changed {
+        let lock = acquire_weak_lock(attention_locks, &item.session_id).await;
+        let _guard = lock.lock().await;
+        if let Ok(Some(latest)) = storage.get_attention_item(&item.attention_id).await
+            && latest.status == AttentionStatus::Pending
+        {
+            let sid = latest.session_id.clone();
+            let _ = events
+                .publish_daemon_event(
+                    Some(&sid),
+                    DaemonEvent::AttentionUpdated {
+                        item: Box::new(latest),
+                    },
+                )
+                .await;
+        }
+    }
+    Ok(())
+}
+
+async fn expire_session_attentions_inner(
+    storage: &SqliteStorage,
+    events: &EventBus,
+    attention_locks: &KeyedLockMap,
+    session_id: &str,
+    reason: &str,
+) {
+    let lock = acquire_weak_lock(attention_locks, session_id).await;
+    let _guard = lock.lock().await;
+    let now = unix_time_ms();
+    if let Ok(expired) = retry_sqlite_busy(|| {
+        let storage = storage.clone();
+        async move {
+            storage
+                .expire_pending_attentions_for_session(session_id, now, reason)
+                .await
+        }
+    })
+    .await
+    {
+        for item in expired {
+            let _ = events
+                .publish_daemon_event(
+                    Some(session_id),
+                    DaemonEvent::AttentionUpdated {
+                        item: Box::new(item),
+                    },
+                )
+                .await;
+        }
+    }
+}
+
+fn validate_decision_for_item(
+    item: &AttentionItem,
+    decision: &AttentionDecision,
+) -> Result<(), OrchestratorError> {
+    match item.kind {
+        AttentionKind::ToolApproval => match decision {
+            AttentionDecision::Approve
+            | AttentionDecision::ApproveAlways
+            | AttentionDecision::Deny { .. } => Ok(()),
+            AttentionDecision::SelectOption { option_id } => {
+                if !item.options.is_empty()
+                    && !item.options.iter().any(|opt| opt.option_id == *option_id)
+                {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidParams,
+                        format!("unknown option_id '{option_id}' for tool_approval"),
+                    ));
+                }
+                Ok(())
+            }
+            AttentionDecision::TextResponse { .. } | AttentionDecision::SecretResponse { .. } => {
+                Err(OrchestratorError::new(
+                    ErrorCode::InvalidParams,
+                    "text/secret response is incompatible with tool_approval",
+                ))
+            }
+        },
+        AttentionKind::ClarificationQuestion => match decision {
+            AttentionDecision::TextResponse { .. } | AttentionDecision::Deny { .. } => Ok(()),
+            AttentionDecision::SelectOption { option_id } => {
+                if !item.options.is_empty()
+                    && !item.options.iter().any(|opt| opt.option_id == *option_id)
+                {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidParams,
+                        format!("unknown option_id '{option_id}' for clarification_question"),
+                    ));
+                }
+                Ok(())
+            }
+            AttentionDecision::Approve
+            | AttentionDecision::ApproveAlways
+            | AttentionDecision::SecretResponse { .. } => Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "decision kind is incompatible with clarification_question",
+            )),
+        },
+        AttentionKind::SecretInput => match decision {
+            AttentionDecision::SecretResponse { .. } | AttentionDecision::Deny { .. } => Ok(()),
+            _ => Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "only secret_response or deny is accepted for secret_input",
+            )),
+        },
+        AttentionKind::LeaseConflict | AttentionKind::StageOrBudgetGate => match decision {
+            AttentionDecision::SecretResponse { .. } => Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "secret_response is incompatible with this attention kind",
+            )),
+            _ => Ok(()),
+        },
+    }
+}
+
+fn map_attention_driver_error(err: &DriverError, kind: AttentionKind) -> OrchestratorError {
+    let code = match err {
+        DriverError::InvalidState(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("no pending")
+                || lower.contains("no longer waiting")
+                || lower.contains("not pending")
+            {
+                ErrorCode::Conflict
+            } else if lower.contains("incompatible")
+                || lower.contains("unknown")
+                || lower.contains("only ")
+                || lower.contains("unsupported")
+                || lower.contains("not supported")
+                || lower.contains("no allow option")
+            {
+                ErrorCode::InvalidParams
+            } else {
+                ErrorCode::Conflict
+            }
+        }
+        other => other.error_code(),
+    };
+
+    let message = if kind == AttentionKind::SecretInput {
+        "failed to deliver secret input decision to driver".to_owned()
+    } else {
+        err.to_string()
+    };
+
+    OrchestratorError::new(code, message)
 }
 
 async fn shutdown_entry(entry: &ActiveSessionEntry) {

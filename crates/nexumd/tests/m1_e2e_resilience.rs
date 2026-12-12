@@ -1139,25 +1139,19 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // 再起動前の最高水位を WS Connected で確認
-    let ws_url1 = format!("ws://{}/ws?token={}", daemon1.addr, daemon1.token);
-    let (mut ws1, _) = connect_async(&ws_url1).await.expect("connect ws1");
-    let conn1 = next_ws_envelope(&mut ws1).await;
-    let max_seq_before_restart = match conn1.event {
-        DaemonEvent::Connected { current_seq_id, .. } => current_seq_id,
-        other => panic!("expected Connected, got: {other:?}"),
-    };
-    assert!(max_seq_before_restart > 0);
-    let _ = ws1.close(None).await;
-
     daemon1.request_shutdown();
     daemon1.wait().await.expect("daemon1 shutdown");
 
-    // 異常終了を模擬: DB 上のセッション状態を強制的に running に書き換える
-    {
+    // 異常終了を模擬: daemon1 完全終了後の確定 seq_id を取得し、DB 上のセッション状態を強制的に running に書き換える
+    let max_seq_before_restart = {
         let storage = SqliteStorage::open(data_dir.join("state.db"))
             .await
             .expect("open state.db");
+        let max_seq = storage
+            .current_max_seq_id()
+            .await
+            .expect("current_max_seq_id");
+        assert!(max_seq > 0);
         let updated = storage
             .update_session_status(
                 &session.session_id,
@@ -1169,7 +1163,8 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
             .expect("force running status");
         assert!(updated);
         storage.close().await;
-    }
+        max_seq
+    };
 
     // 2 回目の起動（同一 data_dir）: 起動時リカバリ & seq_id 単調継続を検証
     let mock2: Arc<dyn AgentDriver> = Arc::new(MockDriver::with_config(MockDriverConfig {

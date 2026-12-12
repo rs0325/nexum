@@ -254,12 +254,22 @@ pub async fn start_daemon_with_drivers(
         .await
         .map_err(|err| io::Error::other(format!("failed to open state.db: {err}")))?;
 
+    let recovery_ts = unix_time_ms();
     if let Err(err) = storage
-        .recover_running_sessions_on_startup(unix_time_ms())
+        .recover_running_sessions_on_startup(recovery_ts)
         .await
     {
         storage.close().await;
         return Err(io::Error::other(format!("startup recovery failed: {err}")));
+    }
+    if let Err(err) = storage
+        .recover_pending_attentions_on_startup(recovery_ts)
+        .await
+    {
+        storage.close().await;
+        return Err(io::Error::other(format!(
+            "startup attention recovery failed: {err}"
+        )));
     }
 
     let max_seq_id = match storage.current_max_seq_id().await {
