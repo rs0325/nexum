@@ -7,6 +7,18 @@ type Listener = (event: Record<string, unknown>) => void;
 /** `public/sw.js` を偽の Service Worker グローバルで評価し、登録されたリスナーを返す。 */
 function loadWorker(windows: { url: string; postMessage: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn> }[] = []) {
   const listeners: Record<string, Listener> = {};
+  const cachePut = vi.fn(async () => {});
+  const caches = {
+    open: vi.fn(async () => ({ put: cachePut })),
+    match: vi.fn(async () => undefined),
+    keys: vi.fn(async () => []),
+    delete: vi.fn(async () => true),
+  };
+  const fetchMock = vi.fn(async () => ({
+    status: 200,
+    type: "basic",
+    clone: () => ({ status: 200, type: "basic" }),
+  }));
   const self = {
     location: { origin: "https://host.example.ts.net" },
     addEventListener: (type: string, listener: Listener) => (listeners[type] = listener),
@@ -14,8 +26,8 @@ function loadWorker(windows: { url: string; postMessage: ReturnType<typeof vi.fn
     registration: { showNotification: vi.fn(async () => {}) },
     clients: { claim: vi.fn(), matchAll: vi.fn(async () => windows), openWindow: vi.fn(async () => null) },
   };
-  new Function("self", "caches", "fetch", source)(self, {}, vi.fn());
-  return { listeners, self };
+  new Function("self", "caches", "fetch", source)(self, caches, fetchMock);
+  return { listeners, self, caches, cachePut, fetchMock };
 }
 
 async function dispatch(listener: Listener, event: Record<string, unknown>) {
@@ -35,11 +47,47 @@ describe("sw.js", () => {
     for (const path of ["/api", "/api/rpc", "/api/auth/status", "/ws", "/ws/pty/p1"]) {
       const respondWith = vi.fn();
       listeners.fetch({
-        request: { method: "GET", mode: "navigate", url: `https://host.example.ts.net${path}` },
+        request: { method: "GET", mode: "navigate", destination: "document", url: `https://host.example.ts.net${path}` },
         respondWith,
       });
       expect(respondWith).not.toHaveBeenCalled();
     }
+  });
+
+  it("/notices と /third-party-notices.html はキャッシュせず / シェルキャッシュを上書きしない", () => {
+    const { listeners, cachePut } = loadWorker();
+    for (const path of ["/notices", "/notices/details", "/third-party-notices.html"]) {
+      const respondWith = vi.fn();
+      listeners.fetch({
+        request: { method: "GET", mode: "navigate", destination: "document", url: `https://host.example.ts.net${path}` },
+        respondWith,
+      });
+      expect(respondWith).not.toHaveBeenCalled();
+    }
+    expect(cachePut).not.toHaveBeenCalled();
+  });
+
+  it("mode: navigate でも destination: iframe は / シェルキャッシュを上書きせず、document のみキャッシュする", async () => {
+    const { listeners, cachePut } = loadWorker();
+    const iframeRespond = vi.fn();
+    listeners.fetch({
+      request: { method: "GET", mode: "navigate", destination: "iframe", url: "https://host.example.ts.net/embed" },
+      respondWith: iframeRespond,
+    });
+    expect(iframeRespond).not.toHaveBeenCalled();
+    expect(cachePut).not.toHaveBeenCalled();
+
+    let docPromise: Promise<unknown> | undefined;
+    listeners.fetch({
+      request: { method: "GET", mode: "navigate", destination: "document", url: "https://host.example.ts.net/" },
+      respondWith: (p: Promise<unknown>) => {
+        docPromise = p;
+      },
+    });
+    expect(docPromise).toBeDefined();
+    await docPromise;
+    await Promise.resolve();
+    expect(cachePut).toHaveBeenCalledWith("/", expect.objectContaining({ status: 200 }));
   });
 
   it("push はペイロードから通知を表示し、読めないペイロードでも必ず通知する", async () => {

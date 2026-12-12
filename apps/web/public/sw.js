@@ -1,6 +1,6 @@
-// 外部依存ゼロ。/api と /ws は常にネットワーク直結。
+// 外部依存ゼロ。/api・/ws・通知はネットワーク直結。
 const SHELL_CACHE = "shell-v1";
-const NO_CACHE = /^\/(?:api(?:\/|$)|ws(?:\/|$))/;
+const NO_CACHE = /^\/(?:(?:api|ws|notices)(?:\/|$)|third-party-notices\.html$)/;
 const ORIGIN = self.location.origin;
 
 self.addEventListener("install", () => self.skipWaiting());
@@ -9,32 +9,32 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== SHELL_CACHE).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== SHELL_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });
 
-function cacheCopy(key, response) {
-  if (response.status === 200 && response.type !== "opaque") {
-    const copy = response.clone();
-    caches.open(SHELL_CACHE).then((cache) => cache.put(key, copy)).catch(() => {});
+function cacheCopy(key, res) {
+  if (res.status === 200 && res.type !== "opaque") {
+    const copy = res.clone();
+    caches.open(SHELL_CACHE).then((c) => c.put(key, copy)).catch(() => {});
   }
-  return response;
+  return res;
 }
 
-// 遷移はネットワーク優先、/assets/* はキャッシュ優先。
+// 文書遷移はネット優先、/assets/* はキャッシュ優先。
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== ORIGIN || NO_CACHE.test(url.pathname)) return;
-  if (request.mode === "navigate") {
+  if (request.mode === "navigate" && request.destination === "document") {
     event.respondWith(
       fetch(request)
-        .then((response) => cacheCopy("/", response))
-        .catch(() => caches.match("/").then((hit) => hit || Response.error())),
+        .then((r) => cacheCopy("/", r))
+        .catch(() => caches.match("/").then((h) => h || Response.error())),
     );
   } else if (url.pathname.startsWith("/assets/")) {
-    event.respondWith(caches.match(request).then((hit) => hit || fetch(request).then((response) => cacheCopy(request, response))));
+    event.respondWith(caches.match(request).then((h) => h || fetch(request).then((r) => cacheCopy(request, r))));
   }
 });
 

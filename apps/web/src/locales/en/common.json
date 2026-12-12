@@ -14,7 +14,8 @@
     "themeToDark": "Switch to dark theme",
     "toggleSidebar": "Toggle sidebar",
     "workspace": "Active workspace",
-    "noWorkspace": "No workspace"
+    "noWorkspace": "No workspace",
+    "aboutAndNotices": "About and licenses"
   },
   "language": {
     "ja": "日本語",
@@ -782,5 +783,15 @@
     "forkSource": "Session to continue",
     "forkDriver": "Target driver",
     "fork": "Start fork"
+  },
+  "about": {
+    "title": "About {{app}}",
+    "appInfo": "Application",
+    "name": "Name",
+    "version": "Version",
+    "license": "Source code license",
+    "repository": "Repository",
+    "thirdPartyNotices": "Third-party licenses",
+    "openInNewTab": "Open in new tab"
   }
 }

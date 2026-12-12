@@ -1,0 +1,59 @@
+/* アプリ情報・サードパーティライセンス（遅延ロード） */
+
+.about-fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--nx-space-1) var(--nx-space-4);
+  margin: 0;
+}
+
+.about-fields dt {
+  color: var(--nx-text-muted);
+}
+
+.about-fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.about-notices a {
+  color: var(--nx-accent);
+}
+
+.about-notices a:hover {
+  color: var(--nx-accent-hover);
+}
+
+.about-notices-frame {
+  width: 100%;
+  height: min(50vh, 420px);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface);
+}
+
+.about-notices-open {
+  align-self: flex-start;
+  font-size: 12px;
+}
+
+@media (max-width: 767px) {
+  .about-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+
+  .about-fields dd + dt {
+    margin-top: var(--nx-space-2);
+  }
+
+  .about-notices-frame {
+    height: 60vh;
+  }
+
+  .about-notices-open {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+}
