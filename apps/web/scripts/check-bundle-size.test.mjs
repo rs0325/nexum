@@ -1,0 +1,219 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  checkBundleSize,
+  DEFAULT_LIMIT_BYTES,
+  LAZY_LIBRARIES,
+  parseArgs,
+} from "./check-bundle-size.mjs";
+
+const SCRIPT_PATH = fileURLToPath(new URL("./check-bundle-size.mjs", import.meta.url));
+
+function createMockDist({
+  initialJs = "console.log('initial app');",
+  initialCss = "body { color: #fff; }",
+  initialJsName = "index-abc123.js",
+  initialCssName = "index-abc123.css",
+  modulepreloadAssets = [],
+  extraLazyChunkContent = null,
+} = {}) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "nexum-bundle-test-"));
+  const assetsDir = path.join(dir, "assets");
+  mkdirSync(assetsDir, { recursive: true });
+
+  const preloadLinks = modulepreloadAssets
+    .map((asset) => `    <link rel="modulepreload" href="/assets/${asset.name}" />`)
+    .join("\n");
+
+  writeFileSync(
+    path.join(dir, "index.html"),
+    `<!doctype html>
+<html>
+  <head>
+    <link rel="stylesheet" href="/assets/${initialCssName}" />
+${preloadLinks ? `${preloadLinks}\n` : ""}    <script type="module" src="/assets/${initialJsName}"></script>
+  </head>
+  <body><div id="root"></div></body>
+</html>
+`,
+    "utf8",
+  );
+
+  writeFileSync(path.join(assetsDir, initialJsName), initialJs);
+  writeFileSync(path.join(assetsDir, initialCssName), initialCss);
+
+  for (const asset of modulepreloadAssets) {
+    writeFileSync(path.join(assetsDir, asset.name), asset.content);
+  }
+
+  // すべての遅延ロード対象署名を遅延チャンク側へ配置する。
+  const lazyBody =
+    extraLazyChunkContent ??
+    LAZY_LIBRARIES.map((lib) => `/* ${lib.name} */ "${lib.signature}";`).join("\n");
+  writeFileSync(path.join(assetsDir, "lazy-all-xyz789.js"), lazyBody, "utf8");
+
+  return dir;
+}
+
+describe("check-bundle-size", () => {
+  it("正常系: 制限内・遅延ライブラリ非混入のモック dist で PASS する", () => {
+    const dir = createMockDist();
+    try {
+      const result = checkBundleSize({ distDir: dir, maxGzipBytes: DEFAULT_LIMIT_BYTES });
+      assert.equal(result.ok, true);
+      assert.equal(result.leaks.length, 0);
+      assert.equal(result.undetectable.length, 0);
+      assert.ok(result.totalBytes > 0 && result.totalBytes < DEFAULT_LIMIT_BYTES);
+
+      const cli = spawnSync(process.execPath, [SCRIPT_PATH, "--dist-dir", dir], {
+        encoding: "utf8",
+      });
+      assert.equal(cli.status, 0, cli.stderr);
+      assert.match(cli.stdout, /混入なし/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("異常系 1: 初期バンドル gzip 上限超過で FAIL する", () => {
+    // ランダムバイトは gzip 圧縮が効かないため確実に 150 KB を超過する。
+    const incompressible = randomBytes(170 * 1024).toString("base64");
+    const dir = createMockDist({ initialJs: `export const blob = "${incompressible}";` });
+    try {
+      const result = checkBundleSize({ distDir: dir, maxGzipBytes: DEFAULT_LIMIT_BYTES });
+      assert.equal(result.ok, false);
+      assert.ok(result.totalBytes >= DEFAULT_LIMIT_BYTES);
+      assert.ok(result.errors.some((e) => e.includes("上限を超えています")));
+
+      const cli = spawnSync(process.execPath, [SCRIPT_PATH, `--dist-dir=${dir}`], {
+        encoding: "utf8",
+      });
+      assert.notEqual(cli.status, 0);
+      assert.match(cli.stderr, /上限を超えています/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("異常系 2: 遅延対象ライブラリ署名が初期チャンクに混入していたら FAIL する", () => {
+    const leakedSignatures = [
+      { label: "dockview", content: "const x = 'dv-tabs-and-actions-container';" },
+      { label: "xterm", content: "const x = 'xterm-helper-textarea';" },
+      { label: "xyflow", content: "const x = 'react-flow__attribution';" },
+      { label: "remote-auth-gate", content: "const x = 'data-remote-auth-gate-root';" },
+    ];
+
+    for (const sample of leakedSignatures) {
+      const dir = createMockDist({ initialJs: sample.content });
+      try {
+        const result = checkBundleSize({ distDir: dir });
+        assert.equal(result.ok, false, `${sample.label} の混入が検出されるべき`);
+        assert.ok(
+          result.leaks.some((leak) => leak.startsWith(`${sample.label} →`)),
+          `leaks に ${sample.label} が含まれるべき: ${JSON.stringify(result.leaks)}`,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("異常系 3: --dist-dir 値欠落および存在しないディレクトリで FAIL する", () => {
+    assert.throws(() => parseArgs(["--dist-dir"]), /ディレクトリパス/);
+    assert.throws(() => parseArgs(["--dist-dir="]), /ディレクトリパス/);
+
+    const missingValueCli = spawnSync(process.execPath, [SCRIPT_PATH, "--dist-dir"], {
+      encoding: "utf8",
+    });
+    assert.notEqual(missingValueCli.status, 0);
+    assert.match(missingValueCli.stderr, /ディレクトリパス/);
+
+    const nonExistentDir = path.join(os.tmpdir(), `nexum-missing-dist-${Date.now()}`);
+    const result = checkBundleSize({ distDir: nonExistentDir });
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.some((e) => e.includes("存在しません")));
+
+    const missingDirCli = spawnSync(process.execPath, [SCRIPT_PATH, "--dist-dir", nonExistentDir], {
+      encoding: "utf8",
+    });
+    assert.notEqual(missingDirCli.status, 0);
+  });
+
+  it("modulepreload 計上・混入検出: <link rel=\"modulepreload\"> も初期アセットとして計上し遅延ライブラリ混入を検出する", () => {
+    const cleanDir = createMockDist({
+      modulepreloadAssets: [{ name: "vendor-preload-001.js", content: "export const v = 1;" }],
+    });
+    try {
+      const result = checkBundleSize({ distDir: cleanDir });
+      assert.equal(result.ok, true);
+      assert.ok(
+        result.assets.some((asset) => asset.path === "assets/vendor-preload-001.js"),
+        `modulepreload アセットが計上されるべき: ${JSON.stringify(result.assets)}`,
+      );
+    } finally {
+      rmSync(cleanDir, { recursive: true, force: true });
+    }
+
+    const leakedDir = createMockDist({
+      modulepreloadAssets: [
+        { name: "preload-leak-002.js", content: "const leaked = 'xterm-helper-textarea';" },
+      ],
+    });
+    try {
+      const result = checkBundleSize({ distDir: leakedDir });
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.leaks.includes("xterm → assets/preload-leak-002.js"),
+        `modulepreload からの xterm 混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+      );
+    } finally {
+      rmSync(leakedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("異常系 4: 遅延チャンクから検出用署名文字列が欠落した場合（undetectable 非空）で FAIL する", () => {
+    const partialLazy = LAZY_LIBRARIES.filter((lib) => lib.name !== "dockview")
+      .map((lib) => `/* ${lib.name} */ "${lib.signature}";`)
+      .join("\n");
+    const dir = createMockDist({ extraLazyChunkContent: partialLazy });
+    try {
+      const result = checkBundleSize({ distDir: dir });
+      assert.equal(result.ok, false);
+      assert.deepEqual(result.undetectable, ["dockview"]);
+      assert.ok(result.errors.some((e) => e.includes("検出用の固有文字列が見つかりません")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("異常系 5: ファイル名マッチによる遅延ライブラリ混入を検出し、不明引数 (--unknown) を拒否する", () => {
+    const dir = createMockDist({
+      initialJsName: "dockview-initial-999.js",
+      initialJs: "console.log('harmless body without signature');",
+    });
+    try {
+      const result = checkBundleSize({ distDir: dir });
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.leaks.includes("dockview → assets/dockview-initial-999.js"),
+        `ファイル名マッチによる混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    assert.throws(() => parseArgs(["--unknown"]), /不明な引数/);
+    const unknownCli = spawnSync(process.execPath, [SCRIPT_PATH, "--unknown"], {
+      encoding: "utf8",
+    });
+    assert.notEqual(unknownCli.status, 0);
+    assert.match(unknownCli.stderr, /不明な引数/);
+  });
+});

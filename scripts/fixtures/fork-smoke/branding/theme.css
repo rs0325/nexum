@@ -1,0 +1,81 @@
+/* AcmeForge UI Theme Tokens (Fork Boundary 1 Smoke Fixture) */
+
+:root {
+  color-scheme: dark;
+
+  /* Background & surfaces */
+  --nx-bg: #101218;
+  --nx-surface: #171a23;
+  --nx-surface-elevated: #202431;
+  --nx-surface-hover: #282d3e;
+
+  /* Text */
+  --nx-text: #ebeef7;
+  --nx-text-muted: #9ca5bc;
+  --nx-text-inverse: #101218;
+
+  /* Borders */
+  --nx-border: #2c3244;
+  --nx-border-strong: #3e4660;
+
+  /* Accent */
+  --nx-accent: #ff6b35;
+  --nx-accent-hover: #ff8559;
+  --nx-accent-soft: rgba(255, 107, 53, 0.16);
+
+  /* Agent status colors (5 canonical states) */
+  --nx-status-running: #3b82f6;
+  --nx-status-attention: #f59e0b;
+  --nx-status-lease-wait: #a855f7;
+  --nx-status-done: #22c55e;
+  --nx-status-error: #ef4444;
+
+  /* Typography */
+  --nx-font-sans: "Inter", "Segoe UI", "Hiragino Sans", "Noto Sans JP", system-ui, -apple-system, sans-serif;
+  --nx-font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Radii */
+  --nx-radius-sm: 4px;
+  --nx-radius-md: 8px;
+  --nx-radius-lg: 12px;
+  --nx-radius-full: 9999px;
+
+  /* Spacing */
+  --nx-space-1: 4px;
+  --nx-space-2: 8px;
+  --nx-space-3: 12px;
+  --nx-space-4: 16px;
+  --nx-space-6: 24px;
+  --nx-space-8: 32px;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Background & surfaces */
+  --nx-bg: #f8f7f5;
+  --nx-surface: #ffffff;
+  --nx-surface-elevated: #f3f1ee;
+  --nx-surface-hover: #e9e5df;
+
+  /* Text */
+  --nx-text: #161822;
+  --nx-text-muted: #5d6478;
+  --nx-text-inverse: #ffffff;
+
+  /* Borders */
+  --nx-border: #ddd8d0;
+  --nx-border-strong: #c2bab0;
+
+  /* Accent */
+  --nx-accent: #ff6b35;
+  --nx-accent-hover: #e55724;
+  --nx-accent-soft: rgba(255, 107, 53, 0.12);
+
+  /* Agent status colors (5 canonical states) */
+  --nx-status-running: #2563eb;
+  --nx-status-attention: #d97706;
+  --nx-status-lease-wait: #7c3aed;
+  --nx-status-done: #16a34a;
+  --nx-status-error: #dc2626;
+}

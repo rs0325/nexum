@@ -1,0 +1,17 @@
+preset_id = "acme-bastion"
+display_name = "Acme Bastion Cloud"
+description = "AcmeForge 向けのカスタムクラウド踏み台接続テンプレートです。"
+transport_mode = "stdio_ssh_tunnel"
+auth_layer = "api_key_or_iam"
+supports_sftp = true
+required_binaries = ["ssh"]
+
+[[profiles]]
+profile_id = "acme-bastion-ssh"
+display_name = "Acme Bastion (SSH / SFTP)"
+transport = "direct_ssh"
+supports_sftp = true
+command = "ssh"
+args = ["-W", "{host}:{port}", "{bastion}"]
+required_params = ["bastion", "host"]
+default_port = 22
