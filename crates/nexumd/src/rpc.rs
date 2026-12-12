@@ -51,13 +51,13 @@ const MAX_DOCK_LAYOUT_BYTES: usize = 1024 * 1024;
 const DEFAULT_SESSION_EVENTS_LIMIT: u32 = 500;
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
 
-struct RpcError {
-    code: ErrorCode,
-    message: String,
+pub(crate) struct RpcError {
+    pub(crate) code: ErrorCode,
+    pub(crate) message: String,
 }
 
 impl RpcError {
-    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -295,10 +295,18 @@ async fn dispatch_method(
         "session.compact" => handle_session_compact(state, parse_params(params)?).await,
         "session.compactions" => handle_session_compactions(state, parse_params(params)?).await,
 
-        _ => Err(RpcError::new(
-            ErrorCode::MethodNotFound,
-            format!("method not found: {method}"),
-        )),
+        _ => {
+            if let Some(m4_result) =
+                crate::rpc_m4::try_dispatch_m4_method(state, method, params).await
+            {
+                m4_result
+            } else {
+                Err(RpcError::new(
+                    ErrorCode::MethodNotFound,
+                    format!("method not found: {method}"),
+                ))
+            }
+        }
     }
 }
 
@@ -419,8 +427,46 @@ async fn handle_workspace_delete(
         .shutdown_workspace_sessions(&params.workspace_id)
         .await;
 
+    // ワークスペース配下の全稼働/待機リースを解放し、LeaseFenceObserver 経由で SSH/トンネルを即時切断する。
+    crate::m4::release_leases_for_workspace(
+        &state.lease_engine,
+        &state.ledger,
+        &state.events,
+        &params.workspace_id,
+        "workspace deleted",
+    )
+    .await;
+
+    // 削除対象ワークスペース限定の remote_targets / db_profiles を事前収集する。
+    let ws_targets: Vec<_> = state
+        .ledger
+        .list_remote_targets(Some(&params.workspace_id))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.workspace_id.as_deref() == Some(params.workspace_id.as_str()))
+        .collect();
+    let ws_db_profiles = state
+        .storage
+        .list_db_profiles(&params.workspace_id)
+        .await
+        .unwrap_or_default();
+
     let deleted = state.storage.delete_workspace(&params.workspace_id).await?;
     if deleted {
+        for target in &ws_targets {
+            // PostgreSQL 共有モードでは SQLite の ON DELETE CASCADE が効かないため明示削除して孤児を防止する。
+            let _ = state.ledger.delete_remote_target(&target.target_id).await;
+            crate::rpc_m4::cleanup_remote_target_secrets(state, target);
+        }
+        for profile in &ws_db_profiles {
+            if let Some(key_ref) = profile.password_keyring_ref.as_deref() {
+                let _ = state.secret_store.delete_provider_key(key_ref);
+            }
+            let _ = state.secret_store.delete_provider_key(
+                &crate::m4::db_profile_password_keyring_ref(&profile.profile_id),
+            );
+        }
         for pty in state.pty_manager.list_ptys(Some(&params.workspace_id)) {
             if !pty.alive {
                 state.pty_manager.remove_exited_pty(&pty.pty_id);
@@ -617,6 +663,7 @@ async fn handle_attention_resolve(
     state: &Arc<AppState>,
     params: AttentionResolveParams,
 ) -> Result<Value, RpcError> {
+    let decision_snapshot = params.decision.clone();
     let approved_gate = matches!(
         &params.decision,
         AttentionDecision::Approve | AttentionDecision::ApproveAlways
@@ -634,6 +681,7 @@ async fn handle_attention_resolve(
             .notify_gate_decision(&item.attention_id, approved_gate)
             .await;
     }
+    crate::rpc_m4::handle_m4_attention_resolved(state, &item, &decision_snapshot).await?;
     to_json_value(AttentionResolveResult { item })
 }
 
@@ -641,6 +689,7 @@ async fn handle_attention_dismiss(
     state: &Arc<AppState>,
     params: AttentionDismissParams,
 ) -> Result<Value, RpcError> {
+    let reason_snapshot = params.reason.clone();
     let item = state
         .orchestrator
         .dismiss_attention(&params.attention_id, params.reason)
@@ -651,6 +700,7 @@ async fn handle_attention_dismiss(
             .notify_gate_decision(&item.attention_id, false)
             .await;
     }
+    crate::rpc_m4::handle_m4_attention_dismissed(state, &item, reason_snapshot).await;
     to_json_value(AttentionDismissResult { item })
 }
 
@@ -693,24 +743,32 @@ async fn handle_canvas_get_graph(
         entry.1 = entry.1.saturating_add(1);
     }
 
+    let lease_badges =
+        crate::rpc_m4::build_session_lease_badges(state, &workspace.workspace_id).await;
+
     let mut nodes = Vec::with_capacity(sessions.len());
     let mut session_ids = HashSet::with_capacity(sessions.len());
     for session in &sessions {
+        if session.driver_id == "system" {
+            continue;
+        }
         session_ids.insert(session.session_id.as_str());
         let (active_attention_id, pending_attention_count) = session_attentions
             .get(session.session_id.as_str())
             .cloned()
             .unwrap_or((None, 0));
 
-        let tone = if pending_attention_count > 0 {
-            WorkflowNodeTone::Attention
-        } else {
-            match session.status {
-                SessionStatus::Running => WorkflowNodeTone::Running,
-                SessionStatus::Error => WorkflowNodeTone::Error,
-                SessionStatus::Idle | SessionStatus::Stopped => WorkflowNodeTone::Done,
-            }
+        let lease_badge = lease_badges.get(&session.session_id).cloned();
+        let base_tone = match session.status {
+            SessionStatus::Running => WorkflowNodeTone::Running,
+            SessionStatus::Error => WorkflowNodeTone::Error,
+            SessionStatus::Idle | SessionStatus::Stopped => WorkflowNodeTone::Done,
         };
+        let tone = crate::rpc_m4::resolve_node_tone_with_lease(
+            base_tone,
+            pending_attention_count,
+            lease_badge.as_ref(),
+        );
 
         nodes.push(WorkflowNode {
             node_id: session.session_id.clone(),
@@ -726,7 +784,7 @@ async fn handle_canvas_get_graph(
             position: layout
                 .as_ref()
                 .and_then(|l| l.positions.get(&session.session_id).copied()),
-            lease_badge: None,
+            lease_badge,
         });
     }
 
@@ -806,10 +864,11 @@ async fn handle_session_list(
     state: &Arc<AppState>,
     params: SessionListParams,
 ) -> Result<Value, RpcError> {
-    let sessions = state
+    let mut sessions = state
         .storage
         .list_sessions(params.workspace_id.as_deref())
         .await?;
+    sessions.retain(|s| s.driver_id != "system");
     to_json_value(SessionListResult { sessions })
 }
 
@@ -1613,7 +1672,7 @@ async fn allowed_roots_for_workspace(
     roots
 }
 
-fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {
+pub(crate) fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {
     let value = params
         .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing required params object"))?;
     serde_json::from_value(value).map_err(|err| {
@@ -1624,7 +1683,7 @@ fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcErro
     })
 }
 
-fn parse_optional_params<T: DeserializeOwned + Default>(
+pub(crate) fn parse_optional_params<T: DeserializeOwned + Default>(
     params: Option<Value>,
 ) -> Result<T, RpcError> {
     match params {
@@ -1638,7 +1697,7 @@ fn parse_optional_params<T: DeserializeOwned + Default>(
     }
 }
 
-fn to_json_value<T: Serialize>(payload: T) -> Result<Value, RpcError> {
+pub(crate) fn to_json_value<T: Serialize>(payload: T) -> Result<Value, RpcError> {
     serde_json::to_value(payload).map_err(|err| {
         RpcError::new(
             ErrorCode::InternalError,

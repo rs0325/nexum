@@ -63,6 +63,7 @@ impl McpFilterPolicy {
             format!("mcp:{server_id}:{tool_name}"),
             format!("{server_id}:{tool_name}"),
             format_mcp_tool_name(server_id, tool_name),
+            tool_name.to_owned(),
         ];
 
         let role_override = role.and_then(|r| base_tools.roles.get(r));
@@ -86,7 +87,7 @@ impl McpFilterPolicy {
     }
 }
 
-fn matches_any_pattern(patterns: &[String], candidates: &[String; 3]) -> bool {
+fn matches_any_pattern(patterns: &[String], candidates: &[String]) -> bool {
     patterns.iter().any(|raw| {
         let trimmed = raw.trim();
         if trimmed.is_empty() {

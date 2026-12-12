@@ -106,6 +106,10 @@ impl LeaseEngine {
     }
 
     /// リースを正常解放し、飢餓防止 FIFO 規則に従って待機リースを昇格する。
+    ///
+    /// 稼働中だったリース（`released.lease_epoch > 0`）を解放した場合は、
+    /// 登録済みの全 `LeaseFenceObserver::on_fence_invalidated` を同期発火して
+    /// 既存 SSH チャネル・SFTP・ポートフォワード・トンネル子プロセスを即時切断する。
     pub async fn release(
         &self,
         lease_id: &str,
@@ -113,9 +117,23 @@ impl LeaseEngine {
         reason: Option<&str>,
         now_ms: u64,
     ) -> Result<LeaseReleaseOutcome, LeaseError> {
-        self.backend
+        let outcome = self
+            .backend
             .release(lease_id, expected_epoch, reason, now_ms)
-            .await
+            .await?;
+
+        if outcome.released.lease_epoch > 0 {
+            self.notify_observers(
+                &outcome.released.key.target_id,
+                &outcome.released.key.os_user,
+                &outcome.released.lease_id,
+                outcome.released.lease_epoch,
+                outcome.released.lease_epoch,
+            )
+            .await;
+        }
+
+        Ok(outcome)
     }
 
     /// リースを強制回収（`Revoked`）する。
@@ -294,4 +312,128 @@ fn current_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use nexum_contracts::LeaseConflictPolicy;
+
+    use super::*;
+
+    type RecordedInvalidation = (String, String, String, u64, u64);
+
+    struct RecordingObserver {
+        events: Mutex<Vec<RecordedInvalidation>>,
+    }
+
+    impl RecordingObserver {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LeaseFenceObserver for RecordingObserver {
+        fn on_fence_invalidated<'a>(
+            &'a self,
+            target_id: &'a str,
+            os_user: &'a str,
+            lease_id: &'a str,
+            invalidated_epoch: u64,
+            new_floor_epoch: u64,
+        ) -> BoxFuture<'a, ()> {
+            self.events.lock().unwrap().push((
+                target_id.to_owned(),
+                os_user.to_owned(),
+                lease_id.to_owned(),
+                invalidated_epoch,
+                new_floor_epoch,
+            ));
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn releaseは稼働中リース解放時にobserverを即時発火しqueued解放時は発火しない() {
+        let (engine, _store) = LeaseEngine::in_memory("dmn_obs");
+        let obs = Arc::new(RecordingObserver::new());
+        engine
+            .register_observer(Arc::clone(&obs) as Arc<dyn LeaseFenceObserver>)
+            .await;
+
+        let active = engine
+            .acquire(
+                LeaseAcquireRequest {
+                    lease_id: "lse_active".to_owned(),
+                    target_id: "tgt_1".to_owned(),
+                    os_user: "deploy".to_owned(),
+                    scope: "*".to_owned(),
+                    owner_daemon_id: "dmn_obs".to_owned(),
+                    workspace_id: None,
+                    session_id: None,
+                    holder_label: "h1".to_owned(),
+                    conflict_policy: LeaseConflictPolicy::AutoQueue,
+                    conflict_attention_id: None,
+                    ttl_ms: 60_000,
+                    grace_period_ms: 5_000,
+                    allow_subscopes: Some(false),
+                },
+                1_000,
+            )
+            .await
+            .expect("acquire active");
+        let epoch = active.lease.lease_epoch;
+        assert!(epoch > 0);
+
+        let queued = engine
+            .acquire(
+                LeaseAcquireRequest {
+                    lease_id: "lse_queued".to_owned(),
+                    target_id: "tgt_1".to_owned(),
+                    os_user: "deploy".to_owned(),
+                    scope: "*".to_owned(),
+                    owner_daemon_id: "dmn_obs".to_owned(),
+                    workspace_id: None,
+                    session_id: None,
+                    holder_label: "h2".to_owned(),
+                    conflict_policy: LeaseConflictPolicy::AutoQueue,
+                    conflict_attention_id: None,
+                    ttl_ms: 60_000,
+                    grace_period_ms: 5_000,
+                    allow_subscopes: Some(false),
+                },
+                1_100,
+            )
+            .await
+            .expect("acquire queued");
+        assert_eq!(queued.lease.lease_epoch, 0);
+
+        // Queued リース解放では Observer は発火しない
+        engine
+            .release("lse_queued", None, Some("cancel"), 1_200)
+            .await
+            .expect("release queued");
+        assert!(obs.events.lock().unwrap().is_empty());
+
+        // Active リース解放では Observer が即座に発火する
+        engine
+            .release("lse_active", Some(epoch), Some("done"), 1_300)
+            .await
+            .expect("release active");
+        let recorded = obs.events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            (
+                "tgt_1".to_owned(),
+                "deploy".to_owned(),
+                "lse_active".to_owned(),
+                epoch,
+                epoch
+            )
+        );
+    }
 }

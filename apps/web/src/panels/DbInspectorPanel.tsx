@@ -1,4 +1,5 @@
 import type {
+  AttentionItem,
   DbEngineKind,
   DbProfileRecord,
   DbQueryOutcome,
@@ -274,8 +275,52 @@ function cell(value: JsonValue): string {
   return value === null ? "NULL" : typeof value === "string" ? value : JSON.stringify(value);
 }
 
-function QueryResult({ outcome, onOpenInbox }: { outcome: DbQueryOutcome; onOpenInbox: (attentionId: string) => void }) {
+/** 承認待ちになった SQL 実行。承認後の再実行 1 回だけ `approval_attention_id` に使う。 */
+interface PendingApproval {
+  attentionId: string;
+  profileId: string;
+  sql: string;
+}
+
+function isApproved(item: AttentionItem | undefined): boolean {
+  if (item?.status !== "resolved") return false;
+  const summary = item.resolution_summary ?? "";
+  return !summary.startsWith("denied") && summary !== "selected:deny";
+}
+
+function QueryResult({
+  outcome,
+  attention,
+  approved,
+  rerunDisabled,
+  onRerun,
+  onOpenInbox,
+}: {
+  outcome: DbQueryOutcome;
+  attention: AttentionItem | undefined;
+  approved: boolean;
+  rerunDisabled: boolean;
+  onRerun: () => void;
+  onOpenInbox: (attentionId: string) => void;
+}) {
   const { t } = useTranslation();
+  if (outcome.status === "approval_pending" && approved) {
+    return (
+      <div className="rp-banner" role="status" data-approval-granted={outcome.attention_id}>
+        <p>{t("dbInspector.approvalGranted")}</p>
+        <button type="button" className="button primary" disabled={rerunDisabled} onClick={onRerun}>
+          {t("dbInspector.rerunApproved")}
+        </button>
+      </div>
+    );
+  }
+  if (outcome.status === "approval_pending" && attention && attention.status !== "pending") {
+    return (
+      <p className="rp-banner" role="note" data-approval-rejected={outcome.attention_id}>
+        {t("dbInspector.approvalRejected")}
+      </p>
+    );
+  }
   if (outcome.status === "approval_pending") {
     return (
       <div className="rp-banner" role="alert" data-approval-pending={outcome.attention_id}>
@@ -344,6 +389,7 @@ export default function DbInspectorPanel({
   const { store } = useCore();
   const profiles = useCoreState((s) => s.dbProfilesByWorkspace[workspaceId]) ?? EMPTY_PROFILES;
   const leases = useCoreState((s) => s.leases);
+  const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
   const [profileId, setProfileId] = useState(initialProfileId ?? "");
   const [formOpen, setFormOpen] = useState(false);
   const [schema, setSchema] = useState<DbSchemaSnapshot | null>(null);
@@ -351,6 +397,8 @@ export default function DbInspectorPanel({
   const [classification, setClassification] = useState<SqlClassification | null>(null);
   const [classifyFailure, setClassifyFailure] = useState<unknown>(null);
   const [outcome, setOutcome] = useState<DbQueryOutcome | null>(null);
+  const approvalId = outcome?.status === "approval_pending" ? outcome.attention_id : undefined;
+  const approvalAttention = useCoreState((s) => (approvalId ? s.attentionItems[approvalId] : undefined));
   const [loadFailure, setLoadFailure] = useState<unknown>(null);
   // プロファイル切替で、切替前のスキーマ取得・実行の応答とエラーを捨てる。
   const inspect = useLatestRequest();
@@ -388,7 +436,21 @@ export default function DbInspectorPanel({
     query.reset();
     setSchema(null);
     setOutcome(null);
+    setPendingApproval(null);
   }, [profile?.profile_id, workspaceId]);
+
+  // 承認されなかった・別の SQL に変わった承認は、不整合な `approval_attention_id` を送らないよう破棄する。
+  useEffect(() => {
+    if (!pendingApproval) return;
+    if (pendingApproval.sql !== sql || pendingApproval.profileId !== profile?.profile_id) {
+      setPendingApproval(null);
+      setOutcome(null);
+    } else if (approvalAttention && approvalAttention.status !== "pending" && !isApproved(approvalAttention)) {
+      setPendingApproval(null);
+    }
+  }, [pendingApproval, approvalAttention, sql, profile?.profile_id]);
+
+  const approved = pendingApproval?.attentionId === approvalId && isApproved(approvalAttention);
 
   useEffect(() => {
     setClassification(null);
@@ -413,12 +475,32 @@ export default function DbInspectorPanel({
     void inspect.run(() => store.inspectDbSchema(params), setSchema);
   };
 
+  const execute = () => {
+    if (!profile || leaseMissing) return;
+    const params = {
+      profile_id: profile.profile_id,
+      sql,
+      max_rows: MAX_ROWS,
+      ...(token ? { lease_token: token } : {}),
+      ...(approved && pendingApproval ? { approval_attention_id: pendingApproval.attentionId } : {}),
+    };
+    setOutcome(null);
+    setPendingApproval(null);
+    const profileIdAtRun = profile.profile_id;
+    void query.run(
+      () => store.queryDb(params),
+      (result) => {
+        setOutcome(result);
+        if (result.status === "approval_pending") {
+          setPendingApproval({ attentionId: result.attention_id, profileId: profileIdAtRun, sql: params.sql });
+        }
+      },
+    );
+  };
+
   const runQuery = (event: FormEvent) => {
     event.preventDefault();
-    if (!profile || leaseMissing) return;
-    const params = { profile_id: profile.profile_id, sql, max_rows: MAX_ROWS, ...(token ? { lease_token: token } : {}) };
-    setOutcome(null);
-    void query.run(() => store.queryDb(params), setOutcome);
+    execute();
   };
 
   return (
@@ -503,7 +585,16 @@ export default function DbInspectorPanel({
             </div>
             <RpcErrorNotice failure={query.failure} />
           </form>
-          {outcome && <QueryResult outcome={outcome} onOpenInbox={onOpenInbox} />}
+          {outcome && (
+            <QueryResult
+              outcome={outcome}
+              attention={approvalAttention}
+              approved={approved}
+              rerunDisabled={query.pending || leaseMissing}
+              onRerun={execute}
+              onOpenInbox={onOpenInbox}
+            />
+          )}
         </>
       )}
     </div>

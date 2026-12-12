@@ -17,8 +17,10 @@ use async_trait::async_trait;
 use glob::Pattern;
 use nexum_contracts::{
     AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, BuiltinToolKind,
-    ExecutionTarget,
+    ErrorCode, ExecutionTarget,
 };
+use nexum_core::driver::DriverError;
+use nexum_core::lease::{RemoteExecOutput, RemoteTargetExecPort};
 use nexum_core::security::{
     sanitize_plan_cli_env, strip_windows_verbatim_prefix, validate_confined_workdir,
 };
@@ -39,6 +41,8 @@ use crate::ports::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MAX_READ_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_REMOTE_WRITE_BYTES: usize = 4 * 1024 * 1024;
+const REMOTE_WRITE_B64_CHUNK_LEN: usize = 32 * 1024;
 const MAX_LIST_ENTRIES: usize = 500;
 const DEFAULT_LIST_MAX_DEPTH: usize = 4;
 const MAX_LIST_DEPTH: usize = 16;
@@ -72,6 +76,10 @@ pub struct ToolExecutionContext {
     pub output_delta_tx: Option<mpsc::UnboundedSender<(String, String)>>,
     /// `ask_user` 等で Attention 起票時に紐づけるアクティブターン ID。
     pub turn_id: Option<String>,
+    /// `ExecutionTarget::SshLease` 向けフェンシング付きリモート実行ポート。
+    pub remote_exec_port: Option<Arc<dyn RemoteTargetExecPort>>,
+    /// `ExecutionTarget::SshLease` の実リーススコープ（未指定時はリモート実行ポート側で `lease_id` から解決）。
+    pub lease_scope: Option<String>,
 }
 
 impl ToolExecutionContext {
@@ -89,6 +97,8 @@ impl ToolExecutionContext {
             subagent_spawner: None,
             output_delta_tx: None,
             turn_id: None,
+            remote_exec_port: None,
+            lease_scope: None,
         }
     }
 
@@ -249,13 +259,185 @@ impl BuiltinToolExecutor {
         )
     }
 
-    fn ensure_local_target(&self) -> Result<(), HarnessError> {
+    fn ensure_target_supported(&self) -> Result<(), HarnessError> {
         match &self.context.target {
             ExecutionTarget::Local { .. } => Ok(()),
-            ExecutionTarget::SshLease { target_id, .. } => Err(HarnessError::UnsupportedTarget(
-                format!("SSH lease execution target '{target_id}' is not supported in M3"),
-            )),
+            ExecutionTarget::SshLease { target_id, .. } => {
+                if self.context.remote_exec_port.is_some() {
+                    Ok(())
+                } else {
+                    Err(HarnessError::UnsupportedTarget(format!(
+                        "SSH lease execution target '{target_id}' requires a configured remote_exec_port"
+                    )))
+                }
+            }
         }
+    }
+
+    async fn exec_remote_fenced(
+        &self,
+        command: &str,
+        cwd_override: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<RemoteExecOutput, HarnessError> {
+        let ExecutionTarget::SshLease {
+            target_id,
+            os_user,
+            working_dir,
+            lease,
+        } = &self.context.target
+        else {
+            return Err(HarnessError::Internal(
+                "exec_remote_fenced called for non-SshLease target".to_owned(),
+            ));
+        };
+        let port = self.context.remote_exec_port.as_ref().ok_or_else(|| {
+            HarnessError::UnsupportedTarget(format!(
+                "SSH lease execution target '{target_id}' requires a configured remote_exec_port"
+            ))
+        })?;
+        let effective_cwd = match cwd_override.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(c) => Some(resolve_remote_path(working_dir, c)?),
+            None => Some(normalize_remote_working_dir(working_dir)?),
+        };
+        let effective_scope = self
+            .context
+            .lease_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("*");
+        port.exec_fenced(
+            target_id,
+            os_user,
+            effective_scope,
+            lease,
+            command,
+            effective_cwd.as_deref(),
+            timeout_ms,
+        )
+        .await
+        .map_err(|err| match err {
+            DriverError::Coded {
+                code: ErrorCode::LeaseFencingRejected,
+                message,
+            } => HarnessError::LeaseFencingRejected(message),
+            other => HarnessError::ToolExecutionFailed(other.to_string()),
+        })
+    }
+
+    async fn write_remote_file_atomic(
+        &self,
+        quoted_path: &str,
+        content: &[u8],
+        create_if_missing: bool,
+    ) -> Result<(), HarnessError> {
+        let prep_check = if create_if_missing {
+            format!("mkdir -p -- \"$(dirname -- {quoted_path})\"")
+        } else {
+            format!("test -f {quoted_path}")
+        };
+
+        if content.is_empty() {
+            let cmd = format!(
+                "{prep_check} && dir=$(dirname -- {quoted_path}) && \
+                 tmp=$(mktemp \"$dir/.nexum_edit.XXXXXX\") && \
+                 trap 'rm -f -- \"$tmp\"' EXIT && \
+                 : > \"$tmp\" && mv -f -- \"$tmp\" {quoted_path} && trap - EXIT"
+            );
+            let out = self.exec_remote_fenced(&cmd, None, None).await?;
+            if out.exit_code != 0 {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "remote fs_edit failed (exit {}): {}",
+                    out.exit_code,
+                    out.stderr.trim()
+                )));
+            }
+            return Ok(());
+        }
+
+        let b64 = encode_base64(content);
+        if b64.len() <= REMOTE_WRITE_B64_CHUNK_LEN {
+            let cmd = format!(
+                "{prep_check} && dir=$(dirname -- {quoted_path}) && \
+                 tmp=$(mktemp \"$dir/.nexum_edit.XXXXXX\") && \
+                 trap 'rm -f -- \"$tmp\"' EXIT && \
+                 printf '%s' '{b64}' | base64 -d > \"$tmp\" && \
+                 mv -f -- \"$tmp\" {quoted_path} && trap - EXIT"
+            );
+            let out = self.exec_remote_fenced(&cmd, None, None).await?;
+            if out.exit_code != 0 {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "remote fs_edit failed (exit {}): {}",
+                    out.exit_code,
+                    out.stderr.trim()
+                )));
+            }
+            return Ok(());
+        }
+
+        // 大容量ファイルは ARG_MAX (E2BIG) 回避のため Base64 チャンク分割で一時ファイルへ追記後、アトミック置換する。
+        let init_cmd = format!(
+            "{prep_check} && dir=$(dirname -- {quoted_path}) && mktemp \"$dir/.nexum_edit_b64.XXXXXX\""
+        );
+        let init_out = self.exec_remote_fenced(&init_cmd, None, None).await?;
+        if init_out.exit_code != 0 {
+            return Err(HarnessError::ToolExecutionFailed(format!(
+                "remote fs_edit failed to create temp file (exit {}): {}",
+                init_out.exit_code,
+                init_out.stderr.trim()
+            )));
+        }
+        let tmp_b64 = init_out.stdout.trim().to_owned();
+        if tmp_b64.is_empty() || tmp_b64.chars().any(char::is_control) {
+            return Err(HarnessError::ToolExecutionFailed(
+                "remote fs_edit returned invalid temp file path".to_owned(),
+            ));
+        }
+        let quoted_tmp_b64 = shell_single_quote(&tmp_b64);
+
+        for chunk in b64.as_bytes().chunks(REMOTE_WRITE_B64_CHUNK_LEN) {
+            let chunk_str = std::str::from_utf8(chunk)
+                .map_err(|err| HarnessError::Internal(err.to_string()))?;
+            let append_cmd = format!("printf '%s' '{chunk_str}' >> {quoted_tmp_b64}");
+            let append_out = self.exec_remote_fenced(&append_cmd, None, None).await;
+            let failed = match append_out {
+                Ok(o) if o.exit_code == 0 => None,
+                Ok(o) => Some(HarnessError::ToolExecutionFailed(format!(
+                    "remote fs_edit chunk write failed (exit {}): {}",
+                    o.exit_code,
+                    o.stderr.trim()
+                ))),
+                Err(err) => Some(err),
+            };
+            if let Some(err) = failed {
+                let _ = self
+                    .exec_remote_fenced(&format!("rm -f -- {quoted_tmp_b64}"), None, None)
+                    .await;
+                return Err(err);
+            }
+        }
+
+        let finalize_cmd = format!(
+            "dir=$(dirname -- {quoted_path}) && \
+             tmp=$(mktemp \"$dir/.nexum_edit.XXXXXX\") && \
+             trap 'rm -f -- \"$tmp\" {quoted_tmp_b64}' EXIT && \
+             base64 -d < {quoted_tmp_b64} > \"$tmp\" && \
+             mv -f -- \"$tmp\" {quoted_path} && \
+             rm -f -- {quoted_tmp_b64} && trap - EXIT"
+        );
+        let fin_out = self.exec_remote_fenced(&finalize_cmd, None, None).await?;
+        if fin_out.exit_code != 0 {
+            let _ = self
+                .exec_remote_fenced(&format!("rm -f -- {quoted_tmp_b64}"), None, None)
+                .await;
+            return Err(HarnessError::ToolExecutionFailed(format!(
+                "remote fs_edit finalize failed (exit {}): {}",
+                fin_out.exit_code,
+                fin_out.stderr.trim()
+            )));
+        }
+        Ok(())
     }
 
     fn is_enabled(&self, kind: BuiltinToolKind) -> bool {
@@ -567,6 +749,60 @@ impl BuiltinToolExecutor {
             HarnessError::ToolExecutionFailed(format!("invalid fs_read args: {err}"))
         })?;
 
+        if let ExecutionTarget::SshLease { working_dir, .. } = &self.context.target {
+            let remote_path = resolve_remote_path(working_dir, &parsed.path)?;
+            let quoted_path = shell_single_quote(&remote_path);
+            let cmd = format!(
+                "if [ ! -f {quoted_path} ]; then printf '%s\\n' 'file not found or not a regular file' >&2; exit 2; fi; \
+                 size=$(wc -c < {quoted_path}); \
+                 if [ \"$size\" -gt {MAX_READ_FILE_BYTES} ]; then printf '%s\\n' 'file exceeds maximum readable size' >&2; exit 3; fi; \
+                 cat -- {quoted_path}"
+            );
+            let out = self.exec_remote_fenced(&cmd, None, None).await?;
+            if out.exit_code != 0 {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "remote fs_read failed (exit {}): {}",
+                    out.exit_code,
+                    out.stderr.trim()
+                )));
+            }
+            if out.truncated {
+                return Err(HarnessError::ToolExecutionFailed(
+                    "remote file output was truncated and exceeds readable limit".to_owned(),
+                ));
+            }
+            if out.stdout.as_bytes().contains(&0) {
+                return Err(HarnessError::ToolExecutionFailed(
+                    "cannot read binary file as text".to_owned(),
+                ));
+            }
+            let lines: Vec<&str> = out.stdout.lines().collect();
+            let total = lines.len();
+            let output = if parsed.start_line.is_some() || parsed.end_line.is_some() {
+                let start = parsed.start_line.unwrap_or(1).max(1);
+                let end = parsed.end_line.unwrap_or(total).min(total);
+                if start > end || total == 0 {
+                    String::new()
+                } else {
+                    lines[(start - 1)..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, line)| format!("{}: {line}", start + idx))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            } else {
+                out.stdout
+            };
+            return Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: "fs_read".to_owned(),
+                content: output,
+                is_error: false,
+                summary: Some(format!("read {} ({total} lines)", parsed.path)),
+            });
+        }
+
         let resolved = self.validate_existing_file(&parsed.path, true)?;
         let bytes = read_file_bounded_async(&resolved, MAX_READ_FILE_BYTES).await?;
         if bytes.contains(&0) {
@@ -621,6 +857,71 @@ impl BuiltinToolExecutor {
         let parsed: Args = serde_json::from_value(args).map_err(|err| {
             HarnessError::ToolExecutionFailed(format!("invalid fs_edit args: {err}"))
         })?;
+
+        if let ExecutionTarget::SshLease { working_dir, .. } = &self.context.target {
+            let remote_path = resolve_remote_path(working_dir, &parsed.path)?;
+            let quoted_path = shell_single_quote(&remote_path);
+            let final_content = if let Some(old_text) = parsed.old_text.as_deref() {
+                let read_cmd = format!(
+                    "if [ ! -f {quoted_path} ]; then printf '%s\\n' 'file not found or not a regular file' >&2; exit 2; fi; \
+                     size=$(wc -c < {quoted_path}); \
+                     if [ \"$size\" -gt {MAX_READ_FILE_BYTES} ]; then printf '%s\\n' 'file exceeds maximum readable size' >&2; exit 3; fi; \
+                     cat -- {quoted_path}"
+                );
+                let read_out = self.exec_remote_fenced(&read_cmd, None, None).await?;
+                if read_out.exit_code != 0 {
+                    return Err(HarnessError::ToolExecutionFailed(format!(
+                        "remote file not found or unreadable: {}",
+                        parsed.path
+                    )));
+                }
+                if read_out.truncated {
+                    return Err(HarnessError::ToolExecutionFailed(
+                        "remote file output was truncated; refusing partial edit".to_owned(),
+                    ));
+                }
+                if read_out.stdout.as_bytes().contains(&0) {
+                    return Err(HarnessError::ToolExecutionFailed(
+                        "cannot edit binary file as text".to_owned(),
+                    ));
+                }
+                if !read_out.stdout.contains(old_text) {
+                    return Err(HarnessError::ToolExecutionFailed(format!(
+                        "old_text not found in {}",
+                        parsed.path
+                    )));
+                }
+                read_out.stdout.replacen(old_text, &parsed.new_text, 1)
+            } else {
+                parsed.new_text
+            };
+
+            if final_content.len() > MAX_REMOTE_WRITE_BYTES {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "remote fs_edit content exceeds maximum writable size ({MAX_REMOTE_WRITE_BYTES} bytes)"
+                )));
+            }
+            if final_content.as_bytes().contains(&0) {
+                return Err(HarnessError::ToolExecutionFailed(
+                    "cannot write binary NUL bytes via fs_edit".to_owned(),
+                ));
+            }
+
+            self.write_remote_file_atomic(
+                &quoted_path,
+                final_content.as_bytes(),
+                parsed.create_if_missing,
+            )
+            .await?;
+
+            return Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: "fs_edit".to_owned(),
+                content: format!("updated {}", parsed.path),
+                is_error: false,
+                summary: Some(format!("updated {}", parsed.path)),
+            });
+        }
 
         let (resolved, exists) = self.validate_write_target(&parsed.path)?;
         if !exists {
@@ -689,6 +990,90 @@ impl BuiltinToolExecutor {
         let parsed: Args = serde_json::from_value(args).map_err(|err| {
             HarnessError::ToolExecutionFailed(format!("invalid fs_list args: {err}"))
         })?;
+
+        if let ExecutionTarget::SshLease { working_dir, .. } = &self.context.target {
+            let pattern = match parsed
+                .glob
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(pat) => Some(Pattern::new(pat).map_err(|err| {
+                    HarnessError::ToolExecutionFailed(format!(
+                        "invalid glob pattern '{pat}': {err}"
+                    ))
+                })?),
+                None => None,
+            };
+            let remote_dir = match parsed
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(p) => resolve_remote_path(working_dir, p)?,
+                None => normalize_remote_working_dir(working_dir)?,
+            };
+            let max_depth = parsed
+                .max_depth
+                .unwrap_or(DEFAULT_LIST_MAX_DEPTH)
+                .clamp(1, MAX_LIST_DEPTH);
+            let quoted_dir = shell_single_quote(&remote_dir);
+            let cmd = format!(
+                "if [ ! -d {quoted_dir} ]; then printf '%s\\n' 'directory not found' >&2; exit 2; fi; \
+                 find {quoted_dir} -maxdepth {max_depth} \\( -name .git -o -name node_modules -o -name target \\) -prune -o -mindepth 1 -print"
+            );
+            let out = self.exec_remote_fenced(&cmd, None, None).await?;
+            if out.exit_code != 0 {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "remote fs_list failed (exit {}): {}",
+                    out.exit_code,
+                    out.stderr.trim()
+                )));
+            }
+            let prefix_with_slash = if remote_dir == "/" {
+                "/".to_owned()
+            } else {
+                format!("{remote_dir}/")
+            };
+            let mut entries = Vec::new();
+            let mut truncated = out.truncated;
+            for line in out.stdout.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed == remote_dir {
+                    continue;
+                }
+                let rel = trimmed
+                    .strip_prefix(&prefix_with_slash)
+                    .unwrap_or(trimmed)
+                    .trim_start_matches('/');
+                if rel.is_empty() || rel.split('/').any(|seg| IGNORED_DIRS.contains(&seg)) {
+                    continue;
+                }
+                if let Some(pat) = &pattern
+                    && !pat.matches(rel)
+                {
+                    continue;
+                }
+                entries.push(rel.to_owned());
+                if entries.len() >= MAX_LIST_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+            }
+            entries.sort();
+            let mut content = entries.join("\n");
+            if truncated {
+                content.push_str(&format!("\n... (truncated at {MAX_LIST_ENTRIES} entries)"));
+            }
+            return Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: "fs_list".to_owned(),
+                content,
+                is_error: false,
+                summary: Some(format!("listed {} entries", entries.len())),
+            });
+        }
 
         let root_dir = self.validate_confined_dir(parsed.path.as_deref())?;
         let max_depth = parsed
@@ -792,6 +1177,43 @@ impl BuiltinToolExecutor {
             .unwrap_or(DEFAULT_SEARCH_MAX_RESULTS)
             .clamp(1, MAX_SEARCH_RESULTS);
 
+        if let ExecutionTarget::SshLease { working_dir, .. } = &self.context.target {
+            let remote_target = match parsed
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(p) => resolve_remote_path(working_dir, p)?,
+                None => normalize_remote_working_dir(working_dir)?,
+            };
+            let quoted_target = shell_single_quote(&remote_target);
+            let flag = if parsed.is_regex { "-rnIE" } else { "-rnIF" };
+            let cmd = format!(
+                "if [ ! -e {quoted_target} ]; then printf '%s\\n' 'search path not found' >&2; exit 2; fi; \
+                 grep {flag} --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target -- {} {quoted_target}",
+                shell_single_quote(&parsed.pattern),
+            );
+            let out = self.exec_remote_fenced(&cmd, None, None).await?;
+            // grep returns exit_code 1 when no matches are found
+            if out.exit_code != 0 && out.exit_code != 1 {
+                return Err(HarnessError::ToolExecutionFailed(format!(
+                    "remote code_search failed (exit {}): {}",
+                    out.exit_code,
+                    out.stderr.trim()
+                )));
+            }
+            let matched: Vec<&str> = out.stdout.lines().take(max_results).collect();
+            let count = matched.len();
+            return Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: "code_search".to_owned(),
+                content: matched.join("\n"),
+                is_error: false,
+                summary: Some(format!("found {count} matches")),
+            });
+        }
+
         let target = self.resolve_search_target(parsed.path.as_deref())?;
         let mut matches = Vec::new();
 
@@ -860,6 +1282,41 @@ impl BuiltinToolExecutor {
             return Err(HarnessError::ToolExecutionFailed(
                 "shell command must not be empty".to_owned(),
             ));
+        }
+
+        if matches!(self.context.target, ExecutionTarget::SshLease { .. }) {
+            let timeout_ms = parsed
+                .timeout_ms
+                .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS)
+                .clamp(100, MAX_SHELL_TIMEOUT_MS);
+            let out = self
+                .exec_remote_fenced(&parsed.command, parsed.cwd.as_deref(), Some(timeout_ms))
+                .await?;
+            if let Some(tx) = &self.context.output_delta_tx {
+                if !out.stdout.is_empty() {
+                    let _ = tx.send((call_id.to_owned(), out.stdout.clone()));
+                }
+                if !out.stderr.is_empty() {
+                    let _ = tx.send((call_id.to_owned(), out.stderr.clone()));
+                }
+            }
+            let mut combined = out.stdout;
+            if !out.stderr.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&out.stderr);
+            }
+            if out.truncated {
+                combined.push_str("\n... (output truncated)");
+            }
+            return Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: "shell_exec".to_owned(),
+                content: combined,
+                is_error: out.exit_code != 0,
+                summary: Some(format!("exit_code={}", out.exit_code)),
+            });
         }
 
         let resolved_cwd = self.validate_confined_dir(parsed.cwd.as_deref())?;
@@ -1144,7 +1601,7 @@ impl ToolExecutor for BuiltinToolExecutor {
         &self,
         call: ToolCallRequest,
     ) -> Result<ToolExecutionOutput, HarnessError> {
-        self.ensure_local_target()?;
+        self.ensure_target_supported()?;
 
         let kind = match call.tool_name.as_str() {
             "fs_read" => BuiltinToolKind::FsRead,
@@ -1189,6 +1646,132 @@ impl ToolExecutor for BuiltinToolExecutor {
             BuiltinToolKind::SubagentSpawn => self.exec_subagent_spawn(&call.call_id, args).await,
         }
     }
+}
+
+fn shell_single_quote(input: &str) -> String {
+    let mut quoted = String::with_capacity(input.len() + 2);
+    quoted.push('\'');
+    for ch in input.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\"'\"'");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn normalize_posix_absolute_path(raw: &str) -> Result<String, HarnessError> {
+    if raw.chars().any(char::is_control) {
+        return Err(HarnessError::PathDenied(
+            "remote path must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') {
+        return Err(HarnessError::PathDenied(format!(
+            "remote path must be an absolute POSIX path: {trimmed}"
+        )));
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(HarnessError::PathDenied(format!(
+                    "remote path escapes filesystem root: {trimmed}"
+                )));
+            }
+            continue;
+        }
+        stack.push(seg);
+    }
+    if stack.is_empty() {
+        Ok("/".to_owned())
+    } else {
+        Ok(format!("/{}", stack.join("/")))
+    }
+}
+
+fn normalize_remote_working_dir(working_dir: &str) -> Result<String, HarnessError> {
+    if working_dir.chars().any(char::is_control) {
+        return Err(HarnessError::PathDenied(
+            "remote working_dir must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = working_dir.trim();
+    if trimmed.is_empty() {
+        return Err(HarnessError::PathDenied(
+            "remote working_dir must not be empty".to_owned(),
+        ));
+    }
+    normalize_posix_absolute_path(trimmed)
+}
+
+fn is_posix_path_within(path: &str, base: &str) -> bool {
+    if path == base {
+        return true;
+    }
+    if base == "/" {
+        return path.starts_with('/');
+    }
+    path.strip_prefix(base)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn resolve_remote_path(working_dir: &str, raw: &str) -> Result<String, HarnessError> {
+    let base = normalize_remote_working_dir(working_dir)?;
+    if raw.chars().any(char::is_control) {
+        return Err(HarnessError::PathDenied(
+            "remote path must not contain control characters".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HarnessError::PathDenied(
+            "remote path must not be empty".to_owned(),
+        ));
+    }
+    let combined = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else if base == "/" {
+        format!("/{trimmed}")
+    } else {
+        format!("{base}/{trimmed}")
+    };
+    let normalized = normalize_posix_absolute_path(&combined)?;
+    if !is_posix_path_within(&normalized, &base) {
+        return Err(HarnessError::PathDenied(format!(
+            "remote path escapes working_dir '{base}': {trimmed}"
+        )));
+    }
+    Ok(normalized)
 }
 
 fn is_windows_reserved_device_name(name: &str) -> bool {
@@ -1517,5 +2100,289 @@ mod tests {
         assert!(matches!(edit_err, HarnessError::PathDenied(_)));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    struct MockRemoteExecPort {
+        calls: Mutex<Vec<(String, String, Option<String>)>>,
+        responder: Box<dyn Fn(&str) -> RemoteExecOutput + Send + Sync>,
+    }
+
+    impl MockRemoteExecPort {
+        fn new<F>(f: F) -> Arc<Self>
+        where
+            F: Fn(&str) -> RemoteExecOutput + Send + Sync + 'static,
+        {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                responder: Box::new(f),
+            })
+        }
+
+        fn recorded_calls(&self) -> Vec<(String, String, Option<String>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl RemoteTargetExecPort for MockRemoteExecPort {
+        fn exec_fenced<'a>(
+            &'a self,
+            _target_id: &'a str,
+            _os_user: &'a str,
+            scope: &'a str,
+            _token: &'a nexum_contracts::LeaseToken,
+            command: &'a str,
+            working_dir: Option<&'a str>,
+            _timeout_ms: Option<u64>,
+        ) -> nexum_core::driver::BoxFuture<'a, Result<RemoteExecOutput, DriverError>> {
+            self.calls.lock().unwrap().push((
+                scope.to_owned(),
+                command.to_owned(),
+                working_dir.map(str::to_owned),
+            ));
+            let out = (self.responder)(command);
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    fn ssh_test_executor(
+        port: Arc<dyn RemoteTargetExecPort>,
+        lease_scope: Option<String>,
+    ) -> BuiltinToolExecutor {
+        let mut ctx = ToolExecutionContext::local(PathBuf::from("."), PathBuf::from("."));
+        ctx.target = ExecutionTarget::SshLease {
+            target_id: "tgt_1".to_owned(),
+            os_user: "deploy".to_owned(),
+            working_dir: "/srv/app".to_owned(),
+            lease: nexum_contracts::LeaseToken {
+                lease_id: "lse_1".to_owned(),
+                lease_epoch: 1,
+            },
+        };
+        ctx.remote_exec_port = Some(port);
+        ctx.lease_scope = lease_scope;
+        BuiltinToolExecutor::with_all_tools(ctx)
+    }
+
+    #[tokio::test]
+    async fn ssh_leaseのパス境界脱出と制御文字が全ツール経路でpath_deniedになる() {
+        let port = MockRemoteExecPort::new(|_| RemoteExecOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 1,
+            truncated: false,
+        });
+        let executor = ssh_test_executor(Arc::clone(&port) as Arc<dyn RemoteTargetExecPort>, None);
+
+        let forbidden_paths = [
+            "/etc/passwd",
+            "../../etc/shadow",
+            "/srv/app2/secret.txt",
+            "/srv/app/ok/../../app2/x",
+            "a\nb",
+            "a\rb",
+            "a\0b",
+        ];
+
+        for bad in forbidden_paths {
+            let err = executor
+                .execute_tool(ToolCallRequest {
+                    call_id: "r1".to_owned(),
+                    tool_name: "fs_read".to_owned(),
+                    arguments_json: json!({ "path": bad }).to_string(),
+                })
+                .await
+                .expect_err("fs_read must deny escaped path");
+            assert!(
+                matches!(err, HarnessError::PathDenied(_)),
+                "fs_read({bad:?}) -> {err:?}"
+            );
+
+            let err = executor
+                .execute_tool(ToolCallRequest {
+                    call_id: "e1".to_owned(),
+                    tool_name: "fs_edit".to_owned(),
+                    arguments_json: json!({ "path": bad, "new_text": "x" }).to_string(),
+                })
+                .await
+                .expect_err("fs_edit must deny escaped path");
+            assert!(
+                matches!(err, HarnessError::PathDenied(_)),
+                "fs_edit({bad:?}) -> {err:?}"
+            );
+
+            let err = executor
+                .execute_tool(ToolCallRequest {
+                    call_id: "l1".to_owned(),
+                    tool_name: "fs_list".to_owned(),
+                    arguments_json: json!({ "path": bad }).to_string(),
+                })
+                .await
+                .expect_err("fs_list must deny escaped path");
+            assert!(
+                matches!(err, HarnessError::PathDenied(_)),
+                "fs_list({bad:?}) -> {err:?}"
+            );
+
+            let err = executor
+                .execute_tool(ToolCallRequest {
+                    call_id: "s1".to_owned(),
+                    tool_name: "code_search".to_owned(),
+                    arguments_json: json!({ "pattern": "foo", "path": bad }).to_string(),
+                })
+                .await
+                .expect_err("code_search must deny escaped path");
+            assert!(
+                matches!(err, HarnessError::PathDenied(_)),
+                "code_search({bad:?}) -> {err:?}"
+            );
+
+            let err = executor
+                .execute_tool(ToolCallRequest {
+                    call_id: "sh1".to_owned(),
+                    tool_name: "shell_exec".to_owned(),
+                    arguments_json: json!({ "command": "pwd", "cwd": bad }).to_string(),
+                })
+                .await
+                .expect_err("shell_exec(cwd) must deny escaped path");
+            assert!(
+                matches!(err, HarnessError::PathDenied(_)),
+                "shell_exec({bad:?}) -> {err:?}"
+            );
+        }
+
+        // 1 回もリモート実行へ到達していないこと
+        assert!(port.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ssh_leaseのfs_readとfs_editはtruncatedとnulバイナリを拒否しサブスコープとbase64書込を使う()
+     {
+        // 1. truncated == true の拒否
+        let trunc_port = MockRemoteExecPort::new(|_| RemoteExecOutput {
+            exit_code: 0,
+            stdout: "partial data".to_owned(),
+            stderr: String::new(),
+            duration_ms: 1,
+            truncated: true,
+        });
+        let exec_trunc = ssh_test_executor(
+            Arc::clone(&trunc_port) as Arc<dyn RemoteTargetExecPort>,
+            None,
+        );
+        let read_err = exec_trunc
+            .execute_tool(ToolCallRequest {
+                call_id: "t1".to_owned(),
+                tool_name: "fs_read".to_owned(),
+                arguments_json: json!({ "path": "big.txt" }).to_string(),
+            })
+            .await
+            .expect_err("truncated fs_read must fail");
+        assert!(read_err.to_string().contains("truncated"));
+
+        let edit_err = exec_trunc
+            .execute_tool(ToolCallRequest {
+                call_id: "t2".to_owned(),
+                tool_name: "fs_edit".to_owned(),
+                arguments_json: json!({
+                    "path": "big.txt",
+                    "old_text": "partial",
+                    "new_text": "updated"
+                })
+                .to_string(),
+            })
+            .await
+            .expect_err("truncated fs_edit must fail");
+        assert!(edit_err.to_string().contains("truncated"));
+
+        // 2. NUL 含有バイナリの拒否
+        let bin_port = MockRemoteExecPort::new(|_| RemoteExecOutput {
+            exit_code: 0,
+            stdout: "abc\0def".to_owned(),
+            stderr: String::new(),
+            duration_ms: 1,
+            truncated: false,
+        });
+        let exec_bin =
+            ssh_test_executor(Arc::clone(&bin_port) as Arc<dyn RemoteTargetExecPort>, None);
+        let bin_read_err = exec_bin
+            .execute_tool(ToolCallRequest {
+                call_id: "b1".to_owned(),
+                tool_name: "fs_read".to_owned(),
+                arguments_json: json!({ "path": "bin.dat" }).to_string(),
+            })
+            .await
+            .expect_err("binary fs_read must fail");
+        assert!(bin_read_err.to_string().contains("binary"));
+
+        let bin_edit_err = exec_bin
+            .execute_tool(ToolCallRequest {
+                call_id: "b2".to_owned(),
+                tool_name: "fs_edit".to_owned(),
+                arguments_json: json!({
+                    "path": "bin.dat",
+                    "old_text": "abc",
+                    "new_text": "xyz"
+                })
+                .to_string(),
+            })
+            .await
+            .expect_err("binary fs_edit must fail");
+        assert!(bin_edit_err.to_string().contains("binary"));
+
+        // 3. サブスコープ伝搬 + Base64 アトミック書込 + fs_list の glob/除外
+        let ok_port = MockRemoteExecPort::new(|cmd| {
+            if cmd.contains("find ") {
+                RemoteExecOutput {
+                    exit_code: 0,
+                    stdout: "/srv/app/src/main.rs\n/srv/app/.git/config\n/srv/app/node_modules/a.js\n/srv/app/README.md\n".to_owned(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                    truncated: false,
+                }
+            } else {
+                RemoteExecOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: 1,
+                    truncated: false,
+                }
+            }
+        });
+        let exec_sub = ssh_test_executor(
+            Arc::clone(&ok_port) as Arc<dyn RemoteTargetExecPort>,
+            Some("workdir:/srv/app".to_owned()),
+        );
+        let edit_ok = exec_sub
+            .execute_tool(ToolCallRequest {
+                call_id: "w1".to_owned(),
+                tool_name: "fs_edit".to_owned(),
+                arguments_json: json!({
+                    "path": "src/main.rs",
+                    "new_text": "fn main() {}",
+                    "create_if_missing": true
+                })
+                .to_string(),
+            })
+            .await
+            .expect("atomic base64 fs_edit should succeed");
+        assert!(!edit_ok.is_error);
+
+        let list_ok = exec_sub
+            .execute_tool(ToolCallRequest {
+                call_id: "l1".to_owned(),
+                tool_name: "fs_list".to_owned(),
+                arguments_json: json!({ "glob": "**/*.rs" }).to_string(),
+            })
+            .await
+            .expect("fs_list with glob should succeed");
+        assert_eq!(list_ok.content, "src/main.rs");
+
+        let calls = ok_port.recorded_calls();
+        assert_eq!(calls[0].0, "workdir:/srv/app");
+        assert!(calls[0].1.contains("base64 -d"));
+        assert!(calls[0].1.contains("mktemp"));
+        assert_eq!(calls[1].0, "workdir:/srv/app");
     }
 }

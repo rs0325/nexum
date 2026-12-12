@@ -650,7 +650,10 @@
     "elapsed": "{{ms}} ms",
     "rowsAffected": "{{count}} rows affected",
     "truncated": "Results were truncated at {{limit}} rows.",
-    "approvalPending": "This statement writes data and awaits approval. It runs once approved in the Attention Inbox.",
+    "approvalPending": "This statement writes data and awaits approval. Approve it in the Attention Inbox, then run it again from this panel.",
+    "approvalGranted": "Approved. You can run this exact SQL once.",
+    "rerunApproved": "Run approved SQL",
+    "approvalRejected": "Not executed because the approval was not granted. Running again requests a new approval.",
     "openInbox": "Approve in Inbox"
   },
   "audit": {

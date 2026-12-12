@@ -12,14 +12,25 @@ bytes.workspace = true
 getrandom.workspace = true
 nexum-contracts.workspace = true
 nexum-core.workspace = true
+nexum-db-inspector.workspace = true
 nexum-drivers = { path = "../nexum-drivers", version = "0.5.0" }
+nexum-extensions.workspace = true
 nexum-harness.workspace = true
+nexum-lease.workspace = true
+nexum-remote.workspace = true
 nexum-storage = { path = "../nexum-storage", version = "0.5.0" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tower-http.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+russh.workspace = true
+russh-sftp.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
 tokio-tungstenite.workspace = true

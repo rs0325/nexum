@@ -281,7 +281,7 @@ impl SqliteStorage {
         let envelope_created_at_ms = u64_to_i64(envelope.timestamp_ms, "envelope.timestamp_ms")?;
         let envelope_json = serde_json::to_string(envelope)?;
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         sqlx::query(
             "INSERT INTO session_events (seq_id, session_id, turn_id, event_kind, event_json, created_at_ms) \
@@ -922,7 +922,7 @@ impl SqliteStorage {
         let options_json = serde_json::to_string(&item.options)?;
         let blocked_downstream_count = i64::from(item.blocked_downstream_count);
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         ensure_session_in_workspace(
             &mut tx,
             &item.session_id,
@@ -1055,7 +1055,7 @@ impl SqliteStorage {
         }
         let resolved_at = u64_to_i64(resolved_at_ms, "attention.resolved_at_ms")?;
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing_kind: Option<String> =
             sqlx::query_scalar("SELECT kind FROM attention_items WHERE attention_id = ?1")
                 .bind(attention_id)
@@ -1175,7 +1175,7 @@ impl SqliteStorage {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<AttentionItem>, StorageError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let adjacency = build_workspace_adjacency_on_conn(&mut tx, workspace_id).await?;
         let pending_rows: Vec<AttentionItemRow> = sqlx::query_as(
             "SELECT attention_id, workspace_id, session_id, turn_id, kind, status, title, \
@@ -1242,7 +1242,7 @@ impl SqliteStorage {
         let created_at_ms = u64_to_i64(edge.created_at_ms, "workflow_edge.created_at_ms")?;
         let edge_kind = workflow_edge_kind_to_str(edge.kind);
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(src_sid) = source_session_id {
             ensure_session_in_workspace(
                 &mut tx,
@@ -1395,7 +1395,7 @@ impl SqliteStorage {
             .transpose()?;
         let status = workflow_run_status_to_str(run.status);
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         sqlx::query(
             "INSERT INTO workflow_runs \
@@ -1601,7 +1601,7 @@ impl SqliteStorage {
             None => None,
         };
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         if let Some(Some(sid)) = update.session_id {
             let workspace_id: Option<String> = sqlx::query_scalar(
@@ -1713,7 +1713,7 @@ impl SqliteStorage {
         reason: &str,
     ) -> Result<u64, StorageError> {
         let now = u64_to_i64(now_ms, "workflow_recovery.now_ms")?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let run_ids: Vec<String> = sqlx::query_scalar(
             "UPDATE workflow_runs \

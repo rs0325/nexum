@@ -3240,7 +3240,6 @@ dependencies = [
 name = "nexum-db-inspector"
 version = "0.5.0"
 dependencies = [
- "async-trait",
  "hex",
  "nexum-contracts",
  "nexum-core",
@@ -3252,10 +3251,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "tracing",
  "url",
- "uuid",
 ]
 
 [[package]]
@@ -3345,7 +3342,6 @@ dependencies = [
 name = "nexum-remote"
 version = "0.5.0"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
  "bytes",
  "futures-util",
@@ -3364,7 +3360,6 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
- "url",
  "uuid",
 ]
 
@@ -3389,19 +3384,30 @@ version = "0.5.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "getrandom 0.4.4",
  "nexum-contracts",
  "nexum-core",
+ "nexum-db-inspector",
  "nexum-drivers",
+ "nexum-extensions",
  "nexum-harness",
+ "nexum-lease",
+ "nexum-remote",
  "nexum-storage",
+ "russh",
+ "russh-sftp",
  "serde",
  "serde_json",
+ "sqlx",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "tower-http 0.7.1",
+ "tracing",
 ]
 
 [[package]]

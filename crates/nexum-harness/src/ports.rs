@@ -28,6 +28,8 @@ pub enum HarnessError {
     PathDenied(String),
     #[error("unsupported execution target: {0}")]
     UnsupportedTarget(String),
+    #[error("lease fencing rejected: {0}")]
+    LeaseFencingRejected(String),
     #[error("hook execution failed: {0}")]
     HookExecutionFailed(String),
     #[error("tool execution failed: {0}")]
@@ -55,6 +57,7 @@ impl HarnessError {
             Self::SecretNotConfigured(_) => ErrorCode::SecretNotConfigured,
             Self::PathDenied(_) => ErrorCode::PathDenied,
             Self::UnsupportedTarget(_) => ErrorCode::UnsupportedTarget,
+            Self::LeaseFencingRejected(_) => ErrorCode::LeaseFencingRejected,
             Self::HookExecutionFailed(_) => ErrorCode::HookExecutionFailed,
             Self::ToolExecutionFailed(_)
             | Self::McpError(_)
@@ -89,7 +92,8 @@ impl From<HarnessError> for DriverError {
             | HarnessError::InvalidWorkflowDag(_)
             | HarnessError::AuthBoundaryViolation(_)
             | HarnessError::HookExecutionFailed(_)
-            | HarnessError::PathDenied(_) => {
+            | HarnessError::PathDenied(_)
+            | HarnessError::LeaseFencingRejected(_) => {
                 let code = err.error_code();
                 DriverError::Coded {
                     code,
@@ -317,6 +321,25 @@ pub trait HookExecutor: Send + Sync {
         spec: &HookSpec,
         input: &HookInput,
     ) -> Result<HookOutcome, HarnessError>;
+}
+
+/// 内蔵 MCP ツール（例: `nexum_db_schema`, `nexum_db_query`）をハーネスから透過呼び出しするブリッジポート。
+#[async_trait]
+pub trait BuiltinMcpToolBridge: Send + Sync {
+    /// 公開する内蔵 MCP ツール定義一覧を返す。
+    fn tool_definitions(&self) -> Vec<ToolDefinition>;
+
+    /// 指定ツール名がこのブリッジの担当対象かを返す。
+    fn handles_tool(&self, tool_name: &str) -> bool;
+
+    /// 内蔵 MCP ツールを実行する。
+    async fn call_tool(
+        &self,
+        tool_name: &str,
+        call_id: &str,
+        arguments: Value,
+        session_id: Option<&str>,
+    ) -> Result<ToolExecutionOutput, HarnessError>;
 }
 
 #[cfg(test)]

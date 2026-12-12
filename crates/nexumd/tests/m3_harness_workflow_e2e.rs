@@ -187,6 +187,7 @@ async fn start_test_daemon(
         secret_store: Some(Arc::clone(&secret_store) as Arc<dyn nexum_core::secrets::SecretStore>),
         harness_transport_override: None,
         provider_endpoint_overrides: overrides,
+        ..DaemonOptions::default()
     };
     let daemon = start_daemon_with_options(server_config(data_dir), extra_drivers, options)
         .await

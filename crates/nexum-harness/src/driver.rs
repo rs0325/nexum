@@ -19,6 +19,7 @@ use nexum_contracts::{
 };
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::new_id;
+use nexum_core::lease::RemoteTargetExecPort;
 use nexum_core::secrets::SecretStore;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
@@ -34,12 +35,13 @@ use crate::llm::{
     LlmSummaryGenerator, LlmTransport, calculate_cost_usd, is_loopback_endpoint,
     resolve_compactor_route,
 };
-use crate::mcp::{RmcpClientPool, parse_mcp_tool_name};
+use crate::mcp::{McpFilterPolicy, RmcpClientPool, parse_mcp_tool_name};
 use crate::policy::{BudgetTracker, PolicyEvaluationInput, PolicyEvaluator};
 use crate::ports::{
-    AttentionBridge, AttentionRequest, ChatMessage, ChatRole, HarnessError, HookAction,
-    HookExecutor, HookInput, LlmChatRequest, LlmStreamDelta, McpToolBridge, SubagentSpawnRequest,
-    SubagentSpawnResult, SubagentSpawner, ToolCallRequest, ToolExecutionOutput, ToolExecutor,
+    AttentionBridge, AttentionRequest, BuiltinMcpToolBridge, ChatMessage, ChatRole, HarnessError,
+    HookAction, HookExecutor, HookInput, LlmChatRequest, LlmStreamDelta, McpToolBridge,
+    SubagentSpawnRequest, SubagentSpawnResult, SubagentSpawner, ToolCallRequest,
+    ToolExecutionOutput, ToolExecutor,
 };
 use crate::prompt::{PromptBuildInput, build_system_prompt, resolve_model_route};
 use crate::tools::{BuiltinToolExecutor, ToolExecutionContext, builtin_tool_definitions};
@@ -71,6 +73,8 @@ pub struct NexumHarnessDriver {
     subagent_spawner_factory: Arc<std::sync::RwLock<Option<SubagentSpawnerFactory>>>,
     compaction_recorder: Option<Arc<dyn CompactionRecorder>>,
     workspace_root_resolver: Option<Arc<dyn WorkspaceRootResolver>>,
+    remote_exec_port: Option<Arc<dyn RemoteTargetExecPort>>,
+    builtin_mcp_bridge: Option<Arc<dyn BuiltinMcpToolBridge>>,
     active_sessions: Arc<RwLock<HashMap<String, Weak<HarnessLiveSession>>>>,
 }
 
@@ -91,6 +95,8 @@ impl NexumHarnessDriver {
             subagent_spawner_factory: Arc::new(std::sync::RwLock::new(None)),
             compaction_recorder: None,
             workspace_root_resolver: None,
+            remote_exec_port: None,
+            builtin_mcp_bridge: None,
             active_sessions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -126,6 +132,18 @@ impl NexumHarnessDriver {
         resolver: Arc<dyn WorkspaceRootResolver>,
     ) -> Self {
         self.workspace_root_resolver = Some(resolver);
+        self
+    }
+
+    /// `ExecutionTarget::SshLease` 向けのリモート実行ポートを設定する。
+    pub fn with_remote_exec_port(mut self, port: Arc<dyn RemoteTargetExecPort>) -> Self {
+        self.remote_exec_port = Some(port);
+        self
+    }
+
+    /// 内蔵 DB MCP ツール等を提供する `BuiltinMcpToolBridge` を設定する。
+    pub fn with_builtin_mcp_bridge(mut self, bridge: Arc<dyn BuiltinMcpToolBridge>) -> Self {
+        self.builtin_mcp_bridge = Some(bridge);
         self
     }
 
@@ -203,7 +221,7 @@ impl AgentDriver for NexumHarnessDriver {
             supports_native_resume: true,
             supports_fork_session: true,
             supports_cancel: true,
-            supports_remote_target: false,
+            supports_remote_target: self.remote_exec_port.is_some(),
             auth_layer: AuthLayer::ApiKeyOrIam,
         }
     }
@@ -233,10 +251,17 @@ impl AgentDriver for NexumHarnessDriver {
         Box::pin(async move {
             let working_dir = match &spec.target {
                 ExecutionTarget::Local { working_dir } => PathBuf::from(working_dir),
-                ExecutionTarget::SshLease { target_id, .. } => {
-                    return Err(DriverError::UnsupportedTarget(format!(
-                        "SSH lease target '{target_id}' is not supported by nexum-harness in M3"
-                    )));
+                ExecutionTarget::SshLease {
+                    target_id,
+                    working_dir,
+                    ..
+                } => {
+                    if self.remote_exec_port.is_none() {
+                        return Err(DriverError::UnsupportedTarget(format!(
+                            "SSH lease target '{target_id}' requires remote_exec_port on nexum-harness"
+                        )));
+                    }
+                    PathBuf::from(working_dir)
                 }
             };
 
@@ -355,6 +380,8 @@ impl AgentDriver for NexumHarnessDriver {
                 mcp_pool,
                 subagent_spawner,
                 compaction_recorder: self.compaction_recorder.clone(),
+                remote_exec_port: self.remote_exec_port.clone(),
+                builtin_mcp_bridge: self.builtin_mcp_bridge.clone(),
                 event_tx,
                 conversation: Arc::new(Mutex::new(ConversationState {
                     messages: Vec::new(),
@@ -417,6 +444,8 @@ pub struct HarnessLiveSession {
     mcp_pool: Arc<RmcpClientPool>,
     subagent_spawner: Option<Arc<dyn SubagentSpawner>>,
     compaction_recorder: Option<Arc<dyn CompactionRecorder>>,
+    remote_exec_port: Option<Arc<dyn RemoteTargetExecPort>>,
+    builtin_mcp_bridge: Option<Arc<dyn BuiltinMcpToolBridge>>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     conversation: Arc<Mutex<ConversationState>>,
     pending_attentions: Arc<Mutex<HashMap<String, oneshot::Sender<AttentionDecision>>>>,
@@ -595,6 +624,8 @@ impl LiveSession for HarnessLiveSession {
                 mcp_pool: Arc::clone(&self.mcp_pool),
                 subagent_spawner: self.subagent_spawner.clone(),
                 compaction_recorder: self.compaction_recorder.clone(),
+                remote_exec_port: self.remote_exec_port.clone(),
+                builtin_mcp_bridge: self.builtin_mcp_bridge.clone(),
                 event_tx: self.event_tx.clone(),
                 conversation: Arc::clone(&self.conversation),
                 pending_attentions: Arc::clone(&self.pending_attentions),
@@ -798,6 +829,8 @@ struct TurnExecutionContext {
     mcp_pool: Arc<RmcpClientPool>,
     subagent_spawner: Option<Arc<dyn SubagentSpawner>>,
     compaction_recorder: Option<Arc<dyn CompactionRecorder>>,
+    remote_exec_port: Option<Arc<dyn RemoteTargetExecPort>>,
+    builtin_mcp_bridge: Option<Arc<dyn BuiltinMcpToolBridge>>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     conversation: Arc<Mutex<ConversationState>>,
     pending_attentions: Arc<Mutex<HashMap<String, oneshot::Sender<AttentionDecision>>>>,
@@ -974,8 +1007,18 @@ impl TurnExecutionContext {
                 }
             }
 
-            // 軸 3: ツール定義収集（組み込み + MCP）
+            // 軸 3: ツール定義収集（組み込み + 内蔵 MCP + 外部 MCP）
             let mut tool_defs = builtin_tool_definitions(&self.effective_builtin_tools);
+            if let Some(bridge) = &self.builtin_mcp_bridge {
+                tool_defs.extend(bridge.tool_definitions().into_iter().filter(|def| {
+                    McpFilterPolicy::is_allowed(
+                        "builtin",
+                        &def.name,
+                        &self.config.tools,
+                        self.role.as_deref(),
+                    )
+                }));
+            }
             if !self.mcp_pool.connected_server_ids().await.is_empty() {
                 match self.mcp_pool.list_mcp_tools().await {
                     Ok(mcp_tools) => tool_defs.extend(mcp_tools),
@@ -1519,6 +1562,58 @@ impl TurnExecutionContext {
         }
     }
 
+    async fn evaluate_builtin_mcp_access(
+        &self,
+        call: &ToolCallRequest,
+    ) -> Option<ToolExecutionOutput> {
+        if !McpFilterPolicy::is_allowed(
+            "builtin",
+            &call.tool_name,
+            &self.config.tools,
+            self.role.as_deref(),
+        ) {
+            let reason = format!(
+                "builtin MCP tool '{}' is denied by MCP filter policy",
+                call.tool_name
+            );
+            return Some(ToolExecutionOutput {
+                call_id: call.call_id.clone(),
+                tool_name: call.tool_name.clone(),
+                content: format!("Error: {reason}"),
+                is_error: true,
+                summary: Some(reason),
+            });
+        }
+
+        let target_kind = match &self.target {
+            ExecutionTarget::Local { .. } => PolicyTargetKind::Local,
+            ExecutionTarget::SshLease { .. } => PolicyTargetKind::SshLease,
+        };
+        let policy_eval = {
+            let state = self.conversation.lock().await;
+            state.policy_evaluator.evaluate(&PolicyEvaluationInput {
+                tool: &call.tool_name,
+                target_kind,
+                command: None,
+                path: None,
+            })
+        };
+        if policy_eval.decision == PolicyDecision::Deny {
+            let reason = policy_eval
+                .reason
+                .unwrap_or_else(|| format!("tool '{}' denied by policy", call.tool_name));
+            Some(ToolExecutionOutput {
+                call_id: call.call_id.clone(),
+                tool_name: call.tool_name.clone(),
+                content: format!("Error: {reason}"),
+                is_error: true,
+                summary: Some(reason),
+            })
+        } else {
+            None
+        }
+    }
+
     async fn execute_single_tool_call(
         &self,
         turn_id: &str,
@@ -1533,11 +1628,21 @@ impl TurnExecutionContext {
         })
         .await;
 
+        let is_builtin_mcp = self
+            .builtin_mcp_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.handles_tool(&call.tool_name));
+
         let mut args_value: Value =
             serde_json::from_str(&call.arguments_json).unwrap_or(Value::Null);
-        let mut blocked_output = self
-            .evaluate_tool_policy(turn_id, &call, &args_value, attention_bridge)
-            .await?;
+        // 内蔵 DB MCP ツール（nexum_db_schema / nexum_db_query）は McpFilterPolicy を適用した上で、
+        // 固有の SQL 承認ゲートを持つため汎用 PolicyDecision::Ask による二重承認カード起票を回避する（Deny ルールのみ適用）。
+        let mut blocked_output = if is_builtin_mcp {
+            self.evaluate_builtin_mcp_access(&call).await
+        } else {
+            self.evaluate_tool_policy(turn_id, &call, &args_value, attention_bridge)
+                .await?
+        };
 
         // 軸 5: pre_tool_use フック（ポリシー通過時のみ実行）
         if blocked_output.is_none()
@@ -1577,19 +1682,45 @@ impl TurnExecutionContext {
                         call.arguments_json =
                             serde_json::to_string(&args_value).unwrap_or_else(|_| "{}".to_owned());
                         // 引数書き換え後はポリシーを再評価して権限昇格を防止する
-                        blocked_output = self
-                            .evaluate_tool_policy(turn_id, &call, &args_value, attention_bridge)
-                            .await?;
+                        blocked_output = if is_builtin_mcp {
+                            self.evaluate_builtin_mcp_access(&call).await
+                        } else {
+                            self.evaluate_tool_policy(turn_id, &call, &args_value, attention_bridge)
+                                .await?
+                        };
                     }
                 }
                 HookAction::Continue => {}
             }
         }
 
-        // 軸 3: ネイティブ 7 ツールまたは MCP ツール実行
+        // 軸 3: ネイティブ 7 ツール・内蔵 MCP・外部 MCP ツール実行
         let tool_was_executed = blocked_output.is_none();
         let mut raw_output = if let Some(blocked) = blocked_output {
             blocked
+        } else if is_builtin_mcp && let Some(bridge) = &self.builtin_mcp_bridge {
+            match self
+                .run_cancellable(bridge.call_tool(
+                    &call.tool_name,
+                    &call.call_id,
+                    args_value.clone(),
+                    Some(&self.session_id),
+                ))
+                .await
+            {
+                Ok(out) => out,
+                Err(HarnessError::Cancelled) => return Err(HarnessError::Cancelled),
+                Err(HarnessError::LeaseFencingRejected(msg)) => {
+                    return Err(HarnessError::LeaseFencingRejected(msg));
+                }
+                Err(err) => ToolExecutionOutput {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.tool_name.clone(),
+                    content: format!("Error: {err}"),
+                    is_error: true,
+                    summary: Some(err.to_string()),
+                },
+            }
         } else if let Some((server_id, tool_name)) = parse_mcp_tool_name(&call.tool_name) {
             match self
                 .run_cancellable(self.mcp_pool.call_mcp_tool(
@@ -1645,6 +1776,8 @@ impl TurnExecutionContext {
                 subagent_spawner: wrapped_spawner,
                 output_delta_tx: Some(delta_tx),
                 turn_id: Some(turn_id.to_owned()),
+                remote_exec_port: self.remote_exec_port.clone(),
+                lease_scope: None,
             };
             let executor = BuiltinToolExecutor::new(tool_ctx, self.effective_builtin_tools.clone());
             let exec_result = self
@@ -1656,6 +1789,9 @@ impl TurnExecutionContext {
             match exec_result {
                 Ok(out) => out,
                 Err(HarnessError::Cancelled) => return Err(HarnessError::Cancelled),
+                Err(HarnessError::LeaseFencingRejected(msg)) => {
+                    return Err(HarnessError::LeaseFencingRejected(msg));
+                }
                 Err(err) => ToolExecutionOutput {
                     call_id: call.call_id.clone(),
                     tool_name: call.tool_name.clone(),
@@ -1768,6 +1904,7 @@ fn error_code_str(err: &HarnessError) -> &'static str {
         HarnessError::SecretNotConfigured(_) => "secret_not_configured",
         HarnessError::PathDenied(_) => "path_denied",
         HarnessError::UnsupportedTarget(_) => "unsupported_target",
+        HarnessError::LeaseFencingRejected(_) => "lease_fencing_rejected",
         HarnessError::HookExecutionFailed(_) => "hook_execution_failed",
         HarnessError::ToolExecutionFailed(_)
         | HarnessError::McpError(_)
@@ -1775,5 +1912,303 @@ fn error_code_str(err: &HarnessError) -> &'static str {
         | HarnessError::Cancelled
         | HarnessError::Io(_)
         | HarnessError::Internal(_) => "internal_error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use nexum_contracts::{RoleToolsOverride, ToolsAxisConfig};
+    use nexum_core::presets::load_builtin_providers;
+    use nexum_core::secrets::InMemorySecretStore;
+
+    use super::*;
+    use crate::llm::LlmDeltaStream;
+    use crate::ports::{LlmTokenUsage, ToolDefinition};
+
+    struct StubDbMcpBridge {
+        call_count: AtomicUsize,
+    }
+
+    impl StubDbMcpBridge {
+        fn new() -> Self {
+            Self {
+                call_count: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BuiltinMcpToolBridge for StubDbMcpBridge {
+        fn tool_definitions(&self) -> Vec<ToolDefinition> {
+            vec![
+                ToolDefinition {
+                    name: "nexum_db_schema".to_owned(),
+                    description: "inspect schema".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                },
+                ToolDefinition {
+                    name: "nexum_db_query".to_owned(),
+                    description: "run query".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                },
+            ]
+        }
+
+        fn handles_tool(&self, tool_name: &str) -> bool {
+            matches!(tool_name, "nexum_db_schema" | "nexum_db_query")
+        }
+
+        async fn call_tool(
+            &self,
+            tool_name: &str,
+            call_id: &str,
+            _arguments: Value,
+            _session_id: Option<&str>,
+        ) -> Result<ToolExecutionOutput, HarnessError> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: tool_name.to_owned(),
+                content: "ok".to_owned(),
+                is_error: false,
+                summary: Some("ok".to_owned()),
+            })
+        }
+    }
+
+    struct CapturingDbToolTransport {
+        seen_tool_names: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        requested_tool: String,
+        step: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl LlmTransport for CapturingDbToolTransport {
+        async fn stream_chat(
+            &self,
+            request: LlmChatRequest,
+        ) -> Result<LlmDeltaStream, HarnessError> {
+            self.seen_tool_names
+                .lock()
+                .unwrap()
+                .push(request.tools.iter().map(|t| t.name.clone()).collect());
+            let step = {
+                let mut g = self.step.lock().unwrap();
+                let cur = *g;
+                *g += 1;
+                cur
+            };
+            let deltas = if step == 0 {
+                vec![
+                    LlmStreamDelta::ToolCallRequested {
+                        call: ToolCallRequest {
+                            call_id: "call_db_1".to_owned(),
+                            tool_name: self.requested_tool.clone(),
+                            arguments_json: "{}".to_owned(),
+                        },
+                    },
+                    LlmStreamDelta::Usage {
+                        usage: LlmTokenUsage {
+                            input_tokens: 1,
+                            output_tokens: 1,
+                            estimated_cost_usd: 0.0,
+                        },
+                    },
+                    LlmStreamDelta::Done,
+                ]
+            } else {
+                vec![
+                    LlmStreamDelta::TextDelta {
+                        delta: "done".to_owned(),
+                    },
+                    LlmStreamDelta::Done,
+                ]
+            };
+            Ok(Box::pin(futures_util::stream::iter(
+                deltas.into_iter().map(Ok),
+            )))
+        }
+    }
+
+    #[test]
+    fn 内蔵db_mcpツールにmcp_filter_policyがツール名単体およびロール別で適用される() {
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            "no_mcp".to_owned(),
+            RoleToolsOverride {
+                builtin: None,
+                mcp_allow: Some(vec![]),
+                mcp_deny: vec![],
+            },
+        );
+        let cfg = ToolsAxisConfig {
+            mcp_allow: vec!["*".to_owned()],
+            mcp_deny: vec!["*nexum_db_query*".to_owned()],
+            roles,
+            ..ToolsAxisConfig::default()
+        };
+
+        assert!(McpFilterPolicy::is_allowed(
+            "builtin",
+            "nexum_db_schema",
+            &cfg,
+            None
+        ));
+        assert!(!McpFilterPolicy::is_allowed(
+            "builtin",
+            "nexum_db_query",
+            &cfg,
+            None
+        ));
+        assert!(!McpFilterPolicy::is_allowed(
+            "builtin",
+            "nexum_db_schema",
+            &cfg,
+            Some("no_mcp")
+        ));
+        assert!(!McpFilterPolicy::is_allowed(
+            "builtin",
+            "nexum_db_query",
+            &cfg,
+            Some("no_mcp")
+        ));
+    }
+
+    #[tokio::test]
+    async fn harness実行時にmcp_denyとrole_mcp_allow空配列が内蔵db_mcpツールを公開と実行の両面で拒否する()
+     {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(ws.join(".nexum").join("harnesses")).expect("create harnesses dir");
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+        // ケース 1: tools.mcp_deny = ["*"]
+        let deny_all_toml = r#"
+schema_version = 1
+name = "deny_all_db"
+display_name = "Deny All DB"
+description = "test"
+
+[tools]
+mcp_allow = ["*"]
+mcp_deny = ["*"]
+"#;
+        std::fs::write(
+            ws.join(".nexum").join("harnesses").join("deny_all_db.toml"),
+            deny_all_toml,
+        )
+        .expect("write deny_all_db.toml");
+
+        // ケース 2: ロール locked で mcp_allow = []
+        let role_locked_toml = r#"
+schema_version = 1
+name = "role_locked_db"
+display_name = "Role Locked DB"
+description = "test"
+
+[tools]
+mcp_allow = ["*"]
+mcp_deny = []
+
+[tools.roles.locked]
+mcp_allow = []
+"#;
+        std::fs::write(
+            ws.join(".nexum")
+                .join("harnesses")
+                .join("role_locked_db.toml"),
+            role_locked_toml,
+        )
+        .expect("write role_locked_db.toml");
+
+        for (harness_name, role, tool_name) in [
+            ("deny_all_db", None, "nexum_db_schema"),
+            (
+                "role_locked_db",
+                Some("locked".to_owned()),
+                "nexum_db_query",
+            ),
+        ] {
+            let secrets = Arc::new(InMemorySecretStore::new());
+            secrets
+                .set_provider_key("openai", "sk-test-dummy".into())
+                .expect("set key");
+            let seen_tools = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let transport = Arc::new(CapturingDbToolTransport {
+                seen_tool_names: Arc::clone(&seen_tools),
+                requested_tool: tool_name.to_owned(),
+                step: std::sync::Mutex::new(0),
+            });
+            let bridge = Arc::new(StubDbMcpBridge::new());
+            let driver = NexumHarnessDriver::new(
+                data_dir.clone(),
+                secrets,
+                load_builtin_providers(),
+                transport,
+            )
+            .with_builtin_mcp_bridge(Arc::clone(&bridge) as Arc<dyn BuiltinMcpToolBridge>);
+
+            let (tx, mut rx) = mpsc::channel(64);
+            let live = driver
+                .start_session(
+                    SessionStartSpec {
+                        session_id: format!("ses_{harness_name}"),
+                        driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+                        target: ExecutionTarget::Local {
+                            working_dir: ws.to_string_lossy().into_owned(),
+                        },
+                        resume_external_id: None,
+                        fork_session: false,
+                        model_override: None,
+                        harness_name: Some(harness_name.to_owned()),
+                        harness_role: role,
+                    },
+                    tx,
+                )
+                .await
+                .expect("start_session");
+
+            live.send_turn(DriverTurnInput {
+                turn_id: format!("turn_{harness_name}"),
+                prompt: "run db tool".to_owned(),
+            })
+            .await
+            .expect("send_turn");
+
+            let mut saw_tool_error = false;
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    NormalizedAgentEvent::ToolCallCompleted {
+                        call_id, is_error, ..
+                    } if call_id == "call_db_1" => {
+                        assert!(is_error, "{harness_name} must reject {tool_name}");
+                        saw_tool_error = true;
+                    }
+                    NormalizedAgentEvent::TurnFinished { .. } => break,
+                    _ => {}
+                }
+            }
+            live.shutdown().await.expect("shutdown");
+
+            assert!(saw_tool_error, "{harness_name} should complete with error");
+            assert_eq!(
+                bridge.call_count.load(Ordering::SeqCst),
+                0,
+                "blocked builtin MCP tool must never reach bridge.call_tool"
+            );
+            let advertised = seen_tools.lock().unwrap();
+            assert!(!advertised.is_empty());
+            assert!(
+                !advertised[0]
+                    .iter()
+                    .any(|n| n == "nexum_db_schema" || n == "nexum_db_query"),
+                "denied builtin MCP tools must not be advertised to LLM: {:?}",
+                advertised[0]
+            );
+        }
     }
 }
