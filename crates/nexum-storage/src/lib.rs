@@ -2,10 +2,15 @@
 //! Nexum 永続化層（SQLite WAL + FTS5 + `seq_id` イベントログ）。
 
 mod error;
+pub mod lease_scope;
+pub mod lease_types;
+pub mod postgres;
+mod remote;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nexum_contracts::{
@@ -20,6 +25,14 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
 pub use error::StorageError;
+pub use lease_types::{
+    LeaseAcquireOutcome, LeaseAcquireRequest, LeaseEventNotification, LeaseGraceOutcome,
+    LeaseInvalidation, LeaseListFilter, LeaseRecoveryOutcome, LeaseReleaseOutcome,
+    LeaseRevokeOutcome, LeaseTickOutcome,
+};
+pub use postgres::{
+    LEASE_EVENTS_CHANNEL, PgLeaseEventListener, PostgresSharedStorage, SHARED_MIGRATION_SQL,
+};
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: u32 = 8;
@@ -117,10 +130,14 @@ impl<'a> WorkflowStageStatusUpdate<'a> {
     }
 }
 
+type LeasePrincipalLockMap =
+    Arc<tokio::sync::Mutex<HashMap<(String, String), std::sync::Weak<tokio::sync::Mutex<()>>>>>;
+
 /// SQLite ベースの Nexum 永続化ストア。
 #[derive(Clone, Debug)]
 pub struct SqliteStorage {
     pool: SqlitePool,
+    pub(crate) lease_locks: LeasePrincipalLockMap,
 }
 
 impl SqliteStorage {
@@ -144,7 +161,10 @@ impl SqliteStorage {
             .connect_with(options)
             .await?;
 
-        let storage = Self { pool };
+        let storage = Self {
+            pool,
+            lease_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
         storage.run_migrations().await?;
         Ok(storage)
     }
@@ -168,7 +188,10 @@ impl SqliteStorage {
             .connect_with(options)
             .await?;
 
-        let storage = Self { pool };
+        let storage = Self {
+            pool,
+            lease_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
         storage.run_migrations().await?;
         Ok(storage)
     }
@@ -2605,12 +2628,12 @@ fn ensure_parent_dir(db_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn u64_to_i64(value: u64, field: &str) -> Result<i64, StorageError> {
+pub(crate) fn u64_to_i64(value: u64, field: &str) -> Result<i64, StorageError> {
     i64::try_from(value)
         .map_err(|_| StorageError::InvalidData(format!("{field} overflows i64: {value}")))
 }
 
-fn i64_to_u64(value: i64, field: &str) -> Result<u64, StorageError> {
+pub(crate) fn i64_to_u64(value: i64, field: &str) -> Result<u64, StorageError> {
     u64::try_from(value)
         .map_err(|_| StorageError::InvalidData(format!("{field} must be non-negative: {value}")))
 }
