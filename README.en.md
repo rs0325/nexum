@@ -1,0 +1,228 @@
+# Nexum
+
+**English** | [日本語](README.md)
+
+`v1.0` | **MIT License** | Windows / macOS / Linux
+
+Nexum is a lightweight, fast-starting multi-AI agent orchestration application.
+It consists of a single-binary Rust background daemon (**`nexumd`**), a thin **Tauri v2** desktop shell, and a **single React UI** shared between desktop and mobile PWA.
+
+## Architecture Overview
+
+Agent execution, SSH/SFTP, exclusive leasing, and persistent storage are isolated from the GUI process. Clients (the Tauri v2 desktop shell and mobile PWA) connect to a single `nexumd` daemon.
+
+```mermaid
+flowchart LR
+  subgraph Clients["Client Layer (apps/web: Vite + React)"]
+    Desktop["Tauri v2 Shell (nexum-desktop)\nOS WebView + System Tray"]
+    Mobile["Mobile / Remote PC (PWA)\nTailscale HTTPS Recommended"]
+  end
+
+  subgraph Daemon["nexumd (Rust Background Daemon)"]
+    RPC["HTTP / JSON-RPC / WebSocket\n(seq_id sync / Binary PTY)"]
+    Auth["Two-Layer Auth & Web Push\n(Loopback / QR + Passkey / VAPID)"]
+    Core["Orchestrator / Attention Inbox\n(nexum-core)"]
+    Lease["Lease Engine\n(nexum-lease)"]
+    Drivers["AgentDriver Layer\n(nexum-drivers / nexum-harness)"]
+    Storage["Storage\n(nexum-storage: SQLite / PostgreSQL)"]
+  end
+
+  Desktop <-->|"127.0.0.1 Token + WS"| RPC
+  Mobile <-->|"HTTPS + __Host- Cookie + WS"| RPC
+  RPC --> Auth --> Core
+  Core <--> Lease
+  Core <--> Drivers
+  Core <--> Storage
+  Lease <--> Storage
+  Drivers --> Remote["SSH / SFTP / Cloud Tunnels\n(nexum-remote / nexum-db-inspector)"]
+```
+
+### Workspace Layout (12 Crates + Shared Types + Single Web UI)
+
+| Path | Responsibility |
+| :--- | :--- |
+| `crates/nexum-contracts` | Single source of truth for RPC, event, lease, harness, and PWA contract types (TS codegen source) |
+| `crates/nexum-core` | Session orchestration core, Attention Inbox, config/brand loader, `AgentDriver` / `SessionImporter` traits |
+| `crates/nexum-storage` | `sqlx` persistence (SQLite WAL + FTS5 default / PostgreSQL shared ledger mode), migrations `0001`–`0005` and PG `0001` |
+| `crates/nexum-drivers` | External agent drivers (4 ACP drivers + Claude Code CLI + Mock), `portable-pty` manager, Git worktree manager |
+| `crates/nexum-harness` | Built-in 7-axis customizable harness (`genai` SSE, `rmcp` MCP client, 6 hooks, stage DAG runner) |
+| `crates/nexum-lease` | `host + os_user + scope` exclusive lease engine, `lease_epoch` fencing, wait queue, secret-masked audit logs |
+| `crates/nexum-remote` | `russh` / `russh-sftp` transport, port forwarding, `ProxyJump` / `ProxyCommand` / GCP IAP / AWS SSM connectors |
+| `crates/nexum-db-inspector` | Target workspace DB inspector (SQLite / PostgreSQL / MySQL) and `sqlparser` fail-closed approval-gated DB MCP |
+| `crates/nexum-importer` | Read-only session importers (Codex / Gemini CLI / OpenCode / Claude Code / T3 Code) |
+| `crates/nexum-extensions` | **Fork Boundary #3**: extension registration point for extra `AgentDriver` / `CloudConnector` / `SessionImporter` (`registry.rs`) |
+| `crates/nexumd` | Background daemon (HTTP / JSON-RPC / WS / PWA hosting / QR + Passkey auth / self-contained VAPID Web Push) |
+| `crates/nexum-desktop` | Thin Tauri v2 desktop shell (2-stage tray residency, single instance, automatic daemon launch) |
+| `packages/rpc-types` | Auto-generated TypeScript types from `nexum-contracts` (do not edit manually) |
+| `apps/web` | Single React + Vite UI shared by desktop and mobile PWA (**Fork Boundary #4**: `src/extensions/`) |
+
+See [docs/architecture.md](docs/architecture.md) for full architectural details (in Japanese).
+
+## Key Features (v1.0)
+
+1. **External Agent Integration, PTY & Git Worktrees**
+   - Connects external agents (`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`) behind the unified `AgentDriver` contract ([presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)).
+   - Includes `portable-pty` + `@xterm/xterm` terminals and Git worktree isolation for parallel agent work.
+2. **Built-in 7-Axis Customizable Harness (`nexum-harness`)**
+   - In-process Rust harness built on `genai` SSE normalization and `rmcp` MCP client.
+   - 7 axes: `[prompt]` composition & Prompt Inspector / `[context]` compaction & scratch offload / `[tools]` native tools & MCP allow/deny / `[policy]` approval rules & budget circuit breaker / `[hooks]` 6 `stdio JSON` lifecycle hooks / `[models]` role-based routing / `[workflow]` stage DAG execution.
+3. **Remote SSH/SFTP, Cloud Connectors & Exclusive Lease Engine**
+   - Async SSH/SFTP via `russh` / `russh-sftp` supporting standard SSH, Tailscale, `ProxyJump` / `ProxyCommand`, GCP IAP (`gcloud`), AWS SSM (`aws` + `session-manager-plugin`), and Colab Enterprise presets.
+   - Exclusive leasing keyed by `host + os_user + scope` with `lease_epoch` fencing, wait queue, disconnect grace period, forced revocation, and audit logging. Switchable from SQLite to PostgreSQL shared ledger mode for multi-machine teams.
+4. **Workspace DB Inspector & Approval-Gated Built-in DB MCP**
+   - Connects to target workspace databases (PostgreSQL / MySQL / SQLite) and exposes `nexum_db_schema` / `nexum_db_query` MCP tools.
+   - Uses `sqlparser` fail-closed static classification to route mutating, DDL, and multi-statement queries through a SHA-256 approval gate in the Attention Inbox.
+5. **Attention Inbox & 3 Instant Views**
+   - Centralizes tool approvals, clarification questions, lease conflicts, secret inputs, and stage/budget gates in the **Attention Inbox**, prioritized by downstream block count and wait time.
+   - Instantly switches between **Workspace Dock** (`dockview-react`), **Workflow Canvas** (`@xyflow/react` DAG & lease state), and **Triage Inbox** (one-key responses) over a single normalized state store.
+6. **Mobile Remote PWA & Self-Contained Web Push**
+   - Responsive PWA (`/manifest.webmanifest`, `/sw.js`), recommended over **Tailscale HTTPS (`tailscale serve`)**.
+   - Protected by 60-second single-use QR pairing, pure-Rust WebAuthn Passkeys, `__Host-` HttpOnly cookies, and instant device revocation (WS `4401` disconnect).
+   - Self-contained ECDSA P-256 **VAPID Web Push** (RFC 8291/8292 with `410 Gone` cleanup) plus optional webhook delivery (Discord / Slack / ntfy).
+7. **Read-Only Session Import**
+   - Non-destructively imports conversation logs from Codex, Gemini CLI, OpenCode, Claude Code, and T3 Code for browsing, full-text search, and forking into another agent.
+
+## Two-Layer Authentication Policy
+
+- **Built-in Harness (`AuthLayer::ApiKeyOrIam`)**: Connects directly using OS keyring API keys or cloud IAM credentials.
+- **Subscription CLI (`AuthLayer::PlanCli`)**: Strictly isolated to official CLI authentication.
+- **No Silent Fallback**: When subscription CLI authentication fails, Nexum never silently falls back to metered API billing.
+
+## Installation (Windows / macOS / Linux)
+
+### 1. Prebuilt Releases
+
+Download platform archives from GitHub Releases:
+
+| OS | Desktop Bundle (Tauri v2 + `nexumd`) | Headless Daemon |
+| :--- | :--- | :--- |
+| **Windows (x64)** | MSI / NSIS installer | `nexumd.exe` standalone binary |
+| **macOS (Apple Silicon / Intel)** | DMG / `.app` bundle | `nexumd` standalone binary |
+| **Linux (x64)** | AppImage / `.deb` | `nexumd` standalone binary |
+
+Release archives bundle `THIRD_PARTY_NOTICES.html` with full third-party dependency licenses and notices.
+
+### 2. Build from Source
+
+#### Prerequisites
+
+- **Rust** (stable toolchain with `rustfmt` and `clippy`)
+- **Node.js** (24+ recommended)
+- **pnpm** (can be enabled via `corepack enable`)
+- **OS-specific system dependencies**:
+  - **Windows**: Visual Studio Build Tools (MSVC) and WebView2 Runtime
+  - **macOS**: Xcode Command Line Tools (`xcode-select --install`)
+  - **Linux (Debian / Ubuntu)**:
+    ```bash
+    sudo apt-get update
+    sudo apt-get install -y \
+      build-essential pkg-config libssl-dev \
+      libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+      librsvg2-dev libgtk-3-dev patchelf
+    ```
+
+#### Build Commands
+
+```bash
+# Build the Web frontend
+pnpm install --frozen-lockfile
+pnpm --dir apps/web build
+
+# Build daemon and desktop shell (Release)
+cargo build --release -p nexumd -p nexum-desktop
+```
+
+## Quick Start
+
+### Desktop Launch
+
+Launching `nexum-desktop` automatically starts the sibling `nexumd` binary in the background using 2-stage tray residency. Closing the window enters Stage 1 (hidden for instant resume); after the idle timeout (or via tray menu), Stage 2 releases the WebView while keeping `nexumd` resident.
+
+Note: In `v1.0`, headless/CLI operation uses the `nexumd` binary directly (`cli_name = "nexum"` is declared in `branding/brand.toml`).
+
+### Headless Daemon (`nexumd`)
+
+```bash
+nexumd \
+  --host 127.0.0.1 \
+  --port 47820 \
+  --data-dir /path/to/nexum-data \
+  --web-dist-dir apps/web/dist
+```
+
+CLI options:
+
+| Option | Description |
+| :--- | :--- |
+| `--host <addr>` | Listen address (default: `127.0.0.1`) |
+| `--port <u16>` | Listen port (default: `47820`) |
+| `--data-dir <path>` | Directory for SQLite DB, auth tokens, and local state |
+| `--web-dist-dir <path>` | Static directory serving the Web UI / PWA (e.g., `apps/web/dist`) |
+| `--remote-origin <url>` | Allowed HTTPS origin(s) for remote access (comma-separated) |
+| `-h`, `--help` | Show usage help |
+
+Key HTTP endpoints:
+
+- `GET /health`: Health check
+- `POST /api/rpc`: JSON-RPC 2.0 endpoint
+- `GET /ws`, `GET /ws/pty/{pty_id}`: Event stream / binary PTY stream
+- `GET /manifest.webmanifest`, `GET /sw.js`: PWA manifest / Service Worker
+- `GET /notices`, `GET /third-party-notices.html`: Third-party license notices (also viewable in the top-bar About modal)
+
+### Mobile Remote Access (Tailscale HTTPS Recommended)
+
+1. Expose local `nexumd` over HTTPS using `tailscale serve`.
+2. Start `nexumd` with `--remote-origin https://<your-host>.<tailnet>.ts.net` and `--web-dist-dir apps/web/dist`.
+3. Open Remote Settings in the desktop UI to display the 60-second single-use QR code, scan it on your phone, and register a WebAuthn Passkey.
+4. Add the page to your Home Screen (iOS Safari / Android Chrome) to enable PWA installation and VAPID Web Push notifications.
+
+## Forking & Custom Branding
+
+Nexum isolates frequently customized extension points to **4 fork boundaries**, keeping upstream rebases conflict-free:
+
+1. `branding/` (`brand.toml`, `theme.css`)
+2. `presets/` (harnesses, providers, external agents, cloud connector templates)
+3. `crates/nexum-extensions/src/registry.rs` (custom `AgentDriver` / `CloudConnector` / `SessionImporter`)
+4. `apps/web/src/extensions/` (custom Dock panels / Canvas nodes)
+
+See [docs/forking-guide.md](docs/forking-guide.md) for step-by-step instructions and upstream sync workflows (in Japanese).
+
+## Development & Verification Commands
+
+```bash
+# Verify SimVer consistency
+node scripts/check-simver.mjs
+
+# Export shared contract types and check zero diff
+cargo run -p nexum-contracts --bin export-types
+git diff --exit-code packages/rpc-types
+
+# Rust formatting, linting, tests, and license audit
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check licenses
+
+# Generate / verify third-party notices HTML
+node scripts/generate-third-party-notices.mjs --check
+
+# Web typecheck, tests, build, and initial bundle budget check
+pnpm --dir apps/web typecheck
+pnpm --dir apps/web test
+pnpm --dir apps/web build
+node apps/web/scripts/check-bundle-size.mjs
+
+# Fork boundary smoke test
+node scripts/test-fork-smoke.mjs
+```
+
+See [docs/benchmarks/m0-startup.md](docs/benchmarks/m0-startup.md) for startup latency and memory benchmark baselines.
+
+## License & Documentation
+
+- This repository's own source code is **100% pure MIT License** ([LICENSE](LICENSE)).
+- Full third-party dependency license texts and notices are available in `THIRD_PARTY_NOTICES.html`, at `nexumd` `/notices` (`/third-party-notices.html`), and in the Web UI top-bar **About / Third-Party Licenses** modal.
+- [CHANGELOG.md](CHANGELOG.md): Release history (`0.1`–`1.0`)
+- [CONTRIBUTING.md](CONTRIBUTING.md): Contributor setup, conventions, and verification workflow
+- [docs/forking-guide.md](docs/forking-guide.md): Customizing the 4 fork boundaries
+- [docs/architecture.md](docs/architecture.md): Architecture design specification
