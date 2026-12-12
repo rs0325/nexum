@@ -1,5 +1,6 @@
 //! ACP (`agent-client-protocol`) 外部エージェントドライバー実装モジュール。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,18 +8,23 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::Responder;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, Implementation, InitializeRequest, LoadSessionRequest,
-    NewSessionRequest, PromptRequest, ResumeSessionRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason, ToolCallContent, ToolCallStatus,
+    NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
+    StopReason, ToolCallContent, ToolCallStatus,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use nexum_contracts::{
-    AuthLayer, DriverAvailability, DriverCapabilities, DriverTurnInput, ExecutionTarget,
-    NormalizedAgentEvent, TurnStopReason,
+    AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, AuthLayer,
+    DriverAvailability, DriverCapabilities, DriverTurnInput, ExecutionTarget, NormalizedAgentEvent,
+    TurnStopReason,
 };
 use nexum_core::brand::BrandConfig;
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
+use nexum_core::id::new_id;
 use nexum_core::presets::ExternalAgentPreset;
 use nexum_core::security::{sanitize_plan_cli_env, validate_workspace_root};
 use tokio::io::AsyncReadExt;
@@ -32,6 +38,9 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const PERMISSION_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(200);
+/// ACP 権限要求の既定待機タイムアウト（15 分）。
+pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -45,6 +54,7 @@ pub struct AcpDriver {
     auth_layer: AuthLayer,
     supports_native_resume: bool,
     supports_fork_session: bool,
+    permission_timeout: Duration,
 }
 
 impl AcpDriver {
@@ -58,6 +68,7 @@ impl AcpDriver {
             auth_layer: preset.auth_layer,
             supports_native_resume: preset.supports_native_resume,
             supports_fork_session: preset.supports_fork_session,
+            permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
         }
     }
 
@@ -76,7 +87,14 @@ impl AcpDriver {
             auth_layer: AuthLayer::PlanCli,
             supports_native_resume: true,
             supports_fork_session: false,
+            permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
         }
+    }
+
+    /// 権限要求の待機タイムアウトを上書きする（主にテスト用）。
+    pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
+        self.permission_timeout = timeout;
+        self
     }
 }
 
@@ -113,6 +131,7 @@ impl AgentDriver for AcpDriver {
         let command = self.command.clone();
         let args = self.args.clone();
         let auth_layer = self.auth_layer;
+        let permission_timeout = self.permission_timeout;
 
         Box::pin(async move {
             let working_dir = validate_local_target(&spec.target)?;
@@ -159,8 +178,19 @@ impl AgentDriver for AcpDriver {
             let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
 
             let active_turn_id = Arc::new(RwLock::new(None::<String>));
+            let is_shutting_down = Arc::new(AtomicBool::new(false));
+            let is_cancelling_turn = Arc::new(AtomicBool::new(false));
+            let pending_permissions: PendingPermissionMap =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
+
             let notif_turn_id = Arc::clone(&active_turn_id);
             let notif_event_tx = event_tx.clone();
+            let req_turn_id = Arc::clone(&active_turn_id);
+            let req_shutting_down = Arc::clone(&is_shutting_down);
+            let req_cancelling_turn = Arc::clone(&is_cancelling_turn);
+            let req_pending_permissions = Arc::clone(&pending_permissions);
+            let req_event_tx = event_tx.clone();
+            let conn_pending_permissions = Arc::clone(&pending_permissions);
 
             let (ready_tx, ready_rx) = oneshot::channel::<
                 Result<(String, agent_client_protocol::v1::ConnectionTo<Agent>), DriverError>,
@@ -194,6 +224,25 @@ impl AgentDriver for AcpDriver {
                             Ok(())
                         },
                         agent_client_protocol::on_receive_notification!(),
+                    )
+                    .on_receive_request(
+                        async move |req: RequestPermissionRequest,
+                                    responder: Responder<RequestPermissionResponse>,
+                                    _cx| {
+                            handle_permission_request(
+                                req,
+                                responder,
+                                &req_turn_id,
+                                &req_shutting_down,
+                                &req_cancelling_turn,
+                                &req_pending_permissions,
+                                &req_event_tx,
+                                permission_timeout,
+                            )
+                            .await;
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
                     )
                     .connect_with(transport, async move |cx| {
                         let init_resp = match cx
@@ -257,6 +306,8 @@ impl AgentDriver for AcpDriver {
                     })
                     .await;
 
+                cancel_all_pending_permissions(&conn_pending_permissions);
+
                 if let Err(err) = res
                     && let Some(tx) = conn_ready_tx.lock().ok().and_then(|mut guard| guard.take())
                 {
@@ -298,6 +349,9 @@ impl AgentDriver for AcpDriver {
                 external_session_id,
                 connection,
                 active_turn_id,
+                is_shutting_down,
+                is_cancelling_turn,
+                pending_permissions,
                 event_tx,
                 state: Arc::new(Mutex::new(AcpSessionState {
                     is_shutdown: false,
@@ -351,6 +405,14 @@ async fn establish_acp_session(
     Ok(response.session_id.to_string())
 }
 
+type PendingPermissionMap = Arc<std::sync::Mutex<HashMap<String, PendingAcpPermission>>>;
+
+struct PendingAcpPermission {
+    responder: Responder<RequestPermissionResponse>,
+    options: Vec<PermissionOption>,
+    timeout_handle: Option<JoinHandle<()>>,
+}
+
 struct ActiveAcpTurn {
     turn_seq: u64,
     finishing: Arc<AtomicBool>,
@@ -373,6 +435,9 @@ struct AcpLiveSession {
     external_session_id: String,
     connection: agent_client_protocol::v1::ConnectionTo<Agent>,
     active_turn_id: Arc<RwLock<Option<String>>>,
+    is_shutting_down: Arc<AtomicBool>,
+    is_cancelling_turn: Arc<AtomicBool>,
+    pending_permissions: PendingPermissionMap,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     state: Arc<Mutex<AcpSessionState>>,
 }
@@ -416,6 +481,7 @@ impl LiveSession for AcpLiveSession {
             let finishing_for_task = Arc::clone(&finishing);
 
             let turn_id = input.turn_id;
+            self.is_cancelling_turn.store(false, Ordering::SeqCst);
             if let Ok(mut turn_guard) = self.active_turn_id.write() {
                 *turn_guard = Some(turn_id.clone());
             }
@@ -434,6 +500,8 @@ impl LiveSession for AcpLiveSession {
             let connection = self.connection.clone();
             let session_id = SessionId::new(self.external_session_id.clone());
             let active_turn_id = Arc::clone(&self.active_turn_id);
+            let is_cancelling_turn = Arc::clone(&self.is_cancelling_turn);
+            let pending_permissions = Arc::clone(&self.pending_permissions);
             let event_tx = self.event_tx.clone();
             let state = Arc::downgrade(&self.state);
             let prompt_blocks = vec![ContentBlock::from(input.prompt)];
@@ -447,6 +515,7 @@ impl LiveSession for AcpLiveSession {
                     biased;
                     _ = force_cancel_rx => {
                         clear_active_turn_id(&active_turn_id);
+                        cancel_all_pending_permissions(&pending_permissions);
                         finishing_for_task.store(true, Ordering::SeqCst);
                         let _ = event_tx
                             .send(NormalizedAgentEvent::TurnFinished {
@@ -457,6 +526,7 @@ impl LiveSession for AcpLiveSession {
                     }
                     result = prompt_fut => {
                         clear_active_turn_id(&active_turn_id);
+                        cancel_all_pending_permissions(&pending_permissions);
                         match result {
                             Ok(response) => {
                                 let stop_reason = match response.stop_reason {
@@ -509,6 +579,7 @@ impl LiveSession for AcpLiveSession {
                     }
                 }
 
+                is_cancelling_turn.store(false, Ordering::SeqCst);
                 clear_active_turn(&state, turn_seq).await;
             });
 
@@ -525,17 +596,27 @@ impl LiveSession for AcpLiveSession {
 
     fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
+            self.is_cancelling_turn.store(true, Ordering::SeqCst);
+            cancel_all_pending_permissions(&self.pending_permissions);
+
             let active = {
                 let mut guard = self.state.lock().await;
                 guard.active_turn.take()
             };
 
             if let Some(turn) = active {
-                let forced_timeout =
-                    cancel_active_turn(&self.connection, &self.external_session_id, turn).await;
+                let forced_timeout = cancel_active_turn(
+                    &self.connection,
+                    &self.external_session_id,
+                    &self.pending_permissions,
+                    turn,
+                )
+                .await;
                 if forced_timeout {
                     // タイムアウトによる強制キャンセル時はプロトコル同期喪失とみなし、
                     // セッションを使用不可にして子プロセスを回収する。
+                    self.is_shutting_down.store(true, Ordering::SeqCst);
+                    cancel_all_pending_permissions(&self.pending_permissions);
                     let (shutdown_tx, conn_handle, child, stderr_handle) = {
                         let mut guard = self.state.lock().await;
                         guard.is_shutdown = true;
@@ -550,12 +631,61 @@ impl LiveSession for AcpLiveSession {
                         .await;
                 }
             }
+            self.is_cancelling_turn.store(false, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+
+    fn resolve_attention<'a>(
+        &'a self,
+        attention_id: &'a str,
+        decision: AttentionDecision,
+    ) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let (pending, outcome) = {
+                let mut map = self
+                    .pending_permissions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(entry) = map.get(attention_id) else {
+                    return Err(DriverError::InvalidState(format!(
+                        "no pending ACP permission request for attention_id '{attention_id}'"
+                    )));
+                };
+                // 事前検証が失敗した場合は Responder を消費せずマップに保持する。
+                let outcome = resolve_permission_outcome(&entry.options, &decision)?;
+                let pending = map.remove(attention_id).expect("entry just verified");
+                (pending, outcome)
+            };
+
+            if let Some(handle) = pending.timeout_handle {
+                handle.abort();
+            }
+
+            let final_outcome = if pending.responder.cancellation().is_cancelled() {
+                RequestPermissionOutcome::Cancelled
+            } else {
+                outcome
+            };
+
+            pending
+                .responder
+                .respond(RequestPermissionResponse::new(final_outcome))
+                .map_err(|err| {
+                    DriverError::ProtocolError(format!(
+                        "failed to send ACP permission response: {err}"
+                    ))
+                })?;
+
             Ok(())
         })
     }
 
     fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
+            self.is_shutting_down.store(true, Ordering::SeqCst);
+            cancel_all_pending_permissions(&self.pending_permissions);
+
             let (active, shutdown_tx, conn_handle, child, stderr_handle) = {
                 let mut guard = self.state.lock().await;
                 guard.is_shutdown = true;
@@ -569,10 +699,17 @@ impl LiveSession for AcpLiveSession {
             };
 
             if let Some(turn) = active {
-                let _ = cancel_active_turn(&self.connection, &self.external_session_id, turn).await;
+                let _ = cancel_active_turn(
+                    &self.connection,
+                    &self.external_session_id,
+                    &self.pending_permissions,
+                    turn,
+                )
+                .await;
             }
 
             teardown_session_resources(shutdown_tx, conn_handle, child, stderr_handle).await;
+            cancel_all_pending_permissions(&self.pending_permissions);
 
             Ok(())
         })
@@ -623,8 +760,12 @@ async fn drain_stderr_with_timeout(mut handle: JoinHandle<String>) -> String {
 async fn cancel_active_turn(
     connection: &agent_client_protocol::v1::ConnectionTo<Agent>,
     external_session_id: &str,
+    pending_permissions: &PendingPermissionMap,
     mut turn: ActiveAcpTurn,
 ) -> bool {
+    // ACP v1 仕様: session/cancel 送信前に未解決の権限要求をすべて Cancelled 応答で解放する。
+    cancel_all_pending_permissions(pending_permissions);
+
     if turn.finishing.load(Ordering::SeqCst) || turn.handle.is_finished() {
         let _ = turn.handle.await;
         return false;
@@ -639,6 +780,7 @@ async fn cancel_active_turn(
         .await
         .is_err()
     {
+        cancel_all_pending_permissions(pending_permissions);
         if let Some(tx) = turn.force_cancel_tx.take() {
             let _ = tx.send(());
         }
@@ -646,6 +788,275 @@ async fn cancel_active_turn(
         return true;
     }
     false
+}
+
+/// ACP `session/request_permission` をノンブロッキングで捕捉し、AttentionRequired を送出する。
+#[allow(clippy::too_many_arguments)]
+async fn handle_permission_request(
+    req: RequestPermissionRequest,
+    responder: Responder<RequestPermissionResponse>,
+    active_turn_id: &Arc<RwLock<Option<String>>>,
+    is_shutting_down: &Arc<AtomicBool>,
+    is_cancelling_turn: &Arc<AtomicBool>,
+    pending_permissions: &PendingPermissionMap,
+    event_tx: &mpsc::Sender<NormalizedAgentEvent>,
+    permission_timeout: Duration,
+) {
+    if is_shutting_down.load(Ordering::SeqCst) || is_cancelling_turn.load(Ordering::SeqCst) {
+        let _ = responder.respond(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Cancelled,
+        ));
+        return;
+    }
+
+    let Some(turn_id) = active_turn_id.read().ok().and_then(|guard| guard.clone()) else {
+        let _ = responder.respond(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Cancelled,
+        ));
+        return;
+    };
+
+    let should_reject = || {
+        is_shutting_down.load(Ordering::SeqCst)
+            || is_cancelling_turn.load(Ordering::SeqCst)
+            || active_turn_id
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .as_deref()
+                != Some(turn_id.as_str())
+    };
+
+    let attention_id = new_id("att");
+    let attention_options: Vec<AttentionOption> = req
+        .options
+        .iter()
+        .map(|opt| AttentionOption {
+            option_id: opt.option_id.to_string(),
+            label: opt.name.clone(),
+            description: None,
+            tone: map_permission_option_tone(opt.kind),
+        })
+        .collect();
+
+    let tool_call_id = req.tool_call.tool_call_id.to_string();
+    let title = req
+        .tool_call
+        .fields
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| tool_call_id.clone());
+    let reason = format!("ACP tool permission required: {title}");
+    let description = Some(format!("Tool call '{tool_call_id}' requires approval."));
+    let payload_json = serde_json::to_string(&serde_json::json!({
+        "toolCallId": tool_call_id,
+        "title": req.tool_call.fields.title,
+        "kind": req.tool_call.fields.kind,
+        "status": req.tool_call.fields.status,
+        "rawInput": req.tool_call.fields.raw_input,
+        "locations": req.tool_call.fields.locations,
+    }))
+    .ok();
+
+    // マップ登録前の最終確認: シャットダウン・キャンセル・ターン切替中なら即 Cancelled を返す。
+    if should_reject() {
+        let _ = responder.respond(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Cancelled,
+        ));
+        return;
+    }
+
+    {
+        // ロックを保持したままタイムアウト監視タスクを spawn してからマップへ登録することで、
+        // permission_timeout == Duration::ZERO 時でも map.insert より先に map.remove が走るレースを防ぐ。
+        let mut map = pending_permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let timeout_permissions = Arc::clone(pending_permissions);
+        let timeout_attention_id = attention_id.clone();
+        let timeout_handle = tokio::spawn(async move {
+            tokio::time::sleep(permission_timeout).await;
+            let expired = timeout_permissions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&timeout_attention_id);
+            if let Some(pending) = expired {
+                let _ = pending.responder.respond(RequestPermissionResponse::new(
+                    RequestPermissionOutcome::Cancelled,
+                ));
+            }
+        });
+        map.insert(
+            attention_id.clone(),
+            PendingAcpPermission {
+                responder,
+                options: req.options,
+                timeout_handle: Some(timeout_handle),
+            },
+        );
+    }
+
+    // マップ登録直後の再確認: cancel_turn / ターン終了との TOCTOU レースで滑り込んだ場合は即回収する。
+    if should_reject() {
+        let removed = pending_permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&attention_id);
+        if let Some(pending) = removed {
+            if let Some(handle) = pending.timeout_handle {
+                handle.abort();
+            }
+            let _ = pending.responder.respond(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Cancelled,
+            ));
+        }
+        return;
+    }
+
+    let event = NormalizedAgentEvent::AttentionRequired {
+        turn_id,
+        attention_id: attention_id.clone(),
+        reason,
+        kind: Some(AttentionKind::ToolApproval),
+        title: Some(title),
+        description,
+        payload_json,
+        options: attention_options,
+    };
+
+    let sent = match event_tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(ev)) => {
+            matches!(
+                tokio::time::timeout(PERMISSION_EVENT_SEND_TIMEOUT, event_tx.send(ev)).await,
+                Ok(Ok(()))
+            )
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    };
+
+    if !sent {
+        let removed = pending_permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&attention_id);
+        if let Some(pending) = removed {
+            if let Some(handle) = pending.timeout_handle {
+                handle.abort();
+            }
+            let _ = pending.responder.respond(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Cancelled,
+            ));
+        }
+    }
+}
+
+fn map_permission_option_tone(kind: PermissionOptionKind) -> AttentionOptionTone {
+    match kind {
+        PermissionOptionKind::AllowOnce => AttentionOptionTone::ApproveOnce,
+        PermissionOptionKind::AllowAlways => AttentionOptionTone::ApproveAlways,
+        PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways => {
+            AttentionOptionTone::Deny
+        }
+        _ => AttentionOptionTone::Neutral,
+    }
+}
+
+fn resolve_permission_outcome(
+    options: &[PermissionOption],
+    decision: &AttentionDecision,
+) -> Result<RequestPermissionOutcome, DriverError> {
+    match decision {
+        AttentionDecision::Approve => options
+            .iter()
+            .find(|opt| opt.kind == PermissionOptionKind::AllowOnce)
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|opt| opt.kind == PermissionOptionKind::AllowAlways)
+            })
+            .map(|opt| {
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                    opt.option_id.clone(),
+                ))
+            })
+            .ok_or_else(|| {
+                DriverError::InvalidState(
+                    "no allow option available for ACP permission request".to_owned(),
+                )
+            }),
+        AttentionDecision::ApproveAlways => options
+            .iter()
+            .find(|opt| opt.kind == PermissionOptionKind::AllowAlways)
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|opt| opt.kind == PermissionOptionKind::AllowOnce)
+            })
+            .map(|opt| {
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                    opt.option_id.clone(),
+                ))
+            })
+            .ok_or_else(|| {
+                DriverError::InvalidState(
+                    "no allow option available for ACP permission request".to_owned(),
+                )
+            }),
+        AttentionDecision::Deny { .. } => {
+            let rejected = options
+                .iter()
+                .find(|opt| opt.kind == PermissionOptionKind::RejectOnce)
+                .or_else(|| {
+                    options
+                        .iter()
+                        .find(|opt| opt.kind == PermissionOptionKind::RejectAlways)
+                });
+            match rejected {
+                Some(opt) => Ok(RequestPermissionOutcome::Selected(
+                    SelectedPermissionOutcome::new(opt.option_id.clone()),
+                )),
+                None => Ok(RequestPermissionOutcome::Cancelled),
+            }
+        }
+        AttentionDecision::SelectOption { option_id } => options
+            .iter()
+            .find(|opt| opt.option_id.0.as_ref() == option_id.as_str())
+            .map(|opt| {
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                    opt.option_id.clone(),
+                ))
+            })
+            .ok_or_else(|| {
+                DriverError::InvalidState(format!("unknown ACP permission option_id '{option_id}'"))
+            }),
+        AttentionDecision::TextResponse { .. } | AttentionDecision::SecretResponse { .. } => {
+            Err(DriverError::InvalidState(
+                "text/secret response is incompatible with ACP permission request".to_owned(),
+            ))
+        }
+    }
+}
+
+fn cancel_all_pending_permissions(pending_permissions: &PendingPermissionMap) {
+    let drained: Vec<PendingAcpPermission> = {
+        let mut map = pending_permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.drain().map(|(_, pending)| pending).collect()
+    };
+
+    for pending in drained {
+        if let Some(handle) = pending.timeout_handle {
+            handle.abort();
+        }
+        let _ = pending.responder.respond(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Cancelled,
+        ));
+    }
 }
 
 async fn reap_child(child: &mut Child) {

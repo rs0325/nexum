@@ -1,15 +1,18 @@
 //! テスト専用決定論的モックエージェントドライバー実装モジュール。
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nexum_contracts::{
-    AuthLayer, DriverAvailability, DriverCapabilities, DriverTurnInput, ExecutionTarget,
-    NormalizedAgentEvent, TurnStopReason,
+    AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, AuthLayer,
+    DriverAvailability, DriverCapabilities, DriverTurnInput, ExecutionTarget, NormalizedAgentEvent,
+    TurnStopReason,
 };
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
+use nexum_core::id::new_id;
 use nexum_core::security::validate_workspace_root;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -33,6 +36,12 @@ pub struct MockDriverConfig {
     pub error_prompt_prefix: Option<String>,
     /// `check_availability` が利用可能を返すか。
     pub available: bool,
+    /// ターン内でツール承認（`ToolApproval`）待機を発生させるか。
+    pub require_approval: bool,
+    /// ターン内で確認質問（`ClarificationQuestion`）待機を発生させるか。
+    pub require_question: bool,
+    /// ターン内で秘密情報入力（`SecretInput`）待機を発生させるか。
+    pub require_secret: bool,
 }
 
 impl Default for MockDriverConfig {
@@ -47,6 +56,9 @@ impl Default for MockDriverConfig {
             fail_all_turns: false,
             error_prompt_prefix: Some("[ERROR]".to_owned()),
             available: true,
+            require_approval: false,
+            require_question: false,
+            require_secret: false,
         }
     }
 }
@@ -150,6 +162,7 @@ impl AgentDriver for MockDriver {
                 config,
                 external_session_id,
                 event_tx,
+                pending_attentions: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 state: Arc::new(Mutex::new(MockSessionState {
                     is_shutdown: false,
                     next_turn_seq: 0,
@@ -159,6 +172,14 @@ impl AgentDriver for MockDriver {
             Ok(Arc::new(session) as Arc<dyn LiveSession>)
         })
     }
+}
+
+type PendingMockAttentionMap = Arc<std::sync::Mutex<HashMap<String, PendingMockAttention>>>;
+
+struct PendingMockAttention {
+    kind: AttentionKind,
+    valid_option_ids: Vec<String>,
+    tx: oneshot::Sender<AttentionDecision>,
 }
 
 struct ActiveMockTurn {
@@ -178,6 +199,7 @@ struct MockLiveSession {
     config: MockDriverConfig,
     external_session_id: String,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    pending_attentions: PendingMockAttentionMap,
     state: Arc<Mutex<MockSessionState>>,
 }
 
@@ -221,6 +243,7 @@ impl LiveSession for MockLiveSession {
             let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
             let config = self.config.clone();
             let event_tx = self.event_tx.clone();
+            let pending_attentions = Arc::clone(&self.pending_attentions);
             let state = Arc::clone(&self.state);
             let turn_id = input.turn_id.clone();
             let prompt = input.prompt.clone();
@@ -263,6 +286,37 @@ impl LiveSession for MockLiveSession {
                             delta: format!("mock thinking about: {prompt}"),
                         })
                         .await;
+                }
+
+                if let Some(attention_kind) = detect_mock_attention_scenario(&config, &prompt) {
+                    let outcome = run_mock_attention_scenario(
+                        attention_kind,
+                        &turn_id,
+                        &prompt,
+                        &event_tx,
+                        &pending_attentions,
+                        &mut cancel_rx,
+                    )
+                    .await;
+
+                    if outcome == TurnStopReason::Completed {
+                        let _ = event_tx
+                            .send(NormalizedAgentEvent::UsageReported {
+                                turn_id: Some(turn_id.clone()),
+                                input_tokens: prompt.len() as u64,
+                                output_tokens: 16,
+                            })
+                            .await;
+                    }
+                    finishing_for_task.store(true, Ordering::SeqCst);
+                    let _ = event_tx
+                        .send(NormalizedAgentEvent::TurnFinished {
+                            turn_id,
+                            stop_reason: outcome,
+                        })
+                        .await;
+                    clear_active_turn(&state, turn_seq).await;
+                    return;
                 }
 
                 if config.emit_tool_call {
@@ -378,7 +432,36 @@ impl LiveSession for MockLiveSession {
                 }
                 let _ = turn.handle.await;
             }
+            clear_all_pending_attentions(&self.pending_attentions);
             Ok(())
+        })
+    }
+
+    fn resolve_attention<'a>(
+        &'a self,
+        attention_id: &'a str,
+        decision: AttentionDecision,
+    ) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let pending = {
+                let mut map = self
+                    .pending_attentions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(entry) = map.get(attention_id) else {
+                    return Err(DriverError::InvalidState(format!(
+                        "no pending mock attention for attention_id '{attention_id}'"
+                    )));
+                };
+                validate_mock_attention_decision(entry.kind, &entry.valid_option_ids, &decision)?;
+                map.remove(attention_id).expect("entry just verified")
+            };
+
+            pending.tx.send(decision).map_err(|_| {
+                DriverError::InvalidState(format!(
+                    "mock attention '{attention_id}' is no longer waiting for a decision"
+                ))
+            })
         })
     }
 
@@ -399,9 +482,299 @@ impl LiveSession for MockLiveSession {
                 }
                 let _ = turn.handle.await;
             }
+            clear_all_pending_attentions(&self.pending_attentions);
             Ok(())
         })
     }
+}
+
+fn detect_mock_attention_scenario(
+    config: &MockDriverConfig,
+    prompt: &str,
+) -> Option<AttentionKind> {
+    if prompt.starts_with("[APPROVAL]") {
+        Some(AttentionKind::ToolApproval)
+    } else if prompt.starts_with("[QUESTION]") {
+        Some(AttentionKind::ClarificationQuestion)
+    } else if prompt.starts_with("[SECRET]") {
+        Some(AttentionKind::SecretInput)
+    } else if config.require_approval {
+        Some(AttentionKind::ToolApproval)
+    } else if config.require_question {
+        Some(AttentionKind::ClarificationQuestion)
+    } else if config.require_secret {
+        Some(AttentionKind::SecretInput)
+    } else {
+        None
+    }
+}
+
+fn validate_mock_attention_decision(
+    kind: AttentionKind,
+    valid_option_ids: &[String],
+    decision: &AttentionDecision,
+) -> Result<(), DriverError> {
+    match kind {
+        AttentionKind::ToolApproval => match decision {
+            AttentionDecision::Approve
+            | AttentionDecision::ApproveAlways
+            | AttentionDecision::Deny { .. } => Ok(()),
+            AttentionDecision::SelectOption { option_id }
+                if valid_option_ids.iter().any(|id| id == option_id) =>
+            {
+                Ok(())
+            }
+            AttentionDecision::SelectOption { option_id } => Err(DriverError::InvalidState(
+                format!("unknown mock approval option_id '{option_id}'"),
+            )),
+            AttentionDecision::TextResponse { .. } | AttentionDecision::SecretResponse { .. } => {
+                Err(DriverError::InvalidState(
+                    "text/secret response is incompatible with mock tool approval".to_owned(),
+                ))
+            }
+        },
+        AttentionKind::ClarificationQuestion => match decision {
+            AttentionDecision::TextResponse { .. } | AttentionDecision::Deny { .. } => Ok(()),
+            AttentionDecision::SelectOption { option_id }
+                if valid_option_ids.iter().any(|id| id == option_id) =>
+            {
+                Ok(())
+            }
+            AttentionDecision::SelectOption { option_id } => Err(DriverError::InvalidState(
+                format!("unknown mock question option_id '{option_id}'"),
+            )),
+            AttentionDecision::Approve
+            | AttentionDecision::ApproveAlways
+            | AttentionDecision::SecretResponse { .. } => Err(DriverError::InvalidState(
+                "decision kind is incompatible with mock clarification question".to_owned(),
+            )),
+        },
+        AttentionKind::SecretInput => match decision {
+            AttentionDecision::SecretResponse { .. } | AttentionDecision::Deny { .. } => Ok(()),
+            _ => Err(DriverError::InvalidState(
+                "only secret_response or deny is accepted for mock secret input".to_owned(),
+            )),
+        },
+        _ => Err(DriverError::InvalidState(
+            "unsupported mock attention kind".to_owned(),
+        )),
+    }
+}
+
+async fn run_mock_attention_scenario(
+    kind: AttentionKind,
+    turn_id: &str,
+    prompt: &str,
+    event_tx: &mpsc::Sender<NormalizedAgentEvent>,
+    pending_attentions: &PendingMockAttentionMap,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> TurnStopReason {
+    let attention_id = new_id("att");
+    let call_id = format!("mock-approval-{turn_id}");
+
+    let (title, reason, description, payload_json, options) = match kind {
+        AttentionKind::ToolApproval => {
+            let _ = event_tx
+                .send(NormalizedAgentEvent::ToolCallRequested {
+                    turn_id: turn_id.to_owned(),
+                    call_id: call_id.clone(),
+                    tool_name: "mock_sensitive_tool".to_owned(),
+                    arguments_json: serde_json::json!({ "prompt": prompt }).to_string(),
+                })
+                .await;
+            (
+                "Tool approval required".to_owned(),
+                "Mock tool execution requires user approval".to_owned(),
+                Some("Approve or deny execution of mock_sensitive_tool.".to_owned()),
+                Some(
+                    serde_json::json!({ "call_id": call_id, "tool": "mock_sensitive_tool" })
+                        .to_string(),
+                ),
+                vec![
+                    AttentionOption {
+                        option_id: "allow_once".to_owned(),
+                        label: "Allow once".to_owned(),
+                        description: None,
+                        tone: AttentionOptionTone::ApproveOnce,
+                    },
+                    AttentionOption {
+                        option_id: "allow_always".to_owned(),
+                        label: "Allow always".to_owned(),
+                        description: None,
+                        tone: AttentionOptionTone::ApproveAlways,
+                    },
+                    AttentionOption {
+                        option_id: "reject_once".to_owned(),
+                        label: "Reject".to_owned(),
+                        description: None,
+                        tone: AttentionOptionTone::Deny,
+                    },
+                ],
+            )
+        }
+        AttentionKind::ClarificationQuestion => (
+            "Clarification question".to_owned(),
+            "Mock agent needs clarification to proceed".to_owned(),
+            Some("Choose an option or enter a free-form response.".to_owned()),
+            Some(serde_json::json!({ "prompt": prompt }).to_string()),
+            vec![
+                AttentionOption {
+                    option_id: "opt_1".to_owned(),
+                    label: "Option 1".to_owned(),
+                    description: None,
+                    tone: AttentionOptionTone::Neutral,
+                },
+                AttentionOption {
+                    option_id: "opt_2".to_owned(),
+                    label: "Option 2".to_owned(),
+                    description: None,
+                    tone: AttentionOptionTone::Neutral,
+                },
+            ],
+        ),
+        AttentionKind::SecretInput => (
+            "Secret input required".to_owned(),
+            "Mock agent requires a secret credential".to_owned(),
+            Some("Provide a secret value or deny the request.".to_owned()),
+            None,
+            Vec::new(),
+        ),
+        _ => return TurnStopReason::Error,
+    };
+
+    let valid_option_ids: Vec<String> = options.iter().map(|opt| opt.option_id.clone()).collect();
+    let (decision_tx, decision_rx) = oneshot::channel::<AttentionDecision>();
+    {
+        let mut map = pending_attentions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            attention_id.clone(),
+            PendingMockAttention {
+                kind,
+                valid_option_ids,
+                tx: decision_tx,
+            },
+        );
+    }
+
+    let _ = event_tx
+        .send(NormalizedAgentEvent::AttentionRequired {
+            turn_id: turn_id.to_owned(),
+            attention_id: attention_id.clone(),
+            reason,
+            kind: Some(kind),
+            title: Some(title),
+            description,
+            payload_json,
+            options,
+        })
+        .await;
+
+    let decision = tokio::select! {
+        biased;
+        _ = cancel_rx => {
+            pending_attentions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&attention_id);
+            return TurnStopReason::Cancelled;
+        }
+        res = decision_rx => {
+            match res {
+                Ok(decision) => decision,
+                Err(_) => {
+                    pending_attentions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&attention_id);
+                    return TurnStopReason::Cancelled;
+                }
+            }
+        }
+    };
+
+    match kind {
+        AttentionKind::ToolApproval => {
+            let (is_error, outcome_text) = match decision {
+                AttentionDecision::Approve => (false, "approved"),
+                AttentionDecision::ApproveAlways => (false, "approved_always"),
+                AttentionDecision::SelectOption { ref option_id } if option_id == "allow_once" => {
+                    (false, "approved")
+                }
+                AttentionDecision::SelectOption { ref option_id }
+                    if option_id == "allow_always" =>
+                {
+                    (false, "approved_always")
+                }
+                AttentionDecision::Deny { .. } | AttentionDecision::SelectOption { .. } => {
+                    (true, "denied")
+                }
+                _ => (true, "denied"),
+            };
+            let _ = event_tx
+                .send(NormalizedAgentEvent::ToolCallCompleted {
+                    turn_id: turn_id.to_owned(),
+                    call_id,
+                    is_error,
+                    summary: Some(outcome_text.to_owned()),
+                })
+                .await;
+            let _ = event_tx
+                .send(NormalizedAgentEvent::TextDelta {
+                    turn_id: turn_id.to_owned(),
+                    delta: outcome_text.to_owned(),
+                })
+                .await;
+        }
+        AttentionKind::ClarificationQuestion => {
+            let delta = match decision {
+                AttentionDecision::SelectOption { option_id } => {
+                    format!("question_selected:{option_id}")
+                }
+                AttentionDecision::TextResponse { text } => format!("question_answered:{text}"),
+                AttentionDecision::Deny { reason } => {
+                    match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(trimmed) => format!("question_denied:{trimmed}"),
+                        None => "question_denied".to_owned(),
+                    }
+                }
+                _ => "question_denied".to_owned(),
+            };
+            let _ = event_tx
+                .send(NormalizedAgentEvent::TextDelta {
+                    turn_id: turn_id.to_owned(),
+                    delta,
+                })
+                .await;
+        }
+        AttentionKind::SecretInput => {
+            // 秘密情報（value）の平文は絶対に TextDelta・エラー・ログへ出力しない。
+            let delta = match decision {
+                AttentionDecision::SecretResponse { value } => {
+                    format!("secret_accepted=true (len={})", value.len())
+                }
+                AttentionDecision::Deny { .. } => "secret_denied".to_owned(),
+                _ => "secret_denied".to_owned(),
+            };
+            let _ = event_tx
+                .send(NormalizedAgentEvent::TextDelta {
+                    turn_id: turn_id.to_owned(),
+                    delta,
+                })
+                .await;
+        }
+        _ => {}
+    }
+
+    TurnStopReason::Completed
+}
+
+fn clear_all_pending_attentions(pending_attentions: &PendingMockAttentionMap) {
+    let mut map = pending_attentions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.clear();
 }
 
 async fn clear_active_turn(state: &Arc<Mutex<MockSessionState>>, turn_seq: u64) {

@@ -96,6 +96,7 @@ fn run_acp_mode() {
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_for_reader = Arc::clone(&cancelled);
     let (tx, rx) = mpsc::channel::<JsonValue>();
+    let (resp_tx, resp_rx) = mpsc::channel::<JsonValue>();
 
     thread::spawn(move || {
         let stdin = io::stdin();
@@ -114,6 +115,12 @@ fn run_acp_mode() {
                 cancel_for_reader.store(true, Ordering::SeqCst);
                 continue;
             }
+            if val.get_str("method").is_none() && val.get("id").is_some() {
+                if resp_tx.send(val).is_err() {
+                    break;
+                }
+                continue;
+            }
             if tx.send(val).is_err() {
                 break;
             }
@@ -121,6 +128,7 @@ fn run_acp_mode() {
     });
 
     let mut current_session_id = "acp-sess-001".to_owned();
+    let mut next_perm_req_id: u64 = 9001;
 
     while let Ok(msg) = rx.recv() {
         let Some(method) = msg.get_str("method") else {
@@ -160,6 +168,76 @@ fn run_acp_mode() {
                     .and_then(|block| block.get_str("text"))
                     .unwrap_or("");
                 let sid_esc = json_escape(&current_session_id);
+
+                if prompt_text.contains("[PERMISSION]") {
+                    // 前ターンの遅延レスポンスが残っていれば破棄する
+                    while resp_rx.try_recv().is_ok() {}
+                    let perm_req_id = next_perm_req_id;
+                    next_perm_req_id += 1;
+                    let perm_id_str = perm_req_id.to_string();
+
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{perm_req_id},"method":"session/request_permission","params":{{"sessionId":{sid_esc},"toolCall":{{"toolCallId":"tc-perm-1","title":"run_shell_command","kind":"execute","status":"pending","rawInput":{{"cmd":"echo hi"}}}},"options":[{{"optionId":"allow_once","name":"Allow once","kind":"allow_once"}},{{"optionId":"allow_always","name":"Allow always","kind":"allow_always"}},{{"optionId":"reject_once","name":"Reject once","kind":"reject_once"}}]}}}}"#
+                    ));
+
+                    let mut resolved_outcome: Option<(String, Option<String>)> = None;
+                    for _ in 0..400 {
+                        if cancelled.load(Ordering::SeqCst) {
+                            resolved_outcome = Some(("cancelled".to_owned(), None));
+                            break;
+                        }
+                        match resp_rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(resp) => {
+                                let matches_id = resp
+                                    .get("id")
+                                    .map(JsonValue::to_json_string)
+                                    .as_deref()
+                                    == Some(perm_id_str.as_str());
+                                if !matches_id {
+                                    continue;
+                                }
+                                let outcome_obj =
+                                    resp.get("result").and_then(|r| r.get("outcome"));
+                                let kind = outcome_obj
+                                    .and_then(|o| o.get_str("outcome"))
+                                    .unwrap_or("cancelled")
+                                    .to_owned();
+                                let option_id = outcome_obj
+                                    .and_then(|o| o.get_str("optionId"))
+                                    .map(str::to_owned);
+                                resolved_outcome = Some((kind, option_id));
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                resolved_outcome = Some(("cancelled".to_owned(), None));
+                                break;
+                            }
+                        }
+                    }
+
+                    match resolved_outcome {
+                        Some((kind, Some(option_id))) if kind == "selected" => {
+                            let msg_text = format!("perm:selected:{option_id}");
+                            write_json_line(&format!(
+                                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{}}}}}}}}}"#,
+                                json_escape(&msg_text)
+                            ));
+                            write_json_line(&format!(
+                                r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"end_turn"}}}}"#
+                            ));
+                        }
+                        _ => {
+                            write_json_line(&format!(
+                                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"perm:cancelled"}}}}}}}}"#
+                            ));
+                            write_json_line(&format!(
+                                r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"cancelled"}}}}"#
+                            ));
+                        }
+                    }
+                    continue;
+                }
 
                 if prompt_text.contains("ENV_AUDIT") {
                     let leaked = audit_sensitive_env_vars();
