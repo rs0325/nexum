@@ -1,0 +1,7 @@
+app_name = "AcmeForge"
+cli_name = "acmeforge"
+daemon_name = "acmeforged"
+bundle_identifier = "com.example.acmeforge"
+repo_url = "https://example.com/acmeforge"
+data_dir_name = "acmeforge"
+default_daemon_port = 48920

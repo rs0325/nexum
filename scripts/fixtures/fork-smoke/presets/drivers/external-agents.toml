@@ -1,0 +1,69 @@
+# フォーク境界 #2: AcmeForge 外部エージェント CLI 定義プリセット
+
+[[drivers]]
+id = "acp:codex"
+display_name = "Codex (ACP)"
+protocol = "acp"
+auth_layer = "plan_cli"
+command = "codex-acp"
+args = []
+supports_native_resume = true
+supports_fork_session = false
+
+[[drivers]]
+id = "acp:gemini"
+display_name = "Gemini CLI (ACP)"
+protocol = "acp"
+auth_layer = "plan_cli"
+command = "gemini"
+args = ["--acp"]
+supports_native_resume = true
+supports_fork_session = false
+
+[[drivers]]
+id = "acp:opencode"
+display_name = "OpenCode (ACP)"
+protocol = "acp"
+auth_layer = "plan_cli"
+command = "opencode"
+args = ["acp"]
+supports_native_resume = true
+supports_fork_session = false
+
+[[drivers]]
+id = "acp:agy"
+display_name = "AGY (ACP)"
+protocol = "acp"
+auth_layer = "plan_cli"
+command = "agy"
+args = ["--acp"]
+supports_native_resume = true
+supports_fork_session = false
+
+[[drivers]]
+id = "claude-cli"
+display_name = "Claude Code CLI"
+protocol = "claude_cli"
+auth_layer = "plan_cli"
+command = "claude"
+args = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+]
+supports_native_resume = true
+supports_fork_session = true
+
+[[drivers]]
+id = "acp:acme-agent"
+display_name = "Acme Agent (ACP)"
+protocol = "acp"
+auth_layer = "plan_cli"
+command = "acme-agent-acp"
+args = ["--acp"]
+supports_native_resume = true
+supports_fork_session = false
