@@ -6,6 +6,7 @@ use nexum_contracts::{
     StageWorktreePolicy, WorkflowAxisConfig, WorkflowRunStatus, WorkflowStageKind,
     WorkflowStageRunStatus, WorkflowStageSpec,
 };
+use nexum_core::security::validate_git_branch_name;
 
 use crate::config::validate_harness_name;
 use crate::ports::HarnessError;
@@ -358,11 +359,15 @@ impl DagScheduler {
         }
 
         if self.plan.fail_fast {
-            for status in self.statuses.values_mut() {
-                if matches!(
-                    *status,
-                    WorkflowStageRunStatus::Pending | WorkflowStageRunStatus::WaitingGate
-                ) {
+            for (id, status) in self.statuses.iter_mut() {
+                if id != stage_id
+                    && matches!(
+                        *status,
+                        WorkflowStageRunStatus::Pending
+                            | WorkflowStageRunStatus::Running
+                            | WorkflowStageRunStatus::WaitingGate
+                    )
+                {
                     *status = WorkflowStageRunStatus::Cancelled;
                 }
             }
@@ -514,6 +519,8 @@ fn validate_branch_prefix(prefix: &str, stage_id: &str) -> Result<(), HarnessErr
         || !prefix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+        || validate_git_branch_name(prefix).is_err()
+        || validate_git_branch_name(&format!("{prefix}-00000000-{stage_id}")).is_err()
     {
         return Err(HarnessError::InvalidWorkflowDag(format!(
             "stage {stage_id:?} has disallowed characters in worktree branch_prefix: {prefix:?}"
@@ -544,5 +551,57 @@ mod tests {
             rendered,
             "Goal=Build {{stages.secret.output}}; Design=uses {{stages.secret.output}}"
         );
+    }
+
+    #[test]
+    fn fail_fast時のmark_failedが稼働中の兄弟ステージもcancelled化しラン状態をfailedにする() {
+        let cfg = WorkflowAxisConfig {
+            id: "ff_test".to_owned(),
+            display_name: "FF Test".to_owned(),
+            fail_fast: true,
+            stages: vec![
+                WorkflowStageSpec {
+                    id: "a".to_owned(),
+                    display_name: "A".to_owned(),
+                    kind: WorkflowStageKind::Agent,
+                    driver_id: Some(BUILTIN_HARNESS_DRIVER_ID.to_owned()),
+                    harness_name: None,
+                    role: None,
+                    depends_on: vec![],
+                    prompt_template: None,
+                    gate_prompt: None,
+                    worktree: StageWorktreePolicy::Shared,
+                    lease: None,
+                },
+                WorkflowStageSpec {
+                    id: "b".to_owned(),
+                    display_name: "B".to_owned(),
+                    kind: WorkflowStageKind::Agent,
+                    driver_id: Some(BUILTIN_HARNESS_DRIVER_ID.to_owned()),
+                    harness_name: None,
+                    role: None,
+                    depends_on: vec![],
+                    prompt_template: None,
+                    gate_prompt: None,
+                    worktree: StageWorktreePolicy::Shared,
+                    lease: None,
+                },
+            ],
+        };
+        let plan = DagPlan::validate(&cfg).expect("valid plan");
+        let mut sched = DagScheduler::new(plan);
+        sched.mark_running("a").expect("a running");
+        sched.mark_running("b").expect("b running");
+        sched.mark_failed("a", "boom".to_owned()).expect("a failed");
+
+        assert_eq!(
+            sched.stage_status("a"),
+            Some(WorkflowStageRunStatus::Failed)
+        );
+        assert_eq!(
+            sched.stage_status("b"),
+            Some(WorkflowStageRunStatus::Cancelled)
+        );
+        assert_eq!(sched.workflow_status(), WorkflowRunStatus::Failed);
     }
 }
