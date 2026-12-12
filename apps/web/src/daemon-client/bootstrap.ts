@@ -1,4 +1,4 @@
-import type { NexumBootstrapConfig } from "@nexum/rpc-types";
+import type { NexumBootstrapConfig, RemoteAuthStatusResponse } from "@nexum/rpc-types";
 
 export type BootstrapLoader = (refresh: boolean) => Promise<NexumBootstrapConfig | null>;
 
@@ -46,4 +46,46 @@ export function createDesktopBootstrapLoader(): BootstrapLoader | undefined {
     }
     return getter({ refresh });
   };
+}
+
+/** 同一オリジン Cookie 認証で接続する設定か（トークンを持たない）。 */
+export function isCookieMode(config: NexumBootstrapConfig | null): boolean {
+  return config?.auth_token === "";
+}
+
+/**
+ * `nexumd` が配信する PWA 向けのブートストラップローダを生成する。
+ *
+ * `GET /api/auth/status` が状態 JSON を返した場合だけ同一オリジンの Cookie 認証設定（空トークン）を返し、
+ * それ以外の応答（開発サーバーの SPA フォールバックなど）は `null` を返す。通信失敗は例外のまま伝える。
+ */
+export function createSameOriginBootstrapLoader(): BootstrapLoader {
+  return async () => {
+    const res = await fetch("/api/auth/status", { credentials: "same-origin" });
+    if (!res.ok) return null;
+    const status = (await res.json().catch(() => null)) as RemoteAuthStatusResponse | null;
+    if (typeof status?.authenticated !== "boolean") return null;
+    const { origin, protocol, host } = window.location;
+    return {
+      daemon_http_url: origin,
+      daemon_ws_url: `${protocol === "https:" ? "wss:" : "ws:"}//${host}/ws`,
+      auth_token: "",
+    };
+  };
+}
+
+/**
+ * URL フラグメントの `#pair=<token>` を取り出し、URL とブラウザ履歴から即座に消去する。
+ *
+ * トークンが無ければ URL を変更せず `null` を返す。不正なパーセントエンコードは URL を消去した上で `null` を返す。
+ */
+export function takePairingToken(): string | null {
+  const match = /^#pair=([^&]+)/.exec(window.location.hash);
+  if (!match) return null;
+  history.replaceState(null, "", window.location.pathname + window.location.search);
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
 }

@@ -126,6 +126,32 @@ import type {
   WorktreeListResult,
   WorktreeRemoveParams,
   WorktreeRemoveResult,
+  ImportDiscoverParams,
+  ImportDiscoverResult,
+  ImportExecuteParams,
+  ImportExecuteResult,
+  ImportPreviewParams,
+  ImportPreviewResult,
+  PushSubscribeParams,
+  PushSubscriptionListResult,
+  PushSubscriptionRecord,
+  PushTestParams,
+  PushTestResult,
+  PushUnsubscribeParams,
+  PushUnsubscribeResult,
+  PushVapidPublicKeyResult,
+  PushWebhookDeleteParams,
+  PushWebhookDeleteResult,
+  PushWebhookListResult,
+  PushWebhookRecord,
+  PushWebhookUpsertParams,
+  RemoteAccessStatusResult,
+  RemoteDeviceListResult,
+  RemoteDeviceRevokeParams,
+  RemoteDeviceRevokeResult,
+  RemotePairingStartParams,
+  RemotePairingStartResult,
+  SessionForkParams,
 } from "@nexum/rpc-types";
 
 /** `nexumd` の JSON-RPC メソッド名と `[params, result]` の対応表。`params` が `undefined` のメソッドは引数なしで呼ぶ。 */
@@ -197,6 +223,22 @@ export interface RpcMethods {
   "db.inspect_schema": [DbInspectSchemaParams, DbSchemaSnapshot];
   "db.classify_sql": [DbClassifySqlParams, SqlClassification];
   "db.query": [DbQueryParams, DbQueryOutcome];
+  "remote_access.status": [undefined, RemoteAccessStatusResult];
+  "remote_access.pairing.start": [RemotePairingStartParams, RemotePairingStartResult];
+  "remote_access.device.list": [undefined, RemoteDeviceListResult];
+  "remote_access.device.revoke": [RemoteDeviceRevokeParams, RemoteDeviceRevokeResult];
+  "push.vapid.public_key": [undefined, PushVapidPublicKeyResult];
+  "push.subscribe": [PushSubscribeParams, PushSubscriptionRecord];
+  "push.unsubscribe": [PushUnsubscribeParams, PushUnsubscribeResult];
+  "push.subscription.list": [undefined, PushSubscriptionListResult];
+  "push.test": [PushTestParams, PushTestResult];
+  "push.webhook.list": [undefined, PushWebhookListResult];
+  "push.webhook.upsert": [PushWebhookUpsertParams, PushWebhookRecord];
+  "push.webhook.delete": [PushWebhookDeleteParams, PushWebhookDeleteResult];
+  "import.discover": [ImportDiscoverParams, ImportDiscoverResult];
+  "import.preview": [ImportPreviewParams, ImportPreviewResult];
+  "import.execute": [ImportExecuteParams, ImportExecuteResult];
+  "session.fork": [SessionForkParams, SessionSummary];
 }
 
 export type RpcMethod = keyof RpcMethods;

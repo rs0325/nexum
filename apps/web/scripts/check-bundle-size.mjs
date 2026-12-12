@@ -14,6 +14,10 @@ const LAZY_LIBRARIES = [
   { name: "lease-monitor", fileName: /LeaseMonitorPanel/i, signature: "data-lease-monitor-panel-root" },
   { name: "sftp-explorer", fileName: /SftpExplorerPanel/i, signature: "data-sftp-explorer-panel-root" },
   { name: "db-inspector", fileName: /DbInspectorPanel/i, signature: "data-db-inspector-panel-root" },
+  { name: "remote-auth-gate", fileName: /RemoteAuthGate/i, signature: "data-remote-auth-gate-root" },
+  { name: "remote-settings", fileName: /RemoteSettingsModal/i, signature: "data-remote-settings-root" },
+  { name: "session-import", fileName: /SessionImportModal/i, signature: "data-session-import-root" },
+  { name: "remote-auth", fileName: /remote-auth/i, signature: "webauthn/register/start" },
 ];
 const distDir = fileURLToPath(new URL("../dist/", import.meta.url));
 const html = readFileSync(`${distDir}index.html`, "utf8");

@@ -1,5 +1,13 @@
-export { createDesktopBootstrapLoader, resolveBootstrap, type BootstrapLoader } from "./bootstrap";
 export {
+  createDesktopBootstrapLoader,
+  createSameOriginBootstrapLoader,
+  isCookieMode,
+  resolveBootstrap,
+  takePairingToken,
+  type BootstrapLoader,
+} from "./bootstrap";
+export {
+  DEVICE_REVOKED_CLOSE_CODE,
   DaemonConnection,
   buildWsUrl,
   type ConnectionSnapshot,

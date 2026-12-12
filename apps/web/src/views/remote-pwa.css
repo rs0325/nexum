@@ -1,0 +1,224 @@
+/* 遠隔認証・遠隔設定・セッション移植（遅延ロード） */
+
+.rpwa-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--nx-space-4);
+  background: color-mix(in srgb, var(--nx-bg) 70%, transparent);
+}
+
+.rpwa-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(640px, 100%);
+  max-height: 100%;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-surface);
+}
+
+.rpwa-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--nx-space-2) var(--nx-space-3) var(--nx-space-2) var(--nx-space-4);
+  border-bottom: 1px solid var(--nx-border);
+}
+
+.rpwa-modal-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.rpwa-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  padding: var(--nx-space-3) var(--nx-space-4);
+}
+
+.rpwa-section + .rpwa-section {
+  border-top: 1px solid var(--nx-border);
+}
+
+.rpwa-section h3 {
+  margin: 0;
+  font-size: 12px;
+  color: var(--nx-text-muted);
+}
+
+.rpwa-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-2);
+}
+
+.rpwa-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+}
+
+.rpwa-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.rpwa-form label.rpwa-check,
+.rpwa-check {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--nx-space-1);
+}
+
+.rpwa-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--nx-space-2) var(--nx-space-3);
+  margin: 0;
+  padding: var(--nx-space-2);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+}
+
+.rpwa-command {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+}
+
+.rpwa-command code {
+  flex: 1;
+  min-width: 0;
+  padding: var(--nx-space-1) var(--nx-space-2);
+  overflow-wrap: anywhere;
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-bg);
+}
+
+.rpwa-qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--nx-space-1);
+}
+
+.rpwa-qr img {
+  width: 220px;
+  height: 220px;
+  padding: var(--nx-space-2);
+  border-radius: var(--nx-radius-md);
+  background: #fff;
+}
+
+.rpwa-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rpwa-list > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nx-space-2);
+  padding: var(--nx-space-1) var(--nx-space-2);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+}
+
+.rpwa-list > li[aria-current="true"] {
+  border-color: var(--nx-accent);
+}
+
+.rpwa-list > li > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rpwa-candidate {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-2);
+  min-width: 0;
+  padding: var(--nx-space-1) 0;
+  border: 0;
+  background: none;
+  text-align: left;
+}
+
+.rpwa-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-1);
+}
+
+.rpwa-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 160px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  font-size: 12px;
+}
+
+.rpwa-gate {
+  display: flex;
+  justify-content: center;
+}
+
+.rpwa-gate-card {
+  width: min(440px, 100%);
+}
+
+.rpwa-gate-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-3);
+  padding: var(--nx-space-4);
+}
+
+@media (max-width: 767px) {
+  .rpwa-backdrop {
+    align-items: stretch;
+    padding: env(safe-area-inset-top) 0 0;
+  }
+
+  .rpwa-modal {
+    width: 100%;
+    border-radius: 0;
+  }
+
+  .rpwa-modal-body {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .rpwa-modal .button,
+  .rpwa-modal .icon-button,
+  .rpwa-gate .button,
+  .rpwa-modal input,
+  .rpwa-modal select,
+  .rpwa-gate input {
+    min-height: 44px;
+  }
+
+  .rpwa-modal .icon-button {
+    min-width: 44px;
+  }
+}

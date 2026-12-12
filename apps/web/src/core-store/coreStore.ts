@@ -19,6 +19,9 @@ import type {
   HarnessSaveParams,
   HarnessSaveResult,
   HarnessSummary,
+  ImportDiscoverParams,
+  ImportExecuteParams,
+  ImportPreviewParams,
   LeaseAcquireParams,
   LeaseAcquireResult,
   LeaseQueueSnapshot,
@@ -26,16 +29,22 @@ import type {
   LeaseState,
   LeaseToken,
   NormalizedAgentEvent,
+  PasskeyDeviceRecord,
   ProviderKeyStatus,
   ProviderPresetDescriptor,
   PtyCreateParams,
   PtyInfo,
+  PushSubscribeParams,
+  PushSubscriptionSummary,
+  PushUnsubscribeParams,
+  PushWebhookUpsertParams,
   RemoteAuditListParams,
   RemoteAuditLog,
   RemoteTargetCreateParams,
   RemoteTargetRecord,
   RemoteTargetTestParams,
   SessionCreateParams,
+  SessionForkParams,
   SessionSearchHit,
   SessionSummary,
   SftpListDirParams,
@@ -113,6 +122,12 @@ export interface CoreState {
   remoteAuditLogs: RemoteAuditLog[];
   /** `db.profile.list` を取得したワークスペースだけを保持する。 */
   dbProfilesByWorkspace: Record<string, DbProfileRecord[]>;
+  /** `remote_access.device.list` で取得した未失効の Passkey 端末。 */
+  remoteDevices: PasskeyDeviceRecord[];
+  /** 遠隔セッションで接続中の自端末。Loopback 接続では `undefined`。 */
+  currentDeviceId?: string;
+  /** `push.subscription.list` で取得した Web Push 購読。 */
+  pushSubscriptions: PushSubscriptionSummary[];
   /** 再接続時に `last_seq_id` として渡す、取りこぼしがないと確定した `seq_id`。 */
   lastConfirmedSeqId: number;
   /** 適用済みの最大 `seq_id`。これ以下の状態変更封筒は重複として無視する。 */
@@ -180,9 +195,20 @@ function initialState(): CoreState {
 
 function emptyRemoteState(): Pick<
   CoreState,
-  "cloudPresets" | "remoteTargets" | "leases" | "leaseQueuesByKey" | "remoteAuditLogs" | "dbProfilesByWorkspace"
+  | "cloudPresets"
+  | "remoteTargets"
+  | "leases"
+  | "leaseQueuesByKey"
+  | "remoteAuditLogs"
+  | "dbProfilesByWorkspace"
+  | "remoteDevices"
+  | "currentDeviceId"
+  | "pushSubscriptions"
 > {
   return {
+    remoteDevices: [],
+    currentDeviceId: undefined,
+    pushSubscriptions: [],
     cloudPresets: [],
     remoteTargets: [],
     leases: [],
@@ -384,6 +410,32 @@ function removeDbProfile(state: CoreState, workspaceId: string, profileId: strin
       ...state.dbProfilesByWorkspace,
       [workspaceId]: list.filter((p) => p.profile_id !== profileId),
     },
+  };
+}
+
+function upsertSession(state: CoreState, session: SessionSummary): CoreState {
+  // 削除済みワークスペースへ遅れて届いたセッションは復活させない。
+  if (!state.workspaces[session.workspace_id]) return state;
+  return { ...state, sessions: { ...state.sessions, [session.session_id]: session } };
+}
+
+function upsertById<T>(list: T[], item: T, id: (value: T) => string): T[] {
+  return list.some((x) => id(x) === id(item)) ? list.map((x) => (id(x) === id(item) ? item : x)) : [...list, item];
+}
+
+function upsertPushSubscription(state: CoreState, subscription: PushSubscriptionSummary): CoreState {
+  return {
+    ...state,
+    pushSubscriptions: upsertById(state.pushSubscriptions, subscription, (s) => s.subscription_id),
+  };
+}
+
+/** 失効した端末と、デーモン側で同時に削除されるその端末の Web Push 購読を取り除く。 */
+function removeRemoteDevice(state: CoreState, deviceId: string): CoreState {
+  return {
+    ...state,
+    remoteDevices: state.remoteDevices.filter((d) => d.device_id !== deviceId),
+    pushSubscriptions: state.pushSubscriptions.filter((s) => s.device_id !== deviceId),
   };
 }
 
@@ -701,6 +753,20 @@ export class CoreStore implements SyncHandler {
         return upsertDbProfile(state, event.profile);
       case "db_profile_deleted":
         return removeDbProfile(state, event.workspace_id, event.profile_id);
+      case "remote_device_paired":
+        if (event.device.revoked_at_ms !== undefined) return state;
+        return { ...state, remoteDevices: upsertById(state.remoteDevices, event.device, (d) => d.device_id) };
+      case "remote_device_revoked":
+        return removeRemoteDevice(state, event.device_id);
+      case "push_subscription_updated":
+        return upsertPushSubscription(state, event.subscription);
+      case "push_subscription_removed":
+        return {
+          ...state,
+          pushSubscriptions: state.pushSubscriptions.filter((s) => s.subscription_id !== event.subscription_id),
+        };
+      case "session_imported":
+        return upsertSession(state, event.session);
       case "pty_exited": {
         const pty = state.ptys[event.pty_id];
         if (!pty) return state;
@@ -1146,5 +1212,90 @@ export class CoreStore implements SyncHandler {
 
   queryDb(params: DbQueryParams) {
     return this.rpc("db.query", params);
+  }
+
+  // --- 遠隔アクセス・Web Push・セッション移植 ------------------------------------------
+
+  remoteAccessStatus() {
+    return this.rpc("remote_access.status");
+  }
+
+  /** Loopback 専用。遠隔セッションからは `forbidden_origin` で拒否される。 */
+  startPairing(rpOrigin: string) {
+    return this.rpc("remote_access.pairing.start", { rp_origin: rpOrigin });
+  }
+
+  async loadRemoteDevices(): Promise<void> {
+    const result = await this.latest("remote_access.device.list", () => this.rpc("remote_access.device.list"));
+    if (!result) return;
+    this.patch({
+      remoteDevices: result.devices.filter((d) => d.revoked_at_ms === undefined),
+      currentDeviceId: result.current_device_id,
+    });
+  }
+
+  async revokeRemoteDevice(deviceId: string): Promise<void> {
+    await this.rpc("remote_access.device.revoke", { device_id: deviceId });
+    this.set(removeRemoteDevice(this.state, deviceId));
+  }
+
+  pushVapidPublicKey() {
+    return this.rpc("push.vapid.public_key");
+  }
+
+  async loadPushSubscriptions(): Promise<void> {
+    const result = await this.latest("push.subscription.list", () => this.rpc("push.subscription.list"));
+    if (result) this.patch({ pushSubscriptions: result.subscriptions });
+  }
+
+  async subscribePush(params: PushSubscribeParams): Promise<void> {
+    this.set(upsertPushSubscription(this.state, await this.rpc("push.subscribe", params)));
+  }
+
+  /** `subscription_id` 指定時だけ一覧から取り除く。エンドポイント指定の解除は購読一覧を取り直す。 */
+  async unsubscribePush(params: PushUnsubscribeParams): Promise<void> {
+    await this.rpc("push.unsubscribe", params);
+    if (params.subscription_id) {
+      this.patch({ pushSubscriptions: this.state.pushSubscriptions.filter((s) => s.subscription_id !== params.subscription_id) });
+    } else {
+      await this.loadPushSubscriptions();
+    }
+  }
+
+  testPush(target: { subscription_id: string } | { webhook_id: string }) {
+    return this.rpc("push.test", target);
+  }
+
+  listWebhooks() {
+    return this.rpc("push.webhook.list");
+  }
+
+  /** 生 URL・Bearer トークンはストアに保持せず、そのままデーモンへ渡す。 */
+  upsertWebhook(params: PushWebhookUpsertParams) {
+    return this.rpc("push.webhook.upsert", params);
+  }
+
+  deleteWebhook(webhookId: string) {
+    return this.rpc("push.webhook.delete", { webhook_id: webhookId });
+  }
+
+  discoverImports(params: ImportDiscoverParams) {
+    return this.rpc("import.discover", params);
+  }
+
+  previewImport(params: ImportPreviewParams) {
+    return this.rpc("import.preview", params);
+  }
+
+  async importSession(params: ImportExecuteParams): Promise<SessionSummary> {
+    const { session } = await this.rpc("import.execute", params);
+    this.set(upsertSession(this.state, session));
+    return session;
+  }
+
+  async forkSession(params: SessionForkParams): Promise<SessionSummary> {
+    const session = await this.rpc("session.fork", params);
+    this.set(upsertSession(this.state, session));
+    return session;
   }
 }
