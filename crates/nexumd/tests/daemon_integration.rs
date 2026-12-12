@@ -297,14 +297,14 @@ async fn ws未認証は401で拒否され認証付き接続でconnectedイベン
         other => panic!("expected text frame, got: {other:?}"),
     };
     let env: WsServerEnvelope = serde_json::from_str(&text).expect("parse envelope");
-    assert!(env.seq_id >= 1);
+    assert_eq!(env.seq_id, 0);
     match env.event {
         DaemonEvent::Connected {
             server_version,
             current_seq_id,
         } => {
             assert_eq!(server_version, simver());
-            assert_eq!(current_seq_id, env.seq_id);
+            assert_eq!(current_seq_id, 0);
         }
         other => panic!("expected Connected event, got: {other:?}"),
     }
@@ -326,7 +326,14 @@ async fn ws未認証は401で拒否され認証付き接続でconnectedイベン
         other => panic!("expected text frame, got: {other:?}"),
     };
     let env2: WsServerEnvelope = serde_json::from_str(&text2).expect("parse envelope");
-    assert!(env2.seq_id > env.seq_id);
+    assert_eq!(env2.seq_id, 0);
+    assert!(matches!(
+        env2.event,
+        DaemonEvent::Connected {
+            current_seq_id: 0,
+            ..
+        }
+    ));
     let _ = ws_header.close(None).await;
 
     daemon.request_shutdown();
@@ -566,7 +573,8 @@ async fn ws認証優先とheartbeat単調増加およびアクティブ接続中
         other => panic!("expected text frame, got: {other:?}"),
     };
     assert!(matches!(hb_env.event, DaemonEvent::Heartbeat { .. }));
-    assert!(hb_env.seq_id > first_env.seq_id);
+    assert_eq!(hb_env.seq_id, 0);
+    assert!(hb_env.timestamp_ms >= first_env.timestamp_ms);
 
     // アクティブ WS 接続中に system.shutdown -> 正常終了
     let shutdown_req = JsonRpcRequest {

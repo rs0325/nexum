@@ -1,6 +1,12 @@
-//! Nexum 最小常駐デーモン本体。
+//! Nexum 常駐デーモン本体（SQLite 永続化・イベントバス・セッションオーケストレーション・PTY/Worktree・RPC/WS 統合）。
 
 pub mod auth;
+pub mod drivers;
+pub mod events;
+pub mod orchestrator;
+mod rpc;
+mod ws;
+
 pub use nexum_core::brand;
 
 use std::fs;
@@ -8,34 +14,34 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::State;
+use axum::http::{HeaderValue, Method, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use nexum_contracts::{
-    DaemonEvent, DaemonRuntimeInfo, ErrorCode, HealthResponse, JSONRPC_VERSION, JsonRpcRequest,
-    JsonRpcResponse, SystemInfoResult, SystemPingResult, SystemShutdownResult, WsServerEnvelope,
-};
-use serde::Deserialize;
-use serde_json::Value;
+use nexum_contracts::{DaemonEvent, DaemonRuntimeInfo, HealthResponse};
+use nexum_core::driver::AgentDriver;
+use nexum_core::id::unix_time_ms;
+use nexum_drivers::pty::{PtyLifecycleEvent, PtyManager};
+use nexum_drivers::worktree::GitWorktreeManager;
+use nexum_storage::SqliteStorage;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 pub use nexum_core::brand::{BrandConfig, default_data_dir, simver};
-use nexum_core::id::unix_time_ms;
+
+use crate::drivers::DriverRegistry;
+use crate::events::EventBus;
+use crate::orchestrator::SessionOrchestrator;
 
 /// 既定の WebSocket ハートビート間隔。
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// WebSocket ハートビート間隔の最小クランプ値（ゼロ指定によるビジーループ防止）。
-const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
+pub(crate) const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
 
 /// デーモン起動設定。
 #[derive(Debug, Clone)]
@@ -99,20 +105,26 @@ pub fn is_allowed_origin(origin: &str) -> bool {
 pub struct AppState {
     pub brand: BrandConfig,
     pub version: String,
+    pub data_dir: PathBuf,
     pub started_at: Instant,
     pub token: Arc<str>,
-    pub seq_id: AtomicU64,
     pub shutdown_tx: watch::Sender<bool>,
     pub heartbeat_interval: Duration,
+    pub storage: SqliteStorage,
+    pub events: EventBus,
+    pub drivers: DriverRegistry,
+    pub orchestrator: SessionOrchestrator,
+    pub pty_manager: PtyManager,
+    pub worktrees: GitWorktreeManager,
 }
 
 impl AppState {
-    fn uptime_ms(&self) -> u64 {
+    pub(crate) fn uptime_ms(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn next_seq_id(&self) -> u64 {
-        self.seq_id.fetch_add(1, Ordering::Relaxed) + 1
+    pub(crate) fn worktrees_root(&self) -> PathBuf {
+        self.data_dir.join("worktrees")
     }
 }
 
@@ -202,14 +214,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/health", get(handle_health))
-        .route("/api/rpc", post(handle_rpc))
-        .route("/ws", get(handle_ws))
+        .route("/api/rpc", post(rpc::handle_rpc))
+        .route("/ws", get(ws::handle_ws))
+        .route("/ws/pty/{pty_id}", get(ws::handle_pty_ws))
         .layer(cors)
         .with_state(state)
 }
 
-/// デーモンを起動し、ポート確保後に認証トークンと稼働情報ファイルを書き出す。
+/// デーモンを起動し、ポート確保・DB 初期化・起動時リカバリ後に認証トークンと稼働情報ファイルを書き出す。
 pub async fn start_daemon(config: ServerConfig) -> io::Result<RunningDaemon> {
+    start_daemon_with_drivers(config, Vec::new()).await
+}
+
+/// 追加ドライバー（テスト用 `MockDriver` や拡張ドライバー）を注入してデーモンを起動する。
+pub async fn start_daemon_with_drivers(
+    config: ServerConfig,
+    extra_drivers: Vec<Arc<dyn AgentDriver>>,
+) -> io::Result<RunningDaemon> {
     let brand = BrandConfig::load();
     let version = simver().to_owned();
     let ip: IpAddr = config.host.parse().map_err(|err| {
@@ -220,16 +241,59 @@ pub async fn start_daemon(config: ServerConfig) -> io::Result<RunningDaemon> {
     })?;
     let bind_addr = SocketAddr::new(ip, config.port);
 
-    // 二重起動時に既存インスタンスの認証ファイルを上書きしないよう、先にソケットを bind する。
+    // 1. 二重起動時に既存インスタンスの認証ファイルを上書きしないよう、最優先でソケットを bind する。
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
 
+    // 2. データディレクトリを保護権限で確保する。
     auth::ensure_private_dir(&config.data_dir)?;
+
+    // 3. SQLite 永続化層を開き、起動時リカバリと seq_id 水位復元を実行する。
+    let db_path = config.data_dir.join("state.db");
+    let storage = SqliteStorage::open(&db_path)
+        .await
+        .map_err(|err| io::Error::other(format!("failed to open state.db: {err}")))?;
+
+    if let Err(err) = storage
+        .recover_running_sessions_on_startup(unix_time_ms())
+        .await
+    {
+        storage.close().await;
+        return Err(io::Error::other(format!("startup recovery failed: {err}")));
+    }
+
+    let max_seq_id = match storage.current_max_seq_id().await {
+        Ok(seq) => seq,
+        Err(err) => {
+            storage.close().await;
+            return Err(io::Error::other(format!(
+                "failed to read max seq_id: {err}"
+            )));
+        }
+    };
+
+    // 4. イベントバス・ドライバーレジストリ・オーケストレータ・PTY/Worktree マネージャを初期化する。
+    let events = EventBus::new(storage.clone(), max_seq_id);
+    let drivers = DriverRegistry::with_builtin_and_extra(extra_drivers);
+    let orchestrator = SessionOrchestrator::new(storage.clone(), events.clone(), drivers.clone());
+    let pty_manager = PtyManager::new();
+    let worktrees = GitWorktreeManager::new();
+
+    // 5. 認証トークンと稼働情報ファイルをアトミックに書き出す（失敗時はトークンをロールバック）。
     let token_path = config.data_dir.join("daemon.token");
     let runtime_info_path = config.data_dir.join("daemon.json");
 
-    let token = auth::generate_token()?;
-    auth::write_token_file(&token_path, &token)?;
+    let token = match auth::generate_token() {
+        Ok(token) => token,
+        Err(err) => {
+            storage.close().await;
+            return Err(err);
+        }
+    };
+    if let Err(err) = auth::write_token_file(&token_path, &token) {
+        storage.close().await;
+        return Err(err);
+    }
 
     let host_for_url = match local_addr.ip() {
         IpAddr::V4(v4) => v4.to_string(),
@@ -248,20 +312,59 @@ pub async fn start_daemon(config: ServerConfig) -> io::Result<RunningDaemon> {
 
     if let Err(err) = write_runtime_info_atomic(&runtime_info_path, &runtime_info) {
         remove_token_if_matches(&token_path, &token);
+        storage.close().await;
         return Err(err);
     }
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    // 6. PTY ライフサイクル監視タスクを起動し、終了イベントを永続化・配信する。
+    let mut pty_lifecycle_rx = pty_manager.subscribe_lifecycle();
+    let mut lifecycle_shutdown_rx = shutdown_tx.subscribe();
+    let events_for_pty = events.clone();
+    let lifecycle_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                ev = pty_lifecycle_rx.recv() => {
+                    match ev {
+                        Ok(PtyLifecycleEvent::Exited { pty_id, exit_code }) => {
+                            let _ = events_for_pty
+                                .publish_daemon_event(
+                                    None,
+                                    DaemonEvent::PtyExited { pty_id, exit_code },
+                                )
+                                .await;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                changed = lifecycle_shutdown_rx.changed() => {
+                    if changed.is_err() || *lifecycle_shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
     let state = Arc::new(AppState {
         brand,
         version,
+        data_dir: config.data_dir,
         started_at: Instant::now(),
         token: Arc::from(token.as_str()),
-        seq_id: AtomicU64::new(0),
         shutdown_tx: shutdown_tx.clone(),
         heartbeat_interval: config.heartbeat_interval.max(MIN_HEARTBEAT_INTERVAL),
+        storage,
+        events,
+        drivers,
+        orchestrator,
+        pty_manager,
+        worktrees,
     });
 
+    let state_for_shutdown = Arc::clone(&state);
     let router = build_router(state);
     let files_guard = RuntimeFilesGuard {
         token_path: token_path.clone(),
@@ -273,7 +376,7 @@ pub async fn start_daemon(config: ServerConfig) -> io::Result<RunningDaemon> {
 
     let task = tokio::spawn(async move {
         let _guard = files_guard;
-        axum::serve(listener, router)
+        let serve_result = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 while !*shutdown_rx.borrow() {
                     if shutdown_rx.changed().await.is_err() {
@@ -281,7 +384,16 @@ pub async fn start_daemon(config: ServerConfig) -> io::Result<RunningDaemon> {
                     }
                 }
             })
-            .await
+            .await;
+
+        // グレースフルシャットダウン: 稼働セッション・PTY・監視タスク・SQLite を順に安全終了
+        state_for_shutdown.orchestrator.shutdown_all().await;
+        let pty_mgr = state_for_shutdown.pty_manager.clone();
+        let _ = tokio::task::spawn_blocking(move || pty_mgr.shutdown_all()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), lifecycle_task).await;
+        state_for_shutdown.storage.close().await;
+
+        serve_result
     });
 
     Ok(RunningDaemon {
@@ -301,193 +413,4 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         pid: std::process::id(),
         uptime_ms: state.uptime_ms(),
     })
-}
-
-async fn handle_rpc(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Result<Json<JsonRpcRequest>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    let candidate = auth::extract_bearer_token(&headers);
-    if !auth::verify_token(&state.token, candidate) {
-        let resp = JsonRpcResponse::err(
-            Value::Null,
-            ErrorCode::Unauthorized,
-            "missing or invalid bearer token",
-            None,
-        );
-        return (StatusCode::UNAUTHORIZED, Json(resp)).into_response();
-    }
-
-    let Json(req) = match body {
-        Ok(req) => req,
-        Err(err) => {
-            let resp = JsonRpcResponse::err(
-                Value::Null,
-                ErrorCode::InvalidRequest,
-                format!("invalid JSON-RPC request: {err}"),
-                None,
-            );
-            return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
-        }
-    };
-
-    if req.jsonrpc != JSONRPC_VERSION {
-        let resp = JsonRpcResponse::err(
-            req.id,
-            ErrorCode::InvalidRequest,
-            format!("unsupported jsonrpc version: {}", req.jsonrpc),
-            None,
-        );
-        return (StatusCode::BAD_REQUEST, Json(resp)).into_response();
-    }
-
-    let response = match req.method.as_str() {
-        "system.ping" => {
-            let result = SystemPingResult {
-                pong: true,
-                server_time_ms: unix_time_ms(),
-            };
-            serialize_ok(req.id, result)
-        }
-        "system.info" => {
-            let result = SystemInfoResult {
-                app_name: state.brand.app_name.clone(),
-                daemon_name: state.brand.daemon_name.clone(),
-                version: state.version.clone(),
-                pid: std::process::id(),
-                uptime_ms: state.uptime_ms(),
-            };
-            serialize_ok(req.id, result)
-        }
-        "system.shutdown" => {
-            let shutdown_tx = state.shutdown_tx.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = shutdown_tx.send(true);
-            });
-            serialize_ok(
-                req.id,
-                SystemShutdownResult {
-                    shutting_down: true,
-                },
-            )
-        }
-        _ => JsonRpcResponse::err(
-            req.id,
-            ErrorCode::MethodNotFound,
-            format!("method not found: {}", req.method),
-            None,
-        ),
-    };
-
-    (StatusCode::OK, Json(response)).into_response()
-}
-
-fn serialize_ok<T: serde::Serialize>(id: Value, payload: T) -> JsonRpcResponse {
-    match serde_json::to_value(payload) {
-        Ok(value) => JsonRpcResponse::ok(id, value),
-        Err(err) => JsonRpcResponse::err(
-            id,
-            ErrorCode::InternalError,
-            format!("failed to serialize response: {err}"),
-            None,
-        ),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct WsQuery {
-    token: Option<String>,
-    #[serde(rename = "last_seq_id")]
-    _last_seq_id: Option<u64>,
-}
-
-async fn handle_ws(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    query: Result<Query<WsQuery>, axum::extract::rejection::QueryRejection>,
-    ws: WebSocketUpgrade,
-) -> Response {
-    if let Some(origin_val) = headers.get(header::ORIGIN) {
-        let allowed = origin_val.to_str().is_ok_and(is_allowed_origin);
-        if !allowed {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-    }
-
-    let query_token = query.as_ref().ok().and_then(|q| q.0.token.as_deref());
-    let candidate = auth::extract_bearer_token(&headers).or(query_token);
-    if !auth::verify_token(&state.token, candidate) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-
-    if query.is_err() {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
-}
-
-async fn handle_ws_connection(mut socket: WebSocket, state: Arc<AppState>) {
-    let mut shutdown_rx = state.shutdown_tx.subscribe();
-    if *shutdown_rx.borrow() {
-        let _ = socket.send(Message::Close(None)).await;
-        return;
-    }
-
-    let connected_seq = state.next_seq_id();
-    let connected = WsServerEnvelope {
-        seq_id: connected_seq,
-        timestamp_ms: unix_time_ms(),
-        event: DaemonEvent::Connected {
-            server_version: state.version.clone(),
-            current_seq_id: connected_seq,
-        },
-    };
-    if send_envelope(&mut socket, &connected).await.is_err() {
-        return;
-    }
-
-    let interval_duration = state.heartbeat_interval.max(MIN_HEARTBEAT_INTERVAL);
-    let mut interval = tokio::time::interval(interval_duration);
-    interval.tick().await;
-
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                let seq = state.next_seq_id();
-                let hb = WsServerEnvelope {
-                    seq_id: seq,
-                    timestamp_ms: unix_time_ms(),
-                    event: DaemonEvent::Heartbeat {
-                        uptime_ms: state.uptime_ms(),
-                    },
-                };
-                if send_envelope(&mut socket, &hb).await.is_err() {
-                    break;
-                }
-            }
-            msg = socket.recv() => {
-                match msg {
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
-                }
-            }
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = socket.send(Message::Close(None)).await;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-async fn send_envelope(socket: &mut WebSocket, env: &WsServerEnvelope) -> Result<(), ()> {
-    let text = serde_json::to_string(env).map_err(|_| ())?;
-    socket
-        .send(Message::Text(text.into()))
-        .await
-        .map_err(|_| ())
 }
