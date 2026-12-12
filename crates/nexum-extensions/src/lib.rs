@@ -4,3 +4,8 @@
 //! 追加拡張を登録する。
 
 pub mod registry;
+
+/// 追加クラウド接続プリセット拡張型（フォーク境界 #3）。
+pub type CloudConnectorExtension = nexum_contracts::CloudPresetDescriptor;
+
+pub use registry::{extra_cloud_connectors, extra_drivers};

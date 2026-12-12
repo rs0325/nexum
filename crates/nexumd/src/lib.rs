@@ -3,8 +3,10 @@
 pub mod auth;
 pub mod drivers;
 pub mod events;
+pub mod m4;
 pub mod orchestrator;
 mod rpc;
+mod rpc_m4;
 pub mod workflow;
 mod ws;
 
@@ -25,23 +27,36 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use nexum_contracts::{DaemonEvent, DaemonRuntimeInfo, HealthResponse, ProviderPresetDescriptor};
 use nexum_core::driver::AgentDriver;
-use nexum_core::id::unix_time_ms;
+use nexum_core::id::{new_id, unix_time_ms};
+use nexum_core::lease::{
+    FencedTunnelProvider, LeaseFenceObserver, LeaseFenceVerifier, RemoteTargetExecPort,
+    SqlApprovalRequester,
+};
 use nexum_core::presets::load_builtin_providers;
 use nexum_core::secrets::{OsKeyringSecretStore, SecretStore};
+use nexum_db_inspector::{DbInspectorService, DbMcpToolHandler};
 use nexum_drivers::pty::{PtyLifecycleEvent, PtyManager};
 use nexum_drivers::worktree::GitWorktreeManager;
 use nexum_harness::driver::NexumHarnessDriver;
 use nexum_harness::llm::{GenaiTransport, LlmTransport};
-use nexum_storage::SqliteStorage;
+use nexum_lease::LeaseEngine;
+use nexum_remote::{FencedRemoteManager, RemoteManagerConfig, TargetResolver};
+use nexum_storage::{PostgresSharedStorage, SqliteStorage};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 pub use nexum_core::brand::{BrandConfig, default_data_dir, simver};
 
 use crate::drivers::DriverRegistry;
 use crate::events::EventBus;
+use crate::m4::{
+    DaemonDbMcpBridge, DaemonSqlApprovalRequester, LeaseScopedRemoteExecPort, SharedLedgerStore,
+    StorageDbProfileResolver, cloud_preset_descriptor_to_raw, spawn_daemon_lease_reaper,
+    spawn_postgres_lease_listener,
+};
 use crate::orchestrator::SessionOrchestrator;
 use crate::workflow::{
     DaemonSubagentSpawner, StorageCompactionRecorder, StorageWorkspaceRootResolver,
@@ -84,6 +99,12 @@ pub struct DaemonOptions {
     pub harness_transport_override: Option<Arc<dyn LlmTransport>>,
     /// `GenaiTransport` のプロバイダ別エンドポイント上書き（ローカルモック SSE サーバー接続用）。
     pub provider_endpoint_overrides: HashMap<String, String>,
+    /// PostgreSQL 共有台帳モードの接続 URL（未指定時は環境変数 `NEXUM_SHARED_POSTGRES_URL`、さらに未指定なら SQLite 既定モード）。
+    pub shared_postgres_url: Option<String>,
+    /// リース Reaper の実行間隔上書き（未指定時は 1 秒）。
+    pub lease_reaper_interval: Option<Duration>,
+    /// 自デーモンの `owner_daemon_id` 上書き（未指定時は一意 ID を採番）。
+    pub owner_daemon_id: Option<String>,
 }
 
 impl fmt::Debug for DaemonOptions {
@@ -98,6 +119,12 @@ impl fmt::Debug for DaemonOptions {
                 "provider_endpoint_overrides_count",
                 &self.provider_endpoint_overrides.len(),
             )
+            .field(
+                "has_shared_postgres_url",
+                &self.shared_postgres_url.is_some(),
+            )
+            .field("lease_reaper_interval", &self.lease_reaper_interval)
+            .field("owner_daemon_id", &self.owner_daemon_id)
             .finish()
     }
 }
@@ -158,6 +185,11 @@ pub struct AppState {
     pub providers: Vec<ProviderPresetDescriptor>,
     pub harness_driver: Arc<NexumHarnessDriver>,
     pub workflows: WorkflowCoordinator,
+    pub ledger: SharedLedgerStore,
+    pub lease_engine: Arc<LeaseEngine>,
+    pub remote_manager: Arc<FencedRemoteManager>,
+    pub db_inspector: Arc<DbInspectorService>,
+    pub sql_approval_requester: Arc<DaemonSqlApprovalRequester>,
 }
 
 impl AppState {
@@ -168,6 +200,23 @@ impl AppState {
     pub(crate) fn worktrees_root(&self) -> PathBuf {
         self.data_dir.join("worktrees")
     }
+}
+
+/// `<data_dir>/daemon.id` から永続化された `owner_daemon_id` を読み込み、
+/// 未存在または空の場合のみ新規生成してアトミックに永続化する。
+fn load_or_create_owner_daemon_id(data_dir: &Path) -> io::Result<String> {
+    let id_path = data_dir.join("daemon.id");
+    if let Ok(raw) = fs::read_to_string(&id_path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    let generated = new_id("dmn");
+    let mut bytes = generated.as_bytes().to_vec();
+    bytes.push(b'\n');
+    auth::write_atomic_file(&id_path, &bytes)?;
+    Ok(generated)
 }
 
 /// 稼働情報ファイル（`daemon.json`）を予測不能な一時ファイル経由でアトミックに書き出す。
@@ -345,13 +394,87 @@ pub async fn start_daemon_with_options(
         }
     };
 
-    // 4. イベントバス・シークレットストア・内蔵ハーネス・ドライバーレジストリ・オーケストレータ・ワークフロー・PTY/Worktree マネージャを初期化する。
+    // 4. イベントバス・シークレットストア・M4 コンポーネント・内蔵ハーネス・ドライバーレジストリ・オーケストレータ・ワークフロー・PTY/Worktree マネージャを初期化する。
     let events = EventBus::new(storage.clone(), max_seq_id);
     let providers = load_builtin_providers();
     let secret_store: Arc<dyn SecretStore> = options
         .secret_store
         .clone()
         .unwrap_or_else(|| Arc::new(OsKeyringSecretStore::from_brand()));
+
+    let owner_daemon_id = match options
+        .owner_daemon_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(explicit) => explicit,
+        None => match load_or_create_owner_daemon_id(&config.data_dir) {
+            Ok(id) => id,
+            Err(err) => {
+                storage.close().await;
+                return Err(io::Error::other(format!(
+                    "failed to load or persist daemon.id: {err}"
+                )));
+            }
+        },
+    };
+    let shared_pg_url = options.shared_postgres_url.clone().or_else(|| {
+        std::env::var("NEXUM_SHARED_POSTGRES_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+
+    let (ledger, lease_engine, shared_pg_for_listener) = if let Some(pg_url) = shared_pg_url {
+        let pg = match PostgresSharedStorage::connect(&pg_url).await {
+            Ok(pg) => pg,
+            Err(err) => {
+                storage.close().await;
+                return Err(io::Error::other(format!(
+                    "failed to connect shared PostgreSQL ledger: {err}"
+                )));
+            }
+        };
+        let engine = Arc::new(LeaseEngine::with_postgres(pg.clone(), owner_daemon_id));
+        (SharedLedgerStore::Postgres(pg.clone()), engine, Some(pg))
+    } else {
+        let engine = Arc::new(LeaseEngine::with_sqlite(storage.clone(), owner_daemon_id));
+        (SharedLedgerStore::Sqlite(storage.clone()), engine, None)
+    };
+
+    if let Err(err) = lease_engine.recover_on_startup(recovery_ts).await {
+        ledger.close_postgres_if_shared().await;
+        storage.close().await;
+        return Err(io::Error::other(format!(
+            "startup lease recovery failed: {err}"
+        )));
+    }
+
+    let remote_manager = Arc::new(FencedRemoteManager::new(
+        RemoteManagerConfig::new(&config.data_dir),
+        Arc::clone(&lease_engine) as Arc<dyn LeaseFenceVerifier>,
+        Arc::new(ledger.clone()) as Arc<dyn TargetResolver>,
+        Arc::clone(&secret_store),
+    ));
+    for connector in nexum_extensions::extra_cloud_connectors() {
+        remote_manager.register_cloud_preset(cloud_preset_descriptor_to_raw(connector));
+    }
+    lease_engine
+        .register_observer(Arc::clone(&remote_manager) as Arc<dyn LeaseFenceObserver>)
+        .await;
+
+    let sql_approval_requester = Arc::new(DaemonSqlApprovalRequester::new(
+        storage.clone(),
+        events.clone(),
+    ));
+    let db_inspector = Arc::new(DbInspectorService::new(
+        Arc::clone(&secret_store),
+        Some(Arc::clone(&remote_manager) as Arc<dyn FencedTunnelProvider>),
+        Some(Arc::clone(&sql_approval_requester) as Arc<dyn SqlApprovalRequester>),
+    ));
+    let db_mcp_handler = Arc::new(DbMcpToolHandler::new(
+        Arc::clone(&db_inspector),
+        Arc::new(StorageDbProfileResolver::new(storage.clone())),
+    ));
 
     let transport: Arc<dyn LlmTransport> = match options.harness_transport_override.clone() {
         Some(custom) => custom,
@@ -375,16 +498,27 @@ pub async fn start_daemon_with_options(
             storage.clone(),
             events.clone(),
         )))
-        .with_workspace_root_resolver(Arc::new(StorageWorkspaceRootResolver::new(storage.clone()))),
+        .with_workspace_root_resolver(Arc::new(StorageWorkspaceRootResolver::new(storage.clone())))
+        .with_remote_exec_port(Arc::new(LeaseScopedRemoteExecPort::new(
+            Arc::clone(&lease_engine),
+            Arc::clone(&remote_manager),
+        )) as Arc<dyn RemoteTargetExecPort>)
+        .with_builtin_mcp_bridge(Arc::new(DaemonDbMcpBridge::new(db_mcp_handler))),
     );
 
     let mut all_extra_drivers: Vec<Arc<dyn AgentDriver>> =
         Vec::with_capacity(extra_drivers.len() + 1);
     all_extra_drivers.push(Arc::clone(&harness_driver) as Arc<dyn AgentDriver>);
+    all_extra_drivers.extend(nexum_extensions::extra_drivers());
     all_extra_drivers.extend(extra_drivers);
 
     let drivers = DriverRegistry::with_builtin_and_extra(all_extra_drivers);
-    let orchestrator = SessionOrchestrator::new(storage.clone(), events.clone(), drivers.clone());
+    let orchestrator = SessionOrchestrator::new(storage.clone(), events.clone(), drivers.clone())
+        .with_lease_context(Arc::clone(&lease_engine), ledger.clone())
+        .with_sql_approval_context(
+            Arc::clone(&sql_approval_requester),
+            Arc::clone(&db_inspector),
+        );
 
     {
         let storage_for_sub = storage.clone();
@@ -480,6 +614,29 @@ pub async fn start_daemon_with_options(
         }
     });
 
+    // 7. M4 リース Reaper タスク（既定 1 秒周期）および PostgreSQL LISTEN タスクを起動する。
+    let m4_cancel = CancellationToken::new();
+    let reaper_interval = options
+        .lease_reaper_interval
+        .unwrap_or(Duration::from_secs(1))
+        .max(Duration::from_millis(20));
+    let reaper_task = spawn_daemon_lease_reaper(
+        Arc::clone(&lease_engine),
+        ledger.clone(),
+        events.clone(),
+        reaper_interval,
+        m4_cancel.clone(),
+    );
+    let pg_listener_task = shared_pg_for_listener.map(|pg| {
+        spawn_postgres_lease_listener(
+            pg,
+            Arc::clone(&lease_engine),
+            Arc::clone(&remote_manager) as Arc<dyn LeaseFenceObserver>,
+            events.clone(),
+            m4_cancel.clone(),
+        )
+    });
+
     let state = Arc::new(AppState {
         brand,
         version,
@@ -498,6 +655,11 @@ pub async fn start_daemon_with_options(
         providers,
         harness_driver,
         workflows,
+        ledger,
+        lease_engine,
+        remote_manager,
+        db_inspector,
+        sql_approval_requester,
     });
 
     let state_for_shutdown = Arc::clone(&state);
@@ -522,12 +684,23 @@ pub async fn start_daemon_with_options(
             })
             .await;
 
-        // グレースフルシャットダウン: ワークフロー・稼働セッション・PTY・監視タスク・SQLite を順に安全終了
+        // グレースフルシャットダウン: M4 Reaper/Listener・SQL 承認待機・リモート接続・ワークフロー・セッション・PTY・DB を順に安全終了
+        m4_cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), reaper_task).await;
+        if let Some(pg_task) = pg_listener_task {
+            let _ = tokio::time::timeout(Duration::from_secs(2), pg_task).await;
+        }
+        state_for_shutdown
+            .sql_approval_requester
+            .shutdown_all()
+            .await;
+        state_for_shutdown.remote_manager.shutdown_all().await;
         state_for_shutdown.workflows.shutdown_all().await;
         state_for_shutdown.orchestrator.shutdown_all().await;
         let pty_mgr = state_for_shutdown.pty_manager.clone();
         let _ = tokio::task::spawn_blocking(move || pty_mgr.shutdown_all()).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), lifecycle_task).await;
+        state_for_shutdown.ledger.close_postgres_if_shared().await;
         state_for_shutdown.storage.close().await;
 
         serve_result

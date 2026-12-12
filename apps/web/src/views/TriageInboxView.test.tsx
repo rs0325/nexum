@@ -132,6 +132,29 @@ describe("TriageInboxView", () => {
     ]);
   });
 
+  it("approve / deny だけを持つ SQL 書込承認では「常に承認」を出さず a キーを無視する", async () => {
+    const sqlOptions: AttentionItem["options"] = [
+      { option_id: "approve", label: "Approve once", tone: "approve_once" },
+      { option_id: "deny", label: "Deny", tone: "deny" },
+    ];
+    const { resolved } = await setup([
+      attention("sql1", { blocked_downstream_count: 2, options: sqlOptions }),
+      attention("sql2", { blocked_downstream_count: 1, options: sqlOptions }),
+    ]);
+    expect(within(detail()).queryByRole("button", { name: /常に承認/ })).toBeNull();
+    expect(within(detail()).getByRole("button", { name: /^承認/ })).toBeTruthy();
+
+    await press("a");
+    expect(resolved).toEqual([]);
+
+    await press("y");
+    await press("n");
+    expect(resolved).toEqual([
+      { attention_id: "sql1", decision: { kind: "approve" } },
+      { attention_id: "sql2", decision: { kind: "deny" } },
+    ]);
+  });
+
   it("テキスト入力フォーカス中・IME 変換中・修飾キー併用時はワンキーを発火しない", async () => {
     const { resolved } = await setup([
       attention("q", { kind: "clarification_question", options: [{ option_id: "o1", label: "Yes", tone: "neutral" }] }),

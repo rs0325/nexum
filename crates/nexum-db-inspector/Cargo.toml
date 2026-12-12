@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-async-trait.workspace = true
 hex.workspace = true
 nexum-contracts.workspace = true
 nexum-core.workspace = true
@@ -17,10 +16,8 @@ sqlparser.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

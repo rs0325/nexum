@@ -8,6 +8,15 @@ export function usesApproval(item: AttentionItem): boolean {
   return item.options.length === 0 && item.kind !== "clarification_question" && item.kind !== "secret_input";
 }
 
+/** 「常に承認」を提示できる承認か。選択肢を明示した承認（SQL 書込承認など）は `approve_always` を含む場合だけ許可する。 */
+export function allowsApproveAlways(item: AttentionItem): boolean {
+  return (
+    item.kind === "tool_approval" &&
+    (item.options.length === 0 ||
+      item.options.some((option) => option.option_id === "approve_always" || option.tone === "approve_always"))
+  );
+}
+
 /**
  * ワンキー回答（`y` / `a` / `n` / `1-9`）に対応する決定。対応しないキーは `null`。
  * `allowed` に含まれないキーは無視する。
@@ -18,7 +27,7 @@ export function oneKeyDecision(item: AttentionItem, key: string, allowed = "yan1
   }
   if (usesApproval(item)) {
     if (key === "y") return { kind: "approve" };
-    if (key === "a" && item.kind === "tool_approval") return { kind: "approve_always" };
+    if (key === "a" && allowsApproveAlways(item)) return { kind: "approve_always" };
     if (key === "n") return { kind: "deny" };
   }
   const index = Number(key) - 1;
@@ -50,7 +59,7 @@ export function AttentionQuickActions({
   if (usesApproval(item)) {
     const buttons: { decision: AttentionDecision; label: string; key: string; tone: string }[] = [
       { decision: { kind: "approve" }, label: t("attention.approve"), key: "y", tone: "approve" },
-      ...(item.kind === "tool_approval"
+      ...(allowsApproveAlways(item)
         ? [{ decision: { kind: "approve_always" } as AttentionDecision, label: t("attention.approveAlways"), key: "a", tone: "approve" }]
         : []),
       { decision: { kind: "deny" }, label: t("attention.deny"), key: "n", tone: "deny" },

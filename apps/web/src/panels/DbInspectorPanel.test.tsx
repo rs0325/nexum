@@ -1,4 +1,4 @@
-import type { DbProfileRecord, DbSchemaSnapshot, SqlClassification } from "@nexum/rpc-types";
+import type { AttentionItem, DbProfileRecord, DbSchemaSnapshot, SqlClassification } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import DbInspectorPanel, { CLASSIFY_DEBOUNCE_MS } from "./DbInspectorPanel";
@@ -16,6 +16,32 @@ function classify(sql: string): SqlClassification {
     ? { kind: "read_only", statement_kind: "select" }
     : { kind: "write_gated", reason: "mutating_dml", statement_kinds: ["delete"] };
 }
+
+function sqlApproval(overrides: Partial<AttentionItem> = {}): AttentionItem {
+  return {
+    attention_id: "att-1",
+    workspace_id: "w1",
+    session_id: "db-inspector",
+    kind: "tool_approval",
+    status: "pending",
+    title: "Approve SQL write",
+    payload_json: JSON.stringify({ kind: "sql_write_approval" }),
+    options: [
+      { option_id: "approve", label: "Approve once", tone: "approve_once" },
+      { option_id: "deny", label: "Deny", tone: "deny" },
+    ],
+    blocked_downstream_count: 0,
+    created_at_ms: 1,
+    ...overrides,
+  };
+}
+
+const pendingOutcome = {
+  status: "approval_pending",
+  attention_id: "att-1",
+  classification: classify("DELETE"),
+  sql_sha256: "abc123",
+};
 
 describe("DbInspectorPanel", () => {
   afterEach(cleanup);
@@ -103,6 +129,66 @@ describe("DbInspectorPanel", () => {
     expect(card.textContent).toContain("承認待ち");
     fireEvent.click(within(card).getByRole("button", { name: "Inbox で承認" }));
     expect(onOpenInbox).toHaveBeenCalledWith("att-1");
+  });
+
+  it("承認された SQL を approval_attention_id 付きで 1 回だけ再実行し、結果を表示する", async () => {
+    const { callsOf, emit } = await mountPanel(
+      {
+        "db.profile.list": () => ({ profiles: [dbProfile("p1")] }),
+        "db.classify_sql": (params) => classify((params as { sql: string }).sql),
+        "db.query": (params) =>
+          (params as { approval_attention_id?: string }).approval_attention_id
+            ? { status: "executed", columns: [], rows: [], rows_affected: 3, truncated: false, elapsed_ms: 4 }
+            : pendingOutcome,
+      },
+      <DbInspectorPanel workspaceId="w1" onOpenInbox={() => {}} />,
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "SQL" }), { target: { value: "DELETE FROM users" } });
+    fireEvent.click(screen.getByRole("button", { name: "実行" }));
+    await settle();
+    emit({ type: "attention_created", item: sqlApproval() });
+    expect(document.querySelector('[data-approval-pending="att-1"]')).toBeTruthy();
+
+    emit({ type: "attention_updated", item: sqlApproval({ status: "resolved", resolution_summary: "approved" }) });
+    const granted = document.querySelector('[data-approval-granted="att-1"]') as HTMLElement;
+    fireEvent.click(within(granted).getByRole("button", { name: "承認済みの SQL を実行" }));
+    await settle();
+    expect(callsOf("db.query")).toEqual([
+      { profile_id: "p1", sql: "DELETE FROM users", max_rows: 500 },
+      { profile_id: "p1", sql: "DELETE FROM users", max_rows: 500, approval_attention_id: "att-1" },
+    ]);
+    expect(screen.getByText(/影響行数 3/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "実行" }));
+    await settle();
+    expect(callsOf("db.query")[2]).toEqual({ profile_id: "p1", sql: "DELETE FROM users", max_rows: 500 });
+  });
+
+  it("SQL 編集・拒否で古い承認を破棄し、approval_attention_id を送らない", async () => {
+    const { callsOf, emit } = await mountPanel(
+      {
+        "db.profile.list": () => ({ profiles: [dbProfile("p1")] }),
+        "db.classify_sql": (params) => classify((params as { sql: string }).sql),
+        "db.query": () => pendingOutcome,
+      },
+      <DbInspectorPanel workspaceId="w1" onOpenInbox={() => {}} />,
+    );
+    const textbox = screen.getByRole("textbox", { name: "SQL" });
+    fireEvent.change(textbox, { target: { value: "DELETE FROM users" } });
+    fireEvent.click(screen.getByRole("button", { name: "実行" }));
+    await settle();
+    fireEvent.change(textbox, { target: { value: "DELETE FROM users WHERE id = 1" } });
+    emit({ type: "attention_created", item: sqlApproval({ status: "resolved", resolution_summary: "approved" }) });
+    expect(document.querySelector('[data-approval-granted="att-1"]')).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "実行" }));
+    await settle();
+    expect(callsOf("db.query")[1]).toEqual({ profile_id: "p1", sql: "DELETE FROM users WHERE id = 1", max_rows: 500 });
+
+    emit({ type: "attention_updated", item: sqlApproval({ status: "resolved", resolution_summary: "denied" }) });
+    expect(document.querySelector('[data-approval-rejected="att-1"]')).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "実行" }));
+    await settle();
+    expect(callsOf("db.query")[2]).toEqual({ profile_id: "p1", sql: "DELETE FROM users WHERE id = 1", max_rows: 500 });
   });
 
   it("スキーマツリーと実行結果（切り詰め警告・経過時間・影響行数）を表示する", async () => {

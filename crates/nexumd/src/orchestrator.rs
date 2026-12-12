@@ -13,12 +13,16 @@ use nexum_contracts::{
 };
 use nexum_core::driver::{DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
+use nexum_db_inspector::DbInspectorService;
+use nexum_lease::LeaseEngine;
 use nexum_storage::{SqliteStorage, StorageError};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::drivers::DriverRegistry;
 use crate::events::EventBus;
+use crate::m4::{DaemonSqlApprovalRequester, SharedLedgerStore, release_leases_for_session};
+use crate::rpc_m4::is_sql_write_approval;
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -65,6 +69,8 @@ pub struct SessionOrchestrator {
     session_locks: KeyedLockMap,
     attention_locks: KeyedLockMap,
     pending_forks: Arc<Mutex<HashSet<String>>>,
+    lease_context: Option<(Arc<LeaseEngine>, SharedLedgerStore)>,
+    sql_approval_context: Option<(Arc<DaemonSqlApprovalRequester>, Arc<DbInspectorService>)>,
 }
 
 impl SessionOrchestrator {
@@ -78,7 +84,29 @@ impl SessionOrchestrator {
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             attention_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_forks: Arc::new(Mutex::new(HashSet::new())),
+            lease_context: None,
+            sql_approval_context: None,
         }
+    }
+
+    /// セッション停止・異常終了時の自動リース解放を有効化する。
+    pub fn with_lease_context(
+        mut self,
+        lease_engine: Arc<LeaseEngine>,
+        ledger: SharedLedgerStore,
+    ) -> Self {
+        self.lease_context = Some((lease_engine, ledger));
+        self
+    }
+
+    /// セッション注意項目の失効時に SQL 承認待機へ連動通知するためのコンテキストを設定する。
+    pub fn with_sql_approval_context(
+        mut self,
+        requester: Arc<DaemonSqlApprovalRequester>,
+        db_inspector: Arc<DbInspectorService>,
+    ) -> Self {
+        self.sql_approval_context = Some((requester, db_inspector));
+        self
     }
 
     async fn session_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
@@ -368,6 +396,18 @@ impl SessionOrchestrator {
         self.expire_session_attentions(session_id, "session stopped")
             .await;
 
+        // セッションが保持・待機中の全 SSH リースを自動解放し、後続待機者を即座に昇格させる。
+        if let Some((lease_engine, ledger)) = &self.lease_context {
+            release_leases_for_session(
+                lease_engine,
+                ledger,
+                &self.events,
+                session_id,
+                "session stopped",
+            )
+            .await;
+        }
+
         self.update_and_emit_status(session_id, SessionStatus::Stopped, None)
             .await?;
 
@@ -433,6 +473,7 @@ impl SessionOrchestrator {
             &self.storage,
             &self.events,
             &self.attention_locks,
+            self.sql_approval_context.as_ref(),
             session_id,
             reason,
         )
@@ -494,7 +535,8 @@ impl SessionOrchestrator {
             }
         };
 
-        if let Some(live) = live
+        if !is_daemon_managed_attention(&item)
+            && let Some(live) = live
             && let Err(driver_err) = live.resolve_attention(attention_id, decision.clone()).await
         {
             return Err(map_attention_driver_error(&driver_err, item.kind));
@@ -583,7 +625,9 @@ impl SessionOrchestrator {
             }
         };
 
-        if let Some(live) = live {
+        if !is_daemon_managed_attention(&item)
+            && let Some(live) = live
+        {
             let _ = live
                 .resolve_attention(
                     attention_id,
@@ -810,6 +854,8 @@ impl SessionOrchestrator {
         let events = self.events.clone();
         let active_sessions = Arc::clone(&self.active_sessions);
         let attention_locks = Arc::clone(&self.attention_locks);
+        let lease_context = self.lease_context.clone();
+        let sql_approval_context = self.sql_approval_context.clone();
 
         tokio::spawn(async move {
             let mut assistant_buffers: HashMap<String, String> = HashMap::new();
@@ -971,15 +1017,10 @@ impl SessionOrchestrator {
                         let turn_id_owned = turn_id.clone();
                         let stop = *stop_reason;
 
-                        let published = events.publish_agent_event(&session_id, event).await;
-                        let msg_seq = published
-                            .as_ref()
-                            .map(|env| env.seq_id)
-                            .unwrap_or_else(|_| events.current_seq_id().max(1));
-
                         if let Some(content) = assistant_buffers.remove(&turn_id_owned)
                             && !content.is_empty()
                         {
+                            let msg_seq = events.current_seq_id().saturating_add(1);
                             let _ = storage
                                 .insert_session_message(
                                     &session_id,
@@ -1001,43 +1042,49 @@ impl SessionOrchestrator {
                             &storage,
                             &events,
                             &attention_locks,
+                            sql_approval_context.as_ref(),
                             &session_id,
                             expire_reason,
                         )
                         .await;
 
-                        turn_in_progress.store(false, Ordering::Release);
-
-                        // stop_session 進行中はステータス更新・SessionUpdated 発行をスキップし、
-                        // stop_session が単独で Stopped へ遷移させる。
-                        if stopping.load(Ordering::Acquire) {
-                            continue;
-                        }
-
-                        let (next_status, next_error) = match stop {
-                            TurnStopReason::Completed | TurnStopReason::Cancelled => {
-                                last_error_msg = None;
-                                (SessionStatus::Idle, None)
-                            }
-                            TurnStopReason::Error => (
-                                SessionStatus::Error,
-                                Some(
-                                    last_error_msg
-                                        .take()
-                                        .unwrap_or_else(|| "turn failed".to_owned()),
+                        let is_stopping = stopping.load(Ordering::Acquire);
+                        let updated_summary = if !is_stopping {
+                            let (next_status, next_error) = match stop {
+                                TurnStopReason::Completed | TurnStopReason::Cancelled => {
+                                    last_error_msg = None;
+                                    (SessionStatus::Idle, None)
+                                }
+                                TurnStopReason::Error => (
+                                    SessionStatus::Error,
+                                    Some(
+                                        last_error_msg
+                                            .take()
+                                            .unwrap_or_else(|| "turn failed".to_owned()),
+                                    ),
                                 ),
-                            ),
+                            };
+
+                            let _ = storage
+                                .update_session_status(
+                                    &session_id,
+                                    next_status,
+                                    next_error.as_deref(),
+                                    unix_time_ms(),
+                                )
+                                .await;
+                            storage.get_session(&session_id).await.ok().flatten()
+                        } else {
+                            None
                         };
 
-                        let _ = storage
-                            .update_session_status(
-                                &session_id,
-                                next_status,
-                                next_error.as_deref(),
-                                unix_time_ms(),
-                            )
-                            .await;
-                        if let Ok(Some(summary)) = storage.get_session(&session_id).await {
+                        // TurnFinished / SessionUpdated 配信より必ず前に実行中フラグを解放し、
+                        // 完了イベント観測直後の次ターン送信が Conflict になるレースを防ぐ。
+                        turn_in_progress.store(false, Ordering::Release);
+
+                        let _ = events.publish_agent_event(&session_id, event).await;
+
+                        if let Some(summary) = updated_summary {
                             let _ = events
                                 .publish_daemon_event(
                                     Some(&session_id),
@@ -1060,10 +1107,22 @@ impl SessionOrchestrator {
                     &storage,
                     &events,
                     &attention_locks,
+                    sql_approval_context.as_ref(),
                     &session_id,
                     UNEXPECTED_TERMINATION_ERROR,
                 )
                 .await;
+
+                if let Some((lease_engine, ledger)) = &lease_context {
+                    release_leases_for_session(
+                        lease_engine,
+                        ledger,
+                        &events,
+                        &session_id,
+                        UNEXPECTED_TERMINATION_ERROR,
+                    )
+                    .await;
+                }
 
                 if let Some(self_entry) = entry_weak.upgrade() {
                     let mut guard = active_sessions.lock().await;
@@ -1227,6 +1286,7 @@ async fn expire_session_attentions_inner(
     storage: &SqliteStorage,
     events: &EventBus,
     attention_locks: &KeyedLockMap,
+    sql_approval_context: Option<&(Arc<DaemonSqlApprovalRequester>, Arc<DbInspectorService>)>,
     session_id: &str,
     reason: &str,
 ) {
@@ -1244,6 +1304,14 @@ async fn expire_session_attentions_inner(
     .await
     {
         for item in expired {
+            if is_sql_write_approval(&item)
+                && let Some((requester, db_inspector)) = sql_approval_context
+            {
+                let _ = db_inspector.mark_approval_denied(&item.attention_id);
+                requester
+                    .notify_resolution(&item.attention_id, false, Some(reason.to_owned()))
+                    .await;
+            }
             let _ = events
                 .publish_daemon_event(
                     Some(session_id),
@@ -1260,6 +1328,25 @@ fn validate_decision_for_item(
     item: &AttentionItem,
     decision: &AttentionDecision,
 ) -> Result<(), OrchestratorError> {
+    if is_sql_write_approval(item) {
+        return match decision {
+            AttentionDecision::Approve | AttentionDecision::Deny { .. } => Ok(()),
+            AttentionDecision::SelectOption { option_id }
+                if option_id == "approve" || option_id == "deny" =>
+            {
+                Ok(())
+            }
+            AttentionDecision::ApproveAlways => Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "approve_always is not permitted for SQL write approval",
+            )),
+            _ => Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "only approve, deny, or select_option(approve|deny) is accepted for SQL write approval",
+            )),
+        };
+    }
+
     match item.kind {
         AttentionKind::ToolApproval => match decision {
             AttentionDecision::Approve
@@ -1455,4 +1542,26 @@ fn normalize_windows_key(path: &Path) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// デーモン側（LeaseConflict / SQL 承認ゲート / Workflow HumanGate）が直接管理する Attention Item か判定する。
+fn is_daemon_managed_attention(item: &AttentionItem) -> bool {
+    if item.kind == AttentionKind::LeaseConflict {
+        return true;
+    }
+    let Some(raw) = item.payload_json.as_deref() else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    if item.kind == AttentionKind::StageOrBudgetGate && val.get("workflow_run_id").is_some() {
+        return true;
+    }
+    if item.kind == AttentionKind::ToolApproval
+        && val.get("kind").and_then(serde_json::Value::as_str) == Some("sql_write_approval")
+    {
+        return true;
+    }
+    false
 }

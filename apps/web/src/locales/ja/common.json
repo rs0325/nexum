@@ -650,7 +650,10 @@
     "elapsed": "{{ms}} ms",
     "rowsAffected": "影響行数 {{count}}",
     "truncated": "結果が {{limit}} 行を超えたため切り詰めました。",
-    "approvalPending": "書き込みを伴うため承認待ちです。Attention Inbox で承認すると実行されます。",
+    "approvalPending": "書き込みを伴うため承認待ちです。Attention Inbox で承認した後、このパネルから再実行できます。",
+    "approvalGranted": "承認されました。同じ SQL を 1 回だけ実行できます。",
+    "rerunApproved": "承認済みの SQL を実行",
+    "approvalRejected": "承認されなかったため実行していません。再度実行すると新しい承認を求めます。",
     "openInbox": "Inbox で承認"
   },
   "audit": {
