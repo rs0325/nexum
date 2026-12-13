@@ -27,13 +27,14 @@ use nexum_contracts::{
     SessionEventsResult, SessionListParams, SessionListResult, SessionSearchParams,
     SessionSearchResult, SessionSendTurnParams, SessionStatus, SessionStopParams,
     SessionStopResult, SessionSummary, SystemInfoResult, SystemPingResult,
-    SystemProcessTerminateParams, SystemResourcesSnapshotParams, SystemShutdownResult,
-    WorkflowCancelParams, WorkflowCancelResult, WorkflowEdge, WorkflowEdgeKind, WorkflowListParams,
-    WorkflowListResult, WorkflowNode, WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult,
-    WorkflowStatusParams, WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams,
-    WorkspaceDeleteResult, WorkspaceListResult, WorkspaceRecord, WorkspaceUpdateLayoutParams,
-    WorkspaceUpdateLayoutResult, WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams,
-    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, rpc_methods,
+    SystemProcessTerminateParams, SystemResourcesSnapshotParams, SystemShutdownParams,
+    SystemShutdownResult, WorkflowCancelParams, WorkflowCancelResult, WorkflowEdge,
+    WorkflowEdgeKind, WorkflowListParams, WorkflowListResult, WorkflowNode, WorkflowNodeTone,
+    WorkflowRunParams, WorkflowRunResult, WorkflowStatusParams, WorkflowStatusResult,
+    WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceDeleteResult, WorkspaceListResult,
+    WorkspaceRecord, WorkspaceUpdateLayoutParams, WorkspaceUpdateLayoutResult,
+    WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams, WorktreeListResult,
+    WorktreeRemoveParams, WorktreeRemoveResult, rpc_methods,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::secrets::{SecretStoreError, SecretString, validate_provider_id};
@@ -47,7 +48,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::orchestrator::{OrchestratorError, path_is_within, paths_equal};
-use crate::{AppState, auth};
+use crate::{AppState, ShutdownMode, auth};
 
 const MAX_DOCK_LAYOUT_BYTES: usize = 1024 * 1024;
 const DEFAULT_SESSION_EVENTS_LIMIT: u32 = 500;
@@ -221,10 +222,22 @@ async fn dispatch_method(
             uptime_ms: state.uptime_ms(),
         }),
         "system.shutdown" => {
+            if !matches!(auth_ctx, auth::AuthContext::Loopback) {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "system.shutdown is only permitted from loopback",
+                ));
+            }
+            let parsed: SystemShutdownParams = parse_optional_params(params)?;
+            let mode = if parsed.preserve_workers == Some(true) {
+                ShutdownMode::PreserveWorkers
+            } else {
+                ShutdownMode::TerminateWorkers
+            };
             let shutdown_tx = state.shutdown_tx.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = shutdown_tx.send(true);
+                let _ = shutdown_tx.send(Some(mode));
             });
             to_json_value(SystemShutdownResult {
                 shutting_down: true,
@@ -279,7 +292,7 @@ async fn dispatch_method(
         "pty.create" => handle_pty_create(state, parse_params(params)?).await,
         "pty.list" => handle_pty_list(state, parse_optional_params(params)?),
         "pty.resize" => handle_pty_resize(state, parse_params(params)?).await,
-        "pty.kill" => handle_pty_kill(state, parse_params(params)?),
+        "pty.kill" => handle_pty_kill(state, parse_params(params)?).await,
 
         // M3: ハーネス管理・Prompt Inspector
         "harness.list" => handle_harness_list(state, parse_optional_params(params)?).await,
@@ -411,6 +424,10 @@ async fn handle_workspace_create(
             },
         )
         .await;
+    state
+        .orchestrator
+        .sync_workspace_roots_to_active_workers()
+        .await;
 
     to_json_value(persisted)
 }
@@ -528,6 +545,10 @@ async fn handle_workspace_delete(
                     workspace_id: params.workspace_id,
                 },
             )
+            .await;
+        state
+            .orchestrator
+            .sync_workspace_roots_to_active_workers()
             .await;
     }
 
@@ -1080,6 +1101,10 @@ async fn handle_session_create(
             },
         )
         .await;
+    state
+        .orchestrator
+        .sync_workspace_roots_to_active_workers()
+        .await;
 
     to_json_value(persisted)
 }
@@ -1157,13 +1182,16 @@ async fn handle_pty_create(
         None => PathBuf::from(&workspace.root_path),
     };
 
-    let info = state.pty_manager.create_pty(
-        workspace.workspace_id,
-        cwd,
-        params.cols,
-        params.rows,
-        params.shell,
-    )?;
+    let info = state
+        .pty_manager
+        .create_pty(
+            workspace.workspace_id,
+            cwd,
+            params.cols,
+            params.rows,
+            params.shell,
+        )
+        .await?;
 
     let _ = state
         .events
@@ -1184,7 +1212,8 @@ async fn handle_pty_resize(
 ) -> Result<Value, RpcError> {
     let updated = state
         .pty_manager
-        .resize(&params.pty_id, params.cols, params.rows)?;
+        .resize(&params.pty_id, params.cols, params.rows)
+        .await?;
 
     let _ = state
         .events
@@ -1194,8 +1223,8 @@ async fn handle_pty_resize(
     to_json_value(PtyResizeResult { resized: true })
 }
 
-fn handle_pty_kill(state: &Arc<AppState>, params: PtyKillParams) -> Result<Value, RpcError> {
-    let killed = state.pty_manager.kill(&params.pty_id)?;
+async fn handle_pty_kill(state: &Arc<AppState>, params: PtyKillParams) -> Result<Value, RpcError> {
+    let killed = state.pty_manager.kill(&params.pty_id).await?;
     to_json_value(PtyKillResult { killed })
 }
 
@@ -1423,6 +1452,7 @@ async fn handle_secret_set_provider_key(
             },
         )
         .await;
+    state.orchestrator.sync_secrets_to_active_workers().await;
 
     to_json_value(SecretSetProviderKeyResult { status })
 }
@@ -1528,6 +1558,7 @@ async fn handle_secret_delete_provider_key(
             },
         )
         .await;
+    state.orchestrator.sync_secrets_to_active_workers().await;
 
     to_json_value(SecretDeleteProviderKeyResult { deleted, status })
 }
@@ -1630,14 +1661,9 @@ async fn handle_session_compact(
         ));
     }
 
-    let next_seq_hint = state.events.current_seq_id().saturating_add(1);
     let record_opt = state
-        .harness_driver
-        .manual_compact(
-            &params.session_id,
-            params.custom_instructions.as_deref(),
-            next_seq_hint,
-        )
+        .orchestrator
+        .manual_compact_session(&params.session_id, params.custom_instructions.as_deref())
         .await?;
 
     let Some(mut record) = record_opt else {
@@ -1660,7 +1686,8 @@ async fn handle_session_compact(
         record.seq_id = env.seq_id;
     }
 
-    state.storage.insert_session_compaction(&record).await?;
+    // デタッチワーカーからの CompactionRecorded イベントと重複しても冪等に成功させる。
+    let _ = state.storage.insert_session_compaction(&record).await;
 
     to_json_value(SessionCompactResult {
         compacted: true,

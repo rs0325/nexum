@@ -14,7 +14,7 @@ use serde::Deserialize;
 use tokio::sync::{broadcast, watch};
 
 use crate::auth::{RemoteSessionGuard, WsAuthContext};
-use crate::{AppState, MIN_HEARTBEAT_INTERVAL, auth};
+use crate::{AppState, MIN_HEARTBEAT_INTERVAL, ShutdownMode, auth};
 
 const REPLAY_CATCHUP_BATCH: u32 = 500;
 const MAX_CATCHUP_BATCHES: usize = 200;
@@ -85,7 +85,7 @@ async fn handle_ws_connection(
         let _ = send_revoked_close(&mut socket).await;
         return;
     }
-    if *shutdown_rx.borrow() {
+    if shutdown_rx.borrow().is_some() {
         let _ = socket.send(Message::Close(None)).await;
         return;
     }
@@ -115,7 +115,7 @@ async fn handle_ws_connection(
                 let _ = send_revoked_close(&mut socket).await;
                 return;
             }
-            if *shutdown_rx.borrow() {
+            if shutdown_rx.borrow().is_some() {
                 let _ = socket.send(Message::Close(None)).await;
                 return;
             }
@@ -149,7 +149,7 @@ async fn handle_ws_connection(
                     let _ = send_revoked_close(&mut socket).await;
                     return;
                 }
-                if *shutdown_rx.borrow() {
+                if shutdown_rx.borrow().is_some() {
                     let _ = socket.send(Message::Close(None)).await;
                     return;
                 }
@@ -169,7 +169,7 @@ async fn handle_ws_connection(
             let _ = send_revoked_close(&mut socket).await;
             return;
         }
-        if *shutdown_rx.borrow() {
+        if shutdown_rx.borrow().is_some() {
             let _ = socket.send(Message::Close(None)).await;
             return;
         }
@@ -202,7 +202,7 @@ async fn handle_ws_connection(
                 }
             }
             changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
+                if changed.is_err() || shutdown_rx.borrow().is_some() {
                     let _ = socket.send(Message::Close(None)).await;
                     break;
                 }
@@ -262,7 +262,7 @@ async fn catchup_from_storage(
     socket: &mut WebSocket,
     state: &Arc<AppState>,
     last_sent_seq_id: &mut u64,
-    shutdown_rx: &watch::Receiver<bool>,
+    shutdown_rx: &watch::Receiver<Option<ShutdownMode>>,
     revoke_rx: &Option<watch::Receiver<bool>>,
 ) -> Result<(), ()> {
     let target_seq_id = state.orchestrator.current_seq_id();
@@ -271,7 +271,7 @@ async fn catchup_from_storage(
             let _ = send_revoked_close(socket).await;
             return Err(());
         }
-        if *shutdown_rx.borrow() {
+        if shutdown_rx.borrow().is_some() {
             let _ = socket.send(Message::Close(None)).await;
             return Err(());
         }
@@ -289,7 +289,7 @@ async fn catchup_from_storage(
                 let _ = send_revoked_close(socket).await;
                 return Err(());
             }
-            if *shutdown_rx.borrow() {
+            if shutdown_rx.borrow().is_some() {
                 let _ = socket.send(Message::Close(None)).await;
                 return Err(());
             }
@@ -357,7 +357,7 @@ async fn handle_pty_ws_connection(
         let _ = send_revoked_close(&mut socket).await;
         return;
     }
-    if *shutdown_rx.borrow() {
+    if shutdown_rx.borrow().is_some() {
         let _ = socket.send(Message::Close(None)).await;
         return;
     }
@@ -390,7 +390,7 @@ async fn handle_pty_ws_connection(
                 }
             }
             changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
+                if changed.is_err() || shutdown_rx.borrow().is_some() {
                     let _ = socket.send(Message::Close(None)).await;
                     break;
                 }
@@ -442,13 +442,13 @@ async fn handle_pty_ws_connection(
                             break;
                         }
                         if !data.is_empty() {
-                            let _ = state.pty_manager.write_input(&pty_id, &data);
+                            let _ = state.pty_manager.write_input(&pty_id, &data).await;
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(PtyWsClientControl::Resize { cols, rows }) =
                             serde_json::from_str::<PtyWsClientControl>(&text)
-                            && let Ok(updated) = state.pty_manager.resize(&pty_id, cols, rows)
+                            && let Ok(updated) = state.pty_manager.resize(&pty_id, cols, rows).await
                         {
                             let _ = state
                                 .events

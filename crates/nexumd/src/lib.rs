@@ -14,12 +14,14 @@ mod rpc;
 mod rpc_m4;
 mod rpc_m5;
 pub mod web_push;
+pub mod worker_bridge;
 pub mod workflow;
 mod ws;
 
 pub use nexum_core::brand;
+pub use nexum_worker::WorkerMode;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -42,16 +44,18 @@ use nexum_core::lease::{
 use nexum_core::presets::load_builtin_providers;
 use nexum_core::secrets::{OsKeyringSecretStore, SecretStore};
 use nexum_db_inspector::{DbInspectorService, DbMcpToolHandler};
-use nexum_drivers::pty::{PtyLifecycleEvent, PtyManager};
+use nexum_drivers::pty::PtyLifecycleEvent;
 use nexum_drivers::worktree::GitWorktreeManager;
 use nexum_harness::driver::NexumHarnessDriver;
 use nexum_harness::llm::{GenaiTransport, LlmTransport};
+use nexum_harness::ports::BuiltinMcpToolBridge;
 use nexum_lease::LeaseEngine;
 use nexum_remote::{FencedRemoteManager, RemoteManagerConfig, TargetResolver};
 use nexum_storage::{PostgresSharedStorage, SqliteStorage};
+use nexum_worker::{ShadowRuntimeManager, WorkerKind, remove_worker_dir_safely, scan_worker_dirs};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -64,7 +68,8 @@ use crate::m4::{
     StorageDbProfileResolver, cloud_preset_descriptor_to_raw, spawn_daemon_lease_reaper,
     spawn_postgres_lease_listener,
 };
-use crate::orchestrator::SessionOrchestrator;
+use crate::orchestrator::{SessionOrchestrator, WorkerRuntimeContext};
+use crate::worker_bridge::{DaemonPtyManager, is_worker_pid_alive};
 use crate::workflow::{
     DaemonSubagentSpawner, StorageCompactionRecorder, StorageWorkspaceRootResolver,
     WorkflowCoordinator,
@@ -75,6 +80,21 @@ pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 /// WebSocket ハートビート間隔の最小クランプ値（ゼロ指定によるビジーループ防止）。
 pub(crate) const MIN_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(10);
+
+/// 起動フェーズ①における 1 ワーカーあたりの最大再アタッチ待機時間。
+const WORKER_REATTACH_TIMEOUT: Duration = Duration::from_millis(4_000);
+
+/// 起動完了後の非同期 ShadowRuntime GC 遅延時間。
+const STARTUP_SHADOW_GC_DELAY: Duration = Duration::from_secs(5);
+
+/// デーモン終了時のワーカー取り扱いモード。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownMode {
+    /// 全ワーカー（Session / PTY）およびワークフローをクリーン停止して終了する（既定・OS シグナル時）。
+    TerminateWorkers,
+    /// デタッチワーカーを生かしたまま IPC ソケットのみ切断してデーモン本体を終了する（無停止アップデート用）。
+    PreserveWorkers,
+}
 
 /// デーモン起動設定。
 #[derive(Debug, Clone)]
@@ -120,6 +140,8 @@ pub struct DaemonOptions {
     pub push_allow_loopback_for_tests: bool,
     /// テスト用: Web Push / Webhook の HTTP タイムアウト上書き。
     pub push_request_timeout: Option<Duration>,
+    /// セッション・PTY のワーカー実行モード（既定はテスト互換の `WorkerMode::InProcess`）。
+    pub worker_mode: WorkerMode,
 }
 
 impl fmt::Debug for DaemonOptions {
@@ -150,6 +172,7 @@ impl fmt::Debug for DaemonOptions {
                 &self.push_allow_loopback_for_tests,
             )
             .field("push_request_timeout", &self.push_request_timeout)
+            .field("worker_mode", &self.worker_mode)
             .finish()
     }
 }
@@ -198,13 +221,13 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub started_at: Instant,
     pub token: Arc<str>,
-    pub shutdown_tx: watch::Sender<bool>,
+    pub shutdown_tx: watch::Sender<Option<ShutdownMode>>,
     pub heartbeat_interval: Duration,
     pub storage: SqliteStorage,
     pub events: EventBus,
     pub drivers: DriverRegistry,
     pub orchestrator: SessionOrchestrator,
-    pub pty_manager: PtyManager,
+    pub pty_manager: DaemonPtyManager,
     pub worktrees: GitWorktreeManager,
     pub secret_store: Arc<dyn SecretStore>,
     pub providers: Vec<ProviderPresetDescriptor>,
@@ -304,18 +327,23 @@ pub struct RunningDaemon {
     pub token: String,
     pub token_path: PathBuf,
     pub runtime_info_path: PathBuf,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown_tx: watch::Sender<Option<ShutdownMode>>,
     task: JoinHandle<io::Result<()>>,
 }
 
 impl RunningDaemon {
-    /// グレースフルシャットダウンを要求する。
+    /// グレースフルシャットダウン（全ワーカー終了）を要求する。
     pub fn request_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
+        self.request_shutdown_with_mode(ShutdownMode::TerminateWorkers);
+    }
+
+    /// 終了モード（`TerminateWorkers` / `PreserveWorkers`）を明示指定してシャットダウンを要求する。
+    pub fn request_shutdown_with_mode(&self, mode: ShutdownMode) {
+        let _ = self.shutdown_tx.send(Some(mode));
     }
 
     /// シャットダウン通知送信側を複製する。
-    pub fn shutdown_sender(&self) -> watch::Sender<bool> {
+    pub fn shutdown_sender(&self) -> watch::Sender<Option<ShutdownMode>> {
         self.shutdown_tx.clone()
     }
 
@@ -408,42 +436,13 @@ pub async fn start_daemon_with_options(
     // 2. データディレクトリを保護権限で確保する。
     auth::ensure_private_dir(&config.data_dir)?;
 
-    // 3. SQLite 永続化層を開き、起動時リカバリと seq_id 水位復元を実行する。
+    // 3. SQLite 永続化層を開き、seq_id 水位を復元する（起動時リカバリはワーカー再アタッチ後のフェーズ②で選択実行）。
     let db_path = config.data_dir.join("state.db");
     let storage = SqliteStorage::open(&db_path)
         .await
         .map_err(|err| io::Error::other(format!("failed to open state.db: {err}")))?;
 
     let recovery_ts = unix_time_ms();
-    if let Err(err) = storage
-        .recover_running_sessions_on_startup(recovery_ts)
-        .await
-    {
-        storage.close().await;
-        return Err(io::Error::other(format!("startup recovery failed: {err}")));
-    }
-    if let Err(err) = storage
-        .recover_pending_attentions_on_startup(recovery_ts)
-        .await
-    {
-        storage.close().await;
-        return Err(io::Error::other(format!(
-            "startup attention recovery failed: {err}"
-        )));
-    }
-    if let Err(err) = storage
-        .recover_running_workflows_on_startup(
-            recovery_ts,
-            "前回プロセス終了時に実行中だったため自動リカバリしました",
-        )
-        .await
-    {
-        storage.close().await;
-        return Err(io::Error::other(format!(
-            "startup workflow recovery failed: {err}"
-        )));
-    }
-
     let max_seq_id = match storage.current_max_seq_id().await {
         Ok(seq) => seq,
         Err(err) => {
@@ -553,6 +552,13 @@ pub async fn start_daemon_with_options(
         }
     };
 
+    let builtin_mcp_bridge: Arc<dyn BuiltinMcpToolBridge> =
+        Arc::new(DaemonDbMcpBridge::new(db_mcp_handler));
+    let remote_exec_port: Arc<dyn RemoteTargetExecPort> = Arc::new(LeaseScopedRemoteExecPort::new(
+        Arc::clone(&lease_engine),
+        Arc::clone(&remote_manager),
+    ));
+
     let harness_driver = Arc::new(
         NexumHarnessDriver::new(
             config.data_dir.clone(),
@@ -565,12 +571,17 @@ pub async fn start_daemon_with_options(
             events.clone(),
         )))
         .with_workspace_root_resolver(Arc::new(StorageWorkspaceRootResolver::new(storage.clone())))
-        .with_remote_exec_port(Arc::new(LeaseScopedRemoteExecPort::new(
-            Arc::clone(&lease_engine),
-            Arc::clone(&remote_manager),
-        )) as Arc<dyn RemoteTargetExecPort>)
-        .with_builtin_mcp_bridge(Arc::new(DaemonDbMcpBridge::new(db_mcp_handler))),
+        .with_remote_exec_port(Arc::clone(&remote_exec_port))
+        .with_builtin_mcp_bridge(Arc::clone(&builtin_mcp_bridge)),
     );
+
+    let shadow_runtime_manager: Option<Arc<ShadowRuntimeManager>> = match &options.worker_mode {
+        WorkerMode::Detached { source_binary } => Some(Arc::new(ShadowRuntimeManager::new(
+            config.data_dir.clone(),
+            source_binary.clone(),
+        ))),
+        WorkerMode::InProcess => None,
+    };
 
     let mut all_extra_drivers: Vec<Arc<dyn AgentDriver>> =
         Vec::with_capacity(extra_drivers.len() + 1);
@@ -578,13 +589,30 @@ pub async fn start_daemon_with_options(
     all_extra_drivers.extend(nexum_extensions::extra_drivers());
     all_extra_drivers.extend(extra_drivers);
 
+    let endpoint_overrides_btree: BTreeMap<String, String> = options
+        .provider_endpoint_overrides
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
     let drivers = DriverRegistry::with_builtin_and_extra(all_extra_drivers);
     let orchestrator = SessionOrchestrator::new(storage.clone(), events.clone(), drivers.clone())
         .with_lease_context(Arc::clone(&lease_engine), ledger.clone())
         .with_sql_approval_context(
             Arc::clone(&sql_approval_requester),
             Arc::clone(&db_inspector),
-        );
+        )
+        .with_worker_context(WorkerRuntimeContext {
+            data_dir: config.data_dir.clone(),
+            worker_mode: options.worker_mode.clone(),
+            runtime_manager: shadow_runtime_manager.clone(),
+            secret_store: Arc::clone(&secret_store),
+            providers: providers.clone(),
+            provider_endpoint_overrides: endpoint_overrides_btree,
+            builtin_mcp_bridge,
+            remote_exec_port,
+            harness_driver: Arc::clone(&harness_driver),
+        });
 
     {
         let storage_for_sub = storage.clone();
@@ -600,7 +628,13 @@ pub async fn start_daemon_with_options(
         }));
     }
 
-    let pty_manager = PtyManager::new();
+    let pty_manager = DaemonPtyManager::new(
+        options.worker_mode.clone(),
+        config.data_dir.clone(),
+        shadow_runtime_manager.clone(),
+    );
+    // Phase 1 で不在中終了した PTY の PtyLifecycleEvent::Exited を取りこぼさないよう先行購読する。
+    let mut pty_lifecycle_rx = pty_manager.subscribe_lifecycle();
     let worktrees = GitWorktreeManager::new();
     let workflows = WorkflowCoordinator::new(
         storage.clone(),
@@ -610,6 +644,115 @@ pub async fn start_daemon_with_options(
         worktrees.clone(),
         config.data_dir.join("worktrees"),
     );
+
+    // 4.2 起動フェーズ①: `<data_dir>/workers/*` を並列スキャンし、生存中のデタッチワーカーを再アタッチする。
+    // （HTTP/WS サーブ開始および daemon.json 書き出し前に完了させる）
+    let mut reattached_session_ids: HashSet<String> = HashSet::new();
+    if let Ok(discovered_workers) = scan_worker_dirs(&config.data_dir)
+        && !discovered_workers.is_empty()
+    {
+        let mut join_set: JoinSet<Option<String>> = JoinSet::new();
+        for discovered in discovered_workers {
+            let worker_dir = discovered.worker_dir;
+            let Some(meta) = discovered.metadata else {
+                remove_worker_dir_safely(&worker_dir);
+                continue;
+            };
+            if !is_worker_pid_alive(meta.pid) {
+                remove_worker_dir_safely(&worker_dir);
+                continue;
+            }
+            let orch_clone = orchestrator.clone();
+            let pty_clone = pty_manager.clone();
+            join_set.spawn(async move {
+                match meta.owner.kind {
+                    WorkerKind::Session => {
+                        match tokio::time::timeout(
+                            WORKER_REATTACH_TIMEOUT,
+                            orch_clone.reattach_session_worker(&worker_dir, &meta),
+                        )
+                        .await
+                        {
+                            Ok(Ok(outcome)) => {
+                                if outcome.still_alive {
+                                    Some(outcome.session_id)
+                                } else {
+                                    None
+                                }
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                if !is_worker_pid_alive(meta.pid) {
+                                    remove_worker_dir_safely(&worker_dir);
+                                }
+                                None
+                            }
+                        }
+                    }
+                    WorkerKind::Pty => {
+                        match tokio::time::timeout(
+                            WORKER_REATTACH_TIMEOUT,
+                            pty_clone.reattach_pty_worker(&worker_dir, &meta),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => None,
+                            Ok(Err(_)) | Err(_) => {
+                                if !is_worker_pid_alive(meta.pid) {
+                                    remove_worker_dir_safely(&worker_dir);
+                                }
+                                None
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(Some(session_id)) = joined {
+                reattached_session_ids.insert(session_id);
+            }
+        }
+    }
+
+    // 4.3 起動フェーズ②: 未アタッチ孤児のみの選択的リカバリを実行する。
+    if let Err(err) = storage
+        .recover_unattached_running_sessions_on_startup(recovery_ts, &reattached_session_ids)
+        .await
+    {
+        ledger.close_postgres_if_shared().await;
+        storage.close().await;
+        return Err(io::Error::other(format!("startup recovery failed: {err}")));
+    }
+
+    let protected_gate_attention_ids = match workflows
+        .resume_or_recover_on_startup(&reattached_session_ids)
+        .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            ledger.close_postgres_if_shared().await;
+            storage.close().await;
+            return Err(io::Error::other(format!(
+                "startup workflow recovery failed: {}",
+                err.message
+            )));
+        }
+    };
+
+    if let Err(err) = storage
+        .recover_unattached_pending_attentions_on_startup(
+            recovery_ts,
+            &reattached_session_ids,
+            &protected_gate_attention_ids,
+        )
+        .await
+    {
+        ledger.close_postgres_if_shared().await;
+        storage.close().await;
+        return Err(io::Error::other(format!(
+            "startup attention recovery failed: {err}"
+        )));
+    }
 
     // 4.5 M5: VAPID Web Push・バックグラウンドディスパッチャ・リモート Passkey 認証基盤を初期化する。
     let vapid_secret_key = web_push::vapid_secret_store_key_for_daemon(&owner_daemon_id);
@@ -730,10 +873,46 @@ pub async fn start_daemon_with_options(
         return Err(err);
     }
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel::<Option<ShutdownMode>>(None);
+
+    // 5.5 起動フェーズ③用: ShadowRuntime 自動 GC フック（旧版ワーカー終了時 + 起動 5 秒後スイープ）。
+    let gc_task: Option<JoinHandle<()>> = if let Some(rt_mgr) = shadow_runtime_manager.clone() {
+        let orch_for_hook = orchestrator.clone();
+        let pty_for_hook = pty_manager.clone();
+        let rt_for_hook = Arc::clone(&rt_mgr);
+        let rt_handle_for_gc = tokio::runtime::Handle::current();
+        let exit_hook: crate::worker_bridge::OldRuntimeExitHook = Arc::new(move |_old_key| {
+            let orch = orch_for_hook.clone();
+            let pty = pty_for_hook.clone();
+            let rt_mgr = Arc::clone(&rt_for_hook);
+            rt_handle_for_gc.spawn(async move {
+                let mut attached = orch.attached_runtime_keys().await;
+                attached.extend(pty.attached_runtime_keys());
+                let _ =
+                    tokio::task::spawn_blocking(move || rt_mgr.gc_unused_runtimes(&attached)).await;
+            });
+        });
+        orchestrator.set_old_runtime_exit_hook(Arc::clone(&exit_hook));
+        pty_manager.set_old_runtime_exit_hook(exit_hook);
+
+        let orch_for_startup = orchestrator.clone();
+        let pty_for_startup = pty_manager.clone();
+        let mut gc_shutdown_rx = shutdown_tx.subscribe();
+        Some(tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(STARTUP_SHADOW_GC_DELAY) => {
+                    let mut attached = orch_for_startup.attached_runtime_keys().await;
+                    attached.extend(pty_for_startup.attached_runtime_keys());
+                    let _ = tokio::task::spawn_blocking(move || rt_mgr.gc_unused_runtimes(&attached)).await;
+                }
+                _ = gc_shutdown_rx.changed() => {}
+            }
+        }))
+    } else {
+        None
+    };
 
     // 6. PTY ライフサイクル監視タスクを起動し、終了イベントを永続化・配信する。
-    let mut pty_lifecycle_rx = pty_manager.subscribe_lifecycle();
     let mut lifecycle_shutdown_rx = shutdown_tx.subscribe();
     let events_for_pty = events.clone();
     let lifecycle_task = tokio::spawn(async move {
@@ -754,7 +933,7 @@ pub async fn start_daemon_with_options(
                     }
                 }
                 changed = lifecycle_shutdown_rx.changed() => {
-                    if changed.is_err() || *lifecycle_shutdown_rx.borrow() {
+                    if changed.is_err() || lifecycle_shutdown_rx.borrow().is_some() {
                         break;
                     }
                 }
@@ -830,20 +1009,29 @@ pub async fn start_daemon_with_options(
 
     let task = tokio::spawn(async move {
         let _guard = files_guard;
+        let mut serve_shutdown_rx = shutdown_rx.clone();
         let serve_result = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(async move {
-            while !*shutdown_rx.borrow() {
-                if shutdown_rx.changed().await.is_err() {
+            while serve_shutdown_rx.borrow().is_none() {
+                if serve_shutdown_rx.changed().await.is_err() {
                     break;
                 }
             }
         })
         .await;
 
-        // グレースフルシャットダウン: Push ディスパッチャ・M4 Reaper/Listener・SQL 承認待機・リモート接続・ワークフロー・セッション・PTY・DB を順に安全終了
+        let shutdown_mode = shutdown_rx
+            .borrow()
+            .unwrap_or(ShutdownMode::TerminateWorkers);
+
+        if let Some(gc_handle) = gc_task {
+            gc_handle.abort();
+        }
+
+        // グレースフルシャットダウン: Push ディスパッチャ・M4 Reaper/Listener・SQL 承認待機・リモート接続・glossary を停止
         state_for_shutdown.events.shutdown_push_dispatcher().await;
         m4_cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), reaper_task).await;
@@ -855,11 +1043,25 @@ pub async fn start_daemon_with_options(
             .shutdown_all()
             .await;
         state_for_shutdown.remote_manager.shutdown_all().await;
-        state_for_shutdown.workflows.shutdown_all().await;
         state_for_shutdown.glossary.shutdown_all().await;
-        state_for_shutdown.orchestrator.shutdown_all().await;
-        let pty_mgr = state_for_shutdown.pty_manager.clone();
-        let _ = tokio::task::spawn_blocking(move || pty_mgr.shutdown_all()).await;
+
+        // 2 モード終了分岐: PreserveWorkers（無停止バトンタッチ）vs TerminateWorkers（完全停止）
+        match shutdown_mode {
+            ShutdownMode::PreserveWorkers => {
+                state_for_shutdown
+                    .workflows
+                    .detach_all_for_preserve_shutdown()
+                    .await;
+                state_for_shutdown.orchestrator.detach_all_workers().await;
+                state_for_shutdown.pty_manager.detach_all_workers().await;
+            }
+            ShutdownMode::TerminateWorkers => {
+                state_for_shutdown.workflows.shutdown_all().await;
+                state_for_shutdown.orchestrator.shutdown_all_workers().await;
+                state_for_shutdown.pty_manager.shutdown_all().await;
+            }
+        }
+
         let _ = tokio::time::timeout(Duration::from_secs(2), lifecycle_task).await;
         state_for_shutdown.ledger.close_postgres_if_shared().await;
         state_for_shutdown.storage.close().await;

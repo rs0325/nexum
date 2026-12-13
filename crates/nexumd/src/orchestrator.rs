@@ -1,21 +1,33 @@
 //! セッションライフサイクルおよびバックグラウンド完走オーケストレータ。
 
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use nexum_contracts::{
     AttentionDecision, AttentionItem, AttentionKind, AttentionStatus, DaemonEvent, DriverTurnInput,
-    ErrorCode, ExecutionTarget, NormalizedAgentEvent, SessionSendTurnResult, SessionStatus,
-    TurnStopReason, WorkflowEdge, WorkflowEdgeKind,
+    ErrorCode, ExecutionTarget, NormalizedAgentEvent, ProviderPresetDescriptor,
+    SessionCompactionRecord, SessionSendTurnResult, SessionStatus, TurnStopReason, WorkflowEdge,
+    WorkflowEdgeKind,
 };
 use nexum_core::driver::{DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
+use nexum_core::lease::RemoteTargetExecPort;
+use nexum_core::presets::load_builtin_external_agents;
+use nexum_core::secrets::SecretStore;
 use nexum_db_inspector::DbInspectorService;
+use nexum_harness::dag::BUILTIN_HARNESS_DRIVER_ID;
+use nexum_harness::driver::NexumHarnessDriver;
+use nexum_harness::ports::BuiltinMcpToolBridge;
 use nexum_lease::LeaseEngine;
 use nexum_storage::{SessionMessageEntry, SqliteStorage, StorageError};
+use nexum_worker::{
+    SecretSyncEntry, ShadowRuntimeManager, StartSessionParams, WorkerClient, WorkerClientEvent,
+    WorkerError, WorkerMetadata, WorkerMode, WorkerSequencedEvent, WorkerSessionEvent,
+    remove_worker_dir_safely,
+};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
@@ -23,10 +35,16 @@ use crate::drivers::DriverRegistry;
 use crate::events::EventBus;
 use crate::m4::{DaemonSqlApprovalRequester, SharedLedgerStore, release_leases_for_session};
 use crate::rpc_m4::is_sql_write_approval;
+use crate::worker_bridge::{
+    DaemonWorkerCallbackHandler, OldRuntimeExitHook, RemoteWorkerLiveSession, is_worker_pid_alive,
+    wait_for_workers_to_exit,
+};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const CONSUMER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
+const REATTACH_REPLAY_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
+const IDLE_WORKER_RETIRE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_ASSISTANT_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ASSISTANT_BUFFER_ENTRIES: usize = 64;
 const FORK_HANDOVER_CONTEXT_MAX_BYTES: usize = 32 * 1024;
@@ -52,13 +70,39 @@ impl OrchestratorError {
 
 struct ActiveSessionEntry {
     workspace_id: String,
+    driver_id: String,
     working_dir: String,
     worktree_path: Option<String>,
+    is_detached_worker: bool,
+    remote_worker: Option<Arc<RemoteWorkerLiveSession>>,
     live: Mutex<Option<Arc<dyn LiveSession>>>,
     turn_in_progress: Arc<AtomicBool>,
     turn_gate: Arc<Mutex<()>>,
     stopping: Arc<AtomicBool>,
+    detaching: Arc<AtomicBool>,
+    idle_generation: Arc<AtomicU64>,
     consumer_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// デタッチワーカー実行に必要な依存コンテキスト。
+#[derive(Clone)]
+pub struct WorkerRuntimeContext {
+    pub data_dir: PathBuf,
+    pub worker_mode: WorkerMode,
+    pub runtime_manager: Option<Arc<ShadowRuntimeManager>>,
+    pub secret_store: Arc<dyn SecretStore>,
+    pub providers: Vec<ProviderPresetDescriptor>,
+    pub provider_endpoint_overrides: BTreeMap<String, String>,
+    pub builtin_mcp_bridge: Arc<dyn BuiltinMcpToolBridge>,
+    pub remote_exec_port: Arc<dyn RemoteTargetExecPort>,
+    pub harness_driver: Arc<NexumHarnessDriver>,
+}
+
+/// 起動フェーズ①で Session ワーカーを再アタッチした結果。
+#[derive(Debug, Clone)]
+pub struct ReattachedSessionOutcome {
+    pub session_id: String,
+    pub still_alive: bool,
 }
 
 /// WebSocket クライアント 0 本でも全セッションをバックグラウンドで完走・永続化するオーケストレータ。
@@ -74,11 +118,24 @@ pub struct SessionOrchestrator {
     pending_handover_forks: Arc<Mutex<HashSet<String>>>,
     lease_context: Option<(Arc<LeaseEngine>, SharedLedgerStore)>,
     sql_approval_context: Option<(Arc<DaemonSqlApprovalRequester>, Arc<DbInspectorService>)>,
+    worker_ctx: Option<WorkerRuntimeContext>,
+    worker_capable_driver_ids: Arc<HashSet<String>>,
+    on_old_runtime_exit: Arc<StdMutex<Option<OldRuntimeExitHook>>>,
 }
 
 impl SessionOrchestrator {
     /// 新しい `SessionOrchestrator` を生成する。
     pub fn new(storage: SqliteStorage, events: EventBus, drivers: DriverRegistry) -> Self {
+        let mut worker_capable = HashSet::new();
+        for preset in load_builtin_external_agents() {
+            worker_capable.insert(preset.id);
+        }
+        worker_capable.insert(BUILTIN_HARNESS_DRIVER_ID.to_owned());
+        worker_capable.insert("mock".to_owned());
+        for ext in nexum_extensions::extra_drivers() {
+            worker_capable.insert(ext.driver_id().to_owned());
+        }
+
         Self {
             storage,
             events,
@@ -90,7 +147,25 @@ impl SessionOrchestrator {
             pending_handover_forks: Arc::new(Mutex::new(HashSet::new())),
             lease_context: None,
             sql_approval_context: None,
+            worker_ctx: None,
+            worker_capable_driver_ids: Arc::new(worker_capable),
+            on_old_runtime_exit: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    /// デタッチワーカー実行コンテキストを設定する。
+    pub fn with_worker_context(mut self, ctx: WorkerRuntimeContext) -> Self {
+        self.worker_ctx = Some(ctx);
+        self
+    }
+
+    /// 旧 `runtime_key` ワーカー終了時に ShadowRuntime GC を起動するフックを登録する。
+    pub fn set_old_runtime_exit_hook(&self, hook: OldRuntimeExitHook) {
+        let mut guard = self
+            .on_old_runtime_exit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(hook);
     }
 
     /// セッション停止・異常終了時の自動リース解放を有効化する。
@@ -147,6 +222,15 @@ impl SessionOrchestrator {
     /// `active_sessions` マップロックはエントリ参照の複製直後に解放し、
     /// 他セッションの操作をブロックしない。
     pub async fn collect_live_session_pids(&self) -> HashMap<String, Vec<u32>> {
+        self.collect_live_session_resource_info()
+            .await
+            .into_iter()
+            .map(|(sid, (pids, _))| (sid, pids))
+            .collect()
+    }
+
+    /// 現在メモリ上に保持している全ライブセッションの `(tracked_pids, is_detached_worker)` を収集する。
+    pub async fn collect_live_session_resource_info(&self) -> HashMap<String, (Vec<u32>, bool)> {
         let entries: Vec<(String, Arc<ActiveSessionEntry>)> = {
             let guard = self.active_sessions.lock().await;
             guard
@@ -162,10 +246,24 @@ impl SessionOrchestrator {
                 guard.clone()
             };
             if let Some(live) = live {
-                result.insert(session_id, live.tracked_pids());
+                result.insert(session_id, (live.tracked_pids(), entry.is_detached_worker));
             }
         }
         result
+    }
+
+    /// 現在アタッチ中の全デタッチ Session ワーカーの `runtime_key` 集合を返す（ShadowRuntime GC 保護用）。
+    pub async fn attached_runtime_keys(&self) -> HashSet<String> {
+        let guard = self.active_sessions.lock().await;
+        guard
+            .values()
+            .filter_map(|entry| {
+                entry
+                    .remote_worker
+                    .as_ref()
+                    .map(|rw| rw.runtime_key().to_owned())
+            })
+            .collect()
     }
 
     /// 指定ワークスペースに実行中のセッションが存在するか判定する。
@@ -364,6 +462,14 @@ impl SessionOrchestrator {
             return Err(OrchestratorError::new(err.error_code(), err.to_string()));
         }
 
+        // アイドル自動回収タイマーを無効化する。
+        entry.idle_generation.fetch_add(1, Ordering::AcqRel);
+
+        let _ = self
+            .storage
+            .set_session_active_turn(session_id, Some(&turn_id), unix_time_ms())
+            .await;
+
         self.update_and_emit_status(session_id, SessionStatus::Running, None)
             .await
             .inspect_err(|_| {
@@ -378,9 +484,17 @@ impl SessionOrchestrator {
             .await
         {
             entry.turn_in_progress.store(false, Ordering::Release);
+            let _ = self
+                .storage
+                .set_session_active_turn(session_id, None, unix_time_ms())
+                .await;
             drop(live);
             self.remove_entry_if_same(session_id, &entry).await;
             shutdown_entry(&entry).await;
+            let _ = self
+                .storage
+                .bind_session_worker(session_id, None, unix_time_ms())
+                .await;
             let msg = driver_err.to_string();
             let _ = self
                 .update_and_emit_status(session_id, SessionStatus::Error, Some(&msg))
@@ -492,6 +606,15 @@ impl SessionOrchestrator {
 
         self.update_and_emit_status(session_id, SessionStatus::Stopped, None)
             .await?;
+        let now = unix_time_ms();
+        let _ = self
+            .storage
+            .set_session_active_turn(session_id, None, now)
+            .await;
+        let _ = self
+            .storage
+            .bind_session_worker(session_id, None, now)
+            .await;
 
         Ok(true)
     }
@@ -818,16 +941,515 @@ impl SessionOrchestrator {
         }
     }
 
-    /// 稼働中の全ライブセッションをタイムアウト保護付きでグレースフル終了する。
+    /// 稼働中の全ライブセッションおよびデタッチワーカーをタイムアウト保護付きでグレースフル終了する。
     pub async fn shutdown_all(&self) {
+        self.shutdown_all_workers().await;
+    }
+
+    /// `preserve_workers: false` 終了時: 全 Session ワーカー（およびインプロセスセッション）を完全停止し、
+    /// ワーカープロセスの OS 消滅と `<worker_dir>` 掃除を確認する。
+    pub async fn shutdown_all_workers(&self) {
+        let entries: Vec<Arc<ActiveSessionEntry>> = {
+            let mut guard = self.active_sessions.lock().await;
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+
+        let mut wait_pids: Vec<(u32, Option<PathBuf>)> = Vec::new();
+        for entry in entries {
+            if let Some(rw) = entry.remote_worker.as_ref() {
+                wait_pids.push((rw.worker_pid(), rw.worker_dir().map(Path::to_path_buf)));
+            }
+            shutdown_entry(&entry).await;
+        }
+        wait_for_workers_to_exit(&wait_pids, SESSION_SHUTDOWN_TIMEOUT).await;
+    }
+
+    /// `preserve_workers: true` 終了時: 全デタッチ Session ワーカーへ `PrepareDetach` を送信して
+    /// IPC ソケットのみを安全切断し、ワーカープロセス・DB 状態・保留注意項目を一切変更せず維持する。
+    pub async fn detach_all_workers(&self) {
         let entries: Vec<Arc<ActiveSessionEntry>> = {
             let mut guard = self.active_sessions.lock().await;
             guard.drain().map(|(_, entry)| entry).collect()
         };
 
         for entry in entries {
-            shutdown_entry(&entry).await;
+            if let Some(rw) = entry.remote_worker.as_ref() {
+                entry.detaching.store(true, Ordering::SeqCst);
+                let _ = rw.prepare_detach().await;
+                let handle = entry.consumer_handle.lock().await.take();
+                if let Some(mut handle) = handle {
+                    let timed_out = tokio::select! {
+                        _ = &mut handle => false,
+                        _ = tokio::time::sleep(CONSUMER_SHUTDOWN_TIMEOUT) => true,
+                    };
+                    if timed_out {
+                        handle.abort();
+                        let _ = handle.await;
+                    }
+                }
+            } else {
+                shutdown_entry(&entry).await;
+            }
         }
+    }
+
+    /// 内蔵ハーネスセッションの手動コンテキスト圧縮を実行する。
+    ///
+    /// デタッチワーカー稼働中のセッションは IPC `ManualCompact` へルーティングし、
+    /// 未起動または `InProcess` 時はローカル `NexumHarnessDriver::manual_compact` を使用する。
+    pub async fn manual_compact_session(
+        &self,
+        session_id: &str,
+        custom_instructions: Option<&str>,
+    ) -> Result<Option<SessionCompactionRecord>, OrchestratorError> {
+        let remote_worker = {
+            let guard = self.active_sessions.lock().await;
+            guard
+                .get(session_id)
+                .and_then(|entry| entry.remote_worker.clone())
+        };
+
+        if let Some(rw) = remote_worker {
+            return rw
+                .manual_compact(custom_instructions.map(str::to_owned))
+                .await
+                .map_err(|err| OrchestratorError::new(ErrorCode::InternalError, err.to_string()));
+        }
+
+        let Some(ctx) = self.worker_ctx.as_ref() else {
+            return Err(OrchestratorError::new(
+                ErrorCode::DriverUnavailable,
+                "built-in harness driver is not configured",
+            ));
+        };
+        let next_seq_hint = self.events.current_seq_id().saturating_add(1);
+        ctx.harness_driver
+            .manual_compact(session_id, custom_instructions, next_seq_hint)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))
+    }
+
+    /// 稼働中の全デタッチ `nexum-harness` ワーカーへ最新のプロバイダ API キーをインメモリ同期する。
+    pub async fn sync_secrets_to_active_workers(&self) {
+        let Some(ctx) = self.worker_ctx.as_ref() else {
+            return;
+        };
+        let entries = self.collect_secret_sync_entries(ctx).await;
+        let targets: Vec<Arc<RemoteWorkerLiveSession>> = {
+            let guard = self.active_sessions.lock().await;
+            guard
+                .values()
+                .filter(|entry| entry.driver_id == BUILTIN_HARNESS_DRIVER_ID)
+                .filter_map(|entry| entry.remote_worker.clone())
+                .collect()
+        };
+        for rw in targets {
+            let _ = rw.sync_secrets(entries.clone()).await;
+        }
+    }
+
+    /// 稼働中の全デタッチ `nexum-harness` ワーカーへ最新のワークスペースルート対応表を同期する。
+    pub async fn sync_workspace_roots_to_active_workers(&self) {
+        let roots = self.collect_workspace_roots_map().await;
+        let targets: Vec<Arc<RemoteWorkerLiveSession>> = {
+            let guard = self.active_sessions.lock().await;
+            guard
+                .values()
+                .filter(|entry| entry.driver_id == BUILTIN_HARNESS_DRIVER_ID)
+                .filter_map(|entry| entry.remote_worker.clone())
+                .collect()
+        };
+        for rw in targets {
+            let _ = rw.sync_workspace_roots(roots.clone()).await;
+        }
+    }
+
+    /// 起動フェーズ①: 生存中のデタッチ Session ワーカーへ再アタッチし、不在中の未 Ack イベントを
+    /// すべて SQLite へ原子永続化・`Ack` 送信してからライブ管理テーブルへ復元する。
+    pub async fn reattach_session_worker(
+        &self,
+        worker_dir: &Path,
+        meta: &WorkerMetadata,
+    ) -> Result<ReattachedSessionOutcome, WorkerError> {
+        let session_id = meta.owner.id.clone();
+        let session = self
+            .storage
+            .get_session(&session_id)
+            .await
+            .map_err(|err| WorkerError::Protocol(format!("storage error loading session: {err}")))?
+            .ok_or_else(|| {
+                WorkerError::Protocol(format!("session not found in DB for worker: {session_id}"))
+            })?;
+
+        let (bound_worker_id, last_acked_worker_seq, active_turn_id) = self
+            .storage
+            .get_session_worker_cursor(&session_id)
+            .await
+            .map_err(|err| WorkerError::Protocol(format!("storage error loading cursor: {err}")))?
+            .unwrap_or((None, 0, None));
+
+        if let Some(ref bound) = bound_worker_id
+            && bound != &meta.worker_id
+        {
+            return Err(WorkerError::Protocol(format!(
+                "worker_id mismatch for session {session_id}: db={bound}, dir={}",
+                meta.worker_id
+            )));
+        }
+        if bound_worker_id.is_none() {
+            let _ = self
+                .storage
+                .bind_session_worker(&session_id, Some(&meta.worker_id), unix_time_ms())
+                .await;
+        }
+
+        let callback_handler = self.build_callback_handler();
+        let (client, attach_info, mut worker_event_rx) = WorkerClient::attach_existing_worker(
+            worker_dir,
+            last_acked_worker_seq,
+            Some(callback_handler),
+        )
+        .await?;
+
+        let client = Arc::new(client);
+        let snap = attach_info.session_snapshot().unwrap_or_default();
+        let worker_pid = snap.worker_pid.max(client.worker_pid());
+
+        // 内蔵ハーネスセッションには再アタッチ直後に秘密情報とワークスペースルートを再供給する。
+        if session.driver_id == BUILTIN_HARNESS_DRIVER_ID {
+            if let Some(ctx) = self.worker_ctx.as_ref() {
+                let secrets = self.collect_secret_sync_entries(ctx).await;
+                let _ = client.sync_secrets(secrets).await;
+            }
+            let roots = self.collect_workspace_roots_map().await;
+            let _ = client.sync_workspace_roots(roots).await;
+        }
+
+        // ターン途中で再起動した場合、再起動前に永続化済みの TextDelta から assistant_buffers を復元する。
+        let mut assistant_buffers: HashMap<String, String> = HashMap::new();
+        if let Some(ref tid) = active_turn_id
+            && let Ok(deltas) = self
+                .storage
+                .list_session_text_deltas_for_turn(&session_id, tid)
+                .await
+            && !deltas.is_empty()
+        {
+            let mut buf = String::new();
+            for d in deltas {
+                append_bounded_utf8(&mut buf, &d, MAX_ASSISTANT_BUFFER_BYTES);
+            }
+            if !buf.is_empty() {
+                assistant_buffers.insert(tid.clone(), buf);
+            }
+        }
+
+        let remote_worker = Arc::new(RemoteWorkerLiveSession::new(
+            session_id.clone(),
+            meta.worker_id.clone(),
+            Some(worker_dir.to_path_buf()),
+            worker_pid,
+            meta.runtime_key.clone(),
+            Arc::clone(&client),
+            snap.external_session_id
+                .clone()
+                .or_else(|| session.external_session_id.clone()),
+            snap.tracked_pids.clone(),
+        ));
+
+        let working_dir = match &session.target {
+            ExecutionTarget::Local { working_dir } => working_dir.clone(),
+            ExecutionTarget::SshLease { working_dir, .. } => working_dir.clone(),
+        };
+        let turn_in_progress = Arc::new(AtomicBool::new(session.status == SessionStatus::Running));
+        let turn_gate = Arc::new(Mutex::new(()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let detaching = Arc::new(AtomicBool::new(false));
+        let idle_generation = Arc::new(AtomicU64::new(0));
+
+        let mut last_error_msg: Option<String> = None;
+        let mut worker_terminated = snap.session_terminated;
+        let mut disconnected = false;
+
+        // 不在中にワーカーへ蓄積された未 Ack イベント（last_acked_worker_seq < seq <= latest_worker_seq）を
+        // Phase 2 リカバリ開始前に同期リプレイして SQLite へ完全反映する。
+        let target_replay_seq = attach_info.latest_worker_seq;
+        let mut highest_seen_seq = last_acked_worker_seq;
+        while highest_seen_seq < target_replay_seq {
+            match tokio::time::timeout(REATTACH_REPLAY_EVENT_TIMEOUT, worker_event_rx.recv()).await
+            {
+                Ok(Some(WorkerClientEvent::SessionEvent(seq_ev))) => {
+                    highest_seen_seq = highest_seen_seq.max(seq_ev.worker_seq);
+                    let terminated = self
+                        .process_worker_session_event(
+                            &session.workspace_id,
+                            &session_id,
+                            &remote_worker,
+                            seq_ev,
+                            &mut assistant_buffers,
+                            &mut last_error_msg,
+                            &turn_in_progress,
+                            &turn_gate,
+                            &stopping,
+                        )
+                        .await;
+                    if terminated {
+                        worker_terminated = true;
+                        break;
+                    }
+                }
+                Ok(Some(WorkerClientEvent::Disconnected)) | Ok(None) => {
+                    worker_terminated = true;
+                    disconnected = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Err(_) => {
+                    // タイムアウト時は後続の非同期コンシューマへ引き継ぐ。
+                    break;
+                }
+            }
+        }
+
+        if worker_terminated {
+            if !disconnected {
+                if target_replay_seq > 0 {
+                    let _ = client.ack(target_replay_seq).await;
+                }
+                let wait_disconnect = async {
+                    while let Some(ev) = worker_event_rx.recv().await {
+                        if matches!(ev, WorkerClientEvent::Disconnected) {
+                            break;
+                        }
+                    }
+                };
+                if tokio::time::timeout(Duration::from_millis(500), wait_disconnect)
+                    .await
+                    .is_err()
+                {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(500), client.shutdown()).await;
+                }
+            }
+            client.close();
+            let _ = self
+                .storage
+                .bind_session_worker(&session_id, None, unix_time_ms())
+                .await;
+            self.trigger_old_runtime_gc_if_needed(&meta.runtime_key);
+            return Ok(ReattachedSessionOutcome {
+                session_id,
+                still_alive: false,
+            });
+        }
+
+        let live_arc: Arc<dyn LiveSession> = Arc::clone(&remote_worker) as Arc<dyn LiveSession>;
+        let entry = Arc::new(ActiveSessionEntry {
+            workspace_id: session.workspace_id.clone(),
+            driver_id: session.driver_id.clone(),
+            working_dir,
+            worktree_path: session.worktree_path.clone(),
+            is_detached_worker: true,
+            remote_worker: Some(Arc::clone(&remote_worker)),
+            live: Mutex::new(Some(live_arc)),
+            turn_in_progress: Arc::clone(&turn_in_progress),
+            turn_gate: Arc::clone(&turn_gate),
+            stopping: Arc::clone(&stopping),
+            detaching: Arc::clone(&detaching),
+            idle_generation: Arc::clone(&idle_generation),
+            consumer_handle: Mutex::new(None),
+        });
+
+        let consumer_handle = self.spawn_worker_event_consumer(
+            session.workspace_id.clone(),
+            session_id.clone(),
+            Arc::clone(&remote_worker),
+            worker_event_rx,
+            Arc::downgrade(&entry),
+            turn_in_progress,
+            turn_gate,
+            stopping,
+            detaching,
+            idle_generation,
+            assistant_buffers,
+            last_error_msg,
+        );
+        *entry.consumer_handle.lock().await = Some(consumer_handle);
+
+        {
+            let mut guard = self.active_sessions.lock().await;
+            guard.insert(session_id.clone(), Arc::clone(&entry));
+        }
+
+        // 不在中にターン完了して既に Idle 状態ならアイドル回収タイマーを仕掛けておく。
+        if !entry.turn_in_progress.load(Ordering::Acquire) {
+            self.schedule_idle_worker_retirement(
+                session_id.clone(),
+                Arc::downgrade(&entry),
+                Arc::clone(&entry.idle_generation),
+            );
+        }
+
+        Ok(ReattachedSessionOutcome {
+            session_id,
+            still_alive: true,
+        })
+    }
+
+    fn build_callback_handler(&self) -> Arc<dyn nexum_worker::WorkerCallbackHandler> {
+        let (mcp_bridge, remote_port) = match self.worker_ctx.as_ref() {
+            Some(ctx) => (
+                Some(Arc::clone(&ctx.builtin_mcp_bridge)),
+                Some(Arc::clone(&ctx.remote_exec_port)),
+            ),
+            None => (None, None),
+        };
+        Arc::new(DaemonWorkerCallbackHandler::new(
+            self.storage.clone(),
+            self.events.clone(),
+            self.clone(),
+            mcp_bridge,
+            remote_port,
+        ))
+    }
+
+    async fn collect_secret_sync_entries(
+        &self,
+        ctx: &WorkerRuntimeContext,
+    ) -> Vec<SecretSyncEntry> {
+        let mut provider_ids: HashSet<String> = ctx
+            .providers
+            .iter()
+            .map(|p| p.provider_id.clone())
+            .collect();
+        if let Ok(reg) = self.storage.list_provider_key_registry().await {
+            for (pid, _) in reg {
+                provider_ids.insert(pid);
+            }
+        }
+        let mut sorted_ids: Vec<String> = provider_ids.into_iter().collect();
+        sorted_ids.sort();
+
+        let mut entries = Vec::new();
+        for pid in sorted_ids {
+            let value = ctx
+                .secret_store
+                .get_provider_key(&pid)
+                .ok()
+                .flatten()
+                .map(|s| s.expose_secret().to_owned())
+                .unwrap_or_default();
+            entries.push(SecretSyncEntry {
+                provider_id: pid,
+                secret_value: value,
+            });
+        }
+        entries
+    }
+
+    async fn collect_workspace_roots_map(&self) -> BTreeMap<String, String> {
+        let mut ws_roots: HashMap<String, String> = HashMap::new();
+        if let Ok(workspaces) = self.storage.list_workspaces().await {
+            for ws in workspaces {
+                ws_roots.insert(ws.workspace_id, ws.root_path);
+            }
+        }
+        let mut session_roots = BTreeMap::new();
+        if let Ok(sessions) = self.storage.list_sessions(None).await {
+            for s in sessions {
+                if let Some(root) = ws_roots.get(&s.workspace_id) {
+                    session_roots.insert(s.session_id, root.clone());
+                }
+            }
+        }
+        session_roots
+    }
+
+    fn trigger_old_runtime_gc_if_needed(&self, worker_runtime_key: &str) {
+        let Some(ctx) = self.worker_ctx.as_ref() else {
+            return;
+        };
+        let Some(rt_mgr) = ctx.runtime_manager.as_ref() else {
+            return;
+        };
+        let is_old = rt_mgr
+            .cached_runtime_key()
+            .is_none_or(|current| current != worker_runtime_key);
+        if is_old
+            && let Some(hook) = self
+                .on_old_runtime_exit
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        {
+            hook(worker_runtime_key.to_owned());
+        }
+    }
+
+    fn schedule_idle_worker_retirement(
+        &self,
+        session_id: String,
+        entry_weak: Weak<ActiveSessionEntry>,
+        idle_generation: Arc<AtomicU64>,
+    ) {
+        let expected_gen = idle_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let orchestrator = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(IDLE_WORKER_RETIRE_TTL).await;
+            if idle_generation.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            let Some(entry) = entry_weak.upgrade() else {
+                return;
+            };
+            if entry.turn_in_progress.load(Ordering::Acquire)
+                || entry.stopping.load(Ordering::Acquire)
+                || entry.detaching.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let has_pending_attention = orchestrator
+                .storage
+                .list_attention_items(None, Some(&session_id), Some(AttentionStatus::Pending), 1)
+                .await
+                .map(|items| !items.is_empty())
+                .unwrap_or(true);
+            if has_pending_attention {
+                return;
+            }
+
+            let lock = orchestrator.session_lock(&session_id).await;
+            let _guard = lock.lock().await;
+            if idle_generation.load(Ordering::Acquire) != expected_gen
+                || entry.turn_in_progress.load(Ordering::Acquire)
+                || entry.stopping.load(Ordering::Acquire)
+                || entry.detaching.load(Ordering::Acquire)
+            {
+                return;
+            }
+
+            entry.stopping.store(true, Ordering::SeqCst);
+            orchestrator.remove_entry_if_same(&session_id, &entry).await;
+            if let Some(rw) = entry.remote_worker.as_ref() {
+                let runtime_key = rw.runtime_key().to_owned();
+                let _ = rw.retire_idle().await;
+                orchestrator.trigger_old_runtime_gc_if_needed(&runtime_key);
+            }
+            let handle = entry.consumer_handle.lock().await.take();
+            if let Some(mut handle) = handle {
+                let timed_out = tokio::select! {
+                    _ = &mut handle => false,
+                    _ = tokio::time::sleep(CONSUMER_SHUTDOWN_TIMEOUT) => true,
+                };
+                if timed_out {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+            let _ = orchestrator
+                .storage
+                .bind_session_worker(&session_id, None, unix_time_ms())
+                .await;
+        });
     }
 
     async fn remove_entry_if_same(&self, session_id: &str, target: &Arc<ActiveSessionEntry>) {
@@ -872,14 +1494,151 @@ impl SessionOrchestrator {
         let turn_in_progress = Arc::new(AtomicBool::new(false));
         let turn_gate = Arc::new(Mutex::new(()));
         let stopping = Arc::new(AtomicBool::new(false));
+        let detaching = Arc::new(AtomicBool::new(false));
+        let idle_generation = Arc::new(AtomicU64::new(0));
+
+        // デタッチワーカー実行（ビルトイン＋拡張ドライバー対象、動的テストモックは自動で InProcess フォールバック）。
+        if let Some(ctx) = self.worker_ctx.as_ref()
+            && matches!(ctx.worker_mode, WorkerMode::Detached { .. })
+            && let Some(runtime_manager) = ctx.runtime_manager.as_ref()
+            && self.worker_capable_driver_ids.contains(&session.driver_id)
+        {
+            let callback_handler = self.build_callback_handler();
+            let (client, attach_info, worker_event_rx) = WorkerClient::spawn_session_worker(
+                &ctx.data_dir,
+                runtime_manager,
+                &session.session_id,
+                &session.driver_id,
+                Some(callback_handler),
+            )
+            .await
+            .map_err(|err| {
+                OrchestratorError::new(
+                    ErrorCode::InternalError,
+                    format!("failed to spawn detached session worker: {err}"),
+                )
+            })?;
+
+            let client = Arc::new(client);
+            if session.driver_id == BUILTIN_HARNESS_DRIVER_ID {
+                let secrets = self.collect_secret_sync_entries(ctx).await;
+                if let Err(err) = client.sync_secrets(secrets).await {
+                    let _ = client.shutdown().await;
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InternalError,
+                        format!("failed to sync secrets to worker: {err}"),
+                    ));
+                }
+            }
+
+            let workspace_roots = self.collect_workspace_roots_map().await;
+            let builtin_mcp_tools = ctx.builtin_mcp_bridge.tool_definitions();
+            let external_id = match client
+                .start_session(StartSessionParams {
+                    session_id: session.session_id.clone(),
+                    driver_id: session.driver_id.clone(),
+                    target: session.target.clone(),
+                    resume_external_id: session.external_session_id.clone(),
+                    fork_session,
+                    model_override: session.model_override.clone(),
+                    harness_name: session.harness_name.clone(),
+                    harness_role: session.harness_role.clone(),
+                    provider_endpoint_overrides: ctx.provider_endpoint_overrides.clone(),
+                    workspace_roots,
+                    builtin_mcp_tools,
+                })
+                .await
+            {
+                Ok(ext) => ext,
+                Err(err) => {
+                    let _ = client.shutdown().await;
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InternalError,
+                        format!("worker start_session failed: {err}"),
+                    ));
+                }
+            };
+
+            if let Err(err) = self
+                .storage
+                .bind_session_worker(
+                    &session.session_id,
+                    Some(client.worker_id()),
+                    unix_time_ms(),
+                )
+                .await
+            {
+                let _ = client.shutdown().await;
+                return Err(OrchestratorError::new(err.error_code(), err.to_string()));
+            }
+
+            let worker_pid = attach_info.metadata.pid.max(client.worker_pid());
+            let remote_worker = Arc::new(RemoteWorkerLiveSession::new(
+                session.session_id.clone(),
+                client.worker_id().to_owned(),
+                client.worker_dir().map(Path::to_path_buf),
+                worker_pid,
+                attach_info.metadata.runtime_key,
+                Arc::clone(&client),
+                external_id.or_else(|| session.external_session_id.clone()),
+                Vec::new(),
+            ));
+
+            let live_arc: Arc<dyn LiveSession> = Arc::clone(&remote_worker) as Arc<dyn LiveSession>;
+            let entry = Arc::new(ActiveSessionEntry {
+                workspace_id: session.workspace_id.clone(),
+                driver_id: session.driver_id.clone(),
+                working_dir,
+                worktree_path: session.worktree_path.clone(),
+                is_detached_worker: true,
+                remote_worker: Some(Arc::clone(&remote_worker)),
+                live: Mutex::new(Some(live_arc)),
+                turn_in_progress: Arc::clone(&turn_in_progress),
+                turn_gate: Arc::clone(&turn_gate),
+                stopping: Arc::clone(&stopping),
+                detaching: Arc::clone(&detaching),
+                idle_generation: Arc::clone(&idle_generation),
+                consumer_handle: Mutex::new(None),
+            });
+
+            let consumer_handle = self.spawn_worker_event_consumer(
+                session.workspace_id.clone(),
+                session.session_id.clone(),
+                remote_worker,
+                worker_event_rx,
+                Arc::downgrade(&entry),
+                turn_in_progress,
+                turn_gate,
+                stopping,
+                detaching,
+                idle_generation,
+                HashMap::new(),
+                None,
+            );
+            *entry.consumer_handle.lock().await = Some(consumer_handle);
+
+            if fork_session {
+                self.pending_forks.lock().await.remove(&session.session_id);
+            }
+
+            let mut guard = self.active_sessions.lock().await;
+            guard.insert(session.session_id.clone(), Arc::clone(&entry));
+            return Ok(entry);
+        }
+
         let entry = Arc::new(ActiveSessionEntry {
             workspace_id: session.workspace_id.clone(),
+            driver_id: session.driver_id.clone(),
             working_dir,
             worktree_path: session.worktree_path.clone(),
+            is_detached_worker: false,
+            remote_worker: None,
             live: Mutex::new(None),
             turn_in_progress: Arc::clone(&turn_in_progress),
             turn_gate: Arc::clone(&turn_gate),
             stopping: Arc::clone(&stopping),
+            detaching: Arc::clone(&detaching),
+            idle_generation: Arc::clone(&idle_generation),
             consumer_handle: Mutex::new(None),
         });
 
@@ -924,6 +1683,529 @@ impl SessionOrchestrator {
         let mut guard = self.active_sessions.lock().await;
         guard.insert(session.session_id.clone(), Arc::clone(&entry));
         Ok(entry)
+    }
+
+    /// デタッチ Session ワーカーの 1 イベントを原子永続化・状態反映・`Ack` 送信する。
+    ///
+    /// `SessionTerminated` を受信した場合は `true` を返す。
+    #[allow(clippy::too_many_arguments)]
+    async fn process_worker_session_event(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        remote_worker: &Arc<RemoteWorkerLiveSession>,
+        seq_ev: WorkerSequencedEvent,
+        assistant_buffers: &mut HashMap<String, String>,
+        last_error_msg: &mut Option<String>,
+        turn_in_progress: &Arc<AtomicBool>,
+        turn_gate: &Arc<Mutex<()>>,
+        stopping: &Arc<AtomicBool>,
+    ) -> bool {
+        let worker_id = remote_worker.worker_id();
+        let worker_seq = seq_ev.worker_seq;
+        let created_at_ms = seq_ev.created_at_ms;
+        let mut terminated = false;
+        let mut should_ack = true;
+
+        match seq_ev.event {
+            WorkerSessionEvent::Normalized { event } => match &event {
+                NormalizedAgentEvent::ExternalSessionBound {
+                    external_session_id,
+                } => {
+                    remote_worker.update_external_session_id(external_session_id.clone());
+                    let ext_id = external_session_id.clone();
+                    if let Ok(Some(_)) = self
+                        .events
+                        .publish_worker_agent_event(
+                            session_id,
+                            worker_id,
+                            worker_seq,
+                            created_at_ms,
+                            event,
+                        )
+                        .await
+                    {
+                        let _ = self
+                            .storage
+                            .bind_external_session_id(session_id, &ext_id, unix_time_ms())
+                            .await;
+                        if let Ok(Some(summary)) = self.storage.get_session(session_id).await {
+                            let _ = self
+                                .events
+                                .publish_daemon_event(
+                                    Some(session_id),
+                                    DaemonEvent::SessionUpdated {
+                                        session: Box::new(summary),
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+                NormalizedAgentEvent::TextDelta { turn_id, delta } => {
+                    let turn_id_owned = turn_id.clone();
+                    let delta_owned = delta.clone();
+                    if let Ok(Some(_)) = self
+                        .events
+                        .publish_worker_agent_event(
+                            session_id,
+                            worker_id,
+                            worker_seq,
+                            created_at_ms,
+                            event,
+                        )
+                        .await
+                    {
+                        if let Some(buf) = assistant_buffers.get_mut(&turn_id_owned) {
+                            append_bounded_utf8(buf, &delta_owned, MAX_ASSISTANT_BUFFER_BYTES);
+                        } else if assistant_buffers.len() < MAX_ASSISTANT_BUFFER_ENTRIES {
+                            let mut buf = String::new();
+                            append_bounded_utf8(&mut buf, &delta_owned, MAX_ASSISTANT_BUFFER_BYTES);
+                            assistant_buffers.insert(turn_id_owned, buf);
+                        }
+                    }
+                }
+                NormalizedAgentEvent::AttentionRequired {
+                    turn_id,
+                    attention_id,
+                    reason,
+                    kind,
+                    title,
+                    description,
+                    payload_json,
+                    options,
+                } => {
+                    let turn_id_owned = turn_id.clone();
+                    let attention_id_owned = attention_id.clone();
+                    let reason_owned = reason.clone();
+                    let kind_val = kind.unwrap_or(AttentionKind::ToolApproval);
+                    let title_owned = title.clone().unwrap_or(reason_owned);
+                    let description_owned = description.clone();
+                    let payload_json_owned = payload_json.clone();
+                    let options_owned = options.clone();
+
+                    if let Ok(Some(_)) = self
+                        .events
+                        .publish_worker_agent_event(
+                            session_id,
+                            worker_id,
+                            worker_seq,
+                            created_at_ms,
+                            event,
+                        )
+                        .await
+                    {
+                        let lock = acquire_weak_lock(&self.attention_locks, session_id).await;
+                        let _guard = lock.lock().await;
+
+                        let blocked_downstream_count = self
+                            .storage
+                            .count_downstream_dependents(workspace_id, session_id)
+                            .await
+                            .unwrap_or(0);
+
+                        let item = AttentionItem {
+                            attention_id: attention_id_owned,
+                            workspace_id: workspace_id.to_owned(),
+                            session_id: session_id.to_owned(),
+                            turn_id: Some(turn_id_owned),
+                            kind: kind_val,
+                            status: AttentionStatus::Pending,
+                            title: title_owned,
+                            description: description_owned,
+                            payload_json: payload_json_owned,
+                            options: options_owned,
+                            blocked_downstream_count,
+                            resolution_summary: None,
+                            created_at_ms: unix_time_ms(),
+                            resolved_at_ms: None,
+                        };
+
+                        if let Ok(created) = retry_sqlite_busy(|| {
+                            let storage = self.storage.clone();
+                            let item = item.clone();
+                            async move { storage.create_attention_item(&item).await }
+                        })
+                        .await
+                        {
+                            let _ = self
+                                .events
+                                .publish_daemon_event(
+                                    Some(session_id),
+                                    DaemonEvent::AttentionCreated {
+                                        item: Box::new(created),
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+                NormalizedAgentEvent::SubagentLinked {
+                    child_session_id,
+                    role,
+                } => {
+                    let child_id = child_session_id.clone();
+                    let label = role.clone();
+
+                    if let Ok(Some(_)) = self
+                        .events
+                        .publish_worker_agent_event(
+                            session_id,
+                            worker_id,
+                            worker_seq,
+                            created_at_ms,
+                            event,
+                        )
+                        .await
+                        && child_id != session_id
+                        && let Ok(Some(child_session)) = self.storage.get_session(&child_id).await
+                        && child_session.workspace_id == workspace_id
+                    {
+                        let edge = WorkflowEdge {
+                            edge_id: new_id("edge"),
+                            workspace_id: workspace_id.to_owned(),
+                            source_node_id: session_id.to_owned(),
+                            target_node_id: child_id.clone(),
+                            kind: WorkflowEdgeKind::ParentChild,
+                            label,
+                            created_at_ms: unix_time_ms(),
+                        };
+                        if retry_sqlite_busy(|| {
+                            let storage = self.storage.clone();
+                            let edge = edge.clone();
+                            let src = session_id.to_owned();
+                            let dst = child_id.clone();
+                            async move {
+                                storage
+                                    .upsert_workflow_edge(&edge, Some(&src), Some(&dst))
+                                    .await
+                            }
+                        })
+                        .await
+                        .is_ok()
+                        {
+                            let _ = recompute_and_emit_blocked_counts_inner(
+                                &self.storage,
+                                &self.events,
+                                &self.attention_locks,
+                                workspace_id,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                NormalizedAgentEvent::SessionError { code, message } => {
+                    let err_text = format!("{code}: {message}");
+                    if let Ok(Some(_)) = self
+                        .events
+                        .publish_worker_agent_event(
+                            session_id,
+                            worker_id,
+                            worker_seq,
+                            created_at_ms,
+                            event,
+                        )
+                        .await
+                    {
+                        *last_error_msg = Some(err_text);
+                    }
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason,
+                } => {
+                    let turn_id_owned = turn_id.clone();
+                    let stop = *stop_reason;
+
+                    let expire_reason = match stop {
+                        TurnStopReason::Cancelled => "turn cancelled",
+                        TurnStopReason::Error => "turn failed",
+                        TurnStopReason::Completed => "turn finished",
+                    };
+
+                    let is_stopping = stopping.load(Ordering::Acquire);
+                    let status_update = if !is_stopping {
+                        let (next_status, next_error) = match stop {
+                            TurnStopReason::Completed | TurnStopReason::Cancelled => {
+                                *last_error_msg = None;
+                                (SessionStatus::Idle, None)
+                            }
+                            TurnStopReason::Error => (
+                                SessionStatus::Error,
+                                Some(
+                                    last_error_msg
+                                        .take()
+                                        .unwrap_or_else(|| "turn failed".to_owned()),
+                                ),
+                            ),
+                        };
+                        Some((next_status, next_error))
+                    } else {
+                        None
+                    };
+
+                    // 重複リプレイ時は DB の last_acked_worker_seq を事前確認し、副作用を完全にスキップする。
+                    let already_processed = self
+                        .storage
+                        .get_session_worker_cursor(session_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(_, acked_seq, _)| worker_seq <= acked_seq);
+                    if already_processed {
+                        assistant_buffers.remove(&turn_id_owned);
+                    } else {
+                        // TurnFinished / SessionStatus::Idle が観測された瞬間に FTS5 検索可能となるよう、
+                        // ステータス確定・WS 配信より先に session_messages へ永続化する。
+                        let pending_assistant_content = assistant_buffers
+                            .remove(&turn_id_owned)
+                            .filter(|c| !c.is_empty());
+                        if let Some(ref content) = pending_assistant_content {
+                            let msg_seq = self.events.current_seq_id().saturating_add(1);
+                            let _ = self
+                                .storage
+                                .insert_session_message(
+                                    session_id,
+                                    &turn_id_owned,
+                                    "assistant",
+                                    content,
+                                    msg_seq,
+                                    unix_time_ms(),
+                                )
+                                .await;
+                        }
+
+                        expire_session_attentions_inner(
+                            &self.storage,
+                            &self.events,
+                            &self.attention_locks,
+                            self.sql_approval_context.as_ref(),
+                            session_id,
+                            expire_reason,
+                        )
+                        .await;
+
+                        let _finalized = {
+                            let _turn_gate = turn_gate.lock().await;
+                            self.events
+                                .finalize_worker_turn_and_publish(
+                                    session_id,
+                                    worker_id,
+                                    worker_seq,
+                                    created_at_ms,
+                                    event,
+                                    status_update
+                                        .as_ref()
+                                        .map(|(status, err)| (*status, err.as_deref())),
+                                    turn_in_progress,
+                                )
+                                .await
+                        };
+                    }
+                }
+                _ => {
+                    let _ = self
+                        .events
+                        .publish_worker_agent_event(
+                            session_id,
+                            worker_id,
+                            worker_seq,
+                            created_at_ms,
+                            event,
+                        )
+                        .await;
+                }
+            },
+            WorkerSessionEvent::CompactionRecorded { mut record } => {
+                if record.seq_id == 0 {
+                    record.seq_id = self.events.current_seq_id().max(1);
+                }
+                // 既に manual_compact RPC 側または前回リプレイで保存済みの場合は UNIQUE 制約エラーを冪等に無視する。
+                let _ = self.storage.insert_session_compaction(&record).await;
+                // SQLite の last_acked_worker_seq を進めないため、先行プルーニング防止のため ack を送らない。
+                should_ack = false;
+            }
+            WorkerSessionEvent::TrackedPidsUpdated { pids } => {
+                remote_worker.update_reported_child_pids(pids);
+                // SQLite の last_acked_worker_seq を進めないため、先行プルーニング防止のため ack を送らない。
+                should_ack = false;
+            }
+            WorkerSessionEvent::SessionTerminated { reason } => {
+                if !reason.is_empty() && last_error_msg.is_none() {
+                    *last_error_msg = Some(reason);
+                }
+                terminated = true;
+            }
+        }
+
+        if should_ack {
+            let _ = remote_worker.client().ack(worker_seq).await;
+        }
+        terminated
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_worker_event_consumer(
+        &self,
+        workspace_id: String,
+        session_id: String,
+        remote_worker: Arc<RemoteWorkerLiveSession>,
+        mut worker_event_rx: mpsc::UnboundedReceiver<WorkerClientEvent>,
+        entry_weak: Weak<ActiveSessionEntry>,
+        turn_in_progress: Arc<AtomicBool>,
+        turn_gate: Arc<Mutex<()>>,
+        stopping: Arc<AtomicBool>,
+        detaching: Arc<AtomicBool>,
+        idle_generation: Arc<AtomicU64>,
+        mut assistant_buffers: HashMap<String, String>,
+        mut last_error_msg: Option<String>,
+    ) -> JoinHandle<()> {
+        let orchestrator = self.clone();
+        let storage = self.storage.clone();
+        let events = self.events.clone();
+        let active_sessions = Arc::clone(&self.active_sessions);
+        let attention_locks = Arc::clone(&self.attention_locks);
+        let lease_context = self.lease_context.clone();
+        let sql_approval_context = self.sql_approval_context.clone();
+
+        tokio::spawn(async move {
+            while let Some(ev) = worker_event_rx.recv().await {
+                match ev {
+                    WorkerClientEvent::SessionEvent(seq_ev) => {
+                        let is_turn_finished = matches!(
+                            &seq_ev.event,
+                            WorkerSessionEvent::Normalized {
+                                event: NormalizedAgentEvent::TurnFinished { .. }
+                            }
+                        );
+                        let terminated = orchestrator
+                            .process_worker_session_event(
+                                &workspace_id,
+                                &session_id,
+                                &remote_worker,
+                                seq_ev,
+                                &mut assistant_buffers,
+                                &mut last_error_msg,
+                                &turn_in_progress,
+                                &turn_gate,
+                                &stopping,
+                            )
+                            .await;
+                        if is_turn_finished && !terminated && !stopping.load(Ordering::Acquire) {
+                            orchestrator.schedule_idle_worker_retirement(
+                                session_id.clone(),
+                                entry_weak.clone(),
+                                Arc::clone(&idle_generation),
+                            );
+                        }
+                        if terminated {
+                            break;
+                        }
+                    }
+                    WorkerClientEvent::Disconnected => {
+                        break;
+                    }
+                    WorkerClientEvent::PtyChunk { .. } | WorkerClientEvent::PtyExited { .. } => {}
+                }
+            }
+
+            // `preserve_workers: true` デタッチ終了時はワーカーも DB 状態もそのまま保持して抜ける。
+            if detaching.load(Ordering::Acquire) {
+                return;
+            }
+
+            let runtime_key = remote_worker.runtime_key().to_owned();
+            if let Some(dir) = remote_worker.worker_dir()
+                && !is_worker_pid_alive(remote_worker.worker_pid())
+            {
+                remove_worker_dir_safely(dir);
+            }
+            orchestrator.trigger_old_runtime_gc_if_needed(&runtime_key);
+
+            if !stopping.load(Ordering::Acquire) {
+                expire_session_attentions_inner(
+                    &storage,
+                    &events,
+                    &attention_locks,
+                    sql_approval_context.as_ref(),
+                    &session_id,
+                    UNEXPECTED_TERMINATION_ERROR,
+                )
+                .await;
+
+                if let Some((lease_engine, ledger)) = &lease_context {
+                    release_leases_for_session(
+                        lease_engine,
+                        ledger,
+                        &events,
+                        &session_id,
+                        UNEXPECTED_TERMINATION_ERROR,
+                    )
+                    .await;
+                }
+
+                if let Some(self_entry) = entry_weak.upgrade() {
+                    let mut guard = active_sessions.lock().await;
+                    if guard
+                        .get(&session_id)
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &self_entry))
+                    {
+                        guard.remove(&session_id);
+                    }
+                }
+
+                let now = unix_time_ms();
+                let _ = storage.bind_session_worker(&session_id, None, now).await;
+                let _ = storage
+                    .set_session_active_turn(&session_id, None, now)
+                    .await;
+
+                {
+                    let _turn_gate = turn_gate.lock().await;
+                    if turn_in_progress.swap(false, Ordering::AcqRel) {
+                        let msg_seq = events.current_seq_id().max(1);
+                        for (turn_id, content) in assistant_buffers.drain() {
+                            if !content.is_empty() {
+                                let _ = storage
+                                    .insert_session_message(
+                                        &session_id,
+                                        &turn_id,
+                                        "assistant",
+                                        &content,
+                                        msg_seq,
+                                        unix_time_ms(),
+                                    )
+                                    .await;
+                            }
+                        }
+
+                        let error_msg = last_error_msg
+                            .take()
+                            .unwrap_or_else(|| UNEXPECTED_TERMINATION_ERROR.to_owned());
+                        let _ = storage
+                            .update_session_status(
+                                &session_id,
+                                SessionStatus::Error,
+                                Some(&error_msg),
+                                unix_time_ms(),
+                            )
+                            .await;
+                        if let Ok(Some(summary)) = storage.get_session(&session_id).await {
+                            let _ = events
+                                .publish_daemon_event(
+                                    Some(&session_id),
+                                    DaemonEvent::SessionUpdated {
+                                        session: Box::new(summary),
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+            } else {
+                turn_in_progress.store(false, Ordering::Release);
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
