@@ -109,6 +109,8 @@ describe("check-bundle-size", () => {
       { label: "xyflow", content: "const x = 'react-flow__attribution';" },
       { label: "remote-auth-gate", content: "const x = 'data-remote-auth-gate-root';" },
       { label: "about-notices", content: "const x = 'data-about-notices-root';" },
+      { label: "update-modal", content: "const x = 'data-update-modal-root';" },
+      { label: "resource-monitor", content: "const x = 'data-resource-monitor-root';" },
     ];
 
     for (const sample of leakedSignatures) {
@@ -189,6 +191,44 @@ describe("check-bundle-size", () => {
       assert.equal(result.ok, false);
       assert.deepEqual(result.undetectable, ["dockview"]);
       assert.ok(result.errors.some((e) => e.includes("検出用の固有文字列が見つかりません")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("v1.1 遅延モーダル: update-modal と resource-monitor を登録し、ファイル名混入と遅延チャンク欠落を検出する", () => {
+    for (const name of ["update-modal", "resource-monitor"]) {
+      assert.ok(
+        LAZY_LIBRARIES.some((lib) => lib.name === name),
+        `LAZY_LIBRARIES に ${name} が登録されているべき`,
+      );
+    }
+
+    for (const sample of [
+      { label: "update-modal", fileName: "UpdateModal-a1b2c3.js" },
+      { label: "resource-monitor", fileName: "ResourceMonitorModal-d4e5f6.js" },
+    ]) {
+      const dir = createMockDist({ initialJsName: sample.fileName, initialJs: "console.log('no signature');" });
+      try {
+        const result = checkBundleSize({ distDir: dir });
+        assert.equal(result.ok, false);
+        assert.ok(
+          result.leaks.includes(`${sample.label} → assets/${sample.fileName}`),
+          `ファイル名による ${sample.label} の混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    const withoutModals = LAZY_LIBRARIES.filter((lib) => !["update-modal", "resource-monitor"].includes(lib.name))
+      .map((lib) => `/* ${lib.name} */ "${lib.signature}";`)
+      .join("\n");
+    const dir = createMockDist({ extraLazyChunkContent: withoutModals });
+    try {
+      const result = checkBundleSize({ distDir: dir });
+      assert.equal(result.ok, false);
+      assert.deepEqual(result.undetectable, ["update-modal", "resource-monitor"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

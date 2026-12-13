@@ -192,6 +192,44 @@ svg {
   }
 }
 
+/* Desktop update pill */
+
+.update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nx-space-1);
+  height: 28px;
+  padding: 0 var(--nx-space-3);
+  border: 1px solid color-mix(in srgb, var(--nx-accent) 55%, transparent);
+  border-radius: var(--nx-radius-full);
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.update-pill:hover {
+  border-color: var(--nx-accent);
+  color: var(--nx-accent-hover);
+}
+
+.update-pill svg {
+  width: 14px;
+  height: 14px;
+}
+
+.about-update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-2);
+}
+
+.about-update-error {
+  color: var(--nx-status-error);
+}
+
 /* Controls */
 
 .segmented {
@@ -765,7 +803,12 @@ textarea:focus-visible {
     max-width: 40vw;
   }
 
+  .topbar .resource-monitor-button {
+    display: none;
+  }
+
   .topbar .icon-button,
+  .topbar .update-pill,
   .topbar .segmented button,
   .side-item-main,
   .side-section-header .icon-button {

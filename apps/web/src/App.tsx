@@ -16,6 +16,7 @@ import {
 } from "./core-store";
 import { isCookieMode, type ConnectionSnapshot, type ConnectionStatus, type DaemonConnection } from "./daemon-client";
 import { subscribeOpenAttention } from "./deep-link";
+import { checkForUpdatesOnStartup, downloadPercent, shouldShowUpdatePill, useUpdater } from "./desktop-updater";
 import { LANGUAGES } from "./i18n";
 import { applyTheme, storedTheme, type Theme } from "./theme";
 import { notifyUiReady, notifyWarmReady } from "./ui-ready";
@@ -29,9 +30,11 @@ const RemoteAuthGate = lazy(() => import("./views/RemoteAuthGate"));
 const RemoteSettingsModal = lazy(() => import("./views/RemoteSettingsModal"));
 const SessionImportModal = lazy(() => import("./views/SessionImportModal"));
 const AboutNoticesModal = lazy(() => import("./components/AboutNoticesModal"));
+const UpdateModal = lazy(() => import("./components/UpdateModal"));
+const ResourceMonitorModal = lazy(() => import("./components/ResourceMonitorModal"));
 
 /** トップバー・サイドバー・モバイルナビから開く遅延ロードのモーダル。 */
-export type AppModal = "remote" | "import";
+export type AppModal = "remote" | "import" | "resources";
 
 const MOBILE_QUERY = "(max-width: 767px)";
 
@@ -105,6 +108,26 @@ function StatusPill({ status, sync }: { status: ConnectionStatus; sync: SyncStat
       <span className="status-daemon">{brand.daemonName}</span>
       {t(`status.${shown}`)}
     </span>
+  );
+}
+
+/** 更新あり・適用中だけ表示するトップバーのピル。クリックでアップデートモーダルを開く。 */
+function UpdatePill({ onOpen }: { onOpen: () => void }) {
+  const { t } = useTranslation();
+  const updater = useUpdater();
+  if (updater === null || !shouldShowUpdatePill(updater)) return null;
+  const percent = updater.status === "downloading" ? downloadPercent(updater) : null;
+  const label =
+    updater.status === "available"
+      ? t("updater.badgeAvailable", { version: updater.availableVersion ?? "" })
+      : percent === null
+        ? t("updater.badgeInstalling")
+        : t("updater.badgeDownloading", { percent });
+  return (
+    <button type="button" className="update-pill" data-status={updater.status} onClick={onOpen}>
+      <Icon name="update" />
+      {label}
+    </button>
   );
 }
 
@@ -478,7 +501,7 @@ function Workbench({
           </div>
         )}
       </main>
-      {modal && (
+      {(modal === "remote" || modal === "import") && (
         <Suspense fallback={null}>
           {modal === "remote" ? (
             <RemoteSettingsModal onClose={() => onModal(null)} />
@@ -527,6 +550,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   const [pendingPairing, setPendingPairing] = useState(pairingToken);
   const [modal, setModal] = useState<AppModal | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
   const [attentionId, setAttentionId] = useState(initialAttentionId);
   const consumeAttention = useCallback(() => setAttentionId(null), []);
   const remoteGate =
@@ -549,7 +573,10 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
 
   useEffect(() => {
     if (!bootstrapReady) return;
-    const frame = requestAnimationFrame(notifyUiReady);
+    const frame = requestAnimationFrame(() => {
+      notifyUiReady();
+      void checkForUpdatesOnStartup();
+    });
     return () => cancelAnimationFrame(frame);
   }, [bootstrapReady]);
 
@@ -620,6 +647,18 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
             {hydrated && <StudioButton />}
           </div>
           <div className="topbar-actions">
+            <UpdatePill onOpen={() => setUpdateOpen(true)} />
+            {!remoteGate && (hydrated || snapshot.status === "connected") && (
+              <button
+                type="button"
+                className="icon-button resource-monitor-button"
+                aria-label={t("resourceMonitor.open")}
+                title={t("resourceMonitor.open")}
+                onClick={() => setModal("resources")}
+              >
+                <Icon name="activity" />
+              </button>
+            )}
             {hydrated && !remoteGate && (
               <button
                 type="button"
@@ -688,7 +727,23 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
         )}
         {aboutOpen && (
           <Suspense fallback={null}>
-            <AboutNoticesModal onClose={() => setAboutOpen(false)} />
+            <AboutNoticesModal
+              onClose={() => setAboutOpen(false)}
+              onOpenUpdater={() => {
+                setAboutOpen(false);
+                setUpdateOpen(true);
+              }}
+            />
+          </Suspense>
+        )}
+        {modal === "resources" && (
+          <Suspense fallback={null}>
+            <ResourceMonitorModal onClose={() => setModal(null)} />
+          </Suspense>
+        )}
+        {updateOpen && (
+          <Suspense fallback={null}>
+            <UpdateModal onClose={() => setUpdateOpen(false)} />
           </Suspense>
         )}
       </div>

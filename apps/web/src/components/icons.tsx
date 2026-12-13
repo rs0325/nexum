@@ -18,6 +18,8 @@ const PATHS = {
   remote: "M8 3h8v18H8zM11 18h2",
   import: "M12 4v11M7 10l5 5 5-5M5 20h14",
   info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 11v5M12 8h.01",
+  activity: "M3 12h4l3-8 4 16 3-8h4",
+  update: "M12 3v10M8 9l4 4 4-4M4 14v6h16v-6",
 } as const;
 
 export type IconName = keyof typeof PATHS;

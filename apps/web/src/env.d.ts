@@ -8,6 +8,44 @@ declare global {
     readonly VITE_NEXUM_AUTH_TOKEN?: string;
   }
 
+  /** デスクトップアップデータの進行段階（Rust `UpdaterPhase` の snake_case 直列化と一致）。 */
+  type UpdaterPhase =
+    | "disabled"
+    | "idle"
+    | "checking"
+    | "up_to_date"
+    | "available"
+    | "downloading"
+    | "verifying"
+    | "shutting_down_daemon"
+    | "installing"
+    | "restarting"
+    | "error";
+
+  /** デスクトップシェルが WebView へ渡すアップデータ状態（Rust `UpdaterStateSnapshot` の camelCase 直列化と一致）。 */
+  interface UpdaterStateSnapshot {
+    enabled: boolean;
+    canAutoInstall: boolean;
+    status: UpdaterPhase;
+    currentVersion: string;
+    availableVersion: string | null;
+    releaseNotes: string | null;
+    pubDate: string | null;
+    downloadedBytes: number;
+    totalBytes: number | null;
+    errorMessage: string | null;
+    checkedAtEpochMs: number | null;
+  }
+
+  /** デスクトップシェルが注入するアップデータブリッジ。各操作は完了時点のスナップショットを返す。 */
+  interface NexumUpdaterBridge {
+    getState(): Promise<UpdaterStateSnapshot>;
+    check(): Promise<UpdaterStateSnapshot>;
+    downloadAndInstall(): Promise<UpdaterStateSnapshot>;
+    /** 状態変化の購読。解除関数を返す。 */
+    onStateChange(cb: (snapshot: UpdaterStateSnapshot) => void): () => void;
+  }
+
   interface Window {
     /** デスクトップシェルが初期化前に注入する接続設定（非同期解決待ちの間は null）。 */
     __NEXUM_BOOTSTRAP__?: NexumBootstrapConfig | null;
@@ -19,5 +57,7 @@ declare global {
     __NEXUM_ON_WARM_SHOWN__?: (cb: (detail: { reopenSeq: number; hiddenBench?: boolean }) => void) => () => void;
     /** Warm 再表示の次フレーム描画完了をデスクトップシェルへ通知するブリッジ。 */
     __NEXUM_REPORT_WARM_READY__?: (detail: { reopenSeq: number; warmReadyEpochMs: number }) => void;
+    /** デスクトップシェルだけが注入するアップデータブリッジ（ブラウザ・PWA では未定義）。 */
+    __NEXUM_UPDATER__?: NexumUpdaterBridge;
   }
 }

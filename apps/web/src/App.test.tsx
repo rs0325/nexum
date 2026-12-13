@@ -5,6 +5,7 @@ import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { DaemonConnection } from "./daemon-client";
+import { resetDesktopUpdaterForTest } from "./desktop-updater";
 import i18n, { LANGUAGE_STORAGE_KEY } from "./i18n";
 import { FakeWebSocket, jsonResponse } from "./test-support";
 import { THEME_STORAGE_KEY } from "./theme";
@@ -55,6 +56,20 @@ vi.mock("./views/SessionImportModal", () => ({
   default: ({ onOpenSession }: { onOpenSession: (workspaceId: string, sessionId: string) => void }) => (
     <button type="button" data-testid="session-import" onClick={() => onOpenSession("w1", "s1")}>
       import-open
+    </button>
+  ),
+}));
+vi.mock("./components/UpdateModal", () => ({
+  default: ({ onClose }: { onClose: () => void }) => (
+    <button type="button" data-testid="update-modal" onClick={onClose}>
+      update-close
+    </button>
+  ),
+}));
+vi.mock("./components/ResourceMonitorModal", () => ({
+  default: ({ onClose }: { onClose: () => void }) => (
+    <button type="button" data-testid="resource-monitor" onClick={onClose}>
+      resources-close
     </button>
   ),
 }));
@@ -138,6 +153,8 @@ describe("App", () => {
     delete window.__NEXUM_ON_UI_READY__;
     delete window.__NEXUM_ON_WARM_SHOWN__;
     delete window.__NEXUM_REPORT_WARM_READY__;
+    delete window.__NEXUM_UPDATER__;
+    resetDesktopUpdaterForTest();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -455,6 +472,70 @@ describe("App", () => {
       expect(dockProps[dockProps.length - 1].openRequest?.ref).toEqual({ kind: "session", sessionId: "s1" }),
     );
     connection.stop();
+  });
+
+  it("トップバーとモバイルナビからリソースモニターを開き、遠隔認証画面へ移ると閉じる", async () => {
+    const connection = await renderHydrated("");
+    expect(screen.queryByRole("button", { name: /利用可能/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "リソースモニター" }));
+    fireEvent.click(await screen.findByTestId("resource-monitor", {}, { timeout: 3000 }));
+    expect(screen.queryByTestId("resource-monitor")).toBeNull();
+
+    const nav = within(screen.getByRole("navigation", { name: "モバイルナビゲーション" }));
+    fireEvent.click(nav.getByRole("button", { name: "その他" }));
+    fireEvent.click(nav.getByRole("button", { name: "リソースモニター" }));
+    await screen.findByTestId("resource-monitor", {}, { timeout: 3000 });
+
+    act(() => FakeWebSocket.latest.serverClose(4401));
+    await screen.findByTestId("remote-auth-gate", {}, { timeout: 3000 });
+    expect(screen.queryByTestId("resource-monitor")).toBeNull();
+    connection.stop();
+  });
+
+  it("デスクトップ版は起動後に 1 回だけ更新を確認し、更新ピルからアップデートモーダルを開く", async () => {
+    const idle: UpdaterStateSnapshot = {
+      enabled: true,
+      canAutoInstall: true,
+      status: "idle",
+      currentVersion: "1.1.0",
+      availableVersion: null,
+      releaseNotes: null,
+      pubDate: null,
+      downloadedBytes: 0,
+      totalBytes: null,
+      errorMessage: null,
+      checkedAtEpochMs: null,
+    };
+    let push: (snapshot: UpdaterStateSnapshot) => void = () => {};
+    const bridge = {
+      getState: vi.fn(async () => idle),
+      check: vi.fn(async () => ({ ...idle, status: "available" as const, availableVersion: "1.2.0" })),
+      downloadAndInstall: vi.fn(async () => idle),
+      onStateChange: vi.fn((cb: (snapshot: UpdaterStateSnapshot) => void) => {
+        push = cb;
+        return () => {};
+      }),
+    };
+    window.__NEXUM_UPDATER__ = bridge;
+    const { unmount } = render(<App connection={new DaemonConnection(null)} />);
+    expect(bridge.check).not.toHaveBeenCalled();
+    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+
+    const pill = await screen.findByRole("button", { name: "v1.2.0 利用可能" }, { timeout: 3000 });
+    expect(bridge.check).toHaveBeenCalledTimes(1);
+    fireEvent.click(pill);
+    fireEvent.click(await screen.findByTestId("update-modal", {}, { timeout: 3000 }));
+    expect(screen.queryByTestId("update-modal")).toBeNull();
+
+    act(() => push({ ...idle, status: "downloading", availableVersion: "1.2.0", downloadedBytes: 50, totalBytes: 100 }));
+    expect(screen.getByRole("button", { name: "更新を取得中 50%" })).toBeTruthy();
+    act(() => push({ ...idle, status: "error", errorMessage: "offline" }));
+    expect(screen.queryByRole("button", { name: /更新/ })).toBeNull();
+
+    unmount();
+    render(<App connection={new DaemonConnection(null)} />);
+    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+    expect(bridge.check).toHaveBeenCalledTimes(1);
   });
 
   it("起動 URL の要対応と Service Worker の nexum:open-attention で Triage Inbox の該当カードを開く", async () => {

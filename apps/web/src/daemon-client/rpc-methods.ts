@@ -103,6 +103,10 @@ import type {
   SecretSetProviderKeyParams,
   SecretSetProviderKeyResult,
   SystemInfoResult,
+  SystemProcessTerminateParams,
+  SystemProcessTerminateResult,
+  SystemResourcesSnapshotParams,
+  SystemResourcesSnapshotResult,
   WorkflowCancelParams,
   WorkflowCancelResult,
   WorkflowListParams,
@@ -239,6 +243,8 @@ export interface RpcMethods {
   "import.preview": [ImportPreviewParams, ImportPreviewResult];
   "import.execute": [ImportExecuteParams, ImportExecuteResult];
   "session.fork": [SessionForkParams, SessionSummary];
+  "system.resources.snapshot": [SystemResourcesSnapshotParams, SystemResourcesSnapshotResult];
+  "system.process.terminate": [SystemProcessTerminateParams, SystemProcessTerminateResult];
 }
 
 export type RpcMethod = keyof RpcMethods;
