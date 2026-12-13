@@ -49,7 +49,7 @@ use nexum_contracts::{
 use nexum_core::secrets::{InMemorySecretStore, SecretStore, SecretString};
 use nexum_worker::{WorkerMode, workers_root_dir};
 use nexumd::worker_bridge::is_worker_pid_alive;
-use nexumd::{DaemonOptions, RunningDaemon, ServerConfig, start_daemon_with_options};
+use nexumd::{DaemonOptions, RunningDaemon, ServerConfig, ShutdownMode, start_daemon_with_options};
 use p256::SecretKey;
 use p256::ecdsa::SigningKey;
 use reqwest::Client;
@@ -581,12 +581,42 @@ fn assert_snapshot_zero_duplicates(snapshot: &SystemResourcesSnapshotResult) -> 
     seen
 }
 
+/// 2 コア CI ランナー等でデバッグビルドの大型 `nexumd` バイナリ SHA-256 ステージングが
+/// 並列実行により競合するのを防ぐため、マルチデーモン E2E テスト同士を直列化するミューテックス。
+static E2E_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// テスト途中でパニックした場合でもデーモンとワーカーの停止要求を漏らさない RAII ガード。
+struct DaemonShutdownGuard {
+    shutdown_tx: Option<tokio::sync::watch::Sender<Option<ShutdownMode>>>,
+}
+
+impl DaemonShutdownGuard {
+    fn new(daemon: &RunningDaemon) -> Self {
+        Self {
+            shutdown_tx: Some(daemon.shutdown_sender()),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.shutdown_tx = None;
+    }
+}
+
+impl Drop for DaemonShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(Some(ShutdownMode::TerminateWorkers));
+        }
+    }
+}
+
 // =============================================================================
 // 7 ステップ一気通貫ホットスワップ無停止 E2E シナリオ
 // =============================================================================
 
 #[tokio::test]
 async fn 決定論的3osホットスワップ無停止アップデート7ステップe2e() {
+    let _serial_guard = E2E_SERIAL.lock().await;
     let temp = TempDir::new().expect("create temp dir");
     let data_dir = temp.path().join("data");
     let workspace_dir = temp.path().join("workspace");
@@ -614,6 +644,7 @@ async fn 決定論的3osホットスワップ無停止アップデート7ステ�
         vec![remote_origin.to_owned()],
     )
     .await;
+    let mut daemon1_guard = DaemonShutdownGuard::new(&daemon1);
     let addr1 = daemon1.addr;
     let token1 = daemon1.token.clone();
 
@@ -725,7 +756,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
     .await;
 
     // CHUNK_BEFORE_1 到達を待機
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let evs: SessionEventsResult = rpc_ok(
             &client,
@@ -775,7 +806,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
         .expect("stage-1 session_id");
 
     let stage1_attention_id = {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             let att_list: AttentionListResult = rpc_ok(
                 &client,
@@ -1000,6 +1031,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
         .await
         .expect("daemon1 wait timeout")
         .expect("daemon1 clean exit");
+    daemon1_guard.disarm();
 
     assert!(
         !data_dir.join("daemon.json").exists(),
@@ -1024,7 +1056,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
 
     // (C) PTY バリアを解放してデーモン不在中に PTY_DURING_DOWNTIME を出力させる
     fs::write(&pty_go_barrier, "go").expect("write pty_go_barrier");
-    let pty_done_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let pty_done_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !pty_done_marker.exists() {
         assert!(
             tokio::time::Instant::now() < pty_done_deadline,
@@ -1045,6 +1077,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
         vec![remote_origin.to_owned()],
     )
     .await;
+    let mut daemon2_guard = DaemonShutdownGuard::new(&daemon2);
     let addr2 = daemon2.addr;
     let token2 = daemon2.token.clone();
 
@@ -1151,7 +1184,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
 
     // (A) 最終バリア解放 → ターン完走 → 単調 seq_id 全 3 チャンク欠損重複ゼロ & FTS5 ヒット
     llm_server.state.release_final_chunk.notify_one();
-    let a_done_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let a_done_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let sl: SessionListResult = rpc_ok(
             &client,
@@ -1287,7 +1320,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
     )
     .await;
 
-    let wf_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let wf_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let final_wf = loop {
         let st: WorkflowStatusResult = rpc_ok(
             &client,
@@ -1308,11 +1341,34 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
             "workflow unexpectedly failed/cancelled: {:?}",
             st.run
         );
-        assert!(
-            tokio::time::Instant::now() < wf_deadline,
-            "timed out waiting for workflow to complete on Daemon #2; last state: {:?}",
-            st.run
-        );
+        if tokio::time::Instant::now() >= wf_deadline {
+            let stage2_session_id = st
+                .run
+                .stages
+                .iter()
+                .find(|s| s.stage_id == "stage-2")
+                .and_then(|s| s.session_id.as_deref());
+            let sl: SessionListResult = rpc_ok(
+                &client,
+                addr2,
+                &token2,
+                "session.list",
+                Some(SessionListParams {
+                    workspace_id: Some(ws_rec.workspace_id.clone()),
+                }),
+            )
+            .await;
+            let stage2_session_state = stage2_session_id.and_then(|sid| {
+                sl.sessions
+                    .iter()
+                    .find(|s| s.session_id == sid)
+                    .map(|s| (&s.status, &s.last_error))
+            });
+            panic!(
+                "timed out waiting for workflow to complete on Daemon #2; last state: {:?}; stage-2 session (status, last_error): {:?}",
+                st.run, stage2_session_state
+            );
+        }
         tokio::time::sleep(Duration::from_millis(80)).await;
     };
     assert!(
@@ -1410,6 +1466,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
         .await
         .expect("daemon2 wait timeout")
         .expect("daemon2 clean exit");
+    daemon2_guard.disarm();
 
     // 全ワーカー PID が OS 上から消滅していることを検証（終了直後の OS クリーンアップ猶予付き）
     let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1480,6 +1537,7 @@ async fn handle_tracked_pids_chat_completions(
 
 #[tokio::test]
 async fn tracked_pids_updated発生セッションのpreserve_workers再起動再アタッチ回帰e2e() {
+    let _serial_guard = E2E_SERIAL.lock().await;
     let temp = TempDir::new().expect("create temp dir");
     let data_dir = temp.path().join("data");
     let workspace_dir = temp.path().join("workspace");
@@ -1538,6 +1596,7 @@ async fn tracked_pids_updated発生セッションのpreserve_workers再起動�
         Vec::new(),
     )
     .await;
+    let mut daemon1_guard = DaemonShutdownGuard::new(&daemon1);
     let addr1 = daemon1.addr;
     let token1 = daemon1.token.clone();
 
@@ -1625,7 +1684,7 @@ default_decision = "allow"
     .await;
 
     // shell_exec の実子プロセス PID が TrackedPidsUpdated で報告され ResourceMonitor へ帰属されるまで待機
-    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let pid_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let snap: SystemResourcesSnapshotResult = rpc_ok(
             &client,
@@ -1675,6 +1734,7 @@ default_decision = "allow"
         .await
         .expect("daemon1 wait timeout")
         .expect("daemon1 clean exit");
+    daemon1_guard.disarm();
 
     // Daemon #2 起動: TrackedPidsUpdated 発生済みセッションがタイムアウトせず正常再アタッチすること
     let daemon2 = start_detached_daemon(
@@ -1684,6 +1744,7 @@ default_decision = "allow"
         Vec::new(),
     )
     .await;
+    let mut daemon2_guard = DaemonShutdownGuard::new(&daemon2);
     let addr2 = daemon2.addr;
     let token2 = daemon2.token.clone();
 
@@ -1711,7 +1772,7 @@ default_decision = "allow"
 
     // バリアを解放して shell_exec 完了 → ターン正常完走を検証
     fs::write(&shell_go_barrier, "go").expect("write shell_go_barrier");
-    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let sl: SessionListResult = rpc_ok(
             &client,
@@ -1789,6 +1850,7 @@ default_decision = "allow"
         .await
         .expect("daemon2 wait timeout")
         .expect("daemon2 clean exit");
+    daemon2_guard.disarm();
 
     let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
