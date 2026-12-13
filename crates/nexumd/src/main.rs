@@ -1,26 +1,28 @@
-//! Nexum 常駐デーモン エントリポイント。
+//! Nexum 常駐デーモン エントリポイント（`worker` デタッチサブコマンド分岐対応）。
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use nexumd::{BrandConfig, DaemonOptions, ServerConfig, start_daemon_with_options};
+use nexum_worker::WorkerMode;
+use nexumd::{BrandConfig, DaemonOptions, ServerConfig, ShutdownMode, start_daemon_with_options};
 
 struct CliArgs {
     config: ServerConfig,
     options: DaemonOptions,
 }
 
-fn parse_args(brand: &BrandConfig) -> Result<Option<CliArgs>, String> {
+fn parse_args(brand: &BrandConfig, raw_args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut config = ServerConfig::from_brand(brand);
     let mut options = DaemonOptions::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.iter();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--host" => {
                 config.host = args
                     .next()
-                    .ok_or_else(|| "--host requires a value".to_owned())?;
+                    .ok_or_else(|| "--host requires a value".to_owned())?
+                    .clone();
             }
             "--port" => {
                 let raw = args
@@ -97,10 +99,44 @@ async fn wait_for_termination_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+
+    // `worker` サブコマンド時は axum / sqlx / sysinfo / russh 等を一切初期化せず、
+    // 2 ワーカースレッドの軽量 Tokio ランタイム上でデタッチワーカープロセスのみを実行する。
+    if raw_args.first().map(String::as_str) == Some("worker") {
+        let worker_args = match nexum_worker::parse_worker_cli_args(&raw_args[1..]) {
+            Ok(args) => args,
+            Err(err) => {
+                eprintln!("worker: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("worker runtime failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match rt.block_on(nexum_worker::run_worker_process(
+            worker_args,
+            nexum_extensions::extra_drivers(),
+        )) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("worker failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let brand = BrandConfig::load();
-    let cli = match parse_args(&brand) {
+    let mut cli = match parse_args(&brand, &raw_args) {
         Ok(Some(cli)) => cli,
         Ok(None) => return ExitCode::SUCCESS,
         Err(msg) => {
@@ -109,30 +145,57 @@ async fn main() -> ExitCode {
         }
     };
 
-    let daemon = match start_daemon_with_options(cli.config, Vec::new(), cli.options).await {
-        Ok(daemon) => daemon,
+    // 本番バイナリ起動時は常にシャドウランタイム経由のデタッチワーカー実行を有効化する。
+    match std::env::current_exe() {
+        Ok(source_binary) => {
+            cli.options.worker_mode = WorkerMode::Detached { source_binary };
+        }
         Err(err) => {
-            eprintln!("{}: failed to start: {err}", brand.daemon_name);
+            eprintln!(
+                "{}: failed to resolve current executable path: {err}",
+                brand.daemon_name
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("{}: failed to build runtime: {err}", brand.daemon_name);
             return ExitCode::FAILURE;
         }
     };
 
-    eprintln!("{} listening on http://{}", brand.daemon_name, daemon.addr);
+    rt.block_on(async move {
+        let daemon = match start_daemon_with_options(cli.config, Vec::new(), cli.options).await {
+            Ok(daemon) => daemon,
+            Err(err) => {
+                eprintln!("{}: failed to start: {err}", brand.daemon_name);
+                return ExitCode::FAILURE;
+            }
+        };
 
-    let shutdown_tx = daemon.shutdown_sender();
-    let signal_task = tokio::spawn(async move {
-        wait_for_termination_signal().await;
-        let _ = shutdown_tx.send(true);
-    });
+        eprintln!("{} listening on http://{}", brand.daemon_name, daemon.addr);
 
-    let wait_result = daemon.wait().await;
-    signal_task.abort();
+        let shutdown_tx = daemon.shutdown_sender();
+        let signal_task = tokio::spawn(async move {
+            wait_for_termination_signal().await;
+            let _ = shutdown_tx.send(Some(ShutdownMode::TerminateWorkers));
+        });
 
-    match wait_result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("{}: shutdown error: {err}", brand.daemon_name);
-            ExitCode::FAILURE
+        let wait_result = daemon.wait().await;
+        signal_task.abort();
+
+        match wait_result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{}: shutdown error: {err}", brand.daemon_name);
+                ExitCode::FAILURE
+            }
         }
-    }
+    })
 }

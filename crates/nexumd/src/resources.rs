@@ -214,7 +214,14 @@ impl ResourceMonitor {
             .collect();
 
         let db_sessions = state.storage.list_sessions(workspace_filter).await?;
-        let live_session_pids = state.orchestrator.collect_live_session_pids().await;
+        let live_session_info = state
+            .orchestrator
+            .collect_live_session_resource_info()
+            .await;
+        let live_session_pids: HashMap<String, Vec<u32>> = live_session_info
+            .iter()
+            .map(|(sid, (pids, _))| (sid.clone(), pids.clone()))
+            .collect();
         let all_tracked_ptys = state.pty_manager.list_tracked_ptys(None);
 
         let raw = self.capture_raw_snapshot().await?;
@@ -279,12 +286,17 @@ impl ResourceMonitor {
                 .cloned()
                 .unwrap_or_else(|| session.workspace_id.clone());
 
+            let is_detached_worker = live_session_info
+                .get(&session.session_id)
+                .is_some_and(|(_, detached)| *detached);
+
             sessions.push(SessionResourceGroup {
                 session_id: session.session_id,
                 workspace_id: session.workspace_id,
                 workspace_name,
                 session_title: session.title,
-                in_process_harness: session.driver_id == BUILTIN_HARNESS_DRIVER_ID,
+                in_process_harness: !is_detached_worker
+                    && session.driver_id == BUILTIN_HARNESS_DRIVER_ID,
                 driver_id: session.driver_id,
                 status: session.status,
                 total_cpu_percent,
@@ -669,7 +681,7 @@ fn build_root_owner_map(
     let mut sorted_ptys: Vec<&nexum_drivers::pty::TrackedPtyEntry> = tracked_ptys.iter().collect();
     sorted_ptys.sort_by(|a, b| a.info.pty_id.cmp(&b.info.pty_id));
     for tracked in sorted_ptys {
-        if let Some(pid) = tracked.root_pid {
+        for pid in tracked.effective_root_pids() {
             if pid == 0 || pid == daemon_pid || !processes.contains_key(&pid) {
                 continue;
             }
@@ -706,7 +718,7 @@ fn build_root_owner_map_from_meta(
     let mut sorted_ptys: Vec<&nexum_drivers::pty::TrackedPtyEntry> = tracked_ptys.iter().collect();
     sorted_ptys.sort_by(|a, b| a.info.pty_id.cmp(&b.info.pty_id));
     for tracked in sorted_ptys {
-        if let Some(pid) = tracked.root_pid {
+        for pid in tracked.effective_root_pids() {
             if pid == 0 || pid == daemon_pid || !meta.contains_key(&pid) {
                 continue;
             }
@@ -743,7 +755,39 @@ fn collect_owner_process_tree(
     let mut owned_children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut depths: HashMap<u32, u32> = HashMap::new();
 
-    for &root_pid in root_pids {
+    let root_set: HashSet<u32> = root_pids.iter().copied().collect();
+    let effective_top_roots: Vec<u32> = root_pids
+        .iter()
+        .copied()
+        .filter(|&pid| {
+            // 同一 Owner 内の別ルート（例: worker_pid）の子孫である報告済み子 PID は
+            // depth=0 の重複ルートにせず、BFS で正しい depth >= 1 として帰属させる。
+            let mut current = pid;
+            let mut guard_seen = HashSet::new();
+            guard_seen.insert(current);
+            while let Some(info) = processes.get(&current) {
+                let Some(ppid) = info.ppid else {
+                    break;
+                };
+                if !guard_seen.insert(ppid) {
+                    break;
+                }
+                if let Some(parent_info) = processes.get(&ppid)
+                    && start_time_is_monotonic(parent_info.start_time_secs, info.start_time_secs)
+                {
+                    if root_set.contains(&ppid) {
+                        return false;
+                    }
+                    current = ppid;
+                } else {
+                    break;
+                }
+            }
+            true
+        })
+        .collect();
+
+    for &root_pid in &effective_top_roots {
         if !processes.contains_key(&root_pid) {
             continue;
         }

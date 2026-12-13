@@ -4,14 +4,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use nexum_contracts::{
     AttentionItem, AttentionKind, AttentionOption, AttentionOptionTone, AttentionStatus,
     DaemonEvent, ErrorCode, ExecutionTarget, NormalizedAgentEvent, SessionStatus, SessionSummary,
-    StageWorktreePolicy, TurnStopReason, WorkflowEdge, WorkflowEdgeKind, WorkflowRunDetail,
-    WorkflowRunStatus, WorkflowStageKind, WorkflowStageRunStatus, WorkflowStageRunSummary,
+    StageWorktreePolicy, TurnStopReason, WorkflowAxisConfig, WorkflowEdge, WorkflowEdgeKind,
+    WorkflowRunDetail, WorkflowRunStatus, WorkflowStageKind, WorkflowStageRunStatus,
+    WorkflowStageRunSummary, WorkflowStageSpec,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::security::validate_git_branch_name;
@@ -34,6 +36,13 @@ use crate::orchestrator::{OrchestratorError, SessionOrchestrator};
 const MAX_SUBAGENT_DEPTH: usize = 4;
 const AGENT_STAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkflowStopSignal {
+    Running,
+    Cancel,
+    PreserveDetach,
+}
+
 /// ワークフロー実行・キャンセル・`human_gate` 解決を統括するコーディネータ。
 #[derive(Clone)]
 pub struct WorkflowCoordinator {
@@ -43,7 +52,8 @@ pub struct WorkflowCoordinator {
     orchestrator: SessionOrchestrator,
     worktrees: GitWorktreeManager,
     worktrees_root: PathBuf,
-    active_runs: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    active_runs: Arc<Mutex<HashMap<String, watch::Sender<WorkflowStopSignal>>>>,
+    run_handles: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     gate_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
 }
 
@@ -65,6 +75,7 @@ impl WorkflowCoordinator {
             worktrees,
             worktrees_root,
             active_runs: Arc::new(Mutex::new(HashMap::new())),
+            run_handles: Arc::new(Mutex::new(HashMap::new())),
             gate_waiters: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -412,7 +423,7 @@ impl WorkflowCoordinator {
             .await;
 
         // 5. バックグラウンド DAG 実行タスクを起動
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(WorkflowStopSignal::Running);
         {
             let mut active = self.active_runs.lock().await;
             active.insert(workflow_run_id.clone(), cancel_tx);
@@ -421,18 +432,22 @@ impl WorkflowCoordinator {
         let coordinator = self.clone();
         let goal_owned = goal_prompt.to_owned();
         let ws_id = workspace.workspace_id.clone();
-        tokio::spawn(async move {
+        let run_id_for_map = workflow_run_id.clone();
+        let handle = tokio::spawn(async move {
             coordinator
-                .run_workflow_loop(
+                .run_workflow_loop_with_state(
                     workflow_run_id,
                     ws_id,
                     goal_owned,
-                    plan,
+                    DagScheduler::new(plan),
                     stage_session_ids,
+                    Vec::new(),
+                    Vec::new(),
                     cancel_rx,
                 )
                 .await;
         });
+        self.run_handles.lock().await.insert(run_id_for_map, handle);
 
         Ok(persisted_run)
     }
@@ -462,7 +477,7 @@ impl WorkflowCoordinator {
         }
 
         if let Some(cancel_tx) = self.active_runs.lock().await.get(workflow_run_id).cloned() {
-            let _ = cancel_tx.send(true);
+            let _ = cancel_tx.send(WorkflowStopSignal::Cancel);
         }
 
         let now = unix_time_ms();
@@ -609,58 +624,436 @@ impl WorkflowCoordinator {
         }
     }
 
-    /// デーモンシャットダウン時に全アクティブワークフローへキャンセル信号を送る。
+    /// デーモンシャットダウン（`TerminateWorkers`）時に全アクティブワークフローへキャンセル信号を送る。
     pub async fn shutdown_all(&self) {
-        let senders: Vec<watch::Sender<bool>> = {
+        let senders: Vec<watch::Sender<WorkflowStopSignal>> = {
             let mut guard = self.active_runs.lock().await;
             guard.drain().map(|(_, tx)| tx).collect()
         };
         for tx in senders {
-            let _ = tx.send(true);
+            let _ = tx.send(WorkflowStopSignal::Cancel);
         }
         self.gate_waiters.lock().await.clear();
+
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self.run_handles.lock().await;
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        for handle in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
     }
 
-    async fn run_workflow_loop(
+    /// `preserve_workers: true` 終了時: 実行中ワークフローの `StopSessionOnDrop` を武装解除した上で
+    /// 監視タスクのみをクリーン停止し、DB 状態・ステージセッション・保留ゲート注意項目をそのまま維持する。
+    pub async fn detach_all_for_preserve_shutdown(&self) {
+        let senders: Vec<watch::Sender<WorkflowStopSignal>> = {
+            let mut guard = self.active_runs.lock().await;
+            guard.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in senders {
+            let _ = tx.send(WorkflowStopSignal::PreserveDetach);
+        }
+        self.gate_waiters.lock().await.clear();
+
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self.run_handles.lock().await;
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        for handle in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+    }
+
+    /// 起動フェーズ②: `running` / `waiting_gate` のワークフローを走査し、
+    /// 再アタッチ済みワーカーおよび不在中完走ステージを踏まえて DAG 実行を無停止再開する。
+    ///
+    /// 起動時 `Expired` 化から保護すべき `human_gate` の `attention_id` 集合を返す。
+    pub async fn resume_or_recover_on_startup(
+        &self,
+        reattached_session_ids: &HashSet<String>,
+    ) -> Result<HashSet<String>, OrchestratorError> {
+        let mut protected_gate_attention_ids = HashSet::new();
+        let workspaces = self
+            .storage
+            .list_workspaces()
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+        let now = unix_time_ms();
+        for ws in workspaces {
+            let runs = self
+                .storage
+                .list_workflow_runs(&ws.workspace_id, 500)
+                .await
+                .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+            for run in runs {
+                if !matches!(
+                    run.status,
+                    WorkflowRunStatus::Running | WorkflowRunStatus::WaitingGate
+                ) {
+                    continue;
+                }
+
+                let plan = match reconstruct_dag_plan(&ws.root_path, &run) {
+                    Ok(plan) => plan,
+                    Err(err_msg) => {
+                        self.fail_unresumable_workflow(&run, now, &err_msg).await;
+                        continue;
+                    }
+                };
+
+                let mut scheduler = DagScheduler::new(plan);
+                let mut stage_session_ids: HashMap<String, String> = HashMap::new();
+                let mut resumed_agent_stages: Vec<(String, String)> = Vec::new();
+                let mut resumed_gate_stages: Vec<(String, String)> = Vec::new();
+
+                for stage in &run.stages {
+                    if let Some(sid) = stage.session_id.as_ref() {
+                        stage_session_ids.insert(stage.stage_id.clone(), sid.clone());
+                    }
+                    match stage.status {
+                        WorkflowStageRunStatus::Completed => {
+                            let summary = stage.output_summary.clone().unwrap_or_default();
+                            let _ = scheduler.mark_completed(&stage.stage_id, summary);
+                        }
+                        WorkflowStageRunStatus::Failed => {
+                            let err = stage
+                                .last_error
+                                .clone()
+                                .unwrap_or_else(|| "stage failed".to_owned());
+                            let _ = scheduler.mark_failed(&stage.stage_id, err);
+                        }
+                        WorkflowStageRunStatus::Cancelled | WorkflowStageRunStatus::Skipped => {
+                            let _ = scheduler.mark_gate_resolved(&stage.stage_id, false);
+                        }
+                        WorkflowStageRunStatus::Pending => {}
+                        WorkflowStageRunStatus::Running => {
+                            let Some(sid) = stage.session_id.as_deref() else {
+                                let err_msg =
+                                    "daemon restarted during stage execution (missing session_id)"
+                                        .to_owned();
+                                let _ = scheduler.mark_failed(&stage.stage_id, err_msg.clone());
+                                let _ = self
+                                    .storage
+                                    .update_workflow_stage_status(
+                                        &run.workflow_run_id,
+                                        &stage.stage_id,
+                                        WorkflowStageStatusUpdate::new(
+                                            WorkflowStageRunStatus::Failed,
+                                            now,
+                                        )
+                                        .with_last_error(Some(&err_msg))
+                                        .with_finished_at_ms(Some(now)),
+                                    )
+                                    .await;
+                                continue;
+                            };
+
+                            // ケース B: 単調遷移（Running -> TurnFinished 永続化 -> Idle/Error）に基づき、
+                            // 先に再アタッチ済みかつ DB 上で Running なら継続観測へ回す（observe_reattached_agent_stage が
+                            // EventBus 先行購読 + DB 再確認で直後完走も漏らさず拾う）。
+                            let is_running_in_db = self
+                                .storage
+                                .get_session(sid)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|s| s.status == SessionStatus::Running);
+                            if reattached_session_ids.contains(sid) && is_running_in_db {
+                                let _ = scheduler.mark_running(&stage.stage_id);
+                                resumed_agent_stages.push((stage.stage_id.clone(), sid.to_owned()));
+                                continue;
+                            }
+
+                            // ケース A: 不在中のイベントリプレイまたは直前完走で既に TurnFinished 済みか確認する。
+                            if let Some(finished_res) =
+                                check_stage_finished_in_storage(&self.storage, sid).await
+                            {
+                                match finished_res {
+                                    Ok(output) => {
+                                        let _ = scheduler
+                                            .mark_completed(&stage.stage_id, output.clone());
+                                        let _ = self
+                                            .storage
+                                            .update_workflow_stage_status(
+                                                &run.workflow_run_id,
+                                                &stage.stage_id,
+                                                WorkflowStageStatusUpdate::new(
+                                                    WorkflowStageRunStatus::Completed,
+                                                    now,
+                                                )
+                                                .with_output_summary(Some(&output))
+                                                .with_finished_at_ms(Some(now)),
+                                            )
+                                            .await;
+                                    }
+                                    Err(err_msg) => {
+                                        let _ =
+                                            scheduler.mark_failed(&stage.stage_id, err_msg.clone());
+                                        let _ = self
+                                            .storage
+                                            .update_workflow_stage_status(
+                                                &run.workflow_run_id,
+                                                &stage.stage_id,
+                                                WorkflowStageStatusUpdate::new(
+                                                    WorkflowStageRunStatus::Failed,
+                                                    now,
+                                                )
+                                                .with_last_error(Some(&err_msg))
+                                                .with_finished_at_ms(Some(now)),
+                                            )
+                                            .await;
+                                    }
+                                }
+                                continue;
+                            }
+
+                            // ケース C: ワーカー消滅済み・TurnFinished なしの真の孤児クラッシュ。
+                            let err_msg =
+                                "daemon restarted during stage execution (worker unreachable)"
+                                    .to_owned();
+                            let _ = scheduler.mark_failed(&stage.stage_id, err_msg.clone());
+                            let _ = self
+                                .storage
+                                .update_workflow_stage_status(
+                                    &run.workflow_run_id,
+                                    &stage.stage_id,
+                                    WorkflowStageStatusUpdate::new(
+                                        WorkflowStageRunStatus::Failed,
+                                        now,
+                                    )
+                                    .with_last_error(Some(&err_msg))
+                                    .with_finished_at_ms(Some(now)),
+                                )
+                                .await;
+                        }
+                        WorkflowStageRunStatus::WaitingGate => {
+                            let pending_att = match stage.active_attention_id.as_deref() {
+                                Some(att_id) => self
+                                    .storage
+                                    .get_attention_item(att_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .filter(|item| item.status == AttentionStatus::Pending),
+                                None => None,
+                            };
+
+                            if let Some(att) = pending_att {
+                                protected_gate_attention_ids.insert(att.attention_id.clone());
+                                let _ = scheduler.mark_waiting_gate(&stage.stage_id);
+                                resumed_gate_stages
+                                    .push((stage.stage_id.clone(), att.attention_id));
+                            } else {
+                                let err_msg =
+                                    "daemon restarted while human_gate attention was unavailable"
+                                        .to_owned();
+                                let _ = scheduler.mark_failed(&stage.stage_id, err_msg.clone());
+                                let _ = self
+                                    .storage
+                                    .update_workflow_stage_status(
+                                        &run.workflow_run_id,
+                                        &stage.stage_id,
+                                        WorkflowStageStatusUpdate::new(
+                                            WorkflowStageRunStatus::Failed,
+                                            now,
+                                        )
+                                        .with_active_attention_id(None)
+                                        .with_last_error(Some(&err_msg))
+                                        .with_finished_at_ms(Some(now)),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+
+                self.sync_skipped_and_cancelled_stages(&run.workflow_run_id, &scheduler, now)
+                    .await;
+
+                let wf_status = scheduler.workflow_status();
+                if is_terminal_workflow_status(wf_status)
+                    && resumed_agent_stages.is_empty()
+                    && resumed_gate_stages.is_empty()
+                {
+                    let last_error = match wf_status {
+                        WorkflowRunStatus::Failed => scheduler
+                            .stage_errors()
+                            .values()
+                            .next()
+                            .cloned()
+                            .or_else(|| Some("workflow failed".to_owned())),
+                        WorkflowRunStatus::Cancelled => Some("workflow cancelled".to_owned()),
+                        _ => None,
+                    };
+                    let _ = self
+                        .storage
+                        .update_workflow_run_status(
+                            &run.workflow_run_id,
+                            wf_status,
+                            last_error.as_deref(),
+                            now,
+                            Some(now),
+                        )
+                        .await;
+                    self.emit_workflow_updated(&run.workflow_run_id).await;
+                    continue;
+                }
+
+                // 継続可能なワークフローのバックグラウンド監視タスクを再起動する。
+                let (cancel_tx, cancel_rx) = watch::channel(WorkflowStopSignal::Running);
+                self.active_runs
+                    .lock()
+                    .await
+                    .insert(run.workflow_run_id.clone(), cancel_tx);
+
+                let coordinator = self.clone();
+                let run_id = run.workflow_run_id.clone();
+                let run_id_for_map = run.workflow_run_id.clone();
+                let ws_id = run.workspace_id.clone();
+                let goal_prompt = run.goal_prompt.clone();
+                let handle = tokio::spawn(async move {
+                    coordinator
+                        .run_workflow_loop_with_state(
+                            run_id,
+                            ws_id,
+                            goal_prompt,
+                            scheduler,
+                            stage_session_ids,
+                            resumed_agent_stages,
+                            resumed_gate_stages,
+                            cancel_rx,
+                        )
+                        .await;
+                });
+                self.run_handles.lock().await.insert(run_id_for_map, handle);
+            }
+        }
+
+        Ok(protected_gate_attention_ids)
+    }
+
+    async fn fail_unresumable_workflow(&self, run: &WorkflowRunDetail, now: u64, reason: &str) {
+        for stage in &run.stages {
+            if matches!(
+                stage.status,
+                WorkflowStageRunStatus::Running | WorkflowStageRunStatus::WaitingGate
+            ) {
+                let _ = self
+                    .storage
+                    .update_workflow_stage_status(
+                        &run.workflow_run_id,
+                        &stage.stage_id,
+                        WorkflowStageStatusUpdate::new(WorkflowStageRunStatus::Failed, now)
+                            .with_active_attention_id(None)
+                            .with_last_error(Some(reason))
+                            .with_finished_at_ms(Some(now)),
+                    )
+                    .await;
+            } else if stage.status == WorkflowStageRunStatus::Pending {
+                let _ = self
+                    .storage
+                    .update_workflow_stage_status(
+                        &run.workflow_run_id,
+                        &stage.stage_id,
+                        WorkflowStageStatusUpdate::new(WorkflowStageRunStatus::Cancelled, now)
+                            .with_active_attention_id(None)
+                            .with_finished_at_ms(Some(now)),
+                    )
+                    .await;
+            }
+        }
+        let _ = self
+            .storage
+            .update_workflow_run_status(
+                &run.workflow_run_id,
+                WorkflowRunStatus::Failed,
+                Some(reason),
+                now,
+                Some(now),
+            )
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_workflow_loop_with_state(
         &self,
         workflow_run_id: String,
         workspace_id: String,
         goal_prompt: String,
-        plan: DagPlan,
+        mut scheduler: DagScheduler,
         stage_session_ids: HashMap<String, String>,
-        mut cancel_rx: watch::Receiver<bool>,
+        resumed_agent_stages: Vec<(String, String)>,
+        resumed_gate_stages: Vec<(String, String)>,
+        mut cancel_rx: watch::Receiver<WorkflowStopSignal>,
     ) {
-        let mut scheduler = DagScheduler::new(plan);
         let mut join_set: JoinSet<StageOutcome> = JoinSet::new();
         let mut running_stages: HashMap<String, String> = HashMap::new();
         let mut active_gate_attentions: HashMap<String, String> = HashMap::new();
+        let preserve_detach = Arc::new(AtomicBool::new(false));
 
-        'workflow: loop {
-            if *cancel_rx.borrow() {
-                self.abort_active_stages(
-                    &mut join_set,
-                    &mut running_stages,
-                    &mut active_gate_attentions,
-                    &stage_session_ids,
-                    "workflow cancelled",
+        // 再アタッチ済みの稼働中 Agent ステージを再観測接続する。
+        for (stage_id, session_id) in resumed_agent_stages {
+            running_stages.insert(stage_id.clone(), session_id.clone());
+            let storage = self.storage.clone();
+            let orchestrator = self.orchestrator.clone();
+            let events = self.events.clone();
+            let preserve_flag = Arc::clone(&preserve_detach);
+            let stage_id_owned = stage_id.clone();
+            join_set.spawn(async move {
+                let res = observe_reattached_agent_stage(
+                    &storage,
+                    &orchestrator,
+                    &events,
+                    &session_id,
+                    preserve_flag,
                 )
                 .await;
-                scheduler.cancel_all();
-                let now = unix_time_ms();
-                self.sync_skipped_and_cancelled_stages(&workflow_run_id, &scheduler, now)
-                    .await;
-                break 'workflow;
+                StageOutcome::AgentFinished {
+                    stage_id: stage_id_owned,
+                    result: res,
+                }
+            });
+        }
+
+        // 保留中の HumanGate ステージの oneshot 待機を再登録する。
+        for (stage_id, attention_id) in resumed_gate_stages {
+            let (tx, rx) = oneshot::channel::<bool>();
+            {
+                let mut waiters = self.gate_waiters.lock().await;
+                waiters.insert(attention_id.clone(), tx);
             }
+            active_gate_attentions.insert(stage_id.clone(), attention_id.clone());
+            join_set.spawn(async move {
+                let approved = rx.await.unwrap_or(false);
+                StageOutcome::GateResolved {
+                    stage_id,
+                    attention_id,
+                    approved,
+                }
+            });
+        }
 
-            // 解禁された全ステージを並列起動
-            let ready_ids: Vec<String> = scheduler
-                .ready_stages()
-                .into_iter()
-                .map(|s| s.id.clone())
-                .collect();
-
-            for stage_id in ready_ids {
-                if *cancel_rx.borrow() {
+        'workflow: loop {
+            let stop_sig = *cancel_rx.borrow();
+            match stop_sig {
+                WorkflowStopSignal::PreserveDetach => {
+                    preserve_detach.store(true, Ordering::Release);
+                    join_set.abort_all();
+                    let gate_ids: Vec<String> =
+                        active_gate_attentions.drain().map(|(_, id)| id).collect();
+                    if !gate_ids.is_empty() {
+                        let mut waiters = self.gate_waiters.lock().await;
+                        for att_id in gate_ids {
+                            waiters.remove(&att_id);
+                        }
+                    }
+                    self.active_runs.lock().await.remove(&workflow_run_id);
+                    return;
+                }
+                WorkflowStopSignal::Cancel => {
                     self.abort_active_stages(
                         &mut join_set,
                         &mut running_stages,
@@ -674,6 +1067,42 @@ impl WorkflowCoordinator {
                     self.sync_skipped_and_cancelled_stages(&workflow_run_id, &scheduler, now)
                         .await;
                     break 'workflow;
+                }
+                WorkflowStopSignal::Running => {}
+            }
+
+            // 解禁された全ステージを並列起動
+            let ready_ids: Vec<String> = scheduler
+                .ready_stages()
+                .into_iter()
+                .map(|s| s.id.clone())
+                .collect();
+
+            for stage_id in ready_ids {
+                let stop_sig = *cancel_rx.borrow();
+                match stop_sig {
+                    WorkflowStopSignal::PreserveDetach => {
+                        preserve_detach.store(true, Ordering::Release);
+                        join_set.abort_all();
+                        self.active_runs.lock().await.remove(&workflow_run_id);
+                        return;
+                    }
+                    WorkflowStopSignal::Cancel => {
+                        self.abort_active_stages(
+                            &mut join_set,
+                            &mut running_stages,
+                            &mut active_gate_attentions,
+                            &stage_session_ids,
+                            "workflow cancelled",
+                        )
+                        .await;
+                        scheduler.cancel_all();
+                        let now = unix_time_ms();
+                        self.sync_skipped_and_cancelled_stages(&workflow_run_id, &scheduler, now)
+                            .await;
+                        break 'workflow;
+                    }
+                    WorkflowStopSignal::Running => {}
                 }
 
                 let Some(stage) = scheduler.plan().stage(&stage_id).cloned() else {
@@ -717,6 +1146,7 @@ impl WorkflowCoordinator {
                         let storage = self.storage.clone();
                         let orchestrator = self.orchestrator.clone();
                         let events = self.events.clone();
+                        let preserve_flag = Arc::clone(&preserve_detach);
                         let stage_id_owned = stage_id.clone();
                         join_set.spawn(async move {
                             let res = execute_agent_stage(
@@ -725,6 +1155,7 @@ impl WorkflowCoordinator {
                                 &events,
                                 &session_id,
                                 rendered_prompt,
+                                preserve_flag,
                             )
                             .await;
                             StageOutcome::AgentFinished {
@@ -895,12 +1326,27 @@ impl WorkflowCoordinator {
             tokio::select! {
                 biased;
                 _ = async {
-                    while !*cancel_rx.borrow() {
+                    while *cancel_rx.borrow() == WorkflowStopSignal::Running {
                         if cancel_rx.changed().await.is_err() {
                             break;
                         }
                     }
                 } => {
+                    let stop_sig = *cancel_rx.borrow();
+                    if stop_sig == WorkflowStopSignal::PreserveDetach {
+                        preserve_detach.store(true, Ordering::Release);
+                        join_set.abort_all();
+                        let gate_ids: Vec<String> =
+                            active_gate_attentions.drain().map(|(_, id)| id).collect();
+                        if !gate_ids.is_empty() {
+                            let mut waiters = self.gate_waiters.lock().await;
+                            for att_id in gate_ids {
+                                waiters.remove(&att_id);
+                            }
+                        }
+                        self.active_runs.lock().await.remove(&workflow_run_id);
+                        return;
+                    }
                     self.abort_active_stages(
                         &mut join_set,
                         &mut running_stages,
@@ -1041,7 +1487,8 @@ impl WorkflowCoordinator {
 
         // キャンセル信号が立っていた場合は終端の Completed 上書きを絶対に防止する
         let final_now = unix_time_ms();
-        if *cancel_rx.borrow() {
+        let final_stop_sig = *cancel_rx.borrow();
+        if final_stop_sig == WorkflowStopSignal::Cancel {
             scheduler.cancel_all();
             self.sync_skipped_and_cancelled_stages(&workflow_run_id, &scheduler, final_now)
                 .await;
@@ -1071,6 +1518,7 @@ impl WorkflowCoordinator {
             .await;
         self.emit_workflow_updated(&workflow_run_id).await;
         self.active_runs.lock().await.remove(&workflow_run_id);
+        self.run_handles.lock().await.remove(&workflow_run_id);
     }
 
     async fn sync_skipped_and_cancelled_stages(
@@ -1133,16 +1581,256 @@ struct StopSessionOnDrop {
     orchestrator: SessionOrchestrator,
     session_id: String,
     armed: bool,
+    preserve_detach: Arc<AtomicBool>,
 }
 
 impl Drop for StopSessionOnDrop {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed && !self.preserve_detach.load(Ordering::Acquire) {
             let orchestrator = self.orchestrator.clone();
             let session_id = self.session_id.clone();
             tokio::spawn(async move {
                 let _ = orchestrator.stop_session(&session_id).await;
             });
+        }
+    }
+}
+
+/// ハーネス定義または DB の `WorkflowRunDetail` から `DagPlan` を復元する。
+fn reconstruct_dag_plan(ws_root: &str, run: &WorkflowRunDetail) -> Result<DagPlan, String> {
+    if let Ok(loaded) = HarnessRepository::new(Some(PathBuf::from(ws_root))).get(&run.harness_name)
+        && let Some(wf) = loaded.config.workflow
+        && wf.id == run.workflow_id
+    {
+        let run_stage_ids: HashSet<&str> = run.stages.iter().map(|s| s.stage_id.as_str()).collect();
+        let cfg_stage_ids: HashSet<&str> = wf.stages.iter().map(|s| s.id.as_str()).collect();
+        if run_stage_ids == cfg_stage_ids
+            && let Ok(plan) = DagPlan::validate(&wf)
+        {
+            return Ok(plan);
+        }
+    }
+
+    let stages: Vec<WorkflowStageSpec> = run
+        .stages
+        .iter()
+        .map(|s| WorkflowStageSpec {
+            id: s.stage_id.clone(),
+            display_name: s.display_name.clone(),
+            kind: s.stage_kind,
+            driver_id: if s.stage_kind == WorkflowStageKind::Agent {
+                Some(s.driver_id.clone())
+            } else {
+                None
+            },
+            harness_name: s.harness_name.clone(),
+            role: s.role.clone(),
+            depends_on: s.depends_on.clone(),
+            worktree: StageWorktreePolicy::Shared,
+            lease: None,
+            prompt_template: None,
+            gate_prompt: None,
+        })
+        .collect();
+
+    let cfg = WorkflowAxisConfig {
+        id: run.workflow_id.clone(),
+        display_name: run.display_name.clone(),
+        fail_fast: true,
+        stages,
+    };
+    DagPlan::validate(&cfg).map_err(|err| format!("failed to reconstruct workflow DAG: {err}"))
+}
+
+/// 不在中のイベントリプレイにより既に `TurnFinished` が SQLite へ到達しているかを検査する。
+async fn check_stage_finished_in_storage(
+    storage: &SqliteStorage,
+    session_id: &str,
+) -> Option<Result<String, String>> {
+    let mut cursor: Option<u64> = None;
+    let mut output_by_turn: HashMap<String, String> = HashMap::new();
+    let mut last_error: Option<String> = None;
+    let mut latest_finished: Option<(String, TurnStopReason)> = None;
+
+    loop {
+        let Ok((events, has_more)) = storage.list_session_events(session_id, cursor, 500).await
+        else {
+            break;
+        };
+        if events.is_empty() {
+            break;
+        }
+        for item in events {
+            cursor = Some(item.seq_id);
+            match item.event {
+                NormalizedAgentEvent::TextDelta { turn_id, delta } => {
+                    output_by_turn.entry(turn_id).or_default().push_str(&delta);
+                }
+                NormalizedAgentEvent::SessionError { code, message } => {
+                    last_error = Some(format!("{code}: {message}"));
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason,
+                } => {
+                    latest_finished = Some((turn_id, stop_reason));
+                }
+                _ => {}
+            }
+        }
+        if !has_more {
+            break;
+        }
+    }
+
+    let (turn_id, stop_reason) = latest_finished?;
+    let output = output_by_turn.remove(&turn_id).unwrap_or_default();
+    Some(match stop_reason {
+        TurnStopReason::Completed => Ok(output),
+        TurnStopReason::Cancelled => Err("stage turn cancelled".to_owned()),
+        TurnStopReason::Error => {
+            Err(last_error.unwrap_or_else(|| "stage turn finished with error".to_owned()))
+        }
+    })
+}
+
+/// 再アタッチ済みの実行中 Agent ステージのイベントを継続観測し、ターン完了を待つ。
+async fn observe_reattached_agent_stage(
+    storage: &SqliteStorage,
+    orchestrator: &SessionOrchestrator,
+    events: &EventBus,
+    session_id: &str,
+    preserve_detach: Arc<AtomicBool>,
+) -> Result<String, String> {
+    let mut rx = events.subscribe();
+
+    let expected_turn_id = match storage.get_session_worker_cursor(session_id).await {
+        Ok(Some((_, _, Some(tid)))) => tid,
+        _ => {
+            // フォールバック: session_events から最新の UserMessage の turn_id を取得
+            let mut found = None;
+            let mut cursor = None;
+            while let Ok((evs, has_more)) =
+                storage.list_session_events(session_id, cursor, 500).await
+            {
+                if evs.is_empty() {
+                    break;
+                }
+                for item in evs {
+                    cursor = Some(item.seq_id);
+                    if let NormalizedAgentEvent::UserMessage { turn_id, .. } = item.event {
+                        found = Some(turn_id);
+                    }
+                }
+                if !has_more {
+                    break;
+                }
+            }
+            found.ok_or_else(|| "cannot resume agent stage: active turn_id not found".to_owned())?
+        }
+    };
+
+    let mut last_seq_id: u64 = 0;
+    let mut output = String::new();
+    let mut last_error: Option<String> = None;
+
+    // 購読開始前に既到着したイベント（再起動前の TextDelta や直前の TurnFinished）を漏れなく回収する。
+    if let Some(already_done) = recover_stage_events_from_storage(
+        storage,
+        session_id,
+        &expected_turn_id,
+        &mut last_seq_id,
+        &mut output,
+        &mut last_error,
+    )
+    .await
+    {
+        return already_done;
+    }
+
+    let mut stop_guard = StopSessionOnDrop {
+        orchestrator: orchestrator.clone(),
+        session_id: session_id.to_owned(),
+        armed: true,
+        preserve_detach,
+    };
+
+    let deadline = tokio::time::Instant::now() + AGENT_STAGE_TIMEOUT;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(env)) => {
+                if env.seq_id <= last_seq_id {
+                    continue;
+                }
+                last_seq_id = env.seq_id;
+                match env.event {
+                    DaemonEvent::AgentEvent {
+                        session_id: ev_sid,
+                        event,
+                    } if ev_sid == session_id => match event {
+                        NormalizedAgentEvent::TextDelta { turn_id, delta }
+                            if turn_id == expected_turn_id =>
+                        {
+                            output.push_str(&delta);
+                        }
+                        NormalizedAgentEvent::SessionError { code, message } => {
+                            last_error = Some(format!("{code}: {message}"));
+                        }
+                        NormalizedAgentEvent::TurnFinished {
+                            turn_id,
+                            stop_reason,
+                        } if turn_id == expected_turn_id => {
+                            stop_guard.armed = false;
+                            return match stop_reason {
+                                TurnStopReason::Completed => Ok(output),
+                                TurnStopReason::Cancelled => Err("stage turn cancelled".to_owned()),
+                                TurnStopReason::Error => Err(last_error.unwrap_or_else(|| {
+                                    "stage turn finished with error".to_owned()
+                                })),
+                            };
+                        }
+                        _ => {}
+                    },
+                    DaemonEvent::SessionUpdated { session }
+                        if session.session_id == session_id
+                            && matches!(
+                                session.status,
+                                SessionStatus::Error | SessionStatus::Stopped
+                            ) =>
+                    {
+                        stop_guard.armed = false;
+                        return Err(session.last_error.or(last_error).unwrap_or_else(|| {
+                            "stage session terminated unexpectedly".to_owned()
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                if let Some(recovered) = recover_stage_events_from_storage(
+                    storage,
+                    session_id,
+                    &expected_turn_id,
+                    &mut last_seq_id,
+                    &mut output,
+                    &mut last_error,
+                )
+                .await
+                {
+                    stop_guard.armed = false;
+                    return recovered;
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                stop_guard.armed = false;
+                let _ = orchestrator.stop_session(session_id).await;
+                return Err("daemon event bus closed".to_owned());
+            }
+            Err(_) => {
+                stop_guard.armed = false;
+                let _ = orchestrator.stop_session(session_id).await;
+                return Err("workflow stage execution timed out".to_owned());
+            }
         }
     }
 }
@@ -1219,6 +1907,7 @@ async fn execute_agent_stage(
     events: &EventBus,
     session_id: &str,
     prompt: String,
+    preserve_detach: Arc<AtomicBool>,
 ) -> Result<String, String> {
     let mut last_seq_id = events.current_seq_id();
     let mut rx = events.subscribe();
@@ -1232,6 +1921,7 @@ async fn execute_agent_stage(
         orchestrator: orchestrator.clone(),
         session_id: session_id.to_owned(),
         armed: true,
+        preserve_detach,
     };
 
     let deadline = tokio::time::Instant::now() + AGENT_STAGE_TIMEOUT;
@@ -1444,6 +2134,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
             &self.events,
             &child_session_id,
             request.prompt,
+            Arc::new(AtomicBool::new(false)),
         )
         .await
         .map_err(HarnessError::ToolExecutionFailed)?;

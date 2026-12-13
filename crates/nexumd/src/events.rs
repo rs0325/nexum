@@ -210,6 +210,153 @@ impl EventBus {
         Ok(envelope)
     }
 
+    /// デタッチワーカーからのエージェントイベントを `last_acked_worker_seq` と同一トランザクションで
+    /// 原子永続化し、新規イベント（非重複）であればブロードキャスト配信する。
+    ///
+    /// 既に永続化済みの重複リプレイだった場合は `Ok(None)` を返す。
+    pub async fn publish_worker_agent_event(
+        &self,
+        session_id: &str,
+        worker_id: &str,
+        worker_seq: u64,
+        created_at_ms: u64,
+        event: NormalizedAgentEvent,
+    ) -> Result<Option<WsServerEnvelope>, StorageError> {
+        let mut guard = self.publisher.lock().await;
+        let seq_id = guard.next_seq_id;
+        let timestamp_ms = if created_at_ms > 0 {
+            created_at_ms
+        } else {
+            unix_time_ms()
+        };
+        let persisted = PersistedSessionEvent {
+            seq_id,
+            session_id: session_id.to_owned(),
+            turn_id: event.turn_id().map(str::to_owned),
+            event: event.clone(),
+            created_at_ms: timestamp_ms,
+        };
+        let envelope = WsServerEnvelope {
+            seq_id,
+            timestamp_ms,
+            event: DaemonEvent::AgentEvent {
+                session_id: session_id.to_owned(),
+                event,
+            },
+        };
+
+        let inserted = self
+            .storage
+            .append_worker_session_event_with_replay(worker_id, worker_seq, &persisted, &envelope)
+            .await?;
+        if !inserted {
+            return Ok(None);
+        }
+
+        self.commit_and_broadcast(&mut guard, &envelope).await;
+        Ok(Some(envelope))
+    }
+
+    /// デタッチワーカーからのターン完了イベントを `last_acked_worker_seq` と原子永続化し、
+    /// `active_turn_id` クリア・セッション状態更新・`turn_in_progress` 解放・WS 配信を厳密順序実行する。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_worker_turn_and_publish(
+        &self,
+        session_id: &str,
+        worker_id: &str,
+        worker_seq: u64,
+        created_at_ms: u64,
+        turn_event: NormalizedAgentEvent,
+        status_update: Option<(SessionStatus, Option<&str>)>,
+        turn_in_progress: &AtomicBool,
+    ) -> Result<Option<WsServerEnvelope>, StorageError> {
+        let mut guard = self.publisher.lock().await;
+
+        let turn_seq_id = guard.next_seq_id;
+        let turn_ts = if created_at_ms > 0 {
+            created_at_ms
+        } else {
+            unix_time_ms()
+        };
+        let persisted = PersistedSessionEvent {
+            seq_id: turn_seq_id,
+            session_id: session_id.to_owned(),
+            turn_id: turn_event.turn_id().map(str::to_owned),
+            event: turn_event.clone(),
+            created_at_ms: turn_ts,
+        };
+        let turn_envelope = WsServerEnvelope {
+            seq_id: turn_seq_id,
+            timestamp_ms: turn_ts,
+            event: DaemonEvent::AgentEvent {
+                session_id: session_id.to_owned(),
+                event: turn_event,
+            },
+        };
+
+        let inserted = match self
+            .storage
+            .append_worker_session_event_with_replay(
+                worker_id,
+                worker_seq,
+                &persisted,
+                &turn_envelope,
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                turn_in_progress.store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
+
+        if !inserted {
+            turn_in_progress.store(false, Ordering::Release);
+            return Ok(None);
+        }
+
+        let _ = self
+            .storage
+            .set_session_active_turn(session_id, None, unix_time_ms())
+            .await;
+
+        let updated_summary = if let Some((next_status, next_error)) = status_update {
+            let _ = self
+                .storage
+                .update_session_status(session_id, next_status, next_error, unix_time_ms())
+                .await;
+            self.storage.get_session(session_id).await.ok().flatten()
+        } else {
+            None
+        };
+
+        turn_in_progress.store(false, Ordering::Release);
+        self.commit_and_broadcast(&mut guard, &turn_envelope).await;
+
+        if let Some(summary) = updated_summary {
+            let updated_seq_id = guard.next_seq_id;
+            let updated_envelope = WsServerEnvelope {
+                seq_id: updated_seq_id,
+                timestamp_ms: unix_time_ms(),
+                event: DaemonEvent::SessionUpdated {
+                    session: Box::new(summary),
+                },
+            };
+            if self
+                .storage
+                .append_ws_replay_envelope(Some(session_id), &updated_envelope)
+                .await
+                .is_ok()
+            {
+                self.commit_and_broadcast(&mut guard, &updated_envelope)
+                    .await;
+            }
+        }
+
+        Ok(Some(turn_envelope))
+    }
+
     /// ターン完了時の `TurnFinished` 永続化・セッション状態更新・実行中フラグ解放・WS 配信を
     /// 単一 `publisher` ロック内で厳密順序実行する。
     ///
