@@ -1,9 +1,28 @@
-import { useEffect, useLayoutEffect, useRef, type FormEvent, type KeyboardEvent } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
 import { sessionTone } from "../components/sessionTone";
 import { useAction } from "../components/useAction";
 import { totalUsage, useCore, useCoreState, type SessionNotice, type ToolCallView, type TurnView } from "../core-store";
+import {
+  AnnotatedMessageText,
+  useGlossaryAnchor,
+  useSessionGlossary,
+  type GlossaryAnnotation,
+} from "../glossary/AnnotatedMessageText";
+import { useGlossaryStore, type GlossaryModalTab } from "../glossary/glossaryStore";
+
+const GlossaryPopover = lazy(() => import("../glossary/GlossaryPopover"));
 
 function ToolCallCard({ call }: { call: ToolCallView }) {
   const { t } = useTranslation();
@@ -31,7 +50,8 @@ function ToolCallCard({ call }: { call: ToolCallView }) {
   );
 }
 
-function Turn({ turn }: { turn: TurnView }) {
+/** 完了済みターンは `TurnView` の参照が変わらないため、ストリーミング中も再描画・再注釈しない。 */
+const Turn = memo(function Turn({ turn, annotation }: { turn: TurnView; annotation: GlossaryAnnotation | null }) {
   const { t } = useTranslation();
   return (
     <article className="turn">
@@ -49,11 +69,7 @@ function Turn({ turn }: { turn: TurnView }) {
           </span>
           {turn.parts.map((part, index) => {
             if (part.kind === "text") {
-              return (
-                <div key={index} className="message-body">
-                  {part.text}
-                </div>
-              );
+              return <AnnotatedMessageText key={index} text={part.text} running={turn.running} annotation={annotation} />;
             }
             if (part.kind === "thought") {
               return (
@@ -90,7 +106,7 @@ function Turn({ turn }: { turn: TurnView }) {
       )}
     </article>
   );
-}
+});
 
 function Notice({ notice }: { notice: SessionNotice }) {
   const { t } = useTranslation();
@@ -127,6 +143,17 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
   const action = useAction();
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+  const glossary = useGlossaryStore();
+  const glossaryAnchor = useGlossaryAnchor();
+  const annotation = useSessionGlossary(session?.workspace_id, timeline);
+  const closeGlossary = glossaryAnchor.close;
+  const openGlossaryModal = useCallback(
+    (tab: GlossaryModalTab, term?: string) => {
+      closeGlossary();
+      glossary.openModal(tab, term);
+    },
+    [glossary, closeGlossary],
+  );
 
   const present = session !== undefined;
   useEffect(() => {
@@ -197,6 +224,7 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
         ref={scrollRef}
         className="timeline"
         aria-live="polite"
+        {...glossaryAnchor.handlers}
         onScroll={(e) => {
           const el = e.currentTarget;
           stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
@@ -217,13 +245,29 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
         ) : (
           timeline.items.map((item) =>
             item.type === "turn" ? (
-              <Turn key={item.turnId} turn={timeline.turns[item.turnId]} />
+              <Turn key={item.turnId} turn={timeline.turns[item.turnId]} annotation={annotation} />
             ) : (
               <Notice key={`notice:${item.seqId}`} notice={item.notice} />
             ),
           )
         )}
       </div>
+      {glossaryAnchor.active && annotation && (
+        <Suspense fallback={null}>
+          <GlossaryPopover
+            key={glossaryAnchor.active.key}
+            anchor={glossaryAnchor.active.element}
+            pinned={glossaryAnchor.active.pinned}
+            resolver={annotation.resolver}
+            workspaceId={session.workspace_id}
+            onPin={glossaryAnchor.pin}
+            onClose={closeGlossary}
+            onKeep={glossaryAnchor.keep}
+            onLeave={glossaryAnchor.scheduleClose}
+            onOpenModal={openGlossaryModal}
+          />
+        </Suspense>
+      )}
 
       <form className="composer" onSubmit={submit}>
         {action.error && (

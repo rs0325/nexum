@@ -23,6 +23,9 @@ export const LAZY_LIBRARIES = [
   { name: "update-modal", fileName: /UpdateModal/i, signature: "data-update-modal-root" },
   { name: "resource-monitor", fileName: /ResourceMonitorModal/i, signature: "data-resource-monitor-root" },
   { name: "remote-auth", fileName: /remote-auth/i, signature: "webauthn/register/start" },
+  { name: "glossary-modal", fileName: /GlossaryModal/i, signature: "data-glossary-modal-root" },
+  { name: "glossary-popover", fileName: /GlossaryPopover/i, signature: "data-glossary-popover-root" },
+  { name: "glossary-builtin", fileName: /builtin-dictionary/i, signature: "__NEXUM_BUILTIN_GLOSSARY_V1__" },
 ];
 
 const DEFAULT_DIST_DIR = fileURLToPath(new URL("../dist", import.meta.url));

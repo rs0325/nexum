@@ -2,7 +2,7 @@
 
 **English** | [日本語](README.md)
 
-`v1.1` | **MIT License** | Windows / macOS / Linux
+`v1.2` | **MIT License** | Windows / macOS / Linux
 
 Nexum is a lightweight, fast-starting multi-AI agent orchestration application.
 It consists of a single-binary Rust background daemon (**`nexumd`**), a thin **Tauri v2** desktop shell, and a **single React UI** shared between desktop and mobile PWA.
@@ -58,7 +58,7 @@ flowchart LR
 
 See [docs/architecture.md](docs/architecture.md) for full architectural details (in Japanese).
 
-## Key Features (v1.1)
+## Key Features (v1.2)
 
 1. **External Agent Integration, PTY & Git Worktrees**
    - Connects external agents (`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`) behind the unified `AgentDriver` contract ([presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)).
@@ -86,6 +86,12 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
    - Update endpoints and public keys are strictly isolated in Fork Boundary #1 (`branding/brand.toml`), paired with deterministic `latest.json` and `.sig` release artifacts.
 9. **Per-Agent Resource Monitor (Task Manager)**
    - Tracks real-time CPU/memory usage and descendant process trees per agent session, automatically masks secrets in command-line arguments, and supports safe process termination.
+10. **Zero-Downtime Updates with Detached Workers**
+    - Agent sessions and local terminals run in the detached `nexum-worker`, so active work keeps running while `nexumd` is switched during an update.
+    - The update dialog shows how many agents and terminals will keep running, and terminal screens are restored automatically after reconnecting.
+11. **Acronym & Term Assist (Zero-Token Resolution + Optional Dedicated Agent)**
+    - Acronyms in agent output are resolved at zero token cost from the built-in (Japanese/English) glossary, custom glossaries, and in-conversation definitions, with explanations on hover or tap.
+    - Unknown meanings are researched by an optional dedicated agent only on explicit click, sending a minimal excerpt and caching the result in the workspace glossary (only the selected auth layer is used; no automatic fallback to metered APIs).
 
 ## Two-Layer Authentication Policy
 
@@ -143,7 +149,7 @@ cargo build --release -p nexumd -p nexum-desktop
 
 Launching `nexum-desktop` automatically starts the sibling `nexumd` binary in the background using 2-stage tray residency. Closing the window enters Stage 1 (hidden for instant resume); after the idle timeout (or via tray menu), Stage 2 releases the WebView while keeping `nexumd` resident.
 
-Note: In `v1.1`, headless/CLI operation uses the `nexumd` binary directly (`cli_name = "nexum"` is declared in `branding/brand.toml`).
+Note: In `v1.2`, headless/CLI operation uses the `nexumd` binary directly (`cli_name = "nexum"` is declared in `branding/brand.toml`).
 
 ### Headless Daemon (`nexumd`)
 

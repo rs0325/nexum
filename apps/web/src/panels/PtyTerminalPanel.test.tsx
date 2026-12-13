@@ -2,14 +2,20 @@ import type { NexumBootstrapConfig } from "@nexum/rpc-types";
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
-import type { ConnectionSnapshot, DaemonConnection, RpcCaller } from "../daemon-client";
+import type { ConnectionSnapshot, ConnectionStatus, DaemonConnection, RpcCaller } from "../daemon-client";
+import type { PtySocketHandlers } from "../daemon-client/pty-socket";
 import "../i18n";
 import PtyTerminalPanel from "./PtyTerminalPanel";
 
 const mocks = vi.hoisted(() => ({
-  terminals: [] as { dispose: ReturnType<typeof vi.fn> }[],
+  terminals: [] as { dispose: ReturnType<typeof vi.fn>; reset: ReturnType<typeof vi.fn>; write: ReturnType<typeof vi.fn> }[],
   fit: vi.fn(),
-  sockets: [] as { config: unknown; close: ReturnType<typeof vi.fn>; sendResize: ReturnType<typeof vi.fn> }[],
+  sockets: [] as {
+    config: unknown;
+    handlers: PtySocketHandlers;
+    close: ReturnType<typeof vi.fn>;
+    sendResize: ReturnType<typeof vi.fn>;
+  }[],
 }));
 
 vi.mock("@xterm/xterm", () => ({
@@ -18,12 +24,13 @@ vi.mock("@xterm/xterm", () => ({
     rows = 24;
     options: Record<string, unknown> = {};
     dispose = vi.fn();
+    reset = vi.fn();
+    write = vi.fn();
     constructor() {
       mocks.terminals.push(this);
     }
     loadAddon() {}
     open() {}
-    write() {}
     onData() {}
     onResize() {}
   },
@@ -36,8 +43,8 @@ vi.mock("@xterm/addon-fit", () => ({
 }));
 
 vi.mock("../daemon-client/pty-socket", () => ({
-  connectPtySocket: (config: unknown) => {
-    const socket = { config, close: vi.fn(), sendResize: vi.fn(), sendInput: vi.fn() };
+  connectPtySocket: (config: unknown, _ptyId: string, handlers: PtySocketHandlers) => {
+    const socket = { config, handlers, close: vi.fn(), sendResize: vi.fn(), sendInput: vi.fn() };
     mocks.sockets.push(socket);
     return socket;
   },
@@ -48,7 +55,7 @@ const configB: NexumBootstrapConfig = { ...configA, auth_token: "b" };
 
 function fakeConnection(config: NexumBootstrapConfig) {
   const listeners = new Set<() => void>();
-  let snapshot = { config } as ConnectionSnapshot;
+  let snapshot = { config, status: "connected" } as ConnectionSnapshot;
   return {
     subscribe: (listener: () => void) => {
       listeners.add(listener);
@@ -57,6 +64,10 @@ function fakeConnection(config: NexumBootstrapConfig) {
     getSnapshot: () => snapshot,
     setConfig(next: NexumBootstrapConfig) {
       snapshot = { ...snapshot, config: next };
+      for (const listener of listeners) listener();
+    },
+    setStatus(status: ConnectionStatus) {
+      snapshot = { ...snapshot, status };
       for (const listener of listeners) listener();
     },
   };
@@ -128,5 +139,58 @@ describe("PtyTerminalPanel", () => {
     act(() => connection.setConfig(configB));
     expect(mocks.sockets[0].close).toHaveBeenCalled();
     expect(mocks.sockets[1].config).toBe(configB);
+  });
+
+  it("デーモン再接続で PTY WebSocket を張り直し、初回スナップショットの前に画面を初期化する", async () => {
+    const { connection } = await renderPanel();
+    const terminal = mocks.terminals[0];
+    act(() => mocks.sockets[0].handlers.onOutput(new Uint8Array([0x61])));
+    expect(terminal.reset).not.toHaveBeenCalled();
+
+    act(() => mocks.sockets[0].handlers.onClose?.());
+    act(() => connection.setStatus("reconnecting"));
+    expect(mocks.sockets).toHaveLength(1);
+    act(() => connection.setStatus("connected"));
+    expect(mocks.sockets).toHaveLength(2);
+    expect(mocks.sockets[0].close).toHaveBeenCalled();
+    expect(mocks.sockets[1].config).toBe(configA);
+    expect(mocks.sockets[1].sendResize).toHaveBeenCalledWith(80, 24);
+    expect(mocks.terminals).toHaveLength(1);
+
+    const snapshot = new Uint8Array([0x62]);
+    act(() => mocks.sockets[1].handlers.onOutput(snapshot));
+    expect(terminal.reset).toHaveBeenCalledTimes(1);
+    expect(terminal.reset.mock.invocationCallOrder[0]).toBeLessThan(terminal.write.mock.invocationCallOrder[1]);
+    expect(terminal.write).toHaveBeenLastCalledWith(snapshot);
+    act(() => mocks.sockets[1].handlers.onOutput(new Uint8Array([0x63])));
+    expect(terminal.reset).toHaveBeenCalledTimes(1);
+  });
+
+  it("旧ソケットの切断通知が再接続より後に届いても、旧ソケットを閉じて張り直し、遅れた通知を無視する", async () => {
+    const { view, connection } = await renderPanel();
+    const terminal = mocks.terminals[0];
+    act(() => connection.setStatus("reconnecting"));
+    act(() => connection.setStatus("connected"));
+    expect(mocks.sockets[0].close).toHaveBeenCalledTimes(1);
+    expect(mocks.sockets).toHaveLength(2);
+
+    act(() => mocks.sockets[0].handlers.onClose?.());
+    act(() => mocks.sockets[0].handlers.onOutput(new Uint8Array([0x61])));
+    expect(view.container.querySelector(".tone-badge")?.getAttribute("data-tone")).toBe("running");
+    expect(terminal.write).not.toHaveBeenCalled();
+
+    const snapshot = new Uint8Array([0x62]);
+    act(() => mocks.sockets[1].handlers.onOutput(snapshot));
+    expect(terminal.reset).toHaveBeenCalledTimes(1);
+    expect(terminal.write).toHaveBeenCalledWith(snapshot);
+  });
+
+  it("終了済みの PTY はデーモン再接続後も張り直さない", async () => {
+    const { connection } = await renderPanel();
+    act(() => mocks.sockets[0].handlers.onExit(0));
+    act(() => mocks.sockets[0].handlers.onClose?.());
+    act(() => connection.setStatus("connecting"));
+    act(() => connection.setStatus("connected"));
+    expect(mocks.sockets).toHaveLength(1);
   });
 });

@@ -824,7 +824,9 @@
       "installing": "インストールしています（OS の認証画面が表示された場合は承認してください）…",
       "restarting": "{{app}} を再起動しています…"
     },
-    "errorTitle": "アップデートに失敗しました"
+    "errorTitle": "アップデートに失敗しました",
+    "workerContinuityNotice": "稼働中のエージェント {{agents}} 件・ターミナル {{terminals}} 件は中断せずバックグラウンドで継続実行されます。",
+    "shuttingDownDaemonPreserving": "稼働中の作業を保護したまま {{daemon}} を切り替えています…"
   },
   "resourceMonitor": {
     "open": "リソースモニター",
@@ -878,5 +880,111 @@
     "cancel": "キャンセル",
     "terminatedNotice": "PID {{pid}} を終了しました ({{signal}})。",
     "alreadyExitedNotice": "PID {{pid}} はすでに終了していました。"
+  },
+  "glossary": {
+    "open": "略語辞書・用語アシスト",
+    "title": "略語・専門用語アシスト",
+    "loading": "辞書を読み込んでいます…",
+    "tabs": {
+      "settings": "アシスト・専用エージェント設定",
+      "custom": "カスタム辞書・キャッシュ",
+      "builtin": "内蔵辞書プレビュー"
+    },
+    "source": {
+      "workspace_custom": "ワークスペース辞書",
+      "conversation_extracted": "会話内定義 (0 token)",
+      "workspace_agent_cache": "AI調査キャッシュ (0 token)",
+      "global_custom": "グローバル辞書",
+      "builtin": "内蔵辞書",
+      "unregistered_candidate": "未登録の略語候補"
+    },
+    "category": {
+      "testing": "テスト・品質",
+      "cicd_git": "CI/CD・Git",
+      "web_network": "Web・通信",
+      "security": "セキュリティ・認証",
+      "db_storage": "DB・ストレージ",
+      "os_runtime": "OS・ランタイム",
+      "architecture": "設計・SRE",
+      "ai_agent": "AI・エージェント",
+      "custom": "カスタム"
+    },
+    "popover": {
+      "label": "用語「{{term}}」の解説",
+      "unregisteredSummary": "辞書に未登録の略語候補です。手動で意味を登録するか、設定済みの専用エージェントに最小コンテキストで調査させることができます。",
+      "otherSenses": "その他の意味候補",
+      "contextNote": "この文脈での意味",
+      "explainWithAgent": "専用エージェントで詳しく調べる",
+      "reExplainWithAgent": "専用エージェントで再調査",
+      "explaining": "専用エージェントで調査中…",
+      "configureAgent": "専用エージェントを設定…",
+      "saveToWorkspace": "ワークスペース辞書に保存",
+      "editEntry": "辞書に保存 / 編集",
+      "cachedNotice": "ワークスペース辞書へキャッシュ保存済み（次回から 0 トークン）",
+      "tokenUsage": "入力 {{input}} / 出力 {{output}} tok · {{ms}} ms",
+      "manageDictionary": "辞書管理を開く",
+      "close": "閉じる"
+    },
+    "settings": {
+      "displaySection": "0 トークン自動ハイライト設定",
+      "annotationsEnabled": "エージェント出力・会話内の略語ハイライトを有効にする",
+      "autoExtractConversation": "会話内の定義表現（例: 分岐網羅（C1））を 0 トークンで自動抽出する",
+      "highlightUnknownAcronyms": "辞書未登録の大文字略語候補（2〜6文字、例: F4, DRP）も検出する",
+      "agentSection": "専用調査エージェント設定（明示クリック時のみ起動）",
+      "agentEnabled": "「専用エージェントで詳しく調べる」ボタンを有効にする",
+      "authBoundaryHint": "選択したドライバー・認証層のみを忠実に使用します。定額 CLI ドライバー失敗時に従量課金 API へ自動フォールバックすることは一切ありません。",
+      "driver": "使用するドライバー",
+      "driverSelectPlaceholder": "ドライバーを選択してください",
+      "driverUnavailable": "利用不可",
+      "authLayerPlanCli": "定額 CLI",
+      "authLayerApiKey": "APIキー / IAM (内蔵ハーネス)",
+      "authLayerMock": "テストモック",
+      "modelOverride": "モデル指定（任意・高速軽量モデル推奨）",
+      "modelOverridePlaceholder": "例: <provider_id>::<model_id>",
+      "harnessName": "内蔵ハーネス設定名",
+      "autoCache": "調査結果をワークスペース辞書へ自動キャッシュ保存する（2回目以降 0 トークン）",
+      "maxContextChars": "送信する前後抜粋の最大文字数（80〜400文字）",
+      "timeoutSecs": "調査タイムアウト（5〜60秒）",
+      "save": "設定を保存",
+      "saved": "設定を保存しました。"
+    },
+    "custom": {
+      "scopeLabel": "辞書の対象",
+      "scopeWorkspace": "ワークスペース辞書 ({{name}})",
+      "scopeGlobal": "グローバル辞書",
+      "noWorkspace": "ワークスペース未選択のためグローバル辞書のみ表示しています。",
+      "searchPlaceholder": "用語・展開形・解説で検索",
+      "sourceFilter": "出典フィルタ",
+      "filterAll": "すべて",
+      "filterManual": "手動登録",
+      "filterAgentCache": "AIキャッシュ",
+      "filterImported": "インポート",
+      "addEntry": "用語を追加",
+      "edit": "編集",
+      "delete": "削除",
+      "cancel": "キャンセル",
+      "term": "略語・用語",
+      "aliases": "別表記（カンマ区切り・任意）",
+      "expansion": "展開形・正式名称（任意）",
+      "summary": "簡潔な解説",
+      "contextNote": "プロジェクト固有の文脈メモ（任意）",
+      "categoryLabel": "カテゴリ",
+      "saveEntry": "辞書に保存",
+      "promoteToManual": "手動定義として確定",
+      "deleteConfirm": "用語「{{term}}」を辞書から削除しますか？",
+      "empty": "登録されている用語はまだありません。",
+      "exportJson": "JSON エクスポート",
+      "importJson": "JSON インポート",
+      "importedCount": "{{count}} 件の用語をインポートしました。",
+      "importInvalid": "JSON 形式が不正か、上限（1 MiB / 2,000 件・各項目の文字数や件数）を超えています。",
+      "importPartialFailed": "{{total}} 件中 {{count}} 件を取り込んだ後、「{{term}}」の保存に失敗したため中断しました。"
+    },
+    "builtin": {
+      "searchPlaceholder": "内蔵辞書（約 {{count}} 語）を検索",
+      "allCategories": "全カテゴリ",
+      "customizeInWorkspace": "ワークスペース辞書へコピーして編集",
+      "empty": "該当する用語はありません。"
+    },
+    "mobileMenu": "略語辞書・アシスト"
   }
 }

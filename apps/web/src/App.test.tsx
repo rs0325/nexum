@@ -73,6 +73,13 @@ vi.mock("./components/ResourceMonitorModal", () => ({
     </button>
   ),
 }));
+vi.mock("./glossary/GlossaryModal", () => ({
+  default: ({ request, onClose }: { request: { tab: string; term?: string }; onClose: () => void }) => (
+    <button type="button" data-testid="glossary-modal" data-tab={request.tab} onClick={onClose}>
+      glossary-close
+    </button>
+  ),
+}));
 vi.mock("./views/HarnessStudioView", () => ({
   default: ({ workspaceId }: { workspaceId: string }) => (
     <div data-testid="studio">
@@ -489,6 +496,25 @@ describe("App", () => {
     act(() => FakeWebSocket.latest.serverClose(4401));
     await screen.findByTestId("remote-auth-gate", {}, { timeout: 3000 });
     expect(screen.queryByTestId("resource-monitor")).toBeNull();
+    connection.stop();
+  });
+
+  it("トップバーとモバイルナビから略語辞書モーダルを遅延表示し、遠隔認証画面へ移ると閉じる", async () => {
+    const connection = await renderHydrated("");
+    fireEvent.click(screen.getByRole("button", { name: "略語辞書・用語アシスト" }));
+    const modal = await screen.findByTestId("glossary-modal", {}, { timeout: 3000 });
+    expect(modal.getAttribute("data-tab")).toBe("settings");
+    fireEvent.click(modal);
+    expect(screen.queryByTestId("glossary-modal")).toBeNull();
+
+    const nav = within(screen.getByRole("navigation", { name: "モバイルナビゲーション" }));
+    fireEvent.click(nav.getByRole("button", { name: "その他" }));
+    fireEvent.click(nav.getByRole("button", { name: "略語辞書・アシスト" }));
+    await screen.findByTestId("glossary-modal", {}, { timeout: 3000 });
+
+    act(() => FakeWebSocket.latest.serverClose(4401));
+    await screen.findByTestId("remote-auth-gate", {}, { timeout: 3000 });
+    expect(screen.queryByTestId("glossary-modal")).toBeNull();
     connection.stop();
   });
 
