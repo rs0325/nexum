@@ -6,7 +6,7 @@ import { Icon } from "./icons";
 
 /**
  * 768px 未満で表示する下部ナビゲーション。Triage Inbox（未解決件数バッジ付き）・会話ストリーム（Dock）・
- * ワークスペース切替ドロワー・遠隔設定とセッション移植のメニューを切り替える。表示幅の判定は CSS が行う。
+ * ワークスペース切替ドロワー・遠隔設定・セッション移植・リソースモニターのメニューを切り替える。表示幅の判定は CSS が行う。
  */
 export function MobileNav({
   drawerOpen,
@@ -37,6 +37,10 @@ export function MobileNav({
           <button type="button" onClick={() => choose("import")}>
             <Icon name="import" />
             {t("sessionImport.open")}
+          </button>
+          <button type="button" onClick={() => choose("resources")}>
+            <Icon name="activity" />
+            {t("resourceMonitor.open")}
           </button>
         </div>
       )}

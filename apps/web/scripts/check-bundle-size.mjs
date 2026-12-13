@@ -20,6 +20,8 @@ export const LAZY_LIBRARIES = [
   { name: "remote-settings", fileName: /RemoteSettingsModal/i, signature: "data-remote-settings-root" },
   { name: "session-import", fileName: /SessionImportModal/i, signature: "data-session-import-root" },
   { name: "about-notices", fileName: /AboutNoticesModal/i, signature: "data-about-notices-root" },
+  { name: "update-modal", fileName: /UpdateModal/i, signature: "data-update-modal-root" },
+  { name: "resource-monitor", fileName: /ResourceMonitorModal/i, signature: "data-resource-monitor-root" },
   { name: "remote-auth", fileName: /remote-auth/i, signature: "webauthn/register/start" },
 ];
 

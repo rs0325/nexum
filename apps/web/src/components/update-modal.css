@@ -1,0 +1,106 @@
+/* デスクトップ版アップデート（遅延ロード） */
+
+.update-modal p {
+  margin: 0;
+}
+
+.update-versions {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.update-notes {
+  max-height: min(40vh, 320px);
+  margin: 0;
+  padding: var(--nx-space-2) var(--nx-space-3);
+  overflow: auto;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-bg);
+  font-family: var(--nx-font-sans);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.update-phase {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+}
+
+.update-spinner {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border: 2px solid color-mix(in srgb, var(--nx-accent) 30%, transparent);
+  border-top-color: var(--nx-accent);
+  border-radius: var(--nx-radius-full);
+  animation: update-spin 0.9s linear infinite;
+}
+
+@keyframes update-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-1);
+}
+
+.update-progress progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--nx-accent);
+}
+
+.update-portable,
+.update-current,
+.update-error {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+}
+
+.update-portable a.button {
+  align-self: flex-start;
+  text-decoration: none;
+}
+
+.update-error {
+  padding: var(--nx-space-2) var(--nx-space-3);
+  border-left: 3px solid var(--nx-status-error);
+  color: var(--nx-status-error);
+  overflow-wrap: anywhere;
+}
+
+.update-error .button {
+  color: var(--nx-text);
+}
+
+/* デーモン停止・インストール・再起動の間は閉じるボタンを無効表示にする。 */
+.rpwa-modal:has([data-update-modal-root][data-locked="true"]) .rpwa-modal-header .icon-button {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-spinner {
+    animation: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .update-portable a.button {
+    align-self: stretch;
+    min-height: 44px;
+  }
+
+  .update-notes {
+    max-height: 50vh;
+  }
+}
