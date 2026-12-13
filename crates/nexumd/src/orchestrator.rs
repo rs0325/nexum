@@ -56,6 +56,7 @@ struct ActiveSessionEntry {
     worktree_path: Option<String>,
     live: Mutex<Option<Arc<dyn LiveSession>>>,
     turn_in_progress: Arc<AtomicBool>,
+    turn_gate: Arc<Mutex<()>>,
     stopping: Arc<AtomicBool>,
     consumer_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -238,11 +239,17 @@ impl SessionOrchestrator {
 
         let entry = self.ensure_live_session_locked(&session).await?;
 
-        if entry
-            .turn_in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        // TurnFinished 永続化〜状態更新〜turn_in_progress 解放までの遷移と完全に線形化し、
+        // SQLite 経由で TurnFinished / Idle を観測した直後の次ターン送信が Conflict になる競合を防ぐ。
+        // turn_gate は compare_exchange 直後に即座に解放し、events.publisher 等とロック順序が交差しないようにする。
+        let turn_acquired = {
+            let _turn_gate = entry.turn_gate.lock().await;
+            entry
+                .turn_in_progress
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        if !turn_acquired {
             return Err(OrchestratorError::new(
                 ErrorCode::Conflict,
                 format!("a turn is already running for session {session_id}"),
@@ -837,6 +844,7 @@ impl SessionOrchestrator {
         };
 
         let turn_in_progress = Arc::new(AtomicBool::new(false));
+        let turn_gate = Arc::new(Mutex::new(()));
         let stopping = Arc::new(AtomicBool::new(false));
         let entry = Arc::new(ActiveSessionEntry {
             workspace_id: session.workspace_id.clone(),
@@ -844,6 +852,7 @@ impl SessionOrchestrator {
             worktree_path: session.worktree_path.clone(),
             live: Mutex::new(None),
             turn_in_progress: Arc::clone(&turn_in_progress),
+            turn_gate: Arc::clone(&turn_gate),
             stopping: Arc::clone(&stopping),
             consumer_handle: Mutex::new(None),
         });
@@ -855,6 +864,7 @@ impl SessionOrchestrator {
             event_rx,
             Arc::downgrade(&entry),
             turn_in_progress,
+            turn_gate,
             stopping,
         );
         *entry.consumer_handle.lock().await = Some(consumer_handle);
@@ -890,6 +900,7 @@ impl SessionOrchestrator {
         Ok(entry)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_event_consumer(
         &self,
         workspace_id: String,
@@ -897,6 +908,7 @@ impl SessionOrchestrator {
         mut event_rx: mpsc::Receiver<NormalizedAgentEvent>,
         entry_weak: Weak<ActiveSessionEntry>,
         turn_in_progress: Arc<AtomicBool>,
+        turn_gate: Arc<Mutex<()>>,
         stopping: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         let storage = self.storage.clone();
@@ -1118,19 +1130,23 @@ impl SessionOrchestrator {
                             None
                         };
 
-                        // TurnFinished 永続化 → SessionStatus 更新 → turn_in_progress 解放 → WS 配信の
-                        // 厳密順序を単一ロック内で保証し、Idle 観測直後の session.events 欠損および
-                        // 完了イベント観測直後の次ターン Conflict 競合を構造的に防止する。
-                        let _ = events
-                            .finalize_turn_and_publish(
-                                &session_id,
-                                event,
-                                status_update
-                                    .as_ref()
-                                    .map(|(status, err)| (*status, err.as_deref())),
-                                &turn_in_progress,
-                            )
-                            .await;
+                        // per-session turn_gate → events.publisher の一方向ロック順序で
+                        // TurnFinished 永続化 → SessionStatus 更新 → turn_in_progress 解放 → WS 配信を
+                        // 厳密に直列化し、SQLite ポーリングや WS 経由で完了を観測した直後の
+                        // 次ターン送信との Conflict 競合および状態上書きを構造的に防止する。
+                        {
+                            let _turn_gate = turn_gate.lock().await;
+                            let _ = events
+                                .finalize_turn_and_publish(
+                                    &session_id,
+                                    event,
+                                    status_update
+                                        .as_ref()
+                                        .map(|(status, err)| (*status, err.as_deref())),
+                                    &turn_in_progress,
+                                )
+                                .await;
+                        }
                     }
                     _ => {
                         let _ = events.publish_agent_event(&session_id, event).await;
@@ -1171,43 +1187,46 @@ impl SessionOrchestrator {
                     }
                 }
 
-                if turn_in_progress.swap(false, Ordering::AcqRel) {
-                    let msg_seq = events.current_seq_id().max(1);
-                    for (turn_id, content) in assistant_buffers.drain() {
-                        if !content.is_empty() {
-                            let _ = storage
-                                .insert_session_message(
-                                    &session_id,
-                                    &turn_id,
-                                    "assistant",
-                                    &content,
-                                    msg_seq,
-                                    unix_time_ms(),
+                {
+                    let _turn_gate = turn_gate.lock().await;
+                    if turn_in_progress.swap(false, Ordering::AcqRel) {
+                        let msg_seq = events.current_seq_id().max(1);
+                        for (turn_id, content) in assistant_buffers.drain() {
+                            if !content.is_empty() {
+                                let _ = storage
+                                    .insert_session_message(
+                                        &session_id,
+                                        &turn_id,
+                                        "assistant",
+                                        &content,
+                                        msg_seq,
+                                        unix_time_ms(),
+                                    )
+                                    .await;
+                            }
+                        }
+
+                        let error_msg = last_error_msg
+                            .take()
+                            .unwrap_or_else(|| UNEXPECTED_TERMINATION_ERROR.to_owned());
+                        let _ = storage
+                            .update_session_status(
+                                &session_id,
+                                SessionStatus::Error,
+                                Some(&error_msg),
+                                unix_time_ms(),
+                            )
+                            .await;
+                        if let Ok(Some(summary)) = storage.get_session(&session_id).await {
+                            let _ = events
+                                .publish_daemon_event(
+                                    Some(&session_id),
+                                    DaemonEvent::SessionUpdated {
+                                        session: Box::new(summary),
+                                    },
                                 )
                                 .await;
                         }
-                    }
-
-                    let error_msg = last_error_msg
-                        .take()
-                        .unwrap_or_else(|| UNEXPECTED_TERMINATION_ERROR.to_owned());
-                    let _ = storage
-                        .update_session_status(
-                            &session_id,
-                            SessionStatus::Error,
-                            Some(&error_msg),
-                            unix_time_ms(),
-                        )
-                        .await;
-                    if let Ok(Some(summary)) = storage.get_session(&session_id).await {
-                        let _ = events
-                            .publish_daemon_event(
-                                Some(&session_id),
-                                DaemonEvent::SessionUpdated {
-                                    session: Box::new(summary),
-                                },
-                            )
-                            .await;
                     }
                 }
             } else {
