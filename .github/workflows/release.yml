@@ -69,7 +69,7 @@ jobs:
         run: node apps/web/scripts/check-bundle-size.mjs
 
       - name: Test release packager
-        run: node --test scripts/package-release.test.mjs
+        run: node --test scripts/resolve-tauri-brand-config.test.mjs scripts/package-release.test.mjs
 
   build-release:
     name: Build (${{ matrix.slug }})
@@ -168,13 +168,19 @@ jobs:
           fi
 
       - name: Generate Tauri brand override config
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: >-
           node scripts/resolve-tauri-brand-config.mjs
           --external-bin binaries/nexumd
+          --updater=auto
           --out target/tauri-brand-override.json
 
       - name: Build Tauri bundle
         working-directory: crates/nexum-desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: >-
           npx --yes @tauri-apps/cli@2.13.1 build
           --target ${{ matrix.target }}
@@ -231,13 +237,21 @@ jobs:
           done
 
       - name: Package and audit release archives
-        run: >-
-          node scripts/package-release.mjs
-          --target ${{ matrix.target }}
-          --out-dir dist-release
-          --bin-dir target/${{ matrix.target }}/release
-          --bundle-dir target/${{ matrix.target }}/release/bundle
-          --require-installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          UPDATER_ENABLED="$(node -e 'const c = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(c.bundle?.createUpdaterArtifacts === true ? "true" : "false");' target/tauri-brand-override.json)"
+          if [ "${UPDATER_ENABLED}" = "true" ]; then
+            EXTRA_ARGS+=(--require-updater-sigs)
+          fi
+          node scripts/package-release.mjs \
+            --target "${{ matrix.target }}" \
+            --out-dir dist-release \
+            --bin-dir "target/${{ matrix.target }}/release" \
+            --bundle-dir "target/${{ matrix.target }}/release/bundle" \
+            --require-installer \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
       - name: Upload target artifacts
         uses: actions/upload-artifact@v4
@@ -267,12 +281,24 @@ jobs:
           path: dist-release
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt and bundle THIRD_PARTY_NOTICES.html
-        run: >-
-          node scripts/package-release.mjs
-          --checksums-only
-          --dir dist-release
-          --notices-src THIRD_PARTY_NOTICES.html
+      - name: Generate latest.json, SHA256SUMS.txt and bundle THIRD_PARTY_NOTICES.html
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          EXTRA_ARGS=()
+          UPDATER_ENABLED="$(node scripts/resolve-tauri-brand-config.mjs --updater=auto | node -e 'const c = JSON.parse(require("node:fs").readFileSync(0, "utf8")); process.stdout.write(c.bundle?.createUpdaterArtifacts === true ? "true" : "false");')"
+          if [ "${UPDATER_ENABLED}" = "true" ]; then
+            EXTRA_ARGS+=(--require-latest-json)
+          fi
+          node scripts/package-release.mjs \
+            --checksums-only \
+            --dir dist-release \
+            --notices-src THIRD_PARTY_NOTICES.html \
+            --pub-date "${PUB_DATE}" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
       - name: Verify SHA256SUMS.txt
         working-directory: dist-release

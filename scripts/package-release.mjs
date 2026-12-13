@@ -20,7 +20,10 @@ import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
 const SIMVER_RE = /^\d+\.\d+$/;
+const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const REQUIRED_ARCHIVE_NOTICES = ["LICENSE", "THIRD_PARTY_NOTICES.html"];
+const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export const RELEASE_TARGETS = Object.freeze({
   "x86_64-unknown-linux-gnu": Object.freeze({
@@ -28,26 +31,129 @@ export const RELEASE_TARGETS = Object.freeze({
     slug: "linux-x64",
     archive: "tar.gz",
     exeExt: "",
+    updaterExt: ".deb",
+    updaterPlatforms: Object.freeze(["linux-x86_64", "linux-x86_64-deb"]),
   }),
   "x86_64-pc-windows-msvc": Object.freeze({
     triple: "x86_64-pc-windows-msvc",
     slug: "windows-x64",
     archive: "zip",
     exeExt: ".exe",
+    updaterExt: "-setup.exe",
+    updaterPlatforms: Object.freeze(["windows-x86_64", "windows-x86_64-nsis"]),
   }),
   "aarch64-apple-darwin": Object.freeze({
     triple: "aarch64-apple-darwin",
     slug: "macos-arm64",
     archive: "tar.gz",
     exeExt: "",
+    updaterExt: ".app.tar.gz",
+    updaterPlatforms: Object.freeze(["darwin-aarch64", "darwin-aarch64-app"]),
   }),
   "x86_64-apple-darwin": Object.freeze({
     triple: "x86_64-apple-darwin",
     slug: "macos-x64",
     archive: "tar.gz",
     exeExt: "",
+    updaterExt: ".app.tar.gz",
+    updaterPlatforms: Object.freeze(["darwin-x86_64", "darwin-x86_64-app"]),
   }),
 });
+
+function stripTomlComment(line) {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inDouble = false;
+      }
+    } else if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+    } else if (ch === "\"") {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseTomlStringValue(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("\"") && trimmed.endsWith("\"") && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return typeof parsed === "string" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    const inner = trimmed.slice(1, -1);
+    if (inner.includes("'")) {
+      return null;
+    }
+    return inner;
+  }
+  return null;
+}
+
+function parseFlatTomlStrings(content) {
+  const result = new Map();
+  let inSection = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (!line) continue;
+    if (/^\[/.test(line)) {
+      inSection = true;
+      continue;
+    }
+    if (inSection) continue;
+    const eqIndex = line.indexOf("=");
+    if (eqIndex <= 0) continue;
+    const key = line.slice(0, eqIndex).trim();
+    const rawVal = line.slice(eqIndex + 1).trim();
+    const parsed = parseTomlStringValue(rawVal);
+    if (parsed !== null) {
+      result.set(key, parsed);
+    }
+  }
+  return result;
+}
+
+export function readBrandConfig(repoRoot, { required = false } = {}) {
+  const brandPath = path.join(repoRoot, "branding", "brand.toml");
+  if (!existsSync(brandPath)) {
+    if (required) {
+      throw new Error(`branding/brand.toml が見つかりません: ${brandPath}`);
+    }
+    return {
+      appName: "Nexum",
+      cliName: "nexum",
+      repoUrl: "",
+    };
+  }
+  const fields = parseFlatTomlStrings(readFileSync(brandPath, "utf8"));
+  const appName = (fields.get("app_name") ?? "").trim() || "Nexum";
+  const cliName = (fields.get("cli_name") ?? "").trim() || "nexum";
+  const repoUrl = (fields.get("repo_url") ?? "").trim();
+  return { appName, cliName, repoUrl };
+}
+
+function updaterBundleName(cliName, version, targetInfo) {
+  return `${cliName}-desktop-v${version}-${targetInfo.slug}${targetInfo.updaterExt}`;
+}
 
 function asciiCompare(a, b) {
   if (a < b) return -1;
@@ -83,16 +189,20 @@ function requireFlagValue(argv, index, flag) {
   return value;
 }
 
-export function parseArgs(argv, defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")) {
+export function parseArgs(argv, defaultRoot = DEFAULT_REPO_ROOT) {
   let mode = "package";
   let target = null;
   let outDir = null;
   let binDir = null;
   let bundleDir = null;
   let requireInstaller = false;
+  let requireUpdaterSigs = false;
   let root = defaultRoot;
   let dir = null;
   let noticesSrc = null;
+  let pubDate = null;
+  let notes = null;
+  let requireLatestJson = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -131,6 +241,8 @@ export function parseArgs(argv, defaultRoot = path.resolve(path.dirname(fileURLT
       bundleDir = path.resolve(val);
     } else if (arg === "--require-installer") {
       requireInstaller = true;
+    } else if (arg === "--require-updater-sigs") {
+      requireUpdaterSigs = true;
     } else if (arg === "--root") {
       root = path.resolve(requireFlagValue(argv, i + 1, "--root"));
       i += 1;
@@ -152,6 +264,26 @@ export function parseArgs(argv, defaultRoot = path.resolve(path.dirname(fileURLT
       const val = arg.slice("--notices-src=".length);
       if (!val) throw new Error("--notices-src オプションには値を指定してください。");
       noticesSrc = path.resolve(val);
+    } else if (arg === "--pub-date") {
+      pubDate = requireFlagValue(argv, i + 1, "--pub-date");
+      i += 1;
+    } else if (arg.startsWith("--pub-date=")) {
+      const val = arg.slice("--pub-date=".length);
+      if (!val) throw new Error("--pub-date オプションには値を指定してください。");
+      pubDate = val;
+    } else if (arg === "--notes") {
+      const val = argv[i + 1];
+      if (val === undefined || val === "") {
+        throw new Error("--notes オプションには値を指定してください。");
+      }
+      notes = val;
+      i += 1;
+    } else if (arg.startsWith("--notes=")) {
+      const val = arg.slice("--notes=".length);
+      if (!val) throw new Error("--notes オプションには値を指定してください。");
+      notes = val;
+    } else if (arg === "--require-latest-json") {
+      requireLatestJson = true;
     } else {
       throw new Error(`不明な引数です: ${arg}`);
     }
@@ -165,12 +297,12 @@ export function parseArgs(argv, defaultRoot = path.resolve(path.dirname(fileURLT
     if (!dir) {
       throw new Error("--checksums-only モードでは --dir <distDir> の指定が必須です。");
     }
-    if (target || outDir || binDir || bundleDir || requireInstaller) {
+    if (target || outDir || binDir || bundleDir || requireInstaller || requireUpdaterSigs) {
       throw new Error(
-        "--checksums-only モードでは --target / --out-dir / --bin-dir / --bundle-dir / --require-installer は併用できません。",
+        "--checksums-only モードでは --target / --out-dir / --bin-dir / --bundle-dir / --require-installer / --require-updater-sigs は併用できません。",
       );
     }
-    return { help: false, mode, dir, noticesSrc };
+    return { help: false, mode, dir, noticesSrc, root, pubDate, notes, requireLatestJson };
   }
 
   if (!target) {
@@ -183,8 +315,10 @@ export function parseArgs(argv, defaultRoot = path.resolve(path.dirname(fileURLT
   if (!binDir) {
     throw new Error("--bin-dir <dir> の指定が必須です。");
   }
-  if (dir || noticesSrc) {
-    throw new Error("パッケージ生成モードでは --dir / --notices-src は使用できません。");
+  if (dir || noticesSrc || pubDate || notes || requireLatestJson) {
+    throw new Error(
+      "パッケージ生成モードでは --dir / --notices-src / --pub-date / --notes / --require-latest-json は使用できません。",
+    );
   }
 
   return {
@@ -195,6 +329,7 @@ export function parseArgs(argv, defaultRoot = path.resolve(path.dirname(fileURLT
     binDir,
     bundleDir,
     requireInstaller,
+    requireUpdaterSigs,
     root,
   };
 }
@@ -477,27 +612,64 @@ function walkFiles(dir) {
   return results;
 }
 
-function classifyBundleFile(absPath, version, slug) {
+export function classifyBundleFile(absPath, version, slug, cliName = "nexum") {
   const lower = path.basename(absPath).toLowerCase();
   const normalized = absPath.replace(/\\/g, "/").toLowerCase();
+  const prefix = `${cliName}-desktop-v${version}-${slug}`;
+
+  if (lower.endsWith(".app.tar.gz.sig")) {
+    return {
+      file: `${prefix}.app.tar.gz.sig`,
+      kind: "updater-sig",
+      pairedBundle: `${prefix}.app.tar.gz`,
+    };
+  }
+  if (lower.endsWith(".deb.sig")) {
+    return {
+      file: `${prefix}.deb.sig`,
+      kind: "updater-sig",
+      pairedBundle: `${prefix}.deb`,
+    };
+  }
+  if (lower.endsWith(".appimage.sig")) {
+    return {
+      file: `${prefix}.AppImage.sig`,
+      kind: "updater-sig",
+      pairedBundle: `${prefix}.AppImage`,
+    };
+  }
+  if (lower.endsWith(".msi.sig")) {
+    return {
+      file: `${prefix}.msi.sig`,
+      kind: "updater-sig",
+      pairedBundle: `${prefix}.msi`,
+    };
+  }
+  if (lower.endsWith(".exe.sig") && (normalized.includes("/nsis/") || lower.includes("setup"))) {
+    return {
+      file: `${prefix}-setup.exe.sig`,
+      kind: "updater-sig",
+      pairedBundle: `${prefix}-setup.exe`,
+    };
+  }
 
   if (lower.endsWith(".app.tar.gz")) {
-    return `nexum-desktop-v${version}-${slug}.app.tar.gz`;
+    return { file: `${prefix}.app.tar.gz`, kind: "installer" };
   }
   if (lower.endsWith(".dmg")) {
-    return `nexum-desktop-v${version}-${slug}.dmg`;
+    return { file: `${prefix}.dmg`, kind: "installer" };
   }
   if (lower.endsWith(".deb")) {
-    return `nexum-desktop-v${version}-${slug}.deb`;
+    return { file: `${prefix}.deb`, kind: "installer" };
   }
   if (lower.endsWith(".appimage")) {
-    return `nexum-desktop-v${version}-${slug}.AppImage`;
+    return { file: `${prefix}.AppImage`, kind: "installer" };
   }
   if (lower.endsWith(".msi")) {
-    return `nexum-desktop-v${version}-${slug}.msi`;
+    return { file: `${prefix}.msi`, kind: "installer" };
   }
   if (lower.endsWith(".exe") && (normalized.includes("/nsis/") || lower.includes("setup"))) {
-    return `nexum-desktop-v${version}-${slug}-setup.exe`;
+    return { file: `${prefix}-setup.exe`, kind: "installer" };
   }
   return null;
 }
@@ -511,10 +683,12 @@ export function packageReleaseTarget({
   binDir,
   bundleDir = null,
   requireInstaller = false,
+  requireUpdaterSigs = false,
   root,
 }) {
   const targetInfo = resolveTarget(target);
   const version = readSimver(root);
+  const brand = readBrandConfig(root);
   mkdirSync(outDir, { recursive: true });
 
   const created = [];
@@ -532,7 +706,7 @@ export function packageReleaseTarget({
   const readmeEnPath = path.join(root, "README.en.md");
 
   // 1. スタンドアロン デーモン（+ 存在すれば CLI）アーカイブ
-  const standaloneStem = `nexum-v${version}-${targetInfo.slug}`;
+  const standaloneStem = `${brand.cliName}-v${version}-${targetInfo.slug}`;
   const standaloneArchive = path.join(outDir, `${standaloneStem}.${targetInfo.archive}`);
   const standaloneFiles = [
     { src: nexumdPath, destName: nexumdName, label: nexumdName },
@@ -565,8 +739,8 @@ export function packageReleaseTarget({
   if (existsSync(desktopPath)) {
     const portableStem =
       targetInfo.slug === "linux-x64"
-        ? `nexum-desktop-v${version}-linux-x64`
-        : `nexum-desktop-v${version}-${targetInfo.slug}-portable`;
+        ? `${brand.cliName}-desktop-v${version}-linux-x64`
+        : `${brand.cliName}-desktop-v${version}-${targetInfo.slug}-portable`;
     const portableArchive = path.join(outDir, `${portableStem}.${targetInfo.archive}`);
     const portableFiles = [
       { src: desktopPath, destName: desktopName, label: desktopName },
@@ -595,29 +769,69 @@ export function packageReleaseTarget({
     });
   }
 
-  // 3. Tauri インストーラ / バンドル収集（--bundle-dir 指定時）
+  // 3. Tauri インストーラ / バンドル・アップデータ署名 (.sig) 収集（--bundle-dir 指定時）
   let installerCount = 0;
+  const seenDest = new Set();
+  const collectedSigs = [];
+  const expectedSemver = `${version}.0`;
   if (bundleDir && existsSync(bundleDir)) {
     const bundleFiles = walkFiles(bundleDir);
-    const seenDest = new Set();
     for (const absPath of bundleFiles) {
-      const normalizedName = classifyBundleFile(absPath, version, targetInfo.slug);
-      if (!normalizedName || seenDest.has(normalizedName)) continue;
-      seenDest.add(normalizedName);
-      const dst = path.join(outDir, normalizedName);
+      const classified = classifyBundleFile(absPath, version, targetInfo.slug, brand.cliName);
+      if (!classified || seenDest.has(classified.file)) continue;
+      if (classified.kind === "updater-sig") {
+        // 対応する本体バンドルが同一ディレクトリに存在することを確認し、ペアリングを保証する。
+        const expectedSrcBundle = absPath.slice(0, -".sig".length);
+        if (!existsSync(expectedSrcBundle)) {
+          throw new Error(
+            `アップデータ署名に対応する本体バンドルが見つかりません: ${path.basename(absPath)}`,
+          );
+        }
+        // Mode B (checksums) を待たず収集時点で Minisign フォーマット・バージョンを早期監査する。
+        const sigRaw = readFileSync(absPath, "utf8");
+        auditMinisignSignature(sigRaw, expectedSemver, classified.file);
+        collectedSigs.push(classified);
+      } else {
+        installerCount += 1;
+      }
+      seenDest.add(classified.file);
+      const dst = path.join(outDir, classified.file);
       copyFileSync(absPath, dst);
-      installerCount += 1;
       created.push({
-        kind: "installer",
-        file: normalizedName,
+        kind: classified.kind,
+        file: classified.file,
         entryCount: null,
       });
+    }
+  }
+  for (const sigInfo of collectedSigs) {
+    if (!seenDest.has(sigInfo.pairedBundle)) {
+      throw new Error(
+        `アップデータ署名 (${sigInfo.file}) に対応する正規化バンドル (${sigInfo.pairedBundle}) が収集されていません。`,
+      );
     }
   }
   if (bundleDir && requireInstaller && installerCount === 0) {
     throw new Error(
       `--require-installer が指定されていますが、対象インストーラが 0 件でした: ${bundleDir}`,
     );
+  }
+  if (requireUpdaterSigs) {
+    if (!bundleDir || !existsSync(bundleDir)) {
+      throw new Error(
+        `--require-updater-sigs が指定されていますが、有効な --bundle-dir がありません: ${String(bundleDir)}`,
+      );
+    }
+    const expectedBundle = updaterBundleName(brand.cliName, version, targetInfo);
+    const expectedSig = `${expectedBundle}.sig`;
+    const missing = [];
+    if (!seenDest.has(expectedBundle)) missing.push(expectedBundle);
+    if (!seenDest.has(expectedSig)) missing.push(expectedSig);
+    if (missing.length > 0) {
+      throw new Error(
+        `--require-updater-sigs 検証失敗 (${targetInfo.slug}): 必須アップデータ成果物が不足しています: ${missing.join(", ")}`,
+      );
+    }
   }
 
   return {
@@ -647,10 +861,272 @@ export function validateChecksumFileName(name) {
   }
 }
 
+function isStrictBase64(text) {
+  if (typeof text !== "string" || text.length === 0 || text.length % 4 !== 0) {
+    return false;
+  }
+  if (!STRICT_BASE64_RE.test(text)) {
+    return false;
+  }
+  const decoded = Buffer.from(text, "base64");
+  return decoded.length > 0 && decoded.toString("base64") === text;
+}
+
 /**
- * モード B: SHA256SUMS.txt を決定論的 ASCII 順で生成し、THIRD_PARTY_NOTICES.html 同梱を検証する。
+ * Minisign 署名ファイル (.sig) のフォーマットおよび署名内バージョンを自己監査する。
  */
-export function generateChecksums({ dir, noticesSrc = null }) {
+export function auditMinisignSignature(sigText, expectedSemver, fileLabel = "signature") {
+  if (typeof sigText !== "string") {
+    throw new Error(`Minisign 署名フォーマット不正 (${fileLabel}): 文字列ではありません。`);
+  }
+  const trimmed = sigText.trim();
+  if (!isStrictBase64(trimmed)) {
+    throw new Error(`Minisign 署名フォーマット不正 (${fileLabel}): Base64 デコードできません。`);
+  }
+  const decodedBuf = Buffer.from(trimmed, "base64");
+  const decodedUtf8 = decodedBuf.toString("utf8");
+  if (!Buffer.from(decodedUtf8, "utf8").equals(decodedBuf)) {
+    throw new Error(
+      `Minisign 署名フォーマット不正 (${fileLabel}): デコード結果が有効な UTF-8 ではありません。`,
+    );
+  }
+
+  const lines = decodedUtf8.replace(/\r?\n$/, "").split(/\r?\n/);
+  if (lines.length !== 4) {
+    throw new Error(
+      `Minisign 署名フォーマット不正 (${fileLabel}): 4 行構成である必要があります（検出: ${lines.length} 行）。`,
+    );
+  }
+  if (!lines[0].startsWith("untrusted comment:")) {
+    throw new Error(
+      `Minisign 署名フォーマット不正 (${fileLabel}): 1 行目が 'untrusted comment:' で始まっていません。`,
+    );
+  }
+  if (!isStrictBase64(lines[1])) {
+    throw new Error(
+      `Minisign 署名フォーマット不正 (${fileLabel}): 2 行目が有効な Base64 署名ではありません。`,
+    );
+  }
+  if (!lines[2].startsWith("trusted comment: ")) {
+    throw new Error(
+      `Minisign 署名フォーマット不正 (${fileLabel}): 3 行目が 'trusted comment: ' で始まっていません。`,
+    );
+  }
+  const versionMatch = /(?:^|[\s\t])version:([^\s\t]+)/.exec(lines[2].slice("trusted comment: ".length));
+  if (versionMatch && versionMatch[1] !== expectedSemver) {
+    throw new Error(
+      `Minisign 署名バージョン不一致 (${fileLabel}): 署名内 version:${versionMatch[1]} != 期待値 ${expectedSemver}`,
+    );
+  }
+  if (!isStrictBase64(lines[3])) {
+    throw new Error(
+      `Minisign 署名フォーマット不正 (${fileLabel}): 4 行目が有効な Base64 グローバル署名ではありません。`,
+    );
+  }
+
+  return trimmed;
+}
+
+export function resolvePubDate(pubDateArg = null, env = process.env) {
+  if (pubDateArg !== null && pubDateArg !== undefined) {
+    const trimmed = String(pubDateArg).trim();
+    if (!RFC3339_RE.test(trimmed) || !Number.isFinite(Date.parse(trimmed))) {
+      throw new Error(
+        `--pub-date は RFC 3339 形式で指定してください（例: 2026-12-13T00:00:00Z）: ${JSON.stringify(pubDateArg)}`,
+      );
+    }
+    return trimmed;
+  }
+
+  const epochRaw = typeof env?.SOURCE_DATE_EPOCH === "string" ? env.SOURCE_DATE_EPOCH.trim() : "";
+  if (epochRaw.length > 0) {
+    if (!/^\d+$/.test(epochRaw)) {
+      throw new Error(`SOURCE_DATE_EPOCH の値が不正です: ${JSON.stringify(epochRaw)}`);
+    }
+    return new Date(Number(epochRaw) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function normalizeHttpsRepoUrl(raw) {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new Error("branding/brand.toml に repo_url が未定義または空です。");
+  }
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`branding/brand.toml の repo_url が不正な URL です: ${JSON.stringify(raw)}`);
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    throw new Error(
+      `branding/brand.toml の repo_url は https:// URL である必要があります: ${JSON.stringify(raw)}`,
+    );
+  }
+  return trimmed;
+}
+
+function auditLatestJsonPayload(parsed, { expectedSemver, expectedTag, expectedPlatformKeys }) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("latest.json 自己監査失敗: ルートが JSON オブジェクトではありません。");
+  }
+  if (parsed.version !== expectedSemver) {
+    throw new Error(
+      `latest.json 自己監査失敗: version が期待値と一致しません (${JSON.stringify(parsed.version)} != ${expectedSemver})`,
+    );
+  }
+  if (typeof parsed.notes !== "string" || parsed.notes.length === 0) {
+    throw new Error("latest.json 自己監査失敗: notes が空または文字列ではありません。");
+  }
+  if (typeof parsed.pub_date !== "string" || !RFC3339_RE.test(parsed.pub_date)) {
+    throw new Error("latest.json 自己監査失敗: pub_date が有効な RFC 3339 形式ではありません。");
+  }
+  if (!parsed.platforms || typeof parsed.platforms !== "object" || Array.isArray(parsed.platforms)) {
+    throw new Error("latest.json 自己監査失敗: platforms がオブジェクトではありません。");
+  }
+  const actualKeys = Object.keys(parsed.platforms);
+  if (
+    actualKeys.length !== expectedPlatformKeys.length ||
+    !expectedPlatformKeys.every((key, idx) => actualKeys[idx] === key)
+  ) {
+    throw new Error(
+      `latest.json 自己監査失敗: platforms キー構成が一致しません (${actualKeys.join(", ")})`,
+    );
+  }
+  for (const key of expectedPlatformKeys) {
+    const entry = parsed.platforms[key];
+    if (!entry || typeof entry !== "object") {
+      throw new Error(`latest.json 自己監査失敗: platforms[${key}] が不正です。`);
+    }
+    if (typeof entry.url !== "string" || !entry.url.startsWith("https://")) {
+      throw new Error(`latest.json 自己監査失敗: platforms[${key}].url が https:// ではありません。`);
+    }
+    if (!entry.url.includes(`/releases/download/${expectedTag}/`)) {
+      throw new Error(
+        `latest.json 自己監査失敗: platforms[${key}].url に /releases/download/${expectedTag}/ が含まれていません。`,
+      );
+    }
+    if (typeof entry.signature !== "string" || entry.signature.length === 0) {
+      throw new Error(`latest.json 自己監査失敗: platforms[${key}].signature が空です。`);
+    }
+  }
+}
+
+/**
+ * 4 ターゲットの .sig ファイルから決定論的 latest.json を生成・自己監査する。
+ */
+export function generateLatestJson({
+  dir,
+  root = DEFAULT_REPO_ROOT,
+  pubDate = null,
+  notes = null,
+  requireLatestJson = false,
+  env = process.env,
+}) {
+  const allSigNames = readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".sig"))
+    .map((entry) => entry.name)
+    .sort(asciiCompare);
+
+  if (allSigNames.length === 0) {
+    if (requireLatestJson) {
+      throw new Error(
+        `--require-latest-json が指定されていますが、アップデータ署名ファイル (.sig) が 0 件でした: ${dir}`,
+      );
+    }
+    return { latestJsonPath: null, skipped: true, payload: null };
+  }
+
+  const version = readSimver(root);
+  const expectedSemver = `${version}.0`;
+  const expectedTag = `v${version}`;
+  const brand = readBrandConfig(root, { required: true });
+  const baseRepoUrl = normalizeHttpsRepoUrl(brand.repoUrl);
+  const resolvedPubDate = resolvePubDate(pubDate, env);
+  const resolvedNotes = notes !== null && notes !== undefined ? String(notes) : `${brand.appName} ${expectedTag}`;
+
+  const targetSpecs = Object.values(RELEASE_TARGETS).map((targetInfo) => {
+    const bundleFile = updaterBundleName(brand.cliName, version, targetInfo);
+    return {
+      targetInfo,
+      bundleFile,
+      sigFile: `${bundleFile}.sig`,
+    };
+  });
+
+  const missingSigs = targetSpecs
+    .filter((spec) => !existsSync(path.join(dir, spec.sigFile)))
+    .map((spec) => spec.sigFile);
+
+  if (missingSigs.length > 0) {
+    throw new Error(
+      `アップデータ署名ファイル (.sig) が部分欠落しています（4 ターゲットすべて必須）。不足: ${missingSigs.join(", ")}`,
+    );
+  }
+
+  const platformEntries = [];
+  for (const spec of targetSpecs) {
+    const bundlePath = path.join(dir, spec.bundleFile);
+    if (!existsSync(bundlePath) || !statSync(bundlePath).isFile() || statSync(bundlePath).size <= 0) {
+      throw new Error(
+        `アップデータ本体ファイルが存在しないか空です: ${spec.bundleFile}`,
+      );
+    }
+    const sigRaw = readFileSync(path.join(dir, spec.sigFile), "utf8");
+    const normalizedSig = auditMinisignSignature(sigRaw, expectedSemver, spec.sigFile);
+    const downloadUrl = `${baseRepoUrl}/releases/download/${expectedTag}/${spec.bundleFile}`;
+    for (const platformKey of spec.targetInfo.updaterPlatforms) {
+      platformEntries.push([
+        platformKey,
+        {
+          signature: normalizedSig,
+          url: downloadUrl,
+        },
+      ]);
+    }
+  }
+
+  platformEntries.sort(([a], [b]) => asciiCompare(a, b));
+  const platforms = Object.fromEntries(platformEntries);
+  const expectedPlatformKeys = platformEntries.map(([key]) => key);
+
+  const payload = {
+    notes: resolvedNotes,
+    platforms,
+    pub_date: resolvedPubDate,
+    version: expectedSemver,
+  };
+
+  const latestJsonPath = path.join(dir, "latest.json");
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+  writeFileSync(latestJsonPath, serialized, "utf8");
+
+  // 書き出し直後に再パースして JSON スキーマ自己監査を実行する。
+  const reparsed = JSON.parse(readFileSync(latestJsonPath, "utf8"));
+  auditLatestJsonPayload(reparsed, { expectedSemver, expectedTag, expectedPlatformKeys });
+
+  return {
+    latestJsonPath,
+    skipped: false,
+    payload: reparsed,
+  };
+}
+
+/**
+ * モード B: latest.json 生成（条件成立時）および SHA256SUMS.txt を決定論的 ASCII 順で生成し、
+ * THIRD_PARTY_NOTICES.html 同梱を検証する。
+ */
+export function generateChecksums({
+  dir,
+  noticesSrc = null,
+  root = DEFAULT_REPO_ROOT,
+  pubDate = null,
+  notes = null,
+  requireLatestJson = false,
+  env = process.env,
+}) {
   if (!existsSync(dir) || !statSync(dir).isDirectory()) {
     throw new Error(`成果物ディレクトリが存在しません: ${dir}`);
   }
@@ -672,6 +1148,15 @@ export function generateChecksums({ dir, noticesSrc = null }) {
       copyFileSync(noticesSrc, destNotices);
     }
   }
+
+  const latestResult = generateLatestJson({
+    dir,
+    root,
+    pubDate,
+    notes,
+    requireLatestJson,
+    env,
+  });
 
   const fileNames = readdirSync(dir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name !== "SHA256SUMS.txt")
@@ -701,6 +1186,8 @@ export function generateChecksums({ dir, noticesSrc = null }) {
     sumsPath,
     entries,
     content,
+    latestJsonPath: latestResult.latestJsonPath,
+    latestJsonSkipped: latestResult.skipped,
   };
 }
 
@@ -708,8 +1195,8 @@ function printUsage() {
   console.log(
     [
       "Usage:",
-      "  Mode A (package):   node scripts/package-release.mjs --target <triple> --out-dir <dir> --bin-dir <dir> [--bundle-dir <dir>] [--require-installer] [--root <repoRoot>]",
-      "  Mode B (checksums): node scripts/package-release.mjs --checksums-only --dir <distDir> [--notices-src <path>]",
+      "  Mode A (package):   node scripts/package-release.mjs --target <triple> --out-dir <dir> --bin-dir <dir> [--bundle-dir <dir>] [--require-installer] [--require-updater-sigs] [--root <repoRoot>]",
+      "  Mode B (checksums): node scripts/package-release.mjs --checksums-only --dir <distDir> [--notices-src <path>] [--root <repoRoot>] [--pub-date <rfc3339>] [--notes <text>] [--require-latest-json]",
     ].join("\n"),
   );
 }
@@ -733,7 +1220,16 @@ function main() {
       const result = generateChecksums({
         dir: parsed.dir,
         noticesSrc: parsed.noticesSrc,
+        root: parsed.root,
+        pubDate: parsed.pubDate,
+        notes: parsed.notes,
+        requireLatestJson: parsed.requireLatestJson,
       });
+      if (result.latestJsonPath) {
+        console.log(`latest.json を生成・自己監査しました: ${result.latestJsonPath}`);
+      } else {
+        console.log("アップデータ署名 (.sig) が 0 件のため latest.json 生成を安全スキップしました。");
+      }
       console.log(
         `SHA256SUMS.txt を生成しました (${result.entries.length} ファイル): ${result.sumsPath}`,
       );
@@ -746,6 +1242,7 @@ function main() {
       binDir: parsed.binDir,
       bundleDir: parsed.bundleDir,
       requireInstaller: parsed.requireInstaller,
+      requireUpdaterSigs: parsed.requireUpdaterSigs,
       root: parsed.root,
     });
     for (const item of result.created) {

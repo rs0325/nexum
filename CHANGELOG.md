@@ -8,6 +8,20 @@ Nexum は **SimVer（`MAJOR.MINOR`）** でバージョンを管理していま�
 
 ---
 
+## `1.1` — 2026-12-13
+
+### ワンクリック署名付き自動アップデート
+- `branding/brand.toml`（フォーク境界 #1）へ `updater_endpoint` / `updater_pubkey` を追加し、未設定フォーク環境では安全に無効化される設計を確立
+- `nexum-desktop` に Ed25519（Minisign）署名検証付き自動アップデートを統合し、インストール直前の稼働中 `nexumd` グレースフル停止および起動時の旧版 `nexumd` 自動入替を実装
+- Web UI にトップバー更新バッジと遅延ロード `UpdateModal`・About モーダルからの手動更新確認導線を追加
+- `scripts/resolve-tauri-brand-config.mjs`（`--updater` / `--updater=auto` / `--no-updater`）、`scripts/package-release.mjs`（4 ターゲット `.sig` 収集・Minisign 署名自己監査・`latest.json` 決定論的生成・`SHA256SUMS.txt` 収録）、および `.github/workflows/release.yml` の署名付き配布パイプラインを整備
+
+### エージェント別リソースモニター（タスクマネージャー）
+- セッション・エージェント単位の CPU / メモリ使用量と子孫プロセスツリーを収集・表示するリソースモニター（タスクマネージャー）を追加
+- コマンドライン引数内のトークン・API キー等の秘密情報を自動マスクし、誤操作を防ぎつつ対象プロセスツリーを安全停止可能に改善
+
+---
+
 ## `1.0` — M6: 3OS 横断検証・ライセンス通知・フォーク検証・正式公開
 
 ### バージョン / リリース基盤

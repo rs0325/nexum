@@ -2,7 +2,7 @@
 
 **English** | [日本語](README.md)
 
-`v1.0` | **MIT License** | Windows / macOS / Linux
+`v1.1` | **MIT License** | Windows / macOS / Linux
 
 Nexum is a lightweight, fast-starting multi-AI agent orchestration application.
 It consists of a single-binary Rust background daemon (**`nexumd`**), a thin **Tauri v2** desktop shell, and a **single React UI** shared between desktop and mobile PWA.
@@ -58,7 +58,7 @@ flowchart LR
 
 See [docs/architecture.md](docs/architecture.md) for full architectural details (in Japanese).
 
-## Key Features (v1.0)
+## Key Features (v1.1)
 
 1. **External Agent Integration, PTY & Git Worktrees**
    - Connects external agents (`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`) behind the unified `AgentDriver` contract ([presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)).
@@ -81,6 +81,11 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
    - Self-contained ECDSA P-256 **VAPID Web Push** (RFC 8291/8292 with `410 Gone` cleanup) plus optional webhook delivery (Discord / Slack / ntfy).
 7. **Read-Only Session Import**
    - Non-destructively imports conversation logs from Codex, Gemini CLI, OpenCode, Claude Code, and T3 Code for browsing, full-text search, and forking into another agent.
+8. **One-Click Signed Auto-Updates**
+   - Checks, downloads, verifies Ed25519 (Minisign) signatures, gracefully shuts down `nexumd`, installs, and restarts in one click from the desktop UI, with automatic stale-daemon replacement on startup.
+   - Update endpoints and public keys are strictly isolated in Fork Boundary #1 (`branding/brand.toml`), paired with deterministic `latest.json` and `.sig` release artifacts.
+9. **Per-Agent Resource Monitor (Task Manager)**
+   - Tracks real-time CPU/memory usage and descendant process trees per agent session, automatically masks secrets in command-line arguments, and supports safe process termination.
 
 ## Two-Layer Authentication Policy
 
@@ -138,7 +143,7 @@ cargo build --release -p nexumd -p nexum-desktop
 
 Launching `nexum-desktop` automatically starts the sibling `nexumd` binary in the background using 2-stage tray residency. Closing the window enters Stage 1 (hidden for instant resume); after the idle timeout (or via tray menu), Stage 2 releases the WebView while keeping `nexumd` resident.
 
-Note: In `v1.0`, headless/CLI operation uses the `nexumd` binary directly (`cli_name = "nexum"` is declared in `branding/brand.toml`).
+Note: In `v1.1`, headless/CLI operation uses the `nexumd` binary directly (`cli_name = "nexum"` is declared in `branding/brand.toml`).
 
 ### Headless Daemon (`nexumd`)
 
@@ -222,7 +227,7 @@ See [docs/benchmarks/m0-startup.md](docs/benchmarks/m0-startup.md) for startup l
 
 - This repository's own source code is **100% pure MIT License** ([LICENSE](LICENSE)).
 - Full third-party dependency license texts and notices are available in `THIRD_PARTY_NOTICES.html`, at `nexumd` `/notices` (`/third-party-notices.html`), and in the Web UI top-bar **About / Third-Party Licenses** modal.
-- [CHANGELOG.md](CHANGELOG.md): Release history (`0.1`–`1.0`)
+- [CHANGELOG.md](CHANGELOG.md): Release history (`0.1`–`1.1`)
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contributor setup, conventions, and verification workflow
 - [docs/forking-guide.md](docs/forking-guide.md): Customizing the 4 fork boundaries
 - [docs/architecture.md](docs/architecture.md): Architecture design specification
