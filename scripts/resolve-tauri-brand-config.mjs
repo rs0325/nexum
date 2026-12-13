@@ -10,6 +10,7 @@ function parseArgs(argv) {
   let root = null;
   let out = null;
   const externalBins = [];
+  let updaterMode = "off";
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--root") {
@@ -51,9 +52,19 @@ function parseArgs(argv) {
         throw new Error("--external-bin オプションにはバイナリパスを指定してください。");
       }
       externalBins.push(value);
+    } else if (arg === "--updater") {
+      updaterMode = "on";
+    } else if (arg === "--updater=auto") {
+      updaterMode = "auto";
+    } else if (arg === "--no-updater") {
+      updaterMode = "off";
+    } else if (arg.startsWith("--updater=")) {
+      throw new Error(
+        `--updater オプションの値が不正です: ${arg}（指定可能: --updater / --updater=auto / --no-updater）`,
+      );
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/resolve-tauri-brand-config.mjs [--root <dir>] [--out <file>] [--external-bin <path>]",
+        "Usage: node scripts/resolve-tauri-brand-config.mjs [--root <dir>] [--out <file>] [--external-bin <path>] [--updater | --updater=auto | --no-updater]",
       );
       process.exit(0);
     } else {
@@ -64,7 +75,17 @@ function parseArgs(argv) {
     const scriptDir = path.dirname(fileURLToPath(import.meta.url));
     root = path.resolve(scriptDir, "..");
   }
-  return { root, out, externalBins };
+  return { root, out, externalBins, updaterMode };
+}
+
+function isValidHttpsUrl(raw) {
+  if (typeof raw !== "string" || raw.length === 0) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 function stripTomlComment(line) {
@@ -139,7 +160,10 @@ function parseFlatTomlStrings(content) {
   return result;
 }
 
-export function resolveTauriBrandConfig(root, { externalBins = [] } = {}) {
+export function resolveTauriBrandConfig(
+  root,
+  { externalBins = [], updaterMode = "off", env = process.env } = {},
+) {
   const brandPath = path.join(root, "branding", "brand.toml");
   let brandRaw;
   try {
@@ -203,6 +227,60 @@ export function resolveTauriBrandConfig(root, { externalBins = [] } = {}) {
     };
   }
 
+  if (updaterMode !== "off" && updaterMode !== "on" && updaterMode !== "auto") {
+    throw new Error(`未対応の updaterMode です: ${String(updaterMode)}`);
+  }
+
+  if (updaterMode === "on" || updaterMode === "auto") {
+    const updaterPubkey = (brandFields.get("updater_pubkey") ?? "").trim();
+    const updaterEndpoint = (brandFields.get("updater_endpoint") ?? "").trim();
+
+    if (updaterMode === "on") {
+      if (!updaterPubkey) {
+        throw new Error(
+          "branding/brand.toml に updater_pubkey が未定義または空です（--updater 指定時は必須）。",
+        );
+      }
+      if (!updaterEndpoint) {
+        throw new Error(
+          "branding/brand.toml に updater_endpoint が未定義または空です（--updater 指定時は必須）。",
+        );
+      }
+      if (!isValidHttpsUrl(updaterEndpoint)) {
+        throw new Error(
+          `branding/brand.toml の updater_endpoint は有効な https:// URL である必要があります: ${JSON.stringify(updaterEndpoint)}`,
+        );
+      }
+      config.bundle = {
+        ...(config.bundle ?? {}),
+        createUpdaterArtifacts: true,
+      };
+      config.plugins = {
+        updater: {
+          pubkey: updaterPubkey,
+          endpoints: [updaterEndpoint],
+        },
+      };
+    } else {
+      const signingPrivateKey =
+        typeof env?.TAURI_SIGNING_PRIVATE_KEY === "string"
+          ? env.TAURI_SIGNING_PRIVATE_KEY.trim()
+          : "";
+      if (updaterPubkey && isValidHttpsUrl(updaterEndpoint) && signingPrivateKey.length > 0) {
+        config.bundle = {
+          ...(config.bundle ?? {}),
+          createUpdaterArtifacts: true,
+        };
+        config.plugins = {
+          updater: {
+            pubkey: updaterPubkey,
+            endpoints: [updaterEndpoint],
+          },
+        };
+      }
+    }
+  }
+
   return config;
 }
 
@@ -210,8 +288,9 @@ function main() {
   let root;
   let out;
   let externalBins;
+  let updaterMode;
   try {
-    ({ root, out, externalBins } = parseArgs(process.argv.slice(2)));
+    ({ root, out, externalBins, updaterMode } = parseArgs(process.argv.slice(2)));
   } catch (err) {
     console.error(`Tauri ブランド設定解決エラー: ${err.message}`);
     process.exit(1);
@@ -219,7 +298,7 @@ function main() {
 
   let config;
   try {
-    config = resolveTauriBrandConfig(root, { externalBins });
+    config = resolveTauriBrandConfig(root, { externalBins, updaterMode, env: process.env });
   } catch (err) {
     console.error(`Tauri ブランド設定解決エラー: ${err.message}`);
     process.exit(1);

@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **日本語**
 
-`v1.0` | **MIT License** | Windows / macOS / Linux
+`v1.1` | **MIT License** | Windows / macOS / Linux
 
 軽量・高速起動を重視したマルチ AI エージェント統合管理アプリケーションです。
 常駐デーモン **`nexumd`**（Rust 単一バイナリ）、**Tauri v2** 薄型デスクトップシェル、およびデスクトップ / モバイル PWA 共通の **単一 React UI** で構成されます。
@@ -58,7 +58,7 @@ flowchart LR
 
 詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
 
-## 主要機能（v1.0）
+## 主要機能（v1.1）
 
 1. **外部エージェント統合 & PTY / Worktree 管理**
    - 統一 `AgentDriver` 契約で外部エージェント（`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`）を接続（[presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)）。
@@ -81,6 +81,11 @@ flowchart LR
    - 自己完結 ECDSA P-256 **VAPID Web Push**（RFC 8291/8292、`410 Gone` 自動掃除）および補助 Webhook（Discord / Slack / ntfy）を搭載。
 7. **既存ツールの読み取り専用セッション移植**
    - Codex / Gemini CLI / OpenCode / Claude Code / T3 Code の会話ログを非破壊で読み取り専用インポートし、閲覧・全文検索・別エージェントへのフォーク継続が可能。
+8. **ワンクリック署名付き自動アップデート**
+   - デスクトップ UI から 1 クリックで更新確認・ダウンロード・Ed25519（Minisign）署名検証・稼働中 `nexumd` のグレースフル停止・適用・再起動までを完結。
+   - 更新確認先と公開鍵はフォーク境界 #1（`branding/brand.toml`）に隔離し、`latest.json` と `.sig` を決定論的に配布。起動時の旧版 `nexumd` 自動入替にも対応。
+9. **エージェント別リソースモニター（タスクマネージャー）**
+   - セッション・エージェント単位の CPU / メモリ消費と子孫プロセスツリーを可視化。コマンドライン引数内の秘密情報を自動マスクした上で安全に停止可能。
 
 ## 認証の二層分離ポリシー
 
@@ -138,7 +143,7 @@ cargo build --release -p nexumd -p nexum-desktop
 
 `nexum-desktop` を起動すると、同一ディレクトリ内の `nexumd` をバックグラウンドで自動起動し、2 段階トレイ常駐モードで動作します。ウィンドウ閉鎖後は Stage 1（非表示・即座復帰）となり、一定時間経過後またはトレイメニューから Stage 2（WebView 解放・`nexumd` のみ常駐）へ移行します。
 
-※ `v1.0` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
+※ `v1.1` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
 
 ### ヘッドレス起動（`nexumd`）
 
@@ -222,7 +227,7 @@ node scripts/test-fork-smoke.mjs
 
 - 本リポジトリ自身のソースコードは **100% 純 MIT License**（[LICENSE](LICENSE)）で公開されています。
 - 依存サードパーティのライセンス全文と通知は `THIRD_PARTY_NOTICES.html`、`nexumd` の `/notices`（`/third-party-notices.html`）、および Web UI トップバーの **About / サードパーティライセンス** モーダルから確認できます。
-- [CHANGELOG.md](CHANGELOG.md): `0.1`〜`1.0` のリリース履歴
+- [CHANGELOG.md](CHANGELOG.md): `0.1`〜`1.1` のリリース履歴
 - [CONTRIBUTING.md](CONTRIBUTING.md): 開発環境・規約・検証手順
 - [docs/forking-guide.md](docs/forking-guide.md): フォーク境界 4 箇所の拡張ガイド
 - [docs/architecture.md](docs/architecture.md): アーキテクチャ設計正本

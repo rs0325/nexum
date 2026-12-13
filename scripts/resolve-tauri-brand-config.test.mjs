@@ -10,9 +10,19 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
 const resolveScript = path.join(scriptDir, "resolve-tauri-brand-config.mjs");
 
-function runResolver(args = []) {
+function runResolver(args = [], extraEnv = {}) {
+  const env = { ...process.env };
+  delete env.TAURI_SIGNING_PRIVATE_KEY;
+  for (const [k, v] of Object.entries(extraEnv)) {
+    if (v === undefined) {
+      delete env[k];
+    } else {
+      env[k] = v;
+    }
+  }
   return spawnSync(process.execPath, [resolveScript, ...args], {
     encoding: "utf8",
+    env,
   });
 }
 
@@ -248,6 +258,196 @@ test("--external-bin 指定時のみ bundle.externalBin を出力し、未指定
     const missingVal = runResolver(["--root", dir, "--external-bin"]);
     assert.notEqual(missingVal.status, 0);
     assert.match(missingVal.stderr, /--external-bin/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const TEST_UPDATER_PUBKEY =
+  "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAxMjM0NTY3ODlBQkNERUYKUldSZmFrZXB1YmxpY2tleWZvcnRlc3Rvbmx5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NQo=";
+const TEST_UPDATER_ENDPOINT = "https://example.com/acmeforge/releases/latest/download/latest.json";
+
+function createUpdaterForkFixture({
+  pubkey = TEST_UPDATER_PUBKEY,
+  endpoint = TEST_UPDATER_ENDPOINT,
+  includePubkey = true,
+  includeEndpoint = true,
+} = {}) {
+  const dir = createForkFixture();
+  const lines = [
+    'app_name = "AcmeForge"',
+    'cli_name = "acmeforge"',
+    'daemon_name = "acmeforged"',
+    'bundle_identifier = "com.example.acmeforge"',
+    'repo_url = "https://example.com/acmeforge"',
+    'data_dir_name = "acmeforge"',
+    "default_daemon_port = 48920",
+  ];
+  if (includeEndpoint) {
+    lines.push(`updater_endpoint = ${JSON.stringify(endpoint)}`);
+  }
+  if (includePubkey) {
+    lines.push(`updater_pubkey = ${JSON.stringify(pubkey)}`);
+  }
+  lines.push("");
+  writeFile(dir, "branding/brand.toml", lines.join("\n"));
+  return dir;
+}
+
+test("アップデータ未指定時は brand.toml に公開鍵があっても現行互換出力を維持する", () => {
+  const dir = createUpdaterForkFixture();
+  try {
+    const res = runResolver(["--root", dir], { TAURI_SIGNING_PRIVATE_KEY: "dummy-signing-key" });
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed, {
+      productName: "AcmeForge",
+      version: "1.0.0",
+      identifier: "com.example.acmeforge",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--updater 指定時: 有効な公開鍵と HTTPS エンドポイントを bundle/plugins に合成出力する", () => {
+  const dir = createUpdaterForkFixture();
+  try {
+    const res = runResolver([
+      "--root",
+      dir,
+      "--external-bin",
+      "binaries/acmeforged",
+      "--updater",
+    ]);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.deepEqual(parsed, {
+      productName: "AcmeForge",
+      version: "1.0.0",
+      identifier: "com.example.acmeforge",
+      bundle: {
+        externalBin: ["binaries/acmeforged"],
+        createUpdaterArtifacts: true,
+      },
+      plugins: {
+        updater: {
+          pubkey: TEST_UPDATER_PUBKEY,
+          endpoints: [TEST_UPDATER_ENDPOINT],
+        },
+      },
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("--updater 指定時: 公開鍵・エンドポイント欠落・空文字・非 HTTPS URL を非ゼロ終了で拒否する", () => {
+  const cases = [
+    { name: "pubkey 欠落", opts: { includePubkey: false }, pattern: /updater_pubkey/ },
+    { name: "pubkey 空文字", opts: { pubkey: "   " }, pattern: /updater_pubkey/ },
+    { name: "endpoint 欠落", opts: { includeEndpoint: false }, pattern: /updater_endpoint/ },
+    { name: "endpoint 空文字", opts: { endpoint: "" }, pattern: /updater_endpoint/ },
+    {
+      name: "endpoint HTTP 非 HTTPS",
+      opts: { endpoint: "http://example.com/latest.json" },
+      pattern: /https:\/\//,
+    },
+    {
+      name: "endpoint 不正 URL",
+      opts: { endpoint: "not-a-valid-url" },
+      pattern: /https:\/\//,
+    },
+  ];
+  for (const tc of cases) {
+    const dir = createUpdaterForkFixture(tc.opts);
+    try {
+      const res = runResolver(["--root", dir, "--updater"]);
+      assert.notEqual(res.status, 0, `${tc.name} が通過してしまいました`);
+      assert.match(res.stderr, tc.pattern);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("--updater=auto: 秘密鍵あり＋有効ブランド時のみ有効化し、未設定フォークや鍵なし時は安全スキップする", () => {
+  // 1. 有効ブランド + 秘密鍵あり -> 有効化
+  const validDir = createUpdaterForkFixture();
+  try {
+    const enabledRes = runResolver(["--root", validDir, "--updater=auto"], {
+      TAURI_SIGNING_PRIVATE_KEY: "dummy-private-key-material",
+    });
+    assert.equal(enabledRes.status, 0, `stderr: ${enabledRes.stderr}`);
+    const enabledParsed = JSON.parse(enabledRes.stdout);
+    assert.equal(enabledParsed.bundle?.createUpdaterArtifacts, true);
+    assert.deepEqual(enabledParsed.plugins?.updater, {
+      pubkey: TEST_UPDATER_PUBKEY,
+      endpoints: [TEST_UPDATER_ENDPOINT],
+    });
+
+    // 2. 有効ブランド + 秘密鍵未設定 -> 安全スキップ
+    const noKeyRes = runResolver(["--root", validDir, "--updater=auto"]);
+    assert.equal(noKeyRes.status, 0, `stderr: ${noKeyRes.stderr}`);
+    const noKeyParsed = JSON.parse(noKeyRes.stdout);
+    assert.equal("bundle" in noKeyParsed, false);
+    assert.equal("plugins" in noKeyParsed, false);
+
+    // 3. 有効ブランド + 秘密鍵空白のみ -> 安全スキップ
+    const blankKeyRes = runResolver(["--root", validDir, "--updater=auto"], {
+      TAURI_SIGNING_PRIVATE_KEY: "   \n\t ",
+    });
+    assert.equal(blankKeyRes.status, 0, `stderr: ${blankKeyRes.stderr}`);
+    const blankKeyParsed = JSON.parse(blankKeyRes.stdout);
+    assert.equal("bundle" in blankKeyParsed, false);
+    assert.equal("plugins" in blankKeyParsed, false);
+  } finally {
+    rmSync(validDir, { recursive: true, force: true });
+  }
+
+  // 4. アップデータ未設定フォーク + 秘密鍵あり -> 安全スキップ
+  const plainForkDir = createForkFixture();
+  try {
+    const skipRes = runResolver(["--root", plainForkDir, "--updater=auto"], {
+      TAURI_SIGNING_PRIVATE_KEY: "dummy-private-key-material",
+    });
+    assert.equal(skipRes.status, 0, `stderr: ${skipRes.stderr}`);
+    const skipParsed = JSON.parse(skipRes.stdout);
+    assert.equal("bundle" in skipParsed, false);
+    assert.equal("plugins" in skipParsed, false);
+  } finally {
+    rmSync(plainForkDir, { recursive: true, force: true });
+  }
+
+  // 5. 非 HTTPS エンドポイント + 秘密鍵あり -> 安全スキップ
+  const httpDir = createUpdaterForkFixture({ endpoint: "http://example.com/latest.json" });
+  try {
+    const httpRes = runResolver(["--root", httpDir, "--updater=auto"], {
+      TAURI_SIGNING_PRIVATE_KEY: "dummy-private-key-material",
+    });
+    assert.equal(httpRes.status, 0, `stderr: ${httpRes.stderr}`);
+    const httpParsed = JSON.parse(httpRes.stdout);
+    assert.equal("bundle" in httpParsed, false);
+    assert.equal("plugins" in httpParsed, false);
+  } finally {
+    rmSync(httpDir, { recursive: true, force: true });
+  }
+});
+
+test("--no-updater 指定時はアップデータ出力を無効化し、不正 --updater= 値はエラー終了する", () => {
+  const dir = createUpdaterForkFixture();
+  try {
+    const offRes = runResolver(["--root", dir, "--updater", "--no-updater"], {
+      TAURI_SIGNING_PRIVATE_KEY: "dummy-private-key-material",
+    });
+    assert.equal(offRes.status, 0, `stderr: ${offRes.stderr}`);
+    const offParsed = JSON.parse(offRes.stdout);
+    assert.equal("bundle" in offParsed, false);
+    assert.equal("plugins" in offParsed, false);
+
+    const badRes = runResolver(["--root", dir, "--updater=invalid"]);
+    assert.notEqual(badRes.status, 0);
+    assert.match(badRes.stderr, /--updater/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

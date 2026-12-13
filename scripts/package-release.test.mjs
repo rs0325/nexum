@@ -9,13 +9,17 @@ import { deflateRawSync, inflateRawSync } from "node:zlib";
 
 import {
   auditArchive,
+  auditMinisignSignature,
+  classifyBundleFile,
   createTarGzArchive,
   createZipArchive,
   generateChecksums,
+  generateLatestJson,
   listArchiveEntries,
   packageReleaseTarget,
   parseArgs,
   RELEASE_TARGETS,
+  resolvePubDate,
   resolveTarget,
   sha256File,
   validateChecksumFileName,
@@ -486,6 +490,563 @@ describe("package-release", () => {
           }),
         /--require-installer/,
       );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // v1.1 アップデータ署名 (.sig) 収集・latest.json 生成・自己監査テスト
+  // -------------------------------------------------------------------------
+
+  function makeValidMinisignSig({ version = "1.1.0", file = "test.bin", includeVersion = true } = {}) {
+    const sigLine = Buffer.alloc(74, 0x42).toString("base64");
+    const globalSigLine = Buffer.alloc(64, 0x24).toString("base64");
+    const trustedComment = includeVersion
+      ? `trusted comment: timestamp:1765584000\tfile:${file}\tversion:${version}`
+      : `trusted comment: timestamp:1765584000\tfile:${file}`;
+    const rawMinisign = [
+      "untrusted comment: signature from tauri secret key",
+      sigLine,
+      trustedComment,
+      globalSigLine,
+      "",
+    ].join("\n");
+    return Buffer.from(rawMinisign, "utf8").toString("base64");
+  }
+
+  function writeMockBrand(root, {
+    appName = "Nexum",
+    cliName = "nexum",
+    repoUrl = "https://github.com/rs0325/nexum",
+  } = {}) {
+    mkdirSync(path.join(root, "branding"), { recursive: true });
+    writeFileSync(
+      path.join(root, "branding", "brand.toml"),
+      [
+        `app_name = ${JSON.stringify(appName)}`,
+        `cli_name = ${JSON.stringify(cliName)}`,
+        `daemon_name = "${cliName}d"`,
+        `bundle_identifier = "dev.${cliName}.desktop"`,
+        `repo_url = ${JSON.stringify(repoUrl)}`,
+        `data_dir_name = ${JSON.stringify(cliName)}`,
+        "default_daemon_port = 47820",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+  }
+
+  function populateAllFourUpdaterTargets(distDir, {
+    version = "1.1",
+    cliName = "nexum",
+    sigVersion = `${version}.0`,
+  } = {}) {
+    const files = [
+      `${cliName}-desktop-v${version}-windows-x64-setup.exe`,
+      `${cliName}-desktop-v${version}-macos-arm64.app.tar.gz`,
+      `${cliName}-desktop-v${version}-macos-x64.app.tar.gz`,
+      `${cliName}-desktop-v${version}-linux-x64.deb`,
+    ];
+    for (const file of files) {
+      writeFileSync(path.join(distDir, file), `mock-binary-${file}`, "utf8");
+      writeFileSync(
+        path.join(distDir, `${file}.sig`),
+        `${makeValidMinisignSig({ version: sigVersion, file })}\n`,
+        "utf8",
+      );
+    }
+    return files;
+  }
+
+  it("4 OS の .sig 収集と installerCount 分離・フォーク cli_name 準拠を検証する", () => {
+    const targetCases = [
+      {
+        target: "x86_64-pc-windows-msvc",
+        bundleRel: "nsis/AcmeForge_1.1.0_x64-setup.exe",
+        expectedBundle: "acmeforge-desktop-v1.1-windows-x64-setup.exe",
+      },
+      {
+        target: "aarch64-apple-darwin",
+        bundleRel: "macos/AcmeForge.app.tar.gz",
+        expectedBundle: "acmeforge-desktop-v1.1-macos-arm64.app.tar.gz",
+      },
+      {
+        target: "x86_64-apple-darwin",
+        bundleRel: "macos/AcmeForge.app.tar.gz",
+        expectedBundle: "acmeforge-desktop-v1.1-macos-x64.app.tar.gz",
+      },
+      {
+        target: "x86_64-unknown-linux-gnu",
+        bundleRel: "deb/acmeforge_1.1.0_amd64.deb",
+        expectedBundle: "acmeforge-desktop-v1.1-linux-x64.deb",
+      },
+    ];
+
+    for (const tc of targetCases) {
+      const root = createMockRepo({ version: "1.1" });
+      writeMockBrand(root, {
+        appName: "AcmeForge",
+        cliName: "acmeforge",
+        repoUrl: "https://example.com/acmeforge/",
+      });
+      const binDir = path.join(root, "bin");
+      const bundleDir = path.join(root, "bundle");
+      const outDir = path.join(root, "out");
+      const targetInfo = resolveTarget(tc.target);
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(path.join(binDir, `nexumd${targetInfo.exeExt}`), "mock-daemon", "utf8");
+
+      const bundleAbs = path.join(bundleDir, ...tc.bundleRel.split("/"));
+      mkdirSync(path.dirname(bundleAbs), { recursive: true });
+      writeFileSync(bundleAbs, "mock-bundle-payload", "utf8");
+      writeFileSync(
+        `${bundleAbs}.sig`,
+        makeValidMinisignSig({ version: "1.1.0", file: path.basename(bundleAbs) }),
+        "utf8",
+      );
+
+      try {
+        const res = packageReleaseTarget({
+          target: tc.target,
+          outDir,
+          binDir,
+          bundleDir,
+          requireInstaller: true,
+          requireUpdaterSigs: true,
+          root,
+        });
+        const installerItems = res.created.filter((c) => c.kind === "installer");
+        const sigItems = res.created.filter((c) => c.kind === "updater-sig");
+        assert.equal(installerItems.length, 1);
+        assert.equal(installerItems[0].file, tc.expectedBundle);
+        assert.equal(sigItems.length, 1);
+        assert.equal(sigItems[0].file, `${tc.expectedBundle}.sig`);
+        assert.equal(existsSync(path.join(outDir, tc.expectedBundle)), true);
+        assert.equal(existsSync(path.join(outDir, `${tc.expectedBundle}.sig`)), true);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // .AppImage.sig / .msi.sig の分類ルールも検証する。
+    assert.deepEqual(classifyBundleFile("/tmp/appimage/Nexum_1.1.0.AppImage.sig", "1.1", "linux-x64"), {
+      file: "nexum-desktop-v1.1-linux-x64.AppImage.sig",
+      kind: "updater-sig",
+      pairedBundle: "nexum-desktop-v1.1-linux-x64.AppImage",
+    });
+    assert.deepEqual(classifyBundleFile("/tmp/msi/Nexum_1.1.0.msi.sig", "1.1", "windows-x64"), {
+      file: "nexum-desktop-v1.1-windows-x64.msi.sig",
+      kind: "updater-sig",
+      pairedBundle: "nexum-desktop-v1.1-windows-x64.msi",
+    });
+  });
+
+  it("--require-updater-sigs: .sig 欠落や本体欠落時に明示エラーで失敗し、引数併用制約も検証する", () => {
+    const parsed = parseArgs([
+      "--target",
+      "x86_64-unknown-linux-gnu",
+      "--out-dir",
+      "dist",
+      "--bin-dir",
+      "bin",
+      "--bundle-dir",
+      "bundle",
+      "--require-updater-sigs",
+    ]);
+    assert.equal(parsed.requireUpdaterSigs, true);
+    assert.throws(
+      () => parseArgs(["--checksums-only", "--dir", "dist", "--require-updater-sigs"]),
+      /併用できません/,
+    );
+
+    const root = createMockRepo({ version: "1.1" });
+    writeMockBrand(root);
+    const binDir = path.join(root, "bin");
+    const bundleDir = path.join(root, "bundle");
+    const outDir = path.join(root, "out");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(path.join(bundleDir, "deb"), { recursive: true });
+    writeFileSync(path.join(binDir, "nexumd"), "mock-daemon", "utf8");
+    writeFileSync(path.join(bundleDir, "deb", "nexum_1.1.0_amd64.deb"), "mock-deb", "utf8");
+
+    try {
+      // .sig 欠落時は --require-updater-sigs で失敗する。
+      assert.throws(
+        () =>
+          packageReleaseTarget({
+            target: "x86_64-unknown-linux-gnu",
+            outDir,
+            binDir,
+            bundleDir,
+            requireUpdaterSigs: true,
+            root,
+          }),
+        /--require-updater-sigs.*nexum-desktop-v1\.1-linux-x64\.deb\.sig/,
+      );
+
+      // 本体なしの孤立 .sig ファイルも拒否する。
+      const orphanDir = path.join(root, "orphan-bundle");
+      mkdirSync(path.join(orphanDir, "deb"), { recursive: true });
+      writeFileSync(
+        path.join(orphanDir, "deb", "nexum_1.1.0_amd64.deb.sig"),
+        makeValidMinisignSig({ version: "1.1.0" }),
+        "utf8",
+      );
+      assert.throws(
+        () =>
+          packageReleaseTarget({
+            target: "x86_64-unknown-linux-gnu",
+            outDir,
+            binDir,
+            bundleDir: orphanDir,
+            requireInstaller: true,
+            root,
+          }),
+        /対応する本体バンドルが見つかりません/,
+      );
+
+      // Mode A 早期監査: 空ファイル・不正形式・バージョン不一致の .sig を収集時点で即座に拒否する。
+      const badSigCases = [
+        { name: "empty", content: "", pattern: /Base64 デコードできません/ },
+        { name: "malformed", content: "not-a-valid-minisign-sig", pattern: /Base64 デコードできません/ },
+        {
+          name: "wrong-version",
+          content: makeValidMinisignSig({ version: "1.0.0", file: "nexum_1.1.0_amd64.deb" }),
+          pattern: /バージョン不一致/,
+        },
+      ];
+      for (const tc of badSigCases) {
+        const badBundleDir = path.join(root, `bad-sig-${tc.name}`);
+        const badOutDir = path.join(root, `bad-out-${tc.name}`);
+        mkdirSync(path.join(badBundleDir, "deb"), { recursive: true });
+        writeFileSync(path.join(badBundleDir, "deb", "nexum_1.1.0_amd64.deb"), "mock-deb", "utf8");
+        writeFileSync(path.join(badBundleDir, "deb", "nexum_1.1.0_amd64.deb.sig"), tc.content, "utf8");
+        assert.throws(
+          () =>
+            packageReleaseTarget({
+              target: "x86_64-unknown-linux-gnu",
+              outDir: badOutDir,
+              binDir,
+              bundleDir: badBundleDir,
+              root,
+            }),
+          tc.pattern,
+          `Mode A 早期監査で ${tc.name} が拒否されること`,
+        );
+        assert.equal(
+          existsSync(path.join(badOutDir, "nexum-desktop-v1.1-linux-x64.deb.sig")),
+          false,
+          `不正 .sig (${tc.name}) が outDir にコピーされないこと`,
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("--checksums-only: 4 ターゲット .sig 揃い時に 8 キー latest.json を決定論的生成し SHA256SUMS.txt へ収録する", () => {
+    const root = createMockRepo({ version: "1.1" });
+    writeMockBrand(root, {
+      appName: "AcmeForge",
+      cliName: "acmeforge",
+      repoUrl: "https://example.com/org/acmeforge/",
+    });
+    const distDir = path.join(root, "dist");
+    mkdirSync(distDir, { recursive: true });
+    populateAllFourUpdaterTargets(distDir, { version: "1.1", cliName: "acmeforge" });
+
+    try {
+      const res1 = generateChecksums({
+        dir: distDir,
+        noticesSrc: path.join(root, "THIRD_PARTY_NOTICES.html"),
+        root,
+        pubDate: "2026-12-13T12:34:56Z",
+        requireLatestJson: true,
+      });
+
+      assert.equal(res1.latestJsonSkipped, false);
+      assert.ok(res1.latestJsonPath && existsSync(res1.latestJsonPath));
+
+      const rawJson1 = readFileSync(res1.latestJsonPath, "utf8");
+      assert.equal(rawJson1.includes("\r"), false, "latest.json は LF 改行であること");
+      assert.equal(rawJson1.endsWith("\n"), true, "latest.json は末尾 LF であること");
+
+      const parsed = JSON.parse(rawJson1);
+      assert.deepEqual(Object.keys(parsed), ["notes", "platforms", "pub_date", "version"]);
+      assert.equal(parsed.version, "1.1.0");
+      assert.equal(parsed.notes, "AcmeForge v1.1");
+      assert.equal(parsed.pub_date, "2026-12-13T12:34:56Z");
+
+      const expectedKeys = [
+        "darwin-aarch64",
+        "darwin-aarch64-app",
+        "darwin-x86_64",
+        "darwin-x86_64-app",
+        "linux-x86_64",
+        "linux-x86_64-deb",
+        "windows-x86_64",
+        "windows-x86_64-nsis",
+      ];
+      assert.deepEqual(Object.keys(parsed.platforms), expectedKeys);
+      assert.equal(
+        parsed.platforms["windows-x86_64"].url,
+        "https://example.com/org/acmeforge/releases/download/v1.1/acmeforge-desktop-v1.1-windows-x64-setup.exe",
+      );
+      assert.equal(
+        parsed.platforms["windows-x86_64-nsis"].url,
+        parsed.platforms["windows-x86_64"].url,
+      );
+      assert.equal(
+        parsed.platforms["darwin-aarch64"].url,
+        "https://example.com/org/acmeforge/releases/download/v1.1/acmeforge-desktop-v1.1-macos-arm64.app.tar.gz",
+      );
+      assert.equal(
+        parsed.platforms["darwin-x86_64-app"].url,
+        "https://example.com/org/acmeforge/releases/download/v1.1/acmeforge-desktop-v1.1-macos-x64.app.tar.gz",
+      );
+      assert.equal(
+        parsed.platforms["linux-x86_64-deb"].url,
+        "https://example.com/org/acmeforge/releases/download/v1.1/acmeforge-desktop-v1.1-linux-x64.deb",
+      );
+
+      // latest.json と 4 つの .sig がすべて SHA256SUMS.txt に収録されていること。
+      const entryNames = res1.entries.map((e) => e.name);
+      assert.ok(entryNames.includes("latest.json"));
+      assert.ok(entryNames.includes("THIRD_PARTY_NOTICES.html"));
+      assert.equal(entryNames.filter((n) => n.endsWith(".sig")).length, 4);
+
+      // 決定論的出力検証: SOURCE_DATE_EPOCH=1797165296 (2026-12-13T12:34:56Z) で完全一致。
+      const res2 = generateChecksums({
+        dir: distDir,
+        noticesSrc: path.join(root, "THIRD_PARTY_NOTICES.html"),
+        root,
+        env: { SOURCE_DATE_EPOCH: String(Date.parse("2026-12-13T12:34:56Z") / 1000) },
+        requireLatestJson: true,
+      });
+      const rawJson2 = readFileSync(res2.latestJsonPath, "utf8");
+      assert.equal(rawJson2, rawJson1);
+      assert.equal(res2.content, res1.content);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("--checksums-only: 0 件安全スキップ vs --require-latest-json エラー、1〜3 件部分欠落エラーを検証する", () => {
+    const root = createMockRepo({ version: "1.1" });
+    writeMockBrand(root);
+    const emptySigDist = path.join(root, "dist-0");
+    mkdirSync(emptySigDist, { recursive: true });
+    writeFileSync(path.join(emptySigDist, "nexum-v1.1-linux-x64.tar.gz"), "archive", "utf8");
+
+    try {
+      // 0 件 + 未指定 -> 安全スキップ
+      const skipped = generateChecksums({
+        dir: emptySigDist,
+        noticesSrc: path.join(root, "THIRD_PARTY_NOTICES.html"),
+        root,
+      });
+      assert.equal(skipped.latestJsonSkipped, true);
+      assert.equal(skipped.latestJsonPath, null);
+      assert.equal(existsSync(path.join(emptySigDist, "latest.json")), false);
+
+      // 0 件 + --require-latest-json -> エラー
+      assert.throws(
+        () =>
+          generateChecksums({
+            dir: emptySigDist,
+            noticesSrc: path.join(root, "THIRD_PARTY_NOTICES.html"),
+            root,
+            requireLatestJson: true,
+          }),
+        /--require-latest-json/,
+      );
+
+      // 1〜3 件（部分欠落） -> --require-latest-json 未指定でも無条件エラー
+      for (const keepCount of [1, 2, 3]) {
+        const partialDist = path.join(root, `dist-partial-${keepCount}`);
+        mkdirSync(partialDist, { recursive: true });
+        const allFiles = populateAllFourUpdaterTargets(partialDist, { version: "1.1" });
+        for (let idx = keepCount; idx < allFiles.length; idx += 1) {
+          rmSync(path.join(partialDist, `${allFiles[idx]}.sig`));
+        }
+        assert.throws(
+          () =>
+            generateChecksums({
+              dir: partialDist,
+              noticesSrc: path.join(root, "THIRD_PARTY_NOTICES.html"),
+              root,
+              requireLatestJson: false,
+            }),
+          /部分欠落/,
+          `keepCount=${keepCount} で部分欠落エラーになるべき`,
+        );
+      }
+
+      // 本体ファイルが空（0 バイト）の場合もエラー
+      const emptyBinDist = path.join(root, "dist-empty-bin");
+      mkdirSync(emptyBinDist, { recursive: true });
+      const binFiles = populateAllFourUpdaterTargets(emptyBinDist, { version: "1.1" });
+      writeFileSync(path.join(emptyBinDist, binFiles[0]), "", "utf8");
+      assert.throws(
+        () =>
+          generateLatestJson({
+            dir: emptyBinDist,
+            root,
+            pubDate: "2026-12-13T00:00:00Z",
+          }),
+        /存在しないか空/,
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("Minisign 署名フォーマット自己監査: 不正フォーマットおよびバージョン不一致署名を確実に拒否する", () => {
+    const valid = makeValidMinisignSig({ version: "1.1.0" });
+    assert.equal(auditMinisignSignature(`${valid}\n`, "1.1.0", "ok.sig"), valid);
+
+    // version: フィールドが存在しない有効な 4 行 Minisign 署名も形式通過する。
+    const noVer = makeValidMinisignSig({ includeVersion: false });
+    assert.equal(auditMinisignSignature(noVer, "1.1.0", "nover.sig"), noVer);
+
+    // version: 不一致は拒否する。
+    const wrongVer = makeValidMinisignSig({ version: "1.0.0" });
+    assert.throws(
+      () => auditMinisignSignature(wrongVer, "1.1.0", "wrong-ver.sig"),
+      /バージョン不一致/,
+    );
+
+    // 非 Base64 文字列
+    assert.throws(
+      () => auditMinisignSignature("not valid base64!!!", "1.1.0", "bad-b64.sig"),
+      /Base64 デコードできません/,
+    );
+
+    // 行数不足（3 行）
+    const threeLines = Buffer.from(
+      ["untrusted comment: ok", Buffer.alloc(74, 1).toString("base64"), "trusted comment: ok"].join("\n"),
+      "utf8",
+    ).toString("base64");
+    assert.throws(
+      () => auditMinisignSignature(threeLines, "1.1.0", "three-lines.sig"),
+      /4 行構成/,
+    );
+
+    // 1 行目ヘッダ不正
+    const badLine1 = Buffer.from(
+      [
+        "wrong header: x",
+        Buffer.alloc(74, 1).toString("base64"),
+        "trusted comment: ok",
+        Buffer.alloc(64, 2).toString("base64"),
+      ].join("\n"),
+      "utf8",
+    ).toString("base64");
+    assert.throws(
+      () => auditMinisignSignature(badLine1, "1.1.0", "bad-line1.sig"),
+      /untrusted comment:/,
+    );
+
+    // 3 行目ヘッダ不正
+    const badLine3 = Buffer.from(
+      [
+        "untrusted comment: ok",
+        Buffer.alloc(74, 1).toString("base64"),
+        "not trusted: ok",
+        Buffer.alloc(64, 2).toString("base64"),
+      ].join("\n"),
+      "utf8",
+    ).toString("base64");
+    assert.throws(
+      () => auditMinisignSignature(badLine3, "1.1.0", "bad-line3.sig"),
+      /trusted comment: /,
+    );
+
+    // 3 行目コロン直後のスペース欠落（minisign-verify 0.3.2 準拠で拒否）
+    const badLine3NoSpace = Buffer.from(
+      [
+        "untrusted comment: ok",
+        Buffer.alloc(74, 1).toString("base64"),
+        "trusted comment:timestamp:1765584000\tfile:test.bin\tversion:1.1.0",
+        Buffer.alloc(64, 2).toString("base64"),
+      ].join("\n"),
+      "utf8",
+    ).toString("base64");
+    assert.throws(
+      () => auditMinisignSignature(badLine3NoSpace, "1.1.0", "bad-line3-nospace.sig"),
+      /trusted comment: /,
+    );
+
+    // 2 行目・4 行目の不正 Base64
+    const badLine2 = Buffer.from(
+      [
+        "untrusted comment: ok",
+        "***not-base64***",
+        "trusted comment: ok",
+        Buffer.alloc(64, 2).toString("base64"),
+      ].join("\n"),
+      "utf8",
+    ).toString("base64");
+    assert.throws(
+      () => auditMinisignSignature(badLine2, "1.1.0", "bad-line2.sig"),
+      /2 行目/,
+    );
+
+    const badLine4 = Buffer.from(
+      [
+        "untrusted comment: ok",
+        Buffer.alloc(74, 1).toString("base64"),
+        "trusted comment: ok",
+        "***not-base64***",
+      ].join("\n"),
+      "utf8",
+    ).toString("base64");
+    assert.throws(
+      () => auditMinisignSignature(badLine4, "1.1.0", "bad-line4.sig"),
+      /4 行目/,
+    );
+
+    // resolvePubDate の検証
+    assert.equal(resolvePubDate("2026-12-13T00:00:00Z"), "2026-12-13T00:00:00Z");
+    assert.equal(resolvePubDate(null, { SOURCE_DATE_EPOCH: "0" }), "1970-01-01T00:00:00Z");
+    assert.throws(() => resolvePubDate("not-a-date"), /--pub-date/);
+    assert.throws(() => resolvePubDate(null, { SOURCE_DATE_EPOCH: "abc" }), /SOURCE_DATE_EPOCH/);
+  });
+
+  it("CLI 経由の --checksums-only + --require-latest-json + --notes + --pub-date 実行が成功する", () => {
+    const root = createMockRepo({ version: "1.1" });
+    writeMockBrand(root);
+    const distDir = path.join(root, "dist");
+    mkdirSync(distDir, { recursive: true });
+    populateAllFourUpdaterTargets(distDir, { version: "1.1" });
+
+    try {
+      const cli = spawnSync(
+        process.execPath,
+        [
+          SCRIPT_PATH,
+          "--checksums-only",
+          "--dir",
+          distDir,
+          "--notices-src",
+          path.join(root, "THIRD_PARTY_NOTICES.html"),
+          "--root",
+          root,
+          "--pub-date",
+          "2026-12-13T15:00:00Z",
+          "--notes",
+          "Nexum v1.1 release notes",
+          "--require-latest-json",
+        ],
+        { encoding: "utf8" },
+      );
+      assert.equal(cli.status, 0, `stderr: ${cli.stderr}`);
+      assert.match(cli.stdout, /latest\.json/);
+      const latest = JSON.parse(readFileSync(path.join(distDir, "latest.json"), "utf8"));
+      assert.equal(latest.notes, "Nexum v1.1 release notes");
+      assert.equal(latest.pub_date, "2026-12-13T15:00:00Z");
+      assert.equal(latest.version, "1.1.0");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
