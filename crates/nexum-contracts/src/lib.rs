@@ -12,16 +12,19 @@ use ts_rs::TS;
 pub mod harness;
 pub mod remote;
 pub mod remote_pwa;
+pub mod resources;
 
 pub use harness::*;
 pub use remote::*;
 pub use remote_pwa::*;
+pub use resources::*;
 
 /// 全マイルストーン横断の JSON-RPC メソッド定数。
 pub mod rpc_methods {
     pub use crate::harness::rpc_methods::*;
     pub use crate::remote::rpc_methods::*;
     pub use crate::remote_pwa::rpc_methods::*;
+    pub use crate::resources::rpc_methods::*;
 }
 
 /// JSON-RPC プロトコルバージョン定数。
@@ -59,6 +62,7 @@ pub enum ErrorCode {
     ForbiddenOrigin,
     SsrfBlocked,
     ImportParseFailed,
+    PermissionDenied,
 }
 
 /// JSON-RPC 2.0 リクエスト封筒。
@@ -1577,6 +1581,15 @@ pub fn render_typescript_definitions() -> String {
         WsServerEnvelope::decl(&config),
         NexumBootstrapConfig::decl(&config),
         DaemonRuntimeInfo::decl(&config),
+        SystemResourcesSnapshotParams::decl(&config),
+        SystemResourceSummary::decl(&config),
+        DaemonResourceSummary::decl(&config),
+        ProcessResourceEntry::decl(&config),
+        SessionResourceGroup::decl(&config),
+        PtyResourceGroup::decl(&config),
+        SystemResourcesSnapshotResult::decl(&config),
+        SystemProcessTerminateParams::decl(&config),
+        SystemProcessTerminateResult::decl(&config),
     ];
 
     let mut out = String::new();
@@ -2731,5 +2744,134 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             .unwrap()["type"],
             "session_imported"
         );
+    }
+
+    #[test]
+    fn リソースモニター共有契約とpermission_deniedがjsonラウンドトリップしts定義に不整型を含まない()
+    {
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::PermissionDenied).expect("serialize"),
+            "\"permission_denied\""
+        );
+        assert_eq!(
+            rpc_methods::SYSTEM_RESOURCES_SNAPSHOT,
+            "system.resources.snapshot"
+        );
+        assert_eq!(
+            rpc_methods::SYSTEM_PROCESS_TERMINATE,
+            "system.process.terminate"
+        );
+
+        let snap_params = SystemResourcesSnapshotParams {
+            workspace_id: Some("ws_1".to_owned()),
+        };
+        let decoded_params: SystemResourcesSnapshotParams =
+            serde_json::from_str(&serde_json::to_string(&snap_params).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(decoded_params, snap_params);
+
+        let proc_entry = ProcessResourceEntry {
+            pid: 4242,
+            ppid: Some(1000),
+            name: "cargo".to_owned(),
+            cpu_percent: 12.5,
+            memory_bytes: 128 * 1024 * 1024,
+            uptime_secs: 95,
+            started_at_ms: Some(1_700_000_000_000),
+            depth: 1,
+            command_line: "cargo test --workspace".to_owned(),
+        };
+        let snapshot = SystemResourcesSnapshotResult {
+            captured_at_ms: 1_700_000_095_000,
+            system: SystemResourceSummary {
+                total_cpu_percent: 25.0,
+                logical_cpu_count: 8,
+                total_memory_bytes: 16 * 1024 * 1024 * 1024,
+                used_memory_bytes: 6 * 1024 * 1024 * 1024,
+            },
+            daemon: DaemonResourceSummary {
+                pid: 1000,
+                daemon_name: "nexumd".to_owned(),
+                cpu_percent: 0.4,
+                memory_bytes: 18 * 1024 * 1024,
+                uptime_ms: 120_000,
+            },
+            sessions: vec![SessionResourceGroup {
+                session_id: "ses_1".to_owned(),
+                workspace_id: "ws_1".to_owned(),
+                workspace_name: "demo".to_owned(),
+                session_title: "Build".to_owned(),
+                driver_id: "nexum-harness".to_owned(),
+                status: SessionStatus::Running,
+                total_cpu_percent: 12.5,
+                total_memory_bytes: 128 * 1024 * 1024,
+                process_count: 1,
+                in_process_harness: true,
+                processes: vec![proc_entry.clone()],
+            }],
+            ptys: vec![PtyResourceGroup {
+                pty_id: "pty_1".to_owned(),
+                workspace_id: "ws_1".to_owned(),
+                workspace_name: "demo".to_owned(),
+                shell: "pwsh".to_owned(),
+                cwd: "/repo".to_owned(),
+                alive: true,
+                total_cpu_percent: 0.2,
+                total_memory_bytes: 24 * 1024 * 1024,
+                process_count: 1,
+                processes: vec![proc_entry],
+            }],
+        };
+        let decoded_snap: SystemResourcesSnapshotResult =
+            serde_json::from_str(&serde_json::to_string(&snapshot).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(decoded_snap, snapshot);
+
+        let term_params = SystemProcessTerminateParams {
+            pid: 4242,
+            force: Some(false),
+        };
+        let decoded_term_params: SystemProcessTerminateParams =
+            serde_json::from_str(&serde_json::to_string(&term_params).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(decoded_term_params, term_params);
+
+        let term_result = SystemProcessTerminateResult {
+            pid: 4242,
+            terminated: true,
+            already_exited: false,
+            signal_sent: "SIGTERM".to_owned(),
+        };
+        let decoded_term_result: SystemProcessTerminateResult =
+            serde_json::from_str(&serde_json::to_string(&term_result).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(decoded_term_result, term_result);
+
+        let ts = render_typescript_definitions();
+        assert!(
+            !ts.contains("bigint"),
+            "TS definitions must not contain bigint"
+        );
+        assert!(
+            !ts.contains("Record<symbol, never>"),
+            "TS definitions must not contain Record<symbol, never>"
+        );
+        assert!(ts.contains("\"permission_denied\""));
+        for type_name in [
+            "SystemResourcesSnapshotParams",
+            "SystemResourceSummary",
+            "DaemonResourceSummary",
+            "ProcessResourceEntry",
+            "SessionResourceGroup",
+            "PtyResourceGroup",
+            "SystemResourcesSnapshotResult",
+            "SystemProcessTerminateParams",
+            "SystemProcessTerminateResult",
+        ] {
+            assert!(
+                ts.contains(&format!("export type {type_name} =")),
+                "missing TS export for {type_name}"
+            );
+        }
     }
 }

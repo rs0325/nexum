@@ -499,7 +499,8 @@
     "passkey_clone_detected": "Passkey の複製が検知されたため拒否しました",
     "forbidden_origin": "この接続元からは実行できません",
     "ssrf_blocked": "許可されていない宛先 URL です",
-    "import_parse_failed": "取り込むファイルを解析できません"
+    "import_parse_failed": "取り込むファイルを解析できません",
+    "permission_denied": "操作の権限がありません"
   },
   "remotes": {
     "title": "リモート",

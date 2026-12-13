@@ -713,6 +713,8 @@ mod tests {
             repo_url: "https://example.com/acmeforge".to_owned(),
             data_dir_name: "acmeforge".to_owned(),
             default_daemon_port: 48920,
+            updater_pubkey: None,
+            updater_endpoint: None,
         };
 
         // どちらも未存在なら None

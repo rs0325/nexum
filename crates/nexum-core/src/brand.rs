@@ -19,12 +19,32 @@ pub struct BrandConfig {
     pub repo_url: String,
     pub data_dir_name: String,
     pub default_daemon_port: u16,
+    #[serde(default)]
+    pub updater_pubkey: Option<String>,
+    #[serde(default)]
+    pub updater_endpoint: Option<String>,
 }
 
 impl BrandConfig {
     /// 埋め込み済み `branding/brand.toml` を解析して返す。
     pub fn load() -> Self {
-        toml::from_str(BRAND_TOML).expect("branding/brand.toml must be valid TOML")
+        Self::from_toml_str(BRAND_TOML).expect("branding/brand.toml must be valid TOML")
+    }
+
+    /// TOML 文字列から `BrandConfig` を解析する（単体テストおよび検証用）。
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(raw)
+    }
+
+    /// 前後空白を除去した有効なアップデータ設定 `(pubkey, endpoint)` を返す。
+    /// いずれか一方が未設定または空文字の場合は `None`（アップデータ無効）を返す。
+    pub fn updater_credentials(&self) -> Option<(&str, &str)> {
+        let pubkey = self.updater_pubkey.as_deref()?.trim();
+        let endpoint = self.updater_endpoint.as_deref()?.trim();
+        if pubkey.is_empty() || endpoint.is_empty() {
+            return None;
+        }
+        Some((pubkey, endpoint))
     }
 
     /// プラットフォームに応じたデーモン実行ファイル名を返す。
@@ -106,5 +126,69 @@ mod tests {
 
         let bin_name = brand.daemon_binary_name();
         assert!(bin_name.starts_with(&brand.daemon_name));
+
+        if let Some(endpoint) = brand.updater_endpoint.as_deref() {
+            let trimmed = endpoint.trim();
+            if !trimmed.is_empty() {
+                assert!(
+                    trimmed.starts_with("https://"),
+                    "updater_endpoint must start with https://"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn アップデータ認証情報の解析と正規化が全ケースで正しく動作する() {
+        let base = r#"
+app_name = "TestApp"
+cli_name = "testapp"
+daemon_name = "testappd"
+bundle_identifier = "com.example.testapp"
+repo_url = "https://example.com/testapp"
+data_dir_name = "testapp"
+default_daemon_port = 47820
+"#;
+
+        // 1. 両方未定義 → None（フォーク後方互換）
+        let omitted = BrandConfig::from_toml_str(base).expect("omitted fields must parse");
+        assert_eq!(omitted.updater_pubkey, None);
+        assert_eq!(omitted.updater_endpoint, None);
+        assert_eq!(omitted.updater_credentials(), None);
+
+        // 2. 両方有効（前後空白あり） → trim 済み Some((pubkey, endpoint))
+        let valid_toml = format!(
+            "{base}\nupdater_pubkey = \"  test-pubkey  \"\nupdater_endpoint = \"  https://example.com/latest.json  \"\n"
+        );
+        let valid = BrandConfig::from_toml_str(&valid_toml).expect("valid fields must parse");
+        assert_eq!(
+            valid.updater_credentials(),
+            Some(("test-pubkey", "https://example.com/latest.json"))
+        );
+
+        // 3. 空文字 → None
+        let empty_toml = format!("{base}\nupdater_pubkey = \"\"\nupdater_endpoint = \"\"\n");
+        let empty = BrandConfig::from_toml_str(&empty_toml).expect("empty fields must parse");
+        assert_eq!(empty.updater_credentials(), None);
+
+        // 4. 空白のみ → None
+        let ws_toml = format!(
+            "{base}\nupdater_pubkey = \"   \\t \"\nupdater_endpoint = \"https://example.com/latest.json\"\n"
+        );
+        let ws = BrandConfig::from_toml_str(&ws_toml).expect("whitespace pubkey must parse");
+        assert_eq!(ws.updater_credentials(), None);
+
+        let ws_endpoint_toml =
+            format!("{base}\nupdater_pubkey = \"test-pubkey\"\nupdater_endpoint = \"   \\n \"\n");
+        let ws_ep =
+            BrandConfig::from_toml_str(&ws_endpoint_toml).expect("whitespace endpoint must parse");
+        assert_eq!(ws_ep.updater_credentials(), None);
+
+        // 5. 片方のみ設定 → None
+        let only_endpoint_toml =
+            format!("{base}\nupdater_endpoint = \"https://example.com/latest.json\"\n");
+        let only_ep =
+            BrandConfig::from_toml_str(&only_endpoint_toml).expect("endpoint only must parse");
+        assert_eq!(only_ep.updater_credentials(), None);
     }
 }

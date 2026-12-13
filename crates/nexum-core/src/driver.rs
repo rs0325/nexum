@@ -114,6 +114,15 @@ pub trait LiveSession: Send + Sync {
 
     /// セッションと背後プロセスをグレースフル終了する。
     fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// このセッションが直接管理・起動している現在稼働中のルート OS 子プロセス PID 一覧。
+    ///
+    /// リソースモニター（タスクマネージャー）が各セッションに紐づく子孫プロセスツリーを
+    /// 帰属させるための拡張フック。既定実装は空ベクタを返し、既存の外部／フォーク
+    /// ドライバーとの完全な後方互換性を維持する。
+    fn tracked_pids(&self) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 /// 外部エージェント・内蔵ハーネス共通ドライバー契約。
@@ -158,5 +167,34 @@ mod tests {
             DriverError::InvalidState("busy".to_owned()).error_code(),
             ErrorCode::Conflict
         );
+    }
+
+    #[test]
+    fn live_sessionの既定tracked_pidsは空ベクタを返しdyn互換性を維持する() {
+        struct DummySession;
+
+        impl LiveSession for DummySession {
+            fn external_session_id(&self) -> Option<String> {
+                None
+            }
+
+            fn send_turn<'a>(
+                &'a self,
+                _input: DriverTurnInput,
+            ) -> BoxFuture<'a, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let session: Arc<dyn LiveSession> = Arc::new(DummySession);
+        assert!(session.tracked_pids().is_empty());
     }
 }

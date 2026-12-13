@@ -499,7 +499,8 @@
     "passkey_clone_detected": "Rejected because a cloned passkey was detected",
     "forbidden_origin": "Not allowed from this origin",
     "ssrf_blocked": "Destination URL is not allowed",
-    "import_parse_failed": "Could not parse the import file"
+    "import_parse_failed": "Could not parse the import file",
+    "permission_denied": "Permission denied"
   },
   "remotes": {
     "title": "Remote",

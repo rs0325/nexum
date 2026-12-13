@@ -17,7 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
+tauri-plugin-updater.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-nexumd = { path = "../nexumd", version = "1.0.0" }
+nexumd = { path = "../nexumd", version = "1.1.0" }

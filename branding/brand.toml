@@ -5,3 +5,5 @@ bundle_identifier = "dev.nexum.desktop"
 repo_url = "https://github.com/rs0325/nexum"
 data_dir_name = "nexum"
 default_daemon_port = 47820
+updater_endpoint = "https://github.com/rs0325/nexum/releases/latest/download/latest.json"
+updater_pubkey = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg5QjNCREJCNzk3OEMzMDAKUldRQXczaDV1NzJ6aVN4SnF1UDNPaHFMUjd2KzA5cEQ2WWhkTWRIWGtyQTFNcHlyZHd5V3NEc28K"

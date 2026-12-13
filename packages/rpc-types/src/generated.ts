@@ -9,7 +9,7 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target" | "secret_store_unavailable" | "secret_not_configured" | "auth_boundary_violation" | "invalid_harness_config" | "invalid_workflow_dag" | "hook_execution_failed" | "lease_fencing_rejected" | "lease_conflict_blocked" | "remote_connection_failed" | "db_operation_failed" | "pairing_expired_or_invalid" | "webauthn_verification_failed" | "passkey_clone_detected" | "forbidden_origin" | "ssrf_blocked" | "import_parse_failed";
+export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target" | "secret_store_unavailable" | "secret_not_configured" | "auth_boundary_violation" | "invalid_harness_config" | "invalid_workflow_dag" | "hook_execution_failed" | "lease_fencing_rejected" | "lease_conflict_blocked" | "remote_connection_failed" | "db_operation_failed" | "pairing_expired_or_invalid" | "webauthn_verification_failed" | "passkey_clone_detected" | "forbidden_origin" | "ssrf_blocked" | "import_parse_failed" | "permission_denied";
 
 export type JsonRpcRequest = { jsonrpc: string, id: JsonValue, method: string, params?: JsonValue, };
 
@@ -576,3 +576,117 @@ export type WsServerEnvelope = { seq_id: number, timestamp_ms: number, event: Da
 export type NexumBootstrapConfig = { daemon_http_url: string, daemon_ws_url: string, auth_token: string, launched_at_epoch_ms?: number, };
 
 export type DaemonRuntimeInfo = { pid: number, port: number, http_url: string, ws_url: string, token_path: string, version: string, };
+
+export type SystemResourcesSnapshotParams = { workspace_id?: string, };
+
+export type SystemResourceSummary = { 
+/**
+ * システム全体の平均 CPU 使用率（`0.0..=100.0`）。
+ */
+total_cpu_percent: number, 
+/**
+ * 論理 CPU コア数（1 以上）。
+ */
+logical_cpu_count: number, 
+/**
+ * 総物理メモリ（RAM）バイト数。
+ */
+total_memory_bytes: number, 
+/**
+ * 使用中物理メモリ（RAM）バイト数。
+ */
+used_memory_bytes: number, };
+
+export type DaemonResourceSummary = { pid: number, daemon_name: string, 
+/**
+ * システム全体比の CPU 使用率（`0.0..=100.0`）。
+ */
+cpu_percent: number, 
+/**
+ * 常駐セットサイズ（RSS）バイト数。
+ */
+memory_bytes: number, 
+/**
+ * デーモン起動からの経過ミリ秒。
+ */
+uptime_ms: number, };
+
+export type ProcessResourceEntry = { pid: number, ppid?: number, name: string, 
+/**
+ * システム全体比に正規化された CPU 使用率（`0.0..=100.0`）。
+ */
+cpu_percent: number, 
+/**
+ * 常駐セットサイズ（RSS）バイト数。
+ */
+memory_bytes: number, 
+/**
+ * プロセス稼働秒数。
+ */
+uptime_secs: number, 
+/**
+ * プロセス起動時刻（UNIX エポックミリ秒、OS から取得可能な場合のみ）。
+ */
+started_at_ms?: number, 
+/**
+ * グループ内ツリー深さ（ルート子プロセス = `0`、孫 = `1`、…）。
+ */
+depth: number, 
+/**
+ * 秘密情報マスクおよび最大 256 文字トリミング済みのコマンドライン。
+ */
+command_line: string, };
+
+export type SessionResourceGroup = { session_id: string, workspace_id: string, workspace_name: string, session_title: string, driver_id: string, status: SessionStatus, 
+/**
+ * 帰属する全子孫プロセスの合計 CPU 使用率（`0.0..=100.0`）。
+ */
+total_cpu_percent: number, 
+/**
+ * 帰属する全子孫プロセスの合計 RSS バイト数。
+ */
+total_memory_bytes: number, 
+/**
+ * 帰属する OS プロセス数（`processes.len()`）。
+ */
+process_count: number, 
+/**
+ * 内蔵ハーネス（本体がデーモンプロセス内でインプロセス実行されるドライバー）かどうか。
+ */
+in_process_harness: boolean, 
+/**
+ * ツリー行きがけ順（親→子）に並んだ帰属 OS プロセス一覧。
+ */
+processes: Array<ProcessResourceEntry>, };
+
+export type PtyResourceGroup = { pty_id: string, workspace_id: string, workspace_name: string, shell: string, cwd: string, alive: boolean, 
+/**
+ * ルートシェルおよび全子孫プロセスの合計 CPU 使用率（`0.0..=100.0`）。
+ */
+total_cpu_percent: number, 
+/**
+ * ルートシェルおよび全子孫プロセスの合計 RSS バイト数。
+ */
+total_memory_bytes: number, 
+/**
+ * 帰属する OS プロセス数（`processes.len()`）。
+ */
+process_count: number, 
+/**
+ * ツリー行きがけ順（ルートシェル→子孫）に並んだ帰属 OS プロセス一覧。
+ */
+processes: Array<ProcessResourceEntry>, };
+
+export type SystemResourcesSnapshotResult = { captured_at_ms: number, system: SystemResourceSummary, daemon: DaemonResourceSummary, sessions: Array<SessionResourceGroup>, ptys: Array<PtyResourceGroup>, };
+
+export type SystemProcessTerminateParams = { pid: number, 
+/**
+ * `true` 指定時は Unix でもグレースフル待機を省略して即時 `SIGKILL` を送出する（既定 `false`）。
+ */
+force?: boolean, };
+
+export type SystemProcessTerminateResult = { pid: number, terminated: boolean, already_exited: boolean, 
+/**
+ * 実際に適用された終了シグナル／API 名（`"SIGTERM"`, `"SIGTERM->SIGKILL"`, `"SIGKILL"`, `"TerminateProcess"`, `"none"`）。
+ */
+signal_sent: string, };
