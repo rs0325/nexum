@@ -67,6 +67,19 @@ pub trait WorkspaceRootResolver: Send + Sync {
 /// 親セッション ID に紐づく `SubagentSpawner` を生成するファクトリ型。
 pub type SubagentSpawnerFactory = Arc<dyn Fn(String) -> Arc<dyn SubagentSpawner> + Send + Sync>;
 
+/// 内蔵ハーネスによる最小トークン単発完了の応答結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinimalOneshotResult {
+    /// 生成されたテキスト本文。
+    pub text: String,
+    /// 実際に使用したプロバイダ・モデル表記（`<provider_id>::<model_id>`）。
+    pub model_used: String,
+    /// 入力トークン数（プロバイダから報告された場合）。
+    pub input_tokens: Option<u64>,
+    /// 出力トークン数（プロバイダから報告された場合）。
+    pub output_tokens: Option<u64>,
+}
+
 /// 内蔵カスタム可能ハーネスドライバー（`driver_id = "nexum-harness"`）。
 pub struct NexumHarnessDriver {
     data_dir: PathBuf,
@@ -167,6 +180,84 @@ impl NexumHarnessDriver {
         };
         let record = live.manual_compact(custom_instructions, seq_id).await?;
         Ok(Some(record))
+    }
+
+    /// MCP・stdio フック・ツール定義・`AGENTS.md` を一切読み込まず、
+    /// 最小トークンで 1 往復の単発推論を実行する（略語解説エージェント等の軽量用途向け）。
+    ///
+    /// 認証二層分離規約（`AuthLayer::ApiKeyOrIam`）に従い、必ず `preflight_check_route` で
+    /// `SecretStore` の API キー / IAM または `NoneLocalOnly` ループバック境界を事前検証する。
+    pub async fn complete_oneshot_minimal(
+        &self,
+        workspace_root: Option<&std::path::Path>,
+        harness_name: Option<&str>,
+        model_override: Option<&str>,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_output_tokens: Option<u32>,
+    ) -> Result<MinimalOneshotResult, DriverError> {
+        const DEFAULT_MINIMAL_MAX_OUTPUT_TOKENS: u32 = 320;
+
+        let harness_name = harness_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let repo = HarnessRepository::new(workspace_root.map(PathBuf::from));
+        let loaded = repo.get(harness_name).map_err(DriverError::from)?;
+        validate_harness_config(&loaded.config, workspace_root).map_err(DriverError::from)?;
+
+        let route = resolve_model_route(&loaded.config.models, None, model_override);
+        self.preflight_check_route(&route)
+            .map_err(DriverError::from)?;
+
+        let request = LlmChatRequest {
+            route: route.clone(),
+            system_prompt: system_prompt.to_owned(),
+            messages: vec![ChatMessage {
+                role: ChatRole::User,
+                content: user_prompt.to_owned(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            }],
+            tools: Vec::new(),
+            temperature: Some(0.1),
+            max_output_tokens: Some(max_output_tokens.unwrap_or(DEFAULT_MINIMAL_MAX_OUTPUT_TOKENS)),
+        };
+
+        let mut stream = self
+            .transport
+            .stream_chat(request)
+            .await
+            .map_err(DriverError::from)?;
+
+        let mut text = String::new();
+        let mut input_tokens: Option<u64> = None;
+        let mut output_tokens: Option<u64> = None;
+
+        while let Some(item) = stream.next().await {
+            match item.map_err(DriverError::from)? {
+                LlmStreamDelta::TextDelta { delta } => text.push_str(&delta),
+                LlmStreamDelta::Usage { usage } => {
+                    input_tokens =
+                        Some(input_tokens.unwrap_or(0).saturating_add(usage.input_tokens));
+                    output_tokens = Some(
+                        output_tokens
+                            .unwrap_or(0)
+                            .saturating_add(usage.output_tokens),
+                    );
+                }
+                LlmStreamDelta::Done => break,
+                LlmStreamDelta::ThoughtDelta { .. } | LlmStreamDelta::ToolCallRequested { .. } => {}
+            }
+        }
+
+        Ok(MinimalOneshotResult {
+            text,
+            model_used: format!("{}::{}", route.provider_id, route.model_id),
+            input_tokens,
+            output_tokens,
+        })
     }
 
     /// 通信開始前にプロバイダ定義と認証情報（OS キーリング / ループバック境界）を検証する。
@@ -2236,5 +2327,158 @@ mcp_allow = []
                 advertised[0]
             );
         }
+    }
+
+    struct CapturingOneshotTransport {
+        seen_requests: Arc<std::sync::Mutex<Vec<LlmChatRequest>>>,
+        response_text: String,
+    }
+
+    #[async_trait]
+    impl LlmTransport for CapturingOneshotTransport {
+        async fn stream_chat(
+            &self,
+            request: LlmChatRequest,
+        ) -> Result<LlmDeltaStream, HarnessError> {
+            self.seen_requests.lock().unwrap().push(request);
+            let deltas = vec![
+                LlmStreamDelta::TextDelta {
+                    delta: self.response_text.clone(),
+                },
+                LlmStreamDelta::Usage {
+                    usage: LlmTokenUsage {
+                        input_tokens: 42,
+                        output_tokens: 18,
+                        estimated_cost_usd: 0.0,
+                    },
+                },
+                LlmStreamDelta::Done,
+            ];
+            Ok(Box::pin(futures_util::stream::iter(
+                deltas.into_iter().map(Ok),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_oneshot_minimalがツール無し320トークン上限で1往復完了しagents_mdやフックを起動しない()
+     {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+        // AGENTS.md が存在しても読み込まれないことを検証する
+        std::fs::write(ws.join("AGENTS.md"), "SECRET_AGENTS_MD_MARKER_DO_NOT_LOAD")
+            .expect("write AGENTS.md");
+
+        let secrets = Arc::new(InMemorySecretStore::new());
+        secrets
+            .set_provider_key("openai", "sk-test-oneshot".into())
+            .expect("set key");
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = Arc::new(CapturingOneshotTransport {
+            seen_requests: Arc::clone(&seen),
+            response_text: r#"{"expansion":"Branch Coverage","summary":"分岐網羅"}"#.to_owned(),
+        });
+        let driver =
+            NexumHarnessDriver::new(data_dir, secrets, load_builtin_providers(), transport);
+
+        let res = driver
+            .complete_oneshot_minimal(
+                Some(&ws),
+                None,
+                Some("openai::gpt-4.1-mini"),
+                "Return JSON only.",
+                "Explain C1",
+                None,
+            )
+            .await
+            .expect("complete_oneshot_minimal");
+
+        assert!(res.text.contains("Branch Coverage"));
+        assert_eq!(res.model_used, "openai::gpt-4.1-mini");
+        assert_eq!(res.input_tokens, Some(42));
+        assert_eq!(res.output_tokens, Some(18));
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].tools.is_empty(), "tools must be empty");
+        assert_eq!(requests[0].max_output_tokens, Some(320));
+        assert_eq!(requests[0].system_prompt, "Return JSON only.");
+        assert!(
+            !requests[0]
+                .system_prompt
+                .contains("SECRET_AGENTS_MD_MARKER_DO_NOT_LOAD"),
+            "AGENTS.md must not be loaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_oneshot_minimalがキー未設定と非ループバックnone_local_onlyを事前検証で拒否する()
+     {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        let data_dir = tmp.path().join("data");
+        let harnesses_dir = crate::config::workspace_harnesses_dir(&ws);
+        std::fs::create_dir_all(&harnesses_dir).expect("create harnesses dir");
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+        // 非ループバック endpoint を指定した ollama ハーネス
+        let bad_local_toml = r#"
+schema_version = 1
+name = "bad_ollama"
+display_name = "Bad Ollama"
+description = "test"
+
+[models.primary]
+provider_id = "ollama"
+model_id = "llama3.2"
+endpoint = "https://remote.example.com/v1"
+"#;
+        std::fs::write(harnesses_dir.join("bad_ollama.toml"), bad_local_toml)
+            .expect("write bad_ollama.toml");
+
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = Arc::new(CapturingOneshotTransport {
+            seen_requests: Arc::clone(&seen),
+            response_text: "never".to_owned(),
+        });
+        let driver =
+            NexumHarnessDriver::new(data_dir, secrets, load_builtin_providers(), transport);
+
+        // 1. API キー未設定 -> SecretNotConfigured
+        let err_missing = driver
+            .complete_oneshot_minimal(
+                Some(&ws),
+                None,
+                Some("openai::gpt-4.1-mini"),
+                "sys",
+                "user",
+                None,
+            )
+            .await
+            .expect_err("must fail without secret");
+        assert_eq!(
+            err_missing.error_code(),
+            nexum_contracts::ErrorCode::SecretNotConfigured
+        );
+
+        // 2. NoneLocalOnly 非ループバック -> AuthBoundaryViolation
+        let err_non_loopback = driver
+            .complete_oneshot_minimal(Some(&ws), Some("bad_ollama"), None, "sys", "user", None)
+            .await
+            .expect_err("must reject non-loopback endpoint");
+        assert_eq!(
+            err_non_loopback.error_code(),
+            nexum_contracts::ErrorCode::AuthBoundaryViolation
+        );
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "transport must not be called when preflight check fails"
+        );
     }
 }
