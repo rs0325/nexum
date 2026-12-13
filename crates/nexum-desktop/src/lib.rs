@@ -5,4 +5,5 @@ pub use nexum_core::brand;
 pub mod daemon;
 pub mod state;
 pub mod tray;
+pub mod updater;
 pub mod window;

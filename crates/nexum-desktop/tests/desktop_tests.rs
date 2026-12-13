@@ -9,13 +9,20 @@ use nexum_core::secrets::InMemorySecretStore;
 use nexum_desktop::bench::{BenchState, StartupBenchReport};
 use nexum_desktop::brand::{BrandConfig, manifest_version, simver};
 use nexum_desktop::daemon::{
-    ensure_daemon_running_with_binary, fetch_health, shutdown_daemon, try_connect_existing,
+    ensure_daemon_running_with_binary, fetch_health, shutdown_daemon, stop_running_daemon_and_wait,
+    try_connect_existing,
 };
 use nexum_desktop::state::{
     AppRuntimeState, DEFAULT_IDLE_RELEASE_SECS, ExitDisposition, MainWindowPhase, ShowAction,
     WindowResidency, exit_disposition, parse_cli_args,
 };
-use nexum_desktop::window::{build_initialization_script, is_allowed_webview_url};
+use nexum_desktop::updater::{
+    UpdaterCoordinator, UpdaterPhase, UpdaterStateSnapshot, validate_https_public_url,
+    validate_minisign_pubkey, validate_minisign_signature,
+};
+use nexum_desktop::window::{
+    build_initialization_script, build_updater_state_push_script, is_allowed_webview_url,
+};
 use nexumd::{DaemonOptions, RunningDaemon, ServerConfig, start_daemon_with_options};
 
 async fn start_test_daemon(config: ServerConfig) -> std::io::Result<RunningDaemon> {
@@ -146,6 +153,13 @@ fn initialization_script_escapes_json_and_defines_bridge() {
     let null_script = build_initialization_script(None);
     assert!(null_script.contains("window.__NEXUM_BOOTSTRAP__ = null;"));
     assert!(null_script.contains("window.__NEXUM_GET_BOOTSTRAP__ = function(opts)"));
+    assert!(null_script.contains("window.__NEXUM_UPDATER__ = {"));
+    assert!(null_script.contains("window.__NEXUM_TRIGGER_UPDATER_STATE__ = function(snapshot)"));
+    assert!(null_script.contains("updater_get_state"));
+    assert!(null_script.contains("updater_check"));
+    assert!(null_script.contains("updater_download_and_install"));
+    assert!(null_script.contains("Promise.reject(new Error(\"tauri invoke unavailable\"))"));
+    assert!(!null_script.contains("return Promise.resolve(null);"));
 }
 
 #[test]
@@ -737,4 +751,684 @@ async fn daemon_auto_spawns_real_binary_when_available() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("spawned daemon was still reachable after system.shutdown");
+}
+
+#[test]
+fn validate_https_public_url_enforces_https_and_blocks_ssrf_targets() {
+    // 本番モードで許可される公開 HTTPS URL
+    let allowed = [
+        "https://github.com/rs0325/nexum/releases/latest/download/latest.json",
+        "https://objects.githubusercontent.com/release/app.exe",
+        "https://93.184.216.34/latest.json",
+        "https://[2606:2800:220:1:248:1893:25c8:1946]/latest.json",
+    ];
+    for raw in allowed {
+        let url = tauri::Url::parse(raw).expect("valid url");
+        assert!(
+            validate_https_public_url(&url, false).is_ok(),
+            "should allow public https url: {raw}"
+        );
+    }
+
+    // 本番モードで必ず拒否すべき危険 URL
+    let denied = [
+        "http://github.com/rs0325/nexum/releases/latest/download/latest.json",
+        "https://user:pass@github.com/latest.json",
+        "https://user@github.com/latest.json",
+        "https://localhost/latest.json",
+        "https://sub.localhost/latest.json",
+        "https://localhost./latest.json",
+        "https://127.0.0.1/latest.json",
+        "https://127.0.0.2:8443/latest.json",
+        "https://10.0.0.1/latest.json",
+        "https://172.16.0.1/latest.json",
+        "https://192.168.1.1/latest.json",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://0.0.0.0/latest.json",
+        "https://100.64.0.1/latest.json",
+        "https://[::1]/latest.json",
+        "https://[::]/latest.json",
+        "https://[fc00::1]/latest.json",
+        "https://[fd12:3456:789a::1]/latest.json",
+        "https://[fe80::1]/latest.json",
+        "https://[::ffff:127.0.0.1]/latest.json",
+        "https://[::ffff:10.0.0.1]/latest.json",
+        "https://[::ffff:93.184.216.34]/latest.json",
+        "file:///etc/passwd",
+    ];
+    for raw in denied {
+        let url = tauri::Url::parse(raw).expect("valid url");
+        assert!(
+            validate_https_public_url(&url, false).is_err(),
+            "should deny unsafe url in production mode: {raw}"
+        );
+    }
+
+    // テスト専用ループバック許可モードでも、非ループバック http:// や userinfo は拒否する
+    let loopback_ok = [
+        "http://127.0.0.1:18080/latest.json",
+        "http://localhost:18080/latest.json",
+        "http://[::1]:18080/latest.json",
+    ];
+    for raw in loopback_ok {
+        let url = tauri::Url::parse(raw).expect("valid url");
+        assert!(
+            validate_https_public_url(&url, true).is_ok(),
+            "should allow loopback in test mode: {raw}"
+        );
+    }
+
+    let still_denied = [
+        "http://example.com/latest.json",
+        "http://10.0.0.1/latest.json",
+        "http://user:pass@127.0.0.1:18080/latest.json",
+    ];
+    for raw in still_denied {
+        let url = tauri::Url::parse(raw).expect("valid url");
+        assert!(
+            validate_https_public_url(&url, true).is_err(),
+            "should deny non-loopback or userinfo even in test mode: {raw}"
+        );
+    }
+}
+
+#[test]
+fn updater_state_snapshot_matches_json_contract_and_escapes_push_script() {
+    let phases = [
+        (UpdaterPhase::Disabled, "\"disabled\""),
+        (UpdaterPhase::Idle, "\"idle\""),
+        (UpdaterPhase::Checking, "\"checking\""),
+        (UpdaterPhase::UpToDate, "\"up_to_date\""),
+        (UpdaterPhase::Available, "\"available\""),
+        (UpdaterPhase::Downloading, "\"downloading\""),
+        (UpdaterPhase::Verifying, "\"verifying\""),
+        (UpdaterPhase::ShuttingDownDaemon, "\"shutting_down_daemon\""),
+        (UpdaterPhase::Installing, "\"installing\""),
+        (UpdaterPhase::Restarting, "\"restarting\""),
+        (UpdaterPhase::Error, "\"error\""),
+    ];
+    for (phase, expected_json) in phases {
+        assert_eq!(
+            serde_json::to_string(&phase).expect("serialize phase"),
+            expected_json
+        );
+    }
+
+    let snapshot = UpdaterStateSnapshot {
+        enabled: true,
+        can_auto_install: false,
+        status: UpdaterPhase::Available,
+        current_version: "1.1.0".to_owned(),
+        available_version: Some("1.2.0".to_owned()),
+        release_notes: Some("notes </script>\u{2028}\u{2029} <ok>".to_owned()),
+        pub_date: Some("2026-01-01T00:00:00Z".to_owned()),
+        downloaded_bytes: 512,
+        total_bytes: Some(2048),
+        error_message: None,
+        checked_at_epoch_ms: Some(1_700_000_000_000),
+    };
+
+    let value = serde_json::to_value(&snapshot).expect("serialize snapshot");
+    assert_eq!(value["enabled"], true);
+    assert_eq!(value["canAutoInstall"], false);
+    assert_eq!(value["status"], "available");
+    assert_eq!(value["currentVersion"], "1.1.0");
+    assert_eq!(value["availableVersion"], "1.2.0");
+    assert_eq!(value["pubDate"], "2026-01-01T00:00:00Z");
+    assert_eq!(value["downloadedBytes"], 512);
+    assert_eq!(value["totalBytes"], 2048);
+    assert!(value["errorMessage"].is_null());
+    assert_eq!(value["checkedAtEpochMs"], 1_700_000_000_000u64);
+
+    let push_script = build_updater_state_push_script(&snapshot).expect("build push script");
+    assert!(push_script.contains("window.__NEXUM_TRIGGER_UPDATER_STATE__"));
+    assert!(!push_script.contains("</script>"));
+    assert!(push_script.contains("\\u003c/script\\u003e"));
+    assert!(push_script.contains("\\u2028"));
+    assert!(push_script.contains("\\u2029"));
+
+    // BrandConfig でアップデータ未構成時は Disabled になる
+    let disabled_brand = BrandConfig {
+        app_name: "TestApp".to_owned(),
+        cli_name: "testapp".to_owned(),
+        daemon_name: "testappd".to_owned(),
+        bundle_identifier: "com.example.testapp".to_owned(),
+        repo_url: "https://example.com/testapp".to_owned(),
+        data_dir_name: "testapp".to_owned(),
+        default_daemon_port: 47820,
+        updater_pubkey: None,
+        updater_endpoint: None,
+    };
+    let coord = UpdaterCoordinator::new(disabled_brand);
+    let init_snap = coord.snapshot();
+    assert!(!init_snap.enabled);
+    assert_eq!(init_snap.status, UpdaterPhase::Disabled);
+    assert_eq!(init_snap.current_version, manifest_version());
+
+    // explicit_exit 解除とキャッシュクリアのロールバック操作を検証
+    let tmp = TempDirGuard::new("updater-state-rollback");
+    let state = AppRuntimeState::new(
+        BrandConfig::load(),
+        tmp.path.clone(),
+        DEFAULT_IDLE_RELEASE_SECS,
+        BenchState::disabled(),
+    );
+    state.request_explicit_exit();
+    assert_eq!(state.exit_disposition(), ExitDisposition::AllowExit);
+    state.cancel_explicit_exit();
+    assert_eq!(
+        state.exit_disposition(),
+        ExitDisposition::PreventAndStayResident
+    );
+    state.store_bootstrap(
+        NexumBootstrapConfig {
+            daemon_http_url: "http://127.0.0.1:47820".to_owned(),
+            daemon_ws_url: "ws://127.0.0.1:47820/ws".to_owned(),
+            auth_token: "tok123".to_owned(),
+            launched_at_epoch_ms: None,
+        },
+        false,
+    );
+    assert!(state.bootstrap_snapshot().is_some());
+    state.clear_cached_bootstrap();
+    assert!(state.bootstrap_snapshot().is_none());
+}
+
+#[test]
+fn minisign_signature_validation_accepts_valid_and_rejects_tampered_or_mismatched() {
+    // テスト専用の使い捨て Minisign 公開鍵・バージョン付き署名ベクタ（`tauri signer` 形式、payload="test", version="2.0.0"）
+    let test_pubkey_b64 = encode_std_base64(
+        b"untrusted comment: minisign public key: A49EF4746FA6E6D7\n\
+RWTX5qZvdPSepDGWg2bz8n6ArQnBMwgQK1geVosorcbLzcunD+KJ+cYe",
+    );
+    let other_pubkey_b64 = encode_std_base64(
+        b"untrusted comment: minisign public key E7620F1842B4E81F\n\
+RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+    );
+    let valid_sig_b64 = encode_std_base64(
+        b"untrusted comment: signature from tauri secret key\n\
+RUTX5qZvdPSepPF2zsjvP/L/TQtBLRnWRvaq+4omK1UEugtQp/USrGiI1v762sDy3id3aor7bRC9ETyeot6lMHHrWoZ5hjUM1Qc=\n\
+trusted comment: timestamp:1791649051\tfile:payload\tversion:2.0.0\n\
+DDq2CLOEl5cQmC2eJRHlnZPVViOZsu1CjpPKQoei4A/XBfkDqGO0B+QMrcrHgEQ5qV3mne75tdFWhJpqUXh9AA==",
+    );
+    let unversioned_sig_b64 = encode_std_base64(
+        b"untrusted comment: signature from minisign secret key\n\
+RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
+trusted comment: timestamp:1633700835\tfile:test\tprehashed\n\
+wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==",
+    );
+
+    assert!(validate_minisign_pubkey(&test_pubkey_b64).is_ok());
+    assert!(validate_minisign_pubkey("").is_err());
+    assert!(validate_minisign_pubkey("not-valid-base64!!!").is_err());
+
+    // 正当署名（バージョン一致・v 接頭辞許容）を受理
+    assert!(validate_minisign_signature(&test_pubkey_b64, &valid_sig_b64, "2.0.0").is_ok());
+    assert!(validate_minisign_signature(&test_pubkey_b64, &valid_sig_b64, "v2.0.0").is_ok());
+
+    // バージョン不一致署名を拒否（ダウングレード防止）
+    assert!(validate_minisign_signature(&test_pubkey_b64, &valid_sig_b64, "2.1.0").is_err());
+
+    // 鍵 ID 不一致署名を拒否
+    assert!(validate_minisign_signature(&other_pubkey_b64, &valid_sig_b64, "2.0.0").is_err());
+
+    // バージョン記載欠落署名を拒否
+    assert!(validate_minisign_signature(&other_pubkey_b64, &unversioned_sig_b64, "2.0.0").is_err());
+
+    // 改ざん・不正フォーマット署名を拒否
+    assert!(validate_minisign_signature(&test_pubkey_b64, "!!!corrupted!!!", "2.0.0").is_err());
+    let truncated_sig = encode_std_base64(b"untrusted comment: short\nAAAA");
+    assert!(validate_minisign_signature(&test_pubkey_b64, &truncated_sig, "2.0.0").is_err());
+}
+
+fn encode_std_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn stop_running_daemon_and_wait_stops_running_and_returns_false_when_absent() {
+    let empty_tmp = TempDirGuard::new("stop-absent");
+    let stopped = stop_running_daemon_and_wait(&empty_tmp.path, None, Duration::from_secs(2))
+        .await
+        .expect("absent daemon must return Ok(false)");
+    assert!(!stopped);
+
+    let tmp = TempDirGuard::new("stop-running");
+    let running = start_test_daemon(ServerConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        data_dir: tmp.path.clone(),
+        heartbeat_interval: Duration::from_secs(30),
+    })
+    .await
+    .expect("start_test_daemon");
+
+    let stopped = stop_running_daemon_and_wait(&tmp.path, None, Duration::from_secs(5))
+        .await
+        .expect("stop_running_daemon_and_wait should succeed");
+    assert!(stopped);
+    assert!(
+        !tmp.path.join("daemon.json").exists(),
+        "daemon.json must be removed after stop_running_daemon_and_wait"
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), running.wait())
+        .await
+        .expect("daemon wait timed out")
+        .expect("daemon exited with error");
+
+    // 停止完了後に再呼び出しすると Ok(false)
+    let stopped_again = stop_running_daemon_and_wait(&tmp.path, None, Duration::from_secs(2))
+        .await
+        .expect("already stopped daemon must return Ok(false)");
+    assert!(!stopped_again);
+}
+
+/// モック HTTP サーバー用に、ヘッダ終端（`\r\n\r\n`）および `Content-Length` 分のボディを完読する。
+async fn read_mock_http_request(stream: &mut tokio::net::TcpStream) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
+    const MAX_MOCK_REQUEST_BYTES: usize = 64 * 1024;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let mut header_end: Option<usize> = None;
+    let mut expected_total_len: Option<usize> = None;
+
+    loop {
+        if let Some(total_len) = expected_total_len
+            && buf.len() >= total_len
+        {
+            break;
+        }
+        if buf.len() >= MAX_MOCK_REQUEST_BYTES {
+            return None;
+        }
+
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let body_start = pos + 4;
+            let header_text = String::from_utf8_lossy(&buf[..pos]);
+            let content_length = header_text
+                .lines()
+                .skip(1)
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let total_len = body_start.checked_add(content_length)?;
+            if total_len > MAX_MOCK_REQUEST_BYTES {
+                return None;
+            }
+            header_end = Some(pos);
+            expected_total_len = Some(total_len);
+        }
+    }
+
+    let total_len = expected_total_len?;
+    if buf.len() < total_len {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[..total_len]).into_owned())
+}
+
+#[tokio::test]
+async fn outdated_daemon_is_gracefully_swapped_to_new_version_on_same_port() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let brand = BrandConfig::load();
+    let binary_path = find_daemon_binary(&brand.daemon_binary_name());
+    let tmp = TempDirGuard::new("version-swap");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port for mock old daemon");
+    let port = listener.local_addr().expect("local addr").port();
+    let token = "old-version-daemon-token-012345";
+    let token_path = tmp.path.join("daemon.token");
+    let json_path = tmp.path.join("daemon.json");
+    fs::write(&token_path, token).expect("write old token");
+
+    let old_info = DaemonRuntimeInfo {
+        pid: 999_999,
+        port,
+        http_url: format!("http://127.0.0.1:{port}"),
+        ws_url: format!("ws://127.0.0.1:{port}/ws"),
+        token_path: token_path.to_string_lossy().into_owned(),
+        version: "1.0".to_owned(),
+    };
+    fs::write(
+        &json_path,
+        serde_json::to_string(&old_info).expect("serialize old daemon info"),
+    )
+    .expect("write old daemon.json");
+
+    let shutdown_called = Arc::new(AtomicBool::new(false));
+    let shutdown_flag = Arc::clone(&shutdown_called);
+    let json_path_for_task = json_path.clone();
+    let expected_auth = format!("authorization: bearer {token}");
+
+    let mock_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream).await else {
+                continue;
+            };
+            if req.starts_with("GET /health ") {
+                let body = r#"{"status":"ok","version":"1.0","pid":999999,"uptime_ms":100}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            } else if req.starts_with("POST /api/rpc ")
+                && req.to_ascii_lowercase().contains(&expected_auth)
+                && req.contains("system.shutdown")
+            {
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"shutting_down":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                drop(stream);
+                shutdown_flag.store(true, Ordering::SeqCst);
+                let _ = fs::remove_file(&json_path_for_task);
+                break;
+            } else {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        }
+    });
+
+    // 旧版（1.0）が同一ポートで稼働中の状態から、現行版（simver）へ自動入替する
+    let session = ensure_daemon_running_with_binary(
+        &binary_path,
+        &tmp.path,
+        Some(port),
+        simver(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("should swap outdated daemon and start new version on same port");
+
+    mock_task.await.expect("mock task completed");
+    assert!(
+        shutdown_called.load(Ordering::SeqCst),
+        "old daemon must receive system.shutdown"
+    );
+    assert!(session.daemon_spawned);
+    assert_eq!(
+        session.bootstrap.daemon_http_url,
+        format!("http://127.0.0.1:{port}")
+    );
+
+    let health = fetch_health(&session.bootstrap.daemon_http_url, Duration::from_secs(1))
+        .await
+        .expect("new daemon health");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.version, simver());
+
+    let stopped =
+        stop_running_daemon_and_wait(&tmp.path, Some(&session.bootstrap), Duration::from_secs(5))
+            .await
+            .expect("stop swapped daemon");
+    assert!(stopped);
+}
+
+#[tokio::test]
+async fn outdated_daemon_swap_returns_timed_out_with_version_and_pid_details() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDirGuard::new("version-swap-timeout");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    let token = "stuck-old-daemon-token-987654";
+    let token_path = tmp.path.join("daemon.token");
+    let json_path = tmp.path.join("daemon.json");
+    fs::write(&token_path, token).expect("write token");
+
+    let old_pid = 424_242u32;
+    let old_info = DaemonRuntimeInfo {
+        pid: old_pid,
+        port,
+        http_url: format!("http://127.0.0.1:{port}"),
+        ws_url: format!("ws://127.0.0.1:{port}/ws"),
+        token_path: token_path.to_string_lossy().into_owned(),
+        version: "0.9".to_owned(),
+    };
+    fs::write(
+        &json_path,
+        serde_json::to_string(&old_info).expect("serialize old daemon info"),
+    )
+    .expect("write daemon.json");
+
+    // system.shutdown を受けても終了せず /health を返し続けるスタックモック
+    let stuck_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream).await else {
+                continue;
+            };
+            if req.starts_with("GET /health ") {
+                let body = r#"{"status":"ok","version":"0.9","pid":424242,"uptime_ms":100}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if req.starts_with("POST /api/rpc ") {
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"shutting_down":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            let _ = stream.flush().await;
+        }
+    });
+
+    let err = ensure_daemon_running_with_binary(
+        std::path::Path::new("nonexistent-nexumd-binary"),
+        &tmp.path,
+        Some(port),
+        simver(),
+        Duration::from_millis(200),
+    )
+    .await
+    .expect_err("stuck outdated daemon must fail with TimedOut");
+
+    stuck_task.abort();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("0.9"),
+        "error must include running_version: {msg}"
+    );
+    assert!(
+        msg.contains(simver()),
+        "error must include expected_version: {msg}"
+    );
+    assert!(
+        msg.contains(&old_pid.to_string()),
+        "error must include pid: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn stop_running_daemon_waits_for_daemon_json_removal_when_shutdown_rpc_closes_early() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDirGuard::new("stop-race-early-close");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    let token = "race-daemon-token-012345";
+    let token_path = tmp.path.join("daemon.token");
+    let json_path = tmp.path.join("daemon.json");
+    fs::write(&token_path, token).expect("write token");
+
+    let info = DaemonRuntimeInfo {
+        pid: 313_370,
+        port,
+        http_url: format!("http://127.0.0.1:{port}"),
+        ws_url: format!("ws://127.0.0.1:{port}/ws"),
+        token_path: token_path.to_string_lossy().into_owned(),
+        version: simver().to_owned(),
+    };
+    fs::write(&json_path, serde_json::to_string(&info).expect("serialize")).expect("write json");
+
+    let json_path_for_task = json_path.clone();
+    let mock_task = tokio::spawn(async move {
+        // 1 回目の /health は 200 OK
+        if let Ok((mut stream, _)) = listener.accept().await
+            && let Some(req) = read_mock_http_request(&mut stream).await
+            && req.starts_with("GET /health ")
+        {
+            let body = format!(
+                r#"{{"status":"ok","version":"{}","pid":313370,"uptime_ms":50}}"#,
+                simver()
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+        // 2 回目の POST /api/rpc は応答せず切断し（RPC 失敗を模擬）、リスナーを閉じた後に遅延して daemon.json を削除する
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = read_mock_http_request(&mut stream).await;
+            drop(stream);
+        }
+        drop(listener);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = fs::remove_file(&json_path_for_task);
+    });
+
+    let stopped = stop_running_daemon_and_wait(&tmp.path, None, Duration::from_secs(3))
+        .await
+        .expect("should wait for daemon.json removal instead of failing early");
+    assert!(stopped);
+    assert!(!json_path.exists());
+    mock_task.await.expect("mock task completed");
+}
+
+#[tokio::test]
+async fn outdated_daemon_swap_preserves_non_timeout_error_kind() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDirGuard::new("version-swap-http-500");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    let token = "err-kind-daemon-token-987654";
+    let token_path = tmp.path.join("daemon.token");
+    let json_path = tmp.path.join("daemon.json");
+    fs::write(&token_path, token).expect("write token");
+
+    let old_info = DaemonRuntimeInfo {
+        pid: 515_151,
+        port,
+        http_url: format!("http://127.0.0.1:{port}"),
+        ws_url: format!("ws://127.0.0.1:{port}/ws"),
+        token_path: token_path.to_string_lossy().into_owned(),
+        version: "0.8".to_owned(),
+    };
+    fs::write(
+        &json_path,
+        serde_json::to_string(&old_info).expect("serialize"),
+    )
+    .expect("write json");
+
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream).await else {
+                continue;
+            };
+            if req.starts_with("GET /health ") {
+                let body = r#"{"status":"ok","version":"0.8","pid":515151,"uptime_ms":100}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if req.starts_with("POST /api/rpc ") {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+            let _ = stream.flush().await;
+        }
+    });
+
+    let err = ensure_daemon_running_with_binary(
+        std::path::Path::new("nonexistent-nexumd-binary"),
+        &tmp.path,
+        Some(port),
+        simver(),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err("HTTP 500 on shutdown must fail without collapsing to TimedOut");
+
+    server_task.abort();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    assert!(err.to_string().contains("HTTP 500"));
 }

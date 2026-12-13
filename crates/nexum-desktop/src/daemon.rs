@@ -78,6 +78,28 @@ pub(crate) fn read_confined_regular_file(
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 既存デーモン確認時のプローブ結果。
+#[derive(Debug, Clone)]
+pub(crate) enum ExistingDaemonProbe {
+    AbsentOrUnreachable,
+    Matching(NexumBootstrapConfig),
+    VersionMismatch {
+        bootstrap: NexumBootstrapConfig,
+        running_version: String,
+        pid: u32,
+    },
+}
+
+/// 停止完了待機時のポーリング間隔。
+const SHUTDOWN_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// 停止完了確認時の軽量ヘルスチェックタイムアウト。
+const SHUTDOWN_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Windows 環境で `daemon.json` 削除後に OS プロセス／ファイルハンドル解放を待つ猶予時間。
+#[cfg(target_os = "windows")]
+const WINDOWS_HANDLE_RELEASE_GRACE: Duration = Duration::from_millis(250);
+
 /// デーモン接続確立結果。
 #[derive(Debug, Clone)]
 pub struct DaemonSession {
@@ -85,13 +107,15 @@ pub struct DaemonSession {
     pub daemon_spawned: bool,
 }
 
-/// 既存稼働中の `nexumd` を再利用し、未起動であれば自動起動する。
+/// 既存稼働中の `nexumd` を再利用し、未起動または旧版であれば自動起動・入替する。
 pub async fn ensure_daemon_running(
     brand: &BrandConfig,
     data_dir: &Path,
 ) -> io::Result<DaemonSession> {
     let expected_version = simver();
-    if let Some(bootstrap) = try_connect_existing(data_dir, expected_version).await {
+    if let ExistingDaemonProbe::Matching(bootstrap) =
+        probe_existing_daemon(data_dir, expected_version).await
+    {
         return Ok(DaemonSession {
             bootstrap,
             daemon_spawned: false,
@@ -103,7 +127,7 @@ pub async fn ensure_daemon_running(
         .await
 }
 
-/// 指定バイナリとタイムアウトでデーモンの再利用または自動起動を行う（結合テストからも利用可能）。
+/// 指定バイナリとタイムアウトでデーモンの再利用・旧版入替または自動起動を行う（結合テストからも利用可能）。
 pub async fn ensure_daemon_running_with_binary(
     binary: &Path,
     data_dir: &Path,
@@ -111,11 +135,30 @@ pub async fn ensure_daemon_running_with_binary(
     expected_version: &str,
     timeout: Duration,
 ) -> io::Result<DaemonSession> {
-    if let Some(bootstrap) = try_connect_existing(data_dir, expected_version).await {
-        return Ok(DaemonSession {
+    match probe_existing_daemon(data_dir, expected_version).await {
+        ExistingDaemonProbe::Matching(bootstrap) => {
+            return Ok(DaemonSession {
+                bootstrap,
+                daemon_spawned: false,
+            });
+        }
+        ExistingDaemonProbe::VersionMismatch {
             bootstrap,
-            daemon_spawned: false,
-        });
+            running_version,
+            pid,
+        } => {
+            stop_running_daemon_and_wait(data_dir, Some(&bootstrap), timeout)
+                .await
+                .map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed to stop outdated daemon (running_version={running_version}, expected_version={expected_version}, pid={pid}): {err}"
+                        ),
+                    )
+                })?;
+        }
+        ExistingDaemonProbe::AbsentOrUnreachable => {}
     }
 
     let mut child = spawn_daemon_process(binary, data_dir, port_override)?;
@@ -153,11 +196,8 @@ pub async fn ensure_daemon_running_with_binary(
     ))
 }
 
-/// `<data_dir>/daemon.json` とトークンを厳格に検証・読み取り、`/health` が正常なら起動設定を返す。
-pub async fn try_connect_existing(
-    data_dir: &Path,
-    expected_version: &str,
-) -> Option<NexumBootstrapConfig> {
+/// `<data_dir>/daemon.json` と `daemon.token` を厳格に検証・読み取り、接続情報と PID を返す。
+fn read_existing_daemon_metadata(data_dir: &Path) -> Option<(NexumBootstrapConfig, u32)> {
     let data_dir_canon = fs::canonicalize(data_dir).ok()?;
     let info_path = data_dir.join("daemon.json");
     let info_text = read_confined_regular_file(&data_dir_canon, &info_path, MAX_DAEMON_JSON_BYTES)?;
@@ -183,19 +223,141 @@ pub async fn try_connect_existing(
         return None;
     }
 
-    let health = fetch_health(&info.http_url, HEALTH_CHECK_TIMEOUT)
-        .await
-        .ok()?;
-    if health.status != "ok" || health.version != expected_version {
-        return None;
+    Some((
+        NexumBootstrapConfig {
+            daemon_http_url: info.http_url,
+            daemon_ws_url: info.ws_url,
+            auth_token: token,
+            launched_at_epoch_ms: Some(current_epoch_ms()),
+        },
+        info.pid,
+    ))
+}
+
+/// 既存稼働デーモンの疎通とバージョン一致性をプローブする。
+pub(crate) async fn probe_existing_daemon(
+    data_dir: &Path,
+    expected_version: &str,
+) -> ExistingDaemonProbe {
+    let Some((bootstrap, pid)) = read_existing_daemon_metadata(data_dir) else {
+        return ExistingDaemonProbe::AbsentOrUnreachable;
+    };
+
+    let Ok(health) = fetch_health(&bootstrap.daemon_http_url, HEALTH_CHECK_TIMEOUT).await else {
+        return ExistingDaemonProbe::AbsentOrUnreachable;
+    };
+    if health.status != "ok" {
+        return ExistingDaemonProbe::AbsentOrUnreachable;
     }
 
-    Some(NexumBootstrapConfig {
-        daemon_http_url: info.http_url,
-        daemon_ws_url: info.ws_url,
-        auth_token: token,
-        launched_at_epoch_ms: Some(current_epoch_ms()),
-    })
+    if health.version == expected_version {
+        ExistingDaemonProbe::Matching(bootstrap)
+    } else {
+        ExistingDaemonProbe::VersionMismatch {
+            bootstrap,
+            running_version: health.version,
+            pid,
+        }
+    }
+}
+
+/// `<data_dir>/daemon.json` とトークンを厳格に検証・読み取り、`/health` が正常かつバージョン一致なら起動設定を返す。
+pub async fn try_connect_existing(
+    data_dir: &Path,
+    expected_version: &str,
+) -> Option<NexumBootstrapConfig> {
+    match probe_existing_daemon(data_dir, expected_version).await {
+        ExistingDaemonProbe::Matching(cfg) => Some(cfg),
+        ExistingDaemonProbe::AbsentOrUnreachable | ExistingDaemonProbe::VersionMismatch { .. } => {
+            None
+        }
+    }
+}
+
+/// `<data_dir>/daemon.json` が削除されたか、別 PID に置き換わったかを判定する。
+fn is_daemon_json_cleared_or_replaced(data_dir: &Path, expected_pid: Option<u32>) -> bool {
+    let info_path = data_dir.join("daemon.json");
+    match fs::symlink_metadata(&info_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(_) => {}
+    }
+
+    let Ok(data_dir_canon) = fs::canonicalize(data_dir) else {
+        return false;
+    };
+    let Some(raw) = read_confined_regular_file(&data_dir_canon, &info_path, MAX_DAEMON_JSON_BYTES)
+    else {
+        return matches!(
+            fs::symlink_metadata(&info_path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound
+        );
+    };
+
+    match (
+        expected_pid,
+        serde_json::from_str::<DaemonRuntimeInfo>(&raw),
+    ) {
+        (Some(old_pid), Ok(info)) => info.pid != old_pid,
+        _ => false,
+    }
+}
+
+/// 稼働中の `nexumd` へ `system.shutdown` を送信し、`/health` 不達かつ `daemon.json` 削除／別 PID 化まで待機する。
+///
+/// デーモンが未起動・既に不達の場合は `Ok(false)` を返す。停止完了を確認できた場合は `Ok(true)` を返す。
+pub async fn stop_running_daemon_and_wait(
+    data_dir: &Path,
+    fallback_bootstrap: Option<&NexumBootstrapConfig>,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let (bootstrap, expected_pid) = match read_existing_daemon_metadata(data_dir) {
+        Some((cfg, pid)) => (cfg, Some(pid)),
+        None => match fallback_bootstrap {
+            Some(cfg) => (cfg.clone(), None),
+            None => return Ok(false),
+        },
+    };
+
+    if fetch_health(&bootstrap.daemon_http_url, SHUTDOWN_HEALTH_PROBE_TIMEOUT)
+        .await
+        .is_err()
+    {
+        return Ok(false);
+    }
+
+    if let Err(err) = shutdown_daemon(&bootstrap).await {
+        let health_unreachable =
+            fetch_health(&bootstrap.daemon_http_url, SHUTDOWN_HEALTH_PROBE_TIMEOUT)
+                .await
+                .is_err();
+        if !health_unreachable {
+            return Err(err);
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let health_down = fetch_health(&bootstrap.daemon_http_url, SHUTDOWN_HEALTH_PROBE_TIMEOUT)
+            .await
+            .is_err();
+        let metadata_cleared = is_daemon_json_cleared_or_replaced(data_dir, expected_pid);
+        if health_down && metadata_cleared {
+            #[cfg(target_os = "windows")]
+            tokio::time::sleep(WINDOWS_HANDLE_RELEASE_GRACE).await;
+            return Ok(true);
+        }
+        tokio::time::sleep(SHUTDOWN_WAIT_POLL_INTERVAL).await;
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "timed out after {:?} waiting for daemon shutdown in {}",
+            timeout,
+            data_dir.display()
+        ),
+    ))
 }
 
 /// 開発ビルド時のフォールバック用デーモンバイナリ名。

@@ -3329,6 +3329,7 @@ dependencies = [
  "nexum-contracts",
  "nexum-core",
  "nexumd",
+ "reqwest",
  "serde",
  "serde_json",
  "tauri",

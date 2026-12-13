@@ -7,6 +7,7 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 
 use crate::brand::BrandConfig;
 use crate::state::{AppRuntimeState, MainWindowPhase, ShowAction};
+use crate::updater::UpdaterStateSnapshot;
 
 /// メインウィンドウの固定ラベル。
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -21,16 +22,21 @@ pub fn is_allowed_webview_url(url: &tauri::Url) -> bool {
     )
 }
 
-/// ブートストラップと Warm 再表示ブリッジを Tauri 許可オリジン限定で注入する JS を生成する。
+/// JS 文字列内へ安全に埋め込むため `<`, `>`, `\u{2028}`, `\u{2029}` をエスケープする。
+fn escape_json_for_js(raw_json: &str) -> String {
+    raw_json
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// ブートストラップ・Warm 再表示・アップデータブリッジを Tauri 許可オリジン限定で注入する JS を生成する。
 pub fn build_initialization_script(config: Option<&NexumBootstrapConfig>) -> String {
     let safe_json = match config {
         Some(cfg) => {
             let raw_json = serde_json::to_string(cfg).expect("NexumBootstrapConfig must serialize");
-            raw_json
-                .replace('<', "\\u003c")
-                .replace('>', "\\u003e")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029")
+            escape_json_for_js(&raw_json)
         }
         None => "null".to_owned(),
     };
@@ -41,6 +47,7 @@ var o = window.location && window.location.origin;\n\
 if (o !== \"tauri://localhost\" && o !== \"http://tauri.localhost\" && o !== \"https://tauri.localhost\") {{ return; }}\n\
 window.__NEXUM_BOOTSTRAP__ = {safe_json};\n\
 var warmListeners = [];\n\
+var updaterListeners = [];\n\
 window.__NEXUM_GET_BOOTSTRAP__ = function(opts) {{ \
 if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
 return window.__TAURI_INTERNALS__.invoke(\"get_bootstrap_config\", {{ refresh: !!(opts && opts.refresh) }}).then(function(cfg) {{ window.__NEXUM_BOOTSTRAP__ = cfg; return cfg; }}); \
@@ -66,8 +73,63 @@ if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
 window.__TAURI_INTERNALS__.invoke(\"report_warm_ready\", {{ reopenSeq: detail && detail.reopenSeq, warmReadyEpochMs: (detail && detail.warmReadyEpochMs) || Date.now() }}).catch(function(){{}}); \
 }} \
 }};\n\
+window.__NEXUM_TRIGGER_UPDATER_STATE__ = function(snapshot) {{ \
+var list = updaterListeners.slice(); \
+for (var i = 0; i < list.length; i++) {{ try {{ list[i](snapshot); }} catch (_) {{}} }} \
+}};\n\
+window.__NEXUM_UPDATER__ = {{ \
+getState: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"updater_get_state\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+check: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"updater_check\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+downloadAndInstall: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"updater_download_and_install\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+onStateChange: function(cb) {{ \
+if (typeof cb !== \"function\") {{ return function(){{}}; }} \
+updaterListeners.push(cb); \
+return function() {{ var idx = updaterListeners.indexOf(cb); if (idx >= 0) {{ updaterListeners.splice(idx, 1); }} }}; \
+}} \
+}};\n\
 }})();"
     )
+}
+
+/// アップデータ状態スナップショットを WebView へ安全にプッシュする JS 文を生成する。
+pub fn build_updater_state_push_script(snapshot: &UpdaterStateSnapshot) -> Option<String> {
+    let raw_json = serde_json::to_string(snapshot).ok()?;
+    let safe_json = escape_json_for_js(&raw_json);
+    Some(format!(
+        "window.__NEXUM_TRIGGER_UPDATER_STATE__ && window.__NEXUM_TRIGGER_UPDATER_STATE__({safe_json});"
+    ))
+}
+
+/// メインウィンドウが存在し許可オリジンにいる場合のみ、アップデータ状態スナップショットを WebView へ通知する。
+pub fn emit_updater_state(app: &AppHandle, snapshot: &UpdaterStateSnapshot) {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    if !window
+        .url()
+        .ok()
+        .is_some_and(|u| is_allowed_webview_url(&u))
+    {
+        return;
+    }
+    if let Some(script) = build_updater_state_push_script(snapshot) {
+        let _ = window.eval(script);
+    }
 }
 
 /// メインウィンドウを表示する。Stage 1 非表示時は即時 Warm 復帰、Stage 2 破棄済みなら動的再生成する。

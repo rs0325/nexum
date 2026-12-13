@@ -13,6 +13,7 @@ use nexum_contracts::{DaemonRuntimeInfo, NexumBootstrapConfig};
 use crate::bench::BenchState;
 use crate::brand::{BrandConfig, simver};
 use crate::daemon;
+use crate::updater::UpdaterCoordinator;
 
 /// 既定の Stage 1 → Stage 2 アイドル解放タイムアウト（秒）。
 pub const DEFAULT_IDLE_RELEASE_SECS: u64 = 300;
@@ -347,6 +348,7 @@ pub struct AppRuntimeState {
     daemon_spawned: AtomicBool,
     pub residency: WindowResidency,
     pub bench: BenchState,
+    pub updater: UpdaterCoordinator,
 }
 
 impl AppRuntimeState {
@@ -357,6 +359,7 @@ impl AppRuntimeState {
         idle_release_secs: u64,
         bench: BenchState,
     ) -> Self {
+        let updater = UpdaterCoordinator::new(brand.clone());
         Self {
             brand,
             data_dir,
@@ -366,6 +369,7 @@ impl AppRuntimeState {
             daemon_spawned: AtomicBool::new(false),
             residency: WindowResidency::new(idle_release_secs),
             bench,
+            updater,
         }
     }
 
@@ -382,6 +386,11 @@ impl AppRuntimeState {
     /// 明示終了フラグを立てる。
     pub fn request_explicit_exit(&self) {
         self.explicit_exit.store(true, Ordering::SeqCst);
+    }
+
+    /// 明示終了フラグを解除してトレイ常駐ガードを復元する（インストール失敗・キャンセル時のロールバック用）。
+    pub fn cancel_explicit_exit(&self) {
+        self.explicit_exit.store(false, Ordering::SeqCst);
     }
 
     /// 明示終了フラグが立っているか返す。
@@ -411,6 +420,20 @@ impl AppRuntimeState {
             .lock()
             .expect("bootstrap_cache mutex poisoned");
         *cache = Some(config);
+    }
+
+    /// キャッシュ済み起動設定をクリアする（アップデータによる `nexumd` 事前停止時に使用）。
+    pub fn clear_cached_bootstrap(&self) {
+        let mut cache = self
+            .bootstrap_cache
+            .lock()
+            .expect("bootstrap_cache mutex poisoned");
+        *cache = None;
+    }
+
+    /// デーモン起動・停止の直列化ロックを取得する。
+    pub async fn lock_bootstrap_op(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.bootstrap_op_lock.lock().await
     }
 
     /// Single-flight でブートストラップ設定を取得または再検証・再取得する。
