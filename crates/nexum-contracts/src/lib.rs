@@ -9,11 +9,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+pub mod glossary;
 pub mod harness;
 pub mod remote;
 pub mod remote_pwa;
 pub mod resources;
 
+pub use glossary::*;
 pub use harness::*;
 pub use remote::*;
 pub use remote_pwa::*;
@@ -21,6 +23,7 @@ pub use resources::*;
 
 /// 全マイルストーン横断の JSON-RPC メソッド定数。
 pub mod rpc_methods {
+    pub use crate::glossary::rpc_methods::*;
     pub use crate::harness::rpc_methods::*;
     pub use crate::remote::rpc_methods::*;
     pub use crate::remote_pwa::rpc_methods::*;
@@ -159,6 +162,16 @@ pub struct SystemInfoResult {
     pub pid: u32,
     #[ts(type = "number")]
     pub uptime_ms: u64,
+}
+
+/// `system.shutdown` RPC パラメータ型。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SystemShutdownParams {
+    /// `true` の場合、稼働中の `nexum-worker`（セッション・PTY）へ停止シグナルを送らずデタッチしたまま `nexumd` 本体のみを終了する。
+    /// 省略時または `false` の場合は従来どおり全ワーカーをクリーン停止してから終了する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preserve_workers: Option<bool>,
 }
 
 /// `system.shutdown` RPC 結果型。
@@ -1314,6 +1327,7 @@ pub fn render_typescript_definitions() -> String {
         HealthResponse::decl(&config),
         SystemPingResult::decl(&config),
         SystemInfoResult::decl(&config),
+        SystemShutdownParams::decl(&config),
         SystemShutdownResult::decl(&config),
         LeaseToken::decl(&config),
         ExecutionTarget::decl(&config),
@@ -1590,6 +1604,22 @@ pub fn render_typescript_definitions() -> String {
         SystemResourcesSnapshotResult::decl(&config),
         SystemProcessTerminateParams::decl(&config),
         SystemProcessTerminateResult::decl(&config),
+        GlossaryScope::decl(&config),
+        GlossaryEntrySource::decl(&config),
+        GlossaryCategoryKind::decl(&config),
+        GlossaryExtraSense::decl(&config),
+        GlossaryEntryRecord::decl(&config),
+        GlossaryListParams::decl(&config),
+        GlossaryListResult::decl(&config),
+        GlossaryUpsertParams::decl(&config),
+        GlossaryUpsertResult::decl(&config),
+        GlossaryDeleteParams::decl(&config),
+        GlossaryDeleteResult::decl(&config),
+        GlossarySettings::decl(&config),
+        GlossarySettingsUpdateParams::decl(&config),
+        GlossaryLanguage::decl(&config),
+        GlossaryExplainParams::decl(&config),
+        GlossaryExplainResult::decl(&config),
     ];
 
     let mut out = String::new();
@@ -2867,6 +2897,175 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             "SystemResourcesSnapshotResult",
             "SystemProcessTerminateParams",
             "SystemProcessTerminateResult",
+        ] {
+            assert!(
+                ts.contains(&format!("export type {type_name} =")),
+                "missing TS export for {type_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_2_ワーカーシャットダウンと略語アシスト共有契約がjsonラウンドトリップしts定義に不整型を含まない()
+     {
+        assert_eq!(rpc_methods::GLOSSARY_LIST, "glossary.list");
+        assert_eq!(rpc_methods::GLOSSARY_UPSERT, "glossary.upsert");
+        assert_eq!(rpc_methods::GLOSSARY_DELETE, "glossary.delete");
+        assert_eq!(rpc_methods::GLOSSARY_SETTINGS_GET, "glossary.settings.get");
+        assert_eq!(
+            rpc_methods::GLOSSARY_SETTINGS_UPDATE,
+            "glossary.settings.update"
+        );
+        assert_eq!(rpc_methods::GLOSSARY_EXPLAIN, "glossary.explain");
+
+        let shutdown_default: SystemShutdownParams =
+            serde_json::from_str("{}").expect("deserialize empty SystemShutdownParams");
+        assert_eq!(shutdown_default, SystemShutdownParams::default());
+        let shutdown_preserve = SystemShutdownParams {
+            preserve_workers: Some(true),
+        };
+        let decoded_shutdown: SystemShutdownParams = serde_json::from_str(
+            &serde_json::to_string(&shutdown_preserve).expect("serialize SystemShutdownParams"),
+        )
+        .expect("deserialize SystemShutdownParams");
+        assert_eq!(decoded_shutdown, shutdown_preserve);
+
+        let entry = GlossaryEntryRecord {
+            entry_id: "gls_1".to_owned(),
+            scope: GlossaryScope::Workspace,
+            workspace_id: Some("ws_1".to_owned()),
+            term: "C1".to_owned(),
+            term_key: "C1".to_owned(),
+            aliases: vec!["Branch Coverage".to_owned()],
+            expansion: Some("Branch Coverage".to_owned()),
+            summary: "分岐網羅基準".to_owned(),
+            context_note: Some("単体テスト計測で利用".to_owned()),
+            category: GlossaryCategoryKind::Testing,
+            extra_senses: vec![GlossaryExtraSense {
+                expansion: Some("Tier-1 Cache".to_owned()),
+                summary: "第1階層キャッシュ".to_owned(),
+                category: GlossaryCategoryKind::Architecture,
+            }],
+            source: GlossaryEntrySource::AgentCache,
+            agent_driver_id: Some("nexum-harness".to_owned()),
+            agent_model: Some("openai::gpt-4.1-mini".to_owned()),
+            created_at_ms: 1_765_620_000_000,
+            updated_at_ms: 1_765_620_000_100,
+        };
+        let decoded_entry: GlossaryEntryRecord = serde_json::from_str(
+            &serde_json::to_string(&entry).expect("serialize GlossaryEntryRecord"),
+        )
+        .expect("deserialize GlossaryEntryRecord");
+        assert_eq!(decoded_entry, entry);
+
+        let list_params = GlossaryListParams {
+            workspace_id: Some("ws_1".to_owned()),
+            include_global: Some(true),
+        };
+        let decoded_list_params: GlossaryListParams = serde_json::from_str(
+            &serde_json::to_string(&list_params).expect("serialize GlossaryListParams"),
+        )
+        .expect("deserialize GlossaryListParams");
+        assert_eq!(decoded_list_params, list_params);
+
+        let upsert_params = GlossaryUpsertParams {
+            scope: GlossaryScope::Workspace,
+            workspace_id: Some("ws_1".to_owned()),
+            term: "C1".to_owned(),
+            aliases: vec!["Branch Coverage".to_owned()],
+            expansion: Some("Branch Coverage".to_owned()),
+            summary: "分岐網羅基準".to_owned(),
+            context_note: None,
+            category: GlossaryCategoryKind::Testing,
+            extra_senses: vec![],
+            source: Some(GlossaryEntrySource::Manual),
+        };
+        let decoded_upsert: GlossaryUpsertParams = serde_json::from_str(
+            &serde_json::to_string(&upsert_params).expect("serialize GlossaryUpsertParams"),
+        )
+        .expect("deserialize GlossaryUpsertParams");
+        assert_eq!(decoded_upsert, upsert_params);
+
+        let settings = GlossarySettings {
+            annotations_enabled: true,
+            highlight_unknown_acronyms: true,
+            auto_extract_conversation: true,
+            agent_enabled: false,
+            driver_id: Some("nexum-harness".to_owned()),
+            model_override: Some("openai::gpt-4.1-mini".to_owned()),
+            harness_name: Some("default".to_owned()),
+            auto_cache: true,
+            max_context_chars: 300,
+            timeout_secs: 25,
+            updated_at_ms: 1_765_620_000_200,
+        };
+        let decoded_settings: GlossarySettings = serde_json::from_str(
+            &serde_json::to_string(&settings).expect("serialize GlossarySettings"),
+        )
+        .expect("deserialize GlossarySettings");
+        assert_eq!(decoded_settings, settings);
+
+        let explain_params = GlossaryExplainParams {
+            workspace_id: "ws_1".to_owned(),
+            term: "C1".to_owned(),
+            context_excerpt: "C1カバレッジを計測する".to_owned(),
+            language: GlossaryLanguage::Ja,
+            force_refresh: false,
+        };
+        let decoded_explain_params: GlossaryExplainParams = serde_json::from_str(
+            &serde_json::to_string(&explain_params).expect("serialize GlossaryExplainParams"),
+        )
+        .expect("deserialize GlossaryExplainParams");
+        assert_eq!(decoded_explain_params, explain_params);
+
+        let explain_result = GlossaryExplainResult {
+            term: "C1".to_owned(),
+            term_key: "C1".to_owned(),
+            expansion: Some("Branch Coverage".to_owned()),
+            summary: "分岐網羅基準".to_owned(),
+            context_note: None,
+            category: GlossaryCategoryKind::Testing,
+            driver_id: "nexum-harness".to_owned(),
+            model_used: Some("openai::gpt-4.1-mini".to_owned()),
+            cached: false,
+            saved_entry: Some(entry),
+            input_tokens: Some(180),
+            output_tokens: Some(90),
+            duration_ms: 420,
+        };
+        let decoded_explain_result: GlossaryExplainResult = serde_json::from_str(
+            &serde_json::to_string(&explain_result).expect("serialize GlossaryExplainResult"),
+        )
+        .expect("deserialize GlossaryExplainResult");
+        assert_eq!(decoded_explain_result, explain_result);
+
+        let ts = render_typescript_definitions();
+        assert!(
+            !ts.contains("bigint"),
+            "TS definitions must not contain bigint"
+        );
+        assert!(
+            !ts.contains("Record<symbol, never>"),
+            "TS definitions must not contain Record<symbol, never>"
+        );
+        for type_name in [
+            "SystemShutdownParams",
+            "GlossaryScope",
+            "GlossaryEntrySource",
+            "GlossaryCategoryKind",
+            "GlossaryExtraSense",
+            "GlossaryEntryRecord",
+            "GlossaryListParams",
+            "GlossaryListResult",
+            "GlossaryUpsertParams",
+            "GlossaryUpsertResult",
+            "GlossaryDeleteParams",
+            "GlossaryDeleteResult",
+            "GlossarySettings",
+            "GlossarySettingsUpdateParams",
+            "GlossaryLanguage",
+            "GlossaryExplainParams",
+            "GlossaryExplainResult",
         ] {
             assert!(
                 ts.contains(&format!("export type {type_name} =")),

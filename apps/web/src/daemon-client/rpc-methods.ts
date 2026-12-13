@@ -60,6 +60,16 @@ import type {
   SftpWriteFileParams,
   SftpWriteFileResult,
   SqlClassification,
+  GlossaryDeleteParams,
+  GlossaryDeleteResult,
+  GlossaryExplainParams,
+  GlossaryExplainResult,
+  GlossaryListParams,
+  GlossaryListResult,
+  GlossarySettings,
+  GlossarySettingsUpdateParams,
+  GlossaryUpsertParams,
+  GlossaryUpsertResult,
   HarnessDeleteParams,
   HarnessDeleteResult,
   HarnessGetParams,
@@ -107,6 +117,8 @@ import type {
   SystemProcessTerminateResult,
   SystemResourcesSnapshotParams,
   SystemResourcesSnapshotResult,
+  SystemShutdownParams,
+  SystemShutdownResult,
   WorkflowCancelParams,
   WorkflowCancelResult,
   WorkflowListParams,
@@ -161,6 +173,7 @@ import type {
 /** `nexumd` の JSON-RPC メソッド名と `[params, result]` の対応表。`params` が `undefined` のメソッドは引数なしで呼ぶ。 */
 export interface RpcMethods {
   "system.info": [undefined, SystemInfoResult];
+  "system.shutdown": [SystemShutdownParams | undefined, SystemShutdownResult];
   "workspace.list": [undefined, WorkspaceListResult];
   "workspace.create": [WorkspaceCreateParams, WorkspaceRecord];
   "workspace.delete": [WorkspaceDeleteParams, WorkspaceDeleteResult];
@@ -245,6 +258,12 @@ export interface RpcMethods {
   "session.fork": [SessionForkParams, SessionSummary];
   "system.resources.snapshot": [SystemResourcesSnapshotParams, SystemResourcesSnapshotResult];
   "system.process.terminate": [SystemProcessTerminateParams, SystemProcessTerminateResult];
+  "glossary.list": [GlossaryListParams, GlossaryListResult];
+  "glossary.upsert": [GlossaryUpsertParams, GlossaryUpsertResult];
+  "glossary.delete": [GlossaryDeleteParams, GlossaryDeleteResult];
+  "glossary.settings.get": [undefined, GlossarySettings];
+  "glossary.settings.update": [GlossarySettingsUpdateParams, GlossarySettings];
+  "glossary.explain": [GlossaryExplainParams, GlossaryExplainResult];
 }
 
 export type RpcMethod = keyof RpcMethods;
@@ -254,5 +273,9 @@ export type RpcResult<M extends RpcMethod> = RpcMethods[M][1];
 /** 型付き RPC 呼び出し関数。引数なしメソッドは `params` を省略できる。 */
 export type RpcCaller = <M extends RpcMethod>(
   method: M,
-  ...params: RpcParams<M> extends undefined ? [] : [RpcParams<M>]
+  ...params: RpcParams<M> extends undefined
+    ? []
+    : undefined extends RpcParams<M>
+      ? [params?: Exclude<RpcParams<M>, undefined>]
+      : [RpcParams<M>]
 ) => Promise<RpcResult<M>>;

@@ -23,6 +23,13 @@ export type SystemPingResult = { pong: boolean, server_time_ms: number, };
 
 export type SystemInfoResult = { app_name: string, daemon_name: string, version: string, pid: number, uptime_ms: number, };
 
+export type SystemShutdownParams = { 
+/**
+ * `true` の場合、稼働中の `nexum-worker`（セッション・PTY）へ停止シグナルを送らずデタッチしたまま `nexumd` 本体のみを終了する。
+ * 省略時または `false` の場合は従来どおり全ワーカーをクリーン停止してから終了する。
+ */
+preserve_workers?: boolean, };
+
 export type SystemShutdownResult = { shutting_down: boolean, };
 
 export type LeaseToken = { lease_id: string, lease_epoch: number, };
@@ -690,3 +697,51 @@ export type SystemProcessTerminateResult = { pid: number, terminated: boolean, a
  * 実際に適用された終了シグナル／API 名（`"SIGTERM"`, `"SIGTERM->SIGKILL"`, `"SIGKILL"`, `"TerminateProcess"`, `"none"`）。
  */
 signal_sent: string, };
+
+export type GlossaryScope = "global" | "workspace";
+
+export type GlossaryEntrySource = "manual" | "agent_cache" | "imported";
+
+export type GlossaryCategoryKind = "testing" | "cicd_git" | "web_network" | "security" | "db_storage" | "os_runtime" | "architecture" | "ai_agent" | "custom";
+
+export type GlossaryExtraSense = { expansion?: string, summary: string, category: GlossaryCategoryKind, };
+
+export type GlossaryEntryRecord = { entry_id: string, scope: GlossaryScope, workspace_id?: string, term: string, term_key: string, aliases: Array<string>, expansion?: string, summary: string, context_note?: string, category: GlossaryCategoryKind, extra_senses: Array<GlossaryExtraSense>, source: GlossaryEntrySource, agent_driver_id?: string, agent_model?: string, created_at_ms: number, updated_at_ms: number, };
+
+export type GlossaryListParams = { workspace_id?: string, include_global?: boolean, };
+
+export type GlossaryListResult = { entries: Array<GlossaryEntryRecord>, };
+
+export type GlossaryUpsertParams = { scope: GlossaryScope, workspace_id?: string, term: string, aliases: Array<string>, expansion?: string, summary: string, context_note?: string, category: GlossaryCategoryKind, extra_senses: Array<GlossaryExtraSense>, source?: GlossaryEntrySource, };
+
+export type GlossaryUpsertResult = { entry: GlossaryEntryRecord, };
+
+export type GlossaryDeleteParams = { entry_id: string, };
+
+export type GlossaryDeleteResult = { deleted: boolean, };
+
+export type GlossarySettings = { annotations_enabled: boolean, highlight_unknown_acronyms: boolean, auto_extract_conversation: boolean, agent_enabled: boolean, driver_id?: string, model_override?: string, harness_name?: string, auto_cache: boolean, max_context_chars: number, timeout_secs: number, updated_at_ms: number, };
+
+export type GlossarySettingsUpdateParams = { annotations_enabled: boolean, highlight_unknown_acronyms: boolean, auto_extract_conversation: boolean, agent_enabled: boolean, driver_id?: string, model_override?: string, harness_name?: string, auto_cache: boolean, max_context_chars: number, timeout_secs: number, };
+
+export type GlossaryLanguage = "ja" | "en";
+
+export type GlossaryExplainParams = { workspace_id: string, term: string, 
+/**
+ * 出現箇所前後の抜粋文脈（サーバー側でも `max_context_chars` 上限 400 文字 & 2 段階秘密マスクを強制適用）。
+ */
+context_excerpt: string, language: GlossaryLanguage, 
+/**
+ * `true` の場合は既存キャッシュを無視して再調査する（既定 `false`）。
+ */
+force_refresh: boolean, };
+
+export type GlossaryExplainResult = { term: string, term_key: string, expansion?: string, summary: string, context_note?: string, category: GlossaryCategoryKind, driver_id: string, model_used?: string, 
+/**
+ * 既存の辞書またはキャッシュから 0 トークン返却された場合は `true`。
+ */
+cached: boolean, 
+/**
+ * `auto_cache = true` により保存された（または既存の）辞書レコード。
+ */
+saved_entry?: GlossaryEntryRecord, input_tokens?: number, output_tokens?: number, duration_ms: number, };

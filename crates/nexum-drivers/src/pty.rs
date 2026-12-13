@@ -117,8 +117,29 @@ pub enum PtyLifecycleEvent {
 pub struct TrackedPtyEntry {
     pub info: PtyInfo,
     pub root_pid: Option<u32>,
+    /// ワーカー PID および ConPTY シェル PID 等の複数ルート PID（重複排除済み）。
+    pub root_pids: Vec<u32>,
     /// 将来のセッション紐づき PTY 拡張用（現行の独立ターミナルは `None`）。
     pub session_id: Option<String>,
+}
+
+impl TrackedPtyEntry {
+    /// `root_pids` と後方互換の `root_pid` を統合した重複排除済みルート PID 一覧を返す。
+    pub fn effective_root_pids(&self) -> Vec<u32> {
+        let mut pids = Vec::with_capacity(self.root_pids.len() + 1);
+        for &pid in &self.root_pids {
+            if pid != 0 && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        if let Some(pid) = self.root_pid
+            && pid != 0
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+        pids
+    }
 }
 
 /// `PtyManager::attach` が返すアタッチハンドル。
@@ -578,9 +599,11 @@ impl PtyManager {
                     return None;
                 }
                 let root_pid = entry.tracked_root_pid();
+                let root_pids = root_pid.into_iter().collect();
                 Some(TrackedPtyEntry {
                     info,
                     root_pid,
+                    root_pids,
                     session_id: None,
                 })
             })
