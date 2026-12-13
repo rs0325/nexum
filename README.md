@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **日本語**
 
-`v1.1` | **MIT License** | Windows / macOS / Linux
+`v1.2` | **MIT License** | Windows / macOS / Linux
 
 軽量・高速起動を重視したマルチ AI エージェント統合管理アプリケーションです。
 常駐デーモン **`nexumd`**（Rust 単一バイナリ）、**Tauri v2** 薄型デスクトップシェル、およびデスクトップ / モバイル PWA 共通の **単一 React UI** で構成されます。
@@ -58,7 +58,7 @@ flowchart LR
 
 詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
 
-## 主要機能（v1.1）
+## 主要機能（v1.2）
 
 1. **外部エージェント統合 & PTY / Worktree 管理**
    - 統一 `AgentDriver` 契約で外部エージェント（`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`）を接続（[presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)）。
@@ -86,6 +86,12 @@ flowchart LR
    - 更新確認先と公開鍵はフォーク境界 #1（`branding/brand.toml`）に隔離し、`latest.json` と `.sig` を決定論的に配布。起動時の旧版 `nexumd` 自動入替にも対応。
 9. **エージェント別リソースモニター（タスクマネージャー）**
    - セッション・エージェント単位の CPU / メモリ消費と子孫プロセスツリーを可視化。コマンドライン引数内の秘密情報を自動マスクした上で安全に停止可能。
+10. **デタッチワーカーによる無停止アップデート**
+    - エージェントセッションとローカル端末をワーカー `nexum-worker` で実行し、アップデートに伴う `nexumd` 切替中も作業を中断せず継続。
+    - 更新画面に継続実行中のエージェント・ターミナル件数を表示し、再接続後は端末画面を自動で復元。
+11. **略語・専門用語アシスト（0 トークン解決 + 任意の専用エージェント調査）**
+    - エージェント出力中の略語を内蔵辞書（日英）・カスタム辞書・会話内の定義表現から 0 トークンで解決し、ホバー / タップで解説を表示。
+    - 辞書に無い意味は明示クリック時だけ専用エージェントへ最小抜粋を送って調査し、結果をワークスペース辞書へキャッシュ（選択した認証層のみを使用し、従量課金 API への自動フォールバックなし）。
 
 ## 認証の二層分離ポリシー
 
@@ -143,7 +149,7 @@ cargo build --release -p nexumd -p nexum-desktop
 
 `nexum-desktop` を起動すると、同一ディレクトリ内の `nexumd` をバックグラウンドで自動起動し、2 段階トレイ常駐モードで動作します。ウィンドウ閉鎖後は Stage 1（非表示・即座復帰）となり、一定時間経過後またはトレイメニューから Stage 2（WebView 解放・`nexumd` のみ常駐）へ移行します。
 
-※ `v1.1` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
+※ `v1.2` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
 
 ### ヘッドレス起動（`nexumd`）
 

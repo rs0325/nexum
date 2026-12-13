@@ -8,7 +8,7 @@ import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { useCore, useCoreState } from "../core-store";
-import { connectPtySocket } from "../daemon-client/pty-socket";
+import { connectPtySocket, type PtySocket } from "../daemon-client/pty-socket";
 
 /** `--nx-*` トークンから端末配色を組み立てる。 */
 function terminalTheme(): ITheme {
@@ -30,7 +30,14 @@ function terminalTheme(): ITheme {
 
 type SocketState = { kind: "open" } | { kind: "exited"; exitCode?: number } | { kind: "disconnected" };
 
-/** `@xterm/xterm` と PTY WebSocket を接続した端末パネル。Dock から独立チャンクとして遅延ロードする。 */
+/**
+ * `@xterm/xterm` と PTY WebSocket を接続した端末パネル。Dock から独立チャンクとして遅延ロードする。
+ *
+ * デーモンとの接続が `reconnecting` / `connecting` から `connected` に戻ったとき、PTY が終了していなければ
+ * 旧 PTY WebSocket を閉じて張り直す（トークンが変わらない Cookie 認証などでも追従する）。旧ソケットの切断通知が
+ * 再接続より後に届いても、現在のソケット以外からの通知は無視する。
+ * 再接続後の初回出力はスクロールバックのスナップショットなので、画面を初期化してから書き込む。
+ */
 export default function PtyTerminalPanel({
   ptyId,
   onRestarted,
@@ -64,14 +71,46 @@ export default function PtyTerminalPanel({
     terminal.loadAddon(fit);
     terminal.open(container);
 
-    setSocketState({ kind: "open" });
-    const socket = connectPtySocket(config, ptyId, {
-      onOutput: (data) => terminal.write(data),
-      onExit: (exitCode) => setSocketState({ kind: "exited", exitCode }),
-      onClose: () => setSocketState((prev) => (prev.kind === "exited" ? prev : { kind: "disconnected" })),
-    });
+    let exited = false;
+    let resetOnOutput = false;
+    const connect = (): PtySocket => {
+      setSocketState({ kind: "open" });
+      const next = connectPtySocket(config, ptyId, {
+        onOutput: (data) => {
+          if (socket !== next) return;
+          if (resetOnOutput) {
+            resetOnOutput = false;
+            terminal.reset();
+          }
+          terminal.write(data);
+        },
+        onExit: (exitCode) => {
+          if (socket !== next) return;
+          exited = true;
+          setSocketState({ kind: "exited", exitCode });
+        },
+        onClose: () => {
+          if (socket !== next) return;
+          setSocketState((prev) => (prev.kind === "exited" ? prev : { kind: "disconnected" }));
+        },
+      });
+      return next;
+    };
+    let socket = connect();
     terminal.onData((data) => socket.sendInput(data));
     terminal.onResize(({ cols, rows }) => socket.sendResize(cols, rows));
+
+    let lastStatus = connection.getSnapshot().status;
+    const unsubscribe = connection.subscribe(() => {
+      const previous = lastStatus;
+      lastStatus = connection.getSnapshot().status;
+      if (lastStatus !== "connected" || (previous !== "reconnecting" && previous !== "connecting")) return;
+      if (exited || store.getState().ptys[ptyId]?.exited) return;
+      socket.close();
+      resetOnOutput = true;
+      socket = connect();
+      socket.sendResize(terminal.cols, terminal.rows);
+    });
 
     const refit = () => {
       if (container.clientWidth === 0 || container.clientHeight === 0) return;
@@ -91,12 +130,13 @@ export default function PtyTerminalPanel({
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
     return () => {
+      unsubscribe();
       resizeObserver.disconnect();
       themeObserver.disconnect();
       socket.close();
       terminal.dispose();
     };
-  }, [config, ptyId, present]);
+  }, [config, connection, store, ptyId, present]);
 
   if (!pty) {
     return (

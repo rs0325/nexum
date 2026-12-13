@@ -17,6 +17,7 @@ import {
 import { isCookieMode, type ConnectionSnapshot, type ConnectionStatus, type DaemonConnection } from "./daemon-client";
 import { subscribeOpenAttention } from "./deep-link";
 import { checkForUpdatesOnStartup, downloadPercent, shouldShowUpdatePill, useUpdater } from "./desktop-updater";
+import { glossaryStoreFor } from "./glossary/glossaryStore";
 import { LANGUAGES } from "./i18n";
 import { applyTheme, storedTheme, type Theme } from "./theme";
 import { notifyUiReady, notifyWarmReady } from "./ui-ready";
@@ -32,6 +33,7 @@ const SessionImportModal = lazy(() => import("./views/SessionImportModal"));
 const AboutNoticesModal = lazy(() => import("./components/AboutNoticesModal"));
 const UpdateModal = lazy(() => import("./components/UpdateModal"));
 const ResourceMonitorModal = lazy(() => import("./components/ResourceMonitorModal"));
+const GlossaryModal = lazy(() => import("./glossary/GlossaryModal"));
 
 /** トップバー・サイドバー・モバイルナビから開く遅延ロードのモーダル。 */
 export type AppModal = "remote" | "import" | "resources";
@@ -553,12 +555,16 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   const [updateOpen, setUpdateOpen] = useState(false);
   const [attentionId, setAttentionId] = useState(initialAttentionId);
   const consumeAttention = useCallback(() => setAttentionId(null), []);
+  const glossary = glossaryStoreFor(connection);
+  const glossaryModal = useSyncExternalStore(glossary.subscribe, () => glossary.getState().modal);
   const remoteGate =
     pendingPairing !== null || (snapshot.status === "unauthorized" && isCookieMode(snapshot.config));
   // 再認証画面へ移ったら開いていたモーダルを閉じ、認証後に再表示させない。
   useEffect(() => {
-    if (remoteGate) setModal(null);
-  }, [remoteGate]);
+    if (!remoteGate) return;
+    setModal(null);
+    glossary.closeModal();
+  }, [remoteGate, glossary]);
   const { bootstrapReady } = snapshot;
   const coreValue = useMemo(() => ({ store, connection }), [store, connection]);
 
@@ -663,6 +669,17 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
               <button
                 type="button"
                 className="icon-button"
+                aria-label={t("glossary.open")}
+                title={t("glossary.open")}
+                onClick={() => glossary.openModal("settings")}
+              >
+                <Icon name="book" />
+              </button>
+            )}
+            {hydrated && !remoteGate && (
+              <button
+                type="button"
+                className="icon-button"
                 aria-label={t("remoteSettings.open")}
                 title={t("remoteSettings.open")}
                 onClick={() => setModal("remote")}
@@ -739,6 +756,11 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
         {modal === "resources" && (
           <Suspense fallback={null}>
             <ResourceMonitorModal onClose={() => setModal(null)} />
+          </Suspense>
+        )}
+        {glossaryModal && hydrated && !remoteGate && (
+          <Suspense fallback={null}>
+            <GlossaryModal request={glossaryModal} onClose={() => glossary.closeModal()} />
           </Suspense>
         )}
         {updateOpen && (

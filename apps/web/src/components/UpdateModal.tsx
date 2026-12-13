@@ -2,6 +2,7 @@ import "./update-modal.css";
 import brand from "virtual:nexum-brand";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
+import { useCoreState } from "../core-store";
 import {
   checkForUpdates,
   downloadAndInstallUpdate,
@@ -70,10 +71,18 @@ function PhaseLine({ text, busy = true }: { text: string; busy?: boolean }) {
 /**
  * デスクトップ版の更新確認・適用モーダル。リリースノートはプレーンテキストとして描画する。
  * デーモン停止・インストール・再起動の間は閉じる操作を無効化する。
+ * 稼働中のエージェント・ターミナルがあれば、デーモン切替後もワーカー側で継続実行されることを示す。
  */
 export default function UpdateModal({ onClose }: { onClose: () => void }) {
   const { t, i18n } = useTranslation();
   const state = useUpdater();
+  const runningAgentCount = useCoreState(
+    (s) => Object.values(s.sessions).filter((sess) => sess.status === "running").length,
+  );
+  const activeTerminalCount = useCoreState(
+    (s) => Object.values(s.ptys).filter((pty) => !pty.exited && pty.info.alive).length,
+  );
+  const preserving = runningAgentCount > 0 || activeTerminalCount > 0;
   const action = useAction();
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -133,7 +142,13 @@ export default function UpdateModal({ onClose }: { onClose: () => void }) {
       case "verifying":
         return <PhaseLine text={t("updater.phase.verifying")} />;
       case "shutting_down_daemon":
-        return <PhaseLine text={t("updater.phase.shuttingDownDaemon", { daemon: brand.daemonName })} />;
+        return (
+          <PhaseLine
+            text={t(preserving ? "updater.shuttingDownDaemonPreserving" : "updater.phase.shuttingDownDaemon", {
+              daemon: brand.daemonName,
+            })}
+          />
+        );
       case "installing":
         return <PhaseLine text={t("updater.phase.installing")} />;
       case "restarting":
@@ -198,6 +213,11 @@ export default function UpdateModal({ onClose }: { onClose: () => void }) {
               </Section>
             )}
             <Section title={t("about.update")}>
+              {preserving && (
+                <p className="notice" role="status" data-testid="update-worker-continuity-notice">
+                  {t("updater.workerContinuityNotice", { agents: runningAgentCount, terminals: activeTerminalCount })}
+                </p>
+              )}
               {body(state)}
               {action.failure !== null && <FailureNotice failure={action.failure} />}
             </Section>

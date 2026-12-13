@@ -1,0 +1,220 @@
+/* 略語・専門用語アシスト（遅延ロード） */
+
+.nx-glossary-term {
+  border-bottom: 1px dotted color-mix(in srgb, var(--nx-accent) 65%, var(--nx-text-muted));
+  cursor: help;
+}
+
+.nx-glossary-term[data-glossary-source="unregistered_candidate"] {
+  border-bottom: 1px dashed var(--nx-border-strong);
+}
+
+.nx-glossary-term:hover,
+.nx-glossary-term:focus-visible {
+  border-bottom-style: solid;
+  background: var(--nx-accent-soft);
+  outline: none;
+}
+
+.nx-glossary-popover {
+  position: fixed;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  width: min(360px, calc(100vw - 24px));
+  max-height: min(70vh, 520px);
+  padding: var(--nx-space-3);
+  /* ::before のホバーブリッジを外側へはみ出させるため、スクロールは内側の本文で行う。 */
+  overflow: visible;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface-elevated);
+  color: var(--nx-text);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.nx-glossary-popover-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.nx-glossary-popover[data-mobile] {
+  width: auto;
+}
+
+/* アンカーとの 8px の隙間をつなぐ透明なホバーブリッジ。 */
+.nx-glossary-popover::before {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 8px;
+  content: "";
+}
+
+.nx-glossary-popover[data-placement="bottom"]::before {
+  top: -9px;
+}
+
+.nx-glossary-popover[data-placement="top"]::before {
+  bottom: -9px;
+}
+
+.nx-glossary-popover p {
+  margin: 0;
+}
+
+.nx-glossary-popover-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-1);
+}
+
+.nx-glossary-popover-term {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.nx-glossary-spacer {
+  flex: 1;
+}
+
+.nx-glossary-tag,
+.nx-glossary-badge {
+  padding: 0 var(--nx-space-1);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm);
+  color: var(--nx-text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.nx-glossary-badge {
+  border-color: color-mix(in srgb, var(--nx-accent) 45%, transparent);
+  color: var(--nx-accent);
+}
+
+.nx-glossary-badge[data-source="unregistered_candidate"] {
+  border-style: dashed;
+  border-color: var(--nx-border-strong);
+  color: var(--nx-text-muted);
+}
+
+.nx-glossary-sense {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-1);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.nx-glossary-expansion {
+  font-weight: 600;
+}
+
+.nx-glossary-context {
+  padding: var(--nx-space-1) var(--nx-space-2);
+  border-left: 3px solid var(--nx-accent);
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-accent-soft);
+}
+
+.nx-glossary-context > span,
+.nx-glossary-others h4 {
+  margin: 0;
+  color: var(--nx-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.nx-glossary-others ol {
+  margin: 0;
+  padding-left: var(--nx-space-4);
+  overflow-wrap: anywhere;
+}
+
+.nx-glossary-muted,
+.nx-glossary-usage {
+  color: var(--nx-text-muted);
+  font-size: 12px;
+}
+
+.nx-glossary-note {
+  color: var(--nx-status-done);
+  font-size: 12px;
+}
+
+.nx-glossary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-1);
+}
+
+.nx-glossary-form textarea {
+  resize: vertical;
+}
+
+.nx-glossary-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--nx-space-2);
+}
+
+.nx-glossary-modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-3);
+  padding: var(--nx-space-3) var(--nx-space-4);
+}
+
+.nx-glossary-tabs {
+  align-self: flex-start;
+  flex-wrap: wrap;
+}
+
+.nx-glossary-heading {
+  margin: var(--nx-space-2) 0 0;
+  font-size: 13px;
+}
+
+.nx-glossary-custom,
+.nx-glossary-builtin {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+}
+
+.nx-glossary-summary {
+  margin: var(--nx-space-1) 0;
+  font-size: 12px;
+}
+
+.nx-glossary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--nx-space-1);
+}
+
+.nx-glossary-chips button {
+  padding: 2px var(--nx-space-2);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-full);
+  background: transparent;
+  color: var(--nx-text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.nx-glossary-chips button[aria-pressed="true"] {
+  border-color: var(--nx-accent);
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
+}

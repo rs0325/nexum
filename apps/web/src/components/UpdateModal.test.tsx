@@ -1,5 +1,9 @@
+import type { PtyInfo, SessionSummary } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CoreProvider, CoreStore } from "../core-store";
+import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import { resetDesktopUpdaterForTest } from "../desktop-updater";
 import "../i18n";
 import UpdateModal, { releasesUrl } from "./UpdateModal";
@@ -46,9 +50,50 @@ function installBridge(initial: UpdaterStateSnapshot) {
   return { bridge, push: (snapshot: UpdaterStateSnapshot) => act(() => push(snapshot)) };
 }
 
-async function renderModal(initial: UpdaterStateSnapshot, onClose = vi.fn()) {
+interface Workload {
+  sessions?: SessionSummary["status"][];
+  ptys?: boolean[];
+}
+
+function session(index: number, status: SessionSummary["status"]): SessionSummary {
+  return {
+    session_id: `s${index}`,
+    workspace_id: "w1",
+    driver_id: "mock",
+    title: `S${index}`,
+    status,
+    target: { kind: "local", working_dir: "/w" },
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  };
+}
+
+function pty(index: number, alive: boolean): PtyInfo {
+  return { pty_id: `p${index}`, workspace_id: "w1", cwd: "/w", shell: "bash", cols: 80, rows: 24, alive, created_at_ms: 1 };
+}
+
+/** 稼働中のセッション・PTY をハイドレーションしたストアで包んで描画する。 */
+async function renderWithCore(element: ReactElement, { sessions = [], ptys = [] }: Workload = {}) {
+  const rpc = (async (method: string) =>
+    ({
+      "workspace.list": { workspaces: [] },
+      "driver.list": { drivers: [] },
+      "session.list": { sessions: sessions.map((status, i) => session(i, status)) },
+      "attention.list": { items: [] },
+      "pty.list": { ptys: ptys.map((alive, i) => pty(i, alive)) },
+    })[method]) as RpcCaller;
+  const store = new CoreStore(rpc);
+  store.onEnvelope({ seq_id: 1, timestamp_ms: 1, event: { type: "connected", server_version: "1.2", current_seq_id: 1 } });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const value = { store, connection: {} as DaemonConnection };
+  return render(<CoreProvider value={value}>{element}</CoreProvider>);
+}
+
+async function renderModal(initial: UpdaterStateSnapshot, onClose = vi.fn(), workload?: Workload) {
   const fake = installBridge(initial);
-  const view = render(<UpdateModal onClose={onClose} />);
+  const view = await renderWithCore(<UpdateModal onClose={onClose} />, workload);
   await act(async () => {});
   return { ...fake, view, onClose };
 }
@@ -123,6 +168,24 @@ describe("UpdateModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("稼働中のエージェント・ターミナルがあれば継続実行バナーを示し、デーモン切替中は保護文言に切り替える", async () => {
+    const { push } = await renderModal(state(), vi.fn(), { sessions: ["running", "running", "idle"], ptys: [true, false] });
+    const notice = screen.getByTestId("update-worker-continuity-notice");
+    expect(notice.getAttribute("role")).toBe("status");
+    expect(notice.textContent).toBe(
+      "稼働中のエージェント 2 件・ターミナル 1 件は中断せずバックグラウンドで継続実行されます。",
+    );
+
+    push(state({ status: "shutting_down_daemon" }));
+    expect(screen.getByText("稼働中の作業を保護したまま forkedd を切り替えています…")).toBeTruthy();
+    expect(screen.queryByText("forkedd を安全に停止しています…")).toBeNull();
+  });
+
+  it("稼働中の作業がなければ継続実行バナーを表示しない", async () => {
+    await renderModal(state(), vi.fn(), { sessions: ["idle", "stopped"], ptys: [false] });
+    expect(screen.queryByTestId("update-worker-continuity-notice")).toBeNull();
+  });
+
   it("ポータブル版は自動適用せず https のリリースページへ案内し、https 以外の URL はリンクにしない", async () => {
     const { bridge, view } = await renderModal(state({ canAutoInstall: false }));
     expect(screen.queryByRole("button", { name: "ダウンロードしてインストール" })).toBeNull();
@@ -135,7 +198,7 @@ describe("UpdateModal", () => {
     view.unmount();
 
     brand.repoUrl = "http://example.com/forked";
-    render(<UpdateModal onClose={() => {}} />);
+    await renderWithCore(<UpdateModal onClose={() => {}} />);
     await act(async () => {});
     expect(screen.queryByRole("link", { name: "リリースページを開く" })).toBeNull();
   });

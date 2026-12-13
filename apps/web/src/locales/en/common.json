@@ -824,7 +824,9 @@
       "installing": "Installing update (approve the OS authentication prompt if shown)…",
       "restarting": "Restarting {{app}}…"
     },
-    "errorTitle": "Update failed"
+    "errorTitle": "Update failed",
+    "workerContinuityNotice": "{{agents}} running agent(s) and {{terminals}} active terminal(s) will continue running uninterrupted in the background.",
+    "shuttingDownDaemonPreserving": "Switching {{daemon}} while keeping active tasks running…"
   },
   "resourceMonitor": {
     "open": "Resource monitor",
@@ -878,5 +880,111 @@
     "cancel": "Cancel",
     "terminatedNotice": "Terminated PID {{pid}} ({{signal}}).",
     "alreadyExitedNotice": "PID {{pid}} had already exited."
+  },
+  "glossary": {
+    "open": "Glossary & term assist",
+    "title": "Acronym & term assist",
+    "loading": "Loading the glossary…",
+    "tabs": {
+      "settings": "Assist & dedicated agent",
+      "custom": "Custom glossary & cache",
+      "builtin": "Built-in glossary"
+    },
+    "source": {
+      "workspace_custom": "Workspace glossary",
+      "conversation_extracted": "Defined in conversation (0 token)",
+      "workspace_agent_cache": "AI research cache (0 token)",
+      "global_custom": "Global glossary",
+      "builtin": "Built-in glossary",
+      "unregistered_candidate": "Unregistered acronym"
+    },
+    "category": {
+      "testing": "Testing & quality",
+      "cicd_git": "CI/CD & Git",
+      "web_network": "Web & network",
+      "security": "Security & auth",
+      "db_storage": "DB & storage",
+      "os_runtime": "OS & runtime",
+      "architecture": "Architecture & SRE",
+      "ai_agent": "AI & agents",
+      "custom": "Custom"
+    },
+    "popover": {
+      "label": "Explanation of \"{{term}}\"",
+      "unregisteredSummary": "This acronym is not in any glossary. You can register its meaning manually, or let the configured dedicated agent research it with minimal context.",
+      "otherSenses": "Other possible meanings",
+      "contextNote": "Meaning in this context",
+      "explainWithAgent": "Research with the dedicated agent",
+      "reExplainWithAgent": "Research again with the dedicated agent",
+      "explaining": "Researching with the dedicated agent…",
+      "configureAgent": "Set up the dedicated agent…",
+      "saveToWorkspace": "Save to workspace glossary",
+      "editEntry": "Save / edit in glossary",
+      "cachedNotice": "Cached in the workspace glossary (0 tokens next time)",
+      "tokenUsage": "Input {{input}} / output {{output}} tok · {{ms}} ms",
+      "manageDictionary": "Open glossary manager",
+      "close": "Close"
+    },
+    "settings": {
+      "displaySection": "Zero-token auto highlighting",
+      "annotationsEnabled": "Highlight acronyms in agent output and conversations",
+      "autoExtractConversation": "Extract in-conversation definitions (e.g. Branch Coverage (C1)) at zero token cost",
+      "highlightUnknownAcronyms": "Also detect unregistered uppercase acronyms (2–6 chars, e.g. F4, DRP)",
+      "agentSection": "Dedicated research agent (runs only on explicit click)",
+      "agentEnabled": "Enable the \"Research with the dedicated agent\" button",
+      "authBoundaryHint": "Only the selected driver and auth layer are used. A failing plan CLI driver never falls back to a metered API automatically.",
+      "driver": "Driver",
+      "driverSelectPlaceholder": "Select a driver",
+      "driverUnavailable": "unavailable",
+      "authLayerPlanCli": "Plan CLI",
+      "authLayerApiKey": "API key / IAM (built-in harness)",
+      "authLayerMock": "Test mock",
+      "modelOverride": "Model override (optional; fast lightweight models recommended)",
+      "modelOverridePlaceholder": "e.g. <provider_id>::<model_id>",
+      "harnessName": "Built-in harness profile",
+      "autoCache": "Cache results in the workspace glossary (0 tokens from the second time)",
+      "maxContextChars": "Max excerpt characters sent (80–400)",
+      "timeoutSecs": "Research timeout (5–60 s)",
+      "save": "Save settings",
+      "saved": "Settings saved."
+    },
+    "custom": {
+      "scopeLabel": "Glossary scope",
+      "scopeWorkspace": "Workspace glossary ({{name}})",
+      "scopeGlobal": "Global glossary",
+      "noWorkspace": "No workspace selected; showing the global glossary only.",
+      "searchPlaceholder": "Search terms, expansions and summaries",
+      "sourceFilter": "Source filter",
+      "filterAll": "All",
+      "filterManual": "Manual",
+      "filterAgentCache": "AI cache",
+      "filterImported": "Imported",
+      "addEntry": "Add term",
+      "edit": "Edit",
+      "delete": "Delete",
+      "cancel": "Cancel",
+      "term": "Acronym / term",
+      "aliases": "Aliases (comma separated, optional)",
+      "expansion": "Expansion / full name (optional)",
+      "summary": "Short explanation",
+      "contextNote": "Project-specific context note (optional)",
+      "categoryLabel": "Category",
+      "saveEntry": "Save to glossary",
+      "promoteToManual": "Confirm as manual definition",
+      "deleteConfirm": "Delete \"{{term}}\" from the glossary?",
+      "empty": "No terms registered yet.",
+      "exportJson": "Export JSON",
+      "importJson": "Import JSON",
+      "importedCount": "Imported {{count}} term(s).",
+      "importInvalid": "The JSON is invalid or exceeds the limits (1 MiB / 2,000 entries, per-field length and count).",
+      "importPartialFailed": "Imported {{count}} of {{total}} term(s), then stopped because saving \"{{term}}\" failed."
+    },
+    "builtin": {
+      "searchPlaceholder": "Search the built-in glossary (about {{count}} terms)",
+      "allCategories": "All categories",
+      "customizeInWorkspace": "Copy to workspace glossary and edit",
+      "empty": "No matching terms."
+    },
+    "mobileMenu": "Glossary & assist"
   }
 }

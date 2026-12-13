@@ -62,6 +62,43 @@ ${preloadLinks ? `${preloadLinks}\n` : ""}    <script type="module" src="/assets
   return dir;
 }
 
+/** `samples` の遅延チャンクが登録済みで、ファイル名による初期チャンク混入と遅延チャンク欠落を検出できることを確かめる。 */
+function assertRegisteredLazyChunks(samples) {
+  const names = samples.map((sample) => sample.label);
+  for (const name of names) {
+    assert.ok(
+      LAZY_LIBRARIES.some((lib) => lib.name === name),
+      `LAZY_LIBRARIES に ${name} が登録されているべき`,
+    );
+  }
+
+  for (const sample of samples) {
+    const dir = createMockDist({ initialJsName: sample.fileName, initialJs: "console.log('no signature');" });
+    try {
+      const result = checkBundleSize({ distDir: dir });
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.leaks.includes(`${sample.label} → assets/${sample.fileName}`),
+        `ファイル名による ${sample.label} の混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const withoutSamples = LAZY_LIBRARIES.filter((lib) => !names.includes(lib.name))
+    .map((lib) => `/* ${lib.name} */ "${lib.signature}";`)
+    .join("\n");
+  const dir = createMockDist({ extraLazyChunkContent: withoutSamples });
+  try {
+    const result = checkBundleSize({ distDir: dir });
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.undetectable, names);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 describe("check-bundle-size", () => {
   it("正常系: 制限内・遅延ライブラリ非混入のモック dist で PASS する", () => {
     const dir = createMockDist();
@@ -197,40 +234,32 @@ describe("check-bundle-size", () => {
   });
 
   it("v1.1 遅延モーダル: update-modal と resource-monitor を登録し、ファイル名混入と遅延チャンク欠落を検出する", () => {
-    for (const name of ["update-modal", "resource-monitor"]) {
-      assert.ok(
-        LAZY_LIBRARIES.some((lib) => lib.name === name),
-        `LAZY_LIBRARIES に ${name} が登録されているべき`,
-      );
-    }
-
-    for (const sample of [
+    assertRegisteredLazyChunks([
       { label: "update-modal", fileName: "UpdateModal-a1b2c3.js" },
       { label: "resource-monitor", fileName: "ResourceMonitorModal-d4e5f6.js" },
-    ]) {
-      const dir = createMockDist({ initialJsName: sample.fileName, initialJs: "console.log('no signature');" });
+    ]);
+  });
+
+  it("v1.2 略語アシスト: 辞書モーダル・ポップオーバー・内蔵辞書を登録し、署名・ファイル名混入と遅延チャンク欠落を検出する", () => {
+    const samples = [
+      { label: "glossary-modal", fileName: "GlossaryModal-a1b2c3.js", signature: "data-glossary-modal-root" },
+      { label: "glossary-popover", fileName: "GlossaryPopover-d4e5f6.js", signature: "data-glossary-popover-root" },
+      { label: "glossary-builtin", fileName: "builtin-dictionary-0a1b2c.js", signature: "__NEXUM_BUILTIN_GLOSSARY_V1__" },
+    ];
+    assertRegisteredLazyChunks(samples);
+
+    for (const sample of samples) {
+      const dir = createMockDist({ initialJs: `const x = "${sample.signature}";` });
       try {
         const result = checkBundleSize({ distDir: dir });
         assert.equal(result.ok, false);
         assert.ok(
-          result.leaks.includes(`${sample.label} → assets/${sample.fileName}`),
-          `ファイル名による ${sample.label} の混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+          result.leaks.includes(`${sample.label} → assets/index-abc123.js`),
+          `署名による ${sample.label} の初期チャンク混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
         );
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
-    }
-
-    const withoutModals = LAZY_LIBRARIES.filter((lib) => !["update-modal", "resource-monitor"].includes(lib.name))
-      .map((lib) => `/* ${lib.name} */ "${lib.signature}";`)
-      .join("\n");
-    const dir = createMockDist({ extraLazyChunkContent: withoutModals });
-    try {
-      const result = checkBundleSize({ distDir: dir });
-      assert.equal(result.ok, false);
-      assert.deepEqual(result.undetectable, ["update-modal", "resource-monitor"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 

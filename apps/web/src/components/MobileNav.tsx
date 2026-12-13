@@ -2,11 +2,12 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { AppModal } from "../App";
 import { selectPendingAttentionCount, useCore, useCoreState } from "../core-store";
+import { useGlossaryStore } from "../glossary/glossaryStore";
 import { Icon } from "./icons";
 
 /**
  * 768px 未満で表示する下部ナビゲーション。Triage Inbox（未解決件数バッジ付き）・会話ストリーム（Dock）・
- * ワークスペース切替ドロワー・遠隔設定・セッション移植・リソースモニターのメニューを切り替える。表示幅の判定は CSS が行う。
+ * ワークスペース切替ドロワー・遠隔設定・セッション移植・リソースモニター・略語辞書のメニューを切り替える。表示幅の判定は CSS が行う。
  */
 export function MobileNav({
   drawerOpen,
@@ -19,6 +20,7 @@ export function MobileNav({
 }) {
   const { t } = useTranslation();
   const { store } = useCore();
+  const glossary = useGlossaryStore();
   const activeView = useCoreState((s) => s.activeView);
   const pendingCount = useCoreState(selectPendingAttentionCount);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -41,6 +43,16 @@ export function MobileNav({
           <button type="button" onClick={() => choose("resources")}>
             <Icon name="activity" />
             {t("resourceMonitor.open")}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMenuOpen(false);
+              glossary.openModal("settings");
+            }}
+          >
+            <Icon name="book" />
+            {t("glossary.mobileMenu")}
           </button>
         </div>
       )}
