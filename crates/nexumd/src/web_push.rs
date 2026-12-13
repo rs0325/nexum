@@ -45,8 +45,19 @@ use url::Url;
 
 use crate::auth::write_atomic_file;
 
-/// `SecretStore` に保存する VAPID 秘密鍵のキー名（`validate_provider_id` 準拠）。
+/// `SecretStore` に保存する VAPID 秘密鍵の既定（レガシー）キー名（`validate_provider_id` 準拠）。
 pub const VAPID_SECRET_STORE_KEY: &str = "push_vapid_private_key_b64url";
+
+/// `owner_daemon_id` ごとに分離された `SecretStore` 用 VAPID 秘密鍵キー名を生成する。
+///
+/// 異なる `--data-dir` / デーモンインスタンス間で単一キーが衝突する問題や、
+/// macOS Keychain での異バイナリ ACL ブロックを防ぐため、SHA-256 先頭 8 バイトの
+/// hex（16 文字）を用いて `validate_provider_id` 準拠のキー名を生成する。
+pub fn vapid_secret_store_key_for_daemon(owner_daemon_id: &str) -> String {
+    let digest = Sha256::digest(owner_daemon_id.as_bytes());
+    let hex16 = hex::encode(&digest[..8]);
+    format!("vapid_key_{hex16}")
+}
 
 /// OS キーリング不可環境での VAPID 秘密鍵フォールバックファイル名。
 pub const VAPID_FALLBACK_KEY_FILE: &str = "vapid_private.key";
@@ -1268,13 +1279,32 @@ impl fmt::Debug for PushService {
 }
 
 impl PushService {
-    /// DB の `push_vapid_meta` と `SecretStore`（または `<data_dir>/vapid_private.key`）を照合し、
+    /// DB の `push_vapid_meta` と `SecretStore`（既定キー `VAPID_SECRET_STORE_KEY` または `<data_dir>/vapid_private.key`）を照合し、
     /// VAPID 鍵ペアを復元または初回生成・永続化してサービスを初期化する。
     pub async fn initialize(
         storage: SqliteStorage,
         secret_store: Arc<dyn SecretStore>,
         data_dir: PathBuf,
         subject: impl Into<String>,
+    ) -> Result<Self, PushError> {
+        Self::initialize_with_secret_key(
+            storage,
+            secret_store,
+            data_dir,
+            subject,
+            VAPID_SECRET_STORE_KEY,
+        )
+        .await
+    }
+
+    /// DB の `push_vapid_meta` と指定 `secret_store_key`（または `<data_dir>/vapid_private.key`）を照合し、
+    /// VAPID 鍵ペアを復元または初回生成・永続化してサービスを初期化する。
+    pub async fn initialize_with_secret_key(
+        storage: SqliteStorage,
+        secret_store: Arc<dyn SecretStore>,
+        data_dir: PathBuf,
+        subject: impl Into<String>,
+        secret_store_key: &str,
     ) -> Result<Self, PushError> {
         let subject_str = {
             let s = subject.into();
@@ -1292,6 +1322,7 @@ impl PushService {
             existing_meta.as_ref(),
             secret_store.as_ref(),
             &fallback_key_path,
+            secret_store_key,
         )?;
 
         let vapid = match (existing_meta, restored) {
@@ -1342,8 +1373,12 @@ impl PushService {
                     "VAPID private key is missing or does not match stored metadata; regenerating keypair"
                 );
                 let keypair = VapidKeyPair::generate()?;
-                let storage_kind =
-                    persist_vapid_private_key(&keypair, secret_store.as_ref(), &fallback_key_path)?;
+                let storage_kind = persist_vapid_private_key(
+                    &keypair,
+                    secret_store.as_ref(),
+                    &fallback_key_path,
+                    secret_store_key,
+                )?;
                 let now = unix_time_ms();
                 storage
                     .upsert_vapid_meta(&PushVapidMetaRecord {
@@ -1358,8 +1393,12 @@ impl PushService {
             }
             (None, None) => {
                 let keypair = VapidKeyPair::generate()?;
-                let storage_kind =
-                    persist_vapid_private_key(&keypair, secret_store.as_ref(), &fallback_key_path)?;
+                let storage_kind = persist_vapid_private_key(
+                    &keypair,
+                    secret_store.as_ref(),
+                    &fallback_key_path,
+                    secret_store_key,
+                )?;
                 let now = unix_time_ms();
                 storage
                     .upsert_vapid_meta(&PushVapidMetaRecord {
@@ -2109,8 +2148,11 @@ enum SecretStoreKeyLookup {
     OtherError(SecretStoreError),
 }
 
-fn lookup_vapid_key_in_secret_store(secret_store: &dyn SecretStore) -> SecretStoreKeyLookup {
-    match secret_store.get_provider_key(VAPID_SECRET_STORE_KEY) {
+fn lookup_vapid_key_in_secret_store(
+    secret_store: &dyn SecretStore,
+    secret_store_key: &str,
+) -> SecretStoreKeyLookup {
+    match secret_store.get_provider_key(secret_store_key) {
         Ok(Some(secret)) => match VapidKeyPair::from_private_key_b64url(secret.expose_secret()) {
             Ok(kp) => SecretStoreKeyLookup::Found(kp),
             Err(err) => {
@@ -2123,6 +2165,21 @@ fn lookup_vapid_key_in_secret_store(secret_store: &dyn SecretStore) -> SecretSto
             SecretStoreKeyLookup::BackendUnavailable(err)
         }
         Err(err) => SecretStoreKeyLookup::OtherError(err),
+    }
+}
+
+fn migrate_legacy_vapid_key_to_scoped(
+    secret_store: &dyn SecretStore,
+    secret_store_key: &str,
+    keypair: &VapidKeyPair,
+) {
+    if let Err(err) =
+        secret_store.set_provider_key(secret_store_key, keypair.export_private_key_b64url())
+    {
+        warn!(
+            target_key = secret_store_key,
+            "failed to migrate legacy VAPID private key to scoped key: {err}"
+        );
     }
 }
 
@@ -2141,6 +2198,7 @@ fn load_existing_vapid_key(
     meta: Option<&PushVapidMetaRecord>,
     secret_store: &dyn SecretStore,
     fallback_path: &Path,
+    secret_store_key: &str,
 ) -> Result<Option<LoadedVapidKey>, PushError> {
     if let Some(meta) = meta {
         let expected_pub = meta.public_key_b64url.as_str();
@@ -2156,7 +2214,7 @@ fn load_existing_vapid_key(
                     needs_meta_sync: false,
                 }));
             }
-            match lookup_vapid_key_in_secret_store(secret_store) {
+            match lookup_vapid_key_in_secret_store(secret_store, secret_store_key) {
                 SecretStoreKeyLookup::Found(kp) if kp.public_key_b64url() == expected_pub => {
                     return Ok(Some(LoadedVapidKey::Matched {
                         keypair: kp,
@@ -2167,6 +2225,32 @@ fn load_existing_vapid_key(
                 SecretStoreKeyLookup::OtherError(err) => {
                     return Err(PushError::SecretStore(err));
                 }
+                SecretStoreKeyLookup::Missing if secret_store_key != VAPID_SECRET_STORE_KEY => {
+                    match lookup_vapid_key_in_secret_store(secret_store, VAPID_SECRET_STORE_KEY) {
+                        SecretStoreKeyLookup::Found(legacy_kp)
+                            if legacy_kp.public_key_b64url() == expected_pub =>
+                        {
+                            migrate_legacy_vapid_key_to_scoped(
+                                secret_store,
+                                secret_store_key,
+                                &legacy_kp,
+                            );
+                            return Ok(Some(LoadedVapidKey::Matched {
+                                keypair: legacy_kp,
+                                storage_kind: "secret_store".to_owned(),
+                                needs_meta_sync: true,
+                            }));
+                        }
+                        SecretStoreKeyLookup::OtherError(err) => {
+                            return Err(PushError::SecretStore(err));
+                        }
+                        SecretStoreKeyLookup::Found(_)
+                        | SecretStoreKeyLookup::Missing
+                        | SecretStoreKeyLookup::BackendUnavailable(_) => {
+                            return Ok(None);
+                        }
+                    }
+                }
                 SecretStoreKeyLookup::Found(_)
                 | SecretStoreKeyLookup::Missing
                 | SecretStoreKeyLookup::BackendUnavailable(_) => {
@@ -2176,7 +2260,7 @@ fn load_existing_vapid_key(
         }
 
         // 優先ストアは secret_store
-        let store_lookup = lookup_vapid_key_in_secret_store(secret_store);
+        let store_lookup = lookup_vapid_key_in_secret_store(secret_store, secret_store_key);
         if let SecretStoreKeyLookup::Found(kp) = store_lookup {
             if kp.public_key_b64url() == expected_pub {
                 return Ok(Some(LoadedVapidKey::Matched {
@@ -2198,6 +2282,27 @@ fn load_existing_vapid_key(
             return Ok(None);
         }
 
+        // 既存 DB かつスコープ鍵が Missing の場合のみ、後方互換としてレガシー鍵を確認し移行保存する
+        let legacy_lookup = if matches!(store_lookup, SecretStoreKeyLookup::Missing)
+            && secret_store_key != VAPID_SECRET_STORE_KEY
+        {
+            let lookup = lookup_vapid_key_in_secret_store(secret_store, VAPID_SECRET_STORE_KEY);
+            if let SecretStoreKeyLookup::Found(legacy_kp) = &lookup
+                && legacy_kp.public_key_b64url() == expected_pub
+            {
+                let kp = legacy_kp.clone();
+                migrate_legacy_vapid_key_to_scoped(secret_store, secret_store_key, &kp);
+                return Ok(Some(LoadedVapidKey::Matched {
+                    keypair: kp,
+                    storage_kind: "secret_store".to_owned(),
+                    needs_meta_sync: meta.secret_storage_kind != "secret_store",
+                }));
+            }
+            Some(lookup)
+        } else {
+            None
+        };
+
         // secret_store から取得できなかった場合、まず代替ファイルに一致鍵が無いか確認する
         if let Some(file_kp) = lookup_vapid_key_in_file(fallback_path)
             && file_kp.public_key_b64url() == expected_pub
@@ -2209,6 +2314,13 @@ fn load_existing_vapid_key(
             }));
         }
 
+        if let Some(
+            SecretStoreKeyLookup::BackendUnavailable(err) | SecretStoreKeyLookup::OtherError(err),
+        ) = legacy_lookup
+        {
+            return Err(PushError::SecretStore(err));
+        }
+
         return match store_lookup {
             SecretStoreKeyLookup::BackendUnavailable(err)
             | SecretStoreKeyLookup::OtherError(err) => Err(PushError::SecretStore(err)),
@@ -2216,8 +2328,8 @@ fn load_existing_vapid_key(
         };
     }
 
-    // meta 未作成時は secret_store → 代替ファイルの順で既存鍵を探索
-    match lookup_vapid_key_in_secret_store(secret_store) {
+    // meta 未作成（新規 DB）時は指定された secret_store_key のみを参照し、レガシー鍵には一切触れない
+    match lookup_vapid_key_in_secret_store(secret_store, secret_store_key) {
         SecretStoreKeyLookup::Found(kp) => Ok(Some(LoadedVapidKey::FoundWithoutMeta {
             keypair: kp,
             storage_kind: "secret_store".to_owned(),
@@ -2249,9 +2361,10 @@ fn persist_vapid_private_key(
     keypair: &VapidKeyPair,
     secret_store: &dyn SecretStore,
     fallback_path: &Path,
+    secret_store_key: &str,
 ) -> Result<String, PushError> {
     let secret = keypair.export_private_key_b64url();
-    match secret_store.set_provider_key(VAPID_SECRET_STORE_KEY, secret.clone()) {
+    match secret_store.set_provider_key(secret_store_key, secret.clone()) {
         Ok(()) => {
             if let Err(err) = fs::remove_file(fallback_path)
                 && err.kind() != io::ErrorKind::NotFound

@@ -108,6 +108,7 @@ describe("check-bundle-size", () => {
       { label: "xterm", content: "const x = 'xterm-helper-textarea';" },
       { label: "xyflow", content: "const x = 'react-flow__attribution';" },
       { label: "remote-auth-gate", content: "const x = 'data-remote-auth-gate-root';" },
+      { label: "about-notices", content: "const x = 'data-about-notices-root';" },
     ];
 
     for (const sample of leakedSignatures) {

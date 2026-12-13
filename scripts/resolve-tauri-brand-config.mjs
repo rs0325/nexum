@@ -9,6 +9,7 @@ const SIMVER_RE = /^\d+\.\d+$/;
 function parseArgs(argv) {
   let root = null;
   let out = null;
+  const externalBins = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--root") {
@@ -37,9 +38,22 @@ function parseArgs(argv) {
         throw new Error("--out オプションには出力ファイルパスを指定してください。");
       }
       out = path.resolve(value);
+    } else if (arg === "--external-bin") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error("--external-bin オプションにはバイナリパスを指定してください。");
+      }
+      externalBins.push(value);
+      i += 1;
+    } else if (arg.startsWith("--external-bin=")) {
+      const value = arg.slice("--external-bin=".length);
+      if (!value) {
+        throw new Error("--external-bin オプションにはバイナリパスを指定してください。");
+      }
+      externalBins.push(value);
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node scripts/resolve-tauri-brand-config.mjs [--root <dir>] [--out <file>]",
+        "Usage: node scripts/resolve-tauri-brand-config.mjs [--root <dir>] [--out <file>] [--external-bin <path>]",
       );
       process.exit(0);
     } else {
@@ -50,7 +64,7 @@ function parseArgs(argv) {
     const scriptDir = path.dirname(fileURLToPath(import.meta.url));
     root = path.resolve(scriptDir, "..");
   }
-  return { root, out };
+  return { root, out, externalBins };
 }
 
 function stripTomlComment(line) {
@@ -125,7 +139,7 @@ function parseFlatTomlStrings(content) {
   return result;
 }
 
-export function resolveTauriBrandConfig(root) {
+export function resolveTauriBrandConfig(root, { externalBins = [] } = {}) {
   const brandPath = path.join(root, "branding", "brand.toml");
   let brandRaw;
   try {
@@ -183,14 +197,21 @@ export function resolveTauriBrandConfig(root) {
     }
   }
 
+  if (Array.isArray(externalBins) && externalBins.length > 0) {
+    config.bundle = {
+      externalBin: [...externalBins],
+    };
+  }
+
   return config;
 }
 
 function main() {
   let root;
   let out;
+  let externalBins;
   try {
-    ({ root, out } = parseArgs(process.argv.slice(2)));
+    ({ root, out, externalBins } = parseArgs(process.argv.slice(2)));
   } catch (err) {
     console.error(`Tauri ブランド設定解決エラー: ${err.message}`);
     process.exit(1);
@@ -198,7 +219,7 @@ function main() {
 
   let config;
   try {
-    config = resolveTauriBrandConfig(root);
+    config = resolveTauriBrandConfig(root, { externalBins });
   } catch (err) {
     console.error(`Tauri ブランド設定解決エラー: ${err.message}`);
     process.exit(1);

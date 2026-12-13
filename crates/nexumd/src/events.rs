@@ -1,11 +1,11 @@
 //! 単調増加 `seq_id` イベントバス（SQLite 永続化と WebSocket ブロードキャストの完全直列化）。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use nexum_contracts::{
     AttentionItem, DaemonEvent, ImportedSessionRecord, NormalizedAgentEvent, PersistedSessionEvent,
-    SessionSummary, WsServerEnvelope,
+    SessionStatus, SessionSummary, WsServerEnvelope,
 };
 use nexum_core::id::unix_time_ms;
 use nexum_storage::{
@@ -208,6 +208,90 @@ impl EventBus {
 
         self.commit_and_broadcast(&mut guard, &envelope).await;
         Ok(envelope)
+    }
+
+    /// ターン完了時の `TurnFinished` 永続化・セッション状態更新・実行中フラグ解放・WS 配信を
+    /// 単一 `publisher` ロック内で厳密順序実行する。
+    ///
+    /// - Step A: `TurnFinished` を `session_events` / `ws_replay_log` へ永続化（未配信）
+    /// - Step B: `status_update` 指定時は `sessions.status` を SQLite へ反映し更新後サマリを取得
+    /// - Step C: `turn_in_progress` を `false` に解放（Step B 完了後・Step D 配信前）
+    /// - Step D: `TurnFinished` を配信し、更新後サマリがあれば連続 `seq_id` で `SessionUpdated` を配信
+    pub async fn finalize_turn_and_publish(
+        &self,
+        session_id: &str,
+        turn_event: NormalizedAgentEvent,
+        status_update: Option<(SessionStatus, Option<&str>)>,
+        turn_in_progress: &AtomicBool,
+    ) -> Result<WsServerEnvelope, StorageError> {
+        let mut guard = self.publisher.lock().await;
+
+        let turn_seq_id = guard.next_seq_id;
+        let turn_ts = unix_time_ms();
+        let persisted = PersistedSessionEvent {
+            seq_id: turn_seq_id,
+            session_id: session_id.to_owned(),
+            turn_id: turn_event.turn_id().map(str::to_owned),
+            event: turn_event.clone(),
+            created_at_ms: turn_ts,
+        };
+        let turn_envelope = WsServerEnvelope {
+            seq_id: turn_seq_id,
+            timestamp_ms: turn_ts,
+            event: DaemonEvent::AgentEvent {
+                session_id: session_id.to_owned(),
+                event: turn_event,
+            },
+        };
+
+        // Step A: TurnFinished を SQLite へ永続化（まだ WS ブロードキャストしない）
+        if let Err(err) = self
+            .storage
+            .append_session_event_with_replay(&persisted, &turn_envelope)
+            .await
+        {
+            turn_in_progress.store(false, Ordering::Release);
+            return Err(err);
+        }
+
+        // Step B: 必要に応じてセッション状態を SQLite へ書き込み、更新後サマリを取得
+        let updated_summary = if let Some((next_status, next_error)) = status_update {
+            let _ = self
+                .storage
+                .update_session_status(session_id, next_status, next_error, unix_time_ms())
+                .await;
+            self.storage.get_session(session_id).await.ok().flatten()
+        } else {
+            None
+        };
+
+        // Step C: Step B 完了後・Step D 配信前に次ターン受付を解放
+        turn_in_progress.store(false, Ordering::Release);
+
+        // Step D: TurnFinished を配信し、続いて SessionUpdated を連続 seq_id で配信
+        self.commit_and_broadcast(&mut guard, &turn_envelope).await;
+
+        if let Some(summary) = updated_summary {
+            let updated_seq_id = guard.next_seq_id;
+            let updated_envelope = WsServerEnvelope {
+                seq_id: updated_seq_id,
+                timestamp_ms: unix_time_ms(),
+                event: DaemonEvent::SessionUpdated {
+                    session: Box::new(summary),
+                },
+            };
+            if self
+                .storage
+                .append_ws_replay_envelope(Some(session_id), &updated_envelope)
+                .await
+                .is_ok()
+            {
+                self.commit_and_broadcast(&mut guard, &updated_envelope)
+                    .await;
+            }
+        }
+
+        Ok(turn_envelope)
     }
 
     async fn commit_and_broadcast(&self, guard: &mut EventPublisher, envelope: &WsServerEnvelope) {

@@ -15,6 +15,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "shortDescription": "Lightweight desktop shell for local and remote AI agent orchestration",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

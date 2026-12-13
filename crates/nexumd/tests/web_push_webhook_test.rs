@@ -1107,3 +1107,133 @@ async fn webhook_bearer_token検証とrfc8292_subject検証とdispatcher進行�
 
     storage.close().await;
 }
+
+#[tokio::test]
+async fn 異なるowner_daemon_idのvapid鍵が同一secret_store内で衝突せず既存dbレガシー移行も機能する()
+{
+    let shared_store = Arc::new(InMemorySecretStore::new());
+    let secret_store: Arc<dyn SecretStore> = Arc::clone(&shared_store) as Arc<dyn SecretStore>;
+
+    // 1. 先行レガシー鍵が同一 SecretStore に存在しても、新規 DB のスコープ付きデーモンは一切触れない
+    let legacy_dir = TempDir::new().unwrap();
+    let legacy_storage = SqliteStorage::open(&legacy_dir.path().join("state.db"))
+        .await
+        .unwrap();
+    let legacy_svc = PushService::initialize(
+        legacy_storage.clone(),
+        Arc::clone(&secret_store),
+        legacy_dir.path().to_path_buf(),
+        default_vapid_subject(),
+    )
+    .await
+    .unwrap();
+    let legacy_pub = legacy_svc.public_key_b64url().to_owned();
+
+    // 2. 異なる owner_daemon_id（異なる --data-dir 想定）の 2 台を同一 SecretStore で初期化
+    let key_a = nexumd::web_push::vapid_secret_store_key_for_daemon("dmn_alpha_001");
+    let key_b = nexumd::web_push::vapid_secret_store_key_for_daemon("dmn_beta_002");
+    assert_ne!(key_a, key_b);
+    assert_ne!(key_a, VAPID_SECRET_STORE_KEY);
+    assert_ne!(key_b, VAPID_SECRET_STORE_KEY);
+    assert!(nexum_core::secrets::validate_provider_id(&key_a).is_ok());
+    assert!(nexum_core::secrets::validate_provider_id(&key_b).is_ok());
+
+    let dir_a = TempDir::new().unwrap();
+    let storage_a = SqliteStorage::open(&dir_a.path().join("state.db"))
+        .await
+        .unwrap();
+    let svc_a = PushService::initialize_with_secret_key(
+        storage_a.clone(),
+        Arc::clone(&secret_store),
+        dir_a.path().to_path_buf(),
+        default_vapid_subject(),
+        &key_a,
+    )
+    .await
+    .unwrap();
+    let pub_a = svc_a.public_key_b64url().to_owned();
+    assert_ne!(pub_a, legacy_pub);
+
+    let dir_b = TempDir::new().unwrap();
+    let storage_b = SqliteStorage::open(&dir_b.path().join("state.db"))
+        .await
+        .unwrap();
+    let svc_b = PushService::initialize_with_secret_key(
+        storage_b.clone(),
+        Arc::clone(&secret_store),
+        dir_b.path().to_path_buf(),
+        default_vapid_subject(),
+        &key_b,
+    )
+    .await
+    .unwrap();
+    let pub_b = svc_b.public_key_b64url().to_owned();
+    assert_ne!(pub_b, pub_a);
+    assert_ne!(pub_b, legacy_pub);
+
+    // 3. 再起動しても互いの鍵を破壊・上書きせず各自の元の公開鍵を復元できる
+    let svc_a_restarted = PushService::initialize_with_secret_key(
+        storage_a.clone(),
+        Arc::clone(&secret_store),
+        dir_a.path().to_path_buf(),
+        default_vapid_subject(),
+        &key_a,
+    )
+    .await
+    .unwrap();
+    assert_eq!(svc_a_restarted.public_key_b64url(), pub_a);
+
+    let svc_b_restarted = PushService::initialize_with_secret_key(
+        storage_b.clone(),
+        Arc::clone(&secret_store),
+        dir_b.path().to_path_buf(),
+        default_vapid_subject(),
+        &key_b,
+    )
+    .await
+    .unwrap();
+    assert_eq!(svc_b_restarted.public_key_b64url(), pub_b);
+
+    // 4. 既存 DB（push_vapid_meta あり）をスコープ鍵付きで再起動すると、
+    //    旧 VAPID_SECRET_STORE_KEY から後方互換復元し、スコープ鍵へ移行保存する
+    let key_legacy_migrated =
+        nexumd::web_push::vapid_secret_store_key_for_daemon("dmn_legacy_migrated");
+    let legacy_migrated_svc = PushService::initialize_with_secret_key(
+        legacy_storage.clone(),
+        Arc::clone(&secret_store),
+        legacy_dir.path().to_path_buf(),
+        default_vapid_subject(),
+        &key_legacy_migrated,
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy_migrated_svc.public_key_b64url(), legacy_pub);
+    assert!(
+        secret_store
+            .get_provider_key(&key_legacy_migrated)
+            .unwrap()
+            .is_some(),
+        "legacy VAPID key must be migrated into the daemon-scoped key"
+    );
+
+    // 旧レガシー鍵を削除しても、移行先スコープ鍵から同一公開鍵を復元できる
+    assert!(
+        secret_store
+            .delete_provider_key(VAPID_SECRET_STORE_KEY)
+            .unwrap()
+    );
+    let legacy_after_delete = PushService::initialize_with_secret_key(
+        legacy_storage.clone(),
+        Arc::clone(&secret_store),
+        legacy_dir.path().to_path_buf(),
+        default_vapid_subject(),
+        &key_legacy_migrated,
+    )
+    .await
+    .unwrap();
+    assert_eq!(legacy_after_delete.public_key_b64url(), legacy_pub);
+
+    legacy_storage.close().await;
+    storage_a.close().await;
+    storage_b.close().await;
+}

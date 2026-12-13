@@ -1098,7 +1098,7 @@ impl SessionOrchestrator {
                         .await;
 
                         let is_stopping = stopping.load(Ordering::Acquire);
-                        let updated_summary = if !is_stopping {
+                        let status_update = if !is_stopping {
                             let (next_status, next_error) = match stop {
                                 TurnStopReason::Completed | TurnStopReason::Cancelled => {
                                     last_error_msg = None;
@@ -1113,36 +1113,24 @@ impl SessionOrchestrator {
                                     ),
                                 ),
                             };
-
-                            let _ = storage
-                                .update_session_status(
-                                    &session_id,
-                                    next_status,
-                                    next_error.as_deref(),
-                                    unix_time_ms(),
-                                )
-                                .await;
-                            storage.get_session(&session_id).await.ok().flatten()
+                            Some((next_status, next_error))
                         } else {
                             None
                         };
 
-                        // TurnFinished / SessionUpdated 配信より必ず前に実行中フラグを解放し、
-                        // 完了イベント観測直後の次ターン送信が Conflict になるレースを防ぐ。
-                        turn_in_progress.store(false, Ordering::Release);
-
-                        let _ = events.publish_agent_event(&session_id, event).await;
-
-                        if let Some(summary) = updated_summary {
-                            let _ = events
-                                .publish_daemon_event(
-                                    Some(&session_id),
-                                    DaemonEvent::SessionUpdated {
-                                        session: Box::new(summary),
-                                    },
-                                )
-                                .await;
-                        }
+                        // TurnFinished 永続化 → SessionStatus 更新 → turn_in_progress 解放 → WS 配信の
+                        // 厳密順序を単一ロック内で保証し、Idle 観測直後の session.events 欠損および
+                        // 完了イベント観測直後の次ターン Conflict 競合を構造的に防止する。
+                        let _ = events
+                            .finalize_turn_and_publish(
+                                &session_id,
+                                event,
+                                status_update
+                                    .as_ref()
+                                    .map(|(status, err)| (*status, err.as_deref())),
+                                &turn_in_progress,
+                            )
+                            .await;
                     }
                     _ => {
                         let _ = events.publish_agent_event(&session_id, event).await;
