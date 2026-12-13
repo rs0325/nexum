@@ -564,7 +564,9 @@ async fn runtime_state_redetects_token_after_external_daemon_restart() {
     assert!(state.cached_bootstrap_if_disk_matches().is_some());
 
     // 外部再起動をシミュレート（1 台目停止 → 2 台目起動で新トークン生成）
-    let _ = shutdown_daemon(&boot1).await.expect("shutdown first");
+    let _ = shutdown_daemon(&boot1, false)
+        .await
+        .expect("shutdown first");
     tokio::time::timeout(Duration::from_secs(3), first.wait())
         .await
         .expect("first daemon wait timed out")
@@ -598,7 +600,9 @@ async fn runtime_state_redetects_token_after_external_daemon_restart() {
         .expect("latest bootstrap");
     assert_eq!(latest.auth_token, second_token);
 
-    let _ = shutdown_daemon(&latest).await.expect("shutdown second");
+    let _ = shutdown_daemon(&latest, false)
+        .await
+        .expect("shutdown second");
     tokio::time::timeout(Duration::from_secs(3), second.wait())
         .await
         .expect("second daemon wait timed out")
@@ -639,7 +643,7 @@ async fn daemon_reuse_and_graceful_shutdown_work() {
     assert_eq!(health.status, "ok");
     assert_eq!(health.version, simver());
 
-    let shutdown_resp = shutdown_daemon(&session.bootstrap)
+    let shutdown_resp = shutdown_daemon(&session.bootstrap, false)
         .await
         .expect("shutdown_daemon");
     assert!(shutdown_resp.error.is_none());
@@ -738,7 +742,7 @@ async fn daemon_auto_spawns_real_binary_when_available() {
     assert_eq!(health.status, "ok");
     assert_eq!(health.version, simver());
 
-    let shutdown_resp = shutdown_daemon(&session.bootstrap)
+    let shutdown_resp = shutdown_daemon(&session.bootstrap, false)
         .await
         .expect("shutdown spawned daemon");
     assert!(shutdown_resp.error.is_none());
@@ -1008,9 +1012,10 @@ fn encode_std_base64(input: &[u8]) -> String {
 #[tokio::test]
 async fn stop_running_daemon_and_wait_stops_running_and_returns_false_when_absent() {
     let empty_tmp = TempDirGuard::new("stop-absent");
-    let stopped = stop_running_daemon_and_wait(&empty_tmp.path, None, Duration::from_secs(2))
-        .await
-        .expect("absent daemon must return Ok(false)");
+    let stopped =
+        stop_running_daemon_and_wait(&empty_tmp.path, None, false, Duration::from_secs(2))
+            .await
+            .expect("absent daemon must return Ok(false)");
     assert!(!stopped);
 
     let tmp = TempDirGuard::new("stop-running");
@@ -1023,7 +1028,7 @@ async fn stop_running_daemon_and_wait_stops_running_and_returns_false_when_absen
     .await
     .expect("start_test_daemon");
 
-    let stopped = stop_running_daemon_and_wait(&tmp.path, None, Duration::from_secs(5))
+    let stopped = stop_running_daemon_and_wait(&tmp.path, None, false, Duration::from_secs(5))
         .await
         .expect("stop_running_daemon_and_wait should succeed");
     assert!(stopped);
@@ -1038,9 +1043,10 @@ async fn stop_running_daemon_and_wait_stops_running_and_returns_false_when_absen
         .expect("daemon exited with error");
 
     // 停止完了後に再呼び出しすると Ok(false)
-    let stopped_again = stop_running_daemon_and_wait(&tmp.path, None, Duration::from_secs(2))
-        .await
-        .expect("already stopped daemon must return Ok(false)");
+    let stopped_again =
+        stop_running_daemon_and_wait(&tmp.path, None, false, Duration::from_secs(2))
+            .await
+            .expect("already stopped daemon must return Ok(false)");
     assert!(!stopped_again);
 }
 
@@ -1138,6 +1144,8 @@ async fn outdated_daemon_is_gracefully_swapped_to_new_version_on_same_port() {
 
     let shutdown_called = Arc::new(AtomicBool::new(false));
     let shutdown_flag = Arc::clone(&shutdown_called);
+    let captured_shutdown_payload = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let captured_payload_for_task = Arc::clone(&captured_shutdown_payload);
     let json_path_for_task = json_path.clone();
     let expected_auth = format!("authorization: bearer {token}");
 
@@ -1161,6 +1169,8 @@ async fn outdated_daemon_is_gracefully_swapped_to_new_version_on_same_port() {
                 && req.to_ascii_lowercase().contains(&expected_auth)
                 && req.contains("system.shutdown")
             {
+                let json_body = extract_mock_http_json_body(&req);
+                *captured_payload_for_task.lock().expect("lock payload") = Some(json_body);
                 let body = r#"{"jsonrpc":"2.0","id":1,"result":{"shutting_down":true}}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1198,6 +1208,16 @@ async fn outdated_daemon_is_gracefully_swapped_to_new_version_on_same_port() {
         shutdown_called.load(Ordering::SeqCst),
         "old daemon must receive system.shutdown"
     );
+    let payload = captured_shutdown_payload
+        .lock()
+        .expect("lock payload")
+        .clone()
+        .expect("must capture system.shutdown JSON payload");
+    assert_eq!(payload["method"], "system.shutdown");
+    assert_eq!(
+        payload["params"]["preserve_workers"], true,
+        "VersionMismatch swap must send preserve_workers=true"
+    );
     assert!(session.daemon_spawned);
     assert_eq!(
         session.bootstrap.daemon_http_url,
@@ -1210,10 +1230,14 @@ async fn outdated_daemon_is_gracefully_swapped_to_new_version_on_same_port() {
     assert_eq!(health.status, "ok");
     assert_eq!(health.version, simver());
 
-    let stopped =
-        stop_running_daemon_and_wait(&tmp.path, Some(&session.bootstrap), Duration::from_secs(5))
-            .await
-            .expect("stop swapped daemon");
+    let stopped = stop_running_daemon_and_wait(
+        &tmp.path,
+        Some(&session.bootstrap),
+        false,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("stop swapped daemon");
     assert!(stopped);
 }
 
@@ -1355,7 +1379,7 @@ async fn stop_running_daemon_waits_for_daemon_json_removal_when_shutdown_rpc_clo
         let _ = fs::remove_file(&json_path_for_task);
     });
 
-    let stopped = stop_running_daemon_and_wait(&tmp.path, None, Duration::from_secs(3))
+    let stopped = stop_running_daemon_and_wait(&tmp.path, None, false, Duration::from_secs(3))
         .await
         .expect("should wait for daemon.json removal instead of failing early");
     assert!(stopped);
@@ -1431,4 +1455,595 @@ async fn outdated_daemon_swap_preserves_non_timeout_error_kind() {
     server_task.abort();
     assert_eq!(err.kind(), std::io::ErrorKind::Other);
     assert!(err.to_string().contains("HTTP 500"));
+}
+
+/// モック HTTP リクエスト文字列から JSON ボディ部を抽出してパースする。
+fn extract_mock_http_json_body(raw_req: &str) -> serde_json::Value {
+    let (_, body) = raw_req
+        .split_once("\r\n\r\n")
+        .expect("HTTP request must contain header/body separator");
+    serde_json::from_str(body).expect("HTTP request body must be valid JSON")
+}
+
+#[tokio::test]
+async fn shutdown_daemon_sends_preserve_workers_flag_in_json_rpc_params() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    for preserve_workers in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port for shutdown payload test");
+        let port = listener.local_addr().expect("local addr").port();
+        let token = "shutdown-payload-test-token-012345";
+        let expected_auth = format!("authorization: bearer {token}");
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let req = read_mock_http_request(&mut stream)
+                .await
+                .expect("read mock HTTP request");
+            assert!(req.starts_with("POST /api/rpc "));
+            assert!(req.to_ascii_lowercase().contains(&expected_auth));
+            let json_body = extract_mock_http_json_body(&req);
+
+            let resp_body = r#"{"jsonrpc":"2.0","id":1,"result":{"shutting_down":true}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream
+                .write_all(resp.as_bytes())
+                .await
+                .expect("write response");
+            stream.flush().await.expect("flush response");
+            json_body
+        });
+
+        let bootstrap = NexumBootstrapConfig {
+            daemon_http_url: format!("http://127.0.0.1:{port}"),
+            daemon_ws_url: format!("ws://127.0.0.1:{port}/ws"),
+            auth_token: token.to_owned(),
+            launched_at_epoch_ms: None,
+        };
+
+        let rpc_resp = shutdown_daemon(&bootstrap, preserve_workers)
+            .await
+            .expect("shutdown_daemon must succeed");
+        assert!(rpc_resp.error.is_none());
+
+        let received = server_task.await.expect("mock server completed");
+        assert_eq!(received["jsonrpc"], "2.0");
+        assert_eq!(received["method"], "system.shutdown");
+        assert_eq!(received["params"]["preserve_workers"], preserve_workers);
+    }
+}
+
+#[tokio::test]
+async fn updater_handoff_sends_preserve_workers_true_and_triggers_recovery_on_install_failure() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDirGuard::new("updater-handoff-uac-cancel");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port for mock daemon");
+    let port = listener.local_addr().expect("local addr").port();
+    let token = "updater-handoff-daemon-token-987654";
+    let token_path = tmp.path.join("daemon.token");
+    let json_path = tmp.path.join("daemon.json");
+    fs::write(&token_path, token).expect("write daemon.token");
+
+    let info = DaemonRuntimeInfo {
+        pid: 818_181,
+        port,
+        http_url: format!("http://127.0.0.1:{port}"),
+        ws_url: format!("ws://127.0.0.1:{port}/ws"),
+        token_path: token_path.to_string_lossy().into_owned(),
+        version: simver().to_owned(),
+    };
+    fs::write(
+        &json_path,
+        serde_json::to_string(&info).expect("serialize daemon.json"),
+    )
+    .expect("write daemon.json");
+
+    let captured_payload = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let captured_payload_for_task = Arc::clone(&captured_payload);
+    let json_path_for_task = json_path.clone();
+    let expected_auth = format!("authorization: bearer {token}");
+
+    let mock_daemon = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream).await else {
+                continue;
+            };
+            if req.starts_with("GET /health ") {
+                let body = format!(
+                    r#"{{"status":"ok","version":"{}","pid":818181,"uptime_ms":250}}"#,
+                    simver()
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            } else if req.starts_with("POST /api/rpc ")
+                && req.to_ascii_lowercase().contains(&expected_auth)
+            {
+                let json_body = extract_mock_http_json_body(&req);
+                *captured_payload_for_task.lock().expect("lock payload") = Some(json_body);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"shutting_down":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                drop(stream);
+                let _ = fs::remove_file(&json_path_for_task);
+                break;
+            }
+        }
+    });
+
+    let brand = BrandConfig::load();
+    let runtime_state = AppRuntimeState::new(
+        brand.clone(),
+        tmp.path.clone(),
+        DEFAULT_IDLE_RELEASE_SECS,
+        BenchState::disabled(),
+    );
+    runtime_state.store_bootstrap(
+        NexumBootstrapConfig {
+            daemon_http_url: info.http_url.clone(),
+            daemon_ws_url: info.ws_url.clone(),
+            auth_token: token.to_owned(),
+            launched_at_epoch_ms: None,
+        },
+        false,
+    );
+
+    let coord = UpdaterCoordinator::new(brand);
+    let mut emitted_phases = Vec::new();
+    let restart_called = Arc::new(AtomicBool::new(false));
+    let recovery_called = Arc::new(AtomicBool::new(false));
+    let restart_flag = Arc::clone(&restart_called);
+    let recovery_flag = Arc::clone(&recovery_called);
+
+    // インストール失敗（Windows UAC キャンセル相当）を模擬する
+    let final_snap = coord
+        .execute_install_with_daemon_handoff(
+            &runtime_state,
+            Duration::from_secs(3),
+            |snap| emitted_phases.push(snap.status),
+            || Err("Windows UAC prompt cancelled by user".to_owned()),
+            move || {
+                restart_flag.store(true, Ordering::SeqCst);
+            },
+            move || {
+                recovery_flag.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+
+    mock_daemon.await.expect("mock daemon task completed");
+
+    // 1. system.shutdown が preserve_workers = true で送信されたことを検証
+    let payload = captured_payload
+        .lock()
+        .expect("lock payload")
+        .clone()
+        .expect("updater must send system.shutdown");
+    assert_eq!(payload["method"], "system.shutdown");
+    assert_eq!(
+        payload["params"]["preserve_workers"], true,
+        "updater Step 3 must stop daemon with preserve_workers=true"
+    );
+
+    // 2. 状態遷移とエラー詳細を検証
+    assert_eq!(
+        emitted_phases,
+        vec![
+            UpdaterPhase::ShuttingDownDaemon,
+            UpdaterPhase::Installing,
+            UpdaterPhase::Error,
+        ]
+    );
+    assert_eq!(final_snap.status, UpdaterPhase::Error);
+    assert!(
+        final_snap
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Windows UAC prompt cancelled by user")),
+        "error message must include sanitized install failure reason: {:?}",
+        final_snap.error_message
+    );
+
+    // 3. ロールバック再起動コールバックが呼ばれ、常駐状態が復帰・キャッシュがクリアされていることを検証
+    assert!(
+        !restart_called.load(Ordering::SeqCst),
+        "restart must not be called when install fails"
+    );
+    assert!(
+        recovery_called.load(Ordering::SeqCst),
+        "daemon recovery callback must be invoked on install failure"
+    );
+    assert_eq!(
+        runtime_state.exit_disposition(),
+        ExitDisposition::PreventAndStayResident,
+        "explicit exit must be cancelled on install failure"
+    );
+    assert!(
+        runtime_state.bootstrap_snapshot().is_none(),
+        "stale cached bootstrap must remain cleared for recovery refresh"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn updater_handoff_step3_timeout_rolls_back_and_unlocks_before_recovery() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDirGuard::new("updater-handoff-step3-timeout");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port for stuck mock daemon");
+    let port = listener.local_addr().expect("local addr").port();
+    let token = "updater-step3-timeout-token-012345";
+    let token_path = tmp.path.join("daemon.token");
+    let json_path = tmp.path.join("daemon.json");
+    fs::write(&token_path, token).expect("write daemon.token");
+
+    let info = DaemonRuntimeInfo {
+        pid: 828_282,
+        port,
+        http_url: format!("http://127.0.0.1:{port}"),
+        ws_url: format!("ws://127.0.0.1:{port}/ws"),
+        token_path: token_path.to_string_lossy().into_owned(),
+        version: simver().to_owned(),
+    };
+    fs::write(
+        &json_path,
+        serde_json::to_string(&info).expect("serialize daemon.json"),
+    )
+    .expect("write daemon.json");
+
+    // system.shutdown を受けても終了せず /health を返し続けるスタックモック
+    let stuck_daemon = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream).await else {
+                continue;
+            };
+            if req.starts_with("GET /health ") {
+                let body = format!(
+                    r#"{{"status":"ok","version":"{}","pid":828282,"uptime_ms":300}}"#,
+                    simver()
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if req.starts_with("POST /api/rpc ") {
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"shutting_down":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            let _ = stream.flush().await;
+        }
+    });
+
+    let brand = BrandConfig::load();
+    let runtime_state = Arc::new(AppRuntimeState::new(
+        brand.clone(),
+        tmp.path.clone(),
+        DEFAULT_IDLE_RELEASE_SECS,
+        BenchState::disabled(),
+    ));
+    runtime_state.store_bootstrap(
+        NexumBootstrapConfig {
+            daemon_http_url: info.http_url.clone(),
+            daemon_ws_url: info.ws_url.clone(),
+            auth_token: token.to_owned(),
+            launched_at_epoch_ms: None,
+        },
+        false,
+    );
+
+    let coord = UpdaterCoordinator::new(brand);
+    let mut emitted_phases = Vec::new();
+    let install_count = Arc::new(AtomicUsize::new(0));
+    let restart_count = Arc::new(AtomicUsize::new(0));
+    let recovery_count = Arc::new(AtomicUsize::new(0));
+    let recovery_acquired_lock = Arc::new(AtomicBool::new(false));
+
+    let install_counter = Arc::clone(&install_count);
+    let restart_counter = Arc::clone(&restart_count);
+    let recovery_counter = Arc::clone(&recovery_count);
+    let recovery_lock_flag = Arc::clone(&recovery_acquired_lock);
+    let state_for_recovery = Arc::clone(&runtime_state);
+    let rt_handle = tokio::runtime::Handle::current();
+
+    let final_snap = coord
+        .execute_install_with_daemon_handoff(
+            &runtime_state,
+            Duration::from_millis(120),
+            |snap| emitted_phases.push(snap.status),
+            move || {
+                install_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            move || {
+                restart_counter.fetch_add(1, Ordering::SeqCst);
+            },
+            move || {
+                recovery_counter.fetch_add(1, Ordering::SeqCst);
+                // bootstrap_op_lock が解放済みであることをデッドロックせず獲得して証明する
+                let acquired = std::thread::spawn(move || {
+                    rt_handle.block_on(async move {
+                        let guard = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            state_for_recovery.lock_bootstrap_op(),
+                        )
+                        .await;
+                        guard.is_ok()
+                    })
+                })
+                .join()
+                .expect("recovery lock probe thread must not panic");
+                recovery_lock_flag.store(acquired, Ordering::SeqCst);
+            },
+        )
+        .await;
+
+    stuck_daemon.abort();
+
+    assert_eq!(
+        emitted_phases,
+        vec![UpdaterPhase::ShuttingDownDaemon, UpdaterPhase::Error]
+    );
+    assert_eq!(final_snap.status, UpdaterPhase::Error);
+    assert!(
+        final_snap
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("failed to stop running daemon before install")),
+        "error message must describe Step 3 failure: {:?}",
+        final_snap.error_message
+    );
+    assert!(
+        runtime_state.bootstrap_snapshot().is_none(),
+        "cached bootstrap must be cleared on Step 3 failure"
+    );
+    assert_eq!(
+        runtime_state.exit_disposition(),
+        ExitDisposition::PreventAndStayResident,
+        "residency must remain PreventAndStayResident on Step 3 failure"
+    );
+    assert_eq!(install_count.load(Ordering::SeqCst), 0);
+    assert_eq!(restart_count.load(Ordering::SeqCst), 0);
+    assert_eq!(recovery_count.load(Ordering::SeqCst), 1);
+    assert!(
+        recovery_acquired_lock.load(Ordering::SeqCst),
+        "on_recovery must be invoked after bootstrap_op_lock is released"
+    );
+}
+
+#[tokio::test]
+async fn updater_handoff_install_success_transitions_to_restarting_and_allows_exit() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDirGuard::new("updater-handoff-success");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port for mock daemon");
+    let port = listener.local_addr().expect("local addr").port();
+    let token = "updater-handoff-success-token-012345";
+    let token_path = tmp.path.join("daemon.token");
+    let json_path = tmp.path.join("daemon.json");
+    fs::write(&token_path, token).expect("write daemon.token");
+
+    let info = DaemonRuntimeInfo {
+        pid: 838_383,
+        port,
+        http_url: format!("http://127.0.0.1:{port}"),
+        ws_url: format!("ws://127.0.0.1:{port}/ws"),
+        token_path: token_path.to_string_lossy().into_owned(),
+        version: simver().to_owned(),
+    };
+    fs::write(
+        &json_path,
+        serde_json::to_string(&info).expect("serialize daemon.json"),
+    )
+    .expect("write daemon.json");
+
+    let captured_payload = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let captured_payload_for_task = Arc::clone(&captured_payload);
+    let json_path_for_task = json_path.clone();
+    let expected_auth = format!("authorization: bearer {token}");
+
+    let mock_daemon = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream).await else {
+                continue;
+            };
+            if req.starts_with("GET /health ") {
+                let body = format!(
+                    r#"{{"status":"ok","version":"{}","pid":838383,"uptime_ms":150}}"#,
+                    simver()
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            } else if req.starts_with("POST /api/rpc ")
+                && req.to_ascii_lowercase().contains(&expected_auth)
+            {
+                let json_body = extract_mock_http_json_body(&req);
+                *captured_payload_for_task.lock().expect("lock payload") = Some(json_body);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"shutting_down":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                drop(stream);
+                let _ = fs::remove_file(&json_path_for_task);
+                break;
+            }
+        }
+    });
+
+    let brand = BrandConfig::load();
+    let runtime_state = AppRuntimeState::new(
+        brand.clone(),
+        tmp.path.clone(),
+        DEFAULT_IDLE_RELEASE_SECS,
+        BenchState::disabled(),
+    );
+    runtime_state.store_bootstrap(
+        NexumBootstrapConfig {
+            daemon_http_url: info.http_url.clone(),
+            daemon_ws_url: info.ws_url.clone(),
+            auth_token: token.to_owned(),
+            launched_at_epoch_ms: None,
+        },
+        false,
+    );
+
+    let coord = UpdaterCoordinator::new(brand);
+    let mut emitted_phases = Vec::new();
+    let restart_count = Arc::new(AtomicUsize::new(0));
+    let recovery_count = Arc::new(AtomicUsize::new(0));
+    let restart_counter = Arc::clone(&restart_count);
+    let recovery_counter = Arc::clone(&recovery_count);
+
+    let final_snap = coord
+        .execute_install_with_daemon_handoff(
+            &runtime_state,
+            Duration::from_secs(3),
+            |snap| emitted_phases.push(snap.status),
+            || Ok(()),
+            move || {
+                restart_counter.fetch_add(1, Ordering::SeqCst);
+            },
+            move || {
+                recovery_counter.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+
+    mock_daemon.await.expect("mock daemon task completed");
+
+    let payload = captured_payload
+        .lock()
+        .expect("lock payload")
+        .clone()
+        .expect("updater must send system.shutdown");
+    assert_eq!(payload["method"], "system.shutdown");
+    assert_eq!(payload["params"]["preserve_workers"], true);
+
+    assert_eq!(
+        emitted_phases,
+        vec![
+            UpdaterPhase::ShuttingDownDaemon,
+            UpdaterPhase::Installing,
+            UpdaterPhase::Restarting,
+        ]
+    );
+    assert_eq!(final_snap.status, UpdaterPhase::Restarting);
+    assert_eq!(restart_count.load(Ordering::SeqCst), 1);
+    assert_eq!(recovery_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        runtime_state.exit_disposition(),
+        ExitDisposition::AllowExit,
+        "explicit exit must remain enabled after successful install"
+    );
+    assert!(runtime_state.bootstrap_snapshot().is_none());
+}
+
+#[tokio::test]
+async fn updater_handoff_proceeds_when_daemon_json_and_fallback_bootstrap_are_absent() {
+    use std::sync::atomic::AtomicUsize;
+
+    let tmp = TempDirGuard::new("updater-handoff-no-daemon");
+    assert!(!tmp.path.join("daemon.json").exists());
+
+    // fallback_bootstrap == None かつ daemon.json 不在時は Ok(false) を返すことを直接検証する
+    let stopped = stop_running_daemon_and_wait(&tmp.path, None, true, Duration::from_secs(1))
+        .await
+        .expect("absent daemon must return Ok(false)");
+    assert!(!stopped);
+
+    let brand = BrandConfig::load();
+    let runtime_state = AppRuntimeState::new(
+        brand.clone(),
+        tmp.path.clone(),
+        DEFAULT_IDLE_RELEASE_SECS,
+        BenchState::disabled(),
+    );
+    assert!(runtime_state.bootstrap_snapshot().is_none());
+
+    let coord = UpdaterCoordinator::new(brand);
+    let mut emitted_phases = Vec::new();
+    let install_count = Arc::new(AtomicUsize::new(0));
+    let restart_count = Arc::new(AtomicUsize::new(0));
+    let recovery_count = Arc::new(AtomicUsize::new(0));
+
+    let install_counter = Arc::clone(&install_count);
+    let restart_counter = Arc::clone(&restart_count);
+    let recovery_counter = Arc::clone(&recovery_count);
+
+    let final_snap = coord
+        .execute_install_with_daemon_handoff(
+            &runtime_state,
+            Duration::from_secs(1),
+            |snap| emitted_phases.push(snap.status),
+            move || {
+                install_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            move || {
+                restart_counter.fetch_add(1, Ordering::SeqCst);
+            },
+            move || {
+                recovery_counter.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+
+    assert_eq!(
+        emitted_phases,
+        vec![
+            UpdaterPhase::ShuttingDownDaemon,
+            UpdaterPhase::Installing,
+            UpdaterPhase::Restarting,
+        ]
+    );
+    assert_eq!(final_snap.status, UpdaterPhase::Restarting);
+    assert_eq!(install_count.load(Ordering::SeqCst), 1);
+    assert_eq!(restart_count.load(Ordering::SeqCst), 1);
+    assert_eq!(recovery_count.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime_state.exit_disposition(), ExitDisposition::AllowExit);
 }

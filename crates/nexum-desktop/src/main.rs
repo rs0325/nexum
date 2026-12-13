@@ -114,7 +114,8 @@ fn spawn_bench_task(app: AppHandle, brand: BrandConfig, visible: bool) {
         let daemon_spawned = state.daemon_spawned();
 
         if daemon_spawned && let Some(bootstrap) = state.latest_bootstrap_for_shutdown().await {
-            let _ = daemon::shutdown_daemon(&bootstrap).await;
+            // ベンチマーク終了後クリーンアップのため全ワーカーを含めて停止する。
+            let _ = daemon::shutdown_daemon(&bootstrap, false).await;
         }
 
         state.request_explicit_exit();
