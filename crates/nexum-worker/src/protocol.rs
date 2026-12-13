@@ -11,6 +11,7 @@ use nexum_contracts::{
     AttentionDecision, DriverTurnInput, ExecutionTarget, NormalizedAgentEvent, PtyInfo,
     SessionCompactionRecord,
 };
+use nexum_harness::ports::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -189,6 +190,19 @@ impl fmt::Debug for SecretSyncEntry {
     }
 }
 
+/// Session ワーカー再アタッチ時の現在状態スナップショット。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionAttachSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
+    pub worker_pid: u32,
+    pub tracked_pids: Vec<u32>,
+    pub session_terminated: bool,
+}
+
 /// PTY ワーカー再アタッチ時の現在状態スナップショット。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -228,6 +242,7 @@ impl Default for PtyAttachSnapshot {
 }
 
 /// デーモン → ワーカーの制御コマンド。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum WorkerCommand {
@@ -253,6 +268,8 @@ pub enum WorkerCommand {
         provider_endpoint_overrides: BTreeMap<String, String>,
         #[serde(default)]
         workspace_roots: BTreeMap<String, String>,
+        #[serde(default)]
+        builtin_mcp_tools: Vec<ToolDefinition>,
     },
     SendTurn {
         input: DriverTurnInput,
@@ -262,7 +279,10 @@ pub enum WorkerCommand {
         attention_id: String,
         decision: AttentionDecision,
     },
-    ManualCompact,
+    ManualCompact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_instructions: Option<String>,
+    },
     SyncWorkspaceRoots {
         #[serde(default)]
         workspace_roots: BTreeMap<String, String>,

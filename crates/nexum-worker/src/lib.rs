@@ -1,22 +1,61 @@
 #![forbid(unsafe_code)]
 //! Nexum デタッチワーカー基盤 (`crates/nexum-worker`)。
 //!
-//! Wave 1 では 3OS デタッチ分離プロトコル契約・CLI 引数パーサ・起動エントリ骨格を定義する。
+//! シャドウランタイム複製・3OS デタッチ起動・HMAC-SHA256 相互認証 IPC・
+//! `worker_seq` 無欠損リングバッファ・Session / PTY ワーカーホストおよび
+//! `nexumd` 側クライアント (`WorkerClient`) を提供する。
 
+pub mod client;
+pub mod entry;
+pub mod metadata;
 pub mod protocol;
+pub mod pty_host;
+pub mod ring_buffer;
+pub mod runtime_bin;
+pub mod session_host;
+pub mod spawner;
+pub mod transport;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use nexum_core::driver::AgentDriver;
 use thiserror::Error;
 
+pub use client::{
+    NoopCallbackHandler, StartPtyParams, StartSessionParams, WorkerAttachInfo,
+    WorkerCallbackHandler, WorkerClient, WorkerClientEvent,
+};
+pub use entry::run_worker_process;
+pub use metadata::{
+    DiscoveredWorkerDir, WORKER_INIT_FILE, WORKER_METADATA_FILE, WORKER_TOKEN_FILE, WorkerToken,
+    cleanup_stale_worker_dirs, compute_client_proof, compute_server_proof, generate_nonce_hex,
+    is_pid_alive, read_worker_init, read_worker_metadata, read_worker_token,
+    remove_worker_dir_safely, scan_worker_dirs, verify_client_proof, verify_server_proof,
+    workers_root_dir, write_worker_init, write_worker_metadata, write_worker_token,
+};
 pub use protocol::{
     CommandResponse, FrameCodec, MAX_FRAME_LEN, ProtocolHandshakeAuth, ProtocolHandshakeChallenge,
     ProtocolHandshakeWelcome, PtyAttachSnapshot, RawControlFrame, RuntimeManifest, SecretSyncEntry,
-    WORKER_METADATA_SCHEMA_VERSION, WORKER_MIN_COMPATIBLE_VERSION, WORKER_PROTOCOL_VERSION,
-    WorkerCallbackRequest, WorkerCallbackResponse, WorkerCommand, WorkerInitConfig, WorkerKind,
-    WorkerMetadata, WorkerOwner, WorkerSequencedEvent, WorkerSessionEvent, WorkerTransport,
+    SessionAttachSnapshot, WORKER_METADATA_SCHEMA_VERSION, WORKER_MIN_COMPATIBLE_VERSION,
+    WORKER_PROTOCOL_VERSION, WorkerCallbackRequest, WorkerCallbackResponse, WorkerCommand,
+    WorkerInitConfig, WorkerKind, WorkerMetadata, WorkerOwner, WorkerSequencedEvent,
+    WorkerSessionEvent, WorkerTransport,
+};
+pub use pty_host::{PtyHostConfig, pty_worker_capabilities, run_pty_host};
+pub use ring_buffer::{MAX_UNACKED_BYTES, MAX_UNACKED_EVENTS, SequencedRingBuffer};
+pub use runtime_bin::{
+    DEFAULT_GC_MIN_AGE, RUNTIME_MANIFEST_FILE, RuntimeGcReport, ShadowRuntimeManager,
+    StagedRuntimeBinary, compute_file_size_and_sha256,
+};
+pub use session_host::{
+    DEFAULT_LINGERING_TTL, REATTACH_CALLBACK_WAIT_TIMEOUT, SessionHostConfig, run_session_host,
+    session_worker_capabilities,
+};
+pub use spawner::{DetachedWorkerChild, install_worker_signal_guards, spawn_detached_worker};
+pub use transport::{
+    ClientHandshakeOutcome, HANDSHAKE_TIMEOUT, IpcFrame, IpcListener, IpcReadHalf, IpcStream,
+    IpcWriteHalf, ServerHandshakeOutcome, decode_pty_chunk, encode_pty_chunk,
+    negotiate_protocol_version, perform_client_handshake, perform_client_handshake_with_versions,
+    perform_server_handshake, perform_server_handshake_with_versions,
 };
 
 /// デーモンにおけるセッション / PTY の実行モード。
@@ -105,17 +144,6 @@ pub fn parse_worker_cli_args(args: &[String]) -> Result<WorkerCliArgs, WorkerErr
         WorkerError::InvalidArgs("missing required --worker-dir <path> argument".to_owned())
     })?;
     Ok(WorkerCliArgs { worker_dir })
-}
-
-/// `<daemon_bin> worker` プロセスのメインエントリポイント（Wave 1 骨格）。
-pub async fn run_worker_process(
-    args: WorkerCliArgs,
-    _extra_drivers: Vec<Arc<dyn AgentDriver>>,
-) -> Result<(), WorkerError> {
-    Err(WorkerError::NotImplemented(format!(
-        "worker runtime loop for {} will be implemented in Wave 2",
-        args.worker_dir.display()
-    )))
 }
 
 #[cfg(test)]
