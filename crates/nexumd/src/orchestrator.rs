@@ -142,6 +142,32 @@ impl SessionOrchestrator {
             .insert(session_id.to_owned());
     }
 
+    /// 現在メモリ上に保持している全ライブセッションの追跡ルート PID 一覧を収集する。
+    ///
+    /// `active_sessions` マップロックはエントリ参照の複製直後に解放し、
+    /// 他セッションの操作をブロックしない。
+    pub async fn collect_live_session_pids(&self) -> HashMap<String, Vec<u32>> {
+        let entries: Vec<(String, Arc<ActiveSessionEntry>)> = {
+            let guard = self.active_sessions.lock().await;
+            guard
+                .iter()
+                .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
+                .collect()
+        };
+
+        let mut result = HashMap::with_capacity(entries.len());
+        for (session_id, entry) in entries {
+            let live = {
+                let guard = entry.live.lock().await;
+                guard.clone()
+            };
+            if let Some(live) = live {
+                result.insert(session_id, live.tracked_pids());
+            }
+        }
+        result
+    }
+
     /// 指定ワークスペースに実行中のセッションが存在するか判定する。
     pub async fn has_running_session_in_workspace(&self, workspace_id: &str) -> bool {
         {

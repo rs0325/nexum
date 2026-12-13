@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -141,6 +141,7 @@ impl AgentDriver for ClaudeCliDriver {
                 external_session_id: Arc::new(RwLock::new(spec.resume_external_id)),
                 announced_external_session_id: Arc::new(Mutex::new(None)),
                 event_tx,
+                active_child_pid: Arc::new(AtomicU32::new(0)),
                 state: Arc::new(Mutex::new(ClaudeSessionState {
                     is_shutdown: false,
                     pending_fork_session,
@@ -175,6 +176,14 @@ struct ClaudeSessionState {
     active_turn: Option<ActiveClaudeTurn>,
 }
 
+struct ActivePidResetGuard(Arc<AtomicU32>);
+
+impl Drop for ActivePidResetGuard {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
 struct ClaudeLiveSession {
     config: ClaudeSessionConfig,
     working_dir: PathBuf,
@@ -182,6 +191,7 @@ struct ClaudeLiveSession {
     external_session_id: Arc<RwLock<Option<String>>>,
     announced_external_session_id: Arc<Mutex<Option<String>>>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    active_child_pid: Arc<AtomicU32>,
     state: Arc<Mutex<ClaudeSessionState>>,
 }
 
@@ -191,6 +201,11 @@ impl LiveSession for ClaudeLiveSession {
             .read()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    fn tracked_pids(&self) -> Vec<u32> {
+        let pid = self.active_child_pid.load(Ordering::Acquire);
+        if pid != 0 { vec![pid] } else { Vec::new() }
     }
 
     fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
@@ -281,6 +296,9 @@ impl LiveSession for ClaudeLiveSession {
                     self.config.command
                 ))
             })?;
+            let active_pid_guard = ActivePidResetGuard(Arc::clone(&self.active_child_pid));
+            self.active_child_pid
+                .store(child.id().unwrap_or(0), Ordering::Release);
 
             let stdin = child
                 .stdin
@@ -323,6 +341,7 @@ impl LiveSession for ClaudeLiveSession {
             let handle = tokio::spawn(async move {
                 run_claude_turn(
                     child,
+                    active_pid_guard,
                     stdin,
                     payload_bytes,
                     stdout,
@@ -555,6 +574,7 @@ struct TurnParseState {
 #[allow(clippy::too_many_arguments)]
 async fn run_claude_turn(
     mut child: tokio::process::Child,
+    _active_pid_guard: ActivePidResetGuard,
     stdin: tokio::process::ChildStdin,
     payload_bytes: Vec<u8>,
     stdout: tokio::process::ChildStdout,
@@ -1203,5 +1223,124 @@ fn check_candidate_path(path: &Path) -> Option<PathBuf> {
     #[cfg(not(any(windows, unix)))]
     {
         path.is_file().then(|| path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile_mock_agent_cli(tag: &str) -> (PathBuf, PathBuf) {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("mock_agent_cli.rs");
+        let out_dir = std::env::temp_dir().join(format!(
+            "nexum-claude-pid-test-{tag}-{}-{}",
+            std::process::id(),
+            nexum_core::id::new_id("tmp")
+        ));
+        std::fs::create_dir_all(&out_dir).expect("create temp dir for mock cli");
+        let bin_name = if cfg!(windows) {
+            "mock_agent_cli.exe"
+        } else {
+            "mock_agent_cli"
+        };
+        let out_bin = out_dir.join(bin_name);
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+        let output = std::process::Command::new(rustc)
+            .arg("--edition")
+            .arg("2021")
+            .arg(&src)
+            .arg("-o")
+            .arg(&out_bin)
+            .output()
+            .expect("invoke rustc");
+        assert!(
+            output.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (out_dir, out_bin)
+    }
+
+    #[tokio::test]
+    async fn claudeターン実行中にtracked_pidsが非ゼロpidを返しキャンセルと完了後に空になる() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("claude");
+        let driver = ClaudeCliDriver::new(
+            "claude-test",
+            "Claude Test",
+            bin.to_string_lossy().into_owned(),
+            vec!["--mode".to_owned(), "claude".to_owned()],
+        );
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_claude_pid".to_owned(),
+                    driver_id: "claude-test".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                },
+                tx,
+            )
+            .await
+            .expect("start claude session");
+
+        // アイドル時は空
+        assert!(session.tracked_pids().is_empty());
+
+        // SLOW_CANCEL ターン実行中は非ゼロ PID を返す
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_slow".to_owned(),
+                prompt: "SLOW_CANCEL".to_owned(),
+            })
+            .await
+            .expect("send slow turn");
+
+        let running_pids = session.tracked_pids();
+        assert_eq!(running_pids.len(), 1);
+        assert!(running_pids[0] > 0);
+
+        // cancel_turn 後は RAII ガードにより即座に空に戻る
+        session.cancel_turn().await.expect("cancel slow turn");
+        assert!(session.tracked_pids().is_empty());
+
+        // 通常ターン完了後も空に戻る
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_normal".to_owned(),
+                prompt: "hello".to_owned(),
+            })
+            .await
+            .expect("send normal turn");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if matches!(
+                ev,
+                NormalizedAgentEvent::TurnFinished { ref turn_id, .. } if turn_id == "turn_normal"
+            ) {
+                break;
+            }
+        }
+        // タスク終了直後の RAII drop を短時間待つ
+        for _ in 0..40 {
+            if session.tracked_pids().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(session.tracked_pids().is_empty());
+
+        session.shutdown().await.expect("shutdown claude session");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

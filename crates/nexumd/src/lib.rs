@@ -8,6 +8,7 @@ mod notices;
 pub mod orchestrator;
 mod pwa;
 pub mod remote_auth;
+pub mod resources;
 mod rpc;
 mod rpc_m4;
 mod rpc_m5;
@@ -219,6 +220,7 @@ pub struct AppState {
     pub remote_auth: remote_auth::RemoteAuthService,
     pub remote_sessions: remote_auth::RemoteSessionRegistry,
     pub push_service: Arc<web_push::PushService>,
+    pub resource_monitor: Arc<resources::ResourceMonitor>,
 }
 
 impl AppState {
@@ -810,6 +812,7 @@ pub async fn start_daemon_with_options(
         remote_auth,
         remote_sessions,
         push_service,
+        resource_monitor: Arc::new(resources::ResourceMonitor::new()),
     });
 
     let state_for_shutdown = Arc::clone(&state);

@@ -2,10 +2,10 @@
 //!
 //! 認証二層分離規約に従い、`AuthLayer::ApiKeyOrIam` として `SecretStore` からのみ認証情報を解決する。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -323,7 +323,11 @@ impl AgentDriver for NexumHarnessDriver {
                 ))
             };
 
-            let hook_executor = Arc::new(StdioHookExecutor::new(workspace_root.clone()));
+            let active_subprocesses = Arc::new(StdMutex::new(HashSet::new()));
+            let hook_executor = Arc::new(
+                StdioHookExecutor::new(workspace_root.clone())
+                    .with_tracked_pids(Arc::clone(&active_subprocesses)),
+            );
             if let Some(start_hook) =
                 hook_spec_for_event(&loaded.config.hooks, HookEventKind::OnSessionStart)
             {
@@ -396,6 +400,7 @@ impl AgentDriver for NexumHarnessDriver {
                 pending_attentions: Arc::new(Mutex::new(HashMap::new())),
                 active_turn: Mutex::new(None),
                 turn_active: Arc::new(AtomicBool::new(false)),
+                active_subprocesses,
                 active_sessions_registry: Arc::clone(&self.active_sessions),
             });
 
@@ -455,6 +460,7 @@ pub struct HarnessLiveSession {
     pending_attentions: Arc<Mutex<HashMap<String, oneshot::Sender<AttentionDecision>>>>,
     active_turn: Mutex<Option<ActiveTurnHandle>>,
     turn_active: Arc<AtomicBool>,
+    active_subprocesses: Arc<StdMutex<HashSet<u32>>>,
     active_sessions_registry: Arc<RwLock<HashMap<String, Weak<HarnessLiveSession>>>>,
 }
 
@@ -583,6 +589,26 @@ impl LiveSession for HarnessLiveSession {
         Some(self.session_id.clone())
     }
 
+    fn tracked_pids(&self) -> Vec<u32> {
+        let mut combined: Vec<u32> = self
+            .active_subprocesses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .copied()
+            .filter(|&pid| pid != 0)
+            .collect();
+        combined.extend(
+            self.mcp_pool
+                .tracked_pids()
+                .into_iter()
+                .filter(|&pid| pid != 0),
+        );
+        combined.sort_unstable();
+        combined.dedup();
+        combined
+    }
+
     fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
         Box::pin(async move {
             let mut active = self.active_turn.lock().await;
@@ -635,6 +661,7 @@ impl LiveSession for HarnessLiveSession {
                 pending_attentions: Arc::clone(&self.pending_attentions),
                 cancel_rx,
                 turn_active: Arc::clone(&self.turn_active),
+                active_subprocesses: Arc::clone(&self.active_subprocesses),
             };
 
             let join_handle = tokio::spawn(async move {
@@ -840,6 +867,7 @@ struct TurnExecutionContext {
     pending_attentions: Arc<Mutex<HashMap<String, oneshot::Sender<AttentionDecision>>>>,
     cancel_rx: watch::Receiver<bool>,
     turn_active: Arc<AtomicBool>,
+    active_subprocesses: Arc<StdMutex<HashSet<u32>>>,
 }
 
 impl TurnExecutionContext {
@@ -1782,6 +1810,7 @@ impl TurnExecutionContext {
                 turn_id: Some(turn_id.to_owned()),
                 remote_exec_port: self.remote_exec_port.clone(),
                 lease_scope: None,
+                tracked_pids: Some(Arc::clone(&self.active_subprocesses)),
             };
             let executor = BuiltinToolExecutor::new(tool_ctx, self.effective_builtin_tools.clone());
             let exec_result = self

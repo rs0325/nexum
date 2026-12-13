@@ -5,7 +5,7 @@
 //! すべてのファイル・シェル操作は `nexum_core::security` の境界検証を通過させ、
 //! `fs_read` に限り対象セッション自身の `scratch_dir` 配下を読取専用許可する。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -62,6 +62,40 @@ enum SearchTarget {
 
 const IGNORED_DIRS: &[&str] = &[".git", "node_modules", "target"];
 
+/// 実行中サブプロセス PID を `HashSet<u32>` へ登録し、スコープ終了時に確実に除去する RAII ガード。
+pub(crate) struct TrackedPidGuard {
+    entry: Option<(Arc<Mutex<HashSet<u32>>>, u32)>,
+}
+
+impl TrackedPidGuard {
+    pub(crate) fn register(store: &Option<Arc<Mutex<HashSet<u32>>>>, pid: Option<u32>) -> Self {
+        let Some(store) = store else {
+            return Self { entry: None };
+        };
+        let Some(pid) = pid.filter(|&p| p != 0) else {
+            return Self { entry: None };
+        };
+        store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pid);
+        Self {
+            entry: Some((Arc::clone(store), pid)),
+        }
+    }
+}
+
+impl Drop for TrackedPidGuard {
+    fn drop(&mut self) {
+        if let Some((store, pid)) = self.entry.take() {
+            store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&pid);
+        }
+    }
+}
+
 /// ツール実行コンテキスト。
 #[derive(Clone)]
 pub struct ToolExecutionContext {
@@ -80,6 +114,8 @@ pub struct ToolExecutionContext {
     pub remote_exec_port: Option<Arc<dyn RemoteTargetExecPort>>,
     /// `ExecutionTarget::SshLease` の実リーススコープ（未指定時はリモート実行ポート側で `lease_id` から解決）。
     pub lease_scope: Option<String>,
+    /// リソースモニター用に `shell_exec` 子プロセス PID を追跡する共有集合。
+    pub tracked_pids: Option<Arc<Mutex<HashSet<u32>>>>,
 }
 
 impl ToolExecutionContext {
@@ -99,6 +135,7 @@ impl ToolExecutionContext {
             turn_id: None,
             remote_exec_port: None,
             lease_scope: None,
+            tracked_pids: None,
         }
     }
 
@@ -1347,6 +1384,7 @@ impl BuiltinToolExecutor {
         let mut child = cmd.spawn().map_err(|err| {
             HarnessError::ToolExecutionFailed(format!("failed to spawn shell command: {err}"))
         })?;
+        let _tracked_pid_guard = TrackedPidGuard::register(&self.context.tracked_pids, child.id());
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -2384,5 +2422,61 @@ mod tests {
         assert!(calls[0].1.contains("base64 -d"));
         assert!(calls[0].1.contains("mktemp"));
         assert_eq!(calls[1].0, "workdir:/srv/app");
+    }
+
+    #[tokio::test]
+    async fn shell_exec実行中にtracked_pidsへ子プロセスpidが登録され完了後に除去される() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tracked = Arc::new(Mutex::new(HashSet::new()));
+        let mut ctx =
+            ToolExecutionContext::local(dir.path().to_path_buf(), dir.path().to_path_buf());
+        ctx.tracked_pids = Some(Arc::clone(&tracked));
+
+        let executor = BuiltinToolExecutor::new(ctx, vec![BuiltinToolKind::ShellExec]);
+        let sleep_cmd = if cfg!(windows) {
+            "ping -n 3 127.0.0.1 >nul"
+        } else {
+            "sleep 2"
+        };
+
+        let task = tokio::spawn(async move {
+            executor
+                .execute_tool(ToolCallRequest {
+                    call_id: "sh_pid_1".to_owned(),
+                    tool_name: "shell_exec".to_owned(),
+                    arguments_json: json!({
+                        "command": sleep_cmd,
+                        "timeout_ms": 5000
+                    })
+                    .to_string(),
+                })
+                .await
+        });
+
+        let mut observed_non_empty = false;
+        for _ in 0..80 {
+            let snapshot: Vec<u32> = tracked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .collect();
+            if snapshot.iter().any(|&pid| pid > 0) {
+                observed_non_empty = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            observed_non_empty,
+            "expected shell_exec child PID to be recorded while running"
+        );
+
+        let result = task.await.expect("join shell_exec").expect("exec ok");
+        assert!(!result.is_error);
+        assert!(
+            tracked.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "expected tracked_pids to be cleaned up after shell_exec completion"
+        );
     }
 }
