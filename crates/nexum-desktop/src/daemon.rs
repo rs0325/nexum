@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use nexum_contracts::{
     DaemonRuntimeInfo, HealthResponse, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse,
-    NexumBootstrapConfig,
+    NexumBootstrapConfig, SystemShutdownParams,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -147,7 +147,9 @@ pub async fn ensure_daemon_running_with_binary(
             running_version,
             pid,
         } => {
-            stop_running_daemon_and_wait(data_dir, Some(&bootstrap), timeout)
+            // 手動インストーラ更新やアップデート直後に旧版が残存していた場合も、
+            // 稼働中ワーカーを中断させずに新版へ無停止バトンタッチするため preserve_workers=true を指定する。
+            stop_running_daemon_and_wait(data_dir, Some(&bootstrap), true, timeout)
                 .await
                 .map_err(|err| {
                     io::Error::new(
@@ -305,10 +307,12 @@ fn is_daemon_json_cleared_or_replaced(data_dir: &Path, expected_pid: Option<u32>
 
 /// 稼働中の `nexumd` へ `system.shutdown` を送信し、`/health` 不達かつ `daemon.json` 削除／別 PID 化まで待機する。
 ///
+/// `preserve_workers` が `true` の場合は稼働中ワーカー（セッション・PTY）をデタッチ維持したまま `nexumd` 本体のみを終了させる。
 /// デーモンが未起動・既に不達の場合は `Ok(false)` を返す。停止完了を確認できた場合は `Ok(true)` を返す。
 pub async fn stop_running_daemon_and_wait(
     data_dir: &Path,
     fallback_bootstrap: Option<&NexumBootstrapConfig>,
+    preserve_workers: bool,
     timeout: Duration,
 ) -> io::Result<bool> {
     let (bootstrap, expected_pid) = match read_existing_daemon_metadata(data_dir) {
@@ -326,7 +330,7 @@ pub async fn stop_running_daemon_and_wait(
         return Ok(false);
     }
 
-    if let Err(err) = shutdown_daemon(&bootstrap).await {
+    if let Err(err) = shutdown_daemon(&bootstrap, preserve_workers).await {
         let health_unreachable =
             fetch_health(&bootstrap.daemon_http_url, SHUTDOWN_HEALTH_PROBE_TIMEOUT)
                 .await
@@ -465,12 +469,21 @@ pub async fn fetch_health(base_http_url: &str, timeout: Duration) -> io::Result<
 }
 
 /// `POST /api/rpc` で `system.shutdown` を送信し、デーモンをグレースフル終了させる。
-pub async fn shutdown_daemon(bootstrap: &NexumBootstrapConfig) -> io::Result<JsonRpcResponse> {
+///
+/// `preserve_workers` が `true` の場合は稼働中ワーカーを停止せずデタッチしたまま `nexumd` 本体のみを終了する。
+pub async fn shutdown_daemon(
+    bootstrap: &NexumBootstrapConfig,
+    preserve_workers: bool,
+) -> io::Result<JsonRpcResponse> {
+    let params = serde_json::to_value(SystemShutdownParams {
+        preserve_workers: Some(preserve_workers),
+    })
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     let req = JsonRpcRequest {
         jsonrpc: JSONRPC_VERSION.to_owned(),
         id: Value::from(1),
         method: "system.shutdown".to_owned(),
-        params: None,
+        params: Some(params),
     };
     let payload = serde_json::to_vec(&req)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;

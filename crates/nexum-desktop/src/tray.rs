@@ -94,8 +94,9 @@ pub fn setup_tray(app: &AppHandle, brand: &BrandConfig) -> tauri::Result<()> {
                 app.state::<AppRuntimeState>().request_explicit_exit();
                 tauri::async_runtime::spawn(async move {
                     let state = app_handle.state::<AppRuntimeState>();
+                    // ユーザー明示の完全終了のため、稼働中ワーカーも含めてクリーン停止する。
                     if let Some(bootstrap) = state.latest_bootstrap_for_shutdown().await
-                        && let Err(err) = daemon::shutdown_daemon(&bootstrap).await
+                        && let Err(err) = daemon::shutdown_daemon(&bootstrap, false).await
                     {
                         eprintln!("failed to shutdown daemon: {err}");
                     }

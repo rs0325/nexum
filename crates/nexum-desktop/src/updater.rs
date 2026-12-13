@@ -584,26 +584,37 @@ impl UpdaterCoordinator {
         Ok((pubkey.to_owned(), endpoint_url))
     }
 
+    fn mutate_snapshot<F>(&self, mutate: F) -> UpdaterStateSnapshot
+    where
+        F: FnOnce(&mut UpdaterInner),
+    {
+        let mut inner = self.inner.lock().expect("updater mutex poisoned");
+        mutate(&mut inner);
+        inner.snapshot.clone()
+    }
+
     fn update_and_emit<F>(&self, app: &AppHandle, mutate: F) -> UpdaterStateSnapshot
     where
         F: FnOnce(&mut UpdaterInner),
     {
-        let snapshot = {
-            let mut inner = self.inner.lock().expect("updater mutex poisoned");
-            mutate(&mut inner);
-            inner.snapshot.clone()
-        };
+        let snapshot = self.mutate_snapshot(mutate);
         emit_updater_state(app, &snapshot);
         snapshot
     }
 
-    fn set_error_and_emit(&self, app: &AppHandle, raw_err: &str) -> UpdaterStateSnapshot {
+    fn set_error_snapshot(&self, raw_err: &str) -> UpdaterStateSnapshot {
         let safe = sanitize_error_message(raw_err);
-        self.update_and_emit(app, |inner| {
+        self.mutate_snapshot(|inner| {
             inner.snapshot.status = UpdaterPhase::Error;
             inner.snapshot.error_message = Some(safe);
             inner.snapshot.checked_at_epoch_ms = Some(current_epoch_ms());
         })
+    }
+
+    fn set_error_and_emit(&self, app: &AppHandle, raw_err: &str) -> UpdaterStateSnapshot {
+        let snapshot = self.set_error_snapshot(raw_err);
+        emit_updater_state(app, &snapshot);
+        snapshot
     }
 
     fn set_security_error_and_emit(&self, app: &AppHandle, raw_err: &str) -> UpdaterStateSnapshot {
@@ -851,66 +862,118 @@ impl UpdaterCoordinator {
             }
         };
 
-        // Step 3: bootstrap_op_lock 保持下で稼働中 nexumd を安全停止しキャッシュをクリアする。
+        // Step 3 & 4: ワーカー保護モード（preserve_workers=true）で旧 nexumd を停止し、
+        // インストール実行および失敗／UAC キャンセル時のロールバック復旧を行う。
+        let snapshot = self
+            .execute_install_with_daemon_handoff(
+                runtime_state,
+                DAEMON_SHUTDOWN_TIMEOUT,
+                |snap| emit_updater_state(app, snap),
+                move || {
+                    update
+                        .install(&package_bytes)
+                        .map_err(|err| err.to_string())
+                },
+                || app.restart(),
+                || Self::spawn_daemon_recovery(app),
+            )
+            .await;
+
+        Ok(snapshot)
+    }
+
+    /// Step 3〜4（稼働中ワーカーを保護した `nexumd` 停止・インストール実行・失敗時ロールバック復旧）を実行する。
+    ///
+    /// 稼働中の全エージェント・PTY ワーカーを生かしたままインストール先のファイルロックのみを解放し、
+    /// インストール失敗や Windows UAC キャンセル時は常駐状態を戻した上で旧/新 `nexumd` 再起動コールバックを呼び出す。
+    ///
+    /// # 前提条件
+    /// 呼び出し元（通常は `download_and_install`）が事前に `self.op_lock` を保持していることを前提とする。
+    /// 結合テストからの直接検証用に公開しているが、外部からの通常呼び出しは想定しない。
+    #[doc(hidden)]
+    pub async fn execute_install_with_daemon_handoff<Emit, Install, Restart, Recover>(
+        &self,
+        runtime_state: &AppRuntimeState,
+        shutdown_timeout: Duration,
+        mut emit_state: Emit,
+        install_fn: Install,
+        on_restart: Restart,
+        on_recovery: Recover,
+    ) -> UpdaterStateSnapshot
+    where
+        Emit: FnMut(&UpdaterStateSnapshot),
+        Install: FnOnce() -> Result<(), String> + Send + 'static,
+        Restart: FnOnce(),
+        Recover: FnOnce(),
+    {
+        // Step 3: bootstrap_op_lock 保持下で稼働中 nexumd をワーカー保護停止（preserve_workers=true）しキャッシュをクリアする。
         let bootstrap_guard = runtime_state.lock_bootstrap_op().await;
-        self.update_and_emit(app, |inner| {
+        let shutting_down_snap = self.mutate_snapshot(|inner| {
             inner.snapshot.status = UpdaterPhase::ShuttingDownDaemon;
             inner.snapshot.error_message = None;
         });
+        emit_state(&shutting_down_snap);
 
         let fallback_bootstrap = runtime_state.bootstrap_snapshot();
         if let Err(err) = daemon::stop_running_daemon_and_wait(
             runtime_state.data_dir(),
             fallback_bootstrap.as_ref(),
-            DAEMON_SHUTDOWN_TIMEOUT,
+            true,
+            shutdown_timeout,
         )
         .await
         {
-            drop(bootstrap_guard);
-            return Ok(self.set_error_and_emit(
-                app,
-                &format!("failed to stop running daemon before install: {err}"),
+            runtime_state.clear_cached_bootstrap();
+            runtime_state.cancel_explicit_exit();
+            let error_snap = self.set_error_snapshot(&format!(
+                "failed to stop running daemon before install: {err}"
             ));
+            emit_state(&error_snap);
+            drop(bootstrap_guard);
+            on_recovery();
+            return error_snap;
         }
         runtime_state.clear_cached_bootstrap();
 
         // Step 4: Installing 通知・常駐ガード解除・非同期ランタイム非ブロックで install 実行。
-        self.update_and_emit(app, |inner| {
+        let installing_snap = self.mutate_snapshot(|inner| {
             inner.snapshot.status = UpdaterPhase::Installing;
         });
+        emit_state(&installing_snap);
         runtime_state.request_explicit_exit();
 
-        let install_result =
-            tokio::task::spawn_blocking(move || update.install(&package_bytes)).await;
+        let install_result = tokio::task::spawn_blocking(install_fn).await;
 
         match install_result {
             Ok(Ok(())) => {
-                let _ = self.update_and_emit(app, |inner| {
+                let restarting_snap = self.mutate_snapshot(|inner| {
                     inner.pending_update = None;
                     inner.snapshot.status = UpdaterPhase::Restarting;
                 });
+                emit_state(&restarting_snap);
                 drop(bootstrap_guard);
-                app.restart();
+                on_restart();
+                restarting_snap
             }
             Ok(Err(err)) => {
                 runtime_state.cancel_explicit_exit();
-                let snapshot = self.set_error_and_emit(
-                    app,
-                    &format!("update installation failed or was cancelled: {err}"),
-                );
+                let snapshot = self.set_error_snapshot(&format!(
+                    "update installation failed or was cancelled: {err}"
+                ));
+                emit_state(&snapshot);
                 drop(bootstrap_guard);
-                Self::spawn_daemon_recovery(app);
-                Ok(snapshot)
+                on_recovery();
+                snapshot
             }
             Err(join_err) => {
                 runtime_state.cancel_explicit_exit();
-                let snapshot = self.set_error_and_emit(
-                    app,
-                    &format!("update installation task failed unexpectedly: {join_err}"),
-                );
+                let snapshot = self.set_error_snapshot(&format!(
+                    "update installation task failed unexpectedly: {join_err}"
+                ));
+                emit_state(&snapshot);
                 drop(bootstrap_guard);
-                Self::spawn_daemon_recovery(app);
-                Ok(snapshot)
+                on_recovery();
+                snapshot
             }
         }
     }
