@@ -147,8 +147,9 @@ jobs:
         run: >-
           cargo build --release
           --target ${{ matrix.target }}
-          -p nexumd --bins
-          -p nexum-desktop --bins
+          -p nexumd
+          -p nexum-desktop
+          --bins
 
       - name: Stage nexumd sidecar binary for Tauri externalBin
         shell: bash
