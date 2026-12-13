@@ -3,6 +3,7 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -11,7 +12,10 @@ use nexum_contracts::{
     DaemonEvent, DaemonRuntimeInfo, ErrorCode, HealthResponse, JSONRPC_VERSION, JsonRpcRequest,
     JsonRpcResponse, SystemInfoResult, SystemPingResult, SystemShutdownResult, WsServerEnvelope,
 };
-use nexumd::{BrandConfig, ServerConfig, simver, start_daemon};
+use nexum_core::secrets::InMemorySecretStore;
+use nexumd::{
+    BrandConfig, DaemonOptions, RunningDaemon, ServerConfig, simver, start_daemon_with_options,
+};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -41,6 +45,18 @@ fn test_config(label: &str) -> ServerConfig {
         data_dir: temp_data_dir(label),
         heartbeat_interval: Duration::from_secs(30),
     }
+}
+
+async fn start_test_daemon(config: ServerConfig) -> std::io::Result<RunningDaemon> {
+    start_daemon_with_options(
+        config,
+        Vec::new(),
+        DaemonOptions {
+            secret_store: Some(Arc::new(InMemorySecretStore::new())),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
 }
 
 struct HttpResponse {
@@ -128,7 +144,7 @@ async fn post_rpc(addr: SocketAddr, token: Option<&str>, req: &JsonRpcRequest) -
 async fn healthが正常応答しversionが一致する() {
     let cfg = test_config("health");
     let data_dir = cfg.data_dir.clone();
-    let daemon = start_daemon(cfg).await.expect("start daemon");
+    let daemon = start_test_daemon(cfg).await.expect("start daemon");
 
     let resp = http_request(daemon.addr, "GET", "/health", None, None).await;
     assert_eq!(resp.status, 200);
@@ -154,7 +170,7 @@ async fn healthが正常応答しversionが一致する() {
 async fn rpc未認証リクエストは401で拒否される() {
     let cfg = test_config("rpc-unauth");
     let data_dir = cfg.data_dir.clone();
-    let daemon = start_daemon(cfg).await.expect("start daemon");
+    let daemon = start_test_daemon(cfg).await.expect("start daemon");
 
     let req = JsonRpcRequest {
         jsonrpc: JSONRPC_VERSION.to_owned(),
@@ -184,7 +200,7 @@ async fn rpc未認証リクエストは401で拒否される() {
 async fn rpc各メソッドとshutdown後の稼働ファイル削除が動作する() {
     let cfg = test_config("rpc-methods");
     let data_dir = cfg.data_dir.clone();
-    let daemon = start_daemon(cfg).await.expect("start daemon");
+    let daemon = start_test_daemon(cfg).await.expect("start daemon");
     let addr = daemon.addr;
     let token = daemon.token.clone();
     let token_path = daemon.token_path.clone();
@@ -268,7 +284,7 @@ async fn rpc各メソッドとshutdown後の稼働ファイル削除が動作す
 async fn ws未認証は401で拒否され認証付き接続でconnectedイベントを受信する() {
     let cfg = test_config("ws");
     let data_dir = cfg.data_dir.clone();
-    let daemon = start_daemon(cfg).await.expect("start daemon");
+    let daemon = start_test_daemon(cfg).await.expect("start daemon");
 
     // 未認証
     let unauth_url = format!("ws://{}/ws", daemon.addr);
@@ -345,7 +361,7 @@ async fn ws未認証は401で拒否され認証付き接続でconnectedイベン
 async fn 二重起動失敗時は稼働中インスタンスの認証ファイルを破壊しない() {
     let cfg1 = test_config("duplicate-bind");
     let data_dir = cfg1.data_dir.clone();
-    let daemon1 = start_daemon(cfg1).await.expect("start daemon1");
+    let daemon1 = start_test_daemon(cfg1).await.expect("start daemon1");
 
     let original_token = fs::read_to_string(&daemon1.token_path).expect("read original token");
     let original_info = fs::read_to_string(&daemon1.runtime_info_path).expect("read original info");
@@ -356,7 +372,7 @@ async fn 二重起動失敗時は稼働中インスタンスの認証ファイ�
         data_dir: data_dir.clone(),
         heartbeat_interval: Duration::from_secs(30),
     };
-    let err = start_daemon(cfg2)
+    let err = start_test_daemon(cfg2)
         .await
         .err()
         .expect("second bind must fail");
@@ -376,7 +392,7 @@ async fn 二重起動失敗時は稼働中インスタンスの認証ファイ�
 async fn 別インスタンスの稼働ファイルに書き換わった後は旧インスタンス終了時に誤削除しない() {
     let cfg = test_config("ownership-guard");
     let data_dir = cfg.data_dir.clone();
-    let daemon = start_daemon(cfg).await.expect("start daemon");
+    let daemon = start_test_daemon(cfg).await.expect("start daemon");
 
     let other_token = "other-instance-token-value";
     let other_info = DaemonRuntimeInfo {
@@ -414,7 +430,7 @@ async fn 別インスタンスの稼働ファイルに書き換わった後は�
 async fn corsとwsのオリジン制限が機能する() {
     let cfg = test_config("cors-origin");
     let data_dir = cfg.data_dir.clone();
-    let daemon = start_daemon(cfg).await.expect("start daemon");
+    let daemon = start_test_daemon(cfg).await.expect("start daemon");
 
     // 許可オリジン: localhost + port
     let resp_localhost = http_request_with_origin(
@@ -485,7 +501,7 @@ async fn corsとwsのオリジン制限が機能する() {
 async fn rpc不正jsonと不正jsonrpcバージョンおよび未認証優先が機能する() {
     let cfg = test_config("rpc-validation");
     let data_dir = cfg.data_dir.clone();
-    let daemon = start_daemon(cfg).await.expect("start daemon");
+    let daemon = start_test_daemon(cfg).await.expect("start daemon");
 
     // 未認証 + 不正 JSON -> 401 優先
     let unauth_bad_json =
@@ -532,7 +548,7 @@ async fn ws認証優先とheartbeat単調増加およびアクティブ接続中
     let mut cfg = test_config("ws-heartbeat");
     cfg.heartbeat_interval = Duration::ZERO;
     let data_dir = cfg.data_dir.clone();
-    let daemon = start_daemon(cfg).await.expect("start daemon");
+    let daemon = start_test_daemon(cfg).await.expect("start daemon");
 
     // 誤トークン -> 401
     let wrong_url = format!("ws://{}/ws?token=wrong-token", daemon.addr);

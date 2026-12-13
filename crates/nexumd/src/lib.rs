@@ -490,10 +490,16 @@ pub async fn start_daemon_with_options(
                 )));
             }
         };
-        let engine = Arc::new(LeaseEngine::with_postgres(pg.clone(), owner_daemon_id));
+        let engine = Arc::new(LeaseEngine::with_postgres(
+            pg.clone(),
+            owner_daemon_id.clone(),
+        ));
         (SharedLedgerStore::Postgres(pg.clone()), engine, Some(pg))
     } else {
-        let engine = Arc::new(LeaseEngine::with_sqlite(storage.clone(), owner_daemon_id));
+        let engine = Arc::new(LeaseEngine::with_sqlite(
+            storage.clone(),
+            owner_daemon_id.clone(),
+        ));
         (SharedLedgerStore::Sqlite(storage.clone()), engine, None)
     };
 
@@ -602,11 +608,13 @@ pub async fn start_daemon_with_options(
     );
 
     // 4.5 M5: VAPID Web Push・バックグラウンドディスパッチャ・リモート Passkey 認証基盤を初期化する。
-    let mut push_svc = match web_push::PushService::initialize(
+    let vapid_secret_key = web_push::vapid_secret_store_key_for_daemon(&owner_daemon_id);
+    let mut push_svc = match web_push::PushService::initialize_with_secret_key(
         storage.clone(),
         Arc::clone(&secret_store),
         config.data_dir.clone(),
         web_push::default_vapid_subject(),
+        &vapid_secret_key,
     )
     .await
     {

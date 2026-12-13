@@ -1,9 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nexum_contracts::{DaemonRuntimeInfo, NexumBootstrapConfig};
+use nexum_core::secrets::InMemorySecretStore;
 use nexum_desktop::bench::{BenchState, StartupBenchReport};
 use nexum_desktop::brand::{BrandConfig, manifest_version, simver};
 use nexum_desktop::daemon::{
@@ -14,7 +16,19 @@ use nexum_desktop::state::{
     WindowResidency, exit_disposition, parse_cli_args,
 };
 use nexum_desktop::window::{build_initialization_script, is_allowed_webview_url};
-use nexumd::{ServerConfig, start_daemon};
+use nexumd::{DaemonOptions, RunningDaemon, ServerConfig, start_daemon_with_options};
+
+async fn start_test_daemon(config: ServerConfig) -> std::io::Result<RunningDaemon> {
+    start_daemon_with_options(
+        config,
+        Vec::new(),
+        DaemonOptions {
+            secret_store: Some(Arc::new(InMemorySecretStore::new())),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -518,7 +532,7 @@ async fn runtime_state_redetects_token_after_external_daemon_restart() {
     );
 
     // 1 台目のデーモンを起動して初回キャッシュを取得
-    let first = start_daemon(ServerConfig {
+    let first = start_test_daemon(ServerConfig {
         host: "127.0.0.1".to_owned(),
         port: 0,
         data_dir: tmp.path.clone(),
@@ -542,7 +556,7 @@ async fn runtime_state_redetects_token_after_external_daemon_restart() {
         .expect("first daemon wait timed out")
         .expect("first daemon exited with error");
 
-    let second = start_daemon(ServerConfig {
+    let second = start_test_daemon(ServerConfig {
         host: "127.0.0.1".to_owned(),
         port: 0,
         data_dir: tmp.path.clone(),
@@ -587,7 +601,7 @@ async fn daemon_reuse_and_graceful_shutdown_work() {
         heartbeat_interval: Duration::from_secs(30),
     };
 
-    let running = start_daemon(cfg).await.expect("start_daemon");
+    let running = start_test_daemon(cfg).await.expect("start_daemon");
     let expected_url = format!("http://{}", running.addr);
     let expected_token = running.token.clone();
 

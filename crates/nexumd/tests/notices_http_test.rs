@@ -2,11 +2,25 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use nexumd::{ServerConfig, start_daemon};
+use nexum_core::secrets::InMemorySecretStore;
+use nexumd::{DaemonOptions, RunningDaemon, ServerConfig, start_daemon_with_options};
 use reqwest::Client;
+
+async fn start_test_daemon(config: ServerConfig) -> std::io::Result<RunningDaemon> {
+    start_daemon_with_options(
+        config,
+        Vec::new(),
+        DaemonOptions {
+            secret_store: Some(Arc::new(InMemorySecretStore::new())),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+}
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -88,7 +102,7 @@ fn assert_notices_headers_and_body(
 #[tokio::test]
 async fn notices_routes_serve_identical_csp_safe_html_without_auth() {
     let data_dir = temp_data_dir("routes");
-    let daemon = start_daemon(ServerConfig {
+    let daemon = start_test_daemon(ServerConfig {
         host: "127.0.0.1".to_owned(),
         port: 0,
         data_dir: data_dir.clone(),
