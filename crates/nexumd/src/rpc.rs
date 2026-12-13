@@ -312,7 +312,16 @@ async fn dispatch_method(
         "session.compactions" => handle_session_compactions(state, parse_params(params)?).await,
 
         _ => {
-            if let Some(m5_result) =
+            if let Some(glossary_result) = crate::glossary::try_dispatch_glossary_method(
+                state,
+                auth_ctx,
+                method,
+                params.clone(),
+            )
+            .await
+            {
+                glossary_result
+            } else if let Some(m5_result) =
                 crate::rpc_m5::try_dispatch_m5_method(state, auth_ctx, method, params.clone()).await
             {
                 m5_result

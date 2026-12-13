@@ -123,6 +123,13 @@ pub trait LiveSession: Send + Sync {
     fn tracked_pids(&self) -> Vec<u32> {
         Vec::new()
     }
+
+    /// このセッションが独立したデタッチワーカープロセス上で稼働しているかを返す。
+    ///
+    /// 既定実装は `false` とし、既存の外部／フォークドライバーとの 100% 後方互換性を維持する。
+    fn is_detached_worker(&self) -> bool {
+        false
+    }
 }
 
 /// 外部エージェント・内蔵ハーネス共通ドライバー契約。
@@ -196,5 +203,6 @@ mod tests {
 
         let session: Arc<dyn LiveSession> = Arc::new(DummySession);
         assert!(session.tracked_pids().is_empty());
+        assert!(!session.is_detached_worker());
     }
 }

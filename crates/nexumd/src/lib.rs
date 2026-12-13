@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod drivers;
 pub mod events;
+pub mod glossary;
 pub mod m4;
 mod notices;
 pub mod orchestrator;
@@ -221,6 +222,7 @@ pub struct AppState {
     pub remote_sessions: remote_auth::RemoteSessionRegistry,
     pub push_service: Arc<web_push::PushService>,
     pub resource_monitor: Arc<resources::ResourceMonitor>,
+    pub glossary: Arc<glossary::GlossaryExplainer>,
 }
 
 impl AppState {
@@ -813,6 +815,7 @@ pub async fn start_daemon_with_options(
         remote_sessions,
         push_service,
         resource_monitor: Arc::new(resources::ResourceMonitor::new()),
+        glossary: Arc::new(glossary::GlossaryExplainer::new()),
     });
 
     let state_for_shutdown = Arc::clone(&state);
@@ -853,6 +856,7 @@ pub async fn start_daemon_with_options(
             .await;
         state_for_shutdown.remote_manager.shutdown_all().await;
         state_for_shutdown.workflows.shutdown_all().await;
+        state_for_shutdown.glossary.shutdown_all().await;
         state_for_shutdown.orchestrator.shutdown_all().await;
         let pty_mgr = state_for_shutdown.pty_manager.clone();
         let _ = tokio::task::spawn_blocking(move || pty_mgr.shutdown_all()).await;

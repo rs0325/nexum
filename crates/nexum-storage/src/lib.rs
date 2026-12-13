@@ -2,6 +2,7 @@
 //! Nexum 永続化層（SQLite WAL + FTS5 + `seq_id` イベントログ）。
 
 mod error;
+pub mod glossary;
 pub mod lease_scope;
 pub mod lease_types;
 pub mod postgres;
@@ -26,6 +27,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
 pub use error::StorageError;
+pub use glossary::*;
 pub use lease_types::{
     LeaseAcquireOutcome, LeaseAcquireRequest, LeaseEventNotification, LeaseGraceOutcome,
     LeaseInvalidation, LeaseListFilter, LeaseRecoveryOutcome, LeaseReleaseOutcome,
@@ -317,6 +319,127 @@ impl SqliteStorage {
 
         tx.commit().await?;
         Ok(())
+    }
+
+    /// 単一 `BEGIN IMMEDIATE ... COMMIT` トランザクション内でワーカーイベントを冪等かつ原子的に永続化する。
+    ///
+    /// - 対象セッションが存在しない場合は `StorageError::NotFound`。
+    /// - `active_worker_id != Some(worker_id)`（未バインド・解除後・別ワーカー）の場合は `StorageError::Conflict`。
+    /// - `active_worker_id == Some(worker_id)` かつ `worker_seq <= last_acked_worker_seq` の場合は
+    ///   重複リプレイと判定して挿入をスキップし、`Ok(false)` を返す。
+    /// - `worker_seq > last_acked_worker_seq` の場合は `session_events` と `ws_replay_log` を挿入し、
+    ///   `last_acked_worker_seq`・`updated_at_ms` を更新して `Ok(true)` を返す。
+    pub async fn append_worker_session_event_with_replay(
+        &self,
+        worker_id: &str,
+        worker_seq: u64,
+        event: &PersistedSessionEvent,
+        envelope: &WsServerEnvelope,
+    ) -> Result<bool, StorageError> {
+        if worker_id.trim().is_empty() {
+            return Err(StorageError::InvalidData(
+                "worker_id must not be empty".to_owned(),
+            ));
+        }
+        if worker_seq == 0 {
+            return Err(StorageError::InvalidData(
+                "worker_seq must be positive".to_owned(),
+            ));
+        }
+        if event.seq_id == 0 || envelope.seq_id == 0 || event.seq_id != envelope.seq_id {
+            return Err(StorageError::InvalidData(format!(
+                "event.seq_id ({}) and envelope.seq_id ({}) must be positive and equal",
+                event.seq_id, envelope.seq_id
+            )));
+        }
+
+        let worker_seq_i64 = u64_to_i64(worker_seq, "worker_seq")?;
+        let event_seq_id = u64_to_i64(event.seq_id, "event.seq_id")?;
+        let event_created_at_ms = u64_to_i64(event.created_at_ms, "event.created_at_ms")?;
+        let event_kind = event.event.kind_name();
+        let event_turn_id = event.turn_id.as_deref().or_else(|| event.event.turn_id());
+        let event_json = serde_json::to_string(&event.event)?;
+
+        let envelope_seq_id = u64_to_i64(envelope.seq_id, "envelope.seq_id")?;
+        let envelope_created_at_ms = u64_to_i64(envelope.timestamp_ms, "envelope.timestamp_ms")?;
+        let envelope_json = serde_json::to_string(envelope)?;
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let cursor_row: Option<(Option<String>, i64)> = sqlx::query_as(
+            "SELECT active_worker_id, last_acked_worker_seq \
+             FROM sessions WHERE session_id = ?1",
+        )
+        .bind(&event.session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some((active_worker_id, last_acked_i64)) = cursor_row else {
+            let _ = tx.rollback().await;
+            return Err(StorageError::NotFound(format!(
+                "session not found: {}",
+                event.session_id
+            )));
+        };
+
+        if active_worker_id.as_deref() != Some(worker_id) {
+            let _ = tx.rollback().await;
+            return Err(StorageError::Conflict(format!(
+                "session {} is bound to worker {:?}, not {}",
+                event.session_id, active_worker_id, worker_id
+            )));
+        }
+
+        let last_acked_worker_seq =
+            match i64_to_u64(last_acked_i64, "sessions.last_acked_worker_seq") {
+                Ok(seq) => seq,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
+            };
+        if worker_seq <= last_acked_worker_seq {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "INSERT INTO session_events (seq_id, session_id, turn_id, event_kind, event_json, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )
+        .bind(event_seq_id)
+        .bind(&event.session_id)
+        .bind(event_turn_id)
+        .bind(event_kind)
+        .bind(event_json)
+        .bind(event_created_at_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO ws_replay_log (seq_id, session_id, envelope_json, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(envelope_seq_id)
+        .bind(Some(event.session_id.as_str()))
+        .bind(envelope_json)
+        .bind(envelope_created_at_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE sessions \
+             SET last_acked_worker_seq = ?1, updated_at_ms = ?2 \
+             WHERE session_id = ?3",
+        )
+        .bind(worker_seq_i64)
+        .bind(event_created_at_ms)
+        .bind(&event.session_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// 指定範囲 `(after_seq_id, up_to_seq_id]` の再送封筒を昇順で取得する。
@@ -696,17 +819,123 @@ impl SqliteStorage {
         Ok(result.rows_affected() > 0)
     }
 
+    /// セッションへデタッチワーカー ID をバインドまたは解除する。
+    ///
+    /// バインド（`Some(...)`）・解除（`None`）のいずれでも `last_acked_worker_seq` を `0` へリセットする。
+    pub async fn bind_session_worker(
+        &self,
+        session_id: &str,
+        worker_id: Option<&str>,
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        let updated_at = u64_to_i64(updated_at_ms, "updated_at_ms")?;
+
+        let result = match worker_id {
+            Some(wid) => {
+                if wid.trim().is_empty() {
+                    return Err(StorageError::InvalidData(
+                        "worker_id must not be empty".to_owned(),
+                    ));
+                }
+                sqlx::query(
+                    "UPDATE sessions \
+                     SET active_worker_id = ?1, last_acked_worker_seq = 0, updated_at_ms = ?2 \
+                     WHERE session_id = ?3",
+                )
+                .bind(wid)
+                .bind(updated_at)
+                .bind(session_id)
+                .execute(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE sessions \
+                     SET active_worker_id = NULL, last_acked_worker_seq = 0, updated_at_ms = ?1 \
+                     WHERE session_id = ?2",
+                )
+                .bind(updated_at)
+                .bind(session_id)
+                .execute(&self.pool)
+                .await?
+            }
+        };
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// セッションの現在実行中ターン ID を設定またはクリアする。
+    pub async fn set_session_active_turn(
+        &self,
+        session_id: &str,
+        turn_id: Option<&str>,
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        let updated_at = u64_to_i64(updated_at_ms, "updated_at_ms")?;
+
+        let result = sqlx::query(
+            "UPDATE sessions \
+             SET active_turn_id = ?1, updated_at_ms = ?2 \
+             WHERE session_id = ?3",
+        )
+        .bind(turn_id)
+        .bind(updated_at)
+        .bind(session_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// セッションに紐づくワーカー再送カーソル `(active_worker_id, last_acked_worker_seq, active_turn_id)` を取得する。
+    pub async fn get_session_worker_cursor(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(Option<String>, u64, Option<String>)>, StorageError> {
+        let row: Option<(Option<String>, i64, Option<String>)> = sqlx::query_as(
+            "SELECT active_worker_id, last_acked_worker_seq, active_turn_id \
+             FROM sessions WHERE session_id = ?1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some((active_worker_id, last_acked_i64, active_turn_id)) = row else {
+            return Ok(None);
+        };
+        let last_acked_worker_seq = i64_to_u64(last_acked_i64, "sessions.last_acked_worker_seq")?;
+        Ok(Some((
+            active_worker_id,
+            last_acked_worker_seq,
+            active_turn_id,
+        )))
+    }
+
     /// 起動時に前回異常終了で `running` のまま残っていたセッションを `idle` へ安全にリカバリする。
     pub async fn recover_running_sessions_on_startup(
         &self,
         updated_at_ms: u64,
     ) -> Result<Vec<SessionSummary>, StorageError> {
+        self.recover_unattached_running_sessions_on_startup(updated_at_ms, &HashSet::new())
+            .await
+    }
+
+    /// 起動時に再アタッチ済みのセッション（`exclude_session_ids`）を除外し、
+    /// 未アタッチ孤児の `running` セッションのみを `idle` へ選択的にリカバリする。
+    pub async fn recover_unattached_running_sessions_on_startup(
+        &self,
+        updated_at_ms: u64,
+        exclude_session_ids: &HashSet<String>,
+    ) -> Result<Vec<SessionSummary>, StorageError> {
         let updated_at = u64_to_i64(updated_at_ms, "updated_at_ms")?;
+        let exclude_sessions_json = serde_json::to_string(exclude_session_ids)?;
 
         let mut rows: Vec<SessionRow> = sqlx::query_as(
             "UPDATE sessions \
-             SET status = 'idle', last_error = ?1, updated_at_ms = ?2 \
+             SET status = 'idle', last_error = ?1, active_worker_id = NULL, \
+                 last_acked_worker_seq = 0, active_turn_id = NULL, updated_at_ms = ?2 \
              WHERE status = 'running' \
+               AND session_id NOT IN (SELECT value FROM json_each(?3)) \
              RETURNING session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
                        title, status, target_json, worktree_path, model_override, harness_name, \
                        harness_role, workflow_run_id, workflow_stage_id, last_error, \
@@ -714,9 +943,9 @@ impl SqliteStorage {
         )
         .bind(RECOVERY_REASON)
         .bind(updated_at)
+        .bind(exclude_sessions_json)
         .fetch_all(&self.pool)
         .await?;
-
         rows.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         rows.into_iter().map(TryInto::try_into).collect()
     }
@@ -776,6 +1005,33 @@ impl SqliteStorage {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok((events, has_more))
+    }
+
+    /// 指定ターンの `text_delta` イベントからテキスト片を `seq_id` 昇順で取得する（再アタッチ時の `assistant_buffers` 復元用）。
+    pub async fn list_session_text_deltas_for_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let raw_events: Vec<String> = sqlx::query_scalar(
+            "SELECT event_json \
+             FROM session_events \
+             WHERE session_id = ?1 AND turn_id = ?2 AND event_kind = 'text_delta' \
+             ORDER BY seq_id ASC",
+        )
+        .bind(session_id)
+        .bind(turn_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut deltas = Vec::with_capacity(raw_events.len());
+        for raw in raw_events {
+            let parsed: NormalizedAgentEvent = serde_json::from_str(&raw)?;
+            if let NormalizedAgentEvent::TextDelta { delta, .. } = parsed {
+                deltas.push(delta);
+            }
+        }
+        Ok(deltas)
     }
 
     // -------------------------------------------------------------------------
@@ -1140,7 +1396,27 @@ impl SqliteStorage {
         &self,
         resolved_at_ms: u64,
     ) -> Result<Vec<AttentionItem>, StorageError> {
+        self.recover_unattached_pending_attentions_on_startup(
+            resolved_at_ms,
+            &HashSet::new(),
+            &HashSet::new(),
+        )
+        .await
+    }
+
+    /// 起動時に再アタッチ済みセッションおよび保護対象ワークフローゲート注意項目を除外し、
+    /// 未アタッチ孤児の `pending` 注意項目のみを `expired` へ選択的にリカバリする。
+    ///
+    /// `secret_input` 項目の `resolution_summary` は常に `"[redacted]"` とし平文混入を防ぐ。
+    pub async fn recover_unattached_pending_attentions_on_startup(
+        &self,
+        resolved_at_ms: u64,
+        exclude_session_ids: &HashSet<String>,
+        exclude_attention_ids: &HashSet<String>,
+    ) -> Result<Vec<AttentionItem>, StorageError> {
         let resolved_at = u64_to_i64(resolved_at_ms, "attention.resolved_at_ms")?;
+        let exclude_sessions_json = serde_json::to_string(exclude_session_ids)?;
+        let exclude_attentions_json = serde_json::to_string(exclude_attention_ids)?;
 
         let mut rows: Vec<AttentionItemRow> = sqlx::query_as(
             "UPDATE attention_items \
@@ -1148,15 +1424,18 @@ impl SqliteStorage {
                  resolution_summary = CASE WHEN kind = 'secret_input' THEN '[redacted]' ELSE ?1 END, \
                  resolved_at_ms = ?2 \
              WHERE status = 'pending' \
+               AND session_id NOT IN (SELECT value FROM json_each(?3)) \
+               AND attention_id NOT IN (SELECT value FROM json_each(?4)) \
              RETURNING attention_id, workspace_id, session_id, turn_id, kind, status, title, \
                        description, payload_json, options_json, blocked_downstream_count, \
                        resolution_summary, created_at_ms, resolved_at_ms",
         )
         .bind(ATTENTION_RECOVERY_REASON)
         .bind(resolved_at)
+        .bind(exclude_sessions_json)
+        .bind(exclude_attentions_json)
         .fetch_all(&self.pool)
         .await?;
-
         sort_attention_rows_by_priority(&mut rows);
         rows.into_iter().map(TryInto::try_into).collect()
     }
