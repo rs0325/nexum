@@ -13,6 +13,7 @@ use nexum_desktop::state::{
     AppRuntimeState, DEFAULT_IDLE_RELEASE_SECS, ExitDisposition, MainWindowPhase, parse_cli_args,
 };
 use nexum_desktop::tray;
+use nexum_desktop::updater::UpdaterStateSnapshot;
 use nexum_desktop::window::{
     MAIN_WINDOW_LABEL, hide_main_window_to_tray, is_allowed_webview_url,
     release_main_window_webview, show_or_create_main_window,
@@ -72,6 +73,38 @@ async fn get_bootstrap_config(
         .get_or_refresh_bootstrap(refresh.unwrap_or(false))
         .await
         .map_err(|err| format!("failed to start or connect daemon: {err}"))
+}
+
+/// 現在のアップデータ状態スナップショットを即時返却する Tauri コマンド。
+#[tauri::command]
+fn updater_get_state(
+    window: WebviewWindow,
+    state: State<'_, AppRuntimeState>,
+) -> Result<UpdaterStateSnapshot, String> {
+    ensure_authorized_main_window(&window)?;
+    Ok(state.updater.snapshot())
+}
+
+/// リモートの更新マニフェストを確認する Tauri コマンド（Single-flight）。
+#[tauri::command]
+async fn updater_check(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+) -> Result<UpdaterStateSnapshot, String> {
+    ensure_authorized_main_window(&window)?;
+    Ok(state.updater.check(&app).await)
+}
+
+/// 更新パッケージのダウンロード・署名検証・`nexumd` 停止・インストールを実行する Tauri コマンド。
+#[tauri::command]
+async fn updater_download_and_install(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+) -> Result<UpdaterStateSnapshot, String> {
+    ensure_authorized_main_window(&window)?;
+    state.updater.download_and_install(&app, &state).await
 }
 
 fn spawn_bench_task(app: AppHandle, brand: BrandConfig, visible: bool) {
@@ -231,11 +264,16 @@ fn main() -> ExitCode {
 
     let data_dir = cli.data_dir.unwrap_or_else(|| default_data_dir(&brand));
 
-    let mut builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
-        report_ui_ready,
-        report_warm_ready,
-        get_bootstrap_config
-    ]);
+    let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            report_ui_ready,
+            report_warm_ready,
+            get_bootstrap_config,
+            updater_get_state,
+            updater_check,
+            updater_download_and_install
+        ]);
 
     if !cli.bench_startup {
         let brand_for_single = brand.clone();
