@@ -1,8 +1,10 @@
 //! 軸 5: 6 ライフサイクルフック `stdio JSON` 実行器および `on_stop_check` 差し戻し制御。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,6 +15,7 @@ use tokio::process::Command;
 
 use crate::config::validate_relative_confined_path;
 use crate::ports::{HarnessError, HookAction, HookExecutor, HookInput, HookOutcome};
+use crate::tools::TrackedPidGuard;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -33,12 +36,22 @@ pub fn hook_spec_for_event(hooks: &HooksAxisConfig, event: HookEventKind) -> Opt
 #[derive(Debug, Clone)]
 pub struct StdioHookExecutor {
     workspace_root: PathBuf,
+    tracked_pids: Option<Arc<StdMutex<HashSet<u32>>>>,
 }
 
 impl StdioHookExecutor {
     /// ワークスペースルートを基準にフック実行器を構築する。
     pub fn new(workspace_root: PathBuf) -> Self {
-        Self { workspace_root }
+        Self {
+            workspace_root,
+            tracked_pids: None,
+        }
+    }
+
+    /// 実行中フック子プロセスの PID 追跡先集合を設定する。
+    pub fn with_tracked_pids(mut self, tracked_pids: Arc<StdMutex<HashSet<u32>>>) -> Self {
+        self.tracked_pids = Some(tracked_pids);
+        self
     }
 
     fn resolve_executable(&self, executable: &str) -> Result<Option<PathBuf>, HarnessError> {
@@ -204,6 +217,7 @@ impl HookExecutor for StdioHookExecutor {
                 });
             }
         };
+        let _tracked_pid_guard = TrackedPidGuard::register(&self.tracked_pids, child.id());
 
         let mut stdin = child.stdin.take();
         let stdout_pipe = child.stdout.take();

@@ -26,13 +26,14 @@ use nexum_contracts::{
     SessionCompactionsParams, SessionCompactionsResult, SessionCreateParams, SessionEventsParams,
     SessionEventsResult, SessionListParams, SessionListResult, SessionSearchParams,
     SessionSearchResult, SessionSendTurnParams, SessionStatus, SessionStopParams,
-    SessionStopResult, SessionSummary, SystemInfoResult, SystemPingResult, SystemShutdownResult,
+    SessionStopResult, SessionSummary, SystemInfoResult, SystemPingResult,
+    SystemProcessTerminateParams, SystemResourcesSnapshotParams, SystemShutdownResult,
     WorkflowCancelParams, WorkflowCancelResult, WorkflowEdge, WorkflowEdgeKind, WorkflowListParams,
     WorkflowListResult, WorkflowNode, WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult,
     WorkflowStatusParams, WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams,
     WorkspaceDeleteResult, WorkspaceListResult, WorkspaceRecord, WorkspaceUpdateLayoutParams,
     WorkspaceUpdateLayoutResult, WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams,
-    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult,
+    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, rpc_methods,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::secrets::{SecretStoreError, SecretString, validate_provider_id};
@@ -52,6 +53,7 @@ const MAX_DOCK_LAYOUT_BYTES: usize = 1024 * 1024;
 const DEFAULT_SESSION_EVENTS_LIMIT: u32 = 500;
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
 
+#[derive(Debug)]
 pub(crate) struct RpcError {
     pub(crate) code: ErrorCode,
     pub(crate) message: String,
@@ -228,6 +230,12 @@ async fn dispatch_method(
                 shutting_down: true,
             })
         }
+        rpc_methods::SYSTEM_RESOURCES_SNAPSHOT => {
+            handle_system_resources_snapshot(state, parse_optional_params(params)?).await
+        }
+        rpc_methods::SYSTEM_PROCESS_TERMINATE => {
+            handle_system_process_terminate(state, parse_params(params)?).await
+        }
 
         // ワークスペース管理
         "workspace.list" => handle_workspace_list(state).await,
@@ -320,6 +328,25 @@ async fn dispatch_method(
             }
         }
     }
+}
+
+async fn handle_system_resources_snapshot(
+    state: &Arc<AppState>,
+    params: SystemResourcesSnapshotParams,
+) -> Result<Value, RpcError> {
+    let result = state.resource_monitor.snapshot(state, params).await?;
+    to_json_value(result)
+}
+
+async fn handle_system_process_terminate(
+    state: &Arc<AppState>,
+    params: SystemProcessTerminateParams,
+) -> Result<Value, RpcError> {
+    let result = state
+        .resource_monitor
+        .terminate_managed_process(state, params)
+        .await?;
+    to_json_value(result)
 }
 
 async fn handle_workspace_list(state: &Arc<AppState>) -> Result<Value, RpcError> {

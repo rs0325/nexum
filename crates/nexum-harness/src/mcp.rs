@@ -1,9 +1,9 @@
 //! 軸 3b: `rmcp` クライアントプール（`stdio` / `streamable_http`）および
 //! 役割別 Deny-overrides-Allow MCP ツールフィルタ。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -111,11 +111,13 @@ impl rmcp::ClientHandler for NexumMcpClientHandler {}
 struct ConnectedMcpServer {
     config: McpServerConfig,
     service: RunningService<RoleClient, NexumMcpClientHandler>,
+    child_pid: Option<u32>,
 }
 
 /// `rmcp` クライアントプール（`McpToolBridge` 実装）。
 pub struct RmcpClientPool {
     servers: RwLock<HashMap<String, Arc<ConnectedMcpServer>>>,
+    stdio_pids: StdMutex<HashSet<u32>>,
     tools_config: ToolsAxisConfig,
     role: Option<String>,
 }
@@ -125,9 +127,24 @@ impl RmcpClientPool {
     pub fn new(tools_config: ToolsAxisConfig, role: Option<String>) -> Self {
         Self {
             servers: RwLock::new(HashMap::new()),
+            stdio_pids: StdMutex::new(HashSet::new()),
             tools_config,
             role,
         }
+    }
+
+    /// 現在稼働中の `stdio` MCP サーバー子プロセス PID 一覧を同期取得する。
+    pub fn tracked_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .stdio_pids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .copied()
+            .filter(|&pid| pid != 0)
+            .collect();
+        pids.sort_unstable();
+        pids
     }
 
     /// `ToolsAxisConfig` 内の有効な全 MCP サーバー（`enabled == true`）へ接続したプールを構築する。
@@ -155,7 +172,7 @@ impl RmcpClientPool {
         let startup_timeout = Duration::from_millis(config.startup_timeout_ms.max(100));
         let server_id = config.id.clone();
 
-        let service = match &config.transport {
+        let (service, child_pid) = match &config.transport {
             McpTransportConfig::Stdio { command, args, env } => {
                 let cmd = Command::new(command).configure(|c| {
                     c.args(args);
@@ -177,20 +194,23 @@ impl RmcpClientPool {
                         "failed to spawn stdio MCP server '{server_id}': {err}"
                     ))
                 })?;
+                let child_pid = transport.id().filter(|&pid| pid != 0);
 
-                tokio::time::timeout(startup_timeout, NexumMcpClientHandler.serve(transport))
-                    .await
-                    .map_err(|_| {
-                        HarnessError::McpError(format!(
-                            "MCP server '{server_id}' startup timed out after {}ms",
-                            config.startup_timeout_ms
-                        ))
-                    })?
-                    .map_err(|err| {
-                        HarnessError::McpError(format!(
-                            "MCP server '{server_id}' initialize failed: {err}"
-                        ))
-                    })?
+                let service =
+                    tokio::time::timeout(startup_timeout, NexumMcpClientHandler.serve(transport))
+                        .await
+                        .map_err(|_| {
+                            HarnessError::McpError(format!(
+                                "MCP server '{server_id}' startup timed out after {}ms",
+                                config.startup_timeout_ms
+                            ))
+                        })?
+                        .map_err(|err| {
+                            HarnessError::McpError(format!(
+                                "MCP server '{server_id}' initialize failed: {err}"
+                            ))
+                        })?;
+                (service, child_pid)
             }
             McpTransportConfig::StreamableHttp { url, headers } => {
                 let parsed_url = reqwest::Url::parse(url).map_err(|err| {
@@ -239,24 +259,46 @@ impl RmcpClientPool {
                 let transport =
                     StreamableHttpClientTransport::with_client(http_client, transport_config);
 
-                tokio::time::timeout(startup_timeout, NexumMcpClientHandler.serve(transport))
-                    .await
-                    .map_err(|_| {
-                        HarnessError::McpError(format!(
-                            "HTTP MCP server '{server_id}' startup timed out after {}ms",
-                            config.startup_timeout_ms
-                        ))
-                    })?
-                    .map_err(|err| {
-                        HarnessError::McpError(format!(
-                            "HTTP MCP server '{server_id}' initialize failed: {err}"
-                        ))
-                    })?
+                let service =
+                    tokio::time::timeout(startup_timeout, NexumMcpClientHandler.serve(transport))
+                        .await
+                        .map_err(|_| {
+                            HarnessError::McpError(format!(
+                                "HTTP MCP server '{server_id}' startup timed out after {}ms",
+                                config.startup_timeout_ms
+                            ))
+                        })?
+                        .map_err(|err| {
+                            HarnessError::McpError(format!(
+                                "HTTP MCP server '{server_id}' initialize failed: {err}"
+                            ))
+                        })?;
+                (service, None)
             }
         };
 
         let mut guard = self.servers.write().await;
-        guard.insert(server_id, Arc::new(ConnectedMcpServer { config, service }));
+        if let Some(pid) = child_pid {
+            self.stdio_pids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(pid);
+        }
+        if let Some(prev) = guard.insert(
+            server_id,
+            Arc::new(ConnectedMcpServer {
+                config,
+                service,
+                child_pid,
+            }),
+        ) && let Some(prev_pid) = prev.child_pid
+            && Some(prev_pid) != child_pid
+        {
+            self.stdio_pids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&prev_pid);
+        }
         Ok(())
     }
 
@@ -276,6 +318,7 @@ impl RmcpClientPool {
         };
 
         for (server_id, conn) in drained {
+            let child_pid = conn.child_pid;
             match Arc::try_unwrap(conn) {
                 Ok(owned) => {
                     if let Err(err) = owned.service.cancel().await {
@@ -286,6 +329,12 @@ impl RmcpClientPool {
                     // 他タスクが参照中の場合は cancellation_token 経由で終了を促す。
                     shared.service.cancellation_token().cancel();
                 }
+            }
+            if let Some(pid) = child_pid {
+                self.stdio_pids
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&pid);
             }
         }
         Ok(())
@@ -528,5 +577,61 @@ mod tests {
             Some(("local_tools", "read_note"))
         );
         assert_eq!(parse_mcp_tool_name("fs_read"), None);
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp接続中にtracked_pidsが非ゼロpidを返しshutdown後に空になる() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("mock_mcp_server.rs");
+        let tmp_dir = tempfile::tempdir().expect("tempdir for mock mcp");
+        let bin_name = if cfg!(windows) {
+            "mock_mcp_server.exe"
+        } else {
+            "mock_mcp_server"
+        };
+        let out_bin = tmp_dir.path().join(bin_name);
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+        let output = std::process::Command::new(rustc)
+            .arg("--edition")
+            .arg("2021")
+            .arg(&src)
+            .arg("-o")
+            .arg(&out_bin)
+            .output()
+            .expect("invoke rustc for mock_mcp_server");
+        assert!(
+            output.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let server = McpServerConfig {
+            id: "mock_stdio".to_owned(),
+            enabled: true,
+            transport: McpTransportConfig::Stdio {
+                command: out_bin.to_string_lossy().into_owned(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+            startup_timeout_ms: 10_000,
+            call_timeout_ms: 5_000,
+        };
+        let tools_cfg = ToolsAxisConfig {
+            mcp_servers: vec![server],
+            mcp_allow: vec!["*".to_owned()],
+            ..ToolsAxisConfig::default()
+        };
+
+        let pool = RmcpClientPool::connect_from_config(tools_cfg, None)
+            .await
+            .expect("connect stdio mock mcp");
+        let pids = pool.tracked_pids();
+        assert_eq!(pids.len(), 1);
+        assert!(pids[0] > 0);
+
+        pool.shutdown().await.expect("shutdown mcp pool");
+        assert!(pool.tracked_pids().is_empty());
     }
 }

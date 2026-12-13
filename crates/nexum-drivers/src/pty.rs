@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -110,6 +110,15 @@ pub enum PtyLifecycleEvent {
         pty_id: String,
         exit_code: Option<i32>,
     },
+}
+
+/// リソースモニター向けの稼働 PTY プロセス追跡情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedPtyEntry {
+    pub info: PtyInfo,
+    pub root_pid: Option<u32>,
+    /// 将来のセッション紐づき PTY 拡張用（現行の独立ターミナルは `None`）。
+    pub session_id: Option<String>,
 }
 
 /// `PtyManager::attach` が返すアタッチハンドル。
@@ -291,6 +300,7 @@ struct PtyEntry {
     killer: Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>,
     exit_tx: watch::Sender<Option<Option<i32>>>,
     exit_rx: watch::Receiver<Option<Option<i32>>>,
+    root_pid: AtomicU32,
     terminating: AtomicBool,
     exited: AtomicBool,
     lifecycle_tx: broadcast::Sender<PtyLifecycleEvent>,
@@ -301,10 +311,19 @@ impl PtyEntry {
         self.info.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    fn tracked_root_pid(&self) -> Option<u32> {
+        if self.exited.load(Ordering::Acquire) {
+            return None;
+        }
+        let pid = self.root_pid.load(Ordering::Acquire);
+        (pid != 0).then_some(pid)
+    }
+
     fn mark_exited(&self, exit_code: Option<i32>) {
         if self.exited.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.root_pid.store(0, Ordering::Release);
 
         {
             let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
@@ -433,6 +452,7 @@ impl PtyManager {
             .slave
             .spawn_command(cmd)
             .map_err(|err| PtyError::SpawnFailed(format!("{resolved_shell}: {err}")))?;
+        let root_pid = child.process_id().unwrap_or(0);
 
         // 親プロセス側の slave ハンドルは即座に解放し、子プロセス終了時に EOF が届くようにする
         drop(pair.slave);
@@ -486,6 +506,7 @@ impl PtyManager {
             killer: Mutex::new(Some(killer)),
             exit_tx,
             exit_rx,
+            root_pid: AtomicU32::new(root_pid),
             terminating: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             lifecycle_tx: self.inner.lifecycle_tx.clone(),
@@ -537,6 +558,34 @@ impl PtyManager {
             })
             .collect();
         list.sort_by_key(|info| info.created_at_ms);
+        list
+    }
+
+    /// リソースモニター向けに稼働 PTY 一覧とルート OS PID を返す。
+    pub fn list_tracked_ptys(&self, workspace_id: Option<&str>) -> Vec<TrackedPtyEntry> {
+        let entries: Vec<Arc<PtyEntry>> = {
+            let guard = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect()
+        };
+
+        let mut list: Vec<TrackedPtyEntry> = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let info = entry.snapshot_info();
+                if let Some(ws) = workspace_id
+                    && info.workspace_id != ws
+                {
+                    return None;
+                }
+                let root_pid = entry.tracked_root_pid();
+                Some(TrackedPtyEntry {
+                    info,
+                    root_pid,
+                    session_id: None,
+                })
+            })
+            .collect();
+        list.sort_by_key(|entry| entry.info.created_at_ms);
         list
     }
 
@@ -848,5 +897,43 @@ mod tests {
         ring.push(&oversized);
         assert_eq!(ring.len(), PTY_SCROLLBACK_LIMIT);
         assert!(ring.snapshot().iter().all(|&b| b == b'Z'));
+    }
+
+    #[test]
+    fn list_tracked_ptysが稼働中ルートpidを返し終了後にクリアする() {
+        let mgr = PtyManager::new();
+        let cwd = std::env::temp_dir();
+        let info = mgr
+            .create_pty("ws_test".to_owned(), cwd, 80, 24, None)
+            .expect("create pty");
+
+        let tracked = mgr.list_tracked_ptys(Some("ws_test"));
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].info.pty_id, info.pty_id);
+        assert!(
+            tracked[0].root_pid.is_some_and(|pid| pid > 0),
+            "expected non-zero root_pid for live PTY: {:?}",
+            tracked[0]
+        );
+        assert!(tracked[0].session_id.is_none());
+
+        assert!(mgr.list_tracked_ptys(Some("ws_other")).is_empty());
+
+        let _ = mgr.kill(&info.pty_id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let after = mgr.list_tracked_ptys(Some("ws_test"));
+            if after
+                .first()
+                .is_some_and(|e| !e.info.alive && e.root_pid.is_none())
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PTY to exit and clear root_pid: {after:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 }

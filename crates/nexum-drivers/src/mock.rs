@@ -42,6 +42,8 @@ pub struct MockDriverConfig {
     pub require_question: bool,
     /// ターン内で秘密情報入力（`SecretInput`）待機を発生させるか。
     pub require_secret: bool,
+    /// 単体・統合テスト用に `tracked_pids()` から返却する OS PID 一覧。
+    pub tracked_pids: Vec<u32>,
 }
 
 impl Default for MockDriverConfig {
@@ -59,6 +61,7 @@ impl Default for MockDriverConfig {
             require_approval: false,
             require_question: false,
             require_secret: false,
+            tracked_pids: Vec::new(),
         }
     }
 }
@@ -163,6 +166,7 @@ impl AgentDriver for MockDriver {
                 external_session_id,
                 event_tx,
                 pending_attentions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                is_shutdown: Arc::new(AtomicBool::new(false)),
                 state: Arc::new(Mutex::new(MockSessionState {
                     is_shutdown: false,
                     next_turn_seq: 0,
@@ -200,12 +204,25 @@ struct MockLiveSession {
     external_session_id: String,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     pending_attentions: PendingMockAttentionMap,
+    is_shutdown: Arc<AtomicBool>,
     state: Arc<Mutex<MockSessionState>>,
 }
 
 impl LiveSession for MockLiveSession {
     fn external_session_id(&self) -> Option<String> {
         Some(self.external_session_id.clone())
+    }
+
+    fn tracked_pids(&self) -> Vec<u32> {
+        if self.is_shutdown.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.config
+            .tracked_pids
+            .iter()
+            .copied()
+            .filter(|&pid| pid != 0)
+            .collect()
     }
 
     fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
@@ -467,6 +484,7 @@ impl LiveSession for MockLiveSession {
 
     fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
+            self.is_shutdown.store(true, Ordering::Release);
             let active = {
                 let mut guard = self.state.lock().await;
                 guard.is_shutdown = true;
@@ -809,4 +827,41 @@ fn validate_cli_arg_value(field: &str, value: &str) -> Result<(), DriverError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mockドライバーがtracked_pidsを返しshutdown後にクリアする() {
+        let driver = MockDriver::with_config(MockDriverConfig {
+            tracked_pids: vec![4242, 0, 9999],
+            ..MockDriverConfig::default()
+        });
+        let workdir = std::env::temp_dir();
+        let (tx, _rx) = mpsc::channel(16);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_mock_pid".to_owned(),
+                    driver_id: "mock".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: workdir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                },
+                tx,
+            )
+            .await
+            .expect("start mock session");
+
+        assert_eq!(session.tracked_pids(), vec![4242, 9999]);
+        session.shutdown().await.expect("shutdown mock session");
+        assert!(session.tracked_pids().is_empty());
+    }
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -160,6 +160,7 @@ impl AgentDriver for AcpDriver {
             let mut child = cmd.spawn().map_err(|err| {
                 DriverError::ProcessFailed(format!("failed to spawn command '{command}': {err}"))
             })?;
+            let child_pid = Arc::new(AtomicU32::new(child.id().unwrap_or(0)));
 
             let stdin = child
                 .stdin
@@ -353,6 +354,7 @@ impl AgentDriver for AcpDriver {
                 is_cancelling_turn,
                 pending_permissions,
                 event_tx,
+                child_pid,
                 state: Arc::new(Mutex::new(AcpSessionState {
                     is_shutdown: false,
                     next_turn_seq: 0,
@@ -439,12 +441,21 @@ struct AcpLiveSession {
     is_cancelling_turn: Arc<AtomicBool>,
     pending_permissions: PendingPermissionMap,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    child_pid: Arc<AtomicU32>,
     state: Arc<Mutex<AcpSessionState>>,
 }
 
 impl LiveSession for AcpLiveSession {
     fn external_session_id(&self) -> Option<String> {
         Some(self.external_session_id.clone())
+    }
+
+    fn tracked_pids(&self) -> Vec<u32> {
+        if self.is_shutting_down.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let pid = self.child_pid.load(Ordering::Acquire);
+        if pid != 0 { vec![pid] } else { Vec::new() }
     }
 
     fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
@@ -627,8 +638,14 @@ impl LiveSession for AcpLiveSession {
                             guard.stderr_handle.take(),
                         )
                     };
-                    teardown_session_resources(shutdown_tx, conn_handle, child, stderr_handle)
-                        .await;
+                    teardown_session_resources(
+                        shutdown_tx,
+                        conn_handle,
+                        child,
+                        stderr_handle,
+                        &self.child_pid,
+                    )
+                    .await;
                 }
             }
             self.is_cancelling_turn.store(false, Ordering::SeqCst);
@@ -708,7 +725,14 @@ impl LiveSession for AcpLiveSession {
                 .await;
             }
 
-            teardown_session_resources(shutdown_tx, conn_handle, child, stderr_handle).await;
+            teardown_session_resources(
+                shutdown_tx,
+                conn_handle,
+                child,
+                stderr_handle,
+                &self.child_pid,
+            )
+            .await;
             cancel_all_pending_permissions(&self.pending_permissions);
 
             Ok(())
@@ -721,6 +745,7 @@ async fn teardown_session_resources(
     conn_handle: Option<JoinHandle<()>>,
     child: Option<Child>,
     stderr_handle: Option<JoinHandle<String>>,
+    child_pid: &AtomicU32,
 ) {
     if let Some(tx) = shutdown_tx {
         let _ = tx.send(());
@@ -738,6 +763,7 @@ async fn teardown_session_resources(
     if let Some(mut child) = child {
         reap_child(&mut child).await;
     }
+    child_pid.store(0, Ordering::Release);
 
     if let Some(handle) = stderr_handle {
         let _ = drain_stderr_with_timeout(handle).await;
@@ -1411,5 +1437,82 @@ fn check_candidate_path(path: &Path) -> Option<PathBuf> {
     #[cfg(not(any(windows, unix)))]
     {
         path.is_file().then(|| path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile_mock_agent_cli(tag: &str) -> (PathBuf, PathBuf) {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("mock_agent_cli.rs");
+        let out_dir = std::env::temp_dir().join(format!(
+            "nexum-acp-pid-test-{tag}-{}-{}",
+            std::process::id(),
+            new_id("tmp")
+        ));
+        std::fs::create_dir_all(&out_dir).expect("create temp dir for mock cli");
+        let bin_name = if cfg!(windows) {
+            "mock_agent_cli.exe"
+        } else {
+            "mock_agent_cli"
+        };
+        let out_bin = out_dir.join(bin_name);
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+        let output = std::process::Command::new(rustc)
+            .arg("--edition")
+            .arg("2021")
+            .arg(&src)
+            .arg("-o")
+            .arg(&out_bin)
+            .output()
+            .expect("invoke rustc");
+        assert!(
+            output.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (out_dir, out_bin)
+    }
+
+    #[tokio::test]
+    async fn acpセッション稼働中にtracked_pidsが非ゼロpidを返しshutdown後に空になる() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp");
+        let driver = AcpDriver::new(
+            "acp-test",
+            "ACP Test",
+            bin.to_string_lossy().into_owned(),
+            vec!["--mode".to_owned(), "acp".to_owned()],
+        );
+        let (tx, _rx) = mpsc::channel(32);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_acp_pid".to_owned(),
+                    driver_id: "acp-test".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                },
+                tx,
+            )
+            .await
+            .expect("start acp session");
+
+        let pids = session.tracked_pids();
+        assert_eq!(pids.len(), 1);
+        assert!(pids[0] > 0);
+
+        session.shutdown().await.expect("shutdown acp session");
+        assert!(session.tracked_pids().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
