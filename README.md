@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **日本語**
 
-`v1.3` | **MIT License** | Windows / macOS / Linux
+`v1.4` | **MIT License** | Windows / macOS / Linux
 
 軽量・高速起動を重視したマルチ AI エージェント統合管理アプリケーションです。
 常駐デーモン **`nexumd`**（Rust 単一バイナリ）、**Tauri v2** 薄型デスクトップシェル、およびデスクトップ / モバイル PWA 共通の **単一 React UI** で構成されます。
@@ -49,7 +49,7 @@ flowchart LR
 | `crates/nexum-lease` | `host + os_user + scope` 排他 Lease エンジン、`lease_epoch` フェンシング、待機キュー、秘密マスク監査ログ |
 | `crates/nexum-remote` | `russh` / `russh-sftp` 通信、ポートフォワード、`ProxyJump` / `ProxyCommand` / GCP IAP / AWS SSM 接続 |
 | `crates/nexum-db-inspector` | 対象ワークスペース DB 接続（SQLite / PostgreSQL / MySQL）、`sqlparser` Fail-Closed 分類・承認ゲート付き内蔵 DB MCP |
-| `crates/nexum-importer` | 12 ツールのローカル会話検出・読み取り専用インポート（SQLite はロックフリーの読み取り専用スナップショット経由） |
+| `crates/nexum-importer` | 12 ツールのローカル会話検出・読み取り専用インポート（大容量 SQLite のゼロコピー WAL MVCC 読取およびスナップショット対応） |
 | `crates/nexum-extensions` | **フォーク境界 #3**: 追加 `AgentDriver` / `CloudConnector` / `SessionImporter` の登録点（`registry.rs`） |
 | `crates/nexumd` | 常駐デーモン（HTTP / JSON-RPC / WS / PWA 配信 / QR + Passkey 認証 / 自己完結 VAPID Web Push） |
 | `crates/nexum-desktop` | Tauri v2 薄型デスクトップシェル（2 段階トレイ常駐・単一インスタンス・デーモン自動起動） |
@@ -58,7 +58,7 @@ flowchart LR
 
 詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
 
-## 主要機能（v1.3）
+## 主要機能（v1.4）
 
 1. **外部エージェント統合 & PTY / Worktree 管理**
    - 統一 `AgentDriver` 契約で外部エージェント（`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`）を接続（[presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)）。
@@ -80,10 +80,12 @@ flowchart LR
    - 60 秒単回 QR ペアリング、純 Rust WebAuthn Passkey、`__Host-` HttpOnly Cookie セッション、端末即時失効（WS `4401` 切断）。
    - 自己完結 ECDSA P-256 **VAPID Web Push**（RFC 8291/8292、`410 Gone` 自動掃除）および補助 Webhook（Discord / Slack / ntfy）を搭載。
 7. **他ツールからのゼロ摩擦ダイレクトセッション引継ぎ**
-   - T3 Code / Antigravity / Claude Code / Codex / Gemini CLI / OpenCode / Cursor / GitHub Copilot Chat / Cline / Roo Code / Continue / Aider の 12 ツールの会話を自動検出し、使用中の SQLite もロックや書き込みなしのスナップショットで非破壊に読み取り。
+   - T3 Code / Antigravity / Claude Code / Codex / Gemini CLI / OpenCode / Cursor / GitHub Copilot Chat / Cline / Roo Code / Continue / Aider の 12 ツールの会話を自動検出し、使用中の大容量 SQLite（最大 16 GiB）もゼロコピー読み取り専用 WAL MVCC およびスナップショットでロックや書き込みなしに非破壊読み取り。
+   - ツール別最低保証枠とチップ選択時のオンデマンド再探索により、他ツールの大量ログに埋もれず過去会話を探索可能。
    - 会話の作業フォルダからワークスペースを自動割当（未登録なら自動作成）し、1 クリックまたは複数選択の一括引継ぎ後、そのまま続きを送信可能。ワークスペース 0 件からでも開始可能。
    - 会話ログのフォルダ / ファイルや割当先フォルダは、OS ネイティブのダイアログ（ブラウザ・リモート PWA では Web フォルダブラウザ）で参照可能。
-8. **ワンクリック署名付き自動アップデート**
+8. **自動アップデート確認 & ワンクリック署名付きアップデート**
+   - デスクトップアプリ起動 5 秒後・4 時間定期・フォアグラウンド復帰時にバックグラウンドでサイレント更新確認を行い、更新検出時はトップバーの「vX.Y に更新」ボタンおよびモバイルナビから即座に適用可能。
    - デスクトップ UI から 1 クリックで更新確認・ダウンロード・Ed25519（Minisign）署名検証・稼働中 `nexumd` のグレースフル停止・適用・再起動までを完結。
    - 更新確認先と公開鍵はフォーク境界 #1（`branding/brand.toml`）に隔離し、`latest.json` と `.sig` を決定論的に配布。起動時の旧版 `nexumd` 自動入替にも対応。
 9. **エージェント別リソースモニター（タスクマネージャー）**
@@ -151,7 +153,7 @@ cargo build --release -p nexumd -p nexum-desktop
 
 `nexum-desktop` を起動すると、同一ディレクトリ内の `nexumd` をバックグラウンドで自動起動し、2 段階トレイ常駐モードで動作します。ウィンドウ閉鎖後は Stage 1（非表示・即座復帰）となり、一定時間経過後またはトレイメニューから Stage 2（WebView 解放・`nexumd` のみ常駐）へ移行します。
 
-※ `v1.3` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
+※ `v1.4` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
 
 ### ヘッドレス起動（`nexumd`）
 
@@ -235,7 +237,7 @@ node scripts/test-fork-smoke.mjs
 
 - 本リポジトリ自身のソースコードは **100% 純 MIT License**（[LICENSE](LICENSE)）で公開されています。
 - 依存サードパーティのライセンス全文と通知は `THIRD_PARTY_NOTICES.html`、`nexumd` の `/notices`（`/third-party-notices.html`）、および Web UI トップバーの **About / サードパーティライセンス** モーダルから確認できます。
-- [CHANGELOG.md](CHANGELOG.md): `0.1`〜`1.3` のリリース履歴
+- [CHANGELOG.md](CHANGELOG.md): `0.1`〜`1.4` のリリース履歴
 - [CONTRIBUTING.md](CONTRIBUTING.md): 開発環境・規約・検証手順
 - [docs/forking-guide.md](docs/forking-guide.md): フォーク境界 4 箇所の拡張ガイド
 - [docs/architecture.md](docs/architecture.md): アーキテクチャ設計正本

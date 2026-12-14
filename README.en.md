@@ -2,7 +2,7 @@
 
 **English** | [日本語](README.md)
 
-`v1.3` | **MIT License** | Windows / macOS / Linux
+`v1.4` | **MIT License** | Windows / macOS / Linux
 
 Nexum is a lightweight, fast-starting multi-AI agent orchestration application.
 It consists of a single-binary Rust background daemon (**`nexumd`**), a thin **Tauri v2** desktop shell, and a **single React UI** shared between desktop and mobile PWA.
@@ -49,7 +49,7 @@ flowchart LR
 | `crates/nexum-lease` | `host + os_user + scope` exclusive lease engine, `lease_epoch` fencing, wait queue, secret-masked audit logs |
 | `crates/nexum-remote` | `russh` / `russh-sftp` transport, port forwarding, `ProxyJump` / `ProxyCommand` / GCP IAP / AWS SSM connectors |
 | `crates/nexum-db-inspector` | Target workspace DB inspector (SQLite / PostgreSQL / MySQL) and `sqlparser` fail-closed approval-gated DB MCP |
-| `crates/nexum-importer` | Local conversation discovery and read-only import for 12 tools (SQLite via lock-free read-only snapshots) |
+| `crates/nexum-importer` | Local conversation discovery and read-only import for 12 tools (zero-copy read-only WAL MVCC for large SQLite and snapshot fallback) |
 | `crates/nexum-extensions` | **Fork Boundary #3**: extension registration point for extra `AgentDriver` / `CloudConnector` / `SessionImporter` (`registry.rs`) |
 | `crates/nexumd` | Background daemon (HTTP / JSON-RPC / WS / PWA hosting / QR + Passkey auth / self-contained VAPID Web Push) |
 | `crates/nexum-desktop` | Thin Tauri v2 desktop shell (2-stage tray residency, single instance, automatic daemon launch) |
@@ -58,7 +58,7 @@ flowchart LR
 
 See [docs/architecture.md](docs/architecture.md) for full architectural details (in Japanese).
 
-## Key Features (v1.3)
+## Key Features (v1.4)
 
 1. **External Agent Integration, PTY & Git Worktrees**
    - Connects external agents (`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`) behind the unified `AgentDriver` contract ([presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)).
@@ -80,10 +80,12 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
    - Protected by 60-second single-use QR pairing, pure-Rust WebAuthn Passkeys, `__Host-` HttpOnly cookies, and instant device revocation (WS `4401` disconnect).
    - Self-contained ECDSA P-256 **VAPID Web Push** (RFC 8291/8292 with `410 Gone` cleanup) plus optional webhook delivery (Discord / Slack / ntfy).
 7. **Zero-Friction Direct Session Handover from Other Tools**
-   - Auto-detects conversations from 12 tools (T3 Code, Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, Cursor, GitHub Copilot Chat, Cline, Roo Code, Continue, Aider), reading in-use SQLite databases non-destructively through snapshots that never lock or write the originals.
+   - Auto-detects conversations from 12 tools (T3 Code, Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, Cursor, GitHub Copilot Chat, Cline, Roo Code, Continue, Aider), reading in-use large SQLite databases (up to 16 GiB) non-destructively via zero-copy read-only WAL MVCC and safe snapshot fallbacks without locking or modifying originals.
+   - Guarantees per-source discovery quotas and performs on-demand per-tool discovery when selecting tool chips so older conversations are never crowded out by high-volume logs from other tools.
    - Auto-assigns each conversation to a workspace from its working folder (creating one when unregistered), then continues it with one click or as a multi-select batch so you can keep typing right away, even with zero workspaces.
    - Conversation log folders/files and fallback folders can be picked with native OS dialogs (or a web folder browser in browsers and the remote PWA).
-8. **One-Click Signed Auto-Updates**
+8. **Silent Auto-Update Checks & One-Click Signed Updates**
+   - Silently checks for updates 5 seconds after desktop launch, every 4 hours, and on foreground resume without disturbing offline users, surfacing a top-bar "Update to vX.Y" button and mobile navigation indicator when an update is available.
    - Checks, downloads, verifies Ed25519 (Minisign) signatures, gracefully shuts down `nexumd`, installs, and restarts in one click from the desktop UI, with automatic stale-daemon replacement on startup.
    - Update endpoints and public keys are strictly isolated in Fork Boundary #1 (`branding/brand.toml`), paired with deterministic `latest.json` and `.sig` release artifacts.
 9. **Per-Agent Resource Monitor (Task Manager)**
@@ -151,7 +153,7 @@ cargo build --release -p nexumd -p nexum-desktop
 
 Launching `nexum-desktop` automatically starts the sibling `nexumd` binary in the background using 2-stage tray residency. Closing the window enters Stage 1 (hidden for instant resume); after the idle timeout (or via tray menu), Stage 2 releases the WebView while keeping `nexumd` resident.
 
-Note: In `v1.3`, headless/CLI operation uses the `nexumd` binary directly (`cli_name = "nexum"` is declared in `branding/brand.toml`).
+Note: In `v1.4`, headless/CLI operation uses the `nexumd` binary directly (`cli_name = "nexum"` is declared in `branding/brand.toml`).
 
 ### Headless Daemon (`nexumd`)
 
@@ -235,7 +237,7 @@ See [docs/benchmarks/m0-startup.md](docs/benchmarks/m0-startup.md) for startup l
 
 - This repository's own source code is **100% pure MIT License** ([LICENSE](LICENSE)).
 - Full third-party dependency license texts and notices are available in `THIRD_PARTY_NOTICES.html`, at `nexumd` `/notices` (`/third-party-notices.html`), and in the Web UI top-bar **About / Third-Party Licenses** modal.
-- [CHANGELOG.md](CHANGELOG.md): Release history (`0.1`–`1.3`)
+- [CHANGELOG.md](CHANGELOG.md): Release history (`0.1`–`1.4`)
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contributor setup, conventions, and verification workflow
 - [docs/forking-guide.md](docs/forking-guide.md): Customizing the 4 fork boundaries
 - [docs/architecture.md](docs/architecture.md): Architecture design specification

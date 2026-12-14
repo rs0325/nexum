@@ -8,6 +8,20 @@ Nexum は **SimVer（`MAJOR.MINOR`）** でバージョンを管理していま�
 
 ---
 
+## `1.4` — 未リリース
+
+### 大容量 SQLite ゼロコピー WAL MVCC 読取・T3 Code V2 実スキーマ対応・12 ツール探索保証
+- 最大 16 GiB の大容量 SQLite に対するゼロコピー読み取り専用 WAL MVCC 読取・高速指紋算出を実装し、64 MiB 以下および Torn-SHM 時は安全な `TempDir` 複製フォールバックで非破壊に読み取り可能に改善
+- T3 Code V2 実スキーマへ完全対応（`orchestration_v2_projection_messages.payload_json` / `search_text` からの本文抽出、内部サブエージェント子スレッドおよび空ドラフトスレッドの除外、`orchestration_v2_projection_threads.payload_json` からのメタデータ抽出、`orchestration_v2_projection_provider_threads` の `nativeThreadRef.nativeId` による真のネイティブ再開 ID 解決）
+- 12 ツール横断探索にツール別最低保証枠（`DEFAULT_DISCOVER_LIMIT = 240`、`GUARANTEED_PER_SOURCE_QUOTA = 15`）を導入し、`SessionImportModal` でツールチップ選択時のオンデマンド `source_kinds` 再探索および重複排除マージに対応
+- `import.discover` に `.git` 直接走査による Git トポロジー高速ローカル解決と固有作業ディレクトリの並列事前解決を導入し、候補探索の応答速度を大幅に高速化
+
+### 起動時・定期自動アップデート確認 & トップバー更新導線
+- デスクトップアプリに起動 5 秒後・4 時間定期・フォアグラウンド復帰時のサイレント自動アップデート確認を実装（通信失敗時は無音で破棄し、既存の更新検出状態を保護）
+- 更新検出時のトップバー「vX.Y に更新」/「Update to vX.Y」ボタンおよびモバイルナビの更新通知導線を追加し、`UpdateModal` への初期キャッシュ引き継ぎとモーダル内「再確認」ボタンを整備
+
+---
+
 ## `1.3` — 未リリース
 
 ### ゼロ摩擦ダイレクトセッション引継ぎ
