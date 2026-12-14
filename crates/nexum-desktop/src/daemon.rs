@@ -107,6 +107,15 @@ pub struct DaemonSession {
     pub daemon_spawned: bool,
 }
 
+/// 隔離データディレクトリ指定時は稼働中の既定デーモン（既定ポート）と衝突しないよう一時ポート `0` を返す。
+pub fn daemon_port_override_for_data_dir(brand: &BrandConfig, data_dir: &Path) -> Option<u16> {
+    if crate::state::is_isolated_data_dir(data_dir, brand) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// 既存稼働中の `nexumd` を再利用し、未起動または旧版であれば自動起動・入替する。
 pub async fn ensure_daemon_running(
     brand: &BrandConfig,
@@ -123,8 +132,15 @@ pub async fn ensure_daemon_running(
     }
 
     let binary = resolve_daemon_binary(brand)?;
-    ensure_daemon_running_with_binary(&binary, data_dir, None, expected_version, STARTUP_TIMEOUT)
-        .await
+    let port_override = daemon_port_override_for_data_dir(brand, data_dir);
+    ensure_daemon_running_with_binary(
+        &binary,
+        data_dir,
+        port_override,
+        expected_version,
+        STARTUP_TIMEOUT,
+    )
+    .await
 }
 
 /// 指定バイナリとタイムアウトでデーモンの再利用・旧版入替または自動起動を行う（結合テストからも利用可能）。

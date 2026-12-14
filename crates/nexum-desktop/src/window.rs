@@ -1,16 +1,73 @@
 //! メインウィンドウの動的生成・ブートストラップ注入・2 段階トレイ常駐制御。
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nexum_contracts::NexumBootstrapConfig;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use crate::brand::BrandConfig;
-use crate::state::{AppRuntimeState, MainWindowPhase, ShowAction};
+use crate::close_behavior::{CloseAction, CloseRequestDecision, decide_close_request};
+use crate::daemon;
+use crate::state::{AppRuntimeState, MainWindowPhase, ShowAction, is_isolated_data_dir};
 use crate::updater::UpdaterStateSnapshot;
 
 /// メインウィンドウの固定ラベル。
 pub const MAIN_WINDOW_LABEL: &str = "main";
+
+/// 隔離データディレクトリ起動時に WebView プロファイル（`localStorage`・IndexedDB 等）を
+/// 本番環境から完全分離するための専用ディレクトリを返す。
+pub fn isolated_webview_data_dir(data_dir: &Path, brand: &BrandConfig) -> Option<PathBuf> {
+    if is_isolated_data_dir(data_dir, brand) {
+        Some(data_dir.join("webview"))
+    } else {
+        None
+    }
+}
+
+/// 現在の実行 OS に応じたプラットフォーム識別子（`env.d.ts` の `NexumWindowBridge["platform"]` と一致）。
+pub const fn desktop_platform_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "windows"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "linux"
+    }
+}
+
+/// 現在の実行 OS でカスタム統合タイトルバーが有効かを返す。
+pub const fn uses_custom_titlebar() -> bool {
+    cfg!(any(target_os = "windows", target_os = "macos"))
+}
+
+#[cfg(target_os = "windows")]
+fn apply_platform_window_chrome<'a, R: tauri::Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+) -> WebviewWindowBuilder<'a, R, M> {
+    builder.decorations(false).shadow(true).resizable(true)
+}
+
+#[cfg(target_os = "macos")]
+fn apply_platform_window_chrome<'a, R: tauri::Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+) -> WebviewWindowBuilder<'a, R, M> {
+    builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn apply_platform_window_chrome<'a, R: tauri::Runtime, M: Manager<R>>(
+    builder: WebviewWindowBuilder<'a, R, M>,
+) -> WebviewWindowBuilder<'a, R, M> {
+    builder
+}
 
 /// Tauri アプリオリジンとして許可する URL のみ `true` を返す。
 pub fn is_allowed_webview_url(url: &tauri::Url) -> bool {
@@ -31,7 +88,8 @@ fn escape_json_for_js(raw_json: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// ブートストラップ・Warm 再表示・アップデータブリッジを Tauri 許可オリジン限定で注入する JS を生成する。
+/// ブートストラップ・Warm 再表示・アップデータ・閉鎖制御・カスタムタイトルバーブリッジを
+/// Tauri 許可オリジン限定で注入する JS を生成する。
 pub fn build_initialization_script(config: Option<&NexumBootstrapConfig>) -> String {
     let safe_json = match config {
         Some(cfg) => {
@@ -40,6 +98,8 @@ pub fn build_initialization_script(config: Option<&NexumBootstrapConfig>) -> Str
         }
         None => "null".to_owned(),
     };
+    let platform = desktop_platform_name();
+    let custom_titlebar = uses_custom_titlebar();
 
     format!(
         "(function() {{\n\
@@ -48,6 +108,8 @@ if (o !== \"tauri://localhost\" && o !== \"http://tauri.localhost\" && o !== \"h
 window.__NEXUM_BOOTSTRAP__ = {safe_json};\n\
 var warmListeners = [];\n\
 var updaterListeners = [];\n\
+var closeListeners = [];\n\
+var maximizeListeners = [];\n\
 window.__NEXUM_GET_BOOTSTRAP__ = function(opts) {{ \
 if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
 return window.__TAURI_INTERNALS__.invoke(\"get_bootstrap_config\", {{ refresh: !!(opts && opts.refresh) }}).then(function(cfg) {{ window.__NEXUM_BOOTSTRAP__ = cfg; return cfg; }}); \
@@ -102,6 +164,86 @@ updaterListeners.push(cb); \
 return function() {{ var idx = updaterListeners.indexOf(cb); if (idx >= 0) {{ updaterListeners.splice(idx, 1); }} }}; \
 }} \
 }};\n\
+window.__NEXUM_TRIGGER_CLOSE_REQUESTED__ = function() {{ \
+var list = closeListeners.slice(); \
+var delivered = false; \
+for (var i = 0; i < list.length; i++) {{ try {{ list[i](); delivered = true; }} catch (_) {{}} }} \
+if (!delivered) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+window.__TAURI_INTERNALS__.invoke(\"desktop_close_fallback_tray\").catch(function(){{}}); \
+}} \
+return; \
+}} \
+try {{ window.dispatchEvent(new CustomEvent(\"nexum:close-requested\")); }} catch (_) {{}} \
+}};\n\
+window.__NEXUM_CLOSE__ = {{ \
+getBehavior: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_get_close_behavior\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+setBehavior: function(behavior) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_set_close_behavior\", {{ behavior: behavior }}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+executeAction: function(opts) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_execute_close_action\", {{ action: opts && opts.action, remember: !!(opts && opts.remember) }}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+onCloseRequested: function(cb) {{ \
+if (typeof cb !== \"function\") {{ return function(){{}}; }} \
+closeListeners.push(cb); \
+return function() {{ var idx = closeListeners.indexOf(cb); if (idx >= 0) {{ closeListeners.splice(idx, 1); }} }}; \
+}} \
+}};\n\
+window.__NEXUM_TRIGGER_MAXIMIZE_CHANGED__ = function(maximized) {{ \
+var list = maximizeListeners.slice(); \
+for (var i = 0; i < list.length; i++) {{ try {{ list[i](!!maximized); }} catch (_) {{}} }} \
+}};\n\
+window.__NEXUM_WINDOW__ = {{ \
+minimize: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_window_minimize\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+toggleMaximize: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_window_toggle_maximize\").then(function(){{}}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+isMaximized: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_window_is_maximized\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+startDragging: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_window_start_dragging\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+requestClose: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_window_request_close\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+platform: \"{platform}\", \
+customTitlebar: {custom_titlebar}, \
+onMaximizeChanged: function(cb) {{ \
+if (typeof cb !== \"function\") {{ return function(){{}}; }} \
+maximizeListeners.push(cb); \
+return function() {{ var idx = maximizeListeners.indexOf(cb); if (idx >= 0) {{ maximizeListeners.splice(idx, 1); }} }}; \
+}} \
+}};\n\
 }})();"
     )
 }
@@ -129,6 +271,136 @@ pub fn emit_updater_state(app: &AppHandle, snapshot: &UpdaterStateSnapshot) {
     }
     if let Some(script) = build_updater_state_push_script(snapshot) {
         let _ = window.eval(script);
+    }
+}
+
+/// ウィンドウ閉鎖確認イベントを WebView へ安全にプッシュする JS 文を生成する。
+pub fn build_close_requested_push_script() -> &'static str {
+    "window.__NEXUM_TRIGGER_CLOSE_REQUESTED__ && window.__NEXUM_TRIGGER_CLOSE_REQUESTED__();"
+}
+
+/// メインウィンドウが存在し許可オリジンにいる場合のみ、閉鎖確認イベントを WebView へ通知する。
+pub fn emit_close_requested(app: &AppHandle) -> bool {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return false;
+    };
+    if !window
+        .url()
+        .ok()
+        .is_some_and(|u| is_allowed_webview_url(&u))
+    {
+        return false;
+    }
+    window.eval(build_close_requested_push_script()).is_ok()
+}
+
+/// 最大化状態の変化を WebView へ安全にプッシュする JS 文を生成する。
+pub fn build_maximize_changed_push_script(maximized: bool) -> String {
+    format!(
+        "window.__NEXUM_TRIGGER_MAXIMIZE_CHANGED__ && window.__NEXUM_TRIGGER_MAXIMIZE_CHANGED__({maximized});"
+    )
+}
+
+/// メインウィンドウが存在し許可オリジンにいる場合のみ、最大化状態変化を WebView へ通知する。
+pub fn emit_maximize_changed(app: &AppHandle, maximized: bool) {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    if !window
+        .url()
+        .ok()
+        .is_some_and(|u| is_allowed_webview_url(&u))
+    {
+        return;
+    }
+    let _ = window.eval(build_maximize_changed_push_script(maximized));
+}
+
+/// 選択された閉鎖アクション（トレイ常駐 / アプリのみ終了 / デーモン含め完全終了）を実行する。
+pub fn execute_close_action(app: &AppHandle, action: CloseAction) {
+    match action {
+        CloseAction::Tray => {
+            if app.state::<AppRuntimeState>().is_shutting_down() {
+                return;
+            }
+            hide_main_window_to_tray(app);
+        }
+        CloseAction::QuitApp => {
+            let state = app.state::<AppRuntimeState>();
+            if !state.try_begin_shutdown() {
+                return;
+            }
+            state.request_explicit_exit();
+            app.exit(0);
+        }
+        CloseAction::QuitAll => {
+            let state = app.state::<AppRuntimeState>();
+            if !state.try_begin_shutdown() {
+                return;
+            }
+            // 体感応答としてメインウィンドウを即座に非表示化するが、
+            // explicit_exit はデーモン停止完了後の app_handle.exit(0) 直前まで立てない。
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                let _ = window.hide();
+            }
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app_handle.state::<AppRuntimeState>();
+                // ユーザー明示の完全終了のため、稼働中ワーカーも含めてクリーン停止する。
+                if let Some(bootstrap) = state.latest_bootstrap_for_shutdown().await
+                    && let Err(err) = daemon::shutdown_daemon(&bootstrap, false).await
+                {
+                    eprintln!("failed to shutdown daemon: {err}");
+                }
+                state.request_explicit_exit();
+                app_handle.exit(0);
+            });
+        }
+    }
+}
+
+/// `WindowEvent::CloseRequested` およびカスタムタイトルバーの `×` ボタンからの共通閉鎖ハンドラ。
+///
+/// OS のウィンドウ閉鎖をそのまま通過させるべき場合は `true`、
+/// アプリ側で処理済み（`api.prevent_close()` が必要）の場合は `false` を返す。
+pub fn handle_main_window_close_request(app: &AppHandle) -> bool {
+    let state = app.state::<AppRuntimeState>();
+    let allowed_origin = app
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .and_then(|w| w.url().ok())
+        .is_some_and(|u| is_allowed_webview_url(&u));
+
+    let decision = decide_close_request(
+        state.close_behavior(),
+        state.is_explicit_exit(),
+        state.is_shutting_down(),
+        state.residency.phase() == MainWindowPhase::Releasing,
+        state.bench.is_enabled(),
+        state.is_close_dialog_ready(),
+        allowed_origin,
+    );
+
+    match decision {
+        CloseRequestDecision::AllowClose => true,
+        CloseRequestDecision::IgnoreWhileShuttingDown => false,
+        CloseRequestDecision::HideToTray => {
+            hide_main_window_to_tray(app);
+            false
+        }
+        CloseRequestDecision::QuitApp => {
+            execute_close_action(app, CloseAction::QuitApp);
+            false
+        }
+        CloseRequestDecision::QuitAll => {
+            execute_close_action(app, CloseAction::QuitAll);
+            false
+        }
+        CloseRequestDecision::PromptWebview => {
+            if !emit_close_requested(app) {
+                hide_main_window_to_tray(app);
+            }
+            false
+        }
     }
 }
 
@@ -166,17 +438,22 @@ pub fn show_or_create_main_window(
         ShowAction::CreateNew => {}
     }
 
+    state.set_close_dialog_ready(false);
     let cached_bootstrap = state.cached_bootstrap_if_disk_matches();
     let init_script = build_initialization_script(cached_bootstrap.as_ref());
 
-    let builder =
+    let mut builder = apply_platform_window_chrome(
         WebviewWindowBuilder::new(app, MAIN_WINDOW_LABEL, WebviewUrl::App("index.html".into()))
             .title(&brand.app_name)
             .inner_size(1280.0, 820.0)
             .min_inner_size(800.0, 560.0)
             .visible(visible)
             .on_navigation(is_allowed_webview_url)
-            .initialization_script(&init_script);
+            .initialization_script(&init_script),
+    );
+    if let Some(webview_data_dir) = isolated_webview_data_dir(state.data_dir(), brand) {
+        builder = builder.data_directory(webview_data_dir);
+    }
 
     let window = match builder.build() {
         Ok(win) => win,
@@ -186,27 +463,33 @@ pub fn show_or_create_main_window(
         }
     };
     let (_reopen_seq, promote_visible) = state.residency.complete_create();
+    state.set_maximized_state(window.is_maximized().unwrap_or(false));
 
     let app_for_event = app.clone();
     let brand_for_event = brand.clone();
     window.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
-            let st = app_for_event.state::<AppRuntimeState>();
-            if st.is_explicit_exit() || st.residency.phase() == MainWindowPhase::Releasing {
-                return;
-            }
-            if st.residency.idle_release_secs() == 0 {
-                let _ = st.residency.begin_explicit_release();
-            } else {
+            if !handle_main_window_close_request(&app_for_event) {
                 api.prevent_close();
-                hide_main_window_to_tray(&app_for_event);
+            }
+        }
+        WindowEvent::Resized(_) => {
+            if let Some(win) = app_for_event.get_webview_window(MAIN_WINDOW_LABEL)
+                && let Ok(maximized) = win.is_maximized()
+            {
+                let st = app_for_event.state::<AppRuntimeState>();
+                if st.update_maximized_state(maximized) {
+                    emit_maximize_changed(&app_for_event, maximized);
+                }
             }
         }
         WindowEvent::Destroyed => {
             let st = app_for_event.state::<AppRuntimeState>();
+            st.set_close_dialog_ready(false);
             let pending = st.residency.complete_release();
             if let Some(reopen_visible) = pending
                 && !st.is_explicit_exit()
+                && !st.is_shutting_down()
             {
                 let app_reopen = app_for_event.clone();
                 let brand_reopen = brand_for_event.clone();
@@ -250,7 +533,7 @@ pub fn hide_main_window_to_tray(app: &AppHandle) -> bool {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_secs(idle_secs)).await;
             let st = app_handle.state::<AppRuntimeState>();
-            if st.is_explicit_exit() {
+            if st.is_explicit_exit() || st.is_shutting_down() {
                 return;
             }
             if let Some(release_gen) = st.residency.try_begin_idle_release(expected_gen) {
@@ -299,6 +582,7 @@ fn destroy_main_window_on_main_thread(
             let pending = state.residency.complete_release();
             if let Some(reopen_visible) = pending
                 && !state.is_explicit_exit()
+                && !state.is_shutting_down()
                 && let Err(err) =
                     show_or_create_main_window(&app_destroy, &brand_destroy, reopen_visible)
             {
