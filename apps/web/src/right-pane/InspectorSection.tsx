@@ -1,0 +1,96 @@
+import { useCallback, useState, type MouseEvent, type ReactNode } from "react";
+import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
+import { Icon } from "../components/icons";
+import { isSectionCollapsed, setSectionCollapsed, useRightPanePrefs, type RightPaneSection } from "./rightPanePrefs";
+
+/** 件数ピル・操作ボタン付きの折りたたみセクション。開閉状態は `rightPanePrefs` に永続化する。 */
+export function InspectorSection({
+  section,
+  title,
+  count,
+  action,
+  children,
+}: {
+  section: RightPaneSection;
+  title: string;
+  count?: number;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  const prefs = useRightPanePrefs();
+  const collapsed = isSectionCollapsed(prefs, section);
+  const bodyId = `nx-ri-section-${section}`;
+  return (
+    <section className="nx-ri-section" data-section={section} data-collapsed={collapsed ? "true" : "false"}>
+      <header className="nx-ri-section-header">
+        <button
+          type="button"
+          className="nx-ri-section-toggle"
+          aria-expanded={!collapsed}
+          aria-controls={bodyId}
+          onClick={() => setSectionCollapsed(section, !collapsed)}
+        >
+          <Icon name={collapsed ? "chevronRight" : "chevronDown"} />
+          <span className="nx-ri-section-title">{title}</span>
+          {count !== undefined && <span className="nx-ri-pill">{count}</span>}
+        </button>
+        {action}
+      </header>
+      {!collapsed && (
+        <div id={bodyId} className="nx-ri-section-body">
+          {children}
+        </div>
+      )}
+    </section>
+  );
+}
+
+interface MenuState {
+  x: number;
+  y: number;
+  items: ContextMenuItem[];
+  returnFocusTo: HTMLElement | null;
+}
+
+/** 行の右クリックと `⋯` ボタンの双方から同じ `ContextMenu` を開くための状態。 */
+export function useRowMenu() {
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const close = useCallback(() => setMenu(null), []);
+  const openAt = (event: MouseEvent<HTMLElement>, items: ContextMenuItem[]) => {
+    event.preventDefault();
+    const target = event.currentTarget;
+    if (event.type === "contextmenu") {
+      setMenu({ x: event.clientX, y: event.clientY, items, returnFocusTo: target });
+      return;
+    }
+    const rect = target.getBoundingClientRect();
+    setMenu({ x: rect.left, y: rect.bottom, items, returnFocusTo: target });
+  };
+  const element = (
+    <ContextMenu
+      open={menu !== null}
+      x={menu?.x ?? 0}
+      y={menu?.y ?? 0}
+      items={menu?.items ?? []}
+      onClose={close}
+      returnFocusTo={menu?.returnFocusTo}
+    />
+  );
+  return { openAt, element };
+}
+
+export function RowMenuButton({ label, onOpen }: { label: string; onOpen: (event: MouseEvent<HTMLElement>) => void }) {
+  return (
+    <button type="button" className="nx-ri-icon-button nx-ri-reveal" aria-label={label} title={label} onClick={onOpen}>
+      <Icon name="moreHorizontal" />
+    </button>
+  );
+}
+
+export function InspectorError({ error }: { error: string | null }) {
+  return error ? (
+    <p className="nx-ri-error" role="alert">
+      {error}
+    </p>
+  ) : null;
+}
