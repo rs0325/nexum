@@ -103,6 +103,20 @@ impl fmt::Display for WorktreeError {
 
 impl std::error::Error for WorktreeError {}
 
+/// 指定パスの Git リポジトリ / リンクド worktree 構造の解決結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitTopology {
+    /// ワークスペース登録先となるメインリポジトリのルート（非 Git 時は対象ディレクトリ自身）。
+    pub main_repo_root: PathBuf,
+    /// リンクド外部 worktree 内のパスであった場合の worktree トップレベルパス。
+    /// メインリポジトリ本体や非 Git ディレクトリの場合は `None`。
+    pub worktree_path: Option<PathBuf>,
+    /// 指定パスが Git リポジトリの作業ツリー内かどうか。
+    pub is_git_repo: bool,
+    /// 現在のブランチ名（detached HEAD・未コミット初期状態・非 Git 時は `None`）。
+    pub current_branch: Option<String>,
+}
+
 /// システム `git` CLI を非同期ラップする worktree マネージャ。
 #[derive(Debug, Clone)]
 pub struct GitWorktreeManager {
@@ -147,6 +161,210 @@ impl GitWorktreeManager {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(stdout.trim() == "true")
+    }
+
+    /// 指定パス（ファイル・サブディレクトリ・外部リンクド worktree・非 Git・未存在）の
+    /// Git トポロジーを解決する。
+    ///
+    /// - リンクド外部 worktree（T3 Code などが作成する外部 worktree を含む）の場合は、
+    ///   メインリポジトリを `main_repo_root`、当該 worktree トップレベルを `worktree_path = Some(...)`
+    ///   として分離解決する。
+    /// - Bare リポジトリ＋リンクド worktree の場合は bare `.git` を登録対象にせず、
+    ///   当該 worktree トップレベルを `main_repo_root` とする。
+    /// - 非 Git ディレクトリや未存在パスの場合はエラーにせず `is_git_repo = false` を返す。
+    pub async fn resolve_git_topology(&self, path: &Path) -> Result<GitTopology, WorktreeError> {
+        if path.as_os_str().is_empty() {
+            return Ok(GitTopology {
+                main_repo_root: PathBuf::new(),
+                worktree_path: None,
+                is_git_repo: false,
+                current_branch: None,
+            });
+        }
+
+        let target_dir = match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => path.to_path_buf(),
+            },
+            Ok(meta) if meta.is_dir() => path.to_path_buf(),
+            _ => {
+                return Ok(GitTopology {
+                    main_repo_root: strip_windows_verbatim_prefix(path.to_path_buf()),
+                    worktree_path: None,
+                    is_git_repo: false,
+                    current_branch: None,
+                });
+            }
+        };
+
+        let canonical_dir = normalize_existing_path(&target_dir)
+            .unwrap_or_else(|_| strip_windows_verbatim_prefix(target_dir));
+
+        if !self.is_git_repository(&canonical_dir).await? {
+            return Ok(GitTopology {
+                main_repo_root: canonical_dir,
+                worktree_path: None,
+                is_git_repo: false,
+                current_branch: None,
+            });
+        }
+
+        let toplevel = self
+            .resolve_toplevel(&canonical_dir)
+            .await
+            .unwrap_or_else(|| canonical_dir.clone());
+        let mut current_branch = self.resolve_current_branch(&canonical_dir).await;
+
+        if let Ok(worktrees) = self.list_worktrees(&canonical_dir).await
+            && !worktrees.is_empty()
+        {
+            if current_branch.is_none()
+                && let Some(matched) = worktrees
+                    .iter()
+                    .find(|wt| paths_equivalent(Path::new(&wt.path), &toplevel))
+            {
+                current_branch = matched.branch.clone();
+            }
+
+            if let Some(main_wt) = worktrees.iter().find(|wt| wt.is_main) {
+                let main_path = Path::new(&main_wt.path);
+                if !main_wt.is_bare && main_path.is_dir() {
+                    let main_root = normalize_existing_path(main_path)
+                        .unwrap_or_else(|_| strip_windows_verbatim_prefix(main_path.to_path_buf()));
+                    let worktree_path = if paths_equivalent(&main_root, &toplevel) {
+                        None
+                    } else {
+                        Some(toplevel)
+                    };
+                    return Ok(GitTopology {
+                        main_repo_root: main_root,
+                        worktree_path,
+                        is_git_repo: true,
+                        current_branch,
+                    });
+                }
+                // Bare リポジトリ＋リンクド worktree 構成: bare `.git` ではなく作業ツリーをルートにする
+                return Ok(GitTopology {
+                    main_repo_root: toplevel,
+                    worktree_path: None,
+                    is_git_repo: true,
+                    current_branch,
+                });
+            }
+        }
+
+        // フォールバック: `git rev-parse --git-common-dir` の親ディレクトリからメインリポを推定
+        if let Some(common_dir) = self.resolve_git_common_dir(&canonical_dir).await
+            && common_dir.file_name().and_then(OsStr::to_str) == Some(".git")
+            && let Some(parent) = common_dir.parent()
+            && parent.is_dir()
+        {
+            let main_root = normalize_existing_path(parent)
+                .unwrap_or_else(|_| strip_windows_verbatim_prefix(parent.to_path_buf()));
+            let worktree_path = if paths_equivalent(&main_root, &toplevel) {
+                None
+            } else {
+                Some(toplevel)
+            };
+            return Ok(GitTopology {
+                main_repo_root: main_root,
+                worktree_path,
+                is_git_repo: true,
+                current_branch,
+            });
+        }
+
+        Ok(GitTopology {
+            main_repo_root: toplevel,
+            worktree_path: None,
+            is_git_repo: true,
+            current_branch,
+        })
+    }
+
+    async fn resolve_toplevel(&self, dir: &Path) -> Option<PathBuf> {
+        let output = self
+            .run_git(
+                dir,
+                &[OsStr::new("rev-parse"), OsStr::new("--show-toplevel")],
+            )
+            .await
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if raw.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(&raw);
+        Some(normalize_existing_path(&p).unwrap_or_else(|_| strip_windows_verbatim_prefix(p)))
+    }
+
+    async fn resolve_git_common_dir(&self, dir: &Path) -> Option<PathBuf> {
+        let output = self
+            .run_git(
+                dir,
+                &[OsStr::new("rev-parse"), OsStr::new("--git-common-dir")],
+            )
+            .await
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if raw.is_empty() {
+            return None;
+        }
+        let candidate = PathBuf::from(&raw);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            dir.join(candidate)
+        };
+        Some(
+            normalize_existing_path(&resolved)
+                .unwrap_or_else(|_| strip_windows_verbatim_prefix(resolved)),
+        )
+    }
+
+    async fn resolve_current_branch(&self, dir: &Path) -> Option<String> {
+        if let Ok(output) = self
+            .run_git(
+                dir,
+                &[
+                    OsStr::new("rev-parse"),
+                    OsStr::new("--abbrev-ref"),
+                    OsStr::new("HEAD"),
+                ],
+            )
+            .await
+            && output.status.success()
+        {
+            let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !branch.is_empty() && branch != "HEAD" {
+                return Some(branch);
+            }
+        }
+        if let Ok(output) = self
+            .run_git(
+                dir,
+                &[
+                    OsStr::new("symbolic-ref"),
+                    OsStr::new("--short"),
+                    OsStr::new("HEAD"),
+                ],
+            )
+            .await
+            && output.status.success()
+        {
+            let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !branch.is_empty() {
+                return Some(branch);
+            }
+        }
+        None
     }
 
     /// リポジトリに紐づく全 worktree 一覧を取得する。
@@ -1248,5 +1466,143 @@ invalid_line_without_tabs\n";
         let (empty, trunc_zero) = truncate_utf8_bytes(b"abc", 0);
         assert!(empty.is_empty());
         assert!(trunc_zero);
+    }
+
+    fn init_test_git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "dev-fixture@example.invalid"]);
+        run(&["config", "user.name", "Dev Fixture"]);
+        fs::write(dir.join("README.md"), "hello\n").expect("write readme");
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "initial commit"]);
+    }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let unique = nexum_core::id::new_id(prefix);
+            let path = std::env::temp_dir().join(format!("nexum-drivers-{unique}"));
+            fs::create_dir_all(&path).expect("create test temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_git_topologyがメインリポと外部リンクworktreeと非gitと未存在を正確に解決する() {
+        let tmp = TestTempDir::new("topo");
+        let main_repo = tmp.path().join("main-repo");
+        let sub_dir = main_repo.join("src").join("nested");
+        let sample_file = sub_dir.join("lib.rs");
+        fs::create_dir_all(&sub_dir).expect("create sub_dir");
+        fs::write(&sample_file, "pub fn ok() {}\n").expect("write sample file");
+        init_test_git_repo(&main_repo);
+
+        // 外部リンクド worktree を別ディレクトリへ作成（T3 Code 外部 worktree 相当）
+        let external_wt = tmp.path().join("external-worktrees").join("wt-feature");
+        fs::create_dir_all(external_wt.parent().unwrap()).expect("create external wt parent");
+        let wt_status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&main_repo)
+            .args(["worktree", "add", "-b", "feature/handover", "--"])
+            .arg(&external_wt)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .status()
+            .expect("git worktree add");
+        assert!(wt_status.success(), "git worktree add failed");
+
+        let wt_sub_dir = external_wt.join("src");
+        fs::create_dir_all(&wt_sub_dir).expect("create wt sub_dir");
+
+        // 非 Git ディレクトリ
+        let non_git = tmp.path().join("plain-folder");
+        fs::create_dir_all(&non_git).expect("create non_git");
+
+        let mgr = GitWorktreeManager::new();
+        let canonical_main = normalize_existing_path(&main_repo).expect("canonical main");
+        let canonical_wt = normalize_existing_path(&external_wt).expect("canonical wt");
+        let canonical_non_git = normalize_existing_path(&non_git).expect("canonical non_git");
+
+        // 1. メインリポジトリ本体・サブディレクトリ・ファイル
+        for probe in [
+            main_repo.as_path(),
+            sub_dir.as_path(),
+            sample_file.as_path(),
+        ] {
+            let topo = mgr.resolve_git_topology(probe).await.expect("resolve main");
+            assert!(topo.is_git_repo);
+            assert!(
+                paths_equivalent(&topo.main_repo_root, &canonical_main),
+                "expected {:?}, got {:?}",
+                canonical_main,
+                topo.main_repo_root
+            );
+            assert_eq!(topo.worktree_path, None);
+            assert_eq!(topo.current_branch.as_deref(), Some("main"));
+        }
+
+        // 2. 外部リンクド worktree とそのサブディレクトリ
+        for probe in [external_wt.as_path(), wt_sub_dir.as_path()] {
+            let topo = mgr
+                .resolve_git_topology(probe)
+                .await
+                .expect("resolve linked wt");
+            assert!(topo.is_git_repo);
+            assert!(
+                paths_equivalent(&topo.main_repo_root, &canonical_main),
+                "linked wt main_repo_root mismatch: {:?}",
+                topo.main_repo_root
+            );
+            let resolved_wt = topo.worktree_path.as_ref().expect("worktree_path Some");
+            assert!(
+                paths_equivalent(resolved_wt, &canonical_wt),
+                "linked wt worktree_path mismatch: {:?}",
+                resolved_wt
+            );
+            assert_eq!(topo.current_branch.as_deref(), Some("feature/handover"));
+        }
+
+        // 3. 非 Git ディレクトリ
+        let non_git_topo = mgr
+            .resolve_git_topology(&non_git)
+            .await
+            .expect("resolve non_git");
+        assert!(!non_git_topo.is_git_repo);
+        assert!(paths_equivalent(
+            &non_git_topo.main_repo_root,
+            &canonical_non_git
+        ));
+        assert_eq!(non_git_topo.worktree_path, None);
+        assert_eq!(non_git_topo.current_branch, None);
+
+        // 4. 未存在パス（エラーにせず安全に非 Git 扱い）
+        let missing = tmp.path().join("does-not-exist-dir");
+        let missing_topo = mgr
+            .resolve_git_topology(&missing)
+            .await
+            .expect("resolve missing");
+        assert!(!missing_topo.is_git_repo);
+        assert_eq!(missing_topo.worktree_path, None);
+        assert_eq!(missing_topo.current_branch, None);
     }
 }
