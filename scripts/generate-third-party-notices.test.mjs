@@ -8,6 +8,7 @@ import {
   auditGeneratedHtml,
   collectPackageTexts,
   evaluateSpdxExpression,
+  inferNpmLicenseFromBundledFile,
   loadSpdxFallbackText,
   parseDenyToml,
   renderNoticesHtml,
@@ -273,5 +274,101 @@ describe("auditGeneratedHtml", () => {
     assert.doesNotThrow(() =>
       auditGeneratedHtml("<!DOCTYPE html><html><body><p>Clean notices</p></body></html>"),
     );
+  });
+});
+
+describe("v1.5 Web ライセンス拡張（Unlicense & 同梱標準 MIT LICENSE フォールバック）", () => {
+  it("Unlicense を許可ライセンスとして受理する", () => {
+    const res = validateWebPackage("robust-predicates", "3.0.3", "Unlicense", {});
+    assert.equal(res.allowed, true);
+    assert.deepEqual(res.chosenIds, ["Unlicense"]);
+  });
+
+  it("package.json に license がなくても標準 MIT LICENSE 本文が同梱されていれば MIT を推定し、非標準本文は拒否する", () => {
+    const canonicalMit = [
+      "The MIT License (MIT)",
+      "",
+      "Copyright (c) 2025 Example Author",
+      "",
+      "Permission is hereby granted, free of charge, to any person obtaining a copy",
+      'of this software and associated documentation files (the "Software"), to deal',
+      "in the Software without restriction, including without limitation the rights",
+      "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+      "copies of the Software, and to permit persons to whom the Software is",
+      "furnished to do so, subject to the following conditions:",
+      "",
+      "The above copyright notice and this permission notice shall be included in all",
+      "copies or substantial portions of the Software.",
+      "",
+      'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+      "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
+      "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
+      "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
+      "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
+      "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
+      "SOFTWARE.",
+    ].join("\n");
+
+    const withTmpDir = (fn) => {
+      const tmpDir = mkdtempSync(path.join(os.tmpdir(), "nexum-mit-infer-"));
+      try {
+        fn(tmpDir);
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    };
+
+    // 正例: SPDX 標準 MIT 全文
+    withTmpDir((tmpDir) => {
+      writeFileSync(path.join(tmpDir, "LICENSE"), canonicalMit, "utf8");
+      assert.equal(inferNpmLicenseFromBundledFile(tmpDir), "MIT");
+    });
+
+    // 負例 0: 非標準本文
+    withTmpDir((tmpDir) => {
+      writeFileSync(path.join(tmpDir, "LICENSE"), "Proprietary License - All rights reserved.\n", "utf8");
+      assert.equal(inferNpmLicenseFromBundledFile(tmpDir), "");
+    });
+
+    // 負例 1: GPLv3 本文＋末尾 MIT 併記
+    withTmpDir((tmpDir) => {
+      const gplPlusMit = [
+        "GNU GENERAL PUBLIC LICENSE",
+        "Version 3, 29 June 2007",
+        "This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License.",
+        "",
+        canonicalMit,
+      ].join("\n");
+      writeFileSync(path.join(tmpDir, "LICENSE"), gplPlusMit, "utf8");
+      assert.equal(inferNpmLicenseFromBundledFile(tmpDir), "");
+    });
+
+    // 負例 2: JSON License（第 2・第 3 段落の間に "The Software shall be used for Good, not Evil." を挿入）
+    withTmpDir((tmpDir) => {
+      const jsonLicense = canonicalMit.replace(
+        "copies or substantial portions of the Software.\n",
+        "copies or substantial portions of the Software.\n\nThe Software shall be used for Good, not Evil.\n",
+      );
+      writeFileSync(path.join(tmpDir, "LICENSE"), jsonLicense, "utf8");
+      assert.equal(inferNpmLicenseFromBundledFile(tmpDir), "");
+    });
+
+    // 負例 3: 独自制限追記
+    withTmpDir((tmpDir) => {
+      const customRestriction = `${canonicalMit}\n\nAdditional clause: except commercial use is prohibited.\n`;
+      writeFileSync(path.join(tmpDir, "LICENSE"), customRestriction, "utf8");
+      assert.equal(inferNpmLicenseFromBundledFile(tmpDir), "");
+    });
+
+    // 負例 4: 複数 LICENSE ファイル共存で片方が非 MIT
+    withTmpDir((tmpDir) => {
+      writeFileSync(path.join(tmpDir, "LICENSE"), canonicalMit, "utf8");
+      writeFileSync(
+        path.join(tmpDir, "LICENSE-GPL"),
+        "GNU GENERAL PUBLIC LICENSE Version 3\n",
+        "utf8",
+      );
+      assert.equal(inferNpmLicenseFromBundledFile(tmpDir), "");
+    });
   });
 });

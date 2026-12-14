@@ -509,7 +509,9 @@ impl GlossaryExplainer {
             if should_upsert {
                 let upsert_params = GlossaryUpsertParams {
                     scope: GlossaryScope::Workspace,
+                    project_id: None,
                     workspace_id: Some(workspace_id.to_owned()),
+                    session_id: None,
                     term: term.to_owned(),
                     aliases: existing
                         .as_ref()
@@ -1005,6 +1007,12 @@ fn validate_upsert_params(params: GlossaryUpsertParams) -> Result<GlossaryUpsert
             }
             Some(ws_id.to_owned())
         }
+        GlossaryScope::Project | GlossaryScope::Session => {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "project/session glossary scope is not yet implemented",
+            ));
+        }
     };
 
     let term = validate_term(&params.term)?;
@@ -1052,7 +1060,9 @@ fn validate_upsert_params(params: GlossaryUpsertParams) -> Result<GlossaryUpsert
 
     Ok(GlossaryUpsertParams {
         scope: params.scope,
+        project_id: params.project_id.clone(),
         workspace_id,
+        session_id: params.session_id.clone(),
         term,
         aliases,
         expansion,

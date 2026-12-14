@@ -81,6 +81,8 @@ const workspace = (id: string, layout?: string): WorkspaceRecord => ({
   name: id,
   root_path: `/work/${id}`,
   is_git_repo: false,
+  sort_order: 0,
+  is_collapsed: false,
   created_at_ms: 1,
   updated_at_ms: 1,
   ...(layout ? { dock_layout_json: layout } : {}),

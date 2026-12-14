@@ -38,6 +38,8 @@ fn sample_workspace(id: &str, root_path: &str, ts: u64) -> WorkspaceRecord {
         root_path: root_path.to_owned(),
         is_git_repo: true,
         dock_layout_json: None,
+        sort_order: 0,
+        is_collapsed: false,
         created_at_ms: ts,
         updated_at_ms: ts,
     }
@@ -61,6 +63,13 @@ fn sample_session(
         target,
         worktree_path: None,
         model_override: None,
+        reasoning_effort: None,
+        project_id: None,
+        sort_order: 0,
+        project_sort_order: 0,
+        completed_at_ms: None,
+        last_turn_started_at_ms: None,
+        last_output_at_ms: None,
         harness_name: None,
         harness_role: None,
         workflow_run_id: None,
@@ -917,4 +926,171 @@ async fn create_session引数整合とlast_errorクリアとu64境界および�
     assert!(storage.get_session("ses_c").await.expect("get c").is_none());
 
     storage.close().await;
+}
+
+#[tokio::test]
+async fn migration_0009はv1_4既存データを無損失移行しfk整合性とintegrity_checkを通過する() {
+    let temp = TempDbDir::new("mig-0009");
+    let db_path = temp.db_path();
+    fs::create_dir_all(db_path.parent().expect("parent")).expect("create parent dir");
+
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .expect("connect raw sqlite");
+
+    // 0001〜0008 を順に適用して v1.4 状態のスキーマを構築
+    let pre_migrations = [
+        include_str!("../migrations/0001_init.sql"),
+        include_str!("../migrations/0002_attention_and_canvas.sql"),
+        include_str!("../migrations/0003_harness_and_workflows.sql"),
+        include_str!("../migrations/0004_leases_and_remotes.sql"),
+        include_str!("../migrations/0005_remote_pwa_and_imports.sql"),
+        include_str!("../migrations/0006_worker_detach_recovery.sql"),
+        include_str!("../migrations/0007_glossary_assistant.sql"),
+        include_str!("../migrations/0008_direct_session_handover.sql"),
+    ];
+    for sql in pre_migrations {
+        sqlx::raw_sql(sql)
+            .execute(&pool)
+            .await
+            .expect("apply pre-0009 migration");
+    }
+
+    // 実データ投入: workspace / session / global & ws glossary_entries / usage_reported event
+    sqlx::query(
+        "INSERT INTO workspaces (workspace_id, name, root_path, is_git_repo, created_at_ms, updated_at_ms) \
+         VALUES ('ws_v14', 'Legacy WS', '/repos/legacy', 1, 1000, 1500)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert legacy workspace");
+
+    sqlx::query(
+        "INSERT INTO sessions (session_id, workspace_id, driver_id, title, status, target_json, created_at_ms, updated_at_ms) \
+         VALUES ('ses_v14', 'ws_v14', 'mock', 'Legacy Session', 'idle', '{\"kind\":\"local\",\"working_dir\":\"/repos/legacy\"}', 2000, 2500)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert legacy session");
+
+    sqlx::query(
+        "INSERT INTO glossary_entries \
+         (entry_id, workspace_id, scope_key, term, term_key, summary, source, created_at_ms, updated_at_ms) \
+         VALUES \
+         ('gls_g1', NULL, 'global', 'API', 'API', 'Application Programming Interface', 'manual', 3000, 3000), \
+         ('gls_w1', 'ws_v14', 'ws:ws_v14', 'C1', 'C1', '分岐網羅基準', 'agent_cache', 3100, 3100)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert legacy glossary entries");
+
+    sqlx::query(
+        "INSERT INTO session_events (seq_id, session_id, turn_id, event_kind, event_json, created_at_ms) \
+         VALUES (10, 'ses_v14', 'turn_1', 'usage_reported', '{\"kind\":\"usage_reported\",\"input_tokens\":120,\"output_tokens\":45}', 4000)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert legacy usage_reported event");
+
+    // PRAGMA foreign_keys = ON 下で 0009 を適用
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&pool)
+        .await
+        .expect("enable foreign_keys");
+    sqlx::raw_sql(include_str!(
+        "../migrations/0009_v1_5_projects_sidebar_glossary_and_usage.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("apply 0009 migration");
+
+    // PRAGMA foreign_key_check == 0 件 & PRAGMA integrity_check == "ok"
+    let fk_violations: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .expect("foreign_key_check");
+    assert!(
+        fk_violations.is_empty(),
+        "unexpected FK violations after 0009: {fk_violations:?}"
+    );
+
+    let integrity: (String,) = sqlx::query_as("PRAGMA integrity_check")
+        .fetch_one(&pool)
+        .await
+        .expect("integrity_check");
+    assert_eq!(integrity.0, "ok");
+
+    // 無損失移行検証: workspace
+    let ws_row: (String, i64, i64) = sqlx::query_as(
+        "SELECT name, sort_order, is_collapsed FROM workspaces WHERE workspace_id = 'ws_v14'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("select migrated workspace");
+    assert_eq!(ws_row, ("Legacy WS".to_owned(), 0, 0));
+
+    // 無損失移行検証: session
+    let ses_row: (String, Option<String>, i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT title, project_id, sort_order, project_sort_order, completed_at_ms \
+         FROM sessions WHERE session_id = 'ses_v14'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("select migrated session");
+    assert_eq!(ses_row, ("Legacy Session".to_owned(), None, 0, 0, None));
+
+    // 無損失移行検証: glossary_entries（global + ws:ws_v14 の 2 件すべて保持）
+    type MigratedGlossaryRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    );
+    let glossary_rows: Vec<MigratedGlossaryRow> = sqlx::query_as(
+        "SELECT entry_id, project_id, workspace_id, session_id, scope_key, term \
+         FROM glossary_entries ORDER BY entry_id ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("select migrated glossary_entries");
+    assert_eq!(
+        glossary_rows,
+        vec![
+            (
+                "gls_g1".to_owned(),
+                None,
+                None,
+                None,
+                "global".to_owned(),
+                "API".to_owned(),
+            ),
+            (
+                "gls_w1".to_owned(),
+                None,
+                Some("ws_v14".to_owned()),
+                None,
+                "ws:ws_v14".to_owned(),
+                "C1".to_owned(),
+            ),
+        ]
+    );
+
+    // 無損失移行検証: session_events (usage_reported)
+    let event_count: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM session_events WHERE session_id = 'ses_v14' AND event_kind = 'usage_reported'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count usage_reported events");
+    assert_eq!(event_count.0, 1);
+
+    pool.close().await;
 }

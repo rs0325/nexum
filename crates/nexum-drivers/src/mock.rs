@@ -322,6 +322,9 @@ impl LiveSession for MockLiveSession {
                                 turn_id: Some(turn_id.clone()),
                                 input_tokens: prompt.len() as u64,
                                 output_tokens: 16,
+                                cached_input_tokens: None,
+                                cache_creation_input_tokens: None,
+                                cost_microdollars: None,
                             })
                             .await;
                     }
@@ -411,6 +414,9 @@ impl LiveSession for MockLiveSession {
                         turn_id: Some(turn_id.clone()),
                         input_tokens: prompt.len() as u64,
                         output_tokens: (total_chunks as u64) * 16,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                        cost_microdollars: None,
                     })
                     .await;
                 finishing_for_task.store(true, Ordering::SeqCst);

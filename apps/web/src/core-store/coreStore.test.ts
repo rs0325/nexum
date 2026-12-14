@@ -29,6 +29,8 @@ const workspace: WorkspaceRecord = {
   name: "repo",
   root_path: "/work/repo",
   is_git_repo: true,
+  sort_order: 0,
+  is_collapsed: false,
   created_at_ms: 1,
   updated_at_ms: 1,
 };
@@ -40,6 +42,8 @@ const session: SessionSummary = {
   title: "Session 1",
   status: "idle",
   target: { kind: "local", working_dir: "/work/repo" },
+  sort_order: 0,
+  project_sort_order: 0,
   created_at_ms: 1,
   updated_at_ms: 1,
 };

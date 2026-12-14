@@ -574,6 +574,8 @@ compactor = { provider_id = "openai", model_id = "gpt-4.1-mini" }
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             harness_name: Some("compact_test".to_owned()),
             harness_role: None,
             workflow_run_id: None,
@@ -662,6 +664,8 @@ compactor = { provider_id = "openai", model_id = "gpt-4.1-mini" }
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "Please read big.txt and summarize.".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -715,6 +719,8 @@ compactor = { provider_id = "openai", model_id = "gpt-4.1-mini" }
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "Now continue with a second turn to trigger automatic structured_summary compaction over the previous turn.".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -920,6 +926,8 @@ primary = { provider_id = "openai", model_id = "gpt-4.1" }
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             harness_name: Some("approval_budget".to_owned()),
             harness_role: None,
             workflow_run_id: None,
@@ -936,6 +944,8 @@ primary = { provider_id = "openai", model_id = "gpt-4.1" }
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "Read note.txt".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -985,6 +995,8 @@ primary = { provider_id = "openai", model_id = "gpt-4.1" }
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "Trigger budget deny".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1158,6 +1170,8 @@ primary = {{ provider_id = "openai", model_id = "gpt-4.1" }}
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             harness_name: Some("hooks_test".to_owned()),
             harness_role: None,
             workflow_run_id: None,
@@ -1173,6 +1187,8 @@ primary = {{ provider_id = "openai", model_id = "gpt-4.1" }}
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "Read hello.txt and produce verified output.".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1748,6 +1764,8 @@ async fn シナリオ5_秘密情報ゼロ漏洩バイナリスキャンと認証
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             harness_name: Some("default".to_owned()),
             harness_role: None,
             workflow_run_id: None,
@@ -1810,6 +1828,8 @@ depends_on = []
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             harness_name: Some("default".to_owned()),
             harness_role: None,
             workflow_run_id: None,
@@ -1826,6 +1846,8 @@ depends_on = []
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "Trigger echoed auth error".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1840,6 +1862,8 @@ depends_on = []
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "Complete normally".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1852,6 +1876,8 @@ depends_on = []
         "session.list",
         Some(SessionListParams {
             workspace_id: Some(ws.workspace_id.clone()),
+            project_id: None,
+            include_completed: None,
         }),
     )
     .await;
@@ -1985,6 +2011,8 @@ async fn 回帰_apiキー未登録時のsession_send_turnがsecret_not_configure
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             harness_name: Some("default".to_owned()),
             harness_role: None,
             workflow_run_id: None,
@@ -2001,6 +2029,8 @@ async fn 回帰_apiキー未登録時のsession_send_turnがsecret_not_configure
         Some(SessionSendTurnParams {
             session_id: session.session_id,
             prompt: "This must fail before contacting LLM".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;

@@ -411,6 +411,7 @@ async fn claudeドライバーがストリーミングとresume継続と初回fo
             turn_id: Some(turn_id),
             input_tokens: 120,
             output_tokens: 45,
+            ..
         } if turn_id == "c-turn-1"
     )));
     assert_eq!(

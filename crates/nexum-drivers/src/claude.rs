@@ -959,6 +959,9 @@ async fn process_stream_json_line(
                         turn_id: Some(turn_id.to_owned()),
                         input_tokens,
                         output_tokens,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                        cost_microdollars: None,
                     })
                     .await;
             }

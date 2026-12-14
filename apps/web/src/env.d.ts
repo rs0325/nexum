@@ -47,6 +47,36 @@ declare global {
     onStateChange(cb: (snapshot: UpdaterStateSnapshot) => void): () => void;
   }
 
+  /** デスクトップウィンドウ `×` 閉鎖時の動作設定。 */
+  type DesktopCloseBehavior = "ask" | "tray" | "quit_app" | "quit_all";
+
+  /** デスクトップウィンドウ `×` 閉鎖時の即時実行アクション。 */
+  type DesktopCloseAction = "tray" | "quit_app" | "quit_all";
+
+  /** デスクトップウィンドウ閉鎖設定のスナップショット。 */
+  interface DesktopCloseBehaviorSnapshot {
+    behavior: DesktopCloseBehavior;
+  }
+
+  /** デスクトップシェルが注入するウィンドウ閉鎖制御ブリッジ。 */
+  interface NexumCloseBridge {
+    getBehavior(): Promise<DesktopCloseBehaviorSnapshot>;
+    setBehavior(behavior: DesktopCloseBehavior): Promise<DesktopCloseBehaviorSnapshot>;
+    executeAction(opts: { action: DesktopCloseAction; remember?: boolean }): Promise<void>;
+    onCloseRequested(cb: () => void): () => void;
+  }
+
+  /** デスクトップシェルが注入するカスタム統合タイトルバー制御ブリッジ。 */
+  interface NexumWindowBridge {
+    minimize(): Promise<void>;
+    toggleMaximize(): Promise<void>;
+    isMaximized(): Promise<boolean>;
+    startDragging(): Promise<void>;
+    requestClose(): Promise<void>;
+    platform: "windows" | "macos" | "linux";
+    onMaximizeChanged(cb: (maximized: boolean) => void): () => void;
+  }
+
   /** Tauri v2 WebView ランタイムが注入する IPC ブリッジ。`this` を参照し得るためメソッドとして呼ぶ。 */
   interface TauriInternals {
     invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
@@ -67,5 +97,9 @@ declare global {
     __NEXUM_REPORT_WARM_READY__?: (detail: { reopenSeq: number; warmReadyEpochMs: number }) => void;
     /** デスクトップシェルだけが注入するアップデータブリッジ（ブラウザ・PWA では未定義）。 */
     __NEXUM_UPDATER__?: NexumUpdaterBridge;
+    /** デスクトップシェルだけが注入するウィンドウ閉鎖制御ブリッジ（ブラウザ・PWA では未定義）。 */
+    __NEXUM_CLOSE__?: NexumCloseBridge;
+    /** デスクトップシェルだけが注入するカスタム統合タイトルバー制御ブリッジ（ブラウザ・PWA では未定義）。 */
+    __NEXUM_WINDOW__?: NexumWindowBridge;
   }
 }

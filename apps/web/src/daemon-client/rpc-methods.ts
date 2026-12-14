@@ -24,6 +24,12 @@ import type {
   DbSchemaSnapshot,
   FsBrowseLocalParams,
   FsBrowseLocalResult,
+  FsPreviewImageParams,
+  FsPreviewImageResult,
+  GithubSummaryParams,
+  GithubSummaryResult,
+  GlossaryImportScopeParams,
+  GlossaryImportScopeResult,
   LeaseAcquireParams,
   LeaseAcquireResult,
   LeaseHeartbeatParams,
@@ -83,6 +89,8 @@ import type {
   HarnessSaveParams,
   HarnessSaveResult,
   PtyCreateParams,
+  PtyDeleteParams,
+  PtyDeleteResult,
   PtyInfo,
   PtyKillParams,
   PtyKillResult,
@@ -90,6 +98,14 @@ import type {
   PtyListResult,
   PtyResizeParams,
   PtyResizeResult,
+  ProjectCreateParams,
+  ProjectDeleteParams,
+  ProjectDeleteResult,
+  ProjectListResult,
+  ProjectRecord,
+  ProjectReorderParams,
+  ProjectReorderResult,
+  ProjectUpdateParams,
   SessionCancelTurnParams,
   SessionCancelTurnResult,
   SessionCompactionsParams,
@@ -97,17 +113,28 @@ import type {
   SessionCompactParams,
   SessionCompactResult,
   SessionCreateParams,
+  SessionDeleteParams,
+  SessionDeleteResult,
   SessionEventsParams,
   SessionEventsResult,
   SessionListParams,
   SessionListResult,
+  SessionReorderParams,
+  SessionReorderResult,
   SessionSearchParams,
   SessionSearchResult,
   SessionSendTurnParams,
   SessionSendTurnResult,
+  SessionSetCompletedParams,
+  SessionSetCompletedResult,
+  SessionStageAttachmentParams,
   SessionStopParams,
   SessionStopResult,
   SessionSummary,
+  SessionUpdateParams,
+  StagedAttachment,
+  UsageSummaryParams,
+  UsageSummaryResult,
   SecretDeleteProviderKeyParams,
   SecretDeleteProviderKeyResult,
   SecretListProviderKeysParams,
@@ -133,9 +160,16 @@ import type {
   WorkspaceDeleteParams,
   WorkspaceDeleteResult,
   WorkspaceListResult,
+  WorkspaceListSkillsParams,
+  WorkspaceListSkillsResult,
   WorkspaceRecord,
+  WorkspaceReorderParams,
+  WorkspaceReorderResult,
+  WorkspaceSearchFilesParams,
+  WorkspaceSearchFilesResult,
   WorkspaceUpdateLayoutParams,
   WorkspaceUpdateLayoutResult,
+  WorkspaceUpdateParams,
   WorktreeCreateParams,
   WorktreeDiffParams,
   WorktreeDiffResult,
@@ -266,7 +300,26 @@ export interface RpcMethods {
   "glossary.settings.get": [undefined, GlossarySettings];
   "glossary.settings.update": [GlossarySettingsUpdateParams, GlossarySettings];
   "glossary.explain": [GlossaryExplainParams, GlossaryExplainResult];
+  "glossary.import_scope": [GlossaryImportScopeParams, GlossaryImportScopeResult];
   "fs.browse_local": [FsBrowseLocalParams, FsBrowseLocalResult];
+  "fs.preview_image": [FsPreviewImageParams, FsPreviewImageResult];
+  "project.list": [undefined, ProjectListResult];
+  "project.create": [ProjectCreateParams, ProjectRecord];
+  "project.update": [ProjectUpdateParams, ProjectRecord];
+  "project.delete": [ProjectDeleteParams, ProjectDeleteResult];
+  "project.reorder": [ProjectReorderParams, ProjectReorderResult];
+  "workspace.update": [WorkspaceUpdateParams, WorkspaceRecord];
+  "workspace.reorder": [WorkspaceReorderParams, WorkspaceReorderResult];
+  "workspace.search_files": [WorkspaceSearchFilesParams, WorkspaceSearchFilesResult];
+  "workspace.list_skills": [WorkspaceListSkillsParams, WorkspaceListSkillsResult];
+  "session.update": [SessionUpdateParams, SessionSummary];
+  "session.delete": [SessionDeleteParams, SessionDeleteResult];
+  "session.set_completed": [SessionSetCompletedParams, SessionSetCompletedResult];
+  "session.reorder": [SessionReorderParams, SessionReorderResult];
+  "session.stage_attachment": [SessionStageAttachmentParams, StagedAttachment];
+  "pty.delete": [PtyDeleteParams, PtyDeleteResult];
+  "github.summary": [GithubSummaryParams, GithubSummaryResult];
+  "usage.summary": [UsageSummaryParams, UsageSummaryResult];
 }
 
 export type RpcMethod = keyof RpcMethods;

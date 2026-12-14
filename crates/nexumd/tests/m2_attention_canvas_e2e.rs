@@ -286,6 +286,8 @@ async fn wait_for_sessions_status(
             "session.list",
             Some(SessionListParams {
                 workspace_id: Some(workspace_id.to_owned()),
+                project_id: None,
+                include_completed: None,
             }),
         )
         .await;
@@ -393,6 +395,8 @@ async fn 並列待機と優先度ソートと回答再開と二重解決競合�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id,
             harness_name: None,
             harness_role: None,
@@ -487,6 +491,8 @@ async fn 並列待機と優先度ソートと回答再開と二重解決競合�
         Some(SessionSendTurnParams {
             session_id: sess_b.session_id.clone(),
             prompt: "[QUESTION] clarify B".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -497,6 +503,8 @@ async fn 並列待機と優先度ソートと回答再開と二重解決競合�
         Some(SessionSendTurnParams {
             session_id: sess_c.session_id.clone(),
             prompt: "[SECRET] credential C".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -507,6 +515,8 @@ async fn 並列待機と優先度ソートと回答再開と二重解決競合�
         Some(SessionSendTurnParams {
             session_id: sess_a.session_id.clone(),
             prompt: "[APPROVAL] sensitive op A".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -796,6 +806,8 @@ async fn 実サブプロセスacpドライバーの承認ブリッジがe2eで�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -812,6 +824,8 @@ async fn 実サブプロセスacpドライバーの承認ブリッジがe2eで�
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "[PERMISSION] run_shell_command".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -932,6 +946,8 @@ async fn secret_input解決後のsqlite全ファイルおよびrpcとwsに平文
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -948,6 +964,8 @@ async fn secret_input解決後のsqlite全ファイルおよびrpcとwsに平文
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "[SECRET] provide deploy token".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1113,6 +1131,8 @@ async fn canvas_save_layoutとworktree_diffとattention_dismissおよび起動�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -1306,6 +1326,8 @@ async fn canvas_save_layoutとworktree_diffとattention_dismissおよび起動�
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "[APPROVAL] dismiss target".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1439,6 +1461,8 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
                 resume_external_id: None,
                 fork_session: None,
                 model_override: None,
+                reasoning_effort: None,
+                project_id: None,
                 parent_session_id: None,
                 harness_name: None,
                 harness_role: None,
@@ -1455,6 +1479,8 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
             Some(SessionSendTurnParams {
                 session_id: session.session_id.clone(),
                 prompt: "[APPROVAL] concurrent stop vs resolve".to_owned(),
+                attachments: None,
+                reasoning_effort: None,
             }),
         )
         .await;
@@ -1491,6 +1517,8 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
             "session.list",
             Some(SessionListParams {
                 workspace_id: Some(ws.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
             }),
         )
         .await;
@@ -1546,6 +1574,8 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -1561,6 +1591,8 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
         Some(SessionSendTurnParams {
             session_id: seq_session.session_id.clone(),
             prompt: "[APPROVAL] stop before resolve".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
