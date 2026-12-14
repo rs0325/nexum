@@ -40,8 +40,8 @@ use crate::mcp::{McpFilterPolicy, RmcpClientPool, parse_mcp_tool_name};
 use crate::policy::{BudgetTracker, PolicyEvaluationInput, PolicyEvaluator};
 use crate::ports::{
     AttentionBridge, AttentionRequest, BuiltinMcpToolBridge, ChatMessage, ChatRole, HarnessError,
-    HookAction, HookExecutor, HookInput, LlmChatRequest, LlmStreamDelta, McpToolBridge,
-    SubagentSpawnRequest, SubagentSpawnResult, SubagentSpawner, ToolCallRequest,
+    HookAction, HookExecutor, HookInput, LlmChatRequest, LlmDetailedStreamDelta, LlmStreamDelta,
+    McpToolBridge, SubagentSpawnRequest, SubagentSpawnResult, SubagentSpawner, ToolCallRequest,
     ToolExecutionOutput, ToolExecutor,
 };
 use crate::prompt::{PromptBuildInput, build_system_prompt, resolve_model_route};
@@ -50,6 +50,24 @@ use crate::tools::{BuiltinToolExecutor, ToolExecutionContext, builtin_tool_defin
 fn builtin_display_name() -> &'static str {
     static DISPLAY_NAME: OnceLock<String> = OnceLock::new();
     DISPLAY_NAME.get_or_init(|| format!("{} Built-in Harness", BrandConfig::load().app_name))
+}
+
+fn usd_to_microdollars(usd: f64) -> Option<u64> {
+    if usd.is_finite() && usd > 0.0 {
+        let micro = (usd * 1_000_000.0).round();
+        if micro.is_finite() && micro >= 0.0 && micro < u64::MAX as f64 {
+            return Some(micro as u64);
+        }
+    }
+    None
+}
+
+fn is_valid_session_id_segment(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// 自動コンパクション実行結果をデーモン永続化層へ通知するためのコールバックポート。
@@ -1163,7 +1181,7 @@ impl TurnExecutionContext {
             };
 
             let mut stream = match self
-                .run_cancellable(self.transport.stream_chat(request))
+                .run_cancellable(self.transport.stream_chat_detailed(request))
                 .await
             {
                 Ok(stream) => stream,
@@ -1201,23 +1219,23 @@ impl TurnExecutionContext {
                             break;
                         };
                         match item {
-                            Ok(LlmStreamDelta::ThoughtDelta { delta }) => {
+                            Ok(LlmDetailedStreamDelta::Base(LlmStreamDelta::ThoughtDelta { delta })) => {
                                 self.emit(NormalizedAgentEvent::ThoughtDelta {
                                     turn_id: turn_id.clone(),
                                     delta,
                                 }).await;
                             }
-                            Ok(LlmStreamDelta::TextDelta { delta }) => {
+                            Ok(LlmDetailedStreamDelta::Base(LlmStreamDelta::TextDelta { delta })) => {
                                 assistant_text.push_str(&delta);
                                 self.emit(NormalizedAgentEvent::TextDelta {
                                     turn_id: turn_id.clone(),
                                     delta,
                                 }).await;
                             }
-                            Ok(LlmStreamDelta::ToolCallRequested { call }) => {
+                            Ok(LlmDetailedStreamDelta::Base(LlmStreamDelta::ToolCallRequested { call })) => {
                                 tool_calls.push(call);
                             }
-                            Ok(LlmStreamDelta::Usage { usage }) => {
+                            Ok(LlmDetailedStreamDelta::Base(LlmStreamDelta::Usage { usage })) => {
                                 let cost = if usage.estimated_cost_usd > 0.0 {
                                     usage.estimated_cost_usd
                                 } else {
@@ -1232,16 +1250,46 @@ impl TurnExecutionContext {
                                     let mut state = self.conversation.lock().await;
                                     state.budget_tracker.record_usage(usage.input_tokens, cost);
                                 }
+                                let cost_microdollars = usd_to_microdollars(cost);
                                 self.emit(NormalizedAgentEvent::UsageReported {
                                     turn_id: Some(turn_id.clone()),
                                     input_tokens: usage.input_tokens,
                                     output_tokens: usage.output_tokens,
                                     cached_input_tokens: None,
                                     cache_creation_input_tokens: None,
-                                    cost_microdollars: None,
+                                    cost_microdollars,
                                 }).await;
                             }
-                            Ok(LlmStreamDelta::Done) => break,
+                            Ok(LlmDetailedStreamDelta::UsageDetailed {
+                                usage,
+                                cached_input_tokens,
+                                cache_creation_input_tokens,
+                            }) => {
+                                let cost = if usage.estimated_cost_usd > 0.0 {
+                                    usage.estimated_cost_usd
+                                } else {
+                                    calculate_cost_usd(
+                                        &self.providers,
+                                        &self.route.provider_id,
+                                        &self.route.model_id,
+                                        &usage,
+                                    )
+                                };
+                                {
+                                    let mut state = self.conversation.lock().await;
+                                    state.budget_tracker.record_usage(usage.input_tokens, cost);
+                                }
+                                let cost_microdollars = usd_to_microdollars(cost);
+                                self.emit(NormalizedAgentEvent::UsageReported {
+                                    turn_id: Some(turn_id.clone()),
+                                    input_tokens: usage.input_tokens,
+                                    output_tokens: usage.output_tokens,
+                                    cached_input_tokens,
+                                    cache_creation_input_tokens,
+                                    cost_microdollars,
+                                }).await;
+                            }
+                            Ok(LlmDetailedStreamDelta::Base(LlmStreamDelta::Done)) => break,
                             Err(err) => {
                                 self.emit_error_and_finish(
                                     &turn_id,
@@ -1896,11 +1944,17 @@ impl TurnExecutionContext {
                     }) as Arc<dyn SubagentSpawner>
                 });
 
+            let attachments_dir = if is_valid_session_id_segment(&self.session_id) {
+                Some(self.data_dir.join("attachments").join(&self.session_id))
+            } else {
+                None
+            };
             let tool_ctx = ToolExecutionContext {
                 workspace_root: self.workspace_root.clone(),
                 working_dir: self.working_dir.clone(),
                 target: self.target.clone(),
                 scratch_dir: Some(scratch_dir),
+                attachments_dir,
                 attention_bridge: Some(Arc::clone(attention_bridge)),
                 subagent_spawner: wrapped_spawner,
                 output_delta_tx: Some(delta_tx),
@@ -2486,5 +2540,21 @@ endpoint = "https://remote.example.com/v1"
             seen.lock().unwrap().is_empty(),
             "transport must not be called when preflight check fails"
         );
+    }
+
+    #[test]
+    fn session_id検証とmicrodollar上限境界を検証する() {
+        assert!(is_valid_session_id_segment("ses_0123456789abcdef"));
+        assert!(is_valid_session_id_segment("session-A_1"));
+        assert!(!is_valid_session_id_segment(""));
+        assert!(!is_valid_session_id_segment("../other"));
+        assert!(!is_valid_session_id_segment("a/b"));
+        assert!(!is_valid_session_id_segment("a\\b"));
+        assert!(!is_valid_session_id_segment("ses id"));
+
+        // u64::MAX as f64 相当の巨大値はオーバーフロー防止のため None を返す
+        assert_eq!(usd_to_microdollars(1.25), Some(1_250_000));
+        assert_eq!(usd_to_microdollars(f64::MAX), None);
+        assert_eq!(usd_to_microdollars((u64::MAX as f64) / 1_000_000.0), None);
     }
 }

@@ -9,8 +9,8 @@ use std::time::Duration;
 use nexum_contracts::{
     AttentionDecision, AttentionItem, AttentionKind, AttentionStatus, DaemonEvent, DriverTurnInput,
     ErrorCode, ExecutionTarget, NormalizedAgentEvent, ProviderPresetDescriptor,
-    SessionCompactionRecord, SessionSendTurnResult, SessionStatus, TurnStopReason, WorkflowEdge,
-    WorkflowEdgeKind,
+    SessionCompactionRecord, SessionSendTurnResult, SessionStatus, StagedAttachment,
+    TurnStopReason, WorkflowEdge, WorkflowEdgeKind,
 };
 use nexum_core::driver::{DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
@@ -332,13 +332,162 @@ impl SessionOrchestrator {
         false
     }
 
+    /// 指定セッションが現在推論ターン実行中か判定する。
+    pub async fn is_session_running(&self, session_id: &str) -> bool {
+        let guard = self.active_sessions.lock().await;
+        guard
+            .get(session_id)
+            .is_some_and(|entry| entry.turn_in_progress.load(Ordering::Acquire))
+    }
+
+    /// セッション単位ロック下で稼働確認・停止・ランタイム回収・DB 削除を直列実行し、
+    /// `send_turn` との競合窓口を最小化する。
+    pub async fn stop_and_delete_session(
+        &self,
+        session_id: &str,
+        force_stop: bool,
+    ) -> Result<nexum_contracts::SessionSummary, OrchestratorError> {
+        let lock = self.session_lock(session_id).await;
+        let _session_guard = lock.lock().await;
+
+        let session = self
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("session not found: {session_id}"),
+                )
+            })?;
+
+        if session.driver_id == "system" {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                format!("cannot delete system session '{session_id}'"),
+            ));
+        }
+
+        let has_active_workflow = self
+            .storage
+            .has_active_workflow_for_session(session_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+        if has_active_workflow {
+            return Err(OrchestratorError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "cannot delete session '{session_id}' while it belongs to an active workflow run"
+                ),
+            ));
+        }
+
+        let existing = {
+            let guard = self.active_sessions.lock().await;
+            guard.get(session_id).cloned()
+        };
+        let is_running = existing
+            .as_ref()
+            .is_some_and(|entry| entry.turn_in_progress.load(Ordering::Acquire))
+            || session.status == SessionStatus::Running;
+
+        if is_running && !force_stop {
+            return Err(OrchestratorError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "session '{session_id}' is currently running; pass force_stop=true to stop and delete"
+                ),
+            ));
+        }
+
+        if let Some(entry) = existing {
+            entry.stopping.store(true, Ordering::SeqCst);
+            self.expire_session_attentions(session_id, "session deleted")
+                .await;
+            self.remove_entry_if_same(session_id, &entry).await;
+            shutdown_entry(&entry).await;
+        }
+        self.expire_session_attentions(session_id, "session deleted")
+            .await;
+
+        if let Some((lease_engine, ledger)) = &self.lease_context {
+            release_leases_for_session(
+                lease_engine,
+                ledger,
+                &self.events,
+                session_id,
+                "session deleted",
+            )
+            .await;
+        }
+
+        let deleted = self
+            .storage
+            .delete_session(session_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+        if !deleted {
+            return Err(OrchestratorError::new(
+                ErrorCode::NotFound,
+                format!("session not found: {session_id}"),
+            ));
+        }
+
+        Ok(session)
+    }
+
+    /// セッション削除前にアイドル常駐ワーカー・未解決注意項目・保持中 SSH リースを安全回収する。
+    pub async fn cleanup_session_runtime(&self, session_id: &str) {
+        let lock = self.session_lock(session_id).await;
+        let _session_guard = lock.lock().await;
+
+        let existing = {
+            let guard = self.active_sessions.lock().await;
+            guard.get(session_id).cloned()
+        };
+        if let Some(entry) = existing {
+            entry.stopping.store(true, Ordering::SeqCst);
+            self.expire_session_attentions(session_id, "session deleted")
+                .await;
+            self.remove_entry_if_same(session_id, &entry).await;
+            shutdown_entry(&entry).await;
+        } else {
+            self.expire_session_attentions(session_id, "session deleted")
+                .await;
+        }
+
+        if let Some((lease_engine, ledger)) = &self.lease_context {
+            release_leases_for_session(
+                lease_engine,
+                ledger,
+                &self.events,
+                session_id,
+                "session deleted",
+            )
+            .await;
+        }
+    }
+
     /// セッションへ新規ターンを送信する（未起動ならドライバーを起動しバックグラウンドコンシューマを開始）。
     pub async fn send_turn(
         &self,
         session_id: &str,
         prompt: String,
     ) -> Result<SessionSendTurnResult, OrchestratorError> {
-        if prompt.trim().is_empty() {
+        self.send_turn_with_attachments(session_id, prompt, Vec::new(), None)
+            .await
+    }
+
+    /// 添付コンテキスト付きでセッションへ新規ターンを送信する。
+    pub async fn send_turn_with_attachments(
+        &self,
+        session_id: &str,
+        prompt: String,
+        attachments: Vec<StagedAttachment>,
+        attached_context_prefix: Option<String>,
+    ) -> Result<SessionSendTurnResult, OrchestratorError> {
+        if prompt.trim().is_empty() && attachments.is_empty() {
             return Err(OrchestratorError::new(
                 ErrorCode::InvalidParams,
                 "prompt must not be empty",
@@ -441,18 +590,32 @@ impl SessionOrchestrator {
             Vec::new()
         };
 
-        let driver_prompt = if let Some(handover_block) =
-            build_fork_handover_block(&prior_messages, FORK_HANDOVER_CONTEXT_MAX_BYTES)
-        {
-            let mut combined = String::with_capacity(handover_block.len() + prompt.len());
-            combined.push_str(&handover_block);
+        let base_prompt = if let Some(att_prefix) = attached_context_prefix {
+            let mut combined = String::with_capacity(att_prefix.len() + prompt.len());
+            combined.push_str(&att_prefix);
             combined.push_str(&prompt);
             combined
         } else {
             prompt.clone()
         };
 
+        let driver_prompt = if let Some(handover_block) =
+            build_fork_handover_block(&prior_messages, FORK_HANDOVER_CONTEXT_MAX_BYTES)
+        {
+            let mut combined = String::with_capacity(handover_block.len() + base_prompt.len());
+            combined.push_str(&handover_block);
+            combined.push_str(&base_prompt);
+            combined
+        } else {
+            base_prompt
+        };
+
         let turn_id = new_id("turn");
+        let user_attachments = if attachments.is_empty() {
+            None
+        } else {
+            Some(attachments)
+        };
         let user_env = match self
             .events
             .publish_agent_event(
@@ -460,7 +623,7 @@ impl SessionOrchestrator {
                 NormalizedAgentEvent::UserMessage {
                     turn_id: turn_id.clone(),
                     content: prompt.clone(),
-                    attachments: None,
+                    attachments: user_attachments,
                 },
             )
             .await
@@ -491,9 +654,14 @@ impl SessionOrchestrator {
         // アイドル自動回収タイマーを無効化する。
         entry.idle_generation.fetch_add(1, Ordering::AcqRel);
 
+        let turn_started_ts = unix_time_ms();
         let _ = self
             .storage
-            .set_session_active_turn(session_id, Some(&turn_id), unix_time_ms())
+            .set_session_active_turn(session_id, Some(&turn_id), turn_started_ts)
+            .await;
+        let _ = self
+            .storage
+            .touch_session_turn_started(session_id, turn_started_ts)
             .await;
 
         self.update_and_emit_status(session_id, SessionStatus::Running, None)
@@ -1794,6 +1962,10 @@ impl SessionOrchestrator {
                             let mut buf = String::new();
                             append_bounded_utf8(&mut buf, &delta_owned, MAX_ASSISTANT_BUFFER_BYTES);
                             assistant_buffers.insert(turn_id_owned, buf);
+                            let _ = self
+                                .storage
+                                .touch_session_output(session_id, created_at_ms)
+                                .await;
                         }
                     }
                 }
@@ -1994,6 +2166,7 @@ impl SessionOrchestrator {
                             .filter(|c| !c.is_empty());
                         if let Some(ref content) = pending_assistant_content {
                             let msg_seq = self.events.current_seq_id().saturating_add(1);
+                            let output_ts = unix_time_ms();
                             let _ = self
                                 .storage
                                 .insert_session_message(
@@ -2002,8 +2175,12 @@ impl SessionOrchestrator {
                                     "assistant",
                                     content,
                                     msg_seq,
-                                    unix_time_ms(),
+                                    output_ts,
                                 )
+                                .await;
+                            let _ = self
+                                .storage
+                                .touch_session_output(session_id, output_ts)
                                 .await;
                         }
 
@@ -2287,12 +2464,18 @@ impl SessionOrchestrator {
                         }
                     }
                     NormalizedAgentEvent::TextDelta { turn_id, delta } => {
+                        let first_chunk = !assistant_buffers.contains_key(turn_id);
                         if let Some(buf) = assistant_buffers.get_mut(turn_id) {
                             append_bounded_utf8(buf, delta, MAX_ASSISTANT_BUFFER_BYTES);
                         } else if assistant_buffers.len() < MAX_ASSISTANT_BUFFER_ENTRIES {
                             let mut buf = String::new();
                             append_bounded_utf8(&mut buf, delta, MAX_ASSISTANT_BUFFER_BYTES);
                             assistant_buffers.insert(turn_id.clone(), buf);
+                        }
+                        if first_chunk {
+                            let _ = storage
+                                .touch_session_output(&session_id, unix_time_ms())
+                                .await;
                         }
                         let _ = events.publish_agent_event(&session_id, event).await;
                     }
@@ -2422,6 +2605,7 @@ impl SessionOrchestrator {
                             && !content.is_empty()
                         {
                             let msg_seq = events.current_seq_id().saturating_add(1);
+                            let output_ts = unix_time_ms();
                             let _ = storage
                                 .insert_session_message(
                                     &session_id,
@@ -2429,9 +2613,10 @@ impl SessionOrchestrator {
                                     "assistant",
                                     &content,
                                     msg_seq,
-                                    unix_time_ms(),
+                                    output_ts,
                                 )
                                 .await;
+                            let _ = storage.touch_session_output(&session_id, output_ts).await;
                         }
 
                         let expire_reason = match stop {

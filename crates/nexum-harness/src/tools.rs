@@ -104,6 +104,8 @@ pub struct ToolExecutionContext {
     pub target: ExecutionTarget,
     /// 当該セッション専用のスクラッチディレクトリ（`fs_read` のみ読取専用許可、`fs_edit` 不可）。
     pub scratch_dir: Option<PathBuf>,
+    /// 当該セッション専用のプロンプト添付ディレクトリ（`fs_read` のみ読取専用許可、`fs_edit` 不可）。
+    pub attachments_dir: Option<PathBuf>,
     pub attention_bridge: Option<Arc<dyn AttentionBridge>>,
     pub subagent_spawner: Option<Arc<dyn SubagentSpawner>>,
     /// `shell_exec` の逐次出力配信チャネル `(call_id, chunk)`。
@@ -129,6 +131,7 @@ impl ToolExecutionContext {
             working_dir,
             target,
             scratch_dir: None,
+            attachments_dir: None,
             attention_bridge: None,
             subagent_spawner: None,
             output_delta_tx: None,
@@ -506,12 +509,29 @@ impl BuiltinToolExecutor {
                 canonical_roots.push(canon);
             }
         }
-        if include_scratch
-            && let Some(scratch) = self.context.scratch_dir.as_ref()
-            && let Ok(canon) = fs::canonicalize(scratch)
-            && canon.is_dir()
-        {
-            canonical_roots.push(canon);
+        if include_scratch {
+            if let Some(scratch) = self.context.scratch_dir.as_ref()
+                && let Ok(canon) = fs::canonicalize(scratch)
+                && canon.is_dir()
+            {
+                canonical_roots.push(canon);
+            }
+            if let Some(attachments) = self.context.attachments_dir.as_ref()
+                && fs::symlink_metadata(attachments)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                && attachments.parent().is_some_and(|parent| {
+                    fs::symlink_metadata(parent)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                })
+                && let (Some(parent), Some(dir_name)) =
+                    (attachments.parent(), attachments.file_name())
+                && let (Ok(canon_parent), Ok(canon)) =
+                    (fs::canonicalize(parent), fs::canonicalize(attachments))
+                && canon == canon_parent.join(dir_name)
+                && canon.is_dir()
+            {
+                canonical_roots.push(canon);
+            }
         }
         canonical_roots
     }
@@ -2478,5 +2498,95 @@ mod tests {
             tracked.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
             "expected tracked_pids to be cleaned up after shell_exec completion"
         );
+    }
+
+    #[tokio::test]
+    async fn fs_read_attachments_dirの通常読取とsymlink拒否を検証する() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let data_dir = dir.path().join("data");
+        let attachments_root = data_dir.join("attachments");
+        let session_att = attachments_root.join("ses_valid_01");
+        let secret_dir = dir.path().join("outside_secret");
+        fs::create_dir_all(&ws).expect("ws");
+        fs::create_dir_all(&session_att).expect("session_att");
+        fs::create_dir_all(&secret_dir).expect("secret_dir");
+
+        let ok_file = session_att.join("att_01_note.txt");
+        fs::write(&ok_file, "attached ok\n").expect("write ok_file");
+        let secret_file = secret_dir.join("secret.txt");
+        fs::write(&secret_file, "top secret\n").expect("write secret_file");
+
+        // 1. 実ディレクトリの attachments_dir は fs_read で読取可能
+        let mut ctx_ok = ToolExecutionContext::local(ws.clone(), ws.clone());
+        ctx_ok.attachments_dir = Some(session_att.clone());
+        let exec_ok = BuiltinToolExecutor::new(ctx_ok, vec![BuiltinToolKind::FsRead]);
+        let res = exec_ok
+            .execute_tool(ToolCallRequest {
+                call_id: "r_att_ok".to_owned(),
+                tool_name: "fs_read".to_owned(),
+                arguments_json: json!({ "path": ok_file.to_string_lossy() }).to_string(),
+            })
+            .await
+            .expect("fs_read in real attachments_dir should succeed");
+        assert!(!res.is_error);
+        assert!(res.content.contains("attached ok"));
+
+        // 2. attachments_dir 自体が symlink の場合は拒否される（作成権限がある環境で検証）
+        let symlink_session_att = attachments_root.join("ses_symlink_02");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&secret_dir, &symlink_session_att).is_ok();
+        #[cfg(windows)]
+        let link_created =
+            std::os::windows::fs::symlink_dir(&secret_dir, &symlink_session_att).is_ok();
+
+        if link_created {
+            let mut ctx_link = ToolExecutionContext::local(ws.clone(), ws.clone());
+            ctx_link.attachments_dir = Some(symlink_session_att.clone());
+            let exec_link = BuiltinToolExecutor::new(ctx_link, vec![BuiltinToolKind::FsRead]);
+            let err = exec_link
+                .execute_tool(ToolCallRequest {
+                    call_id: "r_att_link".to_owned(),
+                    tool_name: "fs_read".to_owned(),
+                    arguments_json: json!({
+                        "path": symlink_session_att.join("secret.txt").to_string_lossy()
+                    })
+                    .to_string(),
+                })
+                .await
+                .expect_err("fs_read through symlink attachments_dir must fail");
+            assert!(matches!(err, HarnessError::PathDenied(_)));
+        }
+
+        // 3. 親ディレクトリ attachments が symlink の場合も拒否される
+        let symlink_parent_root = data_dir.join("attachments_symlink_root");
+        #[cfg(unix)]
+        let parent_link_created =
+            std::os::unix::fs::symlink(dir.path(), &symlink_parent_root).is_ok();
+        #[cfg(windows)]
+        let parent_link_created =
+            std::os::windows::fs::symlink_dir(dir.path(), &symlink_parent_root).is_ok();
+
+        if parent_link_created {
+            let mut ctx_parent_link = ToolExecutionContext::local(ws.clone(), ws.clone());
+            ctx_parent_link.attachments_dir = Some(symlink_parent_root.join("outside_secret"));
+            let exec_parent_link =
+                BuiltinToolExecutor::new(ctx_parent_link, vec![BuiltinToolKind::FsRead]);
+            let err = exec_parent_link
+                .execute_tool(ToolCallRequest {
+                    call_id: "r_att_parent_link".to_owned(),
+                    tool_name: "fs_read".to_owned(),
+                    arguments_json: json!({
+                        "path": symlink_parent_root
+                            .join("outside_secret")
+                            .join("secret.txt")
+                            .to_string_lossy()
+                    })
+                    .to_string(),
+                })
+                .await
+                .expect_err("fs_read through symlink parent attachments dir must fail");
+            assert!(matches!(err, HarnessError::PathDenied(_)));
+        }
     }
 }

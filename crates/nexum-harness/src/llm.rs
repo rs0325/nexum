@@ -28,18 +28,33 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::ports::{
-    ChatMessage, ChatRole, HarnessError, LlmChatRequest, LlmStreamDelta, LlmTokenUsage,
-    SummaryGenerator, ToolCallRequest, ToolDefinition,
+    ChatMessage, ChatRole, HarnessError, LlmChatRequest, LlmDetailedStreamDelta, LlmStreamDelta,
+    LlmTokenUsage, SummaryGenerator, ToolCallRequest, ToolDefinition,
 };
 
 /// LLM ストリーミング差分ストリーム型。
 pub type LlmDeltaStream = Pin<Box<dyn Stream<Item = Result<LlmStreamDelta, HarnessError>> + Send>>;
+
+/// キャッシュトークン内訳付きの拡張 LLM ストリーミング差分ストリーム型。
+pub type LlmDetailedDeltaStream =
+    Pin<Box<dyn Stream<Item = Result<LlmDetailedStreamDelta, HarnessError>> + Send>>;
 
 /// 多プロバイダ LLM 通信ポート（`Send + Sync`）。
 #[async_trait]
 pub trait LlmTransport: Send + Sync {
     /// チャットリクエストを送信し、正規化済み `LlmStreamDelta` ストリームを返す。
     async fn stream_chat(&self, request: LlmChatRequest) -> Result<LlmDeltaStream, HarnessError>;
+
+    /// キャッシュトークン内訳を含む詳細ストリームを返す（既定実装は `stream_chat` をラップ）。
+    async fn stream_chat_detailed(
+        &self,
+        request: LlmChatRequest,
+    ) -> Result<LlmDetailedDeltaStream, HarnessError> {
+        let base = self.stream_chat(request).await?;
+        Ok(Box::pin(
+            base.map(|item| item.map(LlmDetailedStreamDelta::Base)),
+        ))
+    }
 }
 
 /// セッション役割およびモデル上書き指定から実行モデルルートを決定する。
@@ -433,6 +448,22 @@ impl GenaiTransport {
 #[async_trait]
 impl LlmTransport for GenaiTransport {
     async fn stream_chat(&self, request: LlmChatRequest) -> Result<LlmDeltaStream, HarnessError> {
+        let detailed = self.stream_chat_detailed(request).await?;
+        let mapped = detailed.map(|item| {
+            item.map(|delta| match delta {
+                LlmDetailedStreamDelta::Base(base) => base,
+                LlmDetailedStreamDelta::UsageDetailed { usage, .. } => {
+                    LlmStreamDelta::Usage { usage }
+                }
+            })
+        });
+        Ok(Box::pin(mapped))
+    }
+
+    async fn stream_chat_detailed(
+        &self,
+        request: LlmChatRequest,
+    ) -> Result<LlmDetailedDeltaStream, HarnessError> {
         let target = self.resolve_target(&request.route)?;
 
         let client = self.build_client(
@@ -491,9 +522,11 @@ impl LlmTransport for GenaiTransport {
                     Ok(ChatStreamEvent::Chunk(chunk)) => {
                         if !chunk.content.is_empty()
                             && tx
-                                .send(Ok(LlmStreamDelta::TextDelta {
-                                    delta: chunk.content,
-                                }))
+                                .send(Ok(LlmDetailedStreamDelta::Base(
+                                    LlmStreamDelta::TextDelta {
+                                        delta: chunk.content,
+                                    },
+                                )))
                                 .is_err()
                         {
                             return;
@@ -502,9 +535,11 @@ impl LlmTransport for GenaiTransport {
                     Ok(ChatStreamEvent::ReasoningChunk(chunk)) => {
                         if !chunk.content.is_empty()
                             && tx
-                                .send(Ok(LlmStreamDelta::ThoughtDelta {
-                                    delta: chunk.content,
-                                }))
+                                .send(Ok(LlmDetailedStreamDelta::Base(
+                                    LlmStreamDelta::ThoughtDelta {
+                                        delta: chunk.content,
+                                    },
+                                )))
                                 .is_err()
                         {
                             return;
@@ -523,7 +558,9 @@ impl LlmTransport for GenaiTransport {
                                     arguments_json: serialize_tool_arguments(&call.fn_arguments),
                                 };
                                 if tx
-                                    .send(Ok(LlmStreamDelta::ToolCallRequested { call: req }))
+                                    .send(Ok(LlmDetailedStreamDelta::Base(
+                                        LlmStreamDelta::ToolCallRequested { call: req },
+                                    )))
                                     .is_err()
                                 {
                                     return;
@@ -534,6 +571,16 @@ impl LlmTransport for GenaiTransport {
                         if let Some(usage) = stream_end.captured_usage {
                             let input_tokens = usage.prompt_tokens.unwrap_or(0).max(0) as u64;
                             let output_tokens = usage.completion_tokens.unwrap_or(0).max(0) as u64;
+                            let cached_input_tokens = usage
+                                .prompt_tokens_details
+                                .as_ref()
+                                .and_then(|d| d.cached_tokens)
+                                .map(|v| v.max(0) as u64);
+                            let cache_creation_input_tokens = usage
+                                .prompt_tokens_details
+                                .as_ref()
+                                .and_then(|d| d.cache_creation_tokens)
+                                .map(|v| v.max(0) as u64);
                             let mut normalized = LlmTokenUsage {
                                 input_tokens,
                                 output_tokens,
@@ -546,14 +593,18 @@ impl LlmTransport for GenaiTransport {
                                 &normalized,
                             );
                             if tx
-                                .send(Ok(LlmStreamDelta::Usage { usage: normalized }))
+                                .send(Ok(LlmDetailedStreamDelta::UsageDetailed {
+                                    usage: normalized,
+                                    cached_input_tokens,
+                                    cache_creation_input_tokens,
+                                }))
                                 .is_err()
                             {
                                 return;
                             }
                         }
 
-                        let _ = tx.send(Ok(LlmStreamDelta::Done));
+                        let _ = tx.send(Ok(LlmDetailedStreamDelta::Base(LlmStreamDelta::Done)));
                         emitted_done = true;
                     }
                     Err(err) => {
@@ -567,7 +618,7 @@ impl LlmTransport for GenaiTransport {
             }
 
             if !emitted_done {
-                let _ = tx.send(Ok(LlmStreamDelta::Done));
+                let _ = tx.send(Ok(LlmDetailedStreamDelta::Base(LlmStreamDelta::Done)));
             }
         });
 
