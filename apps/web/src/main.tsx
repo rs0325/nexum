@@ -1,6 +1,5 @@
 import "../../../branding/theme.css";
 import "./styles.css";
-import "./i18n";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
@@ -12,6 +11,7 @@ import {
   takePairingToken,
 } from "./daemon-client";
 import { takeAttentionDeepLink } from "./deep-link";
+import { i18nReady } from "./i18n";
 import { applyTheme, storedTheme } from "./theme";
 
 // ペアリングトークンは他の処理より先に URL と履歴から消去する。
@@ -30,8 +30,11 @@ if (sameOrigin && "serviceWorker" in navigator) {
   void navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <App connection={connection} pairingToken={pairingToken} initialAttentionId={initialAttentionId} />
-  </StrictMode>,
+// 遅延読み込みの言語を選んでいる場合も、翻訳が揃ってから描画して既定言語の表示を挟まない。
+void i18nReady.catch(() => {}).finally(() =>
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <App connection={connection} pairingToken={pairingToken} initialAttentionId={initialAttentionId} />
+    </StrictMode>,
+  ),
 );

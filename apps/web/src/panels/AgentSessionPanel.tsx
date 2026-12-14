@@ -1,3 +1,4 @@
+import type { PromptAttachmentInput, SessionSendTurnParams } from "@nexum/rpc-types";
 import {
   lazy,
   memo,
@@ -5,15 +6,33 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
-  type FormEvent,
+  useState,
   type KeyboardEvent,
+  type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Icon } from "../components/icons";
+import { AttachmentBar, formatByteSize, useComposerDropAndPaste, type ComposerAttachmentItem } from "../composer/AttachmentBar";
+import { ModelPickerPopover, type ModelPickerOption, type ReasoningLevel } from "../composer/ModelPickerPopover";
+import { PromptAutocompletePopover, type PromptAutocompleteHandle } from "../composer/PromptAutocompletePopover";
+import { PromptQueueBar } from "../composer/PromptQueueBar";
+import { usePromptSettings } from "../composer/promptSettingsStore";
+import { useVoiceInput } from "../composer/useVoiceInput";
+import { Icon, ModelIcon } from "../components/icons";
 import { sessionTone } from "../components/sessionTone";
+import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
-import { totalUsage, useCore, useCoreState, type SessionNotice, type ToolCallView, type TurnView } from "../core-store";
+import {
+  totalUsage,
+  useCore,
+  useCoreState,
+  type CoreStore,
+  type QueuedPromptItem,
+  type SessionNotice,
+  type ToolCallView,
+  type TurnView,
+} from "../core-store";
 import {
   AnnotatedMessageText,
   useGlossaryAnchor,
@@ -21,8 +40,62 @@ import {
   type GlossaryAnnotation,
 } from "../glossary/AnnotatedMessageText";
 import { useGlossaryStore, type GlossaryModalTab } from "../glossary/glossaryStore";
+import { RichMessageView } from "../rich-message";
+import { copyToClipboard } from "../rich-message/clipboardFormatters";
 
 const GlossaryPopover = lazy(() => import("../glossary/GlossaryPopover"));
+const LocalPathBrowserModal = lazy(() => import("../components/LocalPathBrowserModal"));
+
+/** `session.stage_attachment` が受け付ける 1 ファイルの上限（デーモン側と同じ 10 MiB）。 */
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+/** 「今すぐ反映」で現行ターンの停止を待つ上限。 */
+const INTERRUPT_WAIT_MS = 5000;
+const NO_QUEUE: QueuedPromptItem[] = [];
+
+type RenderText = (text: string) => ReactNode;
+type PreviewImage = NonNullable<Parameters<typeof RichMessageView>[0]["previewImage"]>;
+
+function newId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function lastSegment(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
+function readBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ""));
+    reader.onerror = () => reject(reader.error ?? new Error("read failed"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function toAttachmentInputs(items: ComposerAttachmentItem[]): PromptAttachmentInput[] {
+  return items.flatMap((item): PromptAttachmentInput[] => {
+    if (item.stagedId) return [{ source: "staged", attachment_id: item.stagedId }];
+    if (item.hostPath) return [{ source: "host_path", path: item.hostPath, kind: item.kind }];
+    return [];
+  });
+}
+
+/** 現行ターンが終わる（`running` でなくなる）と `true`、`timeoutMs` 経過で `false` を返す。 */
+function waitUntilIdle(store: CoreStore, sessionId: string, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const finish = (idle: boolean) => {
+      clearTimeout(timer);
+      unsubscribe();
+      resolve(idle);
+    };
+    const check = () => {
+      if (store.getState().sessions[sessionId]?.status !== "running") finish(true);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    const unsubscribe = store.subscribe(check);
+    check();
+  });
+}
 
 function ToolCallCard({ call }: { call: ToolCallView }) {
   const { t } = useTranslation();
@@ -50,16 +123,67 @@ function ToolCallCard({ call }: { call: ToolCallView }) {
   );
 }
 
+/** 送信済みのユーザープロンプト。原文のコピーと、コンポーザへ戻して編集・再送信する操作を持つ。 */
+function UserMessage({ text, editDisabled, onEdit }: { text: string; editDisabled: boolean; onEdit: (text: string) => void }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (copied === null) return;
+    const timer = setTimeout(() => setCopied(null), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return (
+    <div className="message" data-role="user">
+      <div className="message-header">
+        <span className="message-role">{t("agent.you")}</span>
+        <div className="message-actions">
+          {copied !== null && (
+            <span className="message-feedback" role="status">
+              {t(copied ? "agent.copied" : "agent.copyFailed")}
+            </span>
+          )}
+          <button
+            type="button"
+            className="icon-button ghost"
+            aria-label={t("composer.copyPrompt")}
+            title={t("composer.copyPrompt")}
+            onClick={() => void copyToClipboard(text).then(setCopied)}
+          >
+            <Icon name="copy" />
+          </button>
+          <button
+            type="button"
+            className="icon-button ghost"
+            aria-label={t("composer.editPrompt")}
+            title={t("composer.editPrompt")}
+            disabled={editDisabled}
+            onClick={() => onEdit(text)}
+          >
+            <Icon name="edit" />
+          </button>
+        </div>
+      </div>
+      <div className="message-body">{text}</div>
+    </div>
+  );
+}
+
+interface TurnProps {
+  turn: TurnView;
+  annotation: GlossaryAnnotation | null;
+  renderText: RenderText | undefined;
+  previewImage: PreviewImage;
+  editDisabled: boolean;
+  onEditPrompt: (text: string) => void;
+}
+
 /** 完了済みターンは `TurnView` の参照が変わらないため、ストリーミング中も再描画・再注釈しない。 */
-const Turn = memo(function Turn({ turn, annotation }: { turn: TurnView; annotation: GlossaryAnnotation | null }) {
+const Turn = memo(function Turn({ turn, annotation, renderText, previewImage, editDisabled, onEditPrompt }: TurnProps) {
   const { t } = useTranslation();
   return (
     <article className="turn">
       {turn.userMessage !== undefined && (
-        <div className="message" data-role="user">
-          <span className="message-role">{t("agent.you")}</span>
-          <div className="message-body">{turn.userMessage}</div>
-        </div>
+        <UserMessage text={turn.userMessage} editDisabled={editDisabled} onEdit={onEditPrompt} />
       )}
       {(turn.parts.length > 0 || turn.running) && (
         <div className="message" data-role="assistant">
@@ -69,7 +193,15 @@ const Turn = memo(function Turn({ turn, annotation }: { turn: TurnView; annotati
           </span>
           {turn.parts.map((part, index) => {
             if (part.kind === "text") {
-              return <AnnotatedMessageText key={index} text={part.text} running={turn.running} annotation={annotation} />;
+              return (
+                <RichMessageView
+                  key={index}
+                  text={part.text}
+                  running={turn.running}
+                  renderText={annotation ? renderText : undefined}
+                  previewImage={previewImage}
+                />
+              );
             }
             if (part.kind === "thought") {
               return (
@@ -130,22 +262,64 @@ function Notice({ notice }: { notice: SessionNotice }) {
   }
 }
 
+/** 実行中の稼働時間と、最終出力からの経過時間（ホバーで正確な時刻）。 */
+function SessionTiming({ running, startedAtMs, lastOutputAtMs }: { running: boolean; startedAtMs?: number; lastOutputAtMs?: number }) {
+  const { t, i18n } = useTranslation();
+  const now = useNow(running ? 1000 : lastOutputAtMs === undefined ? null : 30_000);
+  if (!(running && startedAtMs !== undefined) && lastOutputAtMs === undefined) return null;
+  return (
+    <span className="agent-timing mono">
+      {running && startedAtMs !== undefined && (
+        <span data-timing="running">{t("agent.workingFor", { time: formatDuration(now - startedAtMs) })}</span>
+      )}
+      {lastOutputAtMs !== undefined && (
+        <span
+          data-timing="last-output"
+          title={t("agent.lastOutputExact", { time: new Date(lastOutputAtMs).toLocaleString(i18n.resolvedLanguage) })}
+        >
+          {t("agent.lastOutput", { time: formatDuration(now - lastOutputAtMs) })}
+        </span>
+      )}
+    </span>
+  );
+}
+
 /** エージェントセッションの会話タイムラインと入力コンポーザ。 */
 export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; onTitle: (title: string) => void }) {
-  const { t } = useTranslation();
-  const { store } = useCore();
+  const { t, i18n } = useTranslation();
+  const { store, connection } = useCore();
   const session = useCoreState((s) => s.sessions[sessionId]);
   const timeline = useCoreState((s) => s.sessionTurns[sessionId]);
   const loadError = useCoreState((s) => s.sessionLoadErrors[sessionId]);
   const hydrated = useCoreState((s) => s.hydrated);
+  const drivers = useCoreState((s) => s.drivers);
+  const providerPresets = useCoreState((s) => s.providerPresets);
+  const queue = useCoreState((s) => s.queuedPrompts[sessionId] ?? NO_QUEUE);
   const prompt = useCoreState((s) => s.sessionDrafts[sessionId] ?? "");
-  const setPrompt = (draft: string) => store.setSessionDraft(sessionId, draft);
+  const setPrompt = useCallback((draft: string) => store.setSessionDraft(sessionId, draft), [store, sessionId]);
+  const { sendKeybind } = usePromptSettings();
   const action = useAction();
+  const settingAction = useAction();
+  const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [browsingFolder, setBrowsingFolder] = useState(false);
+  const [cursorPos, setCursorPos] = useState(0);
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [busyItemId, setBusyItemId] = useState<string | null>(null);
+  const busyRef = useRef<string | null>(null);
+  const interrupting = useRef(false);
+  const pendingCursor = useRef<number | null>(null);
+  /** 追加した添付（キューへ移した分を含む）。キュー表示・編集時の表示名解決とプレビュー URL の解放に使う。 */
+  const attachmentRegistry = useRef(new Map<string, ComposerAttachmentItem>());
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const autocompleteRef = useRef<PromptAutocompleteHandle>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
   const glossary = useGlossaryStore();
   const glossaryAnchor = useGlossaryAnchor();
-  const annotation = useSessionGlossary(session?.workspace_id, timeline);
+  const workspaceId = session?.workspace_id;
+  const projectId = session?.project_id ?? null;
+  const annotation = useSessionGlossary(workspaceId, timeline, { projectId, sessionId });
   const closeGlossary = glossaryAnchor.close;
   const openGlossaryModal = useCallback(
     (tab: GlossaryModalTab, term?: string) => {
@@ -160,6 +334,12 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
     if (present) void store.ensureSessionEvents(sessionId);
   }, [store, sessionId, present]);
 
+  // モデル一覧はプロバイダプリセットから作る。未取得なら 1 度だけ読み込む。
+  const needsPresets = workspaceId !== undefined && providerPresets.length === 0;
+  useEffect(() => {
+    if (needsPresets) void store.loadHarnesses(workspaceId).catch(() => {});
+  }, [store, needsPresets, workspaceId]);
+
   const title = session?.title;
   useEffect(() => {
     if (title) onTitle(title);
@@ -170,40 +350,305 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
   }, [timeline]);
 
+  // 補完の挿入後に、差し込んだ位置へカーソルを戻す。
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (el && pendingCursor.current !== null) {
+      el.setSelectionRange(pendingCursor.current, pendingCursor.current);
+      pendingCursor.current = null;
+    }
+  }, [prompt]);
+
+  // 添付のプレビュー用 ObjectURL はアンマウント時にまとめて解放する。
+  useEffect(() => {
+    const registry = attachmentRegistry.current;
+    return () => {
+      for (const item of registry.values()) if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    };
+  }, []);
+
+  const voice = useVoiceInput({
+    language: i18n.resolvedLanguage,
+    onFinalTranscript: (transcript) => {
+      const current = store.getState().sessionDrafts[sessionId] ?? "";
+      setPrompt(current && !/\s$/.test(current) ? `${current} ${transcript}` : `${current}${transcript}`);
+    },
+  });
+
+  const reasoningEffort = session?.reasoning_effort;
+  const sendOptions = useCallback(
+    (inputs: PromptAttachmentInput[] | undefined): Pick<SessionSendTurnParams, "attachments" | "reasoning_effort"> => ({
+      ...(inputs && inputs.length > 0 ? { attachments: inputs } : {}),
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+    }),
+    [reasoningEffort],
+  );
+
+  /** 待機プロンプトを 1 件送る。`prepare` から送信完了までキュー操作をロックし、二重送信を防ぐ。 */
+  const sendQueued = useCallback(
+    async (item: QueuedPromptItem, prepare?: () => Promise<void>) => {
+      busyRef.current = item.id;
+      setBusyItemId(item.id);
+      try {
+        await prepare?.();
+        stickToBottom.current = true;
+        await store.sendTurn(sessionId, item.prompt, sendOptions(item.attachments));
+        store.removeQueuedPrompt(sessionId, item.id);
+      } finally {
+        busyRef.current = null;
+        setBusyItemId(null);
+      }
+    },
+    [store, sessionId, sendOptions],
+  );
+
+  // 現行ターンが正常完了したら待機キューの先頭を送る。エラー・手動キャンセル後は自動送信を止める。
+  const queuePausedRef = useRef(queuePaused);
+  queuePausedRef.current = queuePaused;
+  const sendNextRef = useRef<() => void>(() => {});
+  sendNextRef.current = () => {
+    const head = store.getState().queuedPrompts[sessionId]?.[0];
+    if (head && busyRef.current === null) void action.run(() => sendQueued(head));
+  };
+  useEffect(
+    () =>
+      store.subscribeLiveEvents((event) => {
+        if (event.type !== "agent_event" || event.session_id !== sessionId || event.event.kind !== "turn_finished") return;
+        if (interrupting.current) return;
+        if (event.event.stop_reason !== "completed") setQueuePaused(true);
+        else if (!queuePausedRef.current) sendNextRef.current();
+      }),
+    [store, sessionId],
+  );
+
+  const updateAttachment = (id: string, patch: Partial<ComposerAttachmentItem>) => {
+    setAttachments((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+    const known = attachmentRegistry.current.get(id);
+    if (known) attachmentRegistry.current.set(id, { ...known, ...patch });
+  };
+
+  const addAttachment = (item: ComposerAttachmentItem) => {
+    attachmentRegistry.current.set(item.id, item);
+    setAttachments((prev) => [...prev, item]);
+  };
+
+  const addFiles = (files: File[]) => {
+    for (const file of files) {
+      const id = newId();
+      const image = file.type.startsWith("image/");
+      addAttachment({
+        id,
+        kind: image ? "image" : file.type.startsWith("text/") ? "text_file" : "binary_file",
+        displayName: file.name,
+        byteLength: file.size,
+        mimeType: file.type || undefined,
+        previewUrl: image ? URL.createObjectURL(file) : undefined,
+        staging: true,
+      });
+      void readBase64(file)
+        .then((data) =>
+          connection.callRpc("session.stage_attachment", {
+            session_id: sessionId,
+            file_name: file.name,
+            ...(file.type ? { mime_type: file.type } : {}),
+            data_base64: data,
+          }),
+        )
+        .then(
+          (staged) => updateAttachment(id, { staging: false, stagedId: staged.attachment_id, kind: staged.kind }),
+          (err: unknown) => {
+            const message = err instanceof Error ? err.message : String(err);
+            updateAttachment(id, { staging: false, error: message });
+            setAttachError(t("agent.attachmentFailed", { name: file.name, message }));
+          },
+        );
+    }
+  };
+
+  const addDirectory = (path: string) =>
+    addAttachment({ id: newId(), kind: "directory", displayName: lastSegment(path), hostPath: path });
+
+  const removeAttachment = (id: string) => {
+    const item = attachmentRegistry.current.get(id);
+    if (item?.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    attachmentRegistry.current.delete(id);
+    setAttachments((prev) => prev.filter((entry) => entry.id !== id));
+    if (attachments.every((entry) => entry.id === id)) setAttachError(null);
+  };
+
+  /** 送信済み・キュー内の添付を表示用の項目へ戻す。この画面で追加していない添付はパス末尾を名前にする。 */
+  const describeInput = (input: PromptAttachmentInput): ComposerAttachmentItem => {
+    const key = input.source === "staged" ? input.attachment_id : input.path;
+    for (const item of attachmentRegistry.current.values()) if ((item.stagedId ?? item.hostPath) === key) return item;
+    return input.source === "staged"
+      ? { id: key, kind: "binary_file", displayName: key, stagedId: key }
+      : { id: key, kind: input.kind, displayName: lastSegment(key), hostPath: key };
+  };
+
+  const reportTooLarge = (rejected: File[], max: number) =>
+    setAttachError(t("agent.attachmentTooLarge", { max: formatByteSize(max), names: rejected.map((f) => f.name).join(", ") }));
+
+  /** 送信・キュー投入後に入力欄を空へ戻す。プレビュー URL はキューから戻す場合に備えて保持する。 */
+  const clearComposer = () => {
+    setPrompt("");
+    setAttachments([]);
+    setAttachError(null);
+  };
+
+  // 引継ぎ時に実行ドライバーが無く、閲覧専用アーカイブとして取り込まれたセッション。
+  const readOnly = session?.driver_id.startsWith("import:") === true;
+  const composerDisabled = !session || readOnly || session.status === "stopped";
+  const { dragActive, dropHandlers, onPaste } = useComposerDropAndPaste({
+    onAddFiles: addFiles,
+    disabled: composerDisabled,
+    maxFileBytes: MAX_ATTACHMENT_BYTES,
+    onFileSizeExceeded: reportTooLarge,
+  });
+
+  const renderText = useCallback<RenderText>(
+    (text) => <AnnotatedMessageText inline text={text} running={false} annotation={annotation} projectId={projectId} sessionId={sessionId} />,
+    [annotation, projectId, sessionId],
+  );
+  const previewImage = useCallback<PreviewImage>(
+    (path) => connection.callRpc("fs.preview_image", { workspace_id: workspaceId ?? "", session_id: sessionId, path }),
+    [connection, workspaceId, sessionId],
+  );
+  const editPrompt = useCallback(
+    (text: string) => {
+      setPrompt(text);
+      pendingCursor.current = text.length;
+      textareaRef.current?.focus();
+    },
+    [setPrompt],
+  );
+  const searchFiles = useCallback(
+    async (query: string) =>
+      workspaceId ? (await connection.callRpc("workspace.search_files", { workspace_id: workspaceId, query, limit: 20 })).files : [],
+    [connection, workspaceId],
+  );
+  const listSkills = useCallback(
+    async (query: string) =>
+      workspaceId ? (await connection.callRpc("workspace.list_skills", { workspace_id: workspaceId, query })).skills : [],
+    [connection, workspaceId],
+  );
+
+  const modelOptions = useMemo<ModelPickerOption[]>(() => {
+    const options = providerPresets.flatMap((preset) =>
+      preset.models.map((model) => ({
+        id: model.model_id,
+        displayName: model.display_name,
+        providerId: preset.provider_id,
+        providerName: preset.display_name,
+        supportsReasoning: model.supports_reasoning,
+      })),
+    );
+    const current = session?.model_override;
+    if (current && !options.some((option) => option.id === current)) {
+      options.push({ id: current, displayName: current, providerId: session.driver_id, providerName: session.driver_id, supportsReasoning: true });
+    }
+    return options;
+  }, [providerPresets, session?.model_override, session?.driver_id]);
+
   if (!session) {
     return <div className="panel-placeholder">{hydrated ? t("agent.notFound") : t("agent.loading")}</div>;
   }
 
   const tone = sessionTone(session, timeline);
   const running = session.status === "running";
-  // 引継ぎ時に実行ドライバーが無く、閲覧専用アーカイブとして取り込まれたセッション。
-  const readOnly = session.driver_id.startsWith("import:");
-  const composerDisabled = readOnly || session.status === "stopped";
   const usage = timeline ? totalUsage(timeline) : null;
+  const staging = attachments.some((item) => item.staging);
+  const driverName = drivers.find((driver) => driver.driver_id === session.driver_id)?.display_name ?? session.driver_id;
 
-  const submit = async (event?: FormEvent) => {
-    event?.preventDefault();
+  const submit = async () => {
     const text = prompt.trim();
-    if (!text || action.pending || composerDisabled) return;
+    if (!text || action.pending || composerDisabled || staging) return;
+    const inputs = toAttachmentInputs(attachments.filter((item) => !item.error));
+    voice.stop();
+    // 推論中は待機キューへ積み、入力欄を空けて続けて書けるようにする。
+    if (running) {
+      store.enqueuePrompt(sessionId, { id: newId(), prompt: text, attachments: inputs, createdAtMs: Date.now() });
+      clearComposer();
+      return;
+    }
     stickToBottom.current = true;
-    if (await action.run(() => store.sendTurn(sessionId, text))) setPrompt("");
+    if (await action.run(() => store.sendTurn(sessionId, text, sendOptions(inputs)))) clearComposer();
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) void submit();
+    if (autocompleteRef.current?.handleKeyDown(event)) return;
+    if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const mod = event.ctrlKey || event.metaKey;
+    if (sendKeybind === "enter" ? event.shiftKey : !mod) return;
+    event.preventDefault();
+    void submit();
   };
 
+  const interruptNow = async (itemId: string) => {
+    const item = queue.find((entry) => entry.id === itemId);
+    if (!item || busyRef.current !== null) return;
+    interrupting.current = true;
+    try {
+      const ok = await action.run(() =>
+        sendQueued(item, async () => {
+          if (store.getState().sessions[sessionId]?.status !== "running") return;
+          await store.cancelTurn(sessionId);
+          if (!(await waitUntilIdle(store, sessionId, INTERRUPT_WAIT_MS))) throw new Error(t("agent.interruptTimeout"));
+        }),
+      );
+      if (ok) setQueuePaused(false);
+    } finally {
+      interrupting.current = false;
+    }
+  };
+
+  const editQueued = (itemId: string) => {
+    const item = queue.find((entry) => entry.id === itemId);
+    if (!item) return;
+    store.removeQueuedPrompt(sessionId, itemId);
+    setAttachments(item.attachments?.map(describeInput) ?? []);
+    editPrompt(item.prompt);
+  };
+
+  const queueItems = queue.map((item) => ({ ...item, attachments: item.attachments?.map(describeInput) }));
+
+  const selectModel = (modelId: string) =>
+    void settingAction.run(() =>
+      store.updateSession({
+        session_id: sessionId,
+        update_project: false,
+        update_model: true,
+        ...(modelId ? { model_override: modelId } : {}),
+        update_reasoning_effort: false,
+      }),
+    );
+  const selectReasoning = (level: ReasoningLevel) =>
+    void settingAction.run(() =>
+      store.updateSession({
+        session_id: sessionId,
+        update_project: false,
+        update_model: false,
+        update_reasoning_effort: true,
+        ...(level === "default" ? {} : { reasoning_effort: level }),
+      }),
+    );
+
+  const error = attachError ?? action.error ?? settingAction.error ?? voice.error;
+  const voiceLabel = !voice.supported ? t("composer.voiceUnsupported") : t(voice.listening ? "composer.voiceStop" : "composer.voiceStart");
+
   return (
-    <div className="agent-panel">
+    <div className="agent-panel" onFocusCapture={() => void glossary.setContext({ workspaceId: session.workspace_id, projectId, sessionId })}>
       <header className="agent-header">
         <span className="tone-dot" data-tone={tone} />
+        <ModelIcon model={session.model_override} driverId={session.driver_id} size={18} />
         <div className="agent-heading">
           <h2>{session.title}</h2>
           <span className="agent-sub mono">
-            {session.driver_id} · {session.worktree_path ?? session.target.working_dir}
+            {driverName}
+            {session.model_override && ` · ${session.model_override}`} · {session.worktree_path ?? session.target.working_dir}
             {timeline?.externalSessionId && ` · ${t("agent.externalSession", { id: timeline.externalSessionId })}`}
           </span>
         </div>
+        <SessionTiming running={running} startedAtMs={session.last_turn_started_at_ms} lastOutputAtMs={session.last_output_at_ms} />
         <span className="tone-badge" data-tone={tone}>
           {t(`sessionStatus.${tone}`)}
         </span>
@@ -248,7 +693,15 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
         ) : (
           timeline.items.map((item) =>
             item.type === "turn" ? (
-              <Turn key={item.turnId} turn={timeline.turns[item.turnId]} annotation={annotation} />
+              <Turn
+                key={item.turnId}
+                turn={timeline.turns[item.turnId]}
+                annotation={annotation}
+                renderText={renderText}
+                previewImage={previewImage}
+                editDisabled={composerDisabled}
+                onEditPrompt={editPrompt}
+              />
             ) : (
               <Notice key={`notice:${item.seqId}`} notice={item.notice} />
             ),
@@ -263,6 +716,8 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
             pinned={glossaryAnchor.active.pinned}
             resolver={annotation.resolver}
             workspaceId={session.workspace_id}
+            projectId={projectId}
+            sessionId={sessionId}
             onPin={glossaryAnchor.pin}
             onClose={closeGlossary}
             onKeep={glossaryAnchor.keep}
@@ -272,27 +727,94 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
         </Suspense>
       )}
 
-      <form className="composer" onSubmit={submit}>
+      <div className="composer" {...dropHandlers}>
         {readOnly && (
           <p className="inline-notice" role="note">
             {t("agent.readOnlyImport")}
           </p>
         )}
-        {action.error && (
+        <PromptQueueBar
+          items={queueItems}
+          paused={queuePaused}
+          busyItemId={busyItemId}
+          onInterruptNow={(itemId) => void interruptNow(itemId)}
+          onEdit={editQueued}
+          onCancel={(itemId) => store.removeQueuedPrompt(sessionId, itemId)}
+          onResume={() => {
+            setQueuePaused(false);
+            if (!running) sendNextRef.current();
+          }}
+        />
+        {error && (
           <p className="form-error mono" role="alert">
-            {action.error}
+            {error}
           </p>
         )}
-        <textarea
-          value={prompt}
-          rows={3}
-          aria-label={t("agent.promptLabel")}
-          placeholder={t("agent.promptPlaceholder")}
+        <AttachmentBar
+          attachments={attachments}
+          onAddFiles={addFiles}
+          onAddDirectory={addDirectory}
+          onPickDirectoryFallback={() => setBrowsingFolder(true)}
+          onDirectoryError={(err) => setAttachError(err instanceof Error ? err.message : String(err))}
+          maxFileBytes={MAX_ATTACHMENT_BYTES}
+          onFileSizeExceeded={reportTooLarge}
+          onRemove={removeAttachment}
           disabled={composerDisabled}
-          onChange={(e) => setPrompt(e.target.value)}
-          onKeyDown={onKeyDown}
+          dragActive={dragActive}
         />
+        <div className="composer-input">
+          <PromptAutocompletePopover
+            ref={autocompleteRef}
+            text={prompt}
+            cursorPos={cursorPos}
+            onSearchFiles={searchFiles}
+            onListSkills={listSkills}
+            onInsertText={(next, cursor) => {
+              pendingCursor.current = cursor;
+              setCursorPos(cursor);
+              setPrompt(next);
+            }}
+          />
+          <textarea
+            ref={textareaRef}
+            value={prompt}
+            rows={3}
+            aria-label={t("agent.promptLabel")}
+            placeholder={t("composer.placeholder")}
+            disabled={composerDisabled}
+            onChange={(e) => {
+              setPrompt(e.target.value);
+              setCursorPos(e.target.selectionStart);
+            }}
+            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart)}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+          />
+          {voice.listening && voice.interimTranscript && <p className="composer-interim muted">{voice.interimTranscript}</p>}
+        </div>
         <div className="composer-actions">
+          <ModelPickerPopover
+            options={modelOptions}
+            selectedModelId={session.model_override}
+            selectedReasoning={(session.reasoning_effort as ReasoningLevel | undefined) ?? "default"}
+            onSelectModel={selectModel}
+            onSelectReasoning={selectReasoning}
+            disabled={composerDisabled || settingAction.pending}
+          />
+          <button
+            type="button"
+            className="nx-composer-icon-btn composer-voice"
+            aria-label={voiceLabel}
+            title={voiceLabel}
+            aria-pressed={voice.listening}
+            disabled={!voice.supported || composerDisabled}
+            onClick={voice.toggle}
+          >
+            <Icon name={voice.listening ? "micOff" : "mic"} />
+          </button>
+          <span className="composer-hint muted">
+            {t(sendKeybind === "enter" ? "composer.sendEnterHint" : "composer.sendModEnterHint")}
+          </span>
           {running && (
             <button type="button" className="button" onClick={() => void action.run(() => store.cancelTurn(sessionId))}>
               <Icon name="x" />
@@ -300,15 +822,32 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
             </button>
           )}
           <button
-            type="submit"
+            type="button"
             className="button primary"
-            disabled={!prompt.trim() || action.pending || composerDisabled}
+            title={staging ? t("agent.attachmentStaging") : undefined}
+            onClick={() => void submit()}
+            disabled={!prompt.trim() || action.pending || composerDisabled || staging}
           >
             <Icon name="send" />
             {t("agent.send")}
           </button>
         </div>
-      </form>
+      </div>
+      {browsingFolder && (
+        <Suspense fallback={null}>
+          <LocalPathBrowserModal
+            mode="directory"
+            title={t("composer.attachFolder")}
+            initialPath={session.worktree_path ?? session.target.working_dir ?? ""}
+            browse={(params) => connection.callRpc("fs.browse_local", params)}
+            onSelect={(path) => {
+              setBrowsingFolder(false);
+              addDirectory(path);
+            }}
+            onClose={() => setBrowsingFolder(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

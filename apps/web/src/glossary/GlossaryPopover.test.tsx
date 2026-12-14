@@ -149,7 +149,7 @@ describe("GlossaryPopover", () => {
 
   it("本文の略語を軽量スパンで注釈し、本文・辞書に含まれるタグを DOM として生成しない", async () => {
     const { view, term } = await renderPanel();
-    const body = view.container.querySelector('[data-role="assistant"] .message-body')!;
+    const body = view.container.querySelector('[data-role="assistant"] .rm-body')!;
     expect(body.textContent).toBe(MESSAGE);
     const drp = term("DRP");
     expect(drp.getAttribute("data-glossary-source")).toBe("workspace_custom");

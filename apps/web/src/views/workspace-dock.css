@@ -157,6 +157,11 @@
   white-space: pre-wrap;
 }
 
+/* リッチプレビュー内の略語注釈は段落の折り返し規則に従う。 */
+.rm-body .message-body {
+  white-space: inherit;
+}
+
 .thought,
 .tool-card {
   border: 1px solid var(--nx-border);
@@ -270,6 +275,112 @@
 
 .composer-actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: flex-end;
   gap: var(--nx-space-2);
+}
+
+/* カスタム背景画像の有効時: 外側の面は透過し、文字の載る面は半透明で読みやすさを保つ。 */
+.workbench-layer[data-has-custom-bg="true"] .nx-dock .dockview-theme-dark {
+  --dv-group-view-background-color: transparent;
+}
+
+.workbench-layer[data-has-custom-bg="true"] .agent-panel {
+  background: transparent;
+}
+
+.workbench-layer[data-has-custom-bg="true"] .agent-header,
+.workbench-layer[data-has-custom-bg="true"] .message,
+.workbench-layer[data-has-custom-bg="true"] .composer {
+  background: color-mix(in srgb, var(--nx-surface) 88%, transparent);
+  backdrop-filter: blur(6px);
+}
+
+.workbench-layer[data-has-custom-bg="true"] .thought,
+.workbench-layer[data-has-custom-bg="true"] .tool-card {
+  background: color-mix(in srgb, var(--nx-bg) 90%, transparent);
+}
+
+/* 送信済みプロンプトの操作・セッションの稼働時間・コンポーザ補助 */
+.message-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nx-space-2);
+}
+
+.message-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-1);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.message:hover .message-actions,
+.message:focus-within .message-actions {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .message-actions {
+    opacity: 1;
+  }
+}
+
+.message-actions .icon-button {
+  width: 24px;
+  height: 24px;
+}
+
+.message-feedback {
+  color: var(--nx-text-muted);
+  font-size: 11px;
+}
+
+.agent-timing {
+  display: flex;
+  flex: none;
+  gap: var(--nx-space-2);
+  color: var(--nx-text-muted);
+  font-size: 11px;
+}
+
+.composer-input {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.composer-interim {
+  margin-top: var(--nx-space-1);
+  font-size: 12px;
+  font-style: italic;
+}
+
+.composer-actions .composer-hint {
+  margin-right: auto;
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-voice[aria-pressed="true"] {
+  border-color: var(--nx-status-error);
+  color: var(--nx-status-error);
+  animation: composer-voice-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes composer-voice-pulse {
+  50% {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--nx-status-error) 25%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-voice[aria-pressed="true"] {
+    animation: none;
+  }
 }

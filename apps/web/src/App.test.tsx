@@ -1,14 +1,18 @@
-import type { NexumBootstrapConfig } from "@nexum/rpc-types";
+import type { DaemonEvent, NexumBootstrapConfig, SessionSummary } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useEffect } from "react";
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { resetAppearanceSettingsForTests, saveBackgroundImage, setBackgroundMode } from "./appearance/appearanceStore";
 import { DaemonConnection } from "./daemon-client";
 import { AUTO_UPDATE_INTERVAL_MS, AUTO_UPDATE_STARTUP_DELAY_MS, resetDesktopUpdaterForTest } from "./desktop-updater";
 import i18n, { LANGUAGE_STORAGE_KEY } from "./i18n";
+import { glossaryStoreFor } from "./glossary/glossaryStore";
 import { FakeWebSocket, jsonResponse } from "./test-support";
 import { THEME_STORAGE_KEY } from "./theme";
+import { resetRightPanePrefsForTests } from "./right-pane/rightPanePrefs";
+import type { NewSessionRequest, RightInspectorPaneProps } from "./right-pane/types";
 import { resetUiReadyForTest } from "./ui-ready";
 import type { DockOpenRequest } from "./views/dockTypes";
 
@@ -29,6 +33,56 @@ vi.mock("./views/WorkspaceDockView", () => ({
         <input aria-label="dock-state" />
       </div>
     );
+  },
+}));
+const lazyLoads = vi.hoisted(() => ({ rightPane: 0, settings: 0, closeConfirm: 0 }));
+const rightPaneProps = vi.hoisted(() => [] as RightInspectorPaneProps[]);
+const sessionCreateProps = vi.hoisted(() => [] as Record<string, unknown>[]);
+const playSound = vi.hoisted(() => vi.fn((_kind: string) => true));
+vi.mock("./sound/soundSynth", () => ({ playNotificationSound: playSound }));
+vi.mock("./right-pane/RightInspectorPane", () => {
+  lazyLoads.rightPane++;
+  return {
+    default: (props: RightInspectorPaneProps) => {
+      rightPaneProps.push(props);
+      const request: NewSessionRequest = { workspaceId: "w1", worktreePath: "/work/alpha-wt", title: "Issue #1" };
+      return (
+        <aside data-testid="right-pane">
+          <button type="button" onClick={props.onClose}>
+            right-close
+          </button>
+          <button type="button" onClick={() => props.actions.requestNewSession(request)}>
+            right-new-session
+          </button>
+        </aside>
+      );
+    },
+  };
+});
+vi.mock("./settings/SettingsModal", () => {
+  lazyLoads.settings++;
+  return {
+    default: ({ onClose }: { onClose: () => void }) => (
+      <button type="button" data-testid="settings-modal" onClick={onClose}>
+        settings-close
+      </button>
+    ),
+  };
+});
+vi.mock("./desktop-close/CloseConfirmModal", () => {
+  lazyLoads.closeConfirm++;
+  return {
+    default: ({ onClose }: { onClose: () => void }) => (
+      <button type="button" data-testid="close-confirm" onClick={onClose}>
+        close-confirm-close
+      </button>
+    ),
+  };
+});
+vi.mock("./components/SessionCreateModal", () => ({
+  default: (props: Record<string, unknown>) => {
+    sessionCreateProps.push(props);
+    return <div data-testid="session-create" />;
   },
 }));
 vi.mock("./views/WorkflowCanvasView", () => ({
@@ -181,7 +235,12 @@ describe("App", () => {
     delete window.__NEXUM_ON_WARM_SHOWN__;
     delete window.__NEXUM_REPORT_WARM_READY__;
     delete window.__NEXUM_UPDATER__;
+    delete window.__NEXUM_WINDOW__;
+    delete window.__NEXUM_CLOSE__;
     resetDesktopUpdaterForTest();
+    localStorage.clear();
+    resetRightPanePrefsForTests();
+    resetAppearanceSettingsForTests();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -539,6 +598,24 @@ describe("App", () => {
     connection.stop();
   });
 
+  it("同一ワークスペース内のセッション切替で略語辞書のプロジェクト・セッション文脈を即時に同期する", async () => {
+    const connection = await renderHydrated();
+    const base = (rpcResults["session.list"] as { sessions: SessionSummary[] }).sessions[0];
+    const second: SessionSummary = { ...base, session_id: "s2", title: "Second chat", project_id: "p1" };
+    act(() => FakeWebSocket.latest.emit({ seq_id: 4, timestamp_ms: 4, event: { type: "session_updated", session: second } }));
+    const glossary = glossaryStoreFor(connection);
+
+    fireEvent.click(await screen.findByText("Second chat"));
+    await vi.waitFor(() =>
+      expect(glossary.getState()).toMatchObject({ workspaceId: "w1", projectId: "p1", sessionId: "s2" }),
+    );
+    fireEvent.click(screen.getByText("Fix login"));
+    await vi.waitFor(() =>
+      expect(glossary.getState()).toMatchObject({ workspaceId: "w1", projectId: null, sessionId: "s1" }),
+    );
+    connection.stop();
+  });
+
   it("トップバーとモバイルナビからリソースモニターを開き、遠隔認証画面へ移ると閉じる", async () => {
     const connection = await renderHydrated("");
     expect(screen.queryByRole("button", { name: /利用可能/ })).toBeNull();
@@ -717,18 +794,229 @@ describe("App", () => {
     expect(screen.getByText(/VITE_NEXUM_AUTH_TOKEN/)).toBeTruthy();
   });
 
-  it("ヘッダから言語とテーマを即時に切り替え brand.cliName 由来のキーへ保存する", () => {
+  it("ヘッダから言語とテーマを切り替え brand.cliName 由来のキーへ保存する", async () => {
     expect(LANGUAGE_STORAGE_KEY).toBe(`${brand.cliName}.language`);
     expect(THEME_STORAGE_KEY).toBe(`${brand.cliName}.theme`);
 
     render(<App connection={new DaemonConnection(null)} />);
     fireEvent.click(screen.getByRole("button", { name: "English" }));
-    expect(screen.getByRole("status").textContent).toContain("Not configured");
+    // 英語の翻訳は遅延チャンクから読み込んでから切り替わる。
+    await vi.waitFor(() => expect(screen.getByRole("status").textContent).toContain("Not configured"));
     expect(document.documentElement.lang).toBe("en");
     expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe("en");
 
     fireEvent.click(screen.getByRole("button", { name: "Switch to light theme" }));
     expect(document.documentElement.dataset.theme).toBe("light");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+  });
+  describe("v1.5 シェル統合", () => {
+    function windowBridge(platform: NexumWindowBridge["platform"]) {
+      let maximizeChanged: (maximized: boolean) => void = () => {};
+      const bridge = {
+        minimize: vi.fn(async () => {}),
+        toggleMaximize: vi.fn(async () => {}),
+        isMaximized: vi.fn(async () => false),
+        startDragging: vi.fn(async () => {}),
+        requestClose: vi.fn(async () => {}),
+        platform,
+        customTitlebar: true,
+        onMaximizeChanged: vi.fn((cb: (maximized: boolean) => void) => {
+          maximizeChanged = cb;
+          return () => {};
+        }),
+      };
+      window.__NEXUM_WINDOW__ = bridge;
+      return { bridge, setMaximized: (value: boolean) => act(() => maximizeChanged(value)) };
+    }
+
+    it("Ctrl/Cmd+B で左サイドバー、Ctrl/Cmd+Alt+B で右ペインを独立に開閉し、入力中・IME 変換中は反応しない", async () => {
+      const connection = await renderHydrated();
+      expect(screen.getByText("Fix login")).toBeTruthy();
+      fireEvent.keyDown(window, { code: "KeyB", key: "b", ctrlKey: true });
+      expect(screen.queryByText("Fix login")).toBeNull();
+      expect(localStorage.getItem(`${brand.cliName}.leftPaneOpen`)).toBe("false");
+      fireEvent.keyDown(window, { code: "KeyB", key: "b", metaKey: true });
+      expect(screen.getByText("Fix login")).toBeTruthy();
+
+      fireEvent.keyDown(screen.getByLabelText("dock-state"), { code: "KeyB", key: "b", ctrlKey: true });
+      fireEvent.keyDown(window, { code: "KeyB", key: "b", ctrlKey: true, isComposing: true });
+      expect(screen.getByText("Fix login")).toBeTruthy();
+
+      // 閉じている間は右ペインの遅延チャンクを読み込まない。
+      expect(screen.queryByTestId("right-pane")).toBeNull();
+      expect(lazyLoads.rightPane).toBe(0);
+      fireEvent.keyDown(window, { code: "KeyB", key: "∫", ctrlKey: true, altKey: true });
+      expect(await screen.findByTestId("right-pane")).toBeTruthy();
+      expect(lazyLoads.rightPane).toBe(1);
+      expect(screen.getByRole("button", { name: "右ペインの表示を切り替え" }).getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(screen.getByText("right-close"));
+      expect(screen.queryByTestId("right-pane")).toBeNull();
+      expect(screen.getByText("Fix login")).toBeTruthy();
+      connection.stop();
+    });
+
+    it("右ペインへ選択中ワークスペースに絞った一覧と操作を渡し、新規セッション要求に初期値を引き継ぐ", async () => {
+      const beta = { workspace_id: "w2", name: "beta-repo", root_path: "/work/beta", is_git_repo: false, created_at_ms: 1, updated_at_ms: 1 };
+      const connection = await renderHydrated("t", {}, {
+        "workspace.list": { workspaces: [(rpcResults["workspace.list"] as { workspaces: unknown[] }).workspaces[0], beta] },
+      });
+      const base = (rpcResults["session.list"] as { sessions: SessionSummary[] }).sessions[0];
+      const other: SessionSummary = { ...base, session_id: "s9", workspace_id: "w2", title: "Other" };
+      act(() => FakeWebSocket.latest.emit({ seq_id: 4, timestamp_ms: 4, event: { type: "session_updated", session: other } }));
+      await screen.findByText("Other");
+      rightPaneProps.length = 0;
+
+      fireEvent.click(screen.getByRole("button", { name: "右ペインの表示を切り替え" }));
+      await screen.findByTestId("right-pane");
+      await vi.waitFor(() => expect(rightPaneProps[rightPaneProps.length - 1].workflowRuns.length).toBe(1));
+      const props = rightPaneProps[rightPaneProps.length - 1];
+      expect(props.workspace?.workspace_id).toBe("w1");
+      expect(props.sessions.map((session) => session.session_id)).toEqual(["s1"]);
+      expect(props.worktrees.map((worktree) => worktree.branch)).toEqual(["develop"]);
+
+      fireEvent.click(screen.getByText("right-new-session"));
+      await screen.findByTestId("session-create");
+      expect(sessionCreateProps[sessionCreateProps.length - 1]).toMatchObject({
+        initialWorkspaceId: "w1",
+        initialWorktreePath: "/work/alpha-wt",
+        initialTitle: "Issue #1",
+      });
+      connection.stop();
+    });
+
+    it("トップバーの歯車とモバイルナビから遅延の統合設定モーダルを開き、モバイルナビから右インスペクターも開ける", async () => {
+      const connection = await renderHydrated();
+      expect(screen.queryByTestId("settings-modal")).toBeNull();
+      expect(lazyLoads.settings).toBe(0);
+      fireEvent.click(screen.getByRole("button", { name: "設定を開く" }));
+      fireEvent.click(await screen.findByTestId("settings-modal", {}, { timeout: 3000 }));
+      expect(lazyLoads.settings).toBe(1);
+      expect(screen.queryByTestId("settings-modal")).toBeNull();
+
+      const nav = within(screen.getByRole("navigation", { name: "モバイルナビゲーション" }));
+      fireEvent.click(nav.getByRole("button", { name: "その他" }));
+      fireEvent.click(nav.getByRole("button", { name: "設定を開く" }));
+      await screen.findByTestId("settings-modal", {}, { timeout: 3000 });
+      fireEvent.click(nav.getByRole("button", { name: "その他" }));
+      fireEvent.click(nav.getByRole("button", { name: "インスペクター" }));
+      expect(await screen.findByTestId("right-pane")).toBeTruthy();
+      connection.stop();
+    });
+
+    it("Windows のカスタムタイトルバーは空き領域でドラッグ・ダブルクリックで最大化し、右端の操作ボタンで最小化・最大化・閉じるを要求する", async () => {
+      const { bridge, setMaximized } = windowBridge("windows");
+      const connection = await renderHydrated();
+      const topbar = document.querySelector<HTMLElement>(".topbar")!;
+      expect(topbar.dataset.titlebar).toBe("windows");
+      expect(topbar.hasAttribute("data-tauri-drag-region")).toBe(false);
+
+      fireEvent.mouseDown(screen.getByText(brand.appName), { button: 0, detail: 1 });
+      expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+      fireEvent.mouseDown(topbar, { button: 0, detail: 2 });
+      expect(bridge.toggleMaximize).toHaveBeenCalledTimes(1);
+      fireEvent.mouseDown(screen.getByRole("button", { name: "設定を開く" }), { button: 0, detail: 1 });
+      fireEvent.mouseDown(topbar, { button: 2, detail: 1 });
+      expect(bridge.startDragging).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "最小化" }));
+      expect(bridge.minimize).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "最大化" }));
+      expect(bridge.toggleMaximize).toHaveBeenCalledTimes(2);
+      setMaximized(true);
+      expect(screen.getByRole("button", { name: "元に戻す" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+      expect(bridge.requestClose).toHaveBeenCalledTimes(1);
+      connection.stop();
+    });
+
+    it("macOS は信号機の余白だけ確保して操作ボタンを出さず、ブラウザではタイトルバー扱いしない", async () => {
+      windowBridge("macos");
+      const connection = await renderHydrated();
+      expect(document.querySelector<HTMLElement>(".topbar")!.dataset.titlebar).toBe("macos");
+      expect(document.querySelector(".window-controls")).toBeNull();
+      connection.stop();
+      cleanup();
+      delete window.__NEXUM_WINDOW__;
+
+      const web = await renderHydrated();
+      const topbar = document.querySelector<HTMLElement>(".topbar")!;
+      expect(topbar.dataset.titlebar).toBeUndefined();
+      expect(topbar.hasAttribute("data-tauri-drag-region")).toBe(false);
+      expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
+      web.stop();
+    });
+
+    it("デスクトップの閉鎖要求で遅延の閉じ方ダイアログを表示し、アンマウントで購読を解除する", async () => {
+      const unsubscribe = vi.fn();
+      let request: () => void = () => {};
+      window.__NEXUM_CLOSE__ = {
+        getBehavior: vi.fn(async () => ({ behavior: "ask" as const })),
+        setBehavior: vi.fn(async (behavior: DesktopCloseBehavior) => ({ behavior })),
+        executeAction: vi.fn(async () => {}),
+        onCloseRequested: vi.fn((cb: () => void) => {
+          request = cb;
+          return unsubscribe;
+        }),
+      };
+      const view = render(<App connection={new DaemonConnection(null)} />);
+      expect(screen.queryByTestId("close-confirm")).toBeNull();
+      expect(lazyLoads.closeConfirm).toBe(0);
+      act(() => request());
+      fireEvent.click(await screen.findByTestId("close-confirm", {}, { timeout: 3000 }));
+      expect(screen.queryByTestId("close-confirm")).toBeNull();
+      view.unmount();
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it("ライブ受信の完了・要対応・エラーで通知音を鳴らし、キャンセルでは鳴らさない", async () => {
+      const connection = await renderHydrated();
+      playSound.mockClear();
+      const emit = (seq: number, event: DaemonEvent) =>
+        act(() => FakeWebSocket.latest.emit({ seq_id: seq, timestamp_ms: seq, event }));
+      const finished = (seq: number, stop: "completed" | "cancelled" | "error") =>
+        emit(seq, { type: "agent_event", session_id: "s1", event: { kind: "turn_finished", turn_id: `t${seq}`, stop_reason: stop } });
+      finished(4, "completed");
+      finished(5, "cancelled");
+      finished(6, "error");
+      emit(7, { type: "agent_event", session_id: "s1", event: { kind: "session_error", code: "E", message: "boom" } });
+      emit(8, {
+        type: "attention_created",
+        item: { ...(rpcResults["attention.list"] as { items: Extract<DaemonEvent, { type: "attention_created" }>["item"][] }).items[0], attention_id: "a2" },
+      });
+      expect(playSound.mock.calls.map(([kind]) => kind)).toEqual(["complete", "error", "error", "attention"]);
+      connection.stop();
+    });
+
+    it("カスタム背景が有効なビューだけ背景レイヤーを敷き、前面と区別できる属性を付ける", async () => {
+      const connection = await renderHydrated();
+      const dockLayer = document.querySelector<HTMLElement>('.workbench-layer[data-view="dock"]')!;
+      expect(dockLayer.dataset.hasCustomBg).toBeUndefined();
+      expect(dockLayer.querySelector(".view-bg-layer")).toBeNull();
+
+      await act(async () => {
+        setBackgroundMode("unified");
+        await saveBackgroundImage("unified", new File([new Uint8Array([137, 80, 78, 71])], "bg.png", { type: "image/png" }));
+      });
+      expect(dockLayer.dataset.hasCustomBg).toBe("true");
+      connection.stop();
+    });
+
+    it("別ワークスペースへ切り替えると右ペインへ前のワークスペースの選択セッションを渡さない", async () => {
+      const beta = { workspace_id: "w2", name: "beta-repo", root_path: "/work/beta", is_git_repo: false, created_at_ms: 1, updated_at_ms: 1 };
+      const connection = await renderHydrated("t", {}, {
+        "workspace.list": { workspaces: [(rpcResults["workspace.list"] as { workspaces: unknown[] }).workspaces[0], beta] },
+      });
+      fireEvent.click(screen.getByText("Fix login"));
+      fireEvent.click(screen.getByRole("button", { name: "右ペインの表示を切り替え" }));
+      await screen.findByTestId("right-pane");
+      await vi.waitFor(() => expect(rightPaneProps[rightPaneProps.length - 1].activeSessionId).toBe("s1"));
+
+      fireEvent.change(screen.getByRole("combobox", { name: "アクティブなワークスペース" }), { target: { value: "w2" } });
+      await vi.waitFor(() => expect(rightPaneProps[rightPaneProps.length - 1].workspace?.workspace_id).toBe("w2"));
+      expect(rightPaneProps.filter((props) => props.workspace?.workspace_id === "w2").map((props) => props.activeSessionId)).not.toContain("s1");
+      expect(rightPaneProps[rightPaneProps.length - 1].activeSessionId).toBeNull();
+      expect(glossaryStoreFor(connection).getState()).toMatchObject({ workspaceId: "w2", projectId: null, sessionId: null });
+      connection.stop();
+    });
   });
 });

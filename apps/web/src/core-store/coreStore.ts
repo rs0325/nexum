@@ -53,6 +53,7 @@ import type {
   SessionForkParams,
   SessionReorderParams,
   SessionSearchHit,
+  SessionSendTurnParams,
   SessionSummary,
   SessionUpdateParams,
   SftpListDirParams,
@@ -1098,8 +1099,12 @@ export class CoreStore implements SyncHandler {
     return session;
   }
 
-  async sendTurn(sessionId: string, prompt: string): Promise<void> {
-    await this.rpc("session.send_turn", { session_id: sessionId, prompt });
+  async sendTurn(
+    sessionId: string,
+    prompt: string,
+    options: Pick<SessionSendTurnParams, "attachments" | "reasoning_effort"> = {},
+  ): Promise<void> {
+    await this.rpc("session.send_turn", { session_id: sessionId, prompt, ...options });
   }
 
   async cancelTurn(sessionId: string): Promise<void> {

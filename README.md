@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **日本語**
 
-`v1.4` | **MIT License** | Windows / macOS / Linux
+`v1.5` | **MIT License** | Windows / macOS / Linux
 
 軽量・高速起動を重視したマルチ AI エージェント統合管理アプリケーションです。
 常駐デーモン **`nexumd`**（Rust 単一バイナリ）、**Tauri v2** 薄型デスクトップシェル、およびデスクトップ / モバイル PWA 共通の **単一 React UI** で構成されます。
@@ -43,7 +43,7 @@ flowchart LR
 | :--- | :--- |
 | `crates/nexum-contracts` | 共有 RPC / イベント / Lease / Harness / PWA 契約型（TS 型自動生成の単一正本） |
 | `crates/nexum-core` | セッション管理、Attention Inbox、設定・ブランドローダ、`AgentDriver` / `SessionImporter` トレイト |
-| `crates/nexum-storage` | `sqlx` 永続化層（SQLite WAL + FTS5 既定 / PostgreSQL 共有台帳モード）、マイグレーション `0001`〜`0008`・PG `0001` |
+| `crates/nexum-storage` | `sqlx` 永続化層（SQLite WAL + FTS5 既定 / PostgreSQL 共有台帳モード）、マイグレーション `0001`〜`0009`・PG `0001` |
 | `crates/nexum-drivers` | 外部エージェント接続（ACP 4 種 + Claude Code CLI + Mock）、`portable-pty` 端末管理、Git worktree 管理 |
 | `crates/nexum-harness` | 7 軸カスタマイズ対応の内蔵ハーネス（`genai` SSE、`rmcp` MCP、6 フック、ステージ DAG 実行） |
 | `crates/nexum-lease` | `host + os_user + scope` 排他 Lease エンジン、`lease_epoch` フェンシング、待機キュー、秘密マスク監査ログ |
@@ -52,13 +52,13 @@ flowchart LR
 | `crates/nexum-importer` | 12 ツールのローカル会話検出・読み取り専用インポート（大容量 SQLite のゼロコピー WAL MVCC 読取およびスナップショット対応） |
 | `crates/nexum-extensions` | **フォーク境界 #3**: 追加 `AgentDriver` / `CloudConnector` / `SessionImporter` の登録点（`registry.rs`） |
 | `crates/nexumd` | 常駐デーモン（HTTP / JSON-RPC / WS / PWA 配信 / QR + Passkey 認証 / 自己完結 VAPID Web Push） |
-| `crates/nexum-desktop` | Tauri v2 薄型デスクトップシェル（2 段階トレイ常駐・単一インスタンス・デーモン自動起動） |
+| `crates/nexum-desktop` | Tauri v2 薄型デスクトップシェル（カスタム統合タイトルバー・終了選択・2 段階トレイ常駐・`--data-dir` 隔離起動・デーモン自動起動） |
 | `packages/rpc-types` | `nexum-contracts` から自動生成された TypeScript 型パッケージ（手編集禁止） |
 | `apps/web` | デスクトップ / モバイル PWA 共通の単一 React + Vite UI（**フォーク境界 #4**: `src/extensions/`） |
 
 詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
 
-## 主要機能（v1.4）
+## 主要機能（v1.5）
 
 1. **外部エージェント統合 & PTY / Worktree 管理**
    - 統一 `AgentDriver` 契約で外部エージェント（`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`）を接続（[presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)）。
@@ -93,9 +93,14 @@ flowchart LR
 10. **デタッチワーカーによる無停止アップデート**
     - エージェントセッションとローカル端末をワーカー `nexum-worker` で実行し、アップデートに伴う `nexumd` 切替中も作業を中断せず継続。
     - 更新画面に継続実行中のエージェント・ターミナル件数を表示し、再接続後は端末画面を自動で復元。
-11. **略語・専門用語アシスト（0 トークン解決 + 任意の専用エージェント調査）**
-    - エージェント出力中の略語を内蔵辞書（日英）・カスタム辞書・会話内の定義表現から 0 トークンで解決し、ホバー / タップで解説を表示。
-    - 辞書に無い意味は明示クリック時だけ専用エージェントへ最小抜粋を送って調査し、結果をワークスペース辞書へキャッシュ（選択した認証層のみを使用し、従量課金 API への自動フォールバックなし）。
+11. **略語・専門用語アシスト（688 語内蔵辞書・4 スコープ階層・0 トークン解決）**
+    - エージェント出力中の略語を 688 語の内蔵辞書（日英）・4 スコープ（`global` / `project` / `workspace` / `session`）のカスタム辞書・会話内の定義表現から 0 トークンで解決し、画面端でも見切れない自動配置ポップオーバーで解説を表示（スコープ間インポート対応）。
+    - 辞書に無い意味は明示クリック時だけ専用エージェントへ最小抜粋を送って調査し、結果をキャッシュ（選択した認証層のみを使用し、従量課金 API への自動フォールバックなし）。
+12. **T3 風左サイドバー・論理プロジェクト & 右インスペクタペイン**
+    - 最上部セッション検索・ワークスペース横断の論理プロジェクト管理・アクティブ / 完了タブ・並べ替えを備えた左サイドバーと、Worktree / Terminal・サブエージェント / タスク・GitHub サマリー・トークン使用量 / コストを集約した右インスペクタペインを搭載。
+13. **GitHub 風リッチプレビュー・プロンプト入力強化 & カスタマイズ体験**
+    - GFM Markdown / 遅延ロード Mermaid 図 / CSV テーブル / サンドボックス化 HTML+CSS プレビューに加え、添付ファイル・`@` ファイル検索・`$` スキル補完・`/` コマンド補完・モデル / 思考レベル選択に対応。
+    - 縦タブ版 Harness Studio、背景画像 / Canvas ドット切替、Web Audio 通知サウンド、およびデスクトップ版のカスタム統合タイトルバー・終了選択（トレイ格納 / UI のみ終了 / 完全終了）・`--data-dir` 隔離起動を提供。
 
 ## 認証の二層分離ポリシー
 
@@ -151,9 +156,9 @@ cargo build --release -p nexumd -p nexum-desktop
 
 ### デスクトップ起動
 
-`nexum-desktop` を起動すると、同一ディレクトリ内の `nexumd` をバックグラウンドで自動起動し、2 段階トレイ常駐モードで動作します。ウィンドウ閉鎖後は Stage 1（非表示・即座復帰）となり、一定時間経過後またはトレイメニューから Stage 2（WebView 解放・`nexumd` のみ常駐）へ移行します。
+`nexum-desktop` を起動すると、同一ディレクトリ内の `nexumd` をバックグラウンドで自動起動し、カスタム統合タイトルバー付きで表示されます。ウィンドウ `×` 閉鎖時は初回確認ダイアログから動作（トレイ格納 / アプリのみ終了 / `nexumd` 含め完全終了）を選択・永続化できます。トレイ格納後は Stage 1（非表示・即座復帰）となり、アイドル時間経過後またはトレイメニューから Stage 2（WebView 解放・`nexumd` のみ常駐）へ移行します。また `--data-dir <path>`（または `NEXUM_DATA_DIR`）を指定すると、DB・設定・WebView プロファイルを隔離した別インスタンスとして起動できます。
 
-※ `v1.4` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
+※ `v1.5` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
 
 ### ヘッドレス起動（`nexumd`）
 
@@ -237,7 +242,7 @@ node scripts/test-fork-smoke.mjs
 
 - 本リポジトリ自身のソースコードは **100% 純 MIT License**（[LICENSE](LICENSE)）で公開されています。
 - 依存サードパーティのライセンス全文と通知は `THIRD_PARTY_NOTICES.html`、`nexumd` の `/notices`（`/third-party-notices.html`）、および Web UI トップバーの **About / サードパーティライセンス** モーダルから確認できます。
-- [CHANGELOG.md](CHANGELOG.md): `0.1`〜`1.4` のリリース履歴
+- [CHANGELOG.md](CHANGELOG.md): `0.1`〜`1.5` のリリース履歴
 - [CONTRIBUTING.md](CONTRIBUTING.md): 開発環境・規約・検証手順
 - [docs/forking-guide.md](docs/forking-guide.md): フォーク境界 4 箇所の拡張ガイド
 - [docs/architecture.md](docs/architecture.md): アーキテクチャ設計正本

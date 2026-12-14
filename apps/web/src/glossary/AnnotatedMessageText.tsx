@@ -178,12 +178,15 @@ export function AnnotatedMessageText({
   annotation,
   projectId: _projectId,
   sessionId: _sessionId,
+  inline = false,
 }: {
   text: string;
   running: boolean;
   annotation: GlossaryAnnotation | null;
   projectId?: string | null;
   sessionId?: string | null;
+  /** リッチプレビューの段落・表セル内など、ブロック要素を置けない位置では `span` で描画する。 */
+  inline?: boolean;
 }) {
   const deferred = useDeferredValue(text);
   const shown = running ? deferred : text;
@@ -198,7 +201,16 @@ export function AnnotatedMessageText({
     () => (annotation ? renderSegments(tail, boundary, annotation) : []),
     [tail, boundary, annotation],
   );
-  if (!annotation) return <div className="message-body">{text}</div>;
+  if (!annotation) return inline ? text : <div className="message-body">{text}</div>;
+  // 略語の前後抜粋（GlossaryPopover）は最寄りの `.message-body` を基準にオフセットを数える。
+  if (inline) {
+    return (
+      <span className="message-body">
+        {settledNodes}
+        {tailNodes}
+      </span>
+    );
+  }
   return (
     <div className="message-body">
       {settledNodes}

@@ -161,7 +161,16 @@
       "error": "エラーで終了"
     },
     "externalSession": "外部セッション {{id}}",
-    "readOnlyImport": "実行可能なローカル CLI エージェントまたは API キー設定済みのハーネスが見つからなかったため、閲覧専用で引き継がれました。CLI の導入または Harness Studio での API キー設定後に、もう一度引き継ぐと会話を続けられます。"
+    "readOnlyImport": "実行可能なローカル CLI エージェントまたは API キー設定済みのハーネスが見つからなかったため、閲覧専用で引き継がれました。CLI の導入または Harness Studio での API キー設定後に、もう一度引き継ぐと会話を続けられます。",
+    "workingFor": "実行中 {{time}}",
+    "lastOutput": "最終出力 {{time}}前",
+    "lastOutputExact": "最終出力: {{time}}",
+    "copied": "コピーしました",
+    "copyFailed": "コピーできませんでした",
+    "attachmentFailed": "添付できませんでした（{{name}}）: {{message}}",
+    "attachmentTooLarge": "{{max}} を超えるファイルは添付できません: {{names}}",
+    "attachmentStaging": "添付ファイルを準備中です",
+    "interruptTimeout": "現行ターンが停止しなかったため、待機プロンプトを送信しませんでした"
   },
   "pty": {
     "notFound": "このターミナルは存在しません。",
@@ -684,7 +693,8 @@
     "stream": "会話",
     "workspaces": "ワークスペース",
     "more": "その他",
-    "closeDrawer": "サイドバーを閉じる"
+    "closeDrawer": "サイドバーを閉じる",
+    "inspector": "インスペクター"
   },
   "remoteAuth": {
     "title": "{{app}} へ遠隔接続",
@@ -1063,7 +1073,18 @@
     "deleteProject": "プロジェクトを削除",
     "copyPath": "パスをコピー",
     "openGlossary": "このスコープの辞書",
-    "noMatches": "一致するセッションはありません。"
+    "noMatches": "一致するセッションはありません。",
+    "workingFor": "作業中 {{time}}",
+    "justNow": "たった今",
+    "minutesAgo": "{{count}}分",
+    "hoursAgo": "{{count}}時間",
+    "daysAgo": "{{count}}日",
+    "open": "開く",
+    "deleteSessionConfirm": "セッション「{{name}}」を削除しますか？",
+    "moreActions": "{{name}} の操作",
+    "newSessionIn": "{{name}} に新規セッション",
+    "groupMode": "表示グループ",
+    "statusTabs": "セッションの状態"
   },
   "projects": {
     "title": "プロジェクト",
@@ -1111,7 +1132,36 @@
     "usageUnpricedTokens": "単価未設定トークン",
     "usageBudgetTitle": "ハーネス予算残枠",
     "usageBudgetRemaining": "残り {{remaining}}",
-    "usageQuotaNotes": "課金・利用枠メモ"
+    "usageQuotaNotes": "課金・利用枠メモ",
+    "title": "インスペクター",
+    "noWorkspace": "ワークスペースを選択してください。",
+    "refresh": "再読み込み",
+    "githubStateFilter": "状態",
+    "githubNoMilestones": "マイルストーンはありません。",
+    "open": "開く",
+    "rowMenu": "{{name}} の操作",
+    "subagentsTitle": "サブエージェント・タスク",
+    "subagentsEmpty": "稼働中のサブエージェントはありません。",
+    "pastAgentsTitle": "以前のエージェント / 完了タスク ({{count}})",
+    "pastAgentsEmpty": "履歴はありません。",
+    "usageScope": "集計範囲",
+    "usagePeriod": "期間",
+    "usageCacheCreationTokens": "キャッシュ書込",
+    "usageEmpty": "使用量データはまだありません。",
+    "usageBudgetNone": "このセッションには予算上限が設定されていません。",
+    "usageSessions": "セッション別内訳",
+    "usagePlanCli": "定額プラン",
+    "quotaNoPricing": "単価未設定のため USD 換算していません。",
+    "quotaNote": {
+      "harness_budgeted": "内蔵ハーネスの Policy & Budget で上限を管理しています。",
+      "api_pay_as_you_go": "API 従量課金です。金額は単価表に基づく推定値です。",
+      "plan_cli_managed": "公式 CLI の定額プランです。残り利用枠は公開されていないため表示できません。",
+      "local_free": "ローカルモデルのため課金は発生しません。"
+    },
+    "worktreeNewSession": "このワークツリーで新規セッション",
+    "worktreeNewTerminal": "このワークツリーで新規ターミナル",
+    "terminalDelete": "{{name}} を削除",
+    "terminalDeleteConfirm": "実行中のターミナル「{{name}}」を停止して削除しますか？"
   },
   "composer": {
     "placeholder": "何でも聞いてください。@ でファイル、$ でスキル、/ でコマンド",
@@ -1180,7 +1230,13 @@
     "closeAsk": "毎回確認する（既定）",
     "closeTray": "トレイに格納して常駐",
     "closeQuitApp": "アプリのみ終了（デーモン継続）",
-    "closeQuitAll": "デーモンを含めて完全終了"
+    "closeQuitAll": "デーモンを含めて完全終了",
+    "bgMode": "背景画像",
+    "soundTiming": "再生タイミング",
+    "bgError": {
+      "too_large": "画像が大きすぎます（上限 15 MiB）",
+      "unsupported_type": "PNG / JPEG / WebP / GIF / AVIF の画像を選択してください"
+    }
   },
   "closeConfirm": {
     "title": "ウィンドウを閉じますか？",
@@ -1224,5 +1280,16 @@
     "maximize": "最大化",
     "restore": "元に戻す",
     "close": "閉じる"
+  },
+  "sessionCreate": {
+    "stepWorkspace": "ワークスペース",
+    "stepProject": "プロジェクト",
+    "stepDriver": "ドライバー",
+    "searchPlaceholder": "{{step}}を検索…",
+    "noResults": "一致する候補はありません。",
+    "guideMove": "移動",
+    "guideSelect": "選択",
+    "guideBack": "戻る",
+    "guideClose": "閉じる"
   }
 }

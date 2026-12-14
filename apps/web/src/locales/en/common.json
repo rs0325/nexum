@@ -161,7 +161,16 @@
       "error": "Ended with error"
     },
     "externalSession": "External session {{id}}",
-    "readOnlyImport": "No runnable local CLI agent or harness with an API key was found, so this conversation was continued as read-only. Install a CLI or set an API key in Harness Studio, then continue it again to keep the conversation going."
+    "readOnlyImport": "No runnable local CLI agent or harness with an API key was found, so this conversation was continued as read-only. Install a CLI or set an API key in Harness Studio, then continue it again to keep the conversation going.",
+    "workingFor": "Running {{time}}",
+    "lastOutput": "Last output {{time}} ago",
+    "lastOutputExact": "Last output: {{time}}",
+    "copied": "Copied",
+    "copyFailed": "Copy failed",
+    "attachmentFailed": "Could not attach {{name}}: {{message}}",
+    "attachmentTooLarge": "Files larger than {{max}} cannot be attached: {{names}}",
+    "attachmentStaging": "Preparing attachments",
+    "interruptTimeout": "The current turn did not stop, so the queued prompt was not sent"
   },
   "pty": {
     "notFound": "This terminal does not exist.",
@@ -684,7 +693,8 @@
     "stream": "Chats",
     "workspaces": "Workspaces",
     "more": "More",
-    "closeDrawer": "Close sidebar"
+    "closeDrawer": "Close sidebar",
+    "inspector": "Inspector"
   },
   "remoteAuth": {
     "title": "Remote access to {{app}}",
@@ -1063,7 +1073,18 @@
     "deleteProject": "Delete project",
     "copyPath": "Copy path",
     "openGlossary": "Glossary for this scope",
-    "noMatches": "No matching sessions."
+    "noMatches": "No matching sessions.",
+    "workingFor": "Working {{time}}",
+    "justNow": "Just now",
+    "minutesAgo": "{{count}}m",
+    "hoursAgo": "{{count}}h",
+    "daysAgo": "{{count}}d",
+    "open": "Open",
+    "deleteSessionConfirm": "Delete session \"{{name}}\"?",
+    "moreActions": "Actions for {{name}}",
+    "newSessionIn": "New session in {{name}}",
+    "groupMode": "Grouping",
+    "statusTabs": "Session status"
   },
   "projects": {
     "title": "Projects",
@@ -1111,7 +1132,36 @@
     "usageUnpricedTokens": "Unpriced tokens",
     "usageBudgetTitle": "Harness budget remaining",
     "usageBudgetRemaining": "{{remaining}} remaining",
-    "usageQuotaNotes": "Billing & quota notes"
+    "usageQuotaNotes": "Billing & quota notes",
+    "title": "Inspector",
+    "noWorkspace": "Select a workspace.",
+    "refresh": "Reload",
+    "githubStateFilter": "State",
+    "githubNoMilestones": "No milestones.",
+    "open": "Open",
+    "rowMenu": "Actions for {{name}}",
+    "subagentsTitle": "Subagents & tasks",
+    "subagentsEmpty": "No running subagents.",
+    "pastAgentsTitle": "Past agents / finished tasks ({{count}})",
+    "pastAgentsEmpty": "No history.",
+    "usageScope": "Scope",
+    "usagePeriod": "Period",
+    "usageCacheCreationTokens": "Cache writes",
+    "usageEmpty": "No usage data yet.",
+    "usageBudgetNone": "This session has no budget limits.",
+    "usageSessions": "Per-session breakdown",
+    "usagePlanCli": "Subscription plan",
+    "quotaNoPricing": "Not converted to USD because pricing is not configured.",
+    "quotaNote": {
+      "harness_budgeted": "Limits are managed by the built-in harness Policy & Budget.",
+      "api_pay_as_you_go": "Pay-as-you-go API billing. Amounts are estimates based on the price table.",
+      "plan_cli_managed": "Official CLI subscription plan. Remaining quota is not exposed and cannot be shown.",
+      "local_free": "Local model; no charges apply."
+    },
+    "worktreeNewSession": "New session in this worktree",
+    "worktreeNewTerminal": "New terminal in this worktree",
+    "terminalDelete": "Delete {{name}}",
+    "terminalDeleteConfirm": "Stop and delete the running terminal \"{{name}}\"?"
   },
   "composer": {
     "placeholder": "Ask anything. @ for files, $ for skills, / for commands",
@@ -1180,7 +1230,13 @@
     "closeAsk": "Ask every time (default)",
     "closeTray": "Minimize to tray",
     "closeQuitApp": "Quit app only (keep daemon)",
-    "closeQuitAll": "Quit app and daemon"
+    "closeQuitAll": "Quit app and daemon",
+    "bgMode": "Background image",
+    "soundTiming": "Playback timing",
+    "bgError": {
+      "too_large": "Image is too large (max 15 MiB)",
+      "unsupported_type": "Choose a PNG / JPEG / WebP / GIF / AVIF image"
+    }
   },
   "closeConfirm": {
     "title": "Close window?",
@@ -1224,5 +1280,16 @@
     "maximize": "Maximize",
     "restore": "Restore",
     "close": "Close"
+  },
+  "sessionCreate": {
+    "stepWorkspace": "Workspace",
+    "stepProject": "Project",
+    "stepDriver": "Driver",
+    "searchPlaceholder": "Search {{step}}…",
+    "noResults": "No matching candidates.",
+    "guideMove": "Move",
+    "guideSelect": "Select",
+    "guideBack": "Back",
+    "guideClose": "Close"
   }
 }

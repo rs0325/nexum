@@ -279,6 +279,33 @@ describe("check-bundle-size", () => {
     }
   });
 
+  it("v1.5 シェル統合: Mermaid・右ペイン・統合設定・閉じ方・プロジェクト管理・セッション作成を登録し、計 24 項目で混入と欠落を検出する", () => {
+    const samples = [
+      { label: "mermaid", fileName: "mermaid.core-a1b2c3.js", signature: "mermaidAPI" },
+      { label: "right-inspector", fileName: "RightInspectorPane-a1b2c3.js", signature: "data-right-inspector-root" },
+      { label: "settings-modal", fileName: "SettingsModal-a1b2c3.js", signature: "data-settings-modal-root" },
+      { label: "close-confirm-modal", fileName: "CloseConfirmModal-a1b2c3.js", signature: "data-close-confirm-modal-root" },
+      { label: "project-manage-modal", fileName: "ProjectManageModal-a1b2c3.js", signature: "data-project-manage-modal-root" },
+      { label: "session-create-modal", fileName: "SessionCreateModal-a1b2c3.js", signature: "data-session-create-modal-root" },
+    ];
+    assert.equal(LAZY_LIBRARIES.length, 24);
+    assertRegisteredLazyChunks(samples);
+
+    for (const sample of samples) {
+      const dir = createMockDist({ initialJs: `const x = "${sample.signature}";` });
+      try {
+        const result = checkBundleSize({ distDir: dir });
+        assert.equal(result.ok, false);
+        assert.ok(
+          result.leaks.includes(`${sample.label} → assets/index-abc123.js`),
+          `署名による ${sample.label} の初期チャンク混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("異常系 5: ファイル名マッチによる遅延ライブラリ混入を検出し、不明引数 (--unknown) を拒否する", () => {
     const dir = createMockDist({
       initialJsName: "dockview-initial-999.js",

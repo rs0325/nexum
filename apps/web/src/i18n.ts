@@ -1,7 +1,6 @@
 import brand from "virtual:nexum-brand";
-import i18next from "i18next";
+import i18next, { type BackendModule } from "i18next";
 import { initReactI18next } from "react-i18next";
-import en from "./locales/en/common.json";
 import ja from "./locales/ja/common.json";
 
 export const LANGUAGES = ["ja", "en"] as const;
@@ -14,19 +13,43 @@ function storedLanguage(): Language {
   return LANGUAGES.find((lang) => lang === stored) ?? "ja";
 }
 
+/**
+ * 既定・フォールバック言語の `ja` 以外は、初期バンドルを抑えるため選択時に遅延チャンクから読み込む。
+ * 読込失敗は `callback(err, true)` で再試行可能として返し、i18next の再試行と次回の言語切替で読み直させる。
+ */
+const lazyLocales: BackendModule = {
+  type: "backend",
+  init() {},
+  read(language, _namespace, callback) {
+    if (language !== "en") {
+      callback(null, {});
+      return;
+    }
+    import("./locales/en/common.json").then(
+      (module) => callback(null, module.default),
+      (err: Error) => callback(err, true),
+    );
+  },
+};
+
 i18next.on("languageChanged", (lng) => {
   document.documentElement.lang = lng;
   localStorage.setItem(LANGUAGE_STORAGE_KEY, lng);
 });
 
-void i18next.use(initReactI18next).init({
-  resources: { ja: { common: ja }, en: { common: en } },
-  lng: storedLanguage(),
-  fallbackLng: "ja",
-  ns: ["common"],
-  defaultNS: "common",
-  initAsync: false,
-  interpolation: { escapeValue: false },
-});
+/** 保存済み言語の翻訳が揃った時点で解決する。初回描画はこれを待つ。 */
+export const i18nReady = i18next
+  .use(lazyLocales)
+  .use(initReactI18next)
+  .init({
+    resources: { ja: { common: ja } },
+    partialBundledLanguages: true,
+    lng: storedLanguage(),
+    fallbackLng: "ja",
+    ns: ["common"],
+    defaultNS: "common",
+    initAsync: false,
+    interpolation: { escapeValue: false },
+  });
 
 export default i18next;
