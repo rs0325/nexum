@@ -294,7 +294,7 @@ fn sqliteファイルと64mib超ファイルは確実に拒否される() {
     let sqlite_path = dir.path().join("internal.sqlite");
     fs::write(&sqlite_path, b"SQLite format 3\0").expect("write sqlite");
 
-    let registry = ImporterRegistry::with_builtin_and_extensions();
+    let registry = ImporterRegistry::with_builtin();
     let err = registry
         .parse(ImportSourceKind::ClaudeCode, &sqlite_path)
         .expect_err("text-only importer must reject sqlite with InvalidSourcePath");
