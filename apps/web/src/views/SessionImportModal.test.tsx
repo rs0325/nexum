@@ -80,7 +80,7 @@ const preview: ImportPreviewResult = {
   last_messages: [{ role: "assistant", excerpt: "fixed cookie flags" }],
 };
 
-const repo: WorkspaceRecord = { workspace_id: "w1", name: "repo", root_path: "/w", is_git_repo: false, created_at_ms: 1, updated_at_ms: 1 };
+const repo: WorkspaceRecord = { workspace_id: "w1", name: "repo", root_path: "/w", is_git_repo: false, sort_order: 0, is_collapsed: false, created_at_ms: 1, updated_at_ms: 1 };
 
 function workspaceFor(params: ImportExecuteParams): WorkspaceRecord {
   if (params.workspace_id === "w1" || params.source_session_key === "k1") return repo;
@@ -97,6 +97,8 @@ function executeResult(params: ImportExecuteParams): ImportExecuteResult {
     title: `Session ${params.source_session_key}`,
     status: "idle",
     target: { kind: "local", working_dir: workspace.root_path },
+    sort_order: 0,
+    project_sort_order: 0,
     created_at_ms: 1,
     updated_at_ms: 2,
   };
@@ -478,6 +480,8 @@ describe("SessionImportModal", () => {
       title: "Old thread",
       status: "idle",
       target: { kind: "local", working_dir: "/other" },
+      sort_order: 0,
+      project_sort_order: 0,
       created_at_ms: 1,
       updated_at_ms: 1,
     };

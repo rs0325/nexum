@@ -41,6 +41,8 @@ const imported: SessionSummary = {
   title: "Imported chat",
   status: "idle",
   target: { kind: "local", working_dir: "/w" },
+  sort_order: 0,
+  project_sort_order: 0,
   created_at_ms: 1,
   updated_at_ms: 1,
 };

@@ -460,6 +460,7 @@ impl SessionOrchestrator {
                 NormalizedAgentEvent::UserMessage {
                     turn_id: turn_id.clone(),
                     content: prompt.clone(),
+                    attachments: None,
                 },
             )
             .await

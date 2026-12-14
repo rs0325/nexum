@@ -63,6 +63,8 @@ function session(index: number, status: SessionSummary["status"]): SessionSummar
     title: `S${index}`,
     status,
     target: { kind: "local", working_dir: "/w" },
+    sort_order: 0,
+    project_sort_order: 0,
     created_at_ms: 1,
     updated_at_ms: 1,
   };

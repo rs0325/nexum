@@ -312,6 +312,8 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -351,6 +353,8 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -369,6 +373,8 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "keep running for conflict test".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -541,6 +547,8 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -563,6 +571,8 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -590,6 +600,8 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             Some(SessionSendTurnParams {
                 session_id: ses_a.session_id.clone(),
                 prompt: prompt_a.to_owned(),
+                attachments: None,
+                reasoning_effort: None,
             }),
         ),
         rpc_ok(
@@ -599,6 +611,8 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             Some(SessionSendTurnParams {
                 session_id: ses_b.session_id.clone(),
                 prompt: prompt_b.to_owned(),
+                attachments: None,
+                reasoning_effort: None,
             }),
         )
     );
@@ -645,6 +659,8 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             "session.list",
             Some(SessionListParams {
                 workspace_id: Some(ws.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
             }),
         )
         .await;
@@ -1119,6 +1135,8 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -1135,6 +1153,8 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "initial turn before simulated crash".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1148,6 +1168,8 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
             "session.list",
             Some(SessionListParams {
                 workspace_id: Some(ws.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
             }),
         )
         .await;
@@ -1207,6 +1229,8 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
         "session.list",
         Some(SessionListParams {
             workspace_id: Some(ws.workspace_id.clone()),
+            project_id: None,
+            include_completed: None,
         }),
     )
     .await;
@@ -1233,6 +1257,8 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "turn after restart for graceful shutdown test".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1422,6 +1448,8 @@ async fn live_session異常終了時にrunning永久スタックせずerror遷�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -1439,6 +1467,8 @@ async fn live_session異常終了時にrunning永久スタックせずerror遷�
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "trigger abnormal exit".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1452,6 +1482,8 @@ async fn live_session異常終了時にrunning永久スタックせずerror遷�
             "session.list",
             Some(SessionListParams {
                 workspace_id: Some(ws.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
             }),
         )
         .await;
@@ -1498,6 +1530,8 @@ async fn live_session異常終了時にrunning永久スタックせずerror遷�
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "recover on second turn".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1511,6 +1545,8 @@ async fn live_session異常終了時にrunning永久スタックせずerror遷�
             "session.list",
             Some(SessionListParams {
                 workspace_id: Some(ws.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
             }),
         )
         .await;
@@ -1649,6 +1685,8 @@ async fn session_stop実行時にコンシューマ競合でidle上書きされ�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -1665,6 +1703,8 @@ async fn session_stop実行時にコンシューマ競合でidle上書きされ�
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "start long running turn".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1688,6 +1728,8 @@ async fn session_stop実行時にコンシューマ競合でidle上書きされ�
         "session.list",
         Some(SessionListParams {
             workspace_id: Some(ws.workspace_id.clone()),
+            project_id: None,
+            include_completed: None,
         }),
     )
     .await;
@@ -1822,6 +1864,8 @@ async fn 同一セッションへの同時send_turnが直列化され二重起�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -1834,11 +1878,15 @@ async fn 同一セッションへの同時send_turnが直列化され二重起�
     let params1 = serde_json::to_value(SessionSendTurnParams {
         session_id: session.session_id.clone(),
         prompt: "concurrent prompt 1".to_owned(),
+        attachments: None,
+        reasoning_effort: None,
     })
     .expect("serialize params1");
     let params2 = serde_json::to_value(SessionSendTurnParams {
         session_id: session.session_id.clone(),
         prompt: "concurrent prompt 2".to_owned(),
+        attachments: None,
+        reasoning_effort: None,
     })
     .expect("serialize params2");
 
@@ -1939,6 +1987,8 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -1963,6 +2013,8 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -1989,6 +2041,8 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             resume_external_id: None,
             fork_session: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             parent_session_id: None,
             harness_name: None,
             harness_role: None,
@@ -2010,6 +2064,8 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
         Some(SessionSendTurnParams {
             session_id: valid_session.session_id.clone(),
             prompt: "quick idle turn in worktree".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -2021,6 +2077,8 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             "session.list",
             Some(SessionListParams {
                 workspace_id: Some(ws.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
             }),
         )
         .await;

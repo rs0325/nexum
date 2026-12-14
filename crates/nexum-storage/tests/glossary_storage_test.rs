@@ -13,6 +13,8 @@ fn make_workspace(workspace_id: &str) -> WorkspaceRecord {
         root_path: format!("/repos/{workspace_id}"),
         is_git_repo: true,
         dock_layout_json: None,
+        sort_order: 0,
+        is_collapsed: false,
         created_at_ms: 1_000,
         updated_at_ms: 1_000,
     }
@@ -43,7 +45,9 @@ async fn globalとworkspaceの独立キー保持と原子upsertおよびworkspac
         .upsert_glossary_entry(
             &GlossaryUpsertParams {
                 scope: GlossaryScope::Global,
+                project_id: None,
                 workspace_id: None,
+                session_id: None,
                 term: "C1".to_owned(),
                 aliases: vec!["Branch Coverage".to_owned()],
                 expansion: Some("Branch Coverage".to_owned()),
@@ -68,7 +72,9 @@ async fn globalとworkspaceの独立キー保持と原子upsertおよびworkspac
         .upsert_glossary_entry(
             &GlossaryUpsertParams {
                 scope: GlossaryScope::Workspace,
+                project_id: None,
                 workspace_id: Some("ws_1".to_owned()),
+                session_id: None,
                 term: "c1".to_owned(),
                 aliases: vec![],
                 expansion: Some("Cluster-1".to_owned()),
@@ -98,7 +104,9 @@ async fn globalとworkspaceの独立キー保持と原子upsertおよびworkspac
         .upsert_glossary_entry(
             &GlossaryUpsertParams {
                 scope: GlossaryScope::Workspace,
+                project_id: None,
                 workspace_id: Some("ws_1".to_owned()),
+                session_id: None,
                 term: "C1".to_owned(),
                 aliases: vec!["Primary Cluster".to_owned()],
                 expansion: Some("Cluster-1 Primary".to_owned()),
@@ -288,7 +296,9 @@ async fn upsert_glossary_entryの不正スコープとfk違反と空入力が拒
                        term: &str,
                        summary: &str| GlossaryUpsertParams {
         scope,
+        project_id: None,
         workspace_id: workspace_id.map(str::to_owned),
+        session_id: None,
         term: term.to_owned(),
         aliases: vec![],
         expansion: None,

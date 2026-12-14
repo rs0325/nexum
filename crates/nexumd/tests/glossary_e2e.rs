@@ -486,6 +486,9 @@ impl LiveSession for SpyLiveSession {
                                 turn_id: Some(input.turn_id.clone()),
                                 input_tokens: 120,
                                 output_tokens: 45,
+                                cached_input_tokens: None,
+                                cache_creation_input_tokens: None,
+                                cost_microdollars: None,
                             })
                             .await;
                         let _ = event_tx
@@ -513,6 +516,9 @@ impl LiveSession for SpyLiveSession {
                                 turn_id: Some(input.turn_id.clone()),
                                 input_tokens: 120,
                                 output_tokens: 45,
+                                cached_input_tokens: None,
+                                cache_creation_input_tokens: None,
+                                cost_microdollars: None,
                             })
                             .await;
                         let _ = event_tx

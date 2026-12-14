@@ -53,6 +53,7 @@ fn category_to_str(category: GlossaryCategoryKind) -> &'static str {
         GlossaryCategoryKind::OsRuntime => "os_runtime",
         GlossaryCategoryKind::Architecture => "architecture",
         GlossaryCategoryKind::AiAgent => "ai_agent",
+        GlossaryCategoryKind::CloudInfra => "cloud_infra",
         GlossaryCategoryKind::Custom => "custom",
     }
 }
@@ -67,6 +68,7 @@ fn parse_category(raw: &str) -> Result<GlossaryCategoryKind, StorageError> {
         "os_runtime" => Ok(GlossaryCategoryKind::OsRuntime),
         "architecture" => Ok(GlossaryCategoryKind::Architecture),
         "ai_agent" => Ok(GlossaryCategoryKind::AiAgent),
+        "cloud_infra" => Ok(GlossaryCategoryKind::CloudInfra),
         "custom" => Ok(GlossaryCategoryKind::Custom),
         other => Err(StorageError::InvalidData(format!(
             "unknown glossary category: {other}"
@@ -131,7 +133,9 @@ impl TryFrom<GlossaryEntryRow> for GlossaryEntryRecord {
         Ok(Self {
             entry_id: row.entry_id,
             scope,
+            project_id: None,
             workspace_id: row.workspace_id,
+            session_id: None,
             term: row.term,
             term_key: row.term_key,
             aliases,
@@ -313,6 +317,11 @@ impl SqliteStorage {
                         )
                     })?;
                 Some(ws_id)
+            }
+            GlossaryScope::Project | GlossaryScope::Session => {
+                return Err(StorageError::InvalidData(
+                    "project/session glossary scope is not yet implemented".to_owned(),
+                ));
             }
         };
 

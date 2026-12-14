@@ -6,6 +6,7 @@ use ts_rs::TS;
 /// ローカルファイルシステム参照用 JSON-RPC 2.0 メソッド名定数。
 pub mod rpc_methods {
     pub const FS_BROWSE_LOCAL: &str = "fs.browse_local";
+    pub const FS_PREVIEW_IMAGE: &str = "fs.preview_image";
 }
 
 /// 参照エントリ種別（ファイル内容は一切扱わずディレクトリ／通常ファイル種別のみ）。
@@ -81,4 +82,23 @@ pub struct FsBrowseLocalResult {
     pub truncated: bool,
     /// ホスト OS 上で利用可能なクイックルート一覧（Home, `/` または `C:\`, `D:\` 等）。
     pub quick_roots: Vec<FsQuickRoot>,
+}
+
+/// `fs.preview_image` RPC パラメータ型（ワークスペース / Worktree 境界内のラスタ画像プレビュー取得）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsPreviewImageParams {
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
+    pub path: String,
+}
+
+/// `fs.preview_image` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsPreviewImageResult {
+    pub mime_type: String,
+    #[ts(type = "number")]
+    pub byte_length: u64,
+    pub data_base64: String,
 }

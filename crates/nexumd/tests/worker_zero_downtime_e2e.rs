@@ -735,6 +735,8 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
             fork_session: None,
             parent_session_id: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             harness_name: Some("zero-downtime-e2e".to_owned()),
             harness_role: None,
             workflow_run_id: None,
@@ -751,6 +753,8 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
         Some(SessionSendTurnParams {
             session_id: session_a.session_id.clone(),
             prompt: "WORKLOAD_A_STREAM_BARRIER".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1088,6 +1092,8 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
         "session.list",
         Some(SessionListParams {
             workspace_id: Some(ws_rec.workspace_id.clone()),
+            project_id: None,
+            include_completed: None,
         }),
     )
     .await;
@@ -1193,6 +1199,8 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
             "session.list",
             Some(SessionListParams {
                 workspace_id: Some(ws_rec.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
             }),
         )
         .await;
@@ -1355,6 +1363,8 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
                 "session.list",
                 Some(SessionListParams {
                     workspace_id: Some(ws_rec.workspace_id.clone()),
+                    project_id: None,
+                    include_completed: None,
                 }),
             )
             .await;
@@ -1663,6 +1673,8 @@ default_decision = "allow"
             fork_session: None,
             parent_session_id: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
             harness_name: Some("tracked-pids-e2e".to_owned()),
             harness_role: None,
             workflow_run_id: None,
@@ -1679,6 +1691,8 @@ default_decision = "allow"
         Some(SessionSendTurnParams {
             session_id: session.session_id.clone(),
             prompt: "RUN_TRACKED_SHELL_SUBPROCESS".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
         }),
     )
     .await;
@@ -1755,6 +1769,8 @@ default_decision = "allow"
         "session.list",
         Some(SessionListParams {
             workspace_id: Some(ws_rec.workspace_id.clone()),
+            project_id: None,
+            include_completed: None,
         }),
     )
     .await;
@@ -1781,6 +1797,8 @@ default_decision = "allow"
             "session.list",
             Some(SessionListParams {
                 workspace_id: Some(ws_rec.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
             }),
         )
         .await;

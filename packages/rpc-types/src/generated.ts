@@ -46,7 +46,7 @@ export type DriverDescriptor = { driver_id: string, display_name: string, capabi
 
 export type DriverListResult = { drivers: Array<DriverDescriptor>, };
 
-export type WorkspaceRecord = { workspace_id: string, name: string, root_path: string, is_git_repo: boolean, dock_layout_json?: string, created_at_ms: number, updated_at_ms: number, };
+export type WorkspaceRecord = { workspace_id: string, name: string, root_path: string, is_git_repo: boolean, dock_layout_json?: string, sort_order: number, is_collapsed: boolean, created_at_ms: number, updated_at_ms: number, };
 
 export type WorkspaceListResult = { workspaces: Array<WorkspaceRecord>, };
 
@@ -130,15 +130,15 @@ export type TurnStopReason = "completed" | "cancelled" | "error";
 
 export type DriverTurnInput = { turn_id: string, prompt: string, };
 
-export type SessionSummary = { session_id: string, workspace_id: string, driver_id: string, external_session_id?: string, parent_session_id?: string, title: string, status: SessionStatus, target: ExecutionTarget, worktree_path?: string, model_override?: string, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, last_error?: string, created_at_ms: number, updated_at_ms: number, };
+export type SessionSummary = { session_id: string, workspace_id: string, driver_id: string, external_session_id?: string, parent_session_id?: string, title: string, status: SessionStatus, target: ExecutionTarget, worktree_path?: string, model_override?: string, reasoning_effort?: string, project_id?: string, sort_order: number, project_sort_order: number, completed_at_ms?: number, last_turn_started_at_ms?: number, last_output_at_ms?: number, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, last_error?: string, created_at_ms: number, updated_at_ms: number, };
 
-export type SessionListParams = { workspace_id?: string, };
+export type SessionListParams = { workspace_id?: string, project_id?: string, include_completed?: boolean, };
 
 export type SessionListResult = { sessions: Array<SessionSummary>, };
 
-export type SessionCreateParams = { workspace_id: string, driver_id: string, title?: string, working_dir?: string, worktree_path?: string, resume_external_id?: string, fork_session?: boolean, model_override?: string, parent_session_id?: string, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, };
+export type SessionCreateParams = { workspace_id: string, driver_id: string, title?: string, working_dir?: string, worktree_path?: string, resume_external_id?: string, fork_session?: boolean, model_override?: string, reasoning_effort?: string, project_id?: string, parent_session_id?: string, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, };
 
-export type SessionSendTurnParams = { session_id: string, prompt: string, };
+export type SessionSendTurnParams = { session_id: string, prompt: string, attachments?: Array<PromptAttachmentInput>, reasoning_effort?: string, };
 
 export type SessionSendTurnResult = { turn_id: string, accepted_seq_id: number, };
 
@@ -150,7 +150,7 @@ export type SessionStopParams = { session_id: string, };
 
 export type SessionStopResult = { stopped: boolean, };
 
-export type NormalizedAgentEvent = { "kind": "external_session_bound", external_session_id: string, } | { "kind": "user_message", turn_id: string, content: string, } | { "kind": "turn_started", turn_id: string, } | { "kind": "text_delta", turn_id: string, delta: string, } | { "kind": "thought_delta", turn_id: string, delta: string, } | { "kind": "tool_call_requested", turn_id: string, call_id: string, tool_name: string, arguments_json: string, } | { "kind": "tool_call_output_delta", turn_id: string, call_id: string, delta: string, } | { "kind": "tool_call_completed", turn_id: string, call_id: string, is_error: boolean, summary?: string, } | { "kind": "attention_required", turn_id: string, attention_id: string, reason: string, attention_kind?: AttentionKind, title?: string, description?: string, payload_json?: string, options?: Array<AttentionOption>, } | { "kind": "lease_required", turn_id: string, target_id: string, os_user: string, scope: string, } | { "kind": "context_compacted", summary: string, } | { "kind": "subagent_linked", child_session_id: string, role?: string, } | { "kind": "usage_reported", turn_id?: string, input_tokens: number, output_tokens: number, } | { "kind": "turn_finished", turn_id: string, stop_reason: TurnStopReason, } | { "kind": "session_error", code: string, message: string, };
+export type NormalizedAgentEvent = { "kind": "external_session_bound", external_session_id: string, } | { "kind": "user_message", turn_id: string, content: string, attachments?: Array<StagedAttachment>, } | { "kind": "turn_started", turn_id: string, } | { "kind": "text_delta", turn_id: string, delta: string, } | { "kind": "thought_delta", turn_id: string, delta: string, } | { "kind": "tool_call_requested", turn_id: string, call_id: string, tool_name: string, arguments_json: string, } | { "kind": "tool_call_output_delta", turn_id: string, call_id: string, delta: string, } | { "kind": "tool_call_completed", turn_id: string, call_id: string, is_error: boolean, summary?: string, } | { "kind": "attention_required", turn_id: string, attention_id: string, reason: string, attention_kind?: AttentionKind, title?: string, description?: string, payload_json?: string, options?: Array<AttentionOption>, } | { "kind": "lease_required", turn_id: string, target_id: string, os_user: string, scope: string, } | { "kind": "context_compacted", summary: string, } | { "kind": "subagent_linked", child_session_id: string, role?: string, } | { "kind": "usage_reported", turn_id?: string, input_tokens: number, output_tokens: number, cached_input_tokens?: number, cache_creation_input_tokens?: number, cost_microdollars?: number, } | { "kind": "turn_finished", turn_id: string, stop_reason: TurnStopReason, } | { "kind": "session_error", code: string, message: string, };
 
 export type PersistedSessionEvent = { seq_id: number, session_id: string, turn_id?: string, event: NormalizedAgentEvent, created_at_ms: number, };
 
@@ -578,7 +578,7 @@ export type WebAuthnLoginFinishResponse = { authenticated: boolean, device_id: s
 
 export type RemoteAuthLogoutResponse = { logged_out: boolean, };
 
-export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, } | { "type": "harness_updated", workspace_id: string, summary: HarnessSummary, } | { "type": "harness_deleted", workspace_id: string, name: string, } | { "type": "provider_key_updated", status: ProviderKeyStatus, } | { "type": "workflow_run_updated", run: WorkflowRunDetail, } | { "type": "lease_updated", lease: LeaseRecord, } | { "type": "lease_queue_updated", queue: LeaseQueueSnapshot, } | { "type": "remote_audit_logged", entry: RemoteAuditLog, } | { "type": "remote_target_updated", target: RemoteTargetRecord, } | { "type": "remote_target_deleted", target_id: string, } | { "type": "db_profile_updated", profile: DbProfileRecord, } | { "type": "db_profile_deleted", workspace_id: string, profile_id: string, } | { "type": "remote_device_paired", device: PasskeyDeviceRecord, } | { "type": "remote_device_revoked", device_id: string, } | { "type": "push_subscription_updated", subscription: PushSubscriptionSummary, } | { "type": "push_subscription_removed", subscription_id: string, reason: string, } | { "type": "session_imported", import_record: ImportedSessionRecord, session: SessionSummary, };
+export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, } | { "type": "harness_updated", workspace_id: string, summary: HarnessSummary, } | { "type": "harness_deleted", workspace_id: string, name: string, } | { "type": "provider_key_updated", status: ProviderKeyStatus, } | { "type": "workflow_run_updated", run: WorkflowRunDetail, } | { "type": "lease_updated", lease: LeaseRecord, } | { "type": "lease_queue_updated", queue: LeaseQueueSnapshot, } | { "type": "remote_audit_logged", entry: RemoteAuditLog, } | { "type": "remote_target_updated", target: RemoteTargetRecord, } | { "type": "remote_target_deleted", target_id: string, } | { "type": "db_profile_updated", profile: DbProfileRecord, } | { "type": "db_profile_deleted", workspace_id: string, profile_id: string, } | { "type": "remote_device_paired", device: PasskeyDeviceRecord, } | { "type": "remote_device_revoked", device_id: string, } | { "type": "push_subscription_updated", subscription: PushSubscriptionSummary, } | { "type": "push_subscription_removed", subscription_id: string, reason: string, } | { "type": "session_imported", import_record: ImportedSessionRecord, session: SessionSummary, } | { "type": "project_updated", project: ProjectRecord, } | { "type": "project_deleted", project_id: string, unassigned_session_ids: Array<string>, } | { "type": "workspaces_reordered", workspaces: Array<WorkspaceRecord>, } | { "type": "projects_reordered", projects: Array<ProjectRecord>, } | { "type": "sessions_reordered", scope: SessionReorderScope, workspace_id?: string, project_id?: string, orders: Array<SessionOrderEntry>, } | { "type": "session_deleted", session_id: string, workspace_id: string, } | { "type": "pty_deleted", pty_id: string, workspace_id: string, } | { "type": "glossary_updated", target: GlossaryScopeTarget, };
 
 export type WsServerEnvelope = { seq_id: number, timestamp_ms: number, event: DaemonEvent, };
 
@@ -700,21 +700,21 @@ export type SystemProcessTerminateResult = { pid: number, terminated: boolean, a
  */
 signal_sent: string, };
 
-export type GlossaryScope = "global" | "workspace";
+export type GlossaryScope = "global" | "project" | "workspace" | "session";
 
 export type GlossaryEntrySource = "manual" | "agent_cache" | "imported";
 
-export type GlossaryCategoryKind = "testing" | "cicd_git" | "web_network" | "security" | "db_storage" | "os_runtime" | "architecture" | "ai_agent" | "custom";
+export type GlossaryCategoryKind = "testing" | "cicd_git" | "web_network" | "security" | "db_storage" | "os_runtime" | "architecture" | "ai_agent" | "cloud_infra" | "custom";
 
 export type GlossaryExtraSense = { expansion?: string, summary: string, category: GlossaryCategoryKind, };
 
-export type GlossaryEntryRecord = { entry_id: string, scope: GlossaryScope, workspace_id?: string, term: string, term_key: string, aliases: Array<string>, expansion?: string, summary: string, context_note?: string, category: GlossaryCategoryKind, extra_senses: Array<GlossaryExtraSense>, source: GlossaryEntrySource, agent_driver_id?: string, agent_model?: string, created_at_ms: number, updated_at_ms: number, };
+export type GlossaryEntryRecord = { entry_id: string, scope: GlossaryScope, project_id?: string, workspace_id?: string, session_id?: string, term: string, term_key: string, aliases: Array<string>, expansion?: string, summary: string, context_note?: string, category: GlossaryCategoryKind, extra_senses: Array<GlossaryExtraSense>, source: GlossaryEntrySource, agent_driver_id?: string, agent_model?: string, created_at_ms: number, updated_at_ms: number, };
 
-export type GlossaryListParams = { workspace_id?: string, include_global?: boolean, };
+export type GlossaryListParams = { scope?: GlossaryScope, project_id?: string, workspace_id?: string, session_id?: string, include_global?: boolean, };
 
 export type GlossaryListResult = { entries: Array<GlossaryEntryRecord>, };
 
-export type GlossaryUpsertParams = { scope: GlossaryScope, workspace_id?: string, term: string, aliases: Array<string>, expansion?: string, summary: string, context_note?: string, category: GlossaryCategoryKind, extra_senses: Array<GlossaryExtraSense>, source?: GlossaryEntrySource, };
+export type GlossaryUpsertParams = { scope: GlossaryScope, project_id?: string, workspace_id?: string, session_id?: string, term: string, aliases: Array<string>, expansion?: string, summary: string, context_note?: string, category: GlossaryCategoryKind, extra_senses: Array<GlossaryExtraSense>, source?: GlossaryEntrySource, };
 
 export type GlossaryUpsertResult = { entry: GlossaryEntryRecord, };
 
@@ -728,7 +728,7 @@ export type GlossarySettingsUpdateParams = { annotations_enabled: boolean, highl
 
 export type GlossaryLanguage = "ja" | "en";
 
-export type GlossaryExplainParams = { workspace_id: string, term: string, 
+export type GlossaryExplainParams = { workspace_id: string, project_id?: string, session_id?: string, cache_scope?: GlossaryScope, term: string, 
 /**
  * 出現箇所前後の抜粋文脈（サーバー側でも `max_context_chars` 上限 400 文字 & 2 段階秘密マスクを強制適用）。
  */
@@ -747,6 +747,14 @@ cached: boolean,
  * `auto_cache = true` により保存された（または既存の）辞書レコード。
  */
 saved_entry?: GlossaryEntryRecord, input_tokens?: number, output_tokens?: number, duration_ms: number, };
+
+export type GlossaryScopeTarget = { scope: GlossaryScope, project_id?: string, workspace_id?: string, session_id?: string, };
+
+export type GlossaryConflictPolicy = "skip" | "overwrite";
+
+export type GlossaryImportScopeParams = { source: GlossaryScopeTarget, target: GlossaryScopeTarget, entry_ids?: Array<string>, conflict_policy: GlossaryConflictPolicy, };
+
+export type GlossaryImportScopeResult = { imported_count: number, overwritten_count: number, skipped_count: number, };
 
 export type FsBrowseEntryKind = "directory" | "file";
 
@@ -800,3 +808,103 @@ truncated: boolean,
  * ホスト OS 上で利用可能なクイックルート一覧（Home, `/` または `C:\`, `D:\` 等）。
  */
 quick_roots: Array<FsQuickRoot>, };
+
+export type FsPreviewImageParams = { workspace_id: string, session_id?: string, path: string, };
+
+export type FsPreviewImageResult = { mime_type: string, byte_length: number, data_base64: string, };
+
+export type ProjectRecord = { project_id: string, name: string, color?: string, description?: string, sort_order: number, is_collapsed: boolean, created_at_ms: number, updated_at_ms: number, };
+
+export type ProjectListResult = { projects: Array<ProjectRecord>, };
+
+export type ProjectCreateParams = { name: string, color?: string, description?: string, };
+
+export type ProjectUpdateParams = { project_id: string, name?: string, update_color: boolean, color?: string, update_description: boolean, description?: string, is_collapsed?: boolean, };
+
+export type ProjectDeleteParams = { project_id: string, };
+
+export type ProjectDeleteResult = { deleted: boolean, unassigned_session_ids: Array<string>, };
+
+export type ProjectReorderParams = { project_ids: Array<string>, };
+
+export type ProjectReorderResult = { projects: Array<ProjectRecord>, };
+
+export type WorkspaceUpdateParams = { workspace_id: string, name?: string, is_collapsed?: boolean, };
+
+export type WorkspaceReorderParams = { workspace_ids: Array<string>, };
+
+export type WorkspaceReorderResult = { workspaces: Array<WorkspaceRecord>, };
+
+export type WorkspaceSearchFilesParams = { workspace_id: string, query: string, limit?: number, };
+
+export type WorkspaceFileCandidate = { relative_path: string, is_dir: boolean, };
+
+export type WorkspaceSearchFilesResult = { files: Array<WorkspaceFileCandidate>, truncated: boolean, };
+
+export type WorkspaceListSkillsParams = { workspace_id: string, query?: string, };
+
+export type WorkspaceSkillItem = { name: string, description: string, source: string, path?: string, };
+
+export type WorkspaceListSkillsResult = { skills: Array<WorkspaceSkillItem>, };
+
+export type SessionUpdateParams = { session_id: string, title?: string, update_project: boolean, project_id?: string, update_model: boolean, model_override?: string, update_reasoning_effort: boolean, reasoning_effort?: string, };
+
+export type SessionDeleteParams = { session_id: string, force_stop: boolean, };
+
+export type SessionDeleteResult = { deleted: boolean, };
+
+export type SessionSetCompletedParams = { session_id: string, completed: boolean, };
+
+export type SessionSetCompletedResult = { session: SessionSummary, };
+
+export type SessionReorderScope = "workspace" | "project";
+
+export type SessionReorderParams = { scope: SessionReorderScope, workspace_id?: string, project_id?: string, session_ids: Array<string>, };
+
+export type SessionOrderEntry = { session_id: string, sort_order: number, project_sort_order: number, };
+
+export type SessionReorderResult = { updated: Array<SessionOrderEntry>, };
+
+export type PtyDeleteParams = { pty_id: string, force_kill: boolean, };
+
+export type PtyDeleteResult = { deleted: boolean, };
+
+export type PromptAttachmentKind = "image" | "text_file" | "binary_file" | "directory";
+
+export type SessionStageAttachmentParams = { session_id: string, file_name: string, mime_type?: string, data_base64: string, };
+
+export type StagedAttachment = { attachment_id: string, kind: PromptAttachmentKind, display_name: string, staged_path: string, mime_type?: string, byte_length: number, };
+
+export type PromptAttachmentInput = { "source": "staged", attachment_id: string, } | { "source": "host_path", path: string, kind: PromptAttachmentKind, };
+
+export type GithubIssueStateFilter = "open" | "closed" | "all";
+
+export type GithubSummaryParams = { workspace_id: string, state_filter?: GithubIssueStateFilter, label?: string, milestone?: string, force_refresh: boolean, };
+
+export type GithubAvailabilityStatus = "ready" | "not_git_repo" | "no_github_remote" | "gh_cli_missing" | "gh_unauthenticated" | "command_failed";
+
+export type GithubLabelChip = { name: string, color?: string, };
+
+export type GithubIssueItem = { number: number, title: string, state: string, url: string, labels: Array<GithubLabelChip>, milestone_title?: string, author_login?: string, updated_at: string, };
+
+export type GithubMilestoneItem = { number: number, title: string, state: string, open_issues: number, closed_issues: number, due_on?: string, description?: string, url?: string, };
+
+export type GithubSummaryResult = { status: GithubAvailabilityStatus, repo_slug?: string, remote_host?: string, guidance_message?: string, issues: Array<GithubIssueItem>, milestones: Array<GithubMilestoneItem>, available_labels: Array<string>, cached: boolean, fetched_at_ms: number, };
+
+export type UsageSummaryParams = { workspace_id?: string, session_id?: string, today_start_ms?: number, month_start_ms?: number, };
+
+export type UsageMetricsBucket = { turn_count: number, input_tokens: number, output_tokens: number, cached_input_tokens: number, cache_creation_input_tokens: number, estimated_cost_usd: number, unpriced_tokens: number, };
+
+export type UsagePeriodSummary = { today: UsageMetricsBucket, this_month: UsageMetricsBucket, all_time: UsageMetricsBucket, };
+
+export type BudgetGaugeItem = { used: number, limit: number, remaining: number, ratio: number, };
+
+export type SessionBudgetGauge = { harness_name: string, limits_configured: boolean, turns?: BudgetGaugeItem, input_tokens?: BudgetGaugeItem, cost_usd?: BudgetGaugeItem, };
+
+export type SessionUsageBreakdown = { session_id: string, workspace_id: string, title: string, driver_id: string, auth_layer: AuthLayer, model_label?: string, metrics: UsageMetricsBucket, compaction_count: number, budget_gauge?: SessionBudgetGauge, };
+
+export type QuotaNoteKind = "harness_budgeted" | "api_pay_as_you_go" | "plan_cli_managed" | "local_free";
+
+export type ProviderQuotaNote = { driver_or_provider_id: string, display_name: string, auth_layer: AuthLayer, configured: boolean, pricing_available: boolean, quota_note_kind: QuotaNoteKind, };
+
+export type UsageSummaryResult = { captured_at_ms: number, global: UsagePeriodSummary, workspace?: UsagePeriodSummary, active_session?: SessionUsageBreakdown, top_sessions: Array<SessionUsageBreakdown>, quota_notes: Array<ProviderQuotaNote>, };

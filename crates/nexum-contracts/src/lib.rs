@@ -12,6 +12,8 @@ use ts_rs::TS;
 pub mod fs_browser;
 pub mod glossary;
 pub mod harness;
+pub mod inspector;
+pub mod project;
 pub mod remote;
 pub mod remote_pwa;
 pub mod resources;
@@ -19,6 +21,8 @@ pub mod resources;
 pub use fs_browser::*;
 pub use glossary::*;
 pub use harness::*;
+pub use inspector::*;
+pub use project::*;
 pub use remote::*;
 pub use remote_pwa::*;
 pub use resources::*;
@@ -28,6 +32,8 @@ pub mod rpc_methods {
     pub use crate::fs_browser::rpc_methods::*;
     pub use crate::glossary::rpc_methods::*;
     pub use crate::harness::rpc_methods::*;
+    pub use crate::inspector::rpc_methods::*;
+    pub use crate::project::rpc_methods::*;
     pub use crate::remote::rpc_methods::*;
     pub use crate::remote_pwa::rpc_methods::*;
     pub use crate::resources::rpc_methods::*;
@@ -266,6 +272,11 @@ pub struct WorkspaceRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub dock_layout_json: Option<String>,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub is_collapsed: bool,
     #[ts(type = "number")]
     pub created_at_ms: u64,
     #[ts(type = "number")]
@@ -776,6 +787,27 @@ pub struct SessionSummary {
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub sort_order: i64,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub project_sort_order: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub completed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_turn_started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_output_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub harness_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -801,6 +833,12 @@ pub struct SessionListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub include_completed: Option<bool>,
 }
 
 /// `session.list` RPC 結果型。
@@ -834,6 +872,12 @@ pub struct SessionCreateParams {
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -854,6 +898,12 @@ pub struct SessionCreateParams {
 pub struct SessionSendTurnParams {
     pub session_id: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub attachments: Option<Vec<PromptAttachmentInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// `session.send_turn` RPC 結果型。
@@ -898,6 +948,9 @@ pub enum NormalizedAgentEvent {
     UserMessage {
         turn_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        attachments: Option<Vec<StagedAttachment>>,
     },
     TurnStarted {
         turn_id: String,
@@ -975,6 +1028,15 @@ pub enum NormalizedAgentEvent {
         input_tokens: u64,
         #[ts(type = "number")]
         output_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        cached_input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        cache_creation_input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        cost_microdollars: Option<u64>,
     },
     TurnFinished {
         turn_id: String,
@@ -1284,6 +1346,41 @@ pub enum DaemonEvent {
     SessionImported {
         import_record: ImportedSessionRecord,
         session: Box<SessionSummary>,
+    },
+    ProjectUpdated {
+        project: ProjectRecord,
+    },
+    ProjectDeleted {
+        project_id: String,
+        #[serde(default)]
+        unassigned_session_ids: Vec<String>,
+    },
+    WorkspacesReordered {
+        workspaces: Vec<WorkspaceRecord>,
+    },
+    ProjectsReordered {
+        projects: Vec<ProjectRecord>,
+    },
+    SessionsReordered {
+        scope: SessionReorderScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<String>,
+        orders: Vec<SessionOrderEntry>,
+    },
+    SessionDeleted {
+        session_id: String,
+        workspace_id: String,
+    },
+    PtyDeleted {
+        pty_id: String,
+        workspace_id: String,
+    },
+    GlossaryUpdated {
+        target: GlossaryScopeTarget,
     },
 }
 
@@ -1624,12 +1721,66 @@ pub fn render_typescript_definitions() -> String {
         GlossaryLanguage::decl(&config),
         GlossaryExplainParams::decl(&config),
         GlossaryExplainResult::decl(&config),
+        GlossaryScopeTarget::decl(&config),
+        GlossaryConflictPolicy::decl(&config),
+        GlossaryImportScopeParams::decl(&config),
+        GlossaryImportScopeResult::decl(&config),
         FsBrowseEntryKind::decl(&config),
         FsQuickRootKind::decl(&config),
         FsQuickRoot::decl(&config),
         FsBrowseEntry::decl(&config),
         FsBrowseLocalParams::decl(&config),
         FsBrowseLocalResult::decl(&config),
+        FsPreviewImageParams::decl(&config),
+        FsPreviewImageResult::decl(&config),
+        ProjectRecord::decl(&config),
+        ProjectListResult::decl(&config),
+        ProjectCreateParams::decl(&config),
+        ProjectUpdateParams::decl(&config),
+        ProjectDeleteParams::decl(&config),
+        ProjectDeleteResult::decl(&config),
+        ProjectReorderParams::decl(&config),
+        ProjectReorderResult::decl(&config),
+        WorkspaceUpdateParams::decl(&config),
+        WorkspaceReorderParams::decl(&config),
+        WorkspaceReorderResult::decl(&config),
+        WorkspaceSearchFilesParams::decl(&config),
+        WorkspaceFileCandidate::decl(&config),
+        WorkspaceSearchFilesResult::decl(&config),
+        WorkspaceListSkillsParams::decl(&config),
+        WorkspaceSkillItem::decl(&config),
+        WorkspaceListSkillsResult::decl(&config),
+        SessionUpdateParams::decl(&config),
+        SessionDeleteParams::decl(&config),
+        SessionDeleteResult::decl(&config),
+        SessionSetCompletedParams::decl(&config),
+        SessionSetCompletedResult::decl(&config),
+        SessionReorderScope::decl(&config),
+        SessionReorderParams::decl(&config),
+        SessionOrderEntry::decl(&config),
+        SessionReorderResult::decl(&config),
+        PtyDeleteParams::decl(&config),
+        PtyDeleteResult::decl(&config),
+        PromptAttachmentKind::decl(&config),
+        SessionStageAttachmentParams::decl(&config),
+        StagedAttachment::decl(&config),
+        PromptAttachmentInput::decl(&config),
+        GithubIssueStateFilter::decl(&config),
+        GithubSummaryParams::decl(&config),
+        GithubAvailabilityStatus::decl(&config),
+        GithubLabelChip::decl(&config),
+        GithubIssueItem::decl(&config),
+        GithubMilestoneItem::decl(&config),
+        GithubSummaryResult::decl(&config),
+        UsageSummaryParams::decl(&config),
+        UsageMetricsBucket::decl(&config),
+        UsagePeriodSummary::decl(&config),
+        BudgetGaugeItem::decl(&config),
+        SessionBudgetGauge::decl(&config),
+        SessionUsageBreakdown::decl(&config),
+        QuotaNoteKind::decl(&config),
+        ProviderQuotaNote::decl(&config),
+        UsageSummaryResult::decl(&config),
     ];
 
     let mut out = String::new();
@@ -2772,6 +2923,13 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             workflow_stage_id: None,
             worktree_path: None,
             model_override: None,
+            reasoning_effort: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
             last_error: None,
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
@@ -2943,7 +3101,9 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
         let entry = GlossaryEntryRecord {
             entry_id: "gls_1".to_owned(),
             scope: GlossaryScope::Workspace,
+            project_id: None,
             workspace_id: Some("ws_1".to_owned()),
+            session_id: None,
             term: "C1".to_owned(),
             term_key: "C1".to_owned(),
             aliases: vec!["Branch Coverage".to_owned()],
@@ -2969,7 +3129,10 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
         assert_eq!(decoded_entry, entry);
 
         let list_params = GlossaryListParams {
+            scope: None,
+            project_id: None,
             workspace_id: Some("ws_1".to_owned()),
+            session_id: None,
             include_global: Some(true),
         };
         let decoded_list_params: GlossaryListParams = serde_json::from_str(
@@ -2980,7 +3143,9 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
 
         let upsert_params = GlossaryUpsertParams {
             scope: GlossaryScope::Workspace,
+            project_id: None,
             workspace_id: Some("ws_1".to_owned()),
+            session_id: None,
             term: "C1".to_owned(),
             aliases: vec!["Branch Coverage".to_owned()],
             expansion: Some("Branch Coverage".to_owned()),
@@ -3017,6 +3182,9 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
 
         let explain_params = GlossaryExplainParams {
             workspace_id: "ws_1".to_owned(),
+            project_id: None,
+            session_id: None,
+            cache_scope: None,
             term: "C1".to_owned(),
             context_excerpt: "C1カバレッジを計測する".to_owned(),
             language: GlossaryLanguage::Ja,
@@ -3232,6 +3400,275 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             "FsBrowseEntry",
             "FsBrowseLocalParams",
             "FsBrowseLocalResult",
+        ] {
+            assert!(
+                ts.contains(&format!("export type {type_name} =")),
+                "missing TS export for {type_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_5統合共有契約がjsonラウンドトリップしts定義に不整型を含まない() {
+        assert_eq!(rpc_methods::PROJECT_LIST, "project.list");
+        assert_eq!(rpc_methods::PROJECT_CREATE, "project.create");
+        assert_eq!(rpc_methods::PROJECT_UPDATE, "project.update");
+        assert_eq!(rpc_methods::PROJECT_DELETE, "project.delete");
+        assert_eq!(rpc_methods::PROJECT_REORDER, "project.reorder");
+        assert_eq!(rpc_methods::WORKSPACE_UPDATE, "workspace.update");
+        assert_eq!(rpc_methods::WORKSPACE_REORDER, "workspace.reorder");
+        assert_eq!(
+            rpc_methods::WORKSPACE_SEARCH_FILES,
+            "workspace.search_files"
+        );
+        assert_eq!(rpc_methods::WORKSPACE_LIST_SKILLS, "workspace.list_skills");
+        assert_eq!(rpc_methods::SESSION_UPDATE, "session.update");
+        assert_eq!(rpc_methods::SESSION_DELETE, "session.delete");
+        assert_eq!(rpc_methods::SESSION_SET_COMPLETED, "session.set_completed");
+        assert_eq!(rpc_methods::SESSION_REORDER, "session.reorder");
+        assert_eq!(
+            rpc_methods::SESSION_STAGE_ATTACHMENT,
+            "session.stage_attachment"
+        );
+        assert_eq!(rpc_methods::PTY_DELETE, "pty.delete");
+        assert_eq!(rpc_methods::GITHUB_SUMMARY, "github.summary");
+        assert_eq!(rpc_methods::USAGE_SUMMARY, "usage.summary");
+        assert_eq!(rpc_methods::GLOSSARY_IMPORT_SCOPE, "glossary.import_scope");
+        assert_eq!(rpc_methods::FS_PREVIEW_IMAGE, "fs.preview_image");
+
+        let project = ProjectRecord {
+            project_id: "proj_1".to_owned(),
+            name: "Core Platform".to_owned(),
+            color: Some("#3b82f6".to_owned()),
+            description: Some("横断プロジェクト".to_owned()),
+            sort_order: 1000,
+            is_collapsed: false,
+            created_at_ms: 1_765_700_000_000,
+            updated_at_ms: 1_765_700_000_100,
+        };
+        let decoded_project: ProjectRecord = serde_json::from_str(
+            &serde_json::to_string(&project).expect("serialize ProjectRecord"),
+        )
+        .expect("deserialize ProjectRecord");
+        assert_eq!(decoded_project, project);
+
+        let send_turn = SessionSendTurnParams {
+            session_id: "ses_1".to_owned(),
+            prompt: "確認してください".to_owned(),
+            attachments: Some(vec![
+                PromptAttachmentInput::Staged {
+                    attachment_id: "att_1".to_owned(),
+                },
+                PromptAttachmentInput::HostPath {
+                    path: "/repo/docs".to_owned(),
+                    kind: PromptAttachmentKind::Directory,
+                },
+            ]),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        let decoded_send_turn: SessionSendTurnParams = serde_json::from_str(
+            &serde_json::to_string(&send_turn).expect("serialize SessionSendTurnParams"),
+        )
+        .expect("deserialize SessionSendTurnParams");
+        assert_eq!(decoded_send_turn, send_turn);
+
+        // 旧形式 JSON からの後方互換デシリアライズ
+        let legacy_workspace: WorkspaceRecord = serde_json::from_str(
+            r#"{
+                "workspace_id": "ws_v14",
+                "name": "Legacy",
+                "root_path": "/repo/legacy",
+                "is_git_repo": true,
+                "created_at_ms": 1700000000000,
+                "updated_at_ms": 1700000000100
+            }"#,
+        )
+        .expect("deserialize legacy v1.4 WorkspaceRecord");
+        assert_eq!(legacy_workspace.workspace_id, "ws_v14");
+        assert_eq!(legacy_workspace.sort_order, 0);
+        assert!(!legacy_workspace.is_collapsed);
+        assert!(legacy_workspace.dock_layout_json.is_none());
+
+        let legacy_session: SessionSummary = serde_json::from_str(
+            r#"{
+                "session_id": "ses_v14",
+                "workspace_id": "ws_v14",
+                "driver_id": "mock",
+                "title": "Legacy Session",
+                "status": "idle",
+                "target": { "kind": "local", "working_dir": "/repo/legacy" },
+                "created_at_ms": 1700000000000,
+                "updated_at_ms": 1700000000100
+            }"#,
+        )
+        .expect("deserialize legacy v1.4 SessionSummary");
+        assert_eq!(legacy_session.session_id, "ses_v14");
+        assert!(legacy_session.project_id.is_none());
+        assert_eq!(legacy_session.sort_order, 0);
+        assert_eq!(legacy_session.project_sort_order, 0);
+        assert!(legacy_session.completed_at_ms.is_none());
+        assert!(legacy_session.reasoning_effort.is_none());
+        assert!(legacy_session.last_turn_started_at_ms.is_none());
+        assert!(legacy_session.last_output_at_ms.is_none());
+
+        let legacy_send_turn: SessionSendTurnParams =
+            serde_json::from_str(r#"{"session_id":"ses_1","prompt":"hello"}"#)
+                .expect("deserialize legacy SessionSendTurnParams");
+        assert!(legacy_send_turn.attachments.is_none());
+        assert!(legacy_send_turn.reasoning_effort.is_none());
+
+        let legacy_usage: NormalizedAgentEvent = serde_json::from_str(
+            r#"{"kind":"usage_reported","input_tokens":100,"output_tokens":50}"#,
+        )
+        .expect("deserialize legacy UsageReported");
+        assert_eq!(
+            legacy_usage,
+            NormalizedAgentEvent::UsageReported {
+                turn_id: None,
+                input_tokens: 100,
+                output_tokens: 50,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                cost_microdollars: None,
+            }
+        );
+
+        let usage_result = UsageSummaryResult {
+            captured_at_ms: 1_765_700_000_500,
+            global: UsagePeriodSummary::default(),
+            workspace: Some(UsagePeriodSummary::default()),
+            active_session: Some(SessionUsageBreakdown {
+                session_id: "ses_1".to_owned(),
+                workspace_id: "ws_1".to_owned(),
+                title: "Session 1".to_owned(),
+                driver_id: "nexum-harness".to_owned(),
+                auth_layer: AuthLayer::ApiKeyOrIam,
+                model_label: Some("openai::gpt-4.1-mini".to_owned()),
+                metrics: UsageMetricsBucket {
+                    turn_count: 3,
+                    input_tokens: 1200,
+                    output_tokens: 600,
+                    cached_input_tokens: 300,
+                    cache_creation_input_tokens: 100,
+                    estimated_cost_usd: 0.0125,
+                    unpriced_tokens: 0,
+                },
+                compaction_count: 1,
+                budget_gauge: Some(SessionBudgetGauge {
+                    harness_name: "default".to_owned(),
+                    limits_configured: true,
+                    turns: Some(BudgetGaugeItem {
+                        used: 3.0,
+                        limit: 20.0,
+                        remaining: 17.0,
+                        ratio: 0.15,
+                    }),
+                    input_tokens: None,
+                    cost_usd: None,
+                }),
+            }),
+            top_sessions: vec![],
+            quota_notes: vec![ProviderQuotaNote {
+                driver_or_provider_id: "nexum-harness".to_owned(),
+                display_name: "Nexum Harness".to_owned(),
+                auth_layer: AuthLayer::ApiKeyOrIam,
+                configured: true,
+                pricing_available: true,
+                quota_note_kind: QuotaNoteKind::HarnessBudgeted,
+            }],
+        };
+        let decoded_usage: UsageSummaryResult = serde_json::from_str(
+            &serde_json::to_string(&usage_result).expect("serialize UsageSummaryResult"),
+        )
+        .expect("deserialize UsageSummaryResult");
+        assert_eq!(decoded_usage, usage_result);
+
+        let import_params = GlossaryImportScopeParams {
+            source: GlossaryScopeTarget {
+                scope: GlossaryScope::Project,
+                project_id: Some("proj_1".to_owned()),
+                workspace_id: None,
+                session_id: None,
+            },
+            target: GlossaryScopeTarget {
+                scope: GlossaryScope::Session,
+                project_id: None,
+                workspace_id: None,
+                session_id: Some("ses_1".to_owned()),
+            },
+            entry_ids: Some(vec!["gls_1".to_owned()]),
+            conflict_policy: GlossaryConflictPolicy::Overwrite,
+        };
+        let decoded_import: GlossaryImportScopeParams = serde_json::from_str(
+            &serde_json::to_string(&import_params).expect("serialize GlossaryImportScopeParams"),
+        )
+        .expect("deserialize GlossaryImportScopeParams");
+        assert_eq!(decoded_import, import_params);
+
+        let ts = render_typescript_definitions();
+        assert!(
+            !ts.contains("bigint"),
+            "TS definitions must not contain bigint"
+        );
+        assert!(
+            !ts.contains("Record<symbol, never>"),
+            "TS definitions must not contain Record<symbol, never>"
+        );
+        for type_name in [
+            "ProjectRecord",
+            "ProjectListResult",
+            "ProjectCreateParams",
+            "ProjectUpdateParams",
+            "ProjectDeleteParams",
+            "ProjectDeleteResult",
+            "ProjectReorderParams",
+            "ProjectReorderResult",
+            "WorkspaceUpdateParams",
+            "WorkspaceReorderParams",
+            "WorkspaceReorderResult",
+            "WorkspaceSearchFilesParams",
+            "WorkspaceFileCandidate",
+            "WorkspaceSearchFilesResult",
+            "WorkspaceListSkillsParams",
+            "WorkspaceSkillItem",
+            "WorkspaceListSkillsResult",
+            "SessionUpdateParams",
+            "SessionDeleteParams",
+            "SessionDeleteResult",
+            "SessionSetCompletedParams",
+            "SessionSetCompletedResult",
+            "SessionReorderScope",
+            "SessionReorderParams",
+            "SessionOrderEntry",
+            "SessionReorderResult",
+            "PtyDeleteParams",
+            "PtyDeleteResult",
+            "PromptAttachmentKind",
+            "SessionStageAttachmentParams",
+            "StagedAttachment",
+            "PromptAttachmentInput",
+            "GithubIssueStateFilter",
+            "GithubSummaryParams",
+            "GithubAvailabilityStatus",
+            "GithubLabelChip",
+            "GithubIssueItem",
+            "GithubMilestoneItem",
+            "GithubSummaryResult",
+            "UsageSummaryParams",
+            "UsageMetricsBucket",
+            "UsagePeriodSummary",
+            "BudgetGaugeItem",
+            "SessionBudgetGauge",
+            "SessionUsageBreakdown",
+            "QuotaNoteKind",
+            "ProviderQuotaNote",
+            "UsageSummaryResult",
+            "GlossaryScopeTarget",
+            "GlossaryConflictPolicy",
+            "GlossaryImportScopeParams",
+            "GlossaryImportScopeResult",
+            "FsPreviewImageParams",
+            "FsPreviewImageResult",
         ] {
             assert!(
                 ts.contains(&format!("export type {type_name} =")),

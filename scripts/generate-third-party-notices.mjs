@@ -29,6 +29,7 @@ export const WEB_ALLOWED_LICENSES = new Set([
   "CC0-1.0",
   "BlueOak-1.0.0",
   "Python-2.0",
+  "Unlicense",
 ]);
 
 export const WEB_FORBIDDEN_PACKAGES = new Set([
@@ -60,6 +61,7 @@ const FALLBACK_LICENSE_PREFERENCE = [
   "CDLA-Permissive-2.0",
   "BlueOak-1.0.0",
   "Python-2.0",
+  "Unlicense",
   "MPL-2.0",
 ];
 
@@ -703,6 +705,73 @@ function extractNpmLicenseString(pkgJson) {
   return "";
 }
 
+const CANONICAL_SPDX_MIT_BODY = [
+  'Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:',
+  "The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.",
+  'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.',
+].join(" ");
+
+function isCanonicalSpdxMitLicenseText(raw) {
+  const normalized = normalizeLf(raw);
+  const grantMarker = "Permission is hereby granted,";
+  const grantIdx = normalized.indexOf(grantMarker);
+  if (grantIdx === -1) return false;
+
+  const preamble = normalized.slice(0, grantIdx);
+  const lastNewlineIdx = preamble.lastIndexOf("\n");
+  const sameLinePrefix = lastNewlineIdx === -1 ? preamble : preamble.slice(lastNewlineIdx + 1);
+  if (sameLinePrefix.trim() !== "") return false;
+
+  const headerPart = lastNewlineIdx === -1 ? "" : preamble.slice(0, lastNewlineIdx);
+  const headerLines = headerPart ? headerPart.split("\n") : [];
+  for (const line of headerLines) {
+    const trimmed = line.trim();
+    if (trimmed === "") continue;
+    if (/^(?:The\s+)?MIT License(?:\s*\(MIT\))?$/i.test(trimmed)) continue;
+    if (/^Copyright\b/i.test(trimmed)) continue;
+    return false;
+  }
+
+  const bodyCompact = normalized.slice(grantIdx).replace(/\s+/g, " ").trim();
+  return bodyCompact === CANONICAL_SPDX_MIT_BODY;
+}
+
+/**
+ * `package.json` に `license` フィールドが欠落しているパッケージ（例: `khroma@2.1.0`）について、
+ * パッケージ直下に同梱された全 `LICENSE*` 候補ファイルを検査し、すべてが SPDX 標準 MIT 全文と
+ * 完全一致する場合のみ `"MIT"` を返す。1 件でも非標準本文が含まれる場合は `""` を返す。
+ */
+export function inferNpmLicenseFromBundledFile(pkgDir) {
+  if (!pkgDir || !existsSync(pkgDir)) return "";
+  let entries;
+  try {
+    entries = readdirSync(pkgDir).sort(asciiCompare);
+  } catch {
+    return "";
+  }
+  const candidateFiles = [];
+  for (const entry of entries) {
+    if (!LICENSE_FILE_RE.test(entry)) continue;
+    const fullPath = path.join(pkgDir, entry);
+    let st;
+    try {
+      st = statSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (!st.isFile()) continue;
+    candidateFiles.push(fullPath);
+  }
+  if (candidateFiles.length === 0) return "";
+  for (const fullPath of candidateFiles) {
+    const raw = readUtf8TextFile(fullPath);
+    if (raw === null || !isCanonicalSpdxMitLicenseText(raw)) {
+      return "";
+    }
+  }
+  return "MIT";
+}
+
 function extractNpmRepoUrl(pkgJson) {
   if (typeof pkgJson.repository === "string") {
     return sanitizeHttpUrl(pkgJson.repository);
@@ -798,7 +867,8 @@ function collectWebDependencies(rootDir, spdxDir) {
         const key = `${pkgName}@${pkgVersion}`;
 
         if (!deduped.has(key)) {
-          const licenseExpr = extractNpmLicenseString(depPkg);
+          const licenseExpr =
+            extractNpmLicenseString(depPkg) || inferNpmLicenseFromBundledFile(resolvedDir);
           const evalResult = validateWebPackage(pkgName, pkgVersion, licenseExpr, depPkg);
           const { licenseFiles, noticeFiles } = collectPackageTexts(
             resolvedDir,

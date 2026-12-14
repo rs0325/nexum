@@ -705,6 +705,7 @@ pub fn turns_to_normalized_events(
                 events.push(NormalizedAgentEvent::UserMessage {
                     turn_id: turn.turn_id.clone(),
                     content: turn.text.clone(),
+                    attachments: None,
                 });
             }
             ImportedRole::Assistant => {

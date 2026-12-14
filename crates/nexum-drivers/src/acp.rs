@@ -1244,6 +1244,9 @@ async fn handle_session_update(
                     turn_id: turn_id.map(str::to_owned),
                     input_tokens: usage.used,
                     output_tokens: 0,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                    cost_microdollars: None,
                 })
                 .await;
         }
