@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use base64::Engine as _;
 use nexum_contracts::{
-    ErrorCode, FsBrowseEntryKind, FsBrowseLocalResult, FsQuickRootKind, JSONRPC_VERSION,
-    JsonRpcRequest, JsonRpcResponse, WorkspaceRecord,
+    ErrorCode, FsBrowseEntryKind, FsBrowseLocalResult, FsPreviewImageResult, FsQuickRootKind,
+    JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse, WorkspaceRecord, rpc_methods,
 };
 use nexum_core::secrets::{SecretStore, SecretStoreError, SecretString};
 use nexumd::{DaemonOptions, RunningDaemon, ServerConfig, start_daemon_with_options};
@@ -381,6 +382,565 @@ async fn fs_browse_local_lists_filters_truncates_navigates_and_blocks_unsafe_pat
             "unexpected error code for {bad_path:?}: {err:?}"
         );
     }
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon shutdown");
+}
+
+async fn rpc_err_code(
+    client: &Client,
+    addr: SocketAddr,
+    token: &str,
+    method: &str,
+    params: Option<Value>,
+) -> ErrorCode {
+    let (status, body) = rpc_raw(client, addr, Some(token), method, params).await;
+    assert_eq!(status, StatusCode::OK, "expected JSON-RPC error: {body}");
+    let rpc_resp: JsonRpcResponse = serde_json::from_value(body).expect("parse JsonRpcResponse");
+    rpc_resp.error.expect("expected RPC error").code
+}
+
+#[tokio::test]
+async fn fs_preview_image_serves_valid_raster_images_and_blocks_all_security_violations() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let ws_root = tmp.path().join("workspace");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(ws_root.join("assets")).expect("create ws assets");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    // 最小有効ラスタ 4 形式バイナリ（PNG / JPEG / GIF / WebP）
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    ];
+    let jpeg_bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    let gif_bytes: Vec<u8> = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
+    let webp_bytes: Vec<u8> =
+        b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00\x00\x00\x00\x00".to_vec();
+
+    let png_path = ws_root.join("assets").join("sample.png");
+    let jpeg_path = ws_root.join("assets").join("photo.JPG");
+    let gif_path = ws_root.join("assets").join("anim.gif");
+    let webp_path = ws_root.join("assets").join("banner.webp");
+    fs::write(&png_path, &png_bytes).expect("write png");
+    fs::write(&jpeg_path, &jpeg_bytes).expect("write jpeg");
+    fs::write(&gif_path, &gif_bytes).expect("write gif");
+    fs::write(&webp_path, &webp_bytes).expect("write webp");
+
+    // 悪性・不正テストファイル群
+    let svg_path = ws_root.join("assets").join("vector.svg");
+    fs::write(
+        &svg_path,
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+    )
+    .expect("write svg");
+
+    let spoofed_svg_as_png = ws_root.join("assets").join("spoofed_svg.png");
+    fs::write(&spoofed_svg_as_png, b"<svg><script>alert(1)</script></svg>")
+        .expect("write spoofed svg");
+
+    let spoofed_html_as_png = ws_root.join("assets").join("spoofed_html.png");
+    fs::write(
+        &spoofed_html_as_png,
+        b"<!DOCTYPE html><html><body>hi</body></html>",
+    )
+    .expect("write spoofed html");
+
+    let spoofed_png_as_svg = ws_root.join("assets").join("spoofed.svg");
+    fs::write(&spoofed_png_as_svg, &png_bytes).expect("write spoofed png as svg");
+
+    let mismatched_ext = ws_root.join("assets").join("wrong_ext.jpg");
+    fs::write(&mismatched_ext, &png_bytes).expect("write wrong ext");
+
+    // 8 MiB + 1 byte の超過 PNG
+    let oversized_path = ws_root.join("assets").join("oversized.png");
+    let mut oversized = vec![0u8; 8 * 1024 * 1024 + 1];
+    oversized[..png_bytes.len()].copy_from_slice(&png_bytes);
+    fs::write(&oversized_path, &oversized).expect("write oversized png");
+
+    // 境界外ファイル + シンボリックリンク脱出
+    let outside_png = outside_dir.join("secret_outside.png");
+    fs::write(&outside_png, &png_bytes).expect("write outside png");
+
+    let symlink_escape = ws_root.join("assets").join("escape_link.png");
+    #[cfg(unix)]
+    let symlink_created = std::os::unix::fs::symlink(&outside_png, &symlink_escape).is_ok();
+    #[cfg(windows)]
+    let symlink_created = std::os::windows::fs::symlink_file(&outside_png, &symlink_escape).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let symlink_created = false;
+
+    let daemon = start_test_daemon(data_dir.clone()).await;
+    let client = Client::new();
+
+    let ws: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": ws_root.to_string_lossy() })),
+    )
+    .await;
+
+    // 管理 Worktree 内画像（許可対象）
+    let wt_dir = data_dir
+        .join("worktrees")
+        .join(&ws.workspace_id)
+        .join("wt1");
+    fs::create_dir_all(&wt_dir).expect("create managed worktree dir");
+    let wt_png = wt_dir.join("diagram.png");
+    fs::write(&wt_png, &png_bytes).expect("write wt png");
+
+    // <data_dir> 直下の秘密 PNG（拒否対象）
+    let data_dir_secret_png = data_dir.join("secret.png");
+    fs::write(&data_dir_secret_png, &png_bytes).expect("write data_dir secret png");
+
+    // 1. 未認証リクエストは 401
+    let (status, _) = rpc_raw(
+        &client,
+        daemon.addr,
+        None,
+        rpc_methods::FS_PREVIEW_IMAGE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": "assets/sample.png",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 2. ラスタ 4 形式の正常取得（相対パス & 絶対パス & file:// ローカル URL & 管理 Worktree）
+    for (path_arg, expected_mime, expected_bytes) in [
+        ("assets/sample.png".to_owned(), "image/png", &png_bytes),
+        (
+            url::Url::from_file_path(&png_path)
+                .expect("file url")
+                .to_string(),
+            "image/png",
+            &png_bytes,
+        ),
+        (
+            jpeg_path.to_string_lossy().into_owned(),
+            "image/jpeg",
+            &jpeg_bytes,
+        ),
+        (
+            gif_path.to_string_lossy().into_owned(),
+            "image/gif",
+            &gif_bytes,
+        ),
+        (
+            webp_path.to_string_lossy().into_owned(),
+            "image/webp",
+            &webp_bytes,
+        ),
+        (
+            wt_png.to_string_lossy().into_owned(),
+            "image/png",
+            &png_bytes,
+        ),
+    ] {
+        let res: FsPreviewImageResult = rpc_ok(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_PREVIEW_IMAGE,
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "path": path_arg,
+            })),
+        )
+        .await;
+        assert_eq!(res.mime_type, expected_mime);
+        assert_eq!(res.byte_length, expected_bytes.len() as u64);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&res.data_base64)
+            .expect("decode base64");
+        assert_eq!(&decoded, expected_bytes);
+    }
+
+    // 3. SVG・拡張子偽装・8 MiB 超過・ディレクトリは InvalidParams で拒否
+    for bad_target in [
+        svg_path.to_string_lossy().into_owned(),
+        spoofed_svg_as_png.to_string_lossy().into_owned(),
+        spoofed_html_as_png.to_string_lossy().into_owned(),
+        spoofed_png_as_svg.to_string_lossy().into_owned(),
+        mismatched_ext.to_string_lossy().into_owned(),
+        oversized_path.to_string_lossy().into_owned(),
+        ws_root.join("assets").to_string_lossy().into_owned(),
+    ] {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_PREVIEW_IMAGE,
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "path": bad_target,
+            })),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::InvalidParams,
+            "expected InvalidParams for {bad_target}"
+        );
+    }
+
+    // 4. 境界外・.. トラバーサル・UNC・file:// リモートホスト・<data_dir> 秘密ファイルは PermissionDenied で拒否
+    let mut denied_targets = vec![
+        outside_png.to_string_lossy().into_owned(),
+        "../outside/secret_outside.png".to_owned(),
+        "file://evil.example/share/pic.png".to_owned(),
+        r"\\server\share\pic.png".to_owned(),
+        "//server/share/pic.png".to_owned(),
+        data_dir.join("daemon.token").to_string_lossy().into_owned(),
+        data_dir.join("state.db").to_string_lossy().into_owned(),
+        data_dir_secret_png.to_string_lossy().into_owned(),
+    ];
+    if symlink_created {
+        denied_targets.push(symlink_escape.to_string_lossy().into_owned());
+    }
+
+    for denied_path in denied_targets {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_PREVIEW_IMAGE,
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "path": denied_path,
+            })),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::PermissionDenied,
+            "expected PermissionDenied for {denied_path}"
+        );
+    }
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon shutdown");
+}
+
+async fn insert_test_session(
+    data_dir: &Path,
+    session_id: &str,
+    workspace_id: &str,
+    working_dir: &Path,
+) {
+    let db_path = data_dir.join("state.db");
+    let db_url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let pool = sqlx::SqlitePool::connect(&db_url)
+        .await
+        .expect("connect state.db");
+    let target_json = serde_json::to_string(&nexum_contracts::ExecutionTarget::Local {
+        working_dir: working_dir.to_string_lossy().into_owned(),
+    })
+    .expect("serialize target");
+    sqlx::query(
+        "INSERT INTO sessions \
+         (session_id, workspace_id, driver_id, title, status, target_json, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, 'test-driver', ?3, 'idle', ?4, 1000, 1000)",
+    )
+    .bind(session_id)
+    .bind(workspace_id)
+    .bind(format!("Session {session_id}"))
+    .bind(target_json)
+    .execute(&pool)
+    .await
+    .expect("insert test session");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn fs_preview_image_enforces_session_attachment_sibling_worktree_url_riff_and_dir_symlink_boundaries()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let ws_root = tmp.path().join("workspace");
+    let ws_sibling = tmp.path().join("workspace-secret");
+    let ws2_root = tmp.path().join("workspace_two");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(ws_root.join("assets")).expect("create ws assets");
+    fs::create_dir_all(&ws_sibling).expect("create sibling dir");
+    fs::create_dir_all(&ws2_root).expect("create ws2 root");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    ];
+    let ws_png = ws_root.join("assets").join("sample.png");
+    let sibling_png = ws_sibling.join("secret.png");
+    let outside_png = outside_dir.join("secret_outside.png");
+    let fake_riff_webp = ws_root.join("assets").join("fake_wav.webp");
+    fs::write(&ws_png, &png_bytes).expect("write ws png");
+    fs::write(&sibling_png, &png_bytes).expect("write sibling png");
+    fs::write(&outside_png, &png_bytes).expect("write outside png");
+    fs::write(
+        &fake_riff_webp,
+        b"RIFF\x10\x00\x00\x00WAVEfmt \x10\x00\x00\x00",
+    )
+    .expect("write fake wav webp");
+
+    // 途中ディレクトリ symlink 脱出（Unix は必須成功、Windows は権限有無で安全分岐）
+    let dir_link = ws_root.join("assets").join("dir_link");
+    #[cfg(unix)]
+    let dir_symlink_created = {
+        std::os::unix::fs::symlink(&outside_dir, &dir_link).expect("create unix dir symlink");
+        true
+    };
+    #[cfg(windows)]
+    let dir_symlink_created = std::os::windows::fs::symlink_dir(&outside_dir, &dir_link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let dir_symlink_created = false;
+
+    let daemon = start_test_daemon(data_dir.clone()).await;
+    let client = Client::new();
+
+    let ws1: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": ws_root.to_string_lossy() })),
+    )
+    .await;
+    let ws2: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": ws2_root.to_string_lossy() })),
+    )
+    .await;
+
+    // 同一 WS のプレフィックス衝突セッション（sid_a vs sid_a_2）と別 WS のセッションを作成
+    insert_test_session(&data_dir, "sid_a", &ws1.workspace_id, &ws_root).await;
+    insert_test_session(&data_dir, "sid_a_2", &ws1.workspace_id, &ws_root).await;
+    insert_test_session(&data_dir, "sid_other_ws", &ws2.workspace_id, &ws2_root).await;
+
+    // 1. セッション添付領域の境界検証
+    let att_a_dir = data_dir.join("attachments").join("sid_a");
+    let att_a2_dir = data_dir.join("attachments").join("sid_a_2");
+    fs::create_dir_all(&att_a_dir).expect("create att sid_a");
+    fs::create_dir_all(&att_a2_dir).expect("create att sid_a_2");
+    let att_a_png = att_a_dir.join("a.png");
+    let att_a2_png = att_a2_dir.join("b.png");
+    fs::write(&att_a_png, &png_bytes).expect("write att a.png");
+    fs::write(&att_a2_png, &png_bytes).expect("write att b.png");
+
+    // 自セッション添付画像は成功
+    let att_ok: FsPreviewImageResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_PREVIEW_IMAGE,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "session_id": "sid_a",
+            "path": att_a_png.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(att_ok.mime_type, "image/png");
+    assert_eq!(att_ok.byte_length, png_bytes.len() as u64);
+
+    // session_id 未指定・別 session_id（プレフィックス一致 sid_a vs sid_a_2 含む）・別 WS の session_id はすべて PermissionDenied
+    for (sid_opt, target_path, label) in [
+        (None, &att_a_png, "omitted session_id"),
+        (
+            Some("sid_a_2"),
+            &att_a_png,
+            "different session_id accessing sid_a",
+        ),
+        (
+            Some("sid_a"),
+            &att_a2_png,
+            "prefix-matching sid_a accessing sid_a_2",
+        ),
+        (
+            Some("sid_other_ws"),
+            &att_a_png,
+            "other workspace session_id",
+        ),
+    ] {
+        let mut payload = json!({
+            "workspace_id": ws1.workspace_id,
+            "path": target_path.to_string_lossy(),
+        });
+        if let Some(sid) = sid_opt {
+            payload["session_id"] = json!(sid);
+        }
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_PREVIEW_IMAGE,
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::PermissionDenied,
+            "expected PermissionDenied for {label}"
+        );
+    }
+
+    // 2. 兄弟プレフィックス衝突（<tmp>/workspace 許可に対し <tmp>/workspace-secret/secret.png は PermissionDenied）
+    let sibling_code = rpc_err_code(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_PREVIEW_IMAGE,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "path": sibling_png.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(sibling_code, ErrorCode::PermissionDenied);
+
+    // 3. 別ワークスペースの管理 Worktree（<data_dir>/worktrees/<ws2>/wt1/a.png は ws1 から PermissionDenied）
+    let other_wt_dir = data_dir
+        .join("worktrees")
+        .join(&ws2.workspace_id)
+        .join("wt1");
+    fs::create_dir_all(&other_wt_dir).expect("create other ws worktree");
+    let other_wt_png = other_wt_dir.join("a.png");
+    fs::write(&other_wt_png, &png_bytes).expect("write other ws wt png");
+    let other_wt_code = rpc_err_code(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_PREVIEW_IMAGE,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "path": other_wt_png.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(other_wt_code, ErrorCode::PermissionDenied);
+
+    // 4. file://localhost/... 正常系、file://127.0.0.1/c$/... 拒否、パーセントエンコード拒否、NTFS ADS 拒否
+    let mut localhost_url = url::Url::from_file_path(&ws_png).expect("file url");
+    localhost_url
+        .set_host(Some("localhost"))
+        .expect("set localhost host");
+    let localhost_res: FsPreviewImageResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_PREVIEW_IMAGE,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "path": localhost_url.to_string(),
+        })),
+    )
+    .await;
+    assert_eq!(localhost_res.mime_type, "image/png");
+
+    let base_assets_url = url::Url::from_file_path(ws_root.join("assets"))
+        .expect("assets file url")
+        .to_string();
+    for (bad_url, expected_code) in [
+        (
+            "file://127.0.0.1/c$/secret.png".to_owned(),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            format!("{base_assets_url}/%2e%2e/assets/sample.png"),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            format!("{base_assets_url}%2fsample.png"),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            format!("{base_assets_url}%5csample.png"),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            format!("{base_assets_url}/sample%00.png"),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            "assets/a.txt:stream.png".to_owned(),
+            ErrorCode::PermissionDenied,
+        ),
+    ] {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_PREVIEW_IMAGE,
+            Some(json!({
+                "workspace_id": ws1.workspace_id,
+                "path": bad_url,
+            })),
+        )
+        .await;
+        assert_eq!(code, expected_code, "unexpected error code for {bad_url}");
+    }
+
+    // 5. RIFF...WAVEfmt （非 WebP RIFF の .webp 偽装）拒否
+    let riff_code = rpc_err_code(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_PREVIEW_IMAGE,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "path": fake_riff_webp.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(riff_code, ErrorCode::InvalidParams);
+
+    // 6. 途中ディレクトリ symlink 脱出（ws_root/assets/dir_link -> outside_dir）拒否
+    if dir_symlink_created {
+        let symlink_dir_code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_PREVIEW_IMAGE,
+            Some(json!({
+                "workspace_id": ws1.workspace_id,
+                "path": "assets/dir_link/secret_outside.png",
+            })),
+        )
+        .await;
+        assert_eq!(symlink_dir_code, ErrorCode::PermissionDenied);
+    }
+
+    // 存在しないファイルの NotFound エラー文言に "file not found" が含まれ \\?\ が混入しないこと
+    let (nf_status, nf_body) = rpc_raw(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        rpc_methods::FS_PREVIEW_IMAGE,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "path": "assets/does_not_exist.png",
+        })),
+    )
+    .await;
+    assert_eq!(nf_status, StatusCode::OK);
+    let nf_resp: JsonRpcResponse = serde_json::from_value(nf_body).expect("parse JsonRpcResponse");
+    let nf_err = nf_resp.error.expect("expected NotFound error");
+    assert_eq!(nf_err.code, ErrorCode::NotFound);
+    assert!(
+        nf_err.message.contains("file not found"),
+        "expected 'file not found' in message, got: {}",
+        nf_err.message
+    );
+    assert!(
+        !nf_err.message.contains(r"\\?\"),
+        "windows verbatim prefix must not leak in message: {}",
+        nf_err.message
+    );
 
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");

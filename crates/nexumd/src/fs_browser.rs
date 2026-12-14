@@ -7,20 +7,23 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use nexum_contracts::{
-    ErrorCode, FsBrowseEntry, FsBrowseEntryKind, FsBrowseLocalParams, FsBrowseLocalResult,
-    FsQuickRoot, FsQuickRootKind, rpc_methods,
+    ErrorCode, ExecutionTarget, FsBrowseEntry, FsBrowseEntryKind, FsBrowseLocalParams,
+    FsBrowseLocalResult, FsPreviewImageParams, FsPreviewImageResult, FsQuickRoot, FsQuickRootKind,
+    rpc_methods,
 };
 use nexum_core::security::strip_windows_verbatim_prefix;
 use serde_json::Value;
 
 use crate::AppState;
 use crate::auth::AuthContext;
+use crate::orchestrator::path_is_within;
 use crate::rpc::RpcError;
 
 const DEFAULT_BROWSE_LIMIT: u32 = 500;
@@ -28,6 +31,7 @@ const MIN_BROWSE_LIMIT: u32 = 1;
 const MAX_BROWSE_LIMIT: u32 = 1_000;
 const MAX_SCAN_ENTRIES: usize = 10_000;
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PREVIEW_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// ローカルファイルシステム参照系 RPC メソッドをディスパッチする。
 pub(crate) async fn try_dispatch_fs_browser_method(
@@ -41,6 +45,10 @@ pub(crate) async fn try_dispatch_fs_browser_method(
             Ok(p) => handle_fs_browse_local(state, p).await,
             Err(err) => Err(err),
         }),
+        rpc_methods::FS_PREVIEW_IMAGE => Some(match parse_preview_image_params(params) {
+            Ok(p) => handle_fs_preview_image(state, p).await,
+            Err(err) => Err(err),
+        }),
         _ => None,
     }
 }
@@ -52,6 +60,13 @@ fn parse_optional_params(params: Option<Value>) -> Result<FsBrowseLocalParams, R
             RpcError::new(ErrorCode::InvalidParams, format!("invalid params: {err}"))
         }),
     }
+}
+
+fn parse_preview_image_params(params: Option<Value>) -> Result<FsPreviewImageParams, RpcError> {
+    let value = params
+        .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "missing required params object"))?;
+    serde_json::from_value(value)
+        .map_err(|err| RpcError::new(ErrorCode::InvalidParams, format!("invalid params: {err}")))
 }
 
 async fn handle_fs_browse_local(
@@ -553,5 +568,431 @@ fn browse_local_blocking(
         entries,
         truncated,
         quick_roots,
+    })
+}
+
+// =========================================================================
+// `fs.preview_image` — 5 層防御付き境界閉じ込めローカル画像プレビュー
+// =========================================================================
+
+async fn handle_fs_preview_image(
+    state: &Arc<AppState>,
+    params: FsPreviewImageParams,
+) -> Result<Value, RpcError> {
+    let workspace_id = params.workspace_id.trim();
+    if workspace_id.is_empty() || workspace_id.chars().any(char::is_control) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "workspace_id must be a non-empty string without control characters",
+        ));
+    }
+
+    let session_id = match params.session_id.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().any(char::is_control) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "session_id must not contain control characters",
+                ));
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+    };
+
+    // 第 1 層: I/O 発行前に生パス・file:// リモートホスト・UNC・予約デバイス名を厳格遮断
+    let parsed_path = normalize_preview_input_path(&params.path)?;
+
+    let workspace = state
+        .storage
+        .get_workspace(workspace_id)
+        .await?
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("workspace not found: {workspace_id}"),
+            )
+        })?;
+
+    let mut session_working_dir: Option<PathBuf> = None;
+    let mut session_attachments_dir: Option<PathBuf> = None;
+
+    if let Some(sid) = session_id.as_deref() {
+        let (session, target, _) =
+            state
+                .storage
+                .get_session_target(sid)
+                .await?
+                .ok_or_else(|| {
+                    RpcError::new(ErrorCode::NotFound, format!("session not found: {sid}"))
+                })?;
+        if session.workspace_id != workspace.workspace_id {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                "session does not belong to the specified workspace",
+            ));
+        }
+        if let ExecutionTarget::Local { working_dir } = target {
+            session_working_dir = Some(PathBuf::from(working_dir));
+        }
+        session_attachments_dir = Some(state.data_dir.join("attachments").join(sid));
+    }
+
+    let workspace_root = PathBuf::from(workspace.root_path);
+    let managed_worktrees_root = state.worktrees_root().join(&workspace.workspace_id);
+    let data_dir = state.data_dir.clone();
+
+    let join_fut = tokio::task::spawn_blocking(move || {
+        preview_image_blocking(
+            &parsed_path,
+            &workspace_root,
+            &managed_worktrees_root,
+            session_working_dir.as_deref(),
+            session_attachments_dir.as_deref(),
+            &data_dir,
+        )
+    });
+
+    let result = tokio::time::timeout(BROWSE_TIMEOUT, join_fut)
+        .await
+        .map_err(|_| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                "fs.preview_image timed out while reading image",
+            )
+        })?
+        .map_err(|err| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                format!("fs.preview_image worker failed: {err}"),
+            )
+        })??;
+
+    serde_json::to_value(result).map_err(|err| {
+        RpcError::new(
+            ErrorCode::InternalError,
+            format!("failed to serialize fs.preview_image result: {err}"),
+        )
+    })
+}
+
+fn has_non_drive_url_scheme(raw: &str) -> bool {
+    let Some(colon_idx) = raw.find(':') else {
+        return false;
+    };
+    // Windows ドライブレター（例: `C:\...` / `C:/...`）はスキームではない
+    if colon_idx <= 1 {
+        return false;
+    }
+    let scheme = &raw[..colon_idx];
+    let bytes = scheme.as_bytes();
+    bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn validate_preview_raw_path(raw: &str) -> Result<(), RpcError> {
+    validate_raw_browse_path(raw).map_err(|err| {
+        if err.code == ErrorCode::PathDenied {
+            RpcError::new(ErrorCode::PermissionDenied, err.message)
+        } else {
+            err
+        }
+    })?;
+
+    // Windows NTFS ADS（非ドライブセグメントの `:` 含有）を第 1 層で明示拒否
+    let trimmed = raw.trim();
+    for (idx, segment) in trimmed.split(['/', '\\']).enumerate() {
+        if segment.is_empty() {
+            continue;
+        }
+        let bytes = segment.as_bytes();
+        let is_leading_drive =
+            idx == 0 && bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if !is_leading_drive && segment.contains(':') {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                "NTFS alternate data streams and colons in path segments are not allowed",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn reject_disallowed_file_url_encodings(raw_url: &str) -> Result<(), RpcError> {
+    let lower = raw_url.to_ascii_lowercase();
+    if lower.contains("%00") {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "file:// URL must not contain percent-encoded NUL bytes",
+        ));
+    }
+    if lower.contains("%2e%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            "percent-encoded traversal or path separators are not allowed in file:// URLs",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_preview_input_path(raw: &str) -> Result<PathBuf, RpcError> {
+    if raw.bytes().any(|b| b == 0) || raw.chars().any(char::is_control) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "path must not contain NUL or control characters",
+        ));
+    }
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "path must not be empty",
+        ));
+    }
+
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:") {
+        reject_disallowed_file_url_encodings(trimmed)?;
+        let parsed_url = url::Url::parse(trimmed).map_err(|err| {
+            RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("invalid file:// URL: {err}"),
+            )
+        })?;
+        if let Some(host) = parsed_url.host_str()
+            && !host.is_empty()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                "remote file:// hosts are not allowed",
+            ));
+        }
+        let local_path = parsed_url.to_file_path().map_err(|()| {
+            RpcError::new(
+                ErrorCode::InvalidParams,
+                "file:// URL could not be converted to a local file path",
+            )
+        })?;
+        let local_str = local_path.to_string_lossy();
+        validate_preview_raw_path(&local_str)?;
+        return Ok(local_path);
+    }
+
+    if has_non_drive_url_scheme(trimmed) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "only local file paths and local file:// URLs are supported",
+        ));
+    }
+
+    validate_preview_raw_path(trimmed)?;
+    Ok(PathBuf::from(trimmed))
+}
+
+fn detect_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn extension_matches_mime(path: &Path, mime: &str) -> bool {
+    let Some(ext_os) = path.extension() else {
+        return true;
+    };
+    let Some(ext) = ext_os.to_str() else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    match mime {
+        "image/png" => lower == "png",
+        "image/jpeg" => lower == "jpg" || lower == "jpeg",
+        "image/gif" => lower == "gif",
+        "image/webp" => lower == "webp",
+        _ => false,
+    }
+}
+
+fn map_preview_file_error(path: &Path, err: io::Error) -> RpcError {
+    let display_path = strip_windows_verbatim_prefix(path.to_path_buf());
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => RpcError::new(
+            ErrorCode::PermissionDenied,
+            format!("permission denied: {}", display_path.to_string_lossy()),
+        ),
+        io::ErrorKind::NotFound => RpcError::new(
+            ErrorCode::NotFound,
+            format!("file not found: {}", display_path.to_string_lossy()),
+        ),
+        _ => RpcError::new(
+            ErrorCode::InternalError,
+            format!(
+                "filesystem error on {}: {err}",
+                display_path.to_string_lossy()
+            ),
+        ),
+    }
+}
+
+fn preview_image_blocking(
+    input_path: &Path,
+    workspace_root: &Path,
+    managed_worktrees_root: &Path,
+    session_working_dir: Option<&Path>,
+    session_attachments_dir: Option<&Path>,
+    data_dir: &Path,
+) -> Result<FsPreviewImageResult, RpcError> {
+    let canonical_ws_root = fs::canonicalize(workspace_root).map_err(|err| {
+        RpcError::new(
+            ErrorCode::NotFound,
+            format!("workspace root could not be resolved: {err}"),
+        )
+    })?;
+    let canonical_wt_root = fs::canonicalize(managed_worktrees_root).ok();
+    let canonical_att_root = session_attachments_dir.and_then(|p| fs::canonicalize(p).ok());
+    let canonical_data_dir = fs::canonicalize(data_dir).map_err(|err| {
+        RpcError::new(
+            ErrorCode::InternalError,
+            format!("daemon data directory could not be resolved: {err}"),
+        )
+    })?;
+
+    let candidate = if input_path.is_relative() {
+        if let Some(swd) = session_working_dir {
+            let via_session = swd.join(input_path);
+            if fs::symlink_metadata(&via_session).is_ok() {
+                via_session
+            } else {
+                canonical_ws_root.join(input_path)
+            }
+        } else {
+            canonical_ws_root.join(input_path)
+        }
+    } else {
+        input_path.to_path_buf()
+    };
+
+    // 第 2 層: canonicalize 後の実体パスで境界閉じ込め & <data_dir> 秘密ファイル遮断を検証
+    let canonical_target =
+        fs::canonicalize(&candidate).map_err(|err| map_preview_file_error(&candidate, err))?;
+
+    let in_managed_worktree = canonical_wt_root
+        .as_deref()
+        .is_some_and(|root| path_is_within(&canonical_target, root));
+    let in_session_attachments = canonical_att_root
+        .as_deref()
+        .is_some_and(|root| path_is_within(&canonical_target, root));
+
+    // <data_dir> 配下は管理 Worktree と当該セッション添付領域以外を無条件拒否
+    if path_is_within(&canonical_target, &canonical_data_dir)
+        && !in_managed_worktree
+        && !in_session_attachments
+    {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            "access to daemon data directory is denied",
+        ));
+    }
+
+    let in_workspace = path_is_within(&canonical_target, &canonical_ws_root);
+    if !in_workspace && !in_managed_worktree && !in_session_attachments {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            "image path is outside allowed workspace boundary",
+        ));
+    }
+
+    let meta = fs::metadata(&canonical_target)
+        .map_err(|err| map_preview_file_error(&canonical_target, err))?;
+    if !meta.is_file() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "image preview target must be a regular file",
+        ));
+    }
+
+    // 第 3 層: 最大 8 MiB 上限チェック + File::open 後のメタデータ再検証 + Read::take による TOCTOU 防御
+    if meta.len() > MAX_PREVIEW_IMAGE_BYTES {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("image file exceeds maximum allowed size of {MAX_PREVIEW_IMAGE_BYTES} bytes"),
+        ));
+    }
+
+    let file = fs::File::open(&canonical_target)
+        .map_err(|err| map_preview_file_error(&canonical_target, err))?;
+    let file_meta = file
+        .metadata()
+        .map_err(|err| map_preview_file_error(&canonical_target, err))?;
+    if !file_meta.is_file() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "image preview target must be a regular file",
+        ));
+    }
+    if file_meta.len() > MAX_PREVIEW_IMAGE_BYTES {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("image file exceeds maximum allowed size of {MAX_PREVIEW_IMAGE_BYTES} bytes"),
+        ));
+    }
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(file_meta.len()).unwrap_or(0).min(64 * 1024));
+    file.take(MAX_PREVIEW_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| map_preview_file_error(&canonical_target, err))?;
+
+    if bytes.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "image file is empty",
+        ));
+    }
+    if bytes.len() as u64 > MAX_PREVIEW_IMAGE_BYTES {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("image file exceeds maximum allowed size of {MAX_PREVIEW_IMAGE_BYTES} bytes"),
+        ));
+    }
+
+    // 第 4 層: ラスタ 4 形式（PNG / JPEG / GIF / WebP）のマジックバイト厳格検証 & 拡張子整合性
+    let Some(mime_type) = detect_raster_image_mime(&bytes) else {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "unsupported image format; only PNG, JPEG, GIF, and WebP raster images are allowed",
+        ));
+    };
+
+    if !extension_matches_mime(&canonical_target, mime_type) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "image file extension does not match its detected binary signature",
+        ));
+    }
+
+    let byte_length = bytes.len() as u64;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+
+    Ok(FsPreviewImageResult {
+        mime_type: mime_type.to_owned(),
+        byte_length,
+        data_base64,
     })
 }
