@@ -1,0 +1,487 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../i18n";
+import {
+  resetPromptSettingsForTests,
+  setDefaultMessageViewMode,
+} from "../composer/promptSettingsStore";
+import {
+  classifyLinkUrl,
+  markdownToPlainText,
+  parseDelimitedText,
+  tableToCsv,
+  tableToMarkdown,
+} from "./clipboardFormatters";
+import { buildSandboxedSrcDoc, SANDBOX_CSP_CONTENT } from "./HtmlSandboxBlock";
+import { LocalImagePreview } from "./LocalImagePreview";
+import { sanitizeMermaidSvg } from "./MermaidBlock";
+import { RichMessageView } from "./RichMessageView";
+
+const mermaidInitializeMock = vi.fn();
+const mermaidRenderMock = vi.fn();
+
+vi.mock("mermaid", () => ({
+  default: {
+    initialize: (...args: unknown[]) => mermaidInitializeMock(...args),
+    render: (...args: unknown[]) => mermaidRenderMock(...args),
+  },
+}));
+
+const writeTextMock = vi.fn<(text: string) => Promise<void>>();
+
+beforeEach(() => {
+  localStorage.clear();
+  resetPromptSettingsForTests();
+  writeTextMock.mockReset();
+  writeTextMock.mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    value: { writeText: writeTextMock },
+    configurable: true,
+  });
+  mermaidInitializeMock.mockReset();
+  mermaidRenderMock.mockReset();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("clipboardFormatters", () => {
+  it("RFC 4180 CSV / TSV パースと変換を正確に行う", () => {
+    const csv = 'Name,Note,Value\n"Alice, Jr.","He said ""hi""\nLine2",42\nBob,Plain,7\n';
+    const rows = parseDelimitedText(csv, ",");
+    expect(rows).toEqual([
+      ["Name", "Note", "Value"],
+      ["Alice, Jr.", 'He said "hi"\nLine2', "42"],
+      ["Bob", "Plain", "7"],
+    ]);
+
+    const tsv = "ColA\tColB\n1\t2\n";
+    expect(parseDelimitedText(tsv, "\t")).toEqual([
+      ["ColA", "ColB"],
+      ["1", "2"],
+    ]);
+
+    expect(tableToCsv(["A", "B"], [["x,y", 'a"b']])).toBe('A,B\n"x,y","a""b"');
+    expect(tableToMarkdown(["A", "B"], [["1|2", "ok"]])).toBe(
+      "| A | B |\n| --- | --- |\n| 1\\|2 | ok |",
+    );
+  });
+
+  it("Markdown をプレーンテキストへ整形変換する", () => {
+    const md = "# タイトル\n\n**重要** な `code` と [リンク](https://example.com)\n\n- [x] 完了\n- [ ] 未完了";
+    const plain = markdownToPlainText(md);
+    expect(plain).toContain("タイトル");
+    expect(plain).toContain("重要 な code と リンク");
+    expect(plain).toContain("[x] 完了");
+    expect(plain).toContain("[ ] 未完了");
+  });
+});
+
+describe("RichMessageView", () => {
+  it("data-rich-message-root を持ち、GFM 要素とプレビュー/生テキスト切替・全体コピーが動作する", async () => {
+    const md = [
+      "# 見出し1",
+      "",
+      "**太字** と *斜体* と ~~取消線~~",
+      "",
+      "- [x] 完了タスク",
+      "- [ ] 未完了タスク",
+      "",
+      "> 引用テキスト",
+      "",
+      "---",
+    ].join("\n");
+
+    const { container } = render(<RichMessageView text={md} />);
+    const root = container.querySelector("[data-rich-message-root='true']");
+    expect(root).toBeTruthy();
+    expect(root?.getAttribute("data-view-mode")).toBe("preview");
+
+    expect(container.querySelector("h1")?.textContent).toBe("見出し1");
+    expect(container.querySelector("strong")?.textContent).toBe("太字");
+    expect(container.querySelector("em")?.textContent).toBe("斜体");
+    expect(container.querySelector("del")?.textContent).toBe("取消線");
+    expect(container.querySelector("blockquote")?.textContent).toContain("引用テキスト");
+    expect(container.querySelector("hr")).toBeTruthy();
+
+    const checkboxes = container.querySelectorAll<HTMLInputElement>("input[type='checkbox']");
+    expect(checkboxes.length).toBe(2);
+    expect(checkboxes[0].checked).toBe(true);
+    expect(checkboxes[1].checked).toBe(false);
+
+    // Markdown コピー
+    fireEvent.click(screen.getByRole("button", { name: "Markdown コピー" }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith(md));
+
+    // プレーンテキストコピー
+    fireEvent.click(screen.getByRole("button", { name: "テキストコピー" }));
+    await waitFor(() => {
+      const lastArg = writeTextMock.mock.calls.at(-1)?.[0] ?? "";
+      expect(lastArg).toContain("見出し1");
+      expect(lastArg).not.toContain("**太字**");
+    });
+
+    // 生テキストへ切替
+    fireEvent.click(screen.getByRole("button", { name: "生テキスト" }));
+    expect(root?.getAttribute("data-view-mode")).toBe("raw");
+    expect(container.querySelector(".rm-raw-pre")?.textContent).toBe(md);
+  });
+
+  it("promptSettingsStore の既定表示モードに連動する", () => {
+    setDefaultMessageViewMode("raw");
+    const { container } = render(<RichMessageView text="**raw default**" />);
+    expect(container.querySelector("[data-rich-message-root='true']")?.getAttribute("data-view-mode")).toBe(
+      "raw",
+    );
+  });
+
+  it("GFM テーブルを描画し Markdown / CSV 形式でコピーできる", async () => {
+    const md = "| Name | Score |\n| --- | --- |\n| Alice | 100 |\n| Bob, Jr. | 85 |";
+    const { container } = render(<RichMessageView text={md} />);
+
+    const tableBlock = container.querySelector("[data-rich-block='table']");
+    expect(tableBlock).toBeTruthy();
+    expect(tableBlock?.querySelectorAll("thead th").length).toBe(2);
+    expect(tableBlock?.querySelectorAll("tbody tr").length).toBe(2);
+
+    const buttons = tableBlock!.querySelectorAll("button");
+    fireEvent.click(buttons[0]); // Markdown コピー
+    await waitFor(() =>
+      expect(writeTextMock).toHaveBeenCalledWith(
+        "| Name | Score |\n| --- | --- |\n| Alice | 100 |\n| Bob, Jr. | 85 |",
+      ),
+    );
+
+    fireEvent.click(buttons[1]); // CSV コピー
+    await waitFor(() =>
+      expect(writeTextMock).toHaveBeenCalledWith('Name,Score\nAlice,100\n"Bob, Jr.",85'),
+    );
+  });
+
+  it("CSV / TSV コードブロックを整形テーブル描画し CSV / Markdown コピーできる", async () => {
+    const md = "```csv\nItem,Price\nApple,120\nOrange,150\n```";
+    const { container } = render(<RichMessageView text={md} />);
+
+    const csvBlock = container.querySelector("[data-rich-block='csv']");
+    expect(csvBlock).toBeTruthy();
+    expect(csvBlock?.querySelectorAll("tbody tr").length).toBe(2);
+
+    const copyCsvBtn = Array.from(csvBlock!.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("CSV"),
+    );
+    expect(copyCsvBtn).toBeTruthy();
+    fireEvent.click(copyCsvBtn!);
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith("Item,Price\nApple,120\nOrange,150"));
+
+    const copyMdBtn = Array.from(csvBlock!.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Markdown"),
+    );
+    fireEvent.click(copyMdBtn!);
+    await waitFor(() =>
+      expect(writeTextMock).toHaveBeenCalledWith("| Item | Price |\n| --- | --- |\n| Apple | 120 |\n| Orange | 150 |"),
+    );
+  });
+
+  it("Mermaid ブロックを遅延描画し XSS ベクタを厳格サニタイズする", async () => {
+    mermaidRenderMock.mockResolvedValue({
+      svg: [
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40" onload="alert(1)">',
+        "<script>alert('xss')</script>",
+        "<foreignObject><div>evil</div></foreignObject>",
+        '<a href="javascript:alert(2)"><rect width="10" height="10" onclick="alert(3)" /></a>',
+        "<text x=\"10\" y=\"20\">SafeNode</text>",
+        "</svg>",
+      ].join(""),
+    });
+
+    const sanitized = sanitizeMermaidSvg(
+      '<svg onload="x()"><script>bad()</script><foreignObject><p>no</p></foreignObject><a href="javascript:void(0)"><text>OK</text></a></svg>',
+    );
+    expect(sanitized).not.toContain("<script");
+    expect(sanitized).not.toContain("foreignObject");
+    expect(sanitized).not.toContain("onload");
+    expect(sanitized).not.toContain("javascript:");
+
+    const md = "```mermaid\nflowchart LR\n  A --> B\n```";
+    const { container } = render(<RichMessageView text={md} />);
+
+    await waitFor(() => {
+      expect(container.querySelector(".rm-mermaid-canvas svg")).toBeTruthy();
+    });
+
+    const svg = container.querySelector(".rm-mermaid-canvas svg")!;
+    expect(svg.querySelector("script")).toBeNull();
+    expect(svg.querySelector("foreignObject")).toBeNull();
+    expect(svg.getAttribute("onload")).toBeNull();
+    expect(svg.querySelector("a")?.getAttribute("href")).toBeNull();
+    expect(svg.textContent).toContain("SafeNode");
+  });
+
+  it("Mermaid 構文エラー時にエラー案内と生ソースを安全表示する", async () => {
+    mermaidRenderMock.mockRejectedValue(new Error("Syntax error in text"));
+    const md = "```mermaid\ninvalid >>> diagram\n```";
+    const { container } = render(<RichMessageView text={md} />);
+
+    await waitFor(() => {
+      expect(container.querySelector(".rm-mermaid-error")).toBeTruthy();
+    });
+    expect(container.querySelector(".rm-mermaid-error")?.textContent).toContain("invalid >>> diagram");
+  });
+
+  it("HTML / CSS ブロックを sandbox=\"\" + referrerPolicy=\"no-referrer\" + CSP メタ付き iframe で描画する", () => {
+    const md = "```html\n<div class=\"card\">Hello</div><script>alert(1)</script>\n```";
+    const { container } = render(<RichMessageView text={md} />);
+
+    const iframe = container.querySelector("iframe.rm-sandbox-iframe");
+    expect(iframe).toBeTruthy();
+    expect(iframe?.getAttribute("sandbox")).toBe("");
+    expect(iframe?.getAttribute("referrerpolicy")).toBe("no-referrer");
+
+    const srcDoc = iframe?.getAttribute("srcdoc") ?? "";
+    expect(srcDoc).toContain(SANDBOX_CSP_CONTENT);
+    expect(srcDoc).toContain('<div class="card">Hello</div>');
+    expect(srcDoc).not.toContain("<script>");
+  });
+
+  it("javascript: / data: リンクおよび生 HTML を遮断し、file:/// は安全チップ化する", () => {
+    const md = [
+      "[危険](javascript:alert(1))",
+      "[データ](data:text/html,<script>alert(1)</script>)",
+      "[安全](https://example.com/docs)",
+      "[ローカル](file:///C:/repo/README.md)",
+      "",
+      '<img src=x onerror="alert(1)">',
+    ].join("\n\n");
+
+    const { container } = render(<RichMessageView text={md} />);
+
+    const anchors = Array.from(container.querySelectorAll("a"));
+    expect(anchors.length).toBe(1);
+    expect(anchors[0].getAttribute("href")).toBe("https://example.com/docs");
+    expect(anchors[0].getAttribute("rel")).toContain("noopener");
+
+    const blocked = container.querySelectorAll("[data-blocked-link='true']");
+    expect(blocked.length).toBe(2);
+
+    const fileChip = container.querySelector("[data-local-file-path='C:/repo/README.md']");
+    expect(fileChip).toBeTruthy();
+
+    // 生 HTML の img タグは DOM 要素として評価されずエスケープ文字列になっていること。
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("ローカル画像は previewImage で ObjectURL 描画しアンマウント時に revokeObjectURL を必ず呼ぶ", async () => {
+    const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:nexum-test-1");
+    const revokeObjectUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const previewImage = vi.fn().mockResolvedValue({
+      mime_type: "image/png",
+      byte_length: 4,
+      data_base64: "iVBORw==",
+    });
+
+    const md = [
+      "![ローカル図](./docs/diagram.png)",
+      "![外部図](https://example.com/logo.png)",
+    ].join("\n\n");
+
+    const { container, unmount } = render(
+      <RichMessageView text={md} previewImage={previewImage} />,
+    );
+
+    await waitFor(() => {
+      const localImg = container.querySelector("img[src='blob:nexum-test-1']");
+      expect(localImg).toBeTruthy();
+    });
+
+    expect(previewImage).toHaveBeenCalledWith("./docs/diagram.png");
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+
+    const extImg = container.querySelector("img[src='https://example.com/logo.png']");
+    expect(extImg).toBeTruthy();
+    expect(extImg?.getAttribute("referrerpolicy")).toBe("no-referrer");
+
+    unmount();
+    expect(revokeObjectUrlSpy).toHaveBeenCalledWith("blob:nexum-test-1");
+  });
+
+  it("辞書 renderText を本文のみに適用し、インラインコード・コードブロック・CSV・HTML 内には一切適用しない", () => {
+    const renderText = vi.fn((text: string) =>
+      text.includes("API") ? <mark data-glossary-hit="true">{text}</mark> : text,
+    );
+
+    const md = [
+      "本文の API を確認します。インライン `API` は対象外。",
+      "",
+      "```ts",
+      "const API = 'secret';",
+      "```",
+      "",
+      "```csv",
+      "Key,Val",
+      "API,1",
+      "```",
+    ].join("\n");
+
+    const { container } = render(<RichMessageView text={md} renderText={renderText} />);
+
+    // 本文には適用される
+    const marks = container.querySelectorAll("mark[data-glossary-hit='true']");
+    expect(marks.length).toBeGreaterThan(0);
+
+    // インラインコード・コードブロック・CSV 内には mark が入らない
+    expect(container.querySelector(".rm-inline-code mark")).toBeNull();
+    expect(container.querySelector(".rm-code-block mark")).toBeNull();
+    expect(container.querySelector(".rm-csv-block mark")).toBeNull();
+  });
+
+  it("Mermaid SVG ホワイトリスト: SMIL・x:href・外部 use・@import/CSS エスケープを遮断し camelCase タグと連番 renderId を保持する", async () => {
+    const rawSvg = [
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" viewBox="0 0 120 60">',
+      "<defs>",
+      '<clipPath id="clip-1"><rect width="10" height="10" /></clipPath>',
+      '<linearGradient id="grad-1"><stop offset="0%" stop-color="#000" /></linearGradient>',
+      "</defs>",
+      "<style>@import url(https://evil.example/a.css); body { color: red; background: \\75\\72\\6c(https://evil.example/b.png); } .node { fill: url(#grad-1); }</style>",
+      '<a href="https://example.com/safe"><set attributeName="href" to="javascript:alert(1)" /><text>Link</text></a>',
+      '<a x:href="javascript:alert(2)"><text>BadPrefix</text></a>',
+      '<use href="https://evil.example/icon.svg#x" />',
+      '<use href="#clip-1" />',
+      '<image href="https://evil.example/leak.png" />',
+      "</svg>",
+    ].join("");
+
+    const sanitized = sanitizeMermaidSvg(rawSvg, "nx-mermaid-scope");
+    expect(sanitized).not.toContain("<set");
+    expect(sanitized).not.toContain("<image");
+    expect(sanitized).not.toContain("javascript:");
+    expect(sanitized).not.toContain("evil.example");
+    expect(sanitized).not.toContain("@import");
+    expect(sanitized).toContain("<clipPath");
+    expect(sanitized).toContain("<linearGradient");
+    expect(sanitized).toContain("#nx-mermaid-scope .node");
+    expect(sanitized).toContain('href="#clip-1"');
+    expect(sanitized).toContain('target="_blank"');
+    expect(sanitized).toContain('rel="noopener noreferrer"');
+
+    // 高速更新時に単調増加連番の異なる renderId が採番されること
+    mermaidRenderMock.mockResolvedValue({
+      svg: '<svg xmlns="http://www.w3.org/2000/svg"><defs><clipPath id="c1"><rect width="4" height="4" /></clipPath></defs><text>V1</text></svg>',
+    });
+    const { container, rerender } = render(
+      <RichMessageView text={"```mermaid\ngraph LR\nA-->B\n```"} />,
+    );
+    await waitFor(() => expect(mermaidRenderMock).toHaveBeenCalledTimes(1));
+
+    rerender(<RichMessageView text={"```mermaid\ngraph LR\nA-->C\n```"} />);
+    await waitFor(() => expect(mermaidRenderMock).toHaveBeenCalledTimes(2));
+
+    const firstId = mermaidRenderMock.mock.calls[0][0] as string;
+    const secondId = mermaidRenderMock.mock.calls[1][0] as string;
+    expect(firstId).not.toBe(secondId);
+    expect(container.querySelector("clipPath")).toBeTruthy();
+  });
+
+  it("HtmlSandboxBlock はコメント内 <head>・既存 CSP・base・meta refresh・script を除去し head 先頭へ厳格 CSP を注入する", () => {
+    const hostileHtml = [
+      "<!-- <head> -->",
+      '<html><head><meta http-equiv="Content-Security-Policy" content="default-src *">',
+      '<meta http-equiv="refresh" content="0;url=https://evil.example">',
+      '<base href="https://evil.example/">',
+      "</head><body><script>alert(1)</script><p>Safe</p></body></html>",
+    ].join("");
+
+    const srcDoc = buildSandboxedSrcDoc(hostileHtml, "html");
+    const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
+
+    expect(parsed.querySelectorAll("script").length).toBe(0);
+    expect(parsed.querySelectorAll("base").length).toBe(0);
+    const metas = Array.from(parsed.querySelectorAll("meta[http-equiv]"));
+    expect(metas.length).toBe(1);
+    expect(metas[0].getAttribute("http-equiv")).toBe("Content-Security-Policy");
+    expect(metas[0].getAttribute("content")).toBe(SANDBOX_CSP_CONTENT);
+    expect(parsed.head.firstElementChild).toBe(metas[0]);
+    expect(parsed.body.textContent).toContain("Safe");
+  });
+
+  it("LocalImagePreview は src 変更時に旧 objectUrl を即時クリアし、image/svg+xml を拒否する", async () => {
+    const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:nexum-first");
+    const revokeObjectUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    const deferred: {
+      resolve?: (v: { mime_type: string; byte_length: number; data_base64: string }) => void;
+    } = {};
+    const previewImage = vi
+      .fn()
+      .mockResolvedValueOnce({
+        mime_type: "image/png",
+        byte_length: 4,
+        data_base64: "iVBORw==",
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            deferred.resolve = resolve;
+          }),
+      );
+
+    const { container, rerender } = render(
+      <LocalImagePreview src="./a.png" alt="A" previewImage={previewImage} />,
+    );
+    await waitFor(() => {
+      expect(container.querySelector("img[src='blob:nexum-first']")).toBeTruthy();
+    });
+
+    // src 変更直後は旧 blob URL が残留せず loading フォールバックへ戻る
+    rerender(<LocalImagePreview src="./b.svg" alt="B" previewImage={previewImage} />);
+    expect(container.querySelector("img[src='blob:nexum-first']")).toBeNull();
+    expect(revokeObjectUrlSpy).toHaveBeenCalledWith("blob:nexum-first");
+    expect(container.querySelector("[data-local-image='loading']")).toBeTruthy();
+
+    // image/svg+xml が返っても ObjectURL を作らずエラーフォールバックにする
+    deferred.resolve?.({
+      mime_type: "image/svg+xml",
+      byte_length: 12,
+      data_base64: btoa("<svg></svg>"),
+    });
+    await waitFor(() => {
+      expect(container.querySelector("[data-local-image='error']")).toBeTruthy();
+    });
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("img")).toBeNull();
+  });
+
+  it("UNC パスリンク遮断・巨大テーブルの非再帰/非スプレッド Markdown 変換・CSV 最大列数補完が動作する", () => {
+    expect(classifyLinkUrl("\\\\fileserver\\share\\secret.txt")).toEqual({ kind: "blocked" });
+    expect(tableToMarkdown(["A", "B"], [["x\ry", "z"]])).toBe("| A | B |\n| --- | --- |\n| x<br>y | z |");
+
+    // 巨大行数でもスタックオーバーフローを起こさないこと
+    const largeRows = Array.from({ length: 120_000 }, () => ["1", "2"]);
+    const largeMd = tableToMarkdown(["C1", "C2"], largeRows);
+    expect(largeMd.startsWith("| C1 | C2 |")).toBe(true);
+
+    // ヘッダより列数が多い行がある CSV でも全列描画されること
+    const md = "```csv\nA,B\n1,2,3\n```";
+    const { container } = render(<RichMessageView text={md} />);
+    expect(container.querySelectorAll(".rm-csv-block thead th").length).toBe(3);
+    expect(container.querySelectorAll(".rm-csv-block tbody td").length).toBe(3);
+  });
+
+  it("Mermaid SVG サニタイザ: CRLF CSS エスケープ・プレゼンテーション属性外部 url()・image-set()・不正 scopeId を遮断し #fragment を保持する", () => {
+    const hostileSvg = [
+      '<svg xmlns="http://www.w3.org/2000/svg" id="bad id {}">',
+      '<style>.a { background-image: image-set("https://evil.example/a.png" 1x); } .b { background-image: -webkit-image-set("https://evil.example/b.png" 1x); }</style>',
+      '<rect style="background: \\75&#13;&#10;rl(https://evil.example/crlf.png)" width="10" height="10" />',
+      '<rect filter="url(https://evil.example/x.svg#f)" fill="url(https://evil.example/g.svg#g)" marker-end="url(#arrow-1)" width="10" height="10" />',
+      "</svg>",
+    ].join("");
+
+    const sanitized = sanitizeMermaidSvg(hostileSvg);
+    expect(sanitized).not.toContain("evil.example");
+    expect(sanitized).not.toContain("image-set");
+    expect(sanitized).not.toContain("filter=");
+    expect(sanitized).toContain('id="nx-mermaid-scoped"');
+    expect(sanitized).toContain('marker-end="url(#arrow-1)"');
+  });
+});
