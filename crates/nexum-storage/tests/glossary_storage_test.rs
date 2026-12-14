@@ -1,8 +1,10 @@
 //! `0007_glossary_assistant.sql` と `glossary` 永続化 API の統合テスト。
 
 use nexum_contracts::{
-    GlossaryCategoryKind, GlossaryEntrySource, GlossaryExtraSense, GlossaryScope,
-    GlossarySettingsUpdateParams, GlossaryUpsertParams, WorkspaceRecord,
+    ExecutionTarget, GlossaryCategoryKind, GlossaryConflictPolicy, GlossaryEntrySource,
+    GlossaryExtraSense, GlossaryImportScopeParams, GlossaryListParams, GlossaryScope,
+    GlossaryScopeTarget, GlossarySettingsUpdateParams, GlossaryUpsertParams, SessionStatus,
+    SessionSummary, WorkspaceRecord,
 };
 use nexum_storage::{SqliteStorage, StorageError, normalize_term_key};
 
@@ -392,4 +394,660 @@ async fn upsert_glossary_entryの不正スコープとfk違反と空入力が拒
             .expect_err("empty summary must fail");
         assert!(matches!(err_summary, StorageError::InvalidData(_)));
     }
+}
+
+async fn insert_test_project(db_path: &std::path::Path, project_id: &str, name: &str) {
+    let url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect sqlite");
+    sqlx::query(
+        "INSERT INTO projects (project_id, name, sort_order, is_collapsed, created_at_ms, updated_at_ms) \
+         VALUES (?1, ?2, 0, 0, 1000, 1000)",
+    )
+    .bind(project_id)
+    .bind(name)
+    .execute(&pool)
+    .await
+    .expect("insert test project");
+    pool.close().await;
+}
+
+async fn delete_test_project(db_path: &std::path::Path, project_id: &str) {
+    let url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect sqlite");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&pool)
+        .await
+        .expect("enable fk");
+    sqlx::query("DELETE FROM projects WHERE project_id = ?1")
+        .bind(project_id)
+        .execute(&pool)
+        .await
+        .expect("delete test project");
+    pool.close().await;
+}
+
+async fn delete_test_session(db_path: &std::path::Path, session_id: &str) {
+    let url = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let pool = sqlx::SqlitePool::connect(&url)
+        .await
+        .expect("connect sqlite");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&pool)
+        .await
+        .expect("enable fk");
+    sqlx::query("DELETE FROM sessions WHERE session_id = ?1")
+        .bind(session_id)
+        .execute(&pool)
+        .await
+        .expect("delete test session");
+    pool.close().await;
+}
+
+fn make_session(session_id: &str, workspace_id: &str) -> SessionSummary {
+    SessionSummary {
+        session_id: session_id.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+        driver_id: "test-driver".to_owned(),
+        external_session_id: None,
+        parent_session_id: None,
+        title: format!("Session {session_id}"),
+        status: SessionStatus::Idle,
+        target: ExecutionTarget::Local {
+            working_dir: format!("/repos/{workspace_id}"),
+        },
+        worktree_path: None,
+        model_override: None,
+        reasoning_effort: None,
+        project_id: None,
+        sort_order: 0,
+        project_sort_order: 0,
+        completed_at_ms: None,
+        last_turn_started_at_ms: None,
+        last_output_at_ms: None,
+        harness_name: None,
+        harness_role: None,
+        workflow_run_id: None,
+        workflow_stage_id: None,
+        last_error: None,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    }
+}
+
+#[tokio::test]
+async fn 四スコープcrud_cloud_infra往復_優先順位解決_カスケード削除が機能する() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("state.db");
+    let storage = SqliteStorage::open(&db_path).await.expect("open storage");
+
+    insert_test_project(&db_path, "proj_1", "Cloud Platform").await;
+    storage
+        .create_workspace(&make_workspace("ws_1"))
+        .await
+        .expect("create workspace");
+    storage
+        .create_session(
+            &make_session("sess_1", "ws_1"),
+            &ExecutionTarget::Local {
+                working_dir: "/repos/ws_1".to_owned(),
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("create session");
+
+    let mk_upsert = |scope: GlossaryScope,
+                     project_id: Option<&str>,
+                     workspace_id: Option<&str>,
+                     session_id: Option<&str>,
+                     summary: &str,
+                     source: GlossaryEntrySource| GlossaryUpsertParams {
+        scope,
+        project_id: project_id.map(str::to_owned),
+        workspace_id: workspace_id.map(str::to_owned),
+        session_id: session_id.map(str::to_owned),
+        term: "K8S".to_owned(),
+        aliases: vec!["Kubernetes".to_owned()],
+        expansion: Some("Kubernetes".to_owned()),
+        summary: summary.to_owned(),
+        context_note: None,
+        category: GlossaryCategoryKind::CloudInfra,
+        extra_senses: vec![],
+        source: Some(source),
+    };
+
+    let e_global = storage
+        .upsert_glossary_entry(
+            &mk_upsert(
+                GlossaryScope::Global,
+                None,
+                None,
+                None,
+                "Global K8S",
+                GlossaryEntrySource::Manual,
+            ),
+            None,
+            None,
+            1_100,
+        )
+        .await
+        .expect("upsert global");
+    let e_proj = storage
+        .upsert_glossary_entry(
+            &mk_upsert(
+                GlossaryScope::Project,
+                Some("proj_1"),
+                None,
+                None,
+                "Project K8S",
+                GlossaryEntrySource::Imported,
+            ),
+            None,
+            None,
+            1_200,
+        )
+        .await
+        .expect("upsert project");
+    let e_ws = storage
+        .upsert_glossary_entry(
+            &mk_upsert(
+                GlossaryScope::Workspace,
+                None,
+                Some("ws_1"),
+                None,
+                "Workspace K8S",
+                GlossaryEntrySource::Manual,
+            ),
+            None,
+            None,
+            1_300,
+        )
+        .await
+        .expect("upsert workspace");
+    let e_sess = storage
+        .upsert_glossary_entry(
+            &mk_upsert(
+                GlossaryScope::Session,
+                None,
+                None,
+                Some("sess_1"),
+                "Session K8S",
+                GlossaryEntrySource::AgentCache,
+            ),
+            Some("spy"),
+            None,
+            1_400,
+        )
+        .await
+        .expect("upsert session");
+
+    assert_eq!(e_global.category, GlossaryCategoryKind::CloudInfra);
+    assert_eq!(e_proj.scope, GlossaryScope::Project);
+    assert_eq!(e_proj.project_id.as_deref(), Some("proj_1"));
+    assert_eq!(e_proj.source, GlossaryEntrySource::Imported);
+    assert_eq!(e_sess.scope, GlossaryScope::Session);
+    assert_eq!(e_sess.session_id.as_deref(), Some("sess_1"));
+
+    // 4 スコープ統合一覧
+    let combined = storage
+        .list_glossary_entries_for_params(&GlossaryListParams {
+            scope: None,
+            project_id: Some("proj_1".to_owned()),
+            workspace_id: Some("ws_1".to_owned()),
+            session_id: Some("sess_1".to_owned()),
+            include_global: Some(true),
+        })
+        .await
+        .expect("list combined");
+    assert_eq!(combined.len(), 4);
+
+    // 単一スコープ絞り込み
+    let proj_only = storage
+        .list_glossary_entries_for_params(&GlossaryListParams {
+            scope: Some(GlossaryScope::Project),
+            project_id: Some("proj_1".to_owned()),
+            workspace_id: None,
+            session_id: None,
+            include_global: None,
+        })
+        .await
+        .expect("list project only");
+    assert_eq!(proj_only.len(), 1);
+    assert_eq!(proj_only[0].entry_id, e_proj.entry_id);
+
+    // 優先順位解決: session > workspace > project > global
+    let r1 = storage
+        .resolve_glossary_entry_by_priority(Some("sess_1"), Some("ws_1"), Some("proj_1"), "k8s")
+        .await
+        .expect("resolve 1")
+        .expect("hit 1");
+    assert_eq!(r1.scope, GlossaryScope::Session);
+    assert_eq!(r1.summary, "Session K8S");
+
+    storage
+        .delete_glossary_entry(&e_sess.entry_id)
+        .await
+        .expect("delete session entry");
+    let r2 = storage
+        .resolve_glossary_entry_by_priority(Some("sess_1"), Some("ws_1"), Some("proj_1"), "k8s")
+        .await
+        .expect("resolve 2")
+        .expect("hit 2");
+    assert_eq!(r2.scope, GlossaryScope::Workspace);
+    assert_eq!(r2.summary, "Workspace K8S");
+
+    storage
+        .delete_glossary_entry(&e_ws.entry_id)
+        .await
+        .expect("delete ws entry");
+    let r3 = storage
+        .resolve_glossary_entry_by_priority(Some("sess_1"), Some("ws_1"), Some("proj_1"), "k8s")
+        .await
+        .expect("resolve 3")
+        .expect("hit 3");
+    assert_eq!(r3.scope, GlossaryScope::Project);
+    assert_eq!(r3.summary, "Project K8S");
+
+    storage
+        .delete_glossary_entry(&e_proj.entry_id)
+        .await
+        .expect("delete proj entry");
+    let r4 = storage
+        .resolve_glossary_entry_by_priority(Some("sess_1"), Some("ws_1"), Some("proj_1"), "k8s")
+        .await
+        .expect("resolve 4")
+        .expect("hit 4");
+    assert_eq!(r4.scope, GlossaryScope::Global);
+    assert_eq!(r4.summary, "Global K8S");
+
+    // Project / Session 削除による ON DELETE CASCADE 確認
+    let proj_e2 = storage
+        .upsert_glossary_entry(
+            &mk_upsert(
+                GlossaryScope::Project,
+                Some("proj_1"),
+                None,
+                None,
+                "Project cascade",
+                GlossaryEntrySource::Manual,
+            ),
+            None,
+            None,
+            1_500,
+        )
+        .await
+        .expect("upsert proj cascade");
+    let sess_e2 = storage
+        .upsert_glossary_entry(
+            &mk_upsert(
+                GlossaryScope::Session,
+                None,
+                None,
+                Some("sess_1"),
+                "Session cascade",
+                GlossaryEntrySource::Manual,
+            ),
+            None,
+            None,
+            1_600,
+        )
+        .await
+        .expect("upsert sess cascade");
+
+    delete_test_project(&db_path, "proj_1").await;
+    delete_test_session(&db_path, "sess_1").await;
+
+    assert!(
+        storage
+            .get_glossary_entry_by_id(&proj_e2.entry_id)
+            .await
+            .expect("get proj after cascade")
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_glossary_entry_by_id(&sess_e2.entry_id)
+            .await
+            .expect("get sess after cascade")
+            .is_none()
+    );
+    assert!(
+        storage
+            .get_glossary_entry_by_id(&e_global.entry_id)
+            .await
+            .expect("global survives")
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn import_glossary_scopeがskip_overwrite_選択id_同一スコープ拒否_不在ターゲット拒否を検証する()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("state.db");
+    let storage = SqliteStorage::open(&db_path).await.expect("open storage");
+
+    insert_test_project(&db_path, "proj_dst", "Dest Project").await;
+
+    let g_k8s = storage
+        .upsert_glossary_entry(
+            &GlossaryUpsertParams {
+                scope: GlossaryScope::Global,
+                project_id: None,
+                workspace_id: None,
+                session_id: None,
+                term: "K8S".to_owned(),
+                aliases: vec![],
+                expansion: Some("Kubernetes".to_owned()),
+                summary: "Global K8S definition".to_owned(),
+                context_note: None,
+                category: GlossaryCategoryKind::CloudInfra,
+                extra_senses: vec![],
+                source: Some(GlossaryEntrySource::Manual),
+            },
+            None,
+            None,
+            2_000,
+        )
+        .await
+        .expect("global K8S");
+    let _g_vpc = storage
+        .upsert_glossary_entry(
+            &GlossaryUpsertParams {
+                scope: GlossaryScope::Global,
+                project_id: None,
+                workspace_id: None,
+                session_id: None,
+                term: "VPC".to_owned(),
+                aliases: vec![],
+                expansion: Some("Virtual Private Cloud".to_owned()),
+                summary: "仮想プライベートクラウド".to_owned(),
+                context_note: None,
+                category: GlossaryCategoryKind::CloudInfra,
+                extra_senses: vec![],
+                source: Some(GlossaryEntrySource::Manual),
+            },
+            None,
+            None,
+            2_100,
+        )
+        .await
+        .expect("global VPC");
+    let _g_eks = storage
+        .upsert_glossary_entry(
+            &GlossaryUpsertParams {
+                scope: GlossaryScope::Global,
+                project_id: None,
+                workspace_id: None,
+                session_id: None,
+                term: "EKS".to_owned(),
+                aliases: vec![],
+                expansion: None,
+                summary: "Elastic Kubernetes Service".to_owned(),
+                context_note: None,
+                category: GlossaryCategoryKind::CloudInfra,
+                extra_senses: vec![],
+                source: Some(GlossaryEntrySource::Manual),
+            },
+            None,
+            None,
+            2_200,
+        )
+        .await
+        .expect("global EKS");
+
+    // 宛先に重複 K8S を先行登録
+    let dst_k8s_before = storage
+        .upsert_glossary_entry(
+            &GlossaryUpsertParams {
+                scope: GlossaryScope::Project,
+                project_id: Some("proj_dst".to_owned()),
+                workspace_id: None,
+                session_id: None,
+                term: "k8s".to_owned(),
+                aliases: vec![],
+                expansion: None,
+                summary: "Project local K8S".to_owned(),
+                context_note: None,
+                category: GlossaryCategoryKind::Custom,
+                extra_senses: vec![],
+                source: Some(GlossaryEntrySource::Manual),
+            },
+            None,
+            None,
+            2_300,
+        )
+        .await
+        .expect("project K8S");
+
+    let src_global = GlossaryScopeTarget {
+        scope: GlossaryScope::Global,
+        project_id: None,
+        workspace_id: None,
+        session_id: None,
+    };
+    let dst_proj = GlossaryScopeTarget {
+        scope: GlossaryScope::Project,
+        project_id: Some("proj_dst".to_owned()),
+        workspace_id: None,
+        session_id: None,
+    };
+
+    // 1. Skip ポリシーで全件インポート
+    let skip_res = storage
+        .import_glossary_scope(
+            &GlossaryImportScopeParams {
+                source: src_global.clone(),
+                target: dst_proj.clone(),
+                entry_ids: None,
+                conflict_policy: GlossaryConflictPolicy::Skip,
+            },
+            2_400,
+        )
+        .await
+        .expect("import skip");
+    assert_eq!(skip_res.imported_count, 2);
+    assert_eq!(skip_res.overwritten_count, 0);
+    assert_eq!(skip_res.skipped_count, 1);
+
+    let k8s_after_skip = storage
+        .get_glossary_entry_in_scope(&dst_proj, "K8S")
+        .await
+        .expect("get K8S")
+        .expect("K8S exists");
+    assert_eq!(k8s_after_skip.summary, "Project local K8S");
+    assert_eq!(k8s_after_skip.source, GlossaryEntrySource::Manual);
+
+    let vpc_after_skip = storage
+        .get_glossary_entry_in_scope(&dst_proj, "VPC")
+        .await
+        .expect("get VPC")
+        .expect("VPC exists");
+    assert_eq!(vpc_after_skip.source, GlossaryEntrySource::Imported);
+    assert_eq!(vpc_after_skip.category, GlossaryCategoryKind::CloudInfra);
+
+    // 2. Overwrite + entry_ids 指定で K8S のみ上書き
+    let overwrite_res = storage
+        .import_glossary_scope(
+            &GlossaryImportScopeParams {
+                source: src_global.clone(),
+                target: dst_proj.clone(),
+                entry_ids: Some(vec![g_k8s.entry_id.clone()]),
+                conflict_policy: GlossaryConflictPolicy::Overwrite,
+            },
+            2_500,
+        )
+        .await
+        .expect("import overwrite");
+    assert_eq!(overwrite_res.imported_count, 0);
+    assert_eq!(overwrite_res.overwritten_count, 1);
+    assert_eq!(overwrite_res.skipped_count, 0);
+
+    let k8s_after_ow = storage
+        .get_glossary_entry_in_scope(&dst_proj, "K8S")
+        .await
+        .expect("get K8S after overwrite")
+        .expect("K8S exists");
+    assert_eq!(k8s_after_ow.entry_id, dst_k8s_before.entry_id);
+    assert_eq!(k8s_after_ow.created_at_ms, 2_300);
+    assert_eq!(k8s_after_ow.updated_at_ms, 2_500);
+    assert_eq!(k8s_after_ow.summary, "Global K8S definition");
+    assert_eq!(k8s_after_ow.source, GlossaryEntrySource::Imported);
+    assert_eq!(k8s_after_ow.category, GlossaryCategoryKind::CloudInfra);
+
+    // 2.5 他スコープ所属 entry_id が entry_ids に混入しても取り込まれないことを検証
+    storage
+        .create_workspace(&make_workspace("ws_foreign"))
+        .await
+        .expect("create foreign workspace");
+    let foreign_entry = storage
+        .upsert_glossary_entry(
+            &GlossaryUpsertParams {
+                scope: GlossaryScope::Workspace,
+                project_id: None,
+                workspace_id: Some("ws_foreign".to_owned()),
+                session_id: None,
+                term: "FOREIGN_TERM".to_owned(),
+                aliases: vec![],
+                expansion: None,
+                summary: "別スコープ専用用語".to_owned(),
+                context_note: None,
+                category: GlossaryCategoryKind::Custom,
+                extra_senses: vec![],
+                source: Some(GlossaryEntrySource::Manual),
+            },
+            None,
+            None,
+            2_550,
+        )
+        .await
+        .expect("upsert foreign entry");
+    let foreign_res = storage
+        .import_glossary_scope(
+            &GlossaryImportScopeParams {
+                source: src_global.clone(),
+                target: dst_proj.clone(),
+                entry_ids: Some(vec![foreign_entry.entry_id.clone()]),
+                conflict_policy: GlossaryConflictPolicy::Overwrite,
+            },
+            2_560,
+        )
+        .await
+        .expect("import with foreign entry_id must not fail and must import 0");
+    assert_eq!(foreign_res.imported_count, 0);
+    assert_eq!(foreign_res.overwritten_count, 0);
+    assert_eq!(foreign_res.skipped_count, 0);
+    assert!(
+        storage
+            .get_glossary_entry_in_scope(&dst_proj, "FOREIGN_TERM")
+            .await
+            .expect("get foreign term in dst")
+            .is_none()
+    );
+
+    // 3. 同一スコープ同士は InvalidData で拒否
+    let same_err = storage
+        .import_glossary_scope(
+            &GlossaryImportScopeParams {
+                source: src_global.clone(),
+                target: src_global.clone(),
+                entry_ids: None,
+                conflict_policy: GlossaryConflictPolicy::Skip,
+            },
+            2_600,
+        )
+        .await
+        .expect_err("same scope must fail");
+    assert!(matches!(same_err, StorageError::InvalidData(_)));
+
+    // 4. 不在宛先プロジェクトは NotFound で拒否
+    let missing_err = storage
+        .import_glossary_scope(
+            &GlossaryImportScopeParams {
+                source: src_global,
+                target: GlossaryScopeTarget {
+                    scope: GlossaryScope::Project,
+                    project_id: Some("proj_missing".to_owned()),
+                    workspace_id: None,
+                    session_id: None,
+                },
+                entry_ids: None,
+                conflict_policy: GlossaryConflictPolicy::Skip,
+            },
+            2_700,
+        )
+        .await
+        .expect_err("missing target project must fail");
+    assert!(matches!(missing_err, StorageError::NotFound(_)));
+}
+
+#[tokio::test]
+async fn import_glossary_scopeが500件超の大量entry_idsでもチャンク分割で安全に動作する() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("state.db");
+    let storage = SqliteStorage::open(&db_path).await.expect("open storage");
+
+    insert_test_project(&db_path, "proj_bulk", "Bulk Project").await;
+
+    let mut ids = Vec::with_capacity(1_050);
+    for idx in 0..3u32 {
+        let entry = storage
+            .upsert_glossary_entry(
+                &GlossaryUpsertParams {
+                    scope: GlossaryScope::Global,
+                    project_id: None,
+                    workspace_id: None,
+                    session_id: None,
+                    term: format!("BULK_{idx}"),
+                    aliases: vec![],
+                    expansion: None,
+                    summary: format!("Bulk entry {idx}"),
+                    context_note: None,
+                    category: GlossaryCategoryKind::CloudInfra,
+                    extra_senses: vec![],
+                    source: Some(GlossaryEntrySource::Manual),
+                },
+                None,
+                None,
+                3_000 + u64::from(idx),
+            )
+            .await
+            .expect("upsert bulk entry");
+        ids.push(entry.entry_id);
+    }
+    // 500 件チャンク境界を複数回跨ぐ 1,050 件の entry_ids を生成
+    for idx in 0..1_047u32 {
+        ids.push(format!("gls_nonexistent_{idx:04}"));
+    }
+
+    let res = storage
+        .import_glossary_scope(
+            &GlossaryImportScopeParams {
+                source: GlossaryScopeTarget {
+                    scope: GlossaryScope::Global,
+                    project_id: None,
+                    workspace_id: None,
+                    session_id: None,
+                },
+                target: GlossaryScopeTarget {
+                    scope: GlossaryScope::Project,
+                    project_id: Some("proj_bulk".to_owned()),
+                    workspace_id: None,
+                    session_id: None,
+                },
+                entry_ids: Some(ids),
+                conflict_policy: GlossaryConflictPolicy::Skip,
+            },
+            4_000,
+        )
+        .await
+        .expect("bulk chunked import must succeed");
+    assert_eq!(res.imported_count, 3);
+    assert_eq!(res.overwritten_count, 0);
+    assert_eq!(res.skipped_count, 0);
 }

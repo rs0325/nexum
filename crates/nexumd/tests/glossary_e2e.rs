@@ -1963,3 +1963,476 @@ async fn glossary_crudとsettingsの全正常系および厳格バリデーシ�
     daemon.request_shutdown();
     let _ = daemon.wait().await;
 }
+
+// =========================================================================
+// シナリオ ⑧: v1.5 4 スコープ RPC + glossary.import_scope + 0 トークン優先解決 E2E
+// =========================================================================
+
+#[tokio::test]
+async fn 四スコープrpc_import_scope_0トークン優先解決がe2eで機能する() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let spy = SpyGlossaryDriver::new(
+        "spy-4scope",
+        TestDriverBehavior::RespondJson {
+            delay: Duration::ZERO,
+            json_text:
+                r#"{"expansion":"Fallback","summary":"LLM fallback","category":"cloud_infra"}"#
+                    .to_owned(),
+        },
+    );
+    let daemon = start_test_daemon(
+        data_dir.clone(),
+        vec![Arc::clone(&spy) as Arc<dyn AgentDriver>],
+        DaemonOptions::default(),
+    )
+    .await;
+    let client = Client::new();
+    let ws = create_workspace(&client, daemon.addr, &daemon.token, &tmp.path().join("ws")).await;
+
+    // プロジェクト行を state.db へ直接作成（M11-2 並列実装と独立）
+    let db_url = format!(
+        "sqlite://{}",
+        data_dir
+            .join("state.db")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+    let pool = sqlx::SqlitePool::connect(&db_url)
+        .await
+        .expect("connect state.db");
+    sqlx::query(
+        "INSERT INTO projects (project_id, name, sort_order, is_collapsed, created_at_ms, updated_at_ms) \
+         VALUES ('proj_e2e', 'E2E Project', 0, 0, 1000, 1000)",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert proj_e2e");
+    pool.close().await;
+
+    // セッション作成
+    let session: nexum_contracts::SessionSummary = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        "session.create",
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "driver_id": "spy-4scope",
+            "title": "4-scope glossary session",
+        })),
+    )
+    .await;
+
+    // 解説エージェント設定を有効化（0 トークンキャッシュ時は 0 回呼出になることを検証）
+    let _settings: GlossarySettings = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_SETTINGS_UPDATE,
+        Some(json!({
+            "annotations_enabled": true,
+            "highlight_unknown_acronyms": true,
+            "auto_extract_conversation": true,
+            "agent_enabled": true,
+            "driver_id": "spy-4scope",
+            "auto_cache": true,
+            "max_context_chars": 300,
+            "timeout_secs": 15,
+        })),
+    )
+    .await;
+
+    // 全 4 スコープへ同一用語 "K8S" を登録（CloudInfra カテゴリ）
+    let g_entry: nexum_contracts::GlossaryUpsertResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_UPSERT,
+        Some(json!({
+            "scope": "global",
+            "term": "K8S",
+            "summary": "Global K8S",
+            "category": "cloud_infra",
+        })),
+    )
+    .await;
+    let p_entry: nexum_contracts::GlossaryUpsertResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_UPSERT,
+        Some(json!({
+            "scope": "project",
+            "project_id": "proj_e2e",
+            "term": "K8S",
+            "summary": "Project K8S",
+            "category": "cloud_infra",
+        })),
+    )
+    .await;
+    let w_entry: nexum_contracts::GlossaryUpsertResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_UPSERT,
+        Some(json!({
+            "scope": "workspace",
+            "workspace_id": ws.workspace_id,
+            "term": "K8S",
+            "summary": "Workspace K8S",
+            "category": "cloud_infra",
+        })),
+    )
+    .await;
+    let s_entry: nexum_contracts::GlossaryUpsertResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_UPSERT,
+        Some(json!({
+            "scope": "session",
+            "session_id": session.session_id,
+            "term": "K8S",
+            "summary": "Session K8S",
+            "category": "cloud_infra",
+        })),
+    )
+    .await;
+
+    assert_eq!(g_entry.entry.category, GlossaryCategoryKind::CloudInfra);
+    assert_eq!(p_entry.entry.scope, GlossaryScope::Project);
+    assert_eq!(s_entry.entry.scope, GlossaryScope::Session);
+
+    // 4 スコープ統合 list & 単一スコープ list
+    let all_4: GlossaryListResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_LIST,
+        Some(json!({
+            "project_id": "proj_e2e",
+            "workspace_id": ws.workspace_id,
+            "session_id": session.session_id,
+            "include_global": true,
+        })),
+    )
+    .await;
+    assert_eq!(all_4.entries.len(), 4);
+
+    let proj_only: GlossaryListResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_LIST,
+        Some(json!({
+            "scope": "project",
+            "project_id": "proj_e2e",
+        })),
+    )
+    .await;
+    assert_eq!(proj_only.entries.len(), 1);
+    assert_eq!(proj_only.entries[0].entry_id, p_entry.entry.entry_id);
+
+    // 0 トークン優先解決: session > workspace > project > global
+    let explain_params = || {
+        json!({
+            "workspace_id": ws.workspace_id,
+            "project_id": "proj_e2e",
+            "session_id": session.session_id,
+            "term": "k8s",
+            "context_excerpt": "K8S クラスタ構成",
+            "language": "ja",
+            "force_refresh": false,
+        })
+    };
+
+    let hit_sess: GlossaryExplainResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_EXPLAIN,
+        Some(explain_params()),
+    )
+    .await;
+    assert!(hit_sess.cached);
+    assert_eq!(hit_sess.summary, "Session K8S");
+    assert_eq!(
+        hit_sess.saved_entry.as_ref().map(|e| e.scope),
+        Some(GlossaryScope::Session)
+    );
+
+    let _: GlossaryDeleteResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_DELETE,
+        Some(json!({ "entry_id": s_entry.entry.entry_id })),
+    )
+    .await;
+    let hit_ws: GlossaryExplainResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_EXPLAIN,
+        Some(explain_params()),
+    )
+    .await;
+    assert!(hit_ws.cached);
+    assert_eq!(hit_ws.summary, "Workspace K8S");
+    assert_eq!(
+        hit_ws.saved_entry.as_ref().map(|e| e.scope),
+        Some(GlossaryScope::Workspace)
+    );
+
+    let _: GlossaryDeleteResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_DELETE,
+        Some(json!({ "entry_id": w_entry.entry.entry_id })),
+    )
+    .await;
+    let hit_proj: GlossaryExplainResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_EXPLAIN,
+        Some(explain_params()),
+    )
+    .await;
+    assert!(hit_proj.cached);
+    assert_eq!(hit_proj.summary, "Project K8S");
+    assert_eq!(
+        hit_proj.saved_entry.as_ref().map(|e| e.scope),
+        Some(GlossaryScope::Project)
+    );
+
+    let _: GlossaryDeleteResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_DELETE,
+        Some(json!({ "entry_id": p_entry.entry.entry_id })),
+    )
+    .await;
+    let hit_global: GlossaryExplainResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_EXPLAIN,
+        Some(explain_params()),
+    )
+    .await;
+    assert!(hit_global.cached);
+    assert_eq!(hit_global.summary, "Global K8S");
+    assert_eq!(
+        hit_global.saved_entry.as_ref().map(|e| e.scope),
+        Some(GlossaryScope::Global)
+    );
+    // 4 回すべて 0 トークン（ドライバー起動 0 回）
+    assert_eq!(spy.start_count.load(Ordering::SeqCst), 0);
+
+    // 追加検証 A: 別ワークスペースに属する session_id の指定は即拒否されドライバーも起動されない
+    let ws_other = create_workspace(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        &tmp.path().join("ws_other"),
+    )
+    .await;
+    let other_session: nexum_contracts::SessionSummary = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        "session.create",
+        Some(json!({
+            "workspace_id": ws_other.workspace_id,
+            "driver_id": "spy-4scope",
+            "title": "other workspace session",
+        })),
+    )
+    .await;
+    let cross_ws_code = rpc_err_code(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::GLOSSARY_EXPLAIN,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "session_id": other_session.session_id,
+            "term": "K8S",
+            "context_excerpt": "クロスワークスペース混在テスト",
+            "language": "ja",
+            "force_refresh": false,
+        })),
+    )
+    .await;
+    assert_eq!(cross_ws_code, ErrorCode::InvalidParams);
+    assert_eq!(spy.start_count.load(Ordering::SeqCst), 0);
+
+    // 追加検証 B: project_id 未指定でも session.project_id から自動補完され Project スコープを 0 トークン解決する
+    let pool = sqlx::SqlitePool::connect(&db_url)
+        .await
+        .expect("reconnect state.db");
+    sqlx::query("UPDATE sessions SET project_id = 'proj_e2e' WHERE session_id = ?1")
+        .bind(&session.session_id)
+        .execute(&pool)
+        .await
+        .expect("assign project_id to session");
+    pool.close().await;
+
+    let _p_inferred: nexum_contracts::GlossaryUpsertResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_UPSERT,
+        Some(json!({
+            "scope": "project",
+            "project_id": "proj_e2e",
+            "term": "CNI",
+            "summary": "Container Network Interface（Project 自動補完解決）",
+            "category": "cloud_infra",
+        })),
+    )
+    .await;
+    let inferred_hit: GlossaryExplainResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_EXPLAIN,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "session_id": session.session_id,
+            "term": "cni",
+            "context_excerpt": "CNI プラグイン設定",
+            "language": "ja",
+            "force_refresh": false,
+        })),
+    )
+    .await;
+    assert!(inferred_hit.cached);
+    assert_eq!(
+        inferred_hit.summary,
+        "Container Network Interface（Project 自動補完解決）"
+    );
+    assert_eq!(
+        inferred_hit.saved_entry.as_ref().map(|e| e.scope),
+        Some(GlossaryScope::Project)
+    );
+    assert_eq!(spy.start_count.load(Ordering::SeqCst), 0);
+
+    // glossary.import_scope: Global -> Session (Skip & Overwrite)
+    let _g_vpc: nexum_contracts::GlossaryUpsertResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_UPSERT,
+        Some(json!({
+            "scope": "global",
+            "term": "VPC",
+            "summary": "Virtual Private Cloud",
+            "category": "cloud_infra",
+        })),
+    )
+    .await;
+    let _s_k8s_local: nexum_contracts::GlossaryUpsertResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_UPSERT,
+        Some(json!({
+            "scope": "session",
+            "session_id": session.session_id,
+            "term": "K8S",
+            "summary": "Session local K8S",
+            "category": "custom",
+        })),
+    )
+    .await;
+
+    let import_skip: nexum_contracts::GlossaryImportScopeResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_IMPORT_SCOPE,
+        Some(json!({
+            "source": { "scope": "global" },
+            "target": { "scope": "session", "session_id": session.session_id },
+            "conflict_policy": "skip",
+        })),
+    )
+    .await;
+    assert_eq!(import_skip.imported_count, 1);
+    assert_eq!(import_skip.overwritten_count, 0);
+    assert_eq!(import_skip.skipped_count, 1);
+
+    let import_ow: nexum_contracts::GlossaryImportScopeResult = rpc_ok(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        rpc_methods::GLOSSARY_IMPORT_SCOPE,
+        Some(json!({
+            "source": { "scope": "global" },
+            "target": { "scope": "session", "session_id": session.session_id },
+            "entry_ids": [g_entry.entry.entry_id],
+            "conflict_policy": "overwrite",
+        })),
+    )
+    .await;
+    assert_eq!(import_ow.imported_count, 0);
+    assert_eq!(import_ow.overwritten_count, 1);
+    assert_eq!(import_ow.skipped_count, 0);
+
+    // 同一スコープ拒否 & 不在宛先拒否
+    let same_code = rpc_err_code(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::GLOSSARY_IMPORT_SCOPE,
+        Some(json!({
+            "source": { "scope": "global" },
+            "target": { "scope": "global" },
+        })),
+    )
+    .await;
+    assert_eq!(same_code, ErrorCode::InvalidParams);
+
+    let missing_code = rpc_err_code(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::GLOSSARY_IMPORT_SCOPE,
+        Some(json!({
+            "source": { "scope": "global" },
+            "target": { "scope": "project", "project_id": "proj_nonexistent" },
+        })),
+    )
+    .await;
+    assert_eq!(missing_code, ErrorCode::NotFound);
+
+    daemon.request_shutdown();
+    let _ = daemon.wait().await;
+}

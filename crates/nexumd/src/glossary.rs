@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use nexum_contracts::{
-    AttentionDecision, DriverTurnInput, ErrorCode, ExecutionTarget, GlossaryCategoryKind,
-    GlossaryDeleteParams, GlossaryDeleteResult, GlossaryEntryRecord, GlossaryEntrySource,
-    GlossaryExplainParams, GlossaryExplainResult, GlossaryExtraSense, GlossaryLanguage,
-    GlossaryListParams, GlossaryListResult, GlossaryScope, GlossarySettings,
-    GlossarySettingsUpdateParams, GlossaryUpsertParams, GlossaryUpsertResult, NormalizedAgentEvent,
-    TurnStopReason, rpc_methods,
+    AttentionDecision, DaemonEvent, DriverTurnInput, ErrorCode, ExecutionTarget,
+    GlossaryCategoryKind, GlossaryDeleteParams, GlossaryDeleteResult, GlossaryEntryRecord,
+    GlossaryEntrySource, GlossaryExplainParams, GlossaryExplainResult, GlossaryExtraSense,
+    GlossaryImportScopeParams, GlossaryLanguage, GlossaryListParams, GlossaryListResult,
+    GlossaryScope, GlossaryScopeTarget, GlossarySettings, GlossarySettingsUpdateParams,
+    GlossaryUpsertParams, GlossaryUpsertResult, NormalizedAgentEvent, TurnStopReason, rpc_methods,
 };
 use nexum_core::driver::{LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
@@ -37,6 +37,7 @@ const MAX_EXPANSION_CHARS: usize = 160;
 const MAX_SUMMARY_CHARS: usize = 600;
 const MAX_CONTEXT_NOTE_CHARS: usize = 300;
 const MAX_EXTRA_SENSES: usize = 6;
+const MAX_IMPORT_ENTRY_IDS: usize = 1_000;
 const MIN_MAX_CONTEXT_CHARS: u32 = 80;
 const MAX_MAX_CONTEXT_CHARS: u32 = 400;
 const MIN_TIMEOUT_SECS: u32 = 5;
@@ -52,6 +53,7 @@ const EXTERNAL_EVENT_CHANNEL_CAPACITY: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SingleflightKey {
     workspace_id: String,
+    cache_scope_key: String,
     term_key: String,
     driver_id: String,
     model_override: Option<String>,
@@ -62,6 +64,7 @@ struct SingleflightKey {
 impl SingleflightKey {
     fn new(
         workspace_id: &str,
+        cache_scope_key: &str,
         term_key: &str,
         driver_id: &str,
         model_override: Option<&str>,
@@ -74,6 +77,7 @@ impl SingleflightKey {
         };
         Self {
             workspace_id: workspace_id.to_owned(),
+            cache_scope_key: cache_scope_key.to_owned(),
             term_key: term_key.to_owned(),
             driver_id: driver_id.to_owned(),
             model_override: model_override.map(ToOwned::to_owned),
@@ -283,6 +287,10 @@ impl GlossaryExplainer {
             ));
         }
 
+        let explicit_project_id =
+            normalize_optional_id(params.project_id.as_deref(), "project_id")?;
+        let session_id = normalize_optional_id(params.session_id.as_deref(), "session_id")?;
+
         let term = validate_term(&params.term)?;
         let term_key = normalize_term_key(&term);
         if term_key.is_empty() {
@@ -302,6 +310,90 @@ impl GlossaryExplainer {
                     format!("workspace not found: {workspace_id}"),
                 )
             })?;
+
+        let session_project_id = if let Some(sid) = session_id.as_deref() {
+            let (session_workspace_id, session_project_id) = state
+                .storage
+                .get_session_scope_context(sid)
+                .await?
+                .ok_or_else(|| {
+                    RpcError::new(ErrorCode::NotFound, format!("session not found: {sid}"))
+                })?;
+            if session_workspace_id != workspace.workspace_id {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "session does not belong to the specified workspace",
+                ));
+            }
+            session_project_id
+        } else {
+            None
+        };
+
+        let project_id = explicit_project_id.or(session_project_id);
+        if let Some(pid) = project_id.as_deref() {
+            let proj_target = GlossaryScopeTarget {
+                scope: GlossaryScope::Project,
+                project_id: Some(pid.to_owned()),
+                workspace_id: None,
+                session_id: None,
+            };
+            if !state
+                .storage
+                .glossary_scope_target_exists(&proj_target)
+                .await?
+            {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("project not found: {pid}"),
+                ));
+            }
+        }
+
+        let cache_scope = params.cache_scope.unwrap_or(GlossaryScope::Workspace);
+        let cache_target = match cache_scope {
+            GlossaryScope::Global => GlossaryScopeTarget {
+                scope: GlossaryScope::Global,
+                project_id: None,
+                workspace_id: None,
+                session_id: None,
+            },
+            GlossaryScope::Project => {
+                let Some(pid) = project_id.clone() else {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "cache_scope 'project' requires project_id",
+                    ));
+                };
+                GlossaryScopeTarget {
+                    scope: GlossaryScope::Project,
+                    project_id: Some(pid),
+                    workspace_id: None,
+                    session_id: None,
+                }
+            }
+            GlossaryScope::Workspace => GlossaryScopeTarget {
+                scope: GlossaryScope::Workspace,
+                project_id: None,
+                workspace_id: Some(workspace_id.clone()),
+                session_id: None,
+            },
+            GlossaryScope::Session => {
+                let Some(sid) = session_id.clone() else {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "cache_scope 'session' requires session_id",
+                    ));
+                };
+                GlossaryScopeTarget {
+                    scope: GlossaryScope::Session,
+                    project_id: None,
+                    workspace_id: None,
+                    session_id: Some(sid),
+                }
+            }
+        };
+        let cache_scope_key = scope_key_string(&cache_target);
 
         let settings = state.storage.get_glossary_settings().await?;
         let driver_id = normalize_optional_field(settings.driver_id.as_deref());
@@ -324,11 +416,17 @@ impl GlossaryExplainer {
             )
         })?;
 
-        // 2. キャッシュ先行ヒット（force_refresh != true ならドライバー起動ゼロで即返却）
+        // 2. 4 スコープ優先順位（session > workspace > project > global）でキャッシュ先行ヒット
+        //    force_refresh != true ならドライバー起動ゼロ（0 トークン）で即返却
         if !params.force_refresh
             && let Some(existing) = state
                 .storage
-                .get_glossary_entry_by_key(Some(&workspace_id), &term_key)
+                .resolve_glossary_entry_by_priority(
+                    session_id.as_deref(),
+                    Some(&workspace_id),
+                    project_id.as_deref(),
+                    &term_key,
+                )
                 .await?
         {
             return Ok(build_cached_explain_result(existing, &driver_id, started));
@@ -340,6 +438,7 @@ impl GlossaryExplainer {
         //    in_flight 汚染・フォロワー巻き込み・子プロセス孤児化を構造的に防止する。
         let sf_key = SingleflightKey::new(
             &workspace_id,
+            &cache_scope_key,
             &term_key,
             &driver_id,
             model_override.as_deref(),
@@ -371,7 +470,7 @@ impl GlossaryExplainer {
                     .execute_explain_leader(
                         &state_owned,
                         &workspace_root_owned,
-                        &workspace_id,
+                        &cache_target,
                         &term,
                         &term_key,
                         &params,
@@ -408,7 +507,7 @@ impl GlossaryExplainer {
         &self,
         state: &Arc<AppState>,
         workspace_root_str: &str,
-        workspace_id: &str,
+        cache_target: &GlossaryScopeTarget,
         term: &str,
         term_key: &str,
         params: &GlossaryExplainParams,
@@ -498,7 +597,7 @@ impl GlossaryExplainer {
         let saved_entry = if settings.auto_cache {
             let existing = state
                 .storage
-                .get_glossary_entry_by_key(Some(workspace_id), term_key)
+                .get_glossary_entry_in_scope(cache_target, term_key)
                 .await?;
 
             // Manual / Imported 辞書エントリは force_refresh 時でも AgentCache で無断上書きしない
@@ -508,10 +607,10 @@ impl GlossaryExplainer {
 
             if should_upsert {
                 let upsert_params = GlossaryUpsertParams {
-                    scope: GlossaryScope::Workspace,
-                    project_id: None,
-                    workspace_id: Some(workspace_id.to_owned()),
-                    session_id: None,
+                    scope: cache_target.scope,
+                    project_id: cache_target.project_id.clone(),
+                    workspace_id: cache_target.workspace_id.clone(),
+                    session_id: cache_target.session_id.clone(),
                     term: term.to_owned(),
                     aliases: existing
                         .as_ref()
@@ -536,6 +635,15 @@ impl GlossaryExplainer {
                         unix_time_ms(),
                     )
                     .await?;
+                let _ = state
+                    .events
+                    .publish_daemon_event(
+                        None,
+                        DaemonEvent::GlossaryUpdated {
+                            target: cache_target.clone(),
+                        },
+                    )
+                    .await;
                 Some(entry)
             } else {
                 None
@@ -773,6 +881,9 @@ pub(crate) async fn try_dispatch_glossary_method(
             Some(handle_glossary_settings_update(state, params).await)
         }
         rpc_methods::GLOSSARY_EXPLAIN => Some(handle_glossary_explain(state, params).await),
+        rpc_methods::GLOSSARY_IMPORT_SCOPE => {
+            Some(handle_glossary_import_scope(state, params).await)
+        }
         _ => None,
     }
 }
@@ -809,19 +920,45 @@ async fn handle_glossary_list(
     params: Option<Value>,
 ) -> Result<Value, RpcError> {
     let parsed: GlossaryListParams = parse_optional_params(params)?;
-    let workspace_id = normalize_optional_field(parsed.workspace_id.as_deref());
-    if let Some(ws_id) = workspace_id.as_deref()
-        && has_control_chars(ws_id)
-    {
-        return Err(RpcError::new(
-            ErrorCode::InvalidParams,
-            "workspace_id must not contain control characters",
-        ));
+    let project_id = normalize_optional_id(parsed.project_id.as_deref(), "project_id")?;
+    let workspace_id = normalize_optional_id(parsed.workspace_id.as_deref(), "workspace_id")?;
+    let session_id = normalize_optional_id(parsed.session_id.as_deref(), "session_id")?;
+
+    if let Some(scope) = parsed.scope {
+        match scope {
+            GlossaryScope::Global => {}
+            GlossaryScope::Project if project_id.is_none() => {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "project glossary list requires non-empty project_id",
+                ));
+            }
+            GlossaryScope::Workspace if workspace_id.is_none() => {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "workspace glossary list requires non-empty workspace_id",
+                ));
+            }
+            GlossaryScope::Session if session_id.is_none() => {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "session glossary list requires non-empty session_id",
+                ));
+            }
+            _ => {}
+        }
     }
-    let include_global = parsed.include_global.unwrap_or(true);
+
+    let normalized = GlossaryListParams {
+        scope: parsed.scope,
+        project_id,
+        workspace_id,
+        session_id,
+        include_global: parsed.include_global,
+    };
     let entries = state
         .storage
-        .list_glossary_entries(workspace_id.as_deref(), include_global)
+        .list_glossary_entries_for_params(&normalized)
         .await?;
     to_json_value(GlossaryListResult { entries })
 }
@@ -832,19 +969,22 @@ async fn handle_glossary_upsert(
 ) -> Result<Value, RpcError> {
     let parsed: GlossaryUpsertParams = parse_params(params)?;
     let validated = validate_upsert_params(parsed)?;
-    if validated.scope == GlossaryScope::Workspace
-        && let Some(ws_id) = validated.workspace_id.as_deref()
-        && state.storage.get_workspace(ws_id).await?.is_none()
-    {
-        return Err(RpcError::new(
-            ErrorCode::NotFound,
-            format!("workspace not found: {ws_id}"),
-        ));
-    }
+    let target = GlossaryScopeTarget {
+        scope: validated.scope,
+        project_id: validated.project_id.clone(),
+        workspace_id: validated.workspace_id.clone(),
+        session_id: validated.session_id.clone(),
+    };
+    ensure_scope_target_exists_rpc(state, &target).await?;
+
     let entry = state
         .storage
         .upsert_glossary_entry(&validated, None, None, unix_time_ms())
         .await?;
+    let _ = state
+        .events
+        .publish_daemon_event(None, DaemonEvent::GlossaryUpdated { target })
+        .await;
     to_json_value(GlossaryUpsertResult { entry })
 }
 
@@ -860,8 +1000,85 @@ async fn handle_glossary_delete(
             "entry_id must be a non-empty string without control characters",
         ));
     }
+    let existing = state.storage.get_glossary_entry_by_id(entry_id).await?;
     let deleted = state.storage.delete_glossary_entry(entry_id).await?;
+    if deleted && let Some(entry) = existing {
+        let target = GlossaryScopeTarget {
+            scope: entry.scope,
+            project_id: entry.project_id,
+            workspace_id: entry.workspace_id,
+            session_id: entry.session_id,
+        };
+        let _ = state
+            .events
+            .publish_daemon_event(None, DaemonEvent::GlossaryUpdated { target })
+            .await;
+    }
     to_json_value(GlossaryDeleteResult { deleted })
+}
+
+async fn handle_glossary_import_scope(
+    state: &Arc<AppState>,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    let parsed: GlossaryImportScopeParams = parse_params(params)?;
+    let source = validate_scope_target(parsed.source, "source")?;
+    let target = validate_scope_target(parsed.target, "target")?;
+
+    if scope_key_string(&source) == scope_key_string(&target) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "source and target glossary scope must differ",
+        ));
+    }
+
+    let entry_ids = match parsed.entry_ids {
+        Some(ids) => {
+            if ids.len() > MAX_IMPORT_ENTRY_IDS {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!("entry_ids must contain at most {MAX_IMPORT_ENTRY_IDS} items"),
+                ));
+            }
+            let mut normalized = Vec::with_capacity(ids.len());
+            for raw_id in ids {
+                let trimmed = raw_id.trim();
+                if trimmed.is_empty() || has_control_chars(trimmed) {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "entry_ids must contain non-empty strings without control characters",
+                    ));
+                }
+                normalized.push(trimmed.to_owned());
+            }
+            Some(normalized)
+        }
+        None => None,
+    };
+
+    ensure_scope_target_exists_rpc(state, &source).await?;
+    ensure_scope_target_exists_rpc(state, &target).await?;
+
+    let validated = GlossaryImportScopeParams {
+        source,
+        target: target.clone(),
+        entry_ids,
+        conflict_policy: parsed.conflict_policy,
+    };
+
+    let result = state
+        .storage
+        .import_glossary_scope(&validated, unix_time_ms())
+        .await?;
+
+    if result.imported_count > 0 || result.overwritten_count > 0 {
+        let _ = state
+            .events
+            .publish_daemon_event(None, DaemonEvent::GlossaryUpdated { target })
+            .await;
+    }
+
+    to_json_value(result)
 }
 
 async fn handle_glossary_settings_get(state: &Arc<AppState>) -> Result<Value, RpcError> {
@@ -899,6 +1116,136 @@ fn normalize_optional_field(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn normalize_optional_id(raw: Option<&str>, field_name: &str) -> Result<Option<String>, RpcError> {
+    let Some(val) = normalize_optional_field(raw) else {
+        return Ok(None);
+    };
+    if has_control_chars(&val) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("{field_name} must not contain control characters"),
+        ));
+    }
+    Ok(Some(val))
+}
+
+fn scope_key_string(target: &GlossaryScopeTarget) -> String {
+    match target.scope {
+        GlossaryScope::Global => "global".to_owned(),
+        GlossaryScope::Project => {
+            format!("proj:{}", target.project_id.as_deref().unwrap_or_default())
+        }
+        GlossaryScope::Workspace => {
+            format!("ws:{}", target.workspace_id.as_deref().unwrap_or_default())
+        }
+        GlossaryScope::Session => {
+            format!("sess:{}", target.session_id.as_deref().unwrap_or_default())
+        }
+    }
+}
+
+fn validate_scope_target(
+    target: GlossaryScopeTarget,
+    label: &str,
+) -> Result<GlossaryScopeTarget, RpcError> {
+    let project_id = normalize_optional_id(target.project_id.as_deref(), "project_id")?;
+    let workspace_id = normalize_optional_id(target.workspace_id.as_deref(), "workspace_id")?;
+    let session_id = normalize_optional_id(target.session_id.as_deref(), "session_id")?;
+
+    match target.scope {
+        GlossaryScope::Global => {
+            if project_id.is_some() || workspace_id.is_some() || session_id.is_some() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "{label}: global glossary scope must not specify project_id, workspace_id, or session_id"
+                    ),
+                ));
+            }
+        }
+        GlossaryScope::Project => {
+            if project_id.is_none() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!("{label}: project glossary scope requires non-empty project_id"),
+                ));
+            }
+            if workspace_id.is_some() || session_id.is_some() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "{label}: project glossary scope must not specify workspace_id or session_id"
+                    ),
+                ));
+            }
+        }
+        GlossaryScope::Workspace => {
+            if workspace_id.is_none() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!("{label}: workspace glossary scope requires non-empty workspace_id"),
+                ));
+            }
+            if project_id.is_some() || session_id.is_some() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "{label}: workspace glossary scope must not specify project_id or session_id"
+                    ),
+                ));
+            }
+        }
+        GlossaryScope::Session => {
+            if session_id.is_none() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!("{label}: session glossary scope requires non-empty session_id"),
+                ));
+            }
+            if project_id.is_some() || workspace_id.is_some() {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "{label}: session glossary scope must not specify project_id or workspace_id"
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(GlossaryScopeTarget {
+        scope: target.scope,
+        project_id,
+        workspace_id,
+        session_id,
+    })
+}
+
+async fn ensure_scope_target_exists_rpc(
+    state: &Arc<AppState>,
+    target: &GlossaryScopeTarget,
+) -> Result<(), RpcError> {
+    if state.storage.glossary_scope_target_exists(target).await? {
+        return Ok(());
+    }
+    let msg = match target.scope {
+        GlossaryScope::Global => "global scope not found".to_owned(),
+        GlossaryScope::Project => format!(
+            "project not found: {}",
+            target.project_id.as_deref().unwrap_or_default()
+        ),
+        GlossaryScope::Workspace => format!(
+            "workspace not found: {}",
+            target.workspace_id.as_deref().unwrap_or_default()
+        ),
+        GlossaryScope::Session => format!(
+            "session not found: {}",
+            target.session_id.as_deref().unwrap_or_default()
+        ),
+    };
+    Err(RpcError::new(ErrorCode::NotFound, msg))
 }
 
 fn has_control_chars(s: &str) -> bool {
@@ -972,48 +1319,15 @@ fn validate_summary(raw: &str, field_name: &str) -> Result<String, RpcError> {
 }
 
 fn validate_upsert_params(params: GlossaryUpsertParams) -> Result<GlossaryUpsertParams, RpcError> {
-    let workspace_id = match params.scope {
-        GlossaryScope::Global => {
-            if params
-                .workspace_id
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-            {
-                return Err(RpcError::new(
-                    ErrorCode::InvalidParams,
-                    "global glossary entry must not specify workspace_id",
-                ));
-            }
-            None
-        }
-        GlossaryScope::Workspace => {
-            let ws_id = params
-                .workspace_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    RpcError::new(
-                        ErrorCode::InvalidParams,
-                        "workspace glossary entry requires non-empty workspace_id",
-                    )
-                })?;
-            if has_control_chars(ws_id) {
-                return Err(RpcError::new(
-                    ErrorCode::InvalidParams,
-                    "workspace_id must not contain control characters",
-                ));
-            }
-            Some(ws_id.to_owned())
-        }
-        GlossaryScope::Project | GlossaryScope::Session => {
-            return Err(RpcError::new(
-                ErrorCode::InvalidParams,
-                "project/session glossary scope is not yet implemented",
-            ));
-        }
-    };
+    let target = validate_scope_target(
+        GlossaryScopeTarget {
+            scope: params.scope,
+            project_id: params.project_id,
+            workspace_id: params.workspace_id,
+            session_id: params.session_id,
+        },
+        "glossary.upsert",
+    )?;
 
     let term = validate_term(&params.term)?;
 
@@ -1059,10 +1373,10 @@ fn validate_upsert_params(params: GlossaryUpsertParams) -> Result<GlossaryUpsert
     }
 
     Ok(GlossaryUpsertParams {
-        scope: params.scope,
-        project_id: params.project_id.clone(),
-        workspace_id,
-        session_id: params.session_id.clone(),
+        scope: target.scope,
+        project_id: target.project_id,
+        workspace_id: target.workspace_id,
+        session_id: target.session_id,
         term,
         aliases,
         expansion,
@@ -1244,7 +1558,7 @@ Respond with a single-line JSON object only, without markdown fences or extra co
         "Explain the technical term or acronym \"{term}\" in {lang_label} based on the context.\n\
 <excerpt>{sanitized_excerpt}</excerpt>\n\
 Output strictly one JSON object with schema:\n\
-{{\"expansion\": string|null, \"summary\": string, \"context_note\": string|null, \"category\": \"testing\"|\"cicd_git\"|\"web_network\"|\"security\"|\"db_storage\"|\"os_runtime\"|\"architecture\"|\"ai_agent\"|\"custom\"}}\n\
+{{\"expansion\": string|null, \"summary\": string, \"context_note\": string|null, \"category\": \"testing\"|\"cicd_git\"|\"web_network\"|\"security\"|\"db_storage\"|\"os_runtime\"|\"architecture\"|\"ai_agent\"|\"cloud_infra\"|\"custom\"}}\n\
 Keep summary within 2 short sentences (<= 240 chars)."
     );
 
@@ -1281,6 +1595,7 @@ fn parse_category_loose(raw: Option<&str>) -> GlossaryCategoryKind {
         Some("os_runtime") => GlossaryCategoryKind::OsRuntime,
         Some("architecture") => GlossaryCategoryKind::Architecture,
         Some("ai_agent") => GlossaryCategoryKind::AiAgent,
+        Some("cloud_infra") => GlossaryCategoryKind::CloudInfra,
         _ => GlossaryCategoryKind::Custom,
     }
 }
