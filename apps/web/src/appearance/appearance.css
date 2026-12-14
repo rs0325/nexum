@@ -1,0 +1,27 @@
+.view-bg-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.view-bg-image {
+  position: absolute;
+  inset: 0;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: cover;
+}
+
+/* 画像の上に薄い面を重ね、前面の文字の視認性を保つ。 */
+.view-bg-layer::after {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--nx-bg) 18%, transparent),
+    color-mix(in srgb, var(--nx-bg) 34%, transparent)
+  );
+  content: "";
+}

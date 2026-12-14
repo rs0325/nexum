@@ -1,7 +1,7 @@
 import type { HarnessConfig, HarnessGetResult, HarnessSaveSource, HarnessSummary, WorkflowRunDetail } from "@nexum/rpc-types";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { Icon } from "../components/icons";
+import { Icon, ModelIcon } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { useCore, useCoreState } from "../core-store";
 import {
@@ -18,9 +18,32 @@ import { HarnessProviderKeys } from "./HarnessProviderKeys";
 import { StudioError } from "./StudioError";
 import "./harness-studio.css";
 
-const TABS = ["prompt", "context", "tools", "policy", "hooks", "models", "workflow"] as const;
-type AxisTab = (typeof TABS)[number];
+/** フォームで編集する 7 軸のタブ。 */
+const FORM_TABS = ["prompt", "context", "tools", "policy", "hooks", "models", "workflow"] as const;
+const SETTINGS_TABS = [...FORM_TABS, "toml"] as const;
+const TOOL_TABS = ["inspector", "keys", "runs"] as const;
+type StudioTab = (typeof SETTINGS_TABS)[number] | (typeof TOOL_TABS)[number];
 type EditorMode = "form" | "toml";
+
+const TAB_LABELS: Record<StudioTab, string> = {
+  prompt: "harness.tabs.prompt",
+  context: "harness.tabs.context",
+  tools: "harness.tabs.tools",
+  policy: "harness.tabs.policy",
+  hooks: "harness.tabs.hooks",
+  models: "harness.tabs.models",
+  workflow: "harness.tabs.workflow",
+  toml: "harnessStudioV15.tabToml",
+  inspector: "harnessStudioV15.tabPromptInspector",
+  keys: "harnessStudioV15.tabProviderKeys",
+  runs: "harnessStudioV15.tabWorkflowRuns",
+};
+
+/** タブが要求する編集モード。ツール・管理タブは現在のモードを保つ。 */
+function tabMode(tab: StudioTab, current: EditorMode): EditorMode {
+  if (tab === "toml") return "toml";
+  return (FORM_TABS as readonly string[]).includes(tab) ? "form" : current;
+}
 
 /** 選択中ハーネスの編集状態。`config` と `toml` は直近の `harness.save` / `harness.get` で揃えた値から編集する。 */
 interface Editor {
@@ -55,54 +78,16 @@ function collectRoles(config: HarnessConfig): string[] {
   return [...roles].sort();
 }
 
-function HarnessList({
-  harnesses,
-  selected,
-  disabled,
-  onSelect,
-}: {
-  harnesses: HarnessSummary[];
-  selected: string | null;
-  disabled: boolean;
-  onSelect: (name: string) => void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <ul className="hs-harnesses" aria-label={t("harness.list")}>
-      {harnesses.map((harness) => (
-        <li key={harness.name}>
-          <button
-            type="button"
-            className="hs-harness"
-            aria-current={harness.name === selected}
-            disabled={disabled}
-            onClick={() => onSelect(harness.name)}
-          >
-            <span className="hs-harness-title">
-              <span>{harness.display_name || harness.name}</span>
-              <span className={harness.scope === "builtin" ? "tag" : "tag accent"}>{t(`harness.scope.${harness.scope}`)}</span>
-            </span>
-            <span className="hs-harness-sub mono">
-              {harness.name}
-              {harness.has_workflow && <span className="tag">{t("harness.hasWorkflow")}</span>}
-            </span>
-          </button>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
 function WorkflowRuns({ runs }: { runs: WorkflowRunDetail[] }) {
   const { t, i18n } = useTranslation();
   const { store } = useCore();
   const action = useAction();
-  if (runs.length === 0) return <p className="hs-hint hs-pad">{t("workflow.noRuns")}</p>;
+  if (runs.length === 0) return <p className="hs-hint">{t("workflow.noRuns")}</p>;
   return (
     <>
       <StudioError failure={action.failure} />
       <ul className="hs-runs">
-        {runs.slice(0, 8).map((run) => (
+        {runs.map((run) => (
           <li key={run.workflow_run_id} className="hs-run" data-tone={RUN_TONE[run.status]}>
             <button type="button" className="hs-run-main" onClick={() => store.setActiveView("canvas")}>
               <span className="hs-run-title">
@@ -170,8 +155,73 @@ function WorkflowLaunchBar({ workspaceId, harnessName, dirty }: { workspaceId: s
   );
 }
 
+/** 主モデル・圧縮モデル・役割別ルートをアイコン付きで一覧する。 */
+function ModelRouteList({ models }: { models: HarnessConfig["models"] }) {
+  const { t } = useTranslation();
+  const routes = [
+    { key: "primary", name: "primary", route: models.primary },
+    ...(models.compactor ? [{ key: "compactor", name: "compactor", route: models.compactor }] : []),
+    ...Object.entries(models.roles).map(([name, route]) => ({ key: `role:${name}`, name, route })),
+  ];
+  return (
+    <ul className="hs-model-routes" aria-label={t("harness.tabs.models")}>
+      {routes.map(({ key, name, route }) => (
+        <li key={key} className="hs-model-route">
+          <ModelIcon provider={route.provider_id} model={route.model_id} size={18} />
+          <span className="hs-label">{name}</span>
+          <span className="mono">
+            {route.provider_id}/{route.model_id}
+          </span>
+          {route.reasoning_effort && <span className="tag">{route.reasoning_effort}</span>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function NavTabs({
+  label,
+  tabs,
+  current,
+  disabled,
+  badges,
+  onSelect,
+}: {
+  label: string;
+  tabs: readonly StudioTab[];
+  current: StudioTab;
+  disabled: boolean;
+  badges?: Partial<Record<StudioTab, number>>;
+  onSelect: (tab: StudioTab) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <section className="hs-nav-section">
+      <h2 className="hs-nav-heading">{label}</h2>
+      <div className="hs-nav-tabs" role="tablist" aria-orientation="vertical" aria-label={label}>
+        {tabs.map((id) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            id={`hs-tab-${id}`}
+            aria-selected={current === id}
+            aria-controls="hs-tabpanel"
+            disabled={disabled}
+            onClick={() => onSelect(id)}
+          >
+            <span>{t(TAB_LABELS[id])}</span>
+            {Boolean(badges?.[id]) && <span className="tag accent">{badges?.[id]}</span>}
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 /**
- * ハーネス 7 軸の GUI エディタ。左に一覧とプロバイダキー、中央にフォーム / TOML、右に Prompt Inspector を置く。
+ * ハーネス 7 軸の GUI エディタ。左の縦タブで設定 8 タブ（7 軸 + TOML）とツール・管理 3 タブを切り替え、
+ * 右の単一ペインに選んだタブだけを表示する。
  *
  * フォームと TOML の相互変換・検証は `harness.save({ validate_only: true })` に任せ、
  * 通信中は編集欄を無効化して応答で編集内容を上書きしない。
@@ -190,8 +240,9 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
   const [selected, setSelected] = useState<string | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [mode, setMode] = useState<EditorMode>("form");
-  const [tab, setTab] = useState<AxisTab>("prompt");
+  const [tab, setTab] = useState<StudioTab>("prompt");
   const [notice, setNotice] = useState<"validated" | "saved" | null>(null);
+  const [duplicating, setDuplicating] = useState(false);
   const [copyName, setCopyName] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadFailure, setLoadFailure] = useState<unknown>(null);
@@ -260,9 +311,9 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
   const source = (current: Editor): HarnessSaveSource =>
     mode === "form" ? { kind: "config", config: current.config } : { kind: "raw_toml", raw_toml: current.toml };
 
-  /** 現在のモードの内容を Rust 側で正規化し、成功したときだけ `nextMode` へ移る。 */
-  const syncEditor = (validateOnly: boolean, nextMode: EditorMode) => {
-    if (!editor) return;
+  /** 現在のモードの内容を Rust 側で正規化し、成功したときだけ `nextTab`（とその編集モード）へ移る。 */
+  const syncEditor = (validateOnly: boolean, nextTab: StudioTab) => {
+    if (!editor || loading) return;
     const current = editor;
     const seq = loadSeqRef.current;
     void sync.run(async () => {
@@ -280,22 +331,30 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
         warnings: result.warnings,
         dirty: validateOnly && current.dirty,
       }));
-      setMode(nextMode);
+      setMode(tabMode(nextTab, mode));
+      setTab(nextTab);
       setNotice(validateOnly ? "validated" : "saved");
     });
   };
 
-  const switchMode = (next: EditorMode) => {
-    if (!editor || next === mode) return;
+  /** フォーム系と TOML の間を移るときは、未保存の編集を検証・変換してから移る。 */
+  const navigate = (next: StudioTab) => {
+    if (next === tab) return;
+    const nextMode = tabMode(next, mode);
     // 未編集なら `config` と `toml` は同じ応答由来なので変換は不要。
-    if (!editor.dirty) setMode(next);
-    else syncEditor(true, next);
+    if (nextMode === mode || !editor?.dirty) {
+      setMode(nextMode);
+      setTab(next);
+    } else {
+      syncEditor(true, next);
+    }
   };
 
   const duplicate = (event: FormEvent) => {
     event.preventDefault();
     if (!editor) return;
     const name = copyName.trim();
+    if (!name || tomlDirty) return;
     const config = { ...editor.config, name, display_name: `${editor.config.display_name} (copy)` };
     void sync.run(async () => {
       const result = await store.saveHarness({ workspace_id: workspaceId, name, source: { kind: "config", config }, validate_only: false });
@@ -306,6 +365,7 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
       setEditor({ summary: result.summary, config: result.config, toml: result.raw_toml, warnings: result.warnings, dirty: false });
       setNotice("saved");
       setCopyName("");
+      setDuplicating(false);
     });
   };
 
@@ -329,16 +389,125 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
   const roles = useMemo(() => (editor ? collectRoles(editor.config) : []), [editor]);
   const harnessNames = useMemo(() => (harnesses ?? []).map((h) => h.name), [harnesses]);
   const driverIds = useMemo(() => drivers.map((d) => d.driver_id), [drivers]);
+  const activeRuns = useMemo(() => (runs ?? []).filter((run) => ACTIVE_RUN.has(run.status)).length, [runs]);
   const isBuiltin = editor?.summary.scope === "builtin";
   const tomlDirty = mode === "toml" && Boolean(editor?.dirty);
   const busy = sync.pending || loading;
+  const hasWorkflow = Boolean(editor && (editor.config.workflow || editor.summary.has_workflow));
+  const launchBar = editor && hasWorkflow && (
+    <WorkflowLaunchBar key={editor.summary.name} workspaceId={workspaceId} harnessName={editor.summary.name} dirty={editor.dirty} />
+  );
+
+  const renderSettings = (current: Editor) => {
+    const { config } = current;
+    switch (tab) {
+      case "prompt":
+        return (
+          <>
+            <div className="hs-grid">
+              <label className="hs-field">
+                <span className="hs-label">{t("harness.meta.displayName")}</span>
+                <input value={config.display_name} onChange={(e) => editConfig({ ...config, display_name: e.target.value })} />
+              </label>
+              <label className="hs-field" data-wide="true">
+                <span className="hs-label">{t("harness.meta.description")}</span>
+                <textarea rows={2} value={config.description} onChange={(e) => editConfig({ ...config, description: e.target.value })} />
+              </label>
+            </div>
+            <PromptAxisForm value={config.prompt} roles={roles} workspaceRoot={workspaceRoot} onChange={(prompt) => editConfig({ ...config, prompt })} />
+          </>
+        );
+      case "context":
+        return <ContextAxisForm value={config.context} workspaceRoot={workspaceRoot} onChange={(context) => editConfig({ ...config, context })} />;
+      case "tools":
+        return <ToolsAxisForm value={config.tools} roles={roles} workspaceRoot={workspaceRoot} onChange={(tools) => editConfig({ ...config, tools })} />;
+      case "policy":
+        return <PolicyAxisForm value={config.policy} onChange={(policy) => editConfig({ ...config, policy })} />;
+      case "hooks":
+        return <HooksAxisForm value={config.hooks} workspaceRoot={workspaceRoot} onChange={(hooks) => editConfig({ ...config, hooks })} />;
+      case "models":
+        return (
+          <>
+            <ModelRouteList models={config.models} />
+            <ModelsAxisForm value={config.models} providers={providers} roles={roles} onChange={(models) => editConfig({ ...config, models })} />
+          </>
+        );
+      case "workflow":
+        return (
+          <WorkflowAxisForm
+            value={config.workflow}
+            drivers={driverIds}
+            harnesses={harnessNames}
+            roles={roles}
+            onChange={(workflow) => editConfig({ ...config, workflow })}
+          />
+        );
+      case "toml":
+        return (
+          <textarea
+            className="hs-toml mono"
+            aria-label={t("harness.mode.tomlSource")}
+            spellCheck={false}
+            value={current.toml}
+            onChange={(e) => edit({ toml: e.target.value })}
+          />
+        );
+      default:
+        return null;
+    }
+  };
+
+  const renderPanel = () => {
+    if (tab === "inspector") return <HarnessPromptInspector workspaceId={workspaceId} config={editor?.config ?? null} roles={roles} />;
+    if (tab === "keys") return <HarnessProviderKeys loaded={keysLoaded} loadFailure={keysFailure} />;
+    if (tab === "runs") {
+      return (
+        <section className="hs-panel" aria-labelledby="hs-runs-title">
+          <h3 id="hs-runs-title" className="hs-panel-title">
+            {t("workflow.recentRuns")}
+          </h3>
+          {launchBar}
+          <WorkflowRuns runs={runs ?? []} />
+        </section>
+      );
+    }
+    if (!editor) {
+      return (
+        <div className="panel-placeholder">
+          <StudioError failure={loadFailure} />
+          <h2>{loading ? t("harness.loading") : t("harness.noSelectionTitle")}</h2>
+          {!loading && <p className="muted">{t("harness.noSelectionBody")}</p>}
+        </div>
+      );
+    }
+    return (
+      <>
+        <fieldset className="hs-editor-body" disabled={busy}>
+          {renderSettings(editor)}
+        </fieldset>
+        {tab === "workflow" && launchBar}
+      </>
+    );
+  };
 
   return (
     <div className="harness-studio" data-harness-studio-root="true">
-      <aside className="hs-pane hs-sidebar">
-        <section className="hs-section" aria-labelledby="hs-list-title">
-          <header className="hs-section-header">
-            <h2 id="hs-list-title">{t("harness.list")}</h2>
+      <aside className="hs-nav">
+        <div className="hs-nav-picker">
+          <div className="hs-nav-picker-row">
+            <select
+              aria-label={t("harness.list")}
+              value={selected ?? ""}
+              disabled={sync.pending || !harnesses || harnesses.length === 0}
+              onChange={(e) => select(e.target.value)}
+            >
+              {selected === null && <option value="">{t(harnesses ? "harness.empty" : "harness.loading")}</option>}
+              {(harnesses ?? []).map((harness) => (
+                <option key={harness.name} value={harness.name}>
+                  {harness.display_name || harness.name} [{t(`harness.scope.${harness.scope}`)}]
+                </option>
+              ))}
+            </select>
             <button
               type="button"
               className="icon-button ghost"
@@ -351,22 +520,30 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
             >
               <Icon name="refresh" />
             </button>
-          </header>
-          <StudioError failure={listFailure} />
-          {!harnesses ? (
-            !listFailure && <p className="hs-hint hs-pad">{t("harness.loading")}</p>
-          ) : harnesses.length === 0 ? (
-            <p className="hs-hint hs-pad">{t("harness.empty")}</p>
-          ) : (
-            <HarnessList harnesses={harnesses} selected={selected} disabled={sync.pending} onSelect={select} />
+          </div>
+          {editor && (
+            <div className="hs-nav-badges">
+              <span className={isBuiltin ? "tag" : "tag accent"}>{t(`harness.scope.${editor.summary.scope}`)}</span>
+              {editor.summary.has_workflow && <span className="tag">{t("harness.hasWorkflow")}</span>}
+            </div>
           )}
+          <StudioError failure={listFailure} />
           {editor && (
             <div className="hs-actions">
               {isBuiltin && (
-                <button type="button" className="button" disabled={busy} onClick={() => syncEditor(false, mode)}>
-                  {t("harness.createOverride")}
+                <button
+                  type="button"
+                  className="button"
+                  title={t("harness.createOverride")}
+                  disabled={busy}
+                  onClick={() => syncEditor(false, tab)}
+                >
+                  {t("harnessStudioV15.overrideBuiltin")}
                 </button>
               )}
+              <button type="button" className="button" aria-expanded={duplicating} disabled={busy} onClick={() => setDuplicating((v) => !v)}>
+                {t("harnessStudioV15.duplicate")}
+              </button>
               <button
                 type="button"
                 className="button"
@@ -375,73 +552,70 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
                 onClick={remove}
               >
                 <Icon name="trash" />
-                {t("harness.delete")}
+                {t("harnessStudioV15.deleteHarness")}
               </button>
-              <form className="hs-add-row" onSubmit={duplicate}>
-                <input
-                  className="mono"
-                  aria-label={t("harness.duplicateName")}
-                  placeholder={t("harness.duplicateName")}
-                  value={copyName}
-                  onChange={(e) => setCopyName(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="button"
-                  disabled={busy || !copyName.trim() || tomlDirty}
-                  title={tomlDirty ? t("harness.duplicateNeedsSync") : undefined}
-                >
-                  {t("harness.duplicate")}
-                </button>
-              </form>
+              {duplicating && (
+                <form className="hs-add-row" onSubmit={duplicate}>
+                  <input
+                    className="mono"
+                    aria-label={t("harness.duplicateName")}
+                    placeholder={t("harness.duplicateName")}
+                    value={copyName}
+                    onChange={(e) => setCopyName(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="button"
+                    disabled={busy || !copyName.trim() || tomlDirty}
+                    title={tomlDirty ? t("harness.duplicateNeedsSync") : undefined}
+                  >
+                    {t("harness.duplicate")}
+                  </button>
+                </form>
+              )}
             </div>
           )}
-        </section>
-        <section className="hs-section" aria-labelledby="hs-runs-title">
-          <header className="hs-section-header">
-            <h2 id="hs-runs-title">{t("workflow.recentRuns")}</h2>
-          </header>
-          <WorkflowRuns runs={runs ?? []} />
-        </section>
-        <HarnessProviderKeys loaded={keysLoaded} loadFailure={keysFailure} />
+        </div>
+        <NavTabs label={t("harnessStudioV15.sectionSettings")} tabs={SETTINGS_TABS} current={tab} disabled={busy} onSelect={navigate} />
+        <NavTabs
+          label={t("harnessStudioV15.sectionTools")}
+          tabs={TOOL_TABS}
+          current={tab}
+          disabled={busy}
+          badges={{ runs: activeRuns }}
+          onSelect={navigate}
+        />
       </aside>
 
-      <main className="hs-pane hs-editor">
-        {!editor ? (
-          <div className="panel-placeholder">
-            <StudioError failure={loadFailure} />
-            <h2>{loading ? t("harness.loading") : t("harness.noSelectionTitle")}</h2>
-            {!loading && <p className="muted">{t("harness.noSelectionBody")}</p>}
-          </div>
-        ) : (
+      <main className="hs-main">
+        {editor && (
+          <header className="hs-main-header">
+            <div className="hs-editor-title">
+              <h2>{editor.config.display_name || editor.summary.name}</h2>
+              <span className="mono hs-hint">{editor.summary.file_path ?? editor.summary.name}</span>
+              {editor.dirty && (
+                <span className="tag" data-tone="attention" title={t("harnessStudioV15.unsavedChanges")}>
+                  {t("harness.dirty")}
+                </span>
+              )}
+            </div>
+            <div className="hs-editor-actions">
+              <button type="button" className="button" disabled={busy} onClick={() => syncEditor(true, tab)}>
+                {t("harness.validate")}
+              </button>
+              <button
+                type="button"
+                className="button primary"
+                disabled={busy || (!editor.dirty && !isBuiltin)}
+                onClick={() => syncEditor(false, tab)}
+              >
+                {t(isBuiltin ? "harness.saveOverride" : "harness.save")}
+              </button>
+            </div>
+          </header>
+        )}
+        {editor && (
           <>
-            <header className="hs-editor-header">
-              <div className="hs-editor-title">
-                <h2>{editor.config.display_name || editor.summary.name}</h2>
-                <span className="mono hs-hint">{editor.summary.file_path ?? editor.summary.name}</span>
-                {editor.dirty && <span className="tag" data-tone="attention">{t("harness.dirty")}</span>}
-              </div>
-              <div className="hs-editor-actions">
-                <div className="segmented" role="group" aria-label={t("harness.mode.label")}>
-                  {(["form", "toml"] as const).map((m) => (
-                    <button key={m} type="button" aria-pressed={mode === m} disabled={busy} onClick={() => switchMode(m)}>
-                      {t(`harness.mode.${m}`)}
-                    </button>
-                  ))}
-                </div>
-                <button type="button" className="button" disabled={busy} onClick={() => syncEditor(true, mode)}>
-                  {t("harness.validate")}
-                </button>
-                <button
-                  type="button"
-                  className="button primary"
-                  disabled={busy || (!editor.dirty && !isBuiltin)}
-                  onClick={() => syncEditor(false, mode)}
-                >
-                  {t(isBuiltin ? "harness.saveOverride" : "harness.save")}
-                </button>
-              </div>
-            </header>
             <div className="hs-status" aria-live="polite">
               {sync.pending && <span className="hs-hint">{t("harness.syncing")}</span>}
               {notice && !sync.pending && <span className="hs-ok">{t(`harness.notice.${notice}`)}</span>}
@@ -454,94 +628,12 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
                 ))}
               </ul>
             )}
-            <fieldset className="hs-editor-body" disabled={busy}>
-              {mode === "toml" ? (
-                <textarea
-                  className="hs-toml mono"
-                  aria-label={t("harness.mode.tomlSource")}
-                  spellCheck={false}
-                  value={editor.toml}
-                  onChange={(e) => edit({ toml: e.target.value })}
-                />
-              ) : (
-                <>
-                  <div className="hs-meta hs-grid">
-                    <label className="hs-field">
-                      <span className="hs-label">{t("harness.meta.displayName")}</span>
-                      <input
-                        value={editor.config.display_name}
-                        onChange={(e) => editConfig({ ...editor.config, display_name: e.target.value })}
-                      />
-                    </label>
-                    <label className="hs-field" data-wide="true">
-                      <span className="hs-label">{t("harness.meta.description")}</span>
-                      <textarea
-                        rows={2}
-                        value={editor.config.description}
-                        onChange={(e) => editConfig({ ...editor.config, description: e.target.value })}
-                      />
-                    </label>
-                  </div>
-                  <div className="hs-tabs" role="tablist" aria-label={t("harness.tabs.label")}>
-                    {TABS.map((id) => (
-                      <button
-                        key={id}
-                        type="button"
-                        role="tab"
-                        id={`hs-tab-${id}`}
-                        aria-selected={tab === id}
-                        aria-controls="hs-tabpanel"
-                        onClick={() => setTab(id)}
-                      >
-                        {t(`harness.tabs.${id}`)}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="hs-tabpanel" role="tabpanel" id="hs-tabpanel" aria-labelledby={`hs-tab-${tab}`}>
-                    {tab === "prompt" && (
-                      <PromptAxisForm value={editor.config.prompt} roles={roles} workspaceRoot={workspaceRoot} onChange={(prompt) => editConfig({ ...editor.config, prompt })} />
-                    )}
-                    {tab === "context" && (
-                      <ContextAxisForm value={editor.config.context} workspaceRoot={workspaceRoot} onChange={(context) => editConfig({ ...editor.config, context })} />
-                    )}
-                    {tab === "tools" && (
-                      <ToolsAxisForm value={editor.config.tools} roles={roles} workspaceRoot={workspaceRoot} onChange={(tools) => editConfig({ ...editor.config, tools })} />
-                    )}
-                    {tab === "policy" && (
-                      <PolicyAxisForm value={editor.config.policy} onChange={(policy) => editConfig({ ...editor.config, policy })} />
-                    )}
-                    {tab === "hooks" && (
-                      <HooksAxisForm value={editor.config.hooks} workspaceRoot={workspaceRoot} onChange={(hooks) => editConfig({ ...editor.config, hooks })} />
-                    )}
-                    {tab === "models" && (
-                      <ModelsAxisForm
-                        value={editor.config.models}
-                        providers={providers}
-                        roles={roles}
-                        onChange={(models) => editConfig({ ...editor.config, models })}
-                      />
-                    )}
-                    {tab === "workflow" && (
-                      <WorkflowAxisForm
-                        value={editor.config.workflow}
-                        drivers={driverIds}
-                        harnesses={harnessNames}
-                        roles={roles}
-                        onChange={(workflow) => editConfig({ ...editor.config, workflow })}
-                      />
-                    )}
-                  </div>
-                </>
-              )}
-            </fieldset>
-            {(editor.config.workflow || editor.summary.has_workflow) && (
-              <WorkflowLaunchBar key={editor.summary.name} workspaceId={workspaceId} harnessName={editor.summary.name} dirty={editor.dirty} />
-            )}
           </>
         )}
+        <div className="hs-tabpanel" role="tabpanel" id="hs-tabpanel" aria-labelledby={`hs-tab-${tab}`}>
+          {renderPanel()}
+        </div>
       </main>
-
-      <HarnessPromptInspector workspaceId={workspaceId} config={editor?.config ?? null} roles={roles} />
     </div>
   );
 }

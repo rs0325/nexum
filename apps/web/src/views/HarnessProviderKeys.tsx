@@ -88,11 +88,11 @@ export function HarnessProviderKeys({ loaded, loadFailure }: { loaded: boolean; 
   const available = useCoreState((s) => s.providerKeyBackendAvailable);
   const reason = useCoreState((s) => s.providerKeyBackendReason);
   return (
-    <section className="hs-section" aria-labelledby="hs-keys-title">
-      <header className="hs-section-header">
-        <h2 id="hs-keys-title">{t("secret.title")}</h2>
-      </header>
-      <p className="hs-hint hs-pad">{t("secret.description")}</p>
+    <section className="hs-panel" aria-labelledby="hs-keys-title">
+      <h3 id="hs-keys-title" className="hs-panel-title">
+        {t("secret.title")}
+      </h3>
+      <p className="hs-hint">{t("secret.description")}</p>
       <StudioError failure={loadFailure} />
       {loaded && !available && (
         <div className="hs-banner" role="alert">
@@ -100,7 +100,7 @@ export function HarnessProviderKeys({ loaded, loadFailure }: { loaded: boolean; 
           {reason && <span className="mono">{reason}</span>}
         </div>
       )}
-      {loaded && statuses.length === 0 && <p className="hs-hint hs-pad">{t("secret.empty")}</p>}
+      {loaded && statuses.length === 0 && <p className="hs-hint">{t("secret.empty")}</p>}
       <ul className="hs-keys">
         {statuses.map((status) => (
           <ProviderKeyRow key={status.provider_id} status={status} disabled={!available} />

@@ -34,6 +34,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { activeBackgroundSlot, setCanvasDotGrid, useAppearanceSettings } from "../appearance/appearanceStore";
 import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, usesApproval } from "../components/attention";
 import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
@@ -192,6 +193,8 @@ export default function WorkflowCanvasView({
   const sessions = useCoreState((s) => s.sessions);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [nodes, setNodes] = useState<FlowNode[]>([]);
+  const appearance = useAppearanceSettings();
+  const hasCustomBackground = activeBackgroundSlot(appearance, "canvas") !== null;
   const action = useAction();
 
   const reload = useCallback(() => {
@@ -316,7 +319,7 @@ export default function WorkflowCanvasView({
   }, [selectedAttention, action.pending, decide]);
 
   return (
-    <div className="nx-canvas">
+    <div className="nx-canvas" data-has-custom-bg={hasCustomBackground ? "true" : undefined}>
       <header className="canvas-toolbar">
         <ul className="canvas-legend" aria-label={t("canvas.legend")}>
           {TONES.map((tone) => (
@@ -326,15 +329,27 @@ export default function WorkflowCanvasView({
             </li>
           ))}
         </ul>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label={t("canvas.reload")}
-          title={t("canvas.reload")}
-          onClick={reload}
-        >
-          <Icon name="refresh" />
-        </button>
+        <div className="canvas-toolbar-actions">
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={t("settings.canvasDots")}
+            title={t("settings.canvasDots")}
+            aria-pressed={appearance.canvasDotGrid}
+            onClick={() => setCanvasDotGrid(!appearance.canvasDotGrid)}
+          >
+            <Icon name="dotsGrid" />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={t("canvas.reload")}
+            title={t("canvas.reload")}
+            onClick={reload}
+          >
+            <Icon name="refresh" />
+          </button>
+        </div>
       </header>
       {action.error && (
         <p className="form-error mono" role="alert">
@@ -378,7 +393,7 @@ export default function WorkflowCanvasView({
               scheduleSave();
             }}
           >
-            <Background />
+            {appearance.canvasDotGrid && <Background />}
             <Controls showInteractive={false} />
           </ReactFlow>
         </CanvasActionsContext.Provider>

@@ -1,5 +1,7 @@
 .nx-canvas {
   --nx-tone-lease-wait: var(--nx-status-lease-wait);
+  position: relative;
+  z-index: 1;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -14,6 +16,17 @@
   padding: var(--nx-space-2) var(--nx-space-3);
   border-bottom: 1px solid var(--nx-border);
   background: var(--nx-surface);
+}
+
+.canvas-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-1);
+}
+
+.canvas-toolbar-actions .icon-button[aria-pressed="true"] {
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
 }
 
 .canvas-legend {
@@ -165,4 +178,14 @@
   color: var(--nx-accent);
   font-size: 11px;
   line-height: 18px;
+}
+
+/* 背面のカスタム背景画像を透かし、前面は半透明の面で読みやすさを保つ。 */
+.nx-canvas[data-has-custom-bg="true"] .nx-canvas-flow {
+  --xy-background-color: transparent;
+}
+
+.nx-canvas[data-has-custom-bg="true"] .canvas-toolbar,
+.nx-canvas[data-has-custom-bg="true"] .wf-node:not([data-tone="lease-wait"]) {
+  background: color-mix(in srgb, var(--nx-surface) 88%, transparent);
 }
