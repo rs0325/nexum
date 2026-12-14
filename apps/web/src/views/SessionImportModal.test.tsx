@@ -495,6 +495,263 @@ describe("SessionImportModal", () => {
     expect(onOpenSession).toHaveBeenCalledWith("w2", "s-old");
   });
 
+  it("個別ツールチップの初回選択時だけ source_kinds で再探索し、重複排除して更新日時順にマージする", async () => {
+    const extra = candidate({
+      source_kind: "t3_code",
+      source_path: "/t3/state.sqlite",
+      source_display_hint: "state.sqlite",
+      source_session_key: "t2",
+      title: "Deep thread",
+      cwd_hint: "/w",
+      modified_at_ms: 25,
+    });
+    const { callsOf } = await mountPanel(
+      {
+        "import.discover": (params) =>
+          (params as { source_kinds?: string[] }).source_kinds
+            ? { candidates: [{ ...candidates[3], title: "Old thread renamed" }, extra] }
+            : { candidates },
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    await settle();
+    expect(callsOf("import.discover")).toEqual([{}, { source_kinds: ["t3_code"] }]);
+    expect(screen.getByRole("button", { name: /^T3 Code\d+$/ }).textContent).toBe("T3 Code2");
+    expect(candidateButton(/Deep thread/)).toBeDefined();
+    expect(candidateButton(/Old thread renamed/)).toBeDefined();
+    expect(candidateButton(/Fix login bug/)).toBeUndefined();
+
+    fireEvent.click(screen.getByRole("button", { name: /^すべて\d+$/ }));
+    expect(screen.getByRole("button", { name: /^すべて\d+$/ }).textContent).toBe("すべて5");
+    expect([...document.querySelectorAll(".rpwa-candidate strong")].map((el) => el.textContent)).toEqual(["Fix login bug", "Deep thread", "Refactor parser", "No folder chat", "Old thread renamed"]);
+
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    await settle();
+    expect(callsOf("import.discover")).toHaveLength(2);
+  });
+
+  it("個別再探索の結果がローカルで引き継ぎ済みにした候補を未引継ぎへ戻さない", async () => {
+    await mountPanel(
+      {
+        "import.discover": (params) =>
+          (params as { source_kinds?: string[] }).source_kinds ? { candidates: [candidates[0]] } : { candidates },
+        "import.execute": (params) => executeResult(params as ImportExecuteParams),
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "「Fix login bug」をこのまま引き継ぐ" }));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: /^Claude Code\d+$/ }));
+    await settle();
+    const row = rowOf(/Fix login bug/);
+    expect(within(row).getByText("引き継ぎ済み")).toBeTruthy();
+    expect(within(row).getByRole("button", { name: "「Fix login bug」を開く" })).toBeTruthy();
+  });
+
+  it("ツールチップを高速に切り替えると、遅れて届いた古い個別探索の応答と失敗を破棄し、次回選択で再探索する", async () => {
+    const pending = new Map<string, ReturnType<typeof deferred<{ candidates: ImportCandidateSummary[] }>>>();
+    const { callsOf } = await mountPanel(
+      {
+        "import.discover": (params) => {
+          const kinds = (params as { source_kinds?: string[] }).source_kinds;
+          if (!kinds) return { candidates };
+          const d = deferred<{ candidates: ImportCandidateSummary[] }>();
+          pending.set(kinds[0], d);
+          return d.promise;
+        },
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Cursor\d+$/ }));
+    await act(async () => {
+      pending.get("cursor")!.resolve({
+        candidates: [
+          candidate({
+            source_kind: "cursor",
+            source_path: "/db/state.vscdb",
+            source_session_key: "c3",
+            title: "Late cursor chat",
+            modified_at_ms: 5,
+          }),
+        ],
+      });
+    });
+    await settle();
+    expect(candidateButton(/Late cursor chat/)).toBeDefined();
+    await act(async () => {
+      pending.get("t3_code")!.reject(new Error("stale discover failure"));
+    });
+    await settle();
+    expect(screen.getByRole("button", { name: /^Cursor\d+$/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByText(/stale discover failure/)).toBeNull();
+    expect(screen.getByRole("button", { name: /^T3 Code\d+$/ }).textContent).toBe("T3 Code1");
+
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    await settle();
+    expect(callsOf("import.discover")).toEqual([
+      {},
+      { source_kinds: ["t3_code"] },
+      { source_kinds: ["cursor"] },
+      { source_kinds: ["t3_code"] },
+    ]);
+  });
+
+  it("探索パスで再検出すると取得済みツールをリセットし、次のチップ選択で custom_path 付きで再探索する", async () => {
+    const stale = deferred<{ candidates: ImportCandidateSummary[] }>();
+    let first = true;
+    const { callsOf } = await mountPanel(
+      {
+        "import.discover": (params) => {
+          const p = params as { source_kinds?: string[]; custom_path?: string };
+          if (p.source_kinds && first) {
+            first = false;
+            return stale.promise;
+          }
+          return { candidates: p.custom_path ? [candidates[3]] : candidates };
+        },
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    fireEvent.change(screen.getByLabelText("探索パス"), { target: { value: " /exports " } });
+    fireEvent.click(screen.getByRole("button", { name: "再検出" }));
+    await settle();
+    await act(async () => {
+      stale.resolve({ candidates: [candidate({ source_kind: "t3_code", source_session_key: "old-scope", title: "Old scope thread" })] });
+    });
+    await settle();
+    expect(candidateButton(/Old scope thread/)).toBeUndefined();
+
+    fireEvent.click(screen.getByRole("button", { name: /^すべて\d+$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    await settle();
+    expect(callsOf("import.discover")).toEqual([
+      {},
+      { source_kinds: ["t3_code"] },
+      { custom_path: "/exports" },
+      { source_kinds: ["t3_code"], custom_path: "/exports" },
+    ]);
+  });
+
+  it("チップ A → B → A を高速に往復すると A を再探索し、B の遅延失敗を A の画面へ出さない", async () => {
+    const pending: ReturnType<typeof deferred<{ candidates: ImportCandidateSummary[] }>>[] = [];
+    const { callsOf } = await mountPanel(
+      {
+        "import.discover": (params) => {
+          if (!(params as { source_kinds?: string[] }).source_kinds) return { candidates };
+          const d = deferred<{ candidates: ImportCandidateSummary[] }>();
+          pending.push(d);
+          return d.promise;
+        },
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Cursor\d+$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    expect(callsOf("import.discover")).toEqual([
+      {},
+      { source_kinds: ["t3_code"] },
+      { source_kinds: ["cursor"] },
+      { source_kinds: ["t3_code"] },
+    ]);
+    const thread = (title: string, key: string) =>
+      candidate({ source_kind: "t3_code", source_path: "/t3/state.sqlite", source_session_key: key, title, modified_at_ms: 1 });
+    await act(async () => {
+      pending[2].resolve({ candidates: [thread("Fresh thread", "t9")] });
+      pending[1].reject(new Error("late cursor failure"));
+      pending[0].resolve({ candidates: [thread("Stale thread", "t8")] });
+    });
+    await settle();
+    expect(screen.getByRole("button", { name: /^T3 Code\d+$/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(candidateButton(/Fresh thread/)).toBeDefined();
+    expect(candidateButton(/Stale thread/)).toBeUndefined();
+    expect(screen.queryByText(/late cursor failure/)).toBeNull();
+  });
+
+  it("チップの個別探索が失敗した後に「すべて」や取得済みチップへ切り替えると失敗通知を消す", async () => {
+    const { callsOf } = await mountPanel(
+      {
+        "import.discover": (params) => {
+          const kinds = (params as { source_kinds?: string[] }).source_kinds;
+          if (kinds?.[0] === "t3_code") throw new Error("t3 discover failure");
+          return { candidates };
+        },
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Cursor\d+$/ }));
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    await settle();
+    expect(screen.getByText(/t3 discover failure/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^すべて\d+$/ }));
+    expect(screen.queryByText(/t3 discover failure/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    await settle();
+    expect(screen.getByText(/t3 discover failure/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^Cursor\d+$/ }));
+    expect(screen.queryByText(/t3 discover failure/)).toBeNull();
+    expect(callsOf("import.discover")).toEqual([
+      {},
+      { source_kinds: ["cursor"] },
+      { source_kinds: ["t3_code"] },
+      { source_kinds: ["t3_code"] },
+    ]);
+  });
+
+  it("フォルダ指定で引き継いだ候補は、WS 名を欠く引き継ぎ済みの再探索応答でも割当先 WS バッジを保つ", async () => {
+    await mountPanel(
+      {
+        "import.discover": (params) =>
+          (params as { source_kinds?: string[] }).source_kinds
+            ? { candidates: [{ ...candidates[2], already_imported: true, existing_session_id: "s-c2" }] }
+            : { candidates },
+        "import.preview": () => ({ ...preview, source_kind: "cursor", source_session_key: "c2", title: "No folder chat" }),
+        "import.execute": (params) => executeResult(params as ImportExecuteParams),
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "「No folder chat」をこのまま引き継ぐ" }));
+    await settle();
+    fireEvent.change(screen.getByLabelText("プロジェクトフォルダ"), { target: { value: "/projects/rescued" } });
+    fireEvent.click(screen.getByRole("button", { name: "このまま引き継ぐ" }));
+    await settle();
+    expect(within(rowOf(/No folder chat/)).getByText("既存WSに自動割当: rescued")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Cursor\d+$/ }));
+    await settle();
+    const row = rowOf(/No folder chat/);
+    expect(within(row).getByText("引き継ぎ済み")).toBeTruthy();
+    expect(within(row).getByText("既存WSに自動割当: rescued")).toBeTruthy();
+    expect(within(row).queryByText("フォルダ指定が必要")).toBeNull();
+  });
+
+  it.each(["resolve", "reject"] as const)("モーダルを閉じた後に個別探索が遅れて %s しても安全に破棄する", async (outcome) => {
+    const late = deferred<{ candidates: ImportCandidateSummary[] }>();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { view } = await mountPanel(
+      {
+        "import.discover": (params) =>
+          (params as { source_kinds?: string[] }).source_kinds ? late.promise : { candidates },
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^T3 Code\d+$/ }));
+    view.unmount();
+    await act(async () => {
+      if (outcome === "resolve") late.resolve({ candidates: [candidate({ source_kind: "t3_code", title: "Late thread" })] });
+      else late.reject(new Error("late failure"));
+    });
+    await settle();
+    expect(consoleError).not.toHaveBeenCalled();
+    consoleError.mockRestore();
+  });
+
   it("モーダル内で開いたフォルダブラウザの Escape は下層の SessionImportModal を閉じない", async () => {
     const onClose = vi.fn();
     await mountPanel(

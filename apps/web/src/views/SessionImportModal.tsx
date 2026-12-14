@@ -47,6 +47,31 @@ function candidateKey(c: ImportCandidateSummary): string {
   return `${c.source_kind}:${c.source_path}::${c.source_session_key}`;
 }
 
+/** 候補を `candidateKey` で重複排除して最新情報へ更新し、更新日時の降順に並べる。ローカルで引き継ぎ済みにした状態は保持する。 */
+function mergeCandidates(
+  list: ImportCandidateSummary[] | null,
+  incoming: ImportCandidateSummary[],
+): ImportCandidateSummary[] {
+  const byKey = new Map((list ?? []).map((c) => [candidateKey(c), c]));
+  for (const c of incoming) {
+    const prev = byKey.get(candidateKey(c));
+    byKey.set(
+      candidateKey(c),
+      prev?.already_imported
+        ? {
+            ...c,
+            already_imported: true,
+            existing_session_id: c.existing_session_id ?? prev.existing_session_id,
+            matched_workspace_id: c.matched_workspace_id ?? prev.matched_workspace_id,
+            matched_workspace_name: c.matched_workspace_name ?? prev.matched_workspace_name,
+            workspace_will_be_created: false,
+          }
+        : c,
+    );
+  }
+  return [...byKey.values()].sort((a, b) => (b.modified_at_ms ?? 0) - (a.modified_at_ms ?? 0));
+}
+
 function baseName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
@@ -140,6 +165,12 @@ export default function SessionImportModal({
   const [lastImported, setLastImported] = useState<ImportExecuteResult | null>(null);
   const discover = useAction();
   const previewReq = useLatestRequest();
+  const sourceDiscoverReq = useLatestRequest();
+  /** 表示中の候補を得た探索スコープと、そのスコープで個別探索の結果を反映済みのツール。 */
+  const scopePath = useRef("");
+  const loadedSourcesRef = useRef(new Set<ImportSourceKind>());
+  /** 最新の個別探索。古い要求の完了で新しい要求の記録を消さないよう、要求ごとの識別に同一性を使う。 */
+  const inFlightKindRef = useRef<{ kind: ImportSourceKind } | null>(null);
   const executeAction = useAction();
   const mounted = useRef(false);
   useEffect(() => {
@@ -152,11 +183,49 @@ export default function SessionImportModal({
   const activeRoot = activeWorkspaceId ? workspaces[activeWorkspaceId]?.root_path : undefined;
   const busy = executeAction.pending;
 
-  const runDiscover = () =>
-    discover.run(async () => {
-      const result = await store.discoverImports(customPath.trim() ? { custom_path: customPath.trim() } : {});
-      if (mounted.current) setCandidates(result.candidates);
+  const cancelSourceDiscover = () => {
+    inFlightKindRef.current = null;
+    sourceDiscoverReq.reset();
+  };
+
+  const runDiscover = () => {
+    cancelSourceDiscover();
+    return discover.run(async () => {
+      const path = customPath.trim();
+      const result = await store.discoverImports(path ? { custom_path: path } : {});
+      if (!mounted.current) return;
+      scopePath.current = path;
+      loadedSourcesRef.current.clear();
+      setCandidates(result.candidates);
     });
+  };
+
+  /**
+   * 全体探索の上限で漏れた候補を拾うため、結果を未反映のツールを選んだときだけそのツールを再探索してマージする。
+   * 全体探索中は旧スコープで探索せず、完了後の選択で再探索する。
+   */
+  const selectFilter = (kind: Filter) => {
+    setFilter(kind);
+    if (kind === "all" || loadedSourcesRef.current.has(kind)) {
+      cancelSourceDiscover();
+      return;
+    }
+    if (discover.pending || inFlightKindRef.current?.kind === kind) return;
+    const request = { kind };
+    inFlightKindRef.current = request;
+    const path = scopePath.current;
+    void sourceDiscoverReq
+      .run(
+        () => store.discoverImports({ source_kinds: [kind], ...(path ? { custom_path: path } : {}) }),
+        (result) => {
+          loadedSourcesRef.current.add(kind);
+          setCandidates((list) => mergeCandidates(list, result.candidates));
+        },
+      )
+      .then(() => {
+        if (inFlightKindRef.current === request) inFlightKindRef.current = null;
+      });
+  };
 
   useEffect(() => {
     void runDiscover();
@@ -338,7 +407,7 @@ export default function SessionImportModal({
                   className="rpwa-chip"
                   aria-pressed={filter === kind}
                   data-empty={count === 0 || undefined}
-                  onClick={() => setFilter(kind)}
+                  onClick={() => selectFilter(kind)}
                 >
                   {kind === "all" ? t("sessionImport.filterAll") : t(`sessionImport.sources.${kind}`)}
                   <span className="rpwa-chip-count">{count}</span>
@@ -383,10 +452,14 @@ export default function SessionImportModal({
             </form>
           </details>
           {discover.failure !== null && <FailureNotice failure={discover.failure} />}
-          {discover.pending && candidates === null && <p className="muted">{t("sessionImport.discovering")}</p>}
-          {candidates?.length === 0 && <p className="muted">{t("sessionImport.noCandidates")}</p>}
-          {candidates && candidates.length > 0 && visible.length === 0 && (
-            <p className="muted">{t("sessionImport.noMatches")}</p>
+          {sourceDiscoverReq.failure !== null && <FailureNotice failure={sourceDiscoverReq.failure} />}
+          {(discover.pending && candidates === null) || (sourceDiscoverReq.pending && visible.length === 0) ? (
+            <p className="muted">{t("sessionImport.discovering")}</p>
+          ) : candidates?.length === 0 ? (
+            <p className="muted">{t("sessionImport.noCandidates")}</p>
+          ) : (
+            candidates &&
+            visible.length === 0 && <p className="muted">{t("sessionImport.noMatches")}</p>
           )}
           {visible.length > 0 && (
             <ul className="rpwa-list" aria-label={t("sessionImport.candidates")}>
