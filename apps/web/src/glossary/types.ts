@@ -3,11 +3,15 @@ import type { GlossaryCategoryKind } from "@nexum/rpc-types";
 /** 内蔵辞書・カスタム辞書で共通の用語カテゴリ（`GlossaryEntryRecord.category` と同一）。 */
 export type GlossaryCategory = GlossaryCategoryKind;
 
-/** 解決された意味の出所。配列順がそのまま解決優先順位になる。 */
+/** 解決された意味の出所。配列順がそのまま解決優先順位になる（session > workspace > project > global > builtin）。 */
 export const GLOSSARY_RESOLUTION_ORDER = [
+  "session_custom",
+  "session_agent_cache",
   "workspace_custom",
   "conversation_extracted",
   "workspace_agent_cache",
+  "project_custom",
+  "project_agent_cache",
   "global_custom",
   "builtin",
   "unregistered_candidate",

@@ -243,7 +243,7 @@ describe("GlossaryPopover", () => {
     vi.stubGlobal("innerWidth", 500);
     act(() => window.dispatchEvent(new Event("resize")));
     expect(dialog.style.left).toBe("12px");
-    expect(dialog.style.right).toBe("12px");
+    expect(dialog.style.width).toBe("476px");
     expect(dialog.hasAttribute("data-mobile")).toBe(true);
   });
 
@@ -347,5 +347,153 @@ describe("GlossaryPopover", () => {
       summary: "災害時に業務を再開する計画",
       source: "manual",
     });
+  });
+
+  it("低ビューポート高（480px）でも visualViewport 内に厳密クランプされ保存ボタンが見切れない", async () => {
+    vi.stubGlobal("innerWidth", 1024);
+    vi.stubGlobal("innerHeight", 480);
+    vi.stubGlobal("visualViewport", {
+      width: 1024,
+      height: 480,
+      offsetTop: 0,
+      offsetLeft: 0,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-glossary-popover-root")) return { width: 360, height: 500 } as DOMRect;
+      return { top: 230, bottom: 250, left: 100, right: 160 } as DOMRect;
+    });
+    const { term } = await renderPanel();
+    fireEvent.click(term("CI"));
+    fireEvent.click(await screen.findByRole("button", { name: "辞書に保存 / 編集" }));
+    const dialog = screen.getByRole("dialog");
+    const top = Number.parseFloat(dialog.style.top);
+    const maxHeight = Number.parseFloat(dialog.style.maxHeight);
+    expect(top).toBeGreaterThanOrEqual(0);
+    expect(maxHeight).toBeGreaterThan(0);
+    expect(top + maxHeight).toBeLessThanOrEqual(480);
+    const saveButton = screen.getByRole("button", { name: "辞書に保存" });
+    expect(saveButton).toBeTruthy();
+    expect(saveButton.closest(".nx-glossary-form-actions")).toBeTruthy();
+  });
+
+  it("editing=false の低高さから editing=true 展開時に自然高を再計測し下端が見切れない", async () => {
+    vi.stubGlobal("innerWidth", 1024);
+    vi.stubGlobal("innerHeight", 480);
+    vi.stubGlobal("visualViewport", {
+      width: 1024,
+      height: 480,
+      offsetTop: 0,
+      offsetLeft: 0,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-glossary-popover-root")) {
+        const isEditing = Boolean(this.querySelector(".nx-glossary-form"));
+        return { width: 360, height: isEditing ? 160 : 120 } as DOMRect;
+      }
+      return { top: 300, bottom: 320, left: 100, right: 160 } as DOMRect;
+    });
+    const scrollHeightSpy = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.classList.contains("nx-glossary-popover-body")) {
+        return this.querySelector(".nx-glossary-form") ? 440 : 80;
+      }
+      return 0;
+    });
+    const clientHeightSpy = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.classList.contains("nx-glossary-popover-body")) {
+        return this.querySelector(".nx-glossary-form") ? 120 : 80;
+      }
+      return 0;
+    });
+    const { term } = await renderPanel();
+    fireEvent.click(term("CI"));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.getAttribute("data-placement")).toBe("bottom");
+    const initialTop = Number.parseFloat(dialog.style.top);
+    const initialMaxHeight = Number.parseFloat(dialog.style.maxHeight);
+    expect(initialTop).toBeGreaterThanOrEqual(12);
+    expect(initialTop + initialMaxHeight).toBeLessThanOrEqual(480 - 12);
+
+    fireEvent.click(screen.getByRole("button", { name: "辞書に保存 / 編集" }));
+    // 自然高 = 160 + (440 - 120) = 480 -> 上側の方が余白が広いため上側へ反転し厳密クランプされる
+    await waitFor(() => expect(dialog.getAttribute("data-placement")).toBe("top"));
+    const expandedTop = Number.parseFloat(dialog.style.top);
+    const expandedMaxHeight = Number.parseFloat(dialog.style.maxHeight);
+    expect(expandedTop).toBeGreaterThanOrEqual(12);
+    expect(expandedMaxHeight).toBeGreaterThan(0);
+    expect(expandedTop + expandedMaxHeight).toBeLessThanOrEqual(480 - 12);
+    scrollHeightSpy.mockRestore();
+    clientHeightSpy.mockRestore();
+  });
+
+  it("360px 極小ビューポート（ピンチズーム offset 含む）でも上下左右が見切れない", async () => {
+    vi.stubGlobal("innerWidth", 360);
+    vi.stubGlobal("innerHeight", 360);
+    vi.stubGlobal("visualViewport", {
+      width: 360,
+      height: 360,
+      offsetTop: 20,
+      offsetLeft: 40,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-glossary-popover-root")) return { width: 360, height: 420 } as DOMRect;
+      return { top: 190, bottom: 210, left: 60, right: 120 } as DOMRect;
+    });
+    const { term } = await renderPanel();
+    fireEvent.click(term("CI"));
+    const dialog = await screen.findByRole("dialog");
+    const top = Number.parseFloat(dialog.style.top);
+    const maxHeight = Number.parseFloat(dialog.style.maxHeight);
+    expect(top).toBeGreaterThanOrEqual(20 + 12);
+    expect(top + maxHeight).toBeLessThanOrEqual(20 + 360 - 12);
+    expect(dialog.style.left).toBe("52px");
+    expect(dialog.style.width).toBe("336px");
+    expect(dialog.hasAttribute("data-mobile")).toBe(true);
+  });
+
+  it("visualViewport 未定義環境でも window.innerWidth / innerHeight へフォールバックして不変条件を満たす", async () => {
+    vi.stubGlobal("innerWidth", 800);
+    vi.stubGlobal("innerHeight", 360);
+    vi.stubGlobal("visualViewport", undefined);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-glossary-popover-root")) return { width: 320, height: 400 } as DOMRect;
+      return { top: 310, bottom: 330, left: 600, right: 640 } as DOMRect;
+    });
+    const { term } = await renderPanel();
+    fireEvent.click(term("CI"));
+    const dialog = await screen.findByRole("dialog");
+    const top = Number.parseFloat(dialog.style.top);
+    const maxHeight = Number.parseFloat(dialog.style.maxHeight);
+    expect(top).toBeGreaterThanOrEqual(12);
+    expect(maxHeight).toBeGreaterThan(0);
+    expect(top + maxHeight).toBeLessThanOrEqual(360 - 12);
+    expect(Number.parseFloat(dialog.style.left)).toBeLessThanOrEqual(800 - 12 - 320);
+  });
+
+  it("session_agent_cache の用語では再調査ボタンと force_refresh=true を使う", async () => {
+    const sessionCacheEntry: GlossaryEntryRecord = {
+      ...DRP_ENTRY,
+      entry_id: "s-cache",
+      scope: "session",
+      workspace_id: undefined,
+      session_id: "s1",
+      source: "agent_cache",
+    };
+    const explain = vi.fn<ExplainMock>(async () => ({ ...EXPLAINED, term: "DRP", term_key: "DRP" }));
+    const { term } = await renderPanel(SETTINGS, { entries: [sessionCacheEntry], explain });
+    fireEvent.click(term("DRP"));
+    const reExplainBtn = await screen.findByRole("button", { name: "専用エージェントで再調査" });
+    fireEvent.click(reExplainBtn);
+    await waitFor(() => expect(explain).toHaveBeenCalledTimes(1));
+    expect((explain.mock.calls[0] as unknown[])[0]).toMatchObject({ term: "DRP", force_refresh: true });
   });
 });

@@ -64,6 +64,7 @@ const sameTerms = (a: readonly ExtractedConversationTerm[], b: readonly Extracte
 export function useSessionGlossary(
   workspaceId: string | undefined,
   timeline: SessionTimeline | undefined,
+  context?: { projectId?: string | null; sessionId?: string | null },
 ): GlossaryAnnotation | null {
   const { i18n } = useTranslation();
   const store = useGlossaryStore();
@@ -74,12 +75,16 @@ export function useSessionGlossary(
   const extract = settings?.auto_extract_conversation === true;
   const highlightUnknownAcronyms = settings?.highlight_unknown_acronyms === true;
   const language = glossaryLanguage(i18n.resolvedLanguage);
+  const projectId = context?.projectId ?? null;
+  const sessionId = context?.sessionId ?? null;
   useEffect(() => {
     void store.ensureSettings();
   }, [store]);
   useEffect(() => {
-    if (workspaceId) void store.setWorkspace(workspaceId);
-  }, [store, workspaceId]);
+    if (workspaceId || projectId || sessionId) {
+      void store.setContext({ workspaceId: workspaceId ?? null, projectId, sessionId });
+    }
+  }, [store, workspaceId, projectId, sessionId]);
   useEffect(() => {
     // 内蔵辞書を読めなくてもカスタム辞書・会話内定義だけで注釈を続ける。
     if (enabled) store.ensureBuiltin().catch(() => {});
@@ -171,10 +176,14 @@ export function AnnotatedMessageText({
   text,
   running,
   annotation,
+  projectId: _projectId,
+  sessionId: _sessionId,
 }: {
   text: string;
   running: boolean;
   annotation: GlossaryAnnotation | null;
+  projectId?: string | null;
+  sessionId?: string | null;
 }) {
   const deferred = useDeferredValue(text);
   const shown = running ? deferred : text;

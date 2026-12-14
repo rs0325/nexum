@@ -3,17 +3,22 @@ import type {
   AuthLayer,
   DriverDescriptor,
   GlossaryCategoryKind,
+  GlossaryConflictPolicy,
   GlossaryEntryRecord,
   GlossaryEntrySource,
   GlossaryExtraSense,
   GlossaryScope,
+  GlossaryScopeTarget,
   GlossarySettings,
   GlossarySettingsUpdateParams,
+  ProjectRecord,
+  SessionSummary,
+  WorkspaceRecord,
 } from "@nexum/rpc-types";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { useAction } from "../components/useAction";
-import { useCoreState } from "../core-store";
+import { useCore, useCoreState } from "../core-store";
 import { RpcErrorNotice } from "../panels/remoteShared";
 import { Modal } from "../views/RemotePwaShared";
 import {
@@ -27,7 +32,9 @@ import {
   draftFromEntry,
   emptyDraft,
   GLOSSARY_CATEGORIES,
+  glossaryCategoryLabel,
   GlossaryEntryForm,
+  glossaryScopeLabel,
   upsertParams,
   type GlossaryEntryDraft,
 } from "./GlossaryPopover";
@@ -322,13 +329,344 @@ interface EditingEntry {
   base?: GlossaryEntryRecord;
 }
 
+const ALL_SCOPES: readonly GlossaryScope[] = ["global", "project", "workspace", "session"];
+
+function scopeTargetKey(target: GlossaryScopeTarget): string {
+  switch (target.scope) {
+    case "global":
+      return "global";
+    case "project":
+      return `project:${target.project_id ?? ""}`;
+    case "workspace":
+      return `workspace:${target.workspace_id ?? ""}`;
+    case "session":
+      return `session:${target.session_id ?? ""}`;
+  }
+}
+
+function isTargetComplete(target: GlossaryScopeTarget): boolean {
+  switch (target.scope) {
+    case "global":
+      return true;
+    case "project":
+      return Boolean(target.project_id);
+    case "workspace":
+      return Boolean(target.workspace_id);
+    case "session":
+      return Boolean(target.session_id);
+  }
+}
+
+function ScopeTargetPicker({
+  label,
+  value,
+  projects,
+  workspaces,
+  sessions,
+  onChange,
+}: {
+  label: string;
+  value: GlossaryScopeTarget;
+  projects: readonly ProjectRecord[];
+  workspaces: readonly WorkspaceRecord[];
+  sessions: readonly SessionSummary[];
+  onChange: (next: GlossaryScopeTarget) => void;
+}) {
+  const { t } = useTranslation();
+  const pickScope = (scope: GlossaryScope) => {
+    if (scope === "global") onChange({ scope: "global" });
+    else if (scope === "project") onChange({ scope: "project", project_id: value.project_id ?? projects[0]?.project_id });
+    else if (scope === "workspace")
+      onChange({ scope: "workspace", workspace_id: value.workspace_id ?? workspaces[0]?.workspace_id });
+    else onChange({ scope: "session", session_id: value.session_id ?? sessions[0]?.session_id });
+  };
+  return (
+    <div className="nx-glossary-form-row">
+      <label>
+        {label}
+        <select aria-label={label} value={value.scope} onChange={(e) => pickScope(e.target.value as GlossaryScope)}>
+          {ALL_SCOPES.map((scope) => (
+            <option
+              key={scope}
+              value={scope}
+              disabled={
+                (scope === "project" && projects.length === 0) ||
+                (scope === "workspace" && workspaces.length === 0) ||
+                (scope === "session" && sessions.length === 0)
+              }
+            >
+              {glossaryScopeLabel(t, scope)}
+            </option>
+          ))}
+        </select>
+      </label>
+      {value.scope === "project" && projects.length > 0 && (
+        <label>
+          {glossaryScopeLabel(t, "project")}
+          <select
+            aria-label={`${label} (${glossaryScopeLabel(t, "project")})`}
+            value={value.project_id ?? ""}
+            onChange={(e) => onChange({ scope: "project", project_id: e.target.value || undefined })}
+          >
+            {projects.map((p) => (
+              <option key={p.project_id} value={p.project_id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {value.scope === "workspace" && workspaces.length > 0 && (
+        <label>
+          {glossaryScopeLabel(t, "workspace")}
+          <select
+            aria-label={`${label} (${glossaryScopeLabel(t, "workspace")})`}
+            value={value.workspace_id ?? ""}
+            onChange={(e) => onChange({ scope: "workspace", workspace_id: e.target.value || undefined })}
+          >
+            {workspaces.map((w) => (
+              <option key={w.workspace_id} value={w.workspace_id}>
+                {w.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {value.scope === "session" && sessions.length > 0 && (
+        <label>
+          {glossaryScopeLabel(t, "session")}
+          <select
+            aria-label={`${label} (${glossaryScopeLabel(t, "session")})`}
+            value={value.session_id ?? ""}
+            onChange={(e) => onChange({ scope: "session", session_id: e.target.value || undefined })}
+          >
+            {sessions.map((s) => (
+              <option key={s.session_id} value={s.session_id}>
+                {s.title}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+    </div>
+  );
+}
+
+function ScopeImportPanel({
+  defaultTarget,
+  projects,
+  workspaces,
+  sessions,
+  onImported,
+  onClose,
+}: {
+  defaultTarget: GlossaryScopeTarget;
+  projects: readonly ProjectRecord[];
+  workspaces: readonly WorkspaceRecord[];
+  sessions: readonly SessionSummary[];
+  onImported: (message: string) => void;
+  onClose: () => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const store = useGlossaryStore();
+  const [source, setSource] = useState<GlossaryScopeTarget>(() =>
+    defaultTarget.scope === "global"
+      ? workspaces[0]
+        ? { scope: "workspace", workspace_id: workspaces[0].workspace_id }
+        : { scope: "global" }
+      : { scope: "global" },
+  );
+  const [target, setTarget] = useState<GlossaryScopeTarget>(defaultTarget);
+  const [policy, setPolicy] = useState<GlossaryConflictPolicy>("skip");
+  const [sourceEntries, setSourceEntries] = useState<GlossaryEntryRecord[]>([]);
+  const [loadingSource, setLoadingSource] = useState(false);
+  const [sourceError, setSourceError] = useState<unknown>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const action = useAction();
+
+  const sourceKey = scopeTargetKey(source);
+  useEffect(() => {
+    setSourceEntries([]);
+    setSelectedIds(new Set());
+    setSourceError(null);
+    action.clearError();
+    if (!isTargetComplete(source)) {
+      setLoadingSource(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingSource(true);
+    store
+      .listScope(source)
+      .then((list) => {
+        if (cancelled) return;
+        setSourceEntries(list);
+        setSelectedIds(new Set(list.map((e) => e.entry_id)));
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setSourceEntries([]);
+          setSelectedIds(new Set());
+          setSourceError(err);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSource(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [store, sourceKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const sameScope = scopeTargetKey(source) === scopeTargetKey(target);
+  const allSelected = sourceEntries.length > 0 && selectedIds.size === sourceEntries.length;
+  const toggleAll = () => {
+    setSelectedIds(allSelected ? new Set() : new Set(sourceEntries.map((e) => e.entry_id)));
+  };
+  const toggleOne = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const runImport = () => {
+    if (
+      loadingSource ||
+      sameScope ||
+      !isTargetComplete(source) ||
+      !isTargetComplete(target) ||
+      selectedIds.size === 0
+    ) {
+      return;
+    }
+    void action.run(async () => {
+      const result = await store.importScope({
+        source,
+        target,
+        entry_ids: allSelected ? undefined : [...selectedIds],
+        conflict_policy: policy,
+      });
+      onImported(
+        t("glossaryV15.importSuccess", {
+          imported: result.imported_count,
+          overwritten: result.overwritten_count,
+          skipped: result.skipped_count,
+        }),
+      );
+      onClose();
+    });
+  };
+
+  const conflictPolicyLabel = glossaryLanguage(i18n.resolvedLanguage) === "en" ? "Conflict policy" : "競合時の扱い";
+
+  return (
+    <section className="nx-glossary-import-panel" aria-label={t("glossaryV15.importScope")}>
+      <ScopeTargetPicker
+        label={t("glossaryV15.importFrom")}
+        value={source}
+        projects={projects}
+        workspaces={workspaces}
+        sessions={sessions}
+        onChange={setSource}
+      />
+      <ScopeTargetPicker
+        label={t("glossaryV15.importTo")}
+        value={target}
+        projects={projects}
+        workspaces={workspaces}
+        sessions={sessions}
+        onChange={(next) => {
+          setTarget(next);
+          setSelectedIds(new Set(sourceEntries.map((e) => e.entry_id)));
+          action.clearError();
+        }}
+      />
+      <div className="nx-glossary-form-row">
+        <label>
+          {conflictPolicyLabel}
+          <select
+            aria-label={conflictPolicyLabel}
+            value={policy}
+            onChange={(e) => setPolicy(e.target.value as GlossaryConflictPolicy)}
+          >
+            <option value="skip">{t("glossaryV15.conflictSkip")}</option>
+            <option value="overwrite">{t("glossaryV15.conflictOverwrite")}</option>
+          </select>
+        </label>
+      </div>
+      {loadingSource ? (
+        <p className="nx-glossary-muted">{t("glossary.loading")}</p>
+      ) : sourceError ? null : sourceEntries.length === 0 ? (
+        <p className="nx-glossary-muted">{t("glossary.custom.empty")}</p>
+      ) : (
+        <div className="nx-glossary-import-list">
+          <label className="nx-glossary-import-item">
+            <input type="checkbox" checked={allSelected} onChange={toggleAll} />
+            <strong>
+              {t("glossary.custom.filterAll")} ({selectedIds.size}/{sourceEntries.length})
+            </strong>
+          </label>
+          {sourceEntries.map((entry) => (
+            <label key={entry.entry_id} className="nx-glossary-import-item">
+              <input
+                type="checkbox"
+                checked={selectedIds.has(entry.entry_id)}
+                onChange={() => toggleOne(entry.entry_id)}
+              />
+              <span className="mono">{entry.term}</span>
+              <span className="nx-glossary-muted">— {entry.summary}</span>
+            </label>
+          ))}
+        </div>
+      )}
+      <RpcErrorNotice failure={action.failure ?? sourceError} />
+      <div className="nx-glossary-actions">
+        <button
+          type="button"
+          className="button primary"
+          disabled={
+            action.pending ||
+            loadingSource ||
+            sameScope ||
+            !isTargetComplete(source) ||
+            !isTargetComplete(target) ||
+            selectedIds.size === 0
+          }
+          onClick={runImport}
+        >
+          {t("glossaryV15.importRun")}
+        </button>
+        <button type="button" className="button" onClick={onClose}>
+          {t("glossary.custom.cancel")}
+        </button>
+      </div>
+    </section>
+  );
+}
+
 function CustomTab({
   workspaceId,
   workspaceName,
+  projectId,
+  sessionId,
+  projects,
+  workspaces,
+  sessions,
+  onSelectProject,
+  onSelectSession,
   initialDraft,
 }: {
   workspaceId: string | null;
   workspaceName: string;
+  projectId: string | null;
+  sessionId: string | null;
+  projects: readonly ProjectRecord[];
+  workspaces: readonly WorkspaceRecord[];
+  sessions: readonly SessionSummary[];
+  onSelectProject: (id: string | null) => void;
+  onSelectSession: (id: string | null) => void;
   initialDraft: GlossaryEntryDraft | null;
 }) {
   const { t } = useTranslation();
@@ -340,16 +678,26 @@ function CustomTab({
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<SourceFilter>("all");
   const [editing, setEditing] = useState<EditingEntry | null>(initialDraft ? { draft: initialDraft } : null);
+  const [showScopeImport, setShowScopeImport] = useState(false);
   const [importMessage, setImportMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const action = useAction();
   const fileRef = useRef<HTMLInputElement>(null);
 
   const scoped = useMemo(
     () =>
-      entries.filter((entry) =>
-        scope === "global" ? entry.scope === "global" : entry.scope === "workspace" && entry.workspace_id === workspaceId,
-      ),
-    [entries, scope, workspaceId],
+      entries.filter((entry) => {
+        switch (scope) {
+          case "global":
+            return entry.scope === "global";
+          case "project":
+            return entry.scope === "project" && entry.project_id === projectId;
+          case "workspace":
+            return entry.scope === "workspace" && entry.workspace_id === workspaceId;
+          case "session":
+            return entry.scope === "session" && entry.session_id === sessionId;
+        }
+      }),
+    [entries, scope, projectId, workspaceId, sessionId],
   );
   const shown = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -372,7 +720,17 @@ function CustomTab({
   };
   const promote = (entry: GlossaryEntryRecord) =>
     void action.run(() =>
-      store.upsert(upsertParams({ ...draftFromEntry(entry), source: "manual" }, entry.workspace_id ?? null, entry)),
+      store.upsert(
+        upsertParams(
+          { ...draftFromEntry(entry), source: "manual" },
+          {
+            workspaceId: entry.workspace_id ?? workspaceId,
+            projectId: entry.project_id ?? projectId,
+            sessionId: entry.session_id ?? sessionId,
+          },
+          entry,
+        ),
+      ),
     );
 
   const importFile = (event: ChangeEvent<HTMLInputElement>) => {
@@ -391,7 +749,9 @@ function CustomTab({
           await store.upsert({
             ...entry,
             scope,
+            project_id: scope === "project" ? (projectId ?? undefined) : undefined,
             workspace_id: scope === "workspace" ? (workspaceId ?? undefined) : undefined,
+            session_id: scope === "session" ? (sessionId ?? undefined) : undefined,
             source: "imported",
           });
         } catch (err) {
@@ -411,6 +771,8 @@ function CustomTab({
       <GlossaryEntryForm
         initial={editing.draft}
         workspaceId={workspaceId}
+        projectId={projectId}
+        sessionId={sessionId}
         base={editing.base}
         lockTerm={editing.base !== undefined}
         onSaved={(entry) => {
@@ -422,11 +784,31 @@ function CustomTab({
     );
   }
 
+  const currentTarget: GlossaryScopeTarget =
+    scope === "project"
+      ? { scope: "project", project_id: projectId ?? undefined }
+      : scope === "workspace"
+        ? { scope: "workspace", workspace_id: workspaceId ?? undefined }
+        : scope === "session"
+          ? { scope: "session", session_id: sessionId ?? undefined }
+          : { scope: "global" };
+
   return (
     <div className="nx-glossary-custom">
       {!workspaceId && <p className="nx-glossary-muted">{t("glossary.custom.noWorkspace")}</p>}
       <div className="rpwa-row">
-        <div className="segmented" role="group" aria-label={t("glossary.custom.scopeLabel")}>
+        <div className="segmented nx-glossary-scope-bar" role="group" aria-label={t("glossary.custom.scopeLabel")}>
+          <button
+            type="button"
+            aria-pressed={scope === "session"}
+            disabled={!sessionId && sessions.length === 0}
+            onClick={() => {
+              if (!sessionId && sessions[0]) onSelectSession(sessions[0].session_id);
+              setScope("session");
+            }}
+          >
+            {glossaryScopeLabel(t, "session")}
+          </button>
           <button
             type="button"
             aria-pressed={scope === "workspace"}
@@ -435,11 +817,52 @@ function CustomTab({
           >
             {t("glossary.custom.scopeWorkspace", { name: workspaceName })}
           </button>
+          <button
+            type="button"
+            aria-pressed={scope === "project"}
+            disabled={!projectId && projects.length === 0}
+            onClick={() => {
+              if (!projectId && projects[0]) onSelectProject(projects[0].project_id);
+              setScope("project");
+            }}
+          >
+            {glossaryScopeLabel(t, "project")}
+          </button>
           <button type="button" aria-pressed={scope === "global"} onClick={() => setScope("global")}>
             {t("glossary.custom.scopeGlobal")}
           </button>
         </div>
       </div>
+      {scope === "project" && projects.length > 0 && (
+        <div className="rpwa-row">
+          <select
+            aria-label={glossaryScopeLabel(t, "project")}
+            value={projectId ?? ""}
+            onChange={(e) => onSelectProject(e.target.value || null)}
+          >
+            {projects.map((p) => (
+              <option key={p.project_id} value={p.project_id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+      {scope === "session" && sessions.length > 0 && (
+        <div className="rpwa-row">
+          <select
+            aria-label={glossaryScopeLabel(t, "session")}
+            value={sessionId ?? ""}
+            onChange={(e) => onSelectSession(e.target.value || null)}
+          >
+            {sessions.map((s) => (
+              <option key={s.session_id} value={s.session_id}>
+                {s.title}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <div className="rpwa-row">
         <input
           type="search"
@@ -468,6 +891,14 @@ function CustomTab({
         >
           {t("glossary.custom.addEntry")}
         </button>
+        <button
+          type="button"
+          className="button"
+          aria-expanded={showScopeImport}
+          onClick={() => setShowScopeImport((prev) => !prev)}
+        >
+          {t("glossaryV15.importScope")}
+        </button>
         <button type="button" className="button" disabled={scoped.length === 0} onClick={() => exportEntries(scoped, scope)}>
           {t("glossary.custom.exportJson")}
         </button>
@@ -483,6 +914,16 @@ function CustomTab({
           onChange={importFile}
         />
       </div>
+      {showScopeImport && (
+        <ScopeImportPanel
+          defaultTarget={currentTarget}
+          projects={projects}
+          workspaces={workspaces}
+          sessions={sessions}
+          onImported={(text) => setImportMessage({ ok: true, text })}
+          onClose={() => setShowScopeImport(false)}
+        />
+      )}
       {importMessage && (
         <p className={importMessage.ok ? "nx-glossary-note" : "form-error"} role={importMessage.ok ? "status" : "alert"}>
           {importMessage.text}
@@ -501,7 +942,7 @@ function CustomTab({
                 <strong className="mono">{entry.term}</strong>
                 {entry.expansion && <span className="nx-glossary-muted"> — {entry.expansion}</span>}
                 <p className="nx-glossary-summary">{entry.summary}</p>
-                <span className="nx-glossary-tag">{t(`glossary.category.${entry.category}`)}</span>{" "}
+                <span className="nx-glossary-tag">{glossaryCategoryLabel(t, entry.category)}</span>{" "}
                 <span className="nx-glossary-badge" data-entry-source={entry.source}>
                   {t(ENTRY_SOURCE_LABELS[entry.source])}
                 </span>
@@ -562,7 +1003,7 @@ function BuiltinTab({ workspaceId, onCopy }: { workspaceId: string | null; onCop
         </button>
         {GLOSSARY_CATEGORIES.filter((c) => c !== "custom").map((c) => (
           <button key={c} type="button" aria-pressed={category === c} onClick={() => setCategory(c)}>
-            {t(`glossary.category.${c}`)}
+            {glossaryCategoryLabel(t, c)}
           </button>
         ))}
       </div>
@@ -615,9 +1056,59 @@ function BuiltinTab({ workspaceId, onCopy }: { workspaceId: string | null; onCop
  */
 export default function GlossaryModal({ request, onClose }: { request: GlossaryModalRequest; onClose: () => void }) {
   const { t } = useTranslation();
+  const { connection } = useCore();
   const store = useGlossaryStore();
   const workspaceId = useCoreState((s) => s.activeWorkspaceId);
-  const workspaceName = useCoreState((s) => (s.activeWorkspaceId ? (s.workspaces[s.activeWorkspaceId]?.name ?? "") : ""));
+  const workspacesMap = useCoreState((s) => s.workspaces);
+  const workspaceOrder = useCoreState((s) => s.workspaceOrder);
+  const sessionsMap = useCoreState((s) => s.sessions);
+  const workspaceName = workspaceId ? (workspacesMap[workspaceId]?.name ?? "") : "";
+  const workspaces = useMemo(
+    () => workspaceOrder.map((id) => workspacesMap[id]).filter((w): w is WorkspaceRecord => Boolean(w)),
+    [workspaceOrder, workspacesMap],
+  );
+  const sessions = useMemo(() => Object.values(sessionsMap), [sessionsMap]);
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [projectId, setProjectId] = useState<string | null>(() => store.getState().projectId);
+  const [sessionId, setSessionId] = useState<string | null>(() => store.getState().sessionId);
+  const initialScopeRef = useRef({
+    projectId: store.getState().projectId,
+    sessionId: store.getState().sessionId,
+  });
+  const latestWorkspaceIdRef = useRef(workspaceId);
+  latestWorkspaceIdRef.current = workspaceId;
+
+  useEffect(() => {
+    const initial = initialScopeRef.current;
+    return () => {
+      const current = store.getState();
+      if (current.projectId !== initial.projectId || current.sessionId !== initial.sessionId) {
+        void store.setContext({
+          workspaceId: latestWorkspaceIdRef.current,
+          projectId: initial.projectId,
+          sessionId: initial.sessionId,
+        });
+      }
+    };
+  }, [store]);
+
+  useEffect(() => {
+    let cancelled = false;
+    connection
+      .callRpc("project.list")
+      .then((res) => {
+        if (!cancelled && res && Array.isArray(res.projects)) {
+          setProjects(res.projects);
+        }
+      })
+      .catch(() => {
+        // 旧テスト環境や project.list 未応答時は空一覧のまま継続する。
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [connection]);
+
   const initialDraft = (req: GlossaryModalRequest) =>
     req.term ? emptyDraft(req.term, workspaceId ? "workspace" : "global") : null;
   const [tab, setTab] = useState(request.tab);
@@ -630,8 +1121,8 @@ export default function GlossaryModal({ request, onClose }: { request: GlossaryM
   }
   useEffect(() => {
     void store.ensureSettings();
-    void store.setWorkspace(workspaceId);
-  }, [store, workspaceId]);
+    void store.setContext({ workspaceId, projectId, sessionId });
+  }, [store, workspaceId, projectId, sessionId]);
 
   return (
     <Modal title={t("glossary.title")} onClose={onClose}>
@@ -653,7 +1144,19 @@ export default function GlossaryModal({ request, onClose }: { request: GlossaryM
           {tab === "settings" ? (
             <SettingsTab />
           ) : tab === "custom" ? (
-            <CustomTab key={custom.seq} workspaceId={workspaceId} workspaceName={workspaceName} initialDraft={custom.draft} />
+            <CustomTab
+              key={custom.seq}
+              workspaceId={workspaceId}
+              workspaceName={workspaceName}
+              projectId={projectId}
+              sessionId={sessionId}
+              projects={projects}
+              workspaces={workspaces}
+              sessions={sessions}
+              onSelectProject={setProjectId}
+              onSelectSession={setSessionId}
+              initialDraft={custom.draft}
+            />
           ) : (
             <BuiltinTab
               workspaceId={workspaceId}

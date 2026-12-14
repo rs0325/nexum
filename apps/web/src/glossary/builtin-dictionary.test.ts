@@ -3,18 +3,34 @@ import { describe, expect, it } from "vitest";
 import { BUILTIN_GLOSSARY_ENTRIES, BUILTIN_GLOSSARY_SIGNATURE, buildBuiltinGlossaryIndex } from "./builtin-dictionary";
 import { normalizeTermKey } from "./types";
 
-const CATEGORIES = ["testing", "cicd_git", "web_network", "security", "db_storage", "os_runtime", "architecture", "ai_agent"];
+const CATEGORIES = [
+  "testing",
+  "cicd_git",
+  "web_network",
+  "security",
+  "db_storage",
+  "os_runtime",
+  "architecture",
+  "ai_agent",
+  "cloud_infra",
+] as const;
 
 describe("builtin-dictionary", () => {
   it("遅延チャンク検出用の署名を公開する", () => {
     expect(BUILTIN_GLOSSARY_SIGNATURE).toBe("__NEXUM_BUILTIN_GLOSSARY_V1__");
   });
 
-  it("160〜200 語を収録し、8 カテゴリすべてに語がある", () => {
-    expect(BUILTIN_GLOSSARY_ENTRIES.length).toBeGreaterThanOrEqual(160);
-    expect(BUILTIN_GLOSSARY_ENTRIES.length).toBeLessThanOrEqual(200);
-    const used = new Set(BUILTIN_GLOSSARY_ENTRIES.flatMap((entry) => entry.senses.map((sense) => sense.category)));
-    for (const category of CATEGORIES) expect(used.has(category as never)).toBe(true);
+  it("640 語以上を収録し、9 カテゴリすべてに十分な語がある", () => {
+    expect(BUILTIN_GLOSSARY_ENTRIES.length).toBeGreaterThanOrEqual(640);
+    const counts = new Map<string, number>();
+    for (const entry of BUILTIN_GLOSSARY_ENTRIES) {
+      for (const sense of entry.senses) {
+        counts.set(sense.category, (counts.get(sense.category) ?? 0) + 1);
+      }
+    }
+    for (const category of CATEGORIES) {
+      expect(counts.get(category) ?? 0, category).toBeGreaterThanOrEqual(65);
+    }
   });
 
   it("全意味が日英の展開形・要約を持つ", () => {

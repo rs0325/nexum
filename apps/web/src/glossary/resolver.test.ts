@@ -70,6 +70,41 @@ describe("createGlossaryResolver", () => {
     );
   });
 
+  it("4 スコープ優先順位（session > workspace > project > global > builtin）を厳密に解決する", () => {
+    const entries = [
+      record({ entry_id: "g", term: "SLO", scope: "global", workspace_id: undefined, expansion: "Global SLO", summary: "global" }),
+      record({ entry_id: "p_cache", term: "SLO", scope: "project", project_id: "p1", workspace_id: undefined, source: "agent_cache", expansion: "Project Cache SLO", summary: "pc" }),
+      record({ entry_id: "p", term: "SLO", scope: "project", project_id: "p1", workspace_id: undefined, expansion: "Project SLO", summary: "proj" }),
+      record({ entry_id: "w", term: "SLO", scope: "workspace", workspace_id: "ws-1", expansion: "Workspace SLO", summary: "ws" }),
+      record({ entry_id: "s_cache", term: "SLO", scope: "session", session_id: "s1", workspace_id: undefined, source: "agent_cache", expansion: "Session Cache SLO", summary: "sc" }),
+      record({ entry_id: "s", term: "SLO", scope: "session", session_id: "s1", workspace_id: undefined, expansion: "Session SLO", summary: "sess" }),
+    ];
+    const resolved = createGlossaryResolver({
+      entries,
+      conversationTerms: [],
+      builtinIndex,
+      language: "ja",
+    }).resolve("SLO");
+    expect(resolved.source).toBe("session_custom");
+    expect(resolved.primary?.entryId).toBe("s");
+    expect(resolved.alternativeSenses.map((sense) => sense.source)).toEqual([
+      "session_agent_cache",
+      "workspace_custom",
+      "project_custom",
+      "project_agent_cache",
+      "global_custom",
+      "builtin",
+    ]);
+
+    const projOnly = createGlossaryResolver({
+      entries: entries.slice(0, 3),
+      conversationTerms: [],
+      builtinIndex,
+      language: "ja",
+    }).resolve("SLO");
+    expect(projOnly.source).toBe("project_custom");
+  });
+
   it("下位層の同じ展開形は重複排除し、要約が異なれば別候補として残す", () => {
     const entries = [
       record({ entry_id: "ws", term: "CI", expansion: "Continuous Integration", summary: "このリポジトリの GitHub Actions" }),
