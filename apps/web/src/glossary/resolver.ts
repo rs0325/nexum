@@ -42,8 +42,17 @@ export function localizeBuiltinSense(sense: BuiltinGlossarySense, language: Glos
 }
 
 function recordSource(record: GlossaryEntryRecord): GlossaryResolutionSource {
-  if (record.scope === "global") return "global_custom";
-  return record.source === "agent_cache" ? "workspace_agent_cache" : "workspace_custom";
+  const isCache = record.source === "agent_cache";
+  switch (record.scope) {
+    case "session":
+      return isCache ? "session_agent_cache" : "session_custom";
+    case "workspace":
+      return isCache ? "workspace_agent_cache" : "workspace_custom";
+    case "project":
+      return isCache ? "project_agent_cache" : "project_custom";
+    case "global":
+      return "global_custom";
+  }
 }
 
 function recordSenses(record: GlossaryEntryRecord, source: GlossaryResolutionSource): ResolvedGlossarySense[] {
@@ -80,14 +89,14 @@ const addCandidate = (layer: Map<string, LayerCandidate[]>, key: string, candida
 };
 
 /**
- * 5+1 層（ワークスペース辞書 > 会話内定義 > ワークスペース調査キャッシュ > グローバル辞書 > 内蔵辞書 > 未登録候補）で
- * 用語を解決する。最上位層の先頭意味を主意味とし、下位層を含む残りの意味を重複排除して別候補に並べる。
+ * 4 スコープ（session > workspace > project > global）と会話内定義・内蔵辞書の 10 層で用語を解決する。
+ * 最上位層の先頭意味を主意味とし、下位層を含む残りの意味を重複排除して別候補に並べる。
  * 同じ層に複数エントリがあるときは更新が新しい辞書エントリ・後から現れた会話内定義を優先する。
  */
 export function createGlossaryResolver({ entries, conversationTerms, builtinIndex, language }: GlossaryResolverSources): GlossaryResolver {
-  // 内蔵辞書と未登録候補を除く 4 層を優先順位順に保持する。内蔵辞書は索引を直接引く。
+  // 内蔵辞書と未登録候補を除く 8 層を優先順位順に保持する。内蔵辞書は索引を直接引く。
   const layers = new Map<GlossaryResolutionSource, Map<string, LayerCandidate[]>>(
-    GLOSSARY_RESOLUTION_ORDER.slice(0, 4).map((source) => [source, new Map()]),
+    GLOSSARY_RESOLUTION_ORDER.slice(0, -2).map((source) => [source, new Map()]),
   );
   const surfaceSet = new Set<string>();
 

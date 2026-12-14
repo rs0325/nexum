@@ -26,8 +26,52 @@ export const GLOSSARY_CATEGORIES: readonly GlossaryCategoryKind[] = [
   "os_runtime",
   "architecture",
   "ai_agent",
+  "cloud_infra",
   "custom",
 ];
+
+type TranslateFn = (key: string) => string;
+
+/** カテゴリ表示名を返す（`cloud_infra` は `glossaryV15` キーを利用）。 */
+export function glossaryCategoryLabel(t: TranslateFn, category: GlossaryCategoryKind): string {
+  return category === "cloud_infra" ? t("glossaryV15.categoryCloudInfra") : t(`glossary.category.${category}`);
+}
+
+/** スコープ表示名を返す。 */
+export function glossaryScopeLabel(t: TranslateFn, scope: GlossaryScope): string {
+  switch (scope) {
+    case "global":
+      return t("glossaryV15.scopeGlobal");
+    case "project":
+      return t("glossaryV15.scopeProject");
+    case "workspace":
+      return t("glossaryV15.scopeWorkspace");
+    case "session":
+      return t("glossaryV15.scopeSession");
+  }
+}
+
+/** 解決された出典バッジの表示名を返す。 */
+export function glossarySourceLabel(t: TranslateFn, source: GlossaryResolutionSource): string {
+  switch (source) {
+    case "session_custom":
+      return t("glossaryV15.scopeSession");
+    case "session_agent_cache":
+      return `${t("glossaryV15.scopeSession")} · ${t("glossary.custom.filterAgentCache")}`;
+    case "project_custom":
+      return t("glossaryV15.scopeProject");
+    case "project_agent_cache":
+      return `${t("glossaryV15.scopeProject")} · ${t("glossary.custom.filterAgentCache")}`;
+    default:
+      return t(`glossary.source.${source}`);
+  }
+}
+
+export interface GlossaryScopeContext {
+  workspaceId?: string | null;
+  projectId?: string | null;
+  sessionId?: string | null;
+}
 
 /** 辞書エントリ編集フォームの入力値。`aliases` はカンマ区切りの文字列。 */
 export interface GlossaryEntryDraft {
@@ -60,13 +104,19 @@ export function emptyDraft(term: string, scope: GlossaryScope): GlossaryEntryDra
 
 export function upsertParams(
   draft: GlossaryEntryDraft,
-  workspaceId: string | null,
+  workspaceOrContext: string | null | GlossaryScopeContext,
   base?: GlossaryEntryRecord,
 ): GlossaryUpsertParams {
+  const ctx: GlossaryScopeContext =
+    typeof workspaceOrContext === "string" || workspaceOrContext === null
+      ? { workspaceId: workspaceOrContext }
+      : workspaceOrContext;
   const optional = (value: string) => value.trim() || undefined;
   return {
     scope: draft.scope,
-    workspace_id: draft.scope === "workspace" ? (workspaceId ?? undefined) : undefined,
+    project_id: draft.scope === "project" ? (ctx.projectId ?? undefined) : undefined,
+    workspace_id: draft.scope === "workspace" ? (ctx.workspaceId ?? undefined) : undefined,
+    session_id: draft.scope === "session" ? (ctx.sessionId ?? undefined) : undefined,
     term: draft.term.trim(),
     aliases: draft.aliases
       .split(",")
@@ -85,6 +135,8 @@ export function upsertParams(
 export function GlossaryEntryForm({
   initial,
   workspaceId,
+  projectId = null,
+  sessionId = null,
   base,
   lockTerm = false,
   onSaved,
@@ -92,6 +144,8 @@ export function GlossaryEntryForm({
 }: {
   initial: GlossaryEntryDraft;
   workspaceId: string | null;
+  projectId?: string | null;
+  sessionId?: string | null;
   base?: GlossaryEntryRecord;
   lockTerm?: boolean;
   onSaved: (entry: GlossaryEntryRecord) => void;
@@ -105,7 +159,9 @@ export function GlossaryEntryForm({
     setDraft((prev) => ({ ...prev, [key]: value }));
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    void action.run(async () => onSaved(await store.upsert(upsertParams(draft, workspaceId, base))));
+    void action.run(async () =>
+      onSaved(await store.upsert(upsertParams(draft, { workspaceId, projectId, sessionId }, base))),
+    );
   };
   return (
     <form className="rpwa-form nx-glossary-form" onSubmit={submit}>
@@ -141,7 +197,7 @@ export function GlossaryEntryForm({
           <select value={draft.category} onChange={(e) => set("category", e.target.value as GlossaryCategoryKind)}>
             {GLOSSARY_CATEGORIES.map((category) => (
               <option key={category} value={category}>
-                {t(`glossary.category.${category}`)}
+                {glossaryCategoryLabel(t, category)}
               </option>
             ))}
           </select>
@@ -149,15 +205,21 @@ export function GlossaryEntryForm({
         <label>
           {t("glossary.custom.scopeLabel")}
           <select value={draft.scope} onChange={(e) => set("scope", e.target.value as GlossaryScope)}>
+            <option value="session" disabled={!sessionId}>
+              {glossaryScopeLabel(t, "session")}
+            </option>
             <option value="workspace" disabled={!workspaceId}>
               {t("glossary.source.workspace_custom")}
+            </option>
+            <option value="project" disabled={!projectId}>
+              {glossaryScopeLabel(t, "project")}
             </option>
             <option value="global">{t("glossary.custom.scopeGlobal")}</option>
           </select>
         </label>
       </div>
       <RpcErrorNotice failure={action.failure} />
-      <div className="nx-glossary-actions">
+      <div className="nx-glossary-actions nx-glossary-form-actions">
         <button type="submit" className="button primary" disabled={action.pending || !draft.term.trim() || !draft.summary.trim()}>
           {t("glossary.custom.saveEntry")}
         </button>
@@ -172,22 +234,105 @@ export function GlossaryEntryForm({
 const GAP = 8;
 const EDGE = 12;
 const MOBILE_WIDTH = 768;
+const MAX_POPOVER_HEIGHT = 520;
+const MIN_POPOVER_HEIGHT = 180;
 
-interface Position {
+export interface ViewportMetrics {
+  width: number;
+  height: number;
+  offsetTop?: number;
+  offsetLeft?: number;
+}
+
+export interface PopoverPosition {
   top: number;
   left: number;
   right?: number;
+  width?: number;
+  maxHeight: number;
   placement: "top" | "bottom";
+  mobile?: boolean;
 }
 
-/** 下側に収まらなければ上側へ反転し、左右はビューポート端から 12px 内側へ収める。モバイル幅では左右いっぱいに広げる。 */
-function placePopover(anchor: DOMRect, popover: DOMRect, width: number, height: number): Position {
-  const below = anchor.bottom + GAP;
-  const above = anchor.top - GAP - popover.height;
-  const placement = below + popover.height > height - EDGE && above >= EDGE ? "top" : "bottom";
-  const top = placement === "bottom" ? below : above;
-  if (width < MOBILE_WIDTH) return { top, left: EDGE, right: EDGE, placement };
-  return { top, left: Math.max(EDGE, Math.min(anchor.left, width - EDGE - popover.width)), placement };
+function readViewportMetrics(): ViewportMetrics {
+  const vv = typeof window !== "undefined" ? window.visualViewport : null;
+  if (vv && vv.width > 0 && vv.height > 0) {
+    return {
+      width: vv.width,
+      height: vv.height,
+      offsetTop: vv.offsetTop,
+      offsetLeft: vv.offsetLeft,
+    };
+  }
+  return {
+    width: window.innerWidth,
+    height: window.innerHeight,
+    offsetTop: 0,
+    offsetLeft: 0,
+  };
+}
+
+/**
+ * アンカー上下の有効余白と `visualViewport` を基準に配置先・動的 `maxHeight` を計算し、
+ * 低ビューポート高や編集フォーム展開時でもポップオーバーが画面外へ見切れないよう厳密にクランプする。
+ */
+export function placePopover(
+  anchor: Pick<DOMRect, "top" | "bottom" | "left" | "right">,
+  popover: Pick<DOMRect, "width" | "height">,
+  viewport: ViewportMetrics | number,
+  legacyHeight?: number,
+): PopoverPosition {
+  const v: ViewportMetrics =
+    typeof viewport === "number"
+      ? { width: viewport, height: legacyHeight ?? 0, offsetTop: 0, offsetLeft: 0 }
+      : viewport;
+  const vTop = v.offsetTop ?? 0;
+  const vLeft = v.offsetLeft ?? 0;
+  const vBottom = vTop + v.height;
+  const vRight = vLeft + v.width;
+  const usableHeight = Math.max(0, v.height - EDGE * 2);
+
+  const availBelow = Math.max(0, vBottom - EDGE - (anchor.bottom + GAP));
+  const availAbove = Math.max(0, anchor.top - GAP - (vTop + EDGE));
+  const naturalHeight = popover.height > 0 ? popover.height : MAX_POPOVER_HEIGHT;
+
+  let placement: "top" | "bottom";
+  let chosenAvail: number;
+  if (naturalHeight <= availBelow) {
+    placement = "bottom";
+    chosenAvail = availBelow;
+  } else if (naturalHeight <= availAbove) {
+    placement = "top";
+    chosenAvail = availAbove;
+  } else {
+    placement = availBelow >= availAbove ? "bottom" : "top";
+    chosenAvail = Math.max(availBelow, availAbove);
+  }
+
+  let maxHeight = Math.min(
+    MAX_POPOVER_HEIGHT,
+    usableHeight,
+    Math.max(Math.min(MIN_POPOVER_HEIGHT, usableHeight), chosenAvail),
+  );
+  const effectiveHeight = Math.min(naturalHeight, maxHeight);
+  const rawTop = placement === "bottom" ? anchor.bottom + GAP : anchor.top - GAP - effectiveHeight;
+  const minTop = vTop + EDGE;
+  const maxTop = Math.max(minTop, vBottom - EDGE - effectiveHeight);
+  const top = Math.max(minTop, Math.min(rawTop, maxTop));
+  maxHeight = Math.min(maxHeight, Math.max(0, vBottom - EDGE - top));
+
+  if (v.width < MOBILE_WIDTH) {
+    return {
+      top,
+      left: vLeft + EDGE,
+      width: Math.max(0, v.width - EDGE * 2),
+      maxHeight,
+      placement,
+      mobile: true,
+    };
+  }
+  const left = Math.max(vLeft + EDGE, Math.min(anchor.left, vRight - EDGE - popover.width));
+  return { top, left, maxHeight, placement };
 }
 
 /** 抜粋が `max` 文字に収まるよう、用語を中心に前後を切り出す。 */
@@ -219,6 +364,8 @@ export interface GlossaryPopoverProps {
   pinned: boolean;
   resolver: GlossaryResolver;
   workspaceId: string;
+  projectId?: string | null;
+  sessionId?: string | null;
   onPin: () => void;
   onClose: () => void;
   /** ポップオーバーへポインター・フォーカスが入ったとき（離脱猶予の取消）。 */
@@ -237,6 +384,8 @@ export default function GlossaryPopover({
   pinned,
   resolver,
   workspaceId,
+  projectId = null,
+  sessionId = null,
   onPin,
   onClose,
   onKeep,
@@ -256,7 +405,8 @@ export default function GlossaryPopover({
   const explain = useAction();
   const saveResult = useAction();
   const rootRef = useRef<HTMLDivElement>(null);
-  const [position, setPosition] = useState<Position | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<PopoverPosition | null>(null);
 
   const place = useCallback(() => {
     const root = rootRef.current;
@@ -265,17 +415,46 @@ export default function GlossaryPopover({
       onClose();
       return;
     }
-    setPosition(
-      placePopover(anchor.getBoundingClientRect(), root.getBoundingClientRect(), window.innerWidth, window.innerHeight),
+    const rect = root.getBoundingClientRect();
+    const body = bodyRef.current ?? root.querySelector<HTMLElement>(".nx-glossary-popover-body");
+    const overflowY = body ? Math.max(0, body.scrollHeight - body.clientHeight) : 0;
+    const next = placePopover(
+      anchor.getBoundingClientRect(),
+      { width: rect.width, height: rect.height + overflowY },
+      readViewportMetrics(),
+    );
+    setPosition((prev) =>
+      prev &&
+      prev.top === next.top &&
+      prev.left === next.left &&
+      prev.right === next.right &&
+      prev.width === next.width &&
+      prev.maxHeight === next.maxHeight &&
+      prev.placement === next.placement &&
+      prev.mobile === next.mobile
+        ? prev
+        : next,
     );
   }, [anchor, onClose]);
   useLayoutEffect(place, [place, result, editing, explain.pending, resolved]);
   useEffect(() => {
+    const vv = window.visualViewport;
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
+    vv?.addEventListener("resize", place);
+    vv?.addEventListener("scroll", place);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => place());
+      if (rootRef.current) ro.observe(rootRef.current);
+      if (bodyRef.current) ro.observe(bodyRef.current);
+    }
     return () => {
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
+      vv?.removeEventListener("resize", place);
+      vv?.removeEventListener("scroll", place);
+      ro?.disconnect();
     };
   }, [place]);
 
@@ -299,7 +478,11 @@ export default function GlossaryPopover({
   const source: GlossaryResolutionSource = result ? "workspace_agent_cache" : resolved.source;
   const category = result?.result.category ?? resolved.primary?.category;
   const agentReady = settings?.agent_enabled === true && !!settings.driver_id;
-  const researchAgain = result !== null || resolved.source === "workspace_agent_cache";
+  const researchAgain =
+    result !== null ||
+    resolved.source === "session_agent_cache" ||
+    resolved.source === "workspace_agent_cache" ||
+    resolved.source === "project_agent_cache";
 
   const runExplain = () => {
     if (!settings) return;
@@ -309,6 +492,8 @@ export default function GlossaryPopover({
       const offset = Number(anchor.dataset.glossaryOffset ?? 0);
       const value = await store.explain({
         workspace_id: workspaceId,
+        project_id: projectId ?? undefined,
+        session_id: sessionId ?? undefined,
         term: resolved.term,
         context_excerpt: contextExcerpt(text, offset, term.length, settings.max_context_chars),
         language: glossaryLanguage(i18n.resolvedLanguage),
@@ -372,7 +557,13 @@ export default function GlossaryPopover({
   };
 
   const style = position
-    ? { top: position.top, left: position.left, right: position.right }
+    ? {
+        top: position.top,
+        left: position.left,
+        right: position.right,
+        width: position.width,
+        maxHeight: position.maxHeight,
+      }
     : { top: 0, left: 0, visibility: "hidden" as const };
 
   return createPortal(
@@ -381,7 +572,7 @@ export default function GlossaryPopover({
       className="nx-glossary-popover"
       data-glossary-popover-root=""
       data-placement={position?.placement ?? "bottom"}
-      data-mobile={position?.right !== undefined ? "" : undefined}
+      data-mobile={position?.mobile ? "" : undefined}
       data-pinned={pinned}
       role="dialog"
       aria-label={t("glossary.popover.label", { term: resolved.term })}
@@ -392,9 +583,9 @@ export default function GlossaryPopover({
     >
       <header className="nx-glossary-popover-header">
         <span className="nx-glossary-popover-term mono">{resolved.term}</span>
-        {category && <span className="nx-glossary-tag">{t(`glossary.category.${category}`)}</span>}
+        {category && <span className="nx-glossary-tag">{glossaryCategoryLabel(t, category)}</span>}
         <span className="nx-glossary-badge" data-source={source}>
-          {t(`glossary.source.${source}`)}
+          {glossarySourceLabel(t, source)}
         </span>
         <span className="nx-glossary-spacer" />
         <button
@@ -411,7 +602,7 @@ export default function GlossaryPopover({
         </button>
       </header>
 
-      <div className="nx-glossary-popover-body">
+      <div ref={bodyRef} className="nx-glossary-popover-body">
         {result ? (
           <>
             <SenseBlock
@@ -464,6 +655,8 @@ export default function GlossaryPopover({
           <GlossaryEntryForm
             initial={formInitial()}
             workspaceId={workspaceId}
+            projectId={projectId}
+            sessionId={sessionId}
             base={result ? workspaceEntry : primaryEntry}
             lockTerm
             onSaved={() => setEditing(false)}

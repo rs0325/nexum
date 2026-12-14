@@ -23,7 +23,7 @@
   flex-direction: column;
   gap: var(--nx-space-2);
   width: min(360px, calc(100vw - 24px));
-  max-height: min(70vh, 520px);
+  max-height: min(70dvh, 520px);
   padding: var(--nx-space-3);
   /* ::before のホバーブリッジを外側へはみ出させるため、スクロールは内側の本文で行う。 */
   overflow: visible;
@@ -42,6 +42,7 @@
   gap: var(--nx-space-2);
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .nx-glossary-popover[data-mobile] {
@@ -71,6 +72,7 @@
 
 .nx-glossary-popover-header {
   display: flex;
+  flex-shrink: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--nx-space-1);
@@ -165,6 +167,58 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--nx-space-2);
+}
+
+.nx-glossary-form-row > label {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.nx-glossary-form-row select {
+  width: 100%;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+
+.nx-glossary-form-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding-top: var(--nx-space-1);
+  background: var(--nx-surface-elevated);
+}
+
+.nx-glossary-scope-bar {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.nx-glossary-import-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  padding: var(--nx-space-2) var(--nx-space-3);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface-elevated);
+}
+
+.nx-glossary-import-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  padding: var(--nx-space-1) var(--nx-space-2);
+  overflow-y: auto;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm);
+}
+
+.nx-glossary-import-item {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-1);
+  font-size: 12px;
 }
 
 .nx-glossary-modal {

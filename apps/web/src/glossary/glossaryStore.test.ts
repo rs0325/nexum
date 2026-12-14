@@ -140,6 +140,45 @@ describe("GlossaryStore", () => {
     expect(store.getState().entries.map((e) => e.entry_id)).toEqual(["cache"]);
   });
 
+  it("4 スコープ（project / session 含む）のコンテキスト同期とスコープ間インポートを処理する", async () => {
+    const projectEntry = entry({ entry_id: "p1", scope: "project", project_id: "prj-1", workspace_id: undefined, term: "RFC" });
+    const sessionEntry = entry({ entry_id: "s1", scope: "session", session_id: "ses-1", workspace_id: undefined, term: "DRP" });
+    const { store, rpc } = storeWith({
+      "glossary.list": (params) => {
+        const p = params as { scope?: string };
+        if (p.scope === "project") return { entries: [projectEntry] };
+        return { entries: [projectEntry, sessionEntry] };
+      },
+      "glossary.import_scope": () => ({ imported_count: 1, overwritten_count: 0, skipped_count: 0 }),
+    });
+
+    await store.setContext({ workspaceId: "w1", projectId: "prj-1", sessionId: "ses-1" });
+    expect(rpc).toHaveBeenCalledWith("glossary.list", {
+      include_global: true,
+      workspace_id: "w1",
+      project_id: "prj-1",
+      session_id: "ses-1",
+    });
+    expect(store.getState().projectId).toBe("prj-1");
+    expect(store.getState().sessionId).toBe("ses-1");
+    expect(store.getState().entries).toHaveLength(2);
+
+    const preview = await store.listScope({ scope: "project", project_id: "prj-1" });
+    expect(preview.map((e) => e.entry_id)).toEqual(["p1"]);
+
+    const imported = await store.importScope({
+      source: { scope: "project", project_id: "prj-1" },
+      target: { scope: "workspace", workspace_id: "w1" },
+      conflict_policy: "skip",
+    });
+    expect(imported).toEqual({ imported_count: 1, overwritten_count: 0, skipped_count: 0 });
+    expect(rpc).toHaveBeenCalledWith("glossary.import_scope", {
+      source: { scope: "project", project_id: "prj-1" },
+      target: { scope: "workspace", workspace_id: "w1" },
+      conflict_policy: "skip",
+    });
+  });
+
   it("内蔵辞書は動的 import で 1 度だけ読み込み、署名付きの収録語と索引を保持する", async () => {
     const { store } = storeWith({});
     expect(store.getState().builtin).toBeNull();

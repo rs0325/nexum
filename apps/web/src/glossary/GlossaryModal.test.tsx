@@ -5,7 +5,7 @@ import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import "../i18n";
 import GlossaryModal from "./GlossaryModal";
-import type { GlossaryModalRequest } from "./glossaryStore";
+import { glossaryStoreFor, type GlossaryModalRequest } from "./glossaryStore";
 
 const SETTINGS: GlossarySettings = {
   annotations_enabled: true,
@@ -277,5 +277,226 @@ describe("GlossaryModal", () => {
   it("用語付きの起動要求では辞書タブの追加フォームへ事前入力する", async () => {
     await renderModal({ tab: "custom", term: "F4" });
     expect((await screen.findByLabelText("略語・用語") as HTMLInputElement).value).toBe("F4");
+  });
+
+  it("4 スコープ（プロジェクト・セッション含む）切替とスコープ間インポート（skip / overwrite）を実行できる", async () => {
+    const calls: { method: string; params: unknown }[] = [];
+    const projEntry = entry({
+      entry_id: "p1",
+      scope: "project",
+      project_id: "prj-1",
+      workspace_id: undefined,
+      term: "ECS",
+      term_key: "ECS",
+      summary: "Amazon ECS。",
+      category: "cloud_infra",
+    });
+    const sessEntry = entry({
+      entry_id: "s1",
+      scope: "session",
+      session_id: "ses-1",
+      workspace_id: undefined,
+      term: "EKS",
+      term_key: "EKS",
+      summary: "Amazon EKS。",
+      category: "cloud_infra",
+    });
+    const handlers: Record<string, (params: never) => unknown> = {
+      "workspace.list": () => ({
+        workspaces: [{ workspace_id: "w1", name: "Alpha", root_path: "/w", is_git_repo: true, created_at_ms: 1, updated_at_ms: 1 }],
+      }),
+      "project.list": () => ({
+        projects: [{ project_id: "prj-1", name: "CoreProj", sort_order: 0, is_collapsed: false, created_at_ms: 1, updated_at_ms: 1 }],
+      }),
+      "driver.list": () => ({ drivers: [] }),
+      "session.list": () => ({
+        sessions: [
+          {
+            session_id: "ses-1",
+            workspace_id: "w1",
+            driver_id: "mock",
+            title: "Session One",
+            status: "idle",
+            target: { kind: "local", working_dir: "/w" },
+            created_at_ms: 1,
+            updated_at_ms: 1,
+          },
+        ],
+      }),
+      "attention.list": () => ({ items: [] }),
+      "pty.list": () => ({ ptys: [] }),
+      "glossary.settings.get": () => SETTINGS,
+      "glossary.list": (params: { scope?: string }) => {
+        if (params?.scope === "global") return { entries: [ENTRIES[2]] };
+        if (params?.scope === "project") return { entries: [projEntry] };
+        return { entries: [...ENTRIES, projEntry, sessEntry] };
+      },
+      "glossary.import_scope": (params: { conflict_policy: string }) =>
+        params.conflict_policy === "overwrite"
+          ? { imported_count: 0, overwritten_count: 1, skipped_count: 0 }
+          : { imported_count: 1, overwritten_count: 0, skipped_count: 0 },
+    };
+    const rpc = (async (method: string, params?: never) => {
+      calls.push({ method, params });
+      return handlers[method]?.(params as never);
+    }) as RpcCaller;
+    const store = new CoreStore(rpc);
+    store.onEnvelope({ seq_id: 1, timestamp_ms: 1, event: { type: "connected", server_version: "1.5", current_seq_id: 1 } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    render(
+      <CoreProvider value={{ store, connection: { callRpc: rpc } as unknown as DaemonConnection }}>
+        <GlossaryModal request={{ tab: "custom" }} onClose={() => {}} />
+      </CoreProvider>,
+    );
+    await screen.findByText("DRP");
+
+    fireEvent.click(screen.getByRole("button", { name: "プロジェクト" }));
+    expect(await screen.findByText("ECS")).toBeTruthy();
+    expect(screen.getByText("クラウド・インフラ")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "セッション" }));
+    expect(await screen.findByText("EKS")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "別スコープから取り込む" }));
+    const panel = await screen.findByRole("region", { name: "別スコープから取り込む" });
+    await within(panel).findByText("KPI");
+    fireEvent.click(within(panel).getByRole("button", { name: "取り込みを実行" }));
+    expect(await screen.findByText("1 件追加・0 件上書き・0 件スキップしました。")).toBeTruthy();
+    expect(calls.filter((c) => c.method === "glossary.import_scope")[0]?.params).toEqual({
+      source: { scope: "global" },
+      target: { scope: "session", session_id: "ses-1" },
+      entry_ids: undefined,
+      conflict_policy: "skip",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "別スコープから取り込む" }));
+    const panel2 = await screen.findByRole("region", { name: "別スコープから取り込む" });
+    await within(panel2).findByText("KPI");
+    fireEvent.change(within(panel2).getByLabelText("競合時の扱い"), { target: { value: "overwrite" } });
+    fireEvent.click(within(panel2).getByRole("button", { name: "取り込みを実行" }));
+    expect(await screen.findByText("0 件追加・1 件上書き・0 件スキップしました。")).toBeTruthy();
+    expect(calls.filter((c) => c.method === "glossary.import_scope")[1]?.params).toEqual({
+      source: { scope: "global" },
+      target: { scope: "session", session_id: "ses-1" },
+      entry_ids: undefined,
+      conflict_policy: "overwrite",
+    });
+  });
+
+  it("ScopeImportPanel は読込中の送信を抑止し、宛先切替で選択とエラーをリセットし、listScope 失敗をエラー表示する", async () => {
+    const calls: { method: string; params: unknown }[] = [];
+    let resolveProjectList!: (value: { entries: GlossaryEntryRecord[] }) => void;
+    let importFailOnce = true;
+    const projEntry = entry({
+      entry_id: "p1",
+      scope: "project",
+      project_id: "prj-1",
+      workspace_id: undefined,
+      term: "ECS",
+      term_key: "ECS",
+      summary: "Amazon ECS。",
+      category: "cloud_infra",
+    });
+    const handlers: Record<string, (params: never) => unknown> = {
+      "workspace.list": () => ({
+        workspaces: [{ workspace_id: "w1", name: "Alpha", root_path: "/w", is_git_repo: true, created_at_ms: 1, updated_at_ms: 1 }],
+      }),
+      "project.list": () => ({
+        projects: [{ project_id: "prj-1", name: "CoreProj", sort_order: 0, is_collapsed: false, created_at_ms: 1, updated_at_ms: 1 }],
+      }),
+      "driver.list": () => ({ drivers: [] }),
+      "session.list": () => ({
+        sessions: [
+          {
+            session_id: "ses-1",
+            workspace_id: "w1",
+            driver_id: "mock",
+            title: "Session One",
+            status: "idle",
+            target: { kind: "local", working_dir: "/w" },
+            created_at_ms: 1,
+            updated_at_ms: 1,
+          },
+        ],
+      }),
+      "attention.list": () => ({ items: [] }),
+      "pty.list": () => ({ ptys: [] }),
+      "glossary.settings.get": () => SETTINGS,
+      "glossary.list": (params: { scope?: string }) => {
+        if (params?.scope === "global") return { entries: [ENTRIES[2]] };
+        if (params?.scope === "project") {
+          return new Promise((resolve) => {
+            resolveProjectList = resolve;
+          });
+        }
+        if (params?.scope === "session") {
+          return Promise.reject(new Error("session scope read failed"));
+        }
+        return { entries: ENTRIES };
+      },
+      "glossary.import_scope": () => {
+        if (importFailOnce) {
+          importFailOnce = false;
+          throw new Error("import failed");
+        }
+        return { imported_count: 1, overwritten_count: 0, skipped_count: 0 };
+      },
+    };
+    const rpc = (async (method: string, params?: never) => {
+      calls.push({ method, params });
+      return handlers[method]?.(params as never);
+    }) as RpcCaller;
+    const store = new CoreStore(rpc);
+    store.onEnvelope({ seq_id: 1, timestamp_ms: 1, event: { type: "connected", server_version: "1.5", current_seq_id: 1 } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const connection = { callRpc: rpc } as unknown as DaemonConnection;
+    const view = render(
+      <CoreProvider value={{ store, connection }}>
+        <GlossaryModal request={{ tab: "custom" }} onClose={() => {}} />
+      </CoreProvider>,
+    );
+    await screen.findByText("DRP");
+
+    fireEvent.click(screen.getByRole("button", { name: "別スコープから取り込む" }));
+    const panel = await screen.findByRole("region", { name: "別スコープから取り込む" });
+    await within(panel).findByText("KPI");
+
+    // 1. まずインポート失敗でエラー表示させた上で、宛先切替でエラー解除 & 選択リセットを確認
+    const kpiCheckbox = within(panel).getByRole("checkbox", { name: /KPI/ }) as HTMLInputElement;
+    fireEvent.click(within(panel).getByRole("button", { name: "取り込みを実行" }));
+    expect(await within(panel).findByText("import failed")).toBeTruthy();
+    fireEvent.click(kpiCheckbox);
+    expect(kpiCheckbox.checked).toBe(false);
+    fireEvent.change(within(panel).getByLabelText("取り込み先"), { target: { value: "project" } });
+    expect(within(panel).queryByText("import failed")).toBeNull();
+    expect(kpiCheckbox.checked).toBe(true);
+
+    // 2. 取り込み元を project へ切り替え、読込中は実行ボタンが disabled で stale 送信不可
+    fireEvent.change(within(panel).getByLabelText("取り込み元"), { target: { value: "project" } });
+    const runBtn = within(panel).getByRole("button", { name: "取り込みを実行" }) as HTMLButtonElement;
+    expect(runBtn.disabled).toBe(true);
+    fireEvent.click(runBtn);
+    expect(calls.filter((c) => c.method === "glossary.import_scope")).toHaveLength(1);
+
+    await act(async () => {
+      resolveProjectList({ entries: [projEntry] });
+    });
+    await within(panel).findByText("ECS");
+
+    // 3. 取り込み元を session へ切り替えると listScope 失敗をエラー表示し、空状態にしない
+    fireEvent.change(within(panel).getByLabelText("取り込み元"), { target: { value: "session" } });
+    expect(await within(panel).findByText("session scope read failed")).toBeTruthy();
+    expect(within(panel).queryByText("該当する用語はありません。")).toBeNull();
+    expect(runBtn.disabled).toBe(true);
+
+    // 4. モーダル内で閲覧用に変更した projectId がアンマウント時に元へ復元される
+    fireEvent.click(screen.getByRole("button", { name: "プロジェクト" }));
+    await waitFor(() => expect(glossaryStoreFor(connection).getState().projectId).toBe("prj-1"));
+    view.unmount();
+    expect(glossaryStoreFor(connection).getState().projectId).toBeNull();
   });
 });

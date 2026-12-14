@@ -2,7 +2,11 @@ import type {
   GlossaryEntryRecord,
   GlossaryExplainParams,
   GlossaryExplainResult,
+  GlossaryImportScopeParams,
+  GlossaryImportScopeResult,
   GlossaryLanguage,
+  GlossaryListParams,
+  GlossaryScopeTarget,
   GlossarySettings,
   GlossarySettingsUpdateParams,
   GlossaryUpsertParams,
@@ -25,13 +29,23 @@ export interface BuiltinGlossary {
   index: ReadonlyMap<string, BuiltinGlossaryEntry>;
 }
 
+export interface GlossaryContext {
+  workspaceId?: string | null;
+  projectId?: string | null;
+  sessionId?: string | null;
+}
+
 export interface GlossaryState {
   settings: GlossarySettings | null;
   /** 直近の設定取得の失敗。取得に成功すると `null` に戻る。 */
   settingsFailure: unknown;
-  /** `entries` が属するワークスペース。`null` はグローバル辞書だけを読み込んだ状態。 */
+  /** `entries` が属するワークスペース。`null` はワークスペース未選択。 */
   workspaceId: string | null;
-  /** 現在のワークスペース辞書とグローバル辞書のエントリ。 */
+  /** `entries` が属するプロジェクト。`null` はプロジェクト未割当。 */
+  projectId: string | null;
+  /** `entries` が属するセッション。`null` はセッション未指定。 */
+  sessionId: string | null;
+  /** 現在のコンテキスト（4 スコープ）の辞書エントリ。 */
   entries: readonly GlossaryEntryRecord[];
   entriesLoaded: boolean;
   entriesFailure: unknown;
@@ -44,6 +58,8 @@ const initialState: GlossaryState = {
   settings: null,
   settingsFailure: null,
   workspaceId: null,
+  projectId: null,
+  sessionId: null,
   entries: [],
   entriesLoaded: false,
   entriesFailure: null,
@@ -101,32 +117,80 @@ export class GlossaryStore {
     return settings;
   }
 
+  /** 対象コンテキスト（ワークスペース・プロジェクト・セッション）を切り替えて辞書を読み込む。 */
+  setContext(context: GlossaryContext): Promise<void> {
+    const workspaceId = context.workspaceId ?? null;
+    const projectId = context.projectId ?? null;
+    const sessionId = context.sessionId ?? null;
+    if (
+      workspaceId === this.state.workspaceId &&
+      projectId === this.state.projectId &&
+      sessionId === this.state.sessionId &&
+      this.state.entriesLoaded
+    ) {
+      return Promise.resolve();
+    }
+    return this.loadEntries(workspaceId, projectId, sessionId);
+  }
+
   /** 対象ワークスペースを切り替えて辞書を読み込む。同じワークスペースを読み込み済みなら何もしない。 */
   setWorkspace(workspaceId: string | null): Promise<void> {
-    if (workspaceId === this.state.workspaceId && this.state.entriesLoaded) return Promise.resolve();
-    return this.loadEntries(workspaceId);
+    return this.setContext({
+      workspaceId,
+      projectId: this.state.projectId,
+      sessionId: this.state.sessionId,
+    });
   }
 
   refreshEntries(): Promise<void> {
-    return this.loadEntries(this.state.workspaceId);
+    return this.loadEntries(this.state.workspaceId, this.state.projectId, this.state.sessionId);
   }
 
-  private async loadEntries(workspaceId: string | null): Promise<void> {
+  private async loadEntries(
+    workspaceId: string | null,
+    projectId: string | null,
+    sessionId: string | null,
+  ): Promise<void> {
     const generation = ++this.entriesGeneration;
-    if (workspaceId !== this.state.workspaceId) {
-      this.update({ workspaceId, entries: [], entriesLoaded: false, entriesFailure: null });
+    if (
+      workspaceId !== this.state.workspaceId ||
+      projectId !== this.state.projectId ||
+      sessionId !== this.state.sessionId
+    ) {
+      this.update({ workspaceId, projectId, sessionId, entries: [], entriesLoaded: false, entriesFailure: null });
     }
     try {
-      const result = await this.rpc(
-        "glossary.list",
-        workspaceId ? { workspace_id: workspaceId, include_global: true } : { include_global: true },
-      );
+      const params: GlossaryListParams = { include_global: true };
+      if (workspaceId) params.workspace_id = workspaceId;
+      if (projectId) params.project_id = projectId;
+      if (sessionId) params.session_id = sessionId;
+      const result = await this.rpc("glossary.list", params);
       if (generation === this.entriesGeneration) {
         this.update({ entries: result.entries, entriesLoaded: true, entriesFailure: null });
       }
     } catch (err) {
       if (generation === this.entriesGeneration) this.update({ entriesFailure: err });
     }
+  }
+
+  /** 指定した単一スコープのエントリ一覧を取得する（スコープ間インポートのプレビュー用）。 */
+  async listScope(target: GlossaryScopeTarget): Promise<GlossaryEntryRecord[]> {
+    const params: GlossaryListParams = {
+      scope: target.scope,
+      include_global: target.scope === "global",
+    };
+    if (target.project_id) params.project_id = target.project_id;
+    if (target.workspace_id) params.workspace_id = target.workspace_id;
+    if (target.session_id) params.session_id = target.session_id;
+    const result = await this.rpc("glossary.list", params);
+    return result.entries;
+  }
+
+  /** 別スコープから現在のまたは指定したスコープへ用語を取り込み、一覧を再読込する。 */
+  async importScope(params: GlossaryImportScopeParams): Promise<GlossaryImportScopeResult> {
+    const result = await this.rpc("glossary.import_scope", params);
+    await this.refreshEntries();
+    return result;
   }
 
   /** 内蔵辞書の遅延チャンクを読み込む。 */
@@ -145,7 +209,16 @@ export class GlossaryStore {
   }
 
   private belongsToCurrent(entry: GlossaryEntryRecord): boolean {
-    return entry.scope === "global" || entry.workspace_id === this.state.workspaceId;
+    switch (entry.scope) {
+      case "global":
+        return true;
+      case "project":
+        return this.state.projectId !== null && entry.project_id === this.state.projectId;
+      case "workspace":
+        return this.state.workspaceId !== null && entry.workspace_id === this.state.workspaceId;
+      case "session":
+        return this.state.sessionId !== null && entry.session_id === this.state.sessionId;
+    }
   }
 
   private mergeEntry(entry: GlossaryEntryRecord): void {
