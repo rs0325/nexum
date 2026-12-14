@@ -803,10 +803,12 @@ textarea:focus-visible {
     max-width: 40vw;
   }
 
-  .topbar .resource-monitor-button {
+  .topbar .resource-monitor-button,
+  .topbar .topbar-import-label {
     display: none;
   }
 
+  .topbar .topbar-import,
   .topbar .icon-button,
   .topbar .update-pill,
   .topbar .segmented button,

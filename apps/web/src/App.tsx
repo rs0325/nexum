@@ -409,6 +409,8 @@ function Workbench({
   const [inboxFocus, setInboxFocus] = useState<string | null>(null);
   const open = useCallback(
     (workspaceId: string, ref: DockPanelRef) => {
+      // 引継ぎで別ワークスペースのセッションを開く場合も、その Dock をマウントしてからタブを開く。
+      if (store.getState().activeWorkspaceId !== workspaceId) store.setActiveWorkspace(workspaceId);
       store.setActiveView("dock");
       setOpenRequest((prev) => ({ workspaceId, ref, nonce: (prev?.nonce ?? 0) + 1 }));
       if (isMobileViewport()) onSidebarOpenChange(false);
@@ -466,6 +468,10 @@ function Workbench({
             <div className="panel-placeholder">
               <h2>{t("dock.noWorkspaceTitle")}</h2>
               <p className="muted">{t("dock.noWorkspaceBody")}</p>
+              <button type="button" className="button primary" onClick={() => onModal("import")}>
+                <Icon name="import" />
+                {t("dock.importCta")}
+              </button>
             </div>
           )}
         </div>
@@ -663,6 +669,18 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
                 onClick={() => setModal("resources")}
               >
                 <Icon name="activity" />
+              </button>
+            )}
+            {hydrated && !remoteGate && (
+              <button
+                type="button"
+                className="button topbar-import"
+                aria-label={t("sessionImport.open")}
+                title={t("sessionImport.open")}
+                onClick={() => setModal("import")}
+              >
+                <Icon name="import" />
+                <span className="topbar-import-label">{t("sessionImport.open")}</span>
               </button>
             )}
             {hydrated && !remoteGate && (

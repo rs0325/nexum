@@ -1,38 +1,73 @@
-import type { DriverDescriptor, ImportCandidateSummary, ImportPreviewResult, SessionSummary } from "@nexum/rpc-types";
-import { act, cleanup, fireEvent, screen } from "@testing-library/react";
+import type {
+  ImportCandidateSummary,
+  ImportExecuteParams,
+  ImportExecuteResult,
+  ImportPreviewResult,
+  SessionSummary,
+  WorkspaceRecord,
+} from "@nexum/rpc-types";
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DaemonRpcError } from "../daemon-client/http";
 import { deferred, mountPanel, settle } from "../panels/remoteTestSupport";
 import SessionImportModal from "./SessionImportModal";
 
-const candidates: ImportCandidateSummary[] = [
-  {
+function candidate(overrides: Partial<ImportCandidateSummary>): ImportCandidateSummary {
+  return {
     source_kind: "claude_code",
-    source_path: "/home/dev/.claude/projects/a.jsonl",
-    source_display_hint: "~/.claude/projects/a.jsonl",
+    source_path: "/logs/a.jsonl",
+    source_display_hint: "a.jsonl",
     source_session_key: "k1",
-    title: "Fix login bug",
-    matched_workspace_id: "w1",
     workspace_will_be_created: false,
     file_size_bytes: 2048,
     already_imported: false,
-    native_resume_available: true,
-    native_resume_driver_id: "claude-cli",
-  },
-  {
+    native_resume_available: false,
+    ...overrides,
+  };
+}
+
+const candidates: ImportCandidateSummary[] = [
+  candidate({
+    title: "Fix login bug",
+    cwd_hint: "/w",
+    matched_workspace_id: "w1",
+    matched_workspace_name: "repo",
+    modified_at_ms: 30,
+  }),
+  candidate({
+    source_kind: "cursor",
+    source_path: "/db/state.vscdb",
+    source_display_hint: "state.vscdb",
+    source_session_key: "c1",
+    title: "Refactor parser",
+    cwd_hint: "/projects/parser",
+    resolved_workspace_root: "/projects/parser",
+    workspace_will_be_created: true,
+    modified_at_ms: 20,
+  }),
+  candidate({
+    source_kind: "cursor",
+    source_path: "/db/state.vscdb",
+    source_display_hint: "state.vscdb",
+    source_session_key: "c2",
+    title: "No folder chat",
+    modified_at_ms: 10,
+  }),
+  candidate({
     source_kind: "t3_code",
     source_path: "/exports/thread.json",
     source_display_hint: "thread.json",
-    source_session_key: "k2",
-    workspace_will_be_created: false,
-    file_size_bytes: 100,
+    source_session_key: "t1",
+    title: "Old thread",
+    matched_workspace_id: "w1",
     already_imported: true,
-    native_resume_available: false,
-  },
+    existing_session_id: "s-old",
+  }),
 ];
 
 const preview: ImportPreviewResult = {
   source_kind: "claude_code",
-  source_path: candidates[0].source_path,
+  source_path: "/logs/a.jsonl",
   source_session_key: "k1",
   title: "Fix login bug",
   workspace_will_be_created: false,
@@ -40,107 +75,299 @@ const preview: ImportPreviewResult = {
   message_count: 4,
   event_count: 6,
   skipped_lines: 0,
-  native_resume_available: true,
-  native_resume_driver_id: "claude-cli",
+  native_resume_available: false,
   first_messages: [{ role: "user", excerpt: "login fails on Safari" }],
   last_messages: [{ role: "assistant", excerpt: "fixed cookie flags" }],
 };
 
-const imported: SessionSummary = {
-  session_id: "s-imported",
-  workspace_id: "w1",
-  driver_id: "claude-cli",
-  title: "Fix login bug",
-  status: "idle",
-  target: { kind: "local", working_dir: "/w" },
-  created_at_ms: 1,
-  updated_at_ms: 2,
-};
+const repo: WorkspaceRecord = { workspace_id: "w1", name: "repo", root_path: "/w", is_git_repo: false, created_at_ms: 1, updated_at_ms: 1 };
 
-const driver = (id: string, name: string): DriverDescriptor => ({
-  driver_id: id,
-  display_name: name,
-  capabilities: {
-    supports_streaming: true,
-    supports_native_resume: false,
-    supports_fork_session: false,
-    supports_cancel: true,
-    supports_remote_target: false,
-    auth_layer: "mock",
-  },
-  availability: { available: true },
-});
+function workspaceFor(params: ImportExecuteParams): WorkspaceRecord {
+  if (params.workspace_id === "w1" || params.source_session_key === "k1") return repo;
+  const root = params.workspace_root_override ?? "/projects/parser";
+  return { ...repo, workspace_id: `ws:${root}`, name: root.split("/").pop()!, root_path: root };
+}
+
+function executeResult(params: ImportExecuteParams): ImportExecuteResult {
+  const workspace = workspaceFor(params);
+  const session: SessionSummary = {
+    session_id: `s-${params.source_session_key}`,
+    workspace_id: workspace.workspace_id,
+    driver_id: "claude-cli",
+    title: `Session ${params.source_session_key}`,
+    status: "idle",
+    target: { kind: "local", working_dir: workspace.root_path },
+    created_at_ms: 1,
+    updated_at_ms: 2,
+  };
+  return {
+    import_record: {} as ImportExecuteResult["import_record"],
+    session,
+    workspace,
+    workspace_created: workspace !== repo,
+    continuation_mode: "direct_handover",
+  };
+}
+
+const candidateButton = (title: RegExp) =>
+  [...document.querySelectorAll<HTMLElement>(".rpwa-candidate")].find((b) => title.test(b.textContent ?? ""));
+const rowOf = (title: RegExp) => candidateButton(title)!.closest("li") as HTMLElement;
 
 describe("SessionImportModal", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    delete window.__TAURI_INTERNALS__;
+  });
 
-  it("5 ソースを自動検出し、プレビュー → 取り込み → 別ドライバーへのフォーク開始まで進める", async () => {
+  it("旧フォーク UI とネイティブ再開トグルを持たず、12 ツールのチップと件数で絞り込み・検索できる", async () => {
+    const { callsOf } = await mountPanel(
+      { "import.discover": () => ({ candidates }) },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    expect(document.querySelector("[data-session-import-root]")).not.toBeNull();
+    expect(callsOf("import.discover")).toEqual([{}]);
+    expect(screen.queryByText("別のエージェントで続ける")).toBeNull();
+    expect(screen.queryByText(/フォーク/)).toBeNull();
+    expect(screen.queryByText(/ネイティブ再開/)).toBeNull();
+
+    const chips = within(screen.getByRole("group", { name: "ツールで絞り込む" })).getAllByRole("button");
+    expect(chips.map((c) => c.textContent)).toEqual([
+      "すべて4",
+      "T3 Code1",
+      "Antigravity (AGY)0",
+      "Claude Code1",
+      "Codex0",
+      "Gemini CLI0",
+      "OpenCode0",
+      "Cursor2",
+      "GitHub Copilot Chat0",
+      "Cline0",
+      "Roo Code0",
+      "Continue0",
+      "Aider0",
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Cursor\d+$/ }));
+    expect(candidateButton(/Fix login bug/)).toBeUndefined();
+    expect(candidateButton(/Refactor parser/)).toBeDefined();
+    expect(candidateButton(/No folder chat/)).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: /^すべて\d+$/ }));
+    fireEvent.change(screen.getByRole("searchbox", { name: "会話を検索" }), { target: { value: "parser" } });
+    expect(candidateButton(/Fix login bug/)).toBeUndefined();
+    expect(candidateButton(/Refactor parser/)).toBeDefined();
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "会話を検索" }), { target: { value: "REPO" } });
+    expect(candidateButton(/Fix login bug/)).toBeDefined();
+    expect(candidateButton(/Refactor parser/)).toBeUndefined();
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "会話を検索" }), { target: { value: "zzz" } });
+    expect(screen.getByText("条件に一致する会話はありません。")).toBeTruthy();
+  });
+
+  it("既存 WS への自動割当・WS 自動作成・フォルダ指定要否と引き継ぎ済みをバッジで示す", async () => {
+    const onOpenSession = vi.fn();
+    await mountPanel(
+      { "import.discover": () => ({ candidates }) },
+      <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
+    );
+    expect(within(rowOf(/Fix login bug/)).getByText("既存WSに自動割当: repo")).toBeTruthy();
+    expect(within(rowOf(/Refactor parser/)).getByText("WSを自動作成: parser")).toBeTruthy();
+    expect(within(rowOf(/No folder chat/)).getByText("フォルダ指定が必要")).toBeTruthy();
+
+    const old = rowOf(/Old thread/);
+    expect(within(old).getByText("引き継ぎ済み")).toBeTruthy();
+    expect(within(old).queryByRole("checkbox")).toBeNull();
+    fireEvent.click(within(old).getByRole("button", { name: "「Old thread」を開く" }));
+    expect(onOpenSession).toHaveBeenCalledWith("w1", "s-old");
+  });
+
+  it("「このまま引き継ぐ」1 クリックで workspace_id なしに引き継ぎ、作成された WS のセッションへ遷移する", async () => {
     const onOpenSession = vi.fn();
     const { callsOf, store } = await mountPanel(
       {
-        "driver.list": () => ({ drivers: [driver("acp:codex", "Codex"), driver("mock", "Mock")] }),
         "import.discover": () => ({ candidates }),
-        "import.preview": () => preview,
-        "import.execute": () => ({ import_record: {}, session: imported }),
-        "session.fork": () => ({ ...imported, session_id: "s-fork", driver_id: "acp:codex", parent_session_id: "s-imported" }),
+        "import.execute": (params) => executeResult(params as ImportExecuteParams),
       },
       <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
     );
-
-    expect(callsOf("import.discover")).toEqual([
-      { source_kinds: ["codex", "gemini_cli", "opencode", "claude_code", "t3_code"] },
-    ]);
-    for (const label of ["Codex", "Gemini CLI", "OpenCode", "Claude Code", "T3 Code"]) {
-      expect((screen.getByRole("checkbox", { name: label }) as HTMLInputElement).checked).toBe(true);
-    }
-    expect(screen.getByText("thread.json")).toBeTruthy();
-    expect(screen.getByText("取り込み済み")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: /Fix login bug/ }));
-    await screen.findByText("2 ターン・4 メッセージ");
-    expect(callsOf("import.preview")).toEqual([{ source_kind: "claude_code", source_path: candidates[0].source_path }]);
-    expect(screen.getByText("ネイティブ再開可 (claude-cli)")).toBeTruthy();
-    expect(screen.getByText("login fails on Safari")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "取り込む" }));
-    await screen.findByText("「Fix login bug」を取り込みました。");
-    expect(callsOf("import.execute")).toEqual([
-      { workspace_id: "w1", source_kind: "claude_code", source_path: candidates[0].source_path, bind_native_resume: true },
-    ]);
-    expect(store.getState().sessions["s-imported"]).toEqual(imported);
-
-    expect((screen.getByLabelText("引き継ぐセッション") as HTMLSelectElement).value).toBe("s-imported");
-    fireEvent.change(screen.getByLabelText("引き継ぎ先ドライバー"), { target: { value: "acp:codex" } });
-    fireEvent.click(screen.getByRole("button", { name: "フォークを開始" }));
+    fireEvent.click(screen.getByRole("button", { name: "「Refactor parser」をこのまま引き継ぐ" }));
     await settle();
-    expect(callsOf("session.fork")).toEqual([{ source_session_id: "s-imported", target_driver_id: "acp:codex" }]);
-    expect(onOpenSession).toHaveBeenCalledWith("w1", "s-fork");
+    expect(callsOf("import.execute")).toEqual([
+      { source_kind: "cursor", source_path: "/db/state.vscdb", source_session_key: "c1" },
+    ]);
+    expect(onOpenSession).toHaveBeenCalledWith("ws:/projects/parser", "s-c1");
+    // アクティブ WS の切替は onOpenSession を受けた App が行う。
+    expect(store.getState().activeWorkspaceId).toBe("w1");
+    expect(store.getState().sessions["s-c1"]).toBeDefined();
   });
 
-  it("取り込み元の絞り込みと任意パスで再検出し、ネイティブ再開の紐付けを外して取り込める", async () => {
+  it("行を選ぶとプレビューを表示し、プレビューからも引き継げる", async () => {
+    const onOpenSession = vi.fn();
     const { callsOf } = await mountPanel(
       {
         "import.discover": () => ({ candidates }),
         "import.preview": () => preview,
-        "import.execute": () => ({ import_record: {}, session: imported }),
+        "import.execute": (params) => executeResult(params as ImportExecuteParams),
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
+    );
+    fireEvent.click(candidateButton(/Fix login bug/)!);
+    await screen.findByText("2 ターン・4 メッセージ");
+    expect(callsOf("import.preview")).toEqual([{ source_kind: "claude_code", source_path: "/logs/a.jsonl", source_session_key: "k1" }]);
+    expect(screen.getByText("login fails on Safari")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "このまま引き継ぐ" }));
+    await settle();
+    expect(onOpenSession).toHaveBeenCalledWith("w1", "s-k1");
+  });
+
+  it("作業フォルダ不明の候補は 1 クリックでフォルダ指定欄を開き、指定したフォルダか既存 WS で引き継ぐ", async () => {
+    const onOpenSession = vi.fn();
+    const { callsOf } = await mountPanel(
+      {
+        "import.discover": () => ({ candidates }),
+        "import.preview": () => ({ ...preview, source_kind: "cursor", source_session_key: "c2", title: "No folder chat" }),
+        "import.execute": (params) => executeResult(params as ImportExecuteParams),
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
+    );
+    expect((within(rowOf(/No folder chat/)).getByRole("checkbox") as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "「No folder chat」をこのまま引き継ぐ" }));
+    await settle();
+    expect(callsOf("import.execute")).toEqual([]);
+    expect(screen.getByText(/作業フォルダを特定できませんでした/)).toBeTruthy();
+    const continueButton = () => screen.getByRole("button", { name: "このまま引き継ぐ" }) as HTMLButtonElement;
+    expect(continueButton().disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "プロジェクトフォルダを参照" })).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("プロジェクトフォルダ"), { target: { value: "/projects/rescued" } });
+    fireEvent.click(continueButton());
+    await settle();
+    expect(callsOf("import.execute")[0]).toEqual({
+      source_kind: "cursor",
+      source_path: "/db/state.vscdb",
+      source_session_key: "c2",
+      workspace_root_override: "/projects/rescued",
+    });
+    expect(onOpenSession).toHaveBeenCalledWith("ws:/projects/rescued", "s-c2");
+  });
+
+  it("InvalidParams で失敗した候補はフォルダ指定を求め、既存 WS を選んで再実行できる", async () => {
+    let attempt = 0;
+    const { callsOf } = await mountPanel(
+      {
+        "import.discover": () => ({ candidates }),
+        "import.preview": () => preview,
+        "import.execute": (params) => {
+          if (++attempt === 1) throw new DaemonRpcError({ code: "invalid_params", message: "cwd missing" });
+          return executeResult(params as ImportExecuteParams);
+        },
       },
       <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
     );
-    fireEvent.click(screen.getByRole("checkbox", { name: "Codex" }));
-    fireEvent.change(screen.getByLabelText(/探索パス/), { target: { value: "/mnt/logs" } });
-    fireEvent.click(screen.getByRole("button", { name: "検出" }));
+    fireEvent.click(screen.getByRole("button", { name: "「Refactor parser」をこのまま引き継ぐ" }));
     await settle();
-    expect(callsOf("import.discover")[1]).toEqual({
-      source_kinds: ["gemini_cli", "opencode", "claude_code", "t3_code"],
-      custom_path: "/mnt/logs",
-    });
+    expect(within(rowOf(/Refactor parser/)).getByText("フォルダ指定が必要")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("割り当て先ワークスペース"), { target: { value: "w1" } });
+    expect(screen.queryByLabelText("プロジェクトフォルダ")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "このまま引き継ぐ" }));
+    await settle();
+    expect(callsOf("import.execute")[1]).toMatchObject({ source_session_key: "c1", workspace_id: "w1" });
+  });
 
-    fireEvent.click(screen.getByRole("button", { name: /Fix login bug/ }));
-    await screen.findByText("2 ターン・4 メッセージ");
-    fireEvent.click(screen.getByRole("checkbox", { name: "元エージェントのネイティブ再開を紐付ける" }));
-    fireEvent.click(screen.getByRole("button", { name: "取り込む" }));
+  it("複数選択を最新更新順に一括で引き継ぎ、進捗を示して先頭のセッションを開く", async () => {
+    const onOpenSession = vi.fn();
+    const pending: ReturnType<typeof deferred<ImportExecuteResult>>[] = [];
+    const { callsOf } = await mountPanel(
+      {
+        "import.discover": () => ({ candidates }),
+        "import.execute": () => {
+          const d = deferred<ImportExecuteResult>();
+          pending.push(d);
+          return d.promise;
+        },
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "「Refactor parser」を選択" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "「Fix login bug」を選択" }));
+    fireEvent.click(screen.getByRole("button", { name: "選択した 2 件を引き継ぐ" }));
     await settle();
-    expect(callsOf("import.execute")[0]).toMatchObject({ bind_native_resume: false });
+    expect(screen.getByText("引き継ぎ中 1 / 2")).toBeTruthy();
+    const params = () => callsOf("import.execute") as ImportExecuteParams[];
+    await act(async () => pending[0].resolve(executeResult(params()[0])));
+    await settle();
+    expect(screen.getByText("引き継ぎ中 2 / 2")).toBeTruthy();
+    await act(async () => pending[1].resolve(executeResult(params()[1])));
+    await settle();
+    expect(params().map((p) => p.source_session_key)).toEqual(["k1", "c1"]);
+    expect(onOpenSession).toHaveBeenCalledTimes(1);
+    expect(onOpenSession).toHaveBeenCalledWith("w1", "s-k1");
+  });
+
+  it("一括引継ぎは 1 件失敗しても残りを続け、失敗のサマリーと引き継げた会話を開く導線を示す", async () => {
+    const onOpenSession = vi.fn();
+    const { callsOf } = await mountPanel(
+      {
+        "import.discover": () => ({ candidates }),
+        "import.execute": (params) => {
+          const p = params as ImportExecuteParams;
+          if (p.source_session_key === "k1") throw new DaemonRpcError({ code: "import_parse_failed", message: "broken log" });
+          return executeResult(p);
+        },
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "「Fix login bug」を選択" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "「Refactor parser」を選択" }));
+    fireEvent.click(screen.getByRole("button", { name: "選択した 2 件を引き継ぐ" }));
+    await settle();
+    expect(callsOf("import.execute")).toHaveLength(2);
+    expect(onOpenSession).not.toHaveBeenCalled();
+    expect(screen.getByText("1 件を引き継げませんでした。残りの会話は引き継ぎ済みです。")).toBeTruthy();
+    expect(screen.getByText("broken log")).toBeTruthy();
+    expect(within(rowOf(/Refactor parser/)).getByText("引き継ぎ済み")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "「Session c1」を開く" }));
+    expect(onOpenSession).toHaveBeenCalledWith("ws:/projects/parser", "s-c1");
+  });
+
+  it("ワークスペース 0 件でも検出・引継ぎでき、作成された WS をアクティブにする", async () => {
+    const onOpenSession = vi.fn();
+    const { store } = await mountPanel(
+      {
+        "workspace.list": () => ({ workspaces: [] }),
+        "import.discover": () => ({ candidates: [candidates[1]] }),
+        "import.execute": (params) => executeResult(params as ImportExecuteParams),
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
+    );
+    expect(store.getState().workspaceOrder).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "「Refactor parser」をこのまま引き継ぐ" }));
+    await settle();
+    expect(store.getState().workspaceOrder).toEqual(["ws:/projects/parser"]);
+    expect(store.getState().activeWorkspaceId).toBe("ws:/projects/parser");
+    expect(onOpenSession).toHaveBeenCalledWith("ws:/projects/parser", "s-c1");
+  });
+
+  it("探索パスは PathPickerInput のフォルダ参照・会話ログファイル参照で選び、再検出に渡す", async () => {
+    const invoke = vi.fn(async () => ({ canceled: false, path: "/exports/state.vscdb" }));
+    window.__TAURI_INTERNALS__ = { invoke } as unknown as TauriInternals;
+    const { callsOf } = await mountPanel(
+      { "import.discover": () => ({ candidates }) },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    expect(screen.getByRole("button", { name: "探索パスを参照" }).textContent).toBe("フォルダを参照…");
+    fireEvent.click(screen.getByRole("button", { name: "ファイルを参照…" }));
+    await settle();
+    expect(invoke).toHaveBeenCalledWith("desktop_pick_file", {
+      title: "ファイルを選択",
+      defaultPath: "/w",
+      filters: [{ name: "会話ログ", extensions: ["sqlite", "sqlite3", "db", "vscdb", "jsonl", "json", "md"] }],
+    });
+    expect((screen.getByLabelText("探索パス") as HTMLInputElement).value).toBe("/exports/state.vscdb");
+    fireEvent.click(screen.getByRole("button", { name: "再検出" }));
+    await settle();
+    expect(callsOf("import.discover")[1]).toEqual({ custom_path: "/exports/state.vscdb" });
   });
 
   it("候補を高速に切り替えると、遅れて届いた古いプレビュー応答を破棄して最新の選択だけを表示する", async () => {
@@ -150,20 +377,20 @@ describe("SessionImportModal", () => {
         "import.discover": () => ({ candidates }),
         "import.preview": (params) => {
           const d = deferred<ImportPreviewResult>();
-          pending.set((params as { source_path: string }).source_path, d);
+          pending.set((params as { source_session_key: string }).source_session_key, d);
           return d.promise;
         },
       },
       <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /Fix login bug/ }));
-    fireEvent.click(screen.getByRole("button", { name: /thread\.json/ }));
+    fireEvent.click(candidateButton(/Fix login bug/)!);
+    fireEvent.click(candidateButton(/Refactor parser/)!);
     await act(async () => {
-      pending.get(candidates[1].source_path)!.resolve({ ...preview, source_kind: "t3_code", title: "Thread B", turn_count: 5 });
+      pending.get("c1")!.resolve({ ...preview, source_kind: "cursor", title: "Thread B", turn_count: 5 });
     });
     await screen.findByText("5 ターン・4 メッセージ");
     await act(async () => {
-      pending.get(candidates[0].source_path)!.reject(new Error("stale failure"));
+      pending.get("k1")!.reject(new Error("stale failure"));
     });
     await settle();
     expect(screen.getByText("Thread B")).toBeTruthy();
@@ -171,22 +398,118 @@ describe("SessionImportModal", () => {
     expect(screen.queryByText(/stale failure/)).toBeNull();
   });
 
-  it("フォーク応答がモーダルを閉じた後に届いてもセッションを開かない", async () => {
-    const fork = deferred<SessionSummary>();
+  it("引継ぎ応答がモーダルを閉じた後に届いてもセッションを開かない", async () => {
+    const execute = deferred<ImportExecuteResult>();
     const onOpenSession = vi.fn();
     const { view } = await mountPanel(
+      { "import.discover": () => ({ candidates }), "import.execute": () => execute.promise },
+      <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "「Fix login bug」をこのまま引き継ぐ" }));
+    view.unmount();
+    await act(async () =>
+      execute.resolve(executeResult({ source_kind: "claude_code", source_path: "/logs/a.jsonl", source_session_key: "k1" })),
+    );
+    await settle();
+    expect(onOpenSession).not.toHaveBeenCalled();
+  });
+
+  it("引継ぎ中にモーダルを閉じた後で別 WS への完了応答が届いても activeWorkspaceId を変えない", async () => {
+    const execute = deferred<ImportExecuteResult>();
+    const { store, view } = await mountPanel(
+      { "import.discover": () => ({ candidates }), "import.execute": () => execute.promise },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    expect(store.getState().activeWorkspaceId).toBe("w1");
+    fireEvent.click(screen.getByRole("button", { name: "「Refactor parser」をこのまま引き継ぐ" }));
+    view.unmount();
+    await act(async () =>
+      execute.resolve(executeResult({ source_kind: "cursor", source_path: "/db/state.vscdb", source_session_key: "c1" })),
+    );
+    await settle();
+    expect(store.getState().activeWorkspaceId).toBe("w1");
+    expect(store.getState().workspaceOrder).toEqual(["w1", "ws:/projects/parser"]);
+  });
+
+  it("一括引継ぎが全件失敗した場合は残りを引き継ぎ済みと示さず、全件失敗の文言を出す", async () => {
+    const onOpenSession = vi.fn();
+    await mountPanel(
       {
-        "driver.list": () => ({ drivers: [driver("mock", "Mock")] }),
-        "session.list": () => ({ sessions: [imported] }),
-        "import.discover": () => ({ candidates: [] }),
-        "session.fork": () => fork.promise,
+        "import.discover": () => ({ candidates }),
+        "import.execute": () => {
+          throw new DaemonRpcError({ code: "import_parse_failed", message: "broken log" });
+        },
       },
       <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "フォークを開始" }));
-    view.unmount();
-    await act(async () => fork.resolve({ ...imported, session_id: "s-fork" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "「Fix login bug」を選択" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "「Refactor parser」を選択" }));
+    fireEvent.click(screen.getByRole("button", { name: "選択した 2 件を引き継ぐ" }));
     await settle();
+    expect(screen.getByText("2 件の会話をいずれも引き継げませんでした。")).toBeTruthy();
+    expect(screen.queryByText(/残りの会話は引き継ぎ済みです/)).toBeNull();
     expect(onOpenSession).not.toHaveBeenCalled();
+  });
+
+  it("既存 WS に自動割当された候補も InvalidParams で失敗するとフォルダ指定が必要バッジへ切り替える", async () => {
+    await mountPanel(
+      {
+        "import.discover": () => ({ candidates }),
+        "import.preview": () => preview,
+        "import.execute": () => {
+          throw new DaemonRpcError({ code: "invalid_params", message: "workspace missing" });
+        },
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "「Fix login bug」をこのまま引き継ぐ" }));
+    await settle();
+    const row = rowOf(/Fix login bug/);
+    expect(within(row).getByText("フォルダ指定が必要")).toBeTruthy();
+    expect(within(row).queryByText("既存WSに自動割当: repo")).toBeNull();
+  });
+
+  it("アクティブ WS とは別 WS に属する引き継ぎ済み候補の「開く」は該当 WS のセッションを開く", async () => {
+    const other: WorkspaceRecord = { ...repo, workspace_id: "w2", name: "other", root_path: "/other" };
+    const old: SessionSummary = {
+      session_id: "s-old",
+      workspace_id: "w2",
+      driver_id: "claude-cli",
+      title: "Old thread",
+      status: "idle",
+      target: { kind: "local", working_dir: "/other" },
+      created_at_ms: 1,
+      updated_at_ms: 1,
+    };
+    const onOpenSession = vi.fn();
+    const { store } = await mountPanel(
+      {
+        "workspace.list": () => ({ workspaces: [repo, other] }),
+        "session.list": () => ({ sessions: [old] }),
+        "import.discover": () => ({ candidates: [candidate({ title: "Old thread", already_imported: true, existing_session_id: "s-old" })] }),
+      },
+      <SessionImportModal onClose={() => {}} onOpenSession={onOpenSession} />,
+    );
+    expect(store.getState().activeWorkspaceId).toBe("w1");
+    fireEvent.click(within(rowOf(/Old thread/)).getByRole("button", { name: "「Old thread」を開く" }));
+    expect(onOpenSession).toHaveBeenCalledWith("w2", "s-old");
+  });
+
+  it("モーダル内で開いたフォルダブラウザの Escape は下層の SessionImportModal を閉じない", async () => {
+    const onClose = vi.fn();
+    await mountPanel(
+      {
+        "import.discover": () => ({ candidates }),
+        "fs.browse_local": () => ({ current_path: "/w", parent_path: "/", entries: [], truncated: false, quick_roots: [] }),
+      },
+      <SessionImportModal onClose={onClose} onOpenSession={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "探索パスを参照" }));
+    await screen.findByRole("dialog", { name: "フォルダを選択" });
+    await settle();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "フォルダを選択" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "他のツールの会話を引き継ぐ" })).toBeTruthy();
   });
 });

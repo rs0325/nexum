@@ -56,7 +56,7 @@ function FormError({ error }: { error: string | null }) {
   ) : null;
 }
 
-function WorkspaceSection() {
+function WorkspaceSection({ onImport }: { onImport: () => void }) {
   const { t } = useTranslation();
   const { store } = useCore();
   const workspaces = useCoreState((s) => s.workspaces);
@@ -88,7 +88,20 @@ function WorkspaceSection() {
   return (
     <Section
       title={t("workspaces.title")}
-      action={<AddToggle label={t("workspaces.add")} open={open} onToggle={() => setOpen(!open)} />}
+      action={
+        <span className="side-section-actions">
+          <button
+            type="button"
+            className="icon-button ghost"
+            aria-label={t("sessionImport.open")}
+            title={t("sessionImport.open")}
+            onClick={onImport}
+          >
+            <Icon name="import" />
+          </button>
+          <AddToggle label={t("workspaces.add")} open={open} onToggle={() => setOpen(!open)} />
+        </span>
+      }
     >
       {open && (
         <form className="side-form" onSubmit={submit}>
@@ -561,7 +574,7 @@ export function Sidebar({ onOpen, onImport }: { onOpen: OpenPanel; onImport: () 
   const activeId = useCoreState((s) => s.activeWorkspaceId);
   return (
     <aside className="sidebar">
-      <WorkspaceSection />
+      <WorkspaceSection onImport={onImport} />
       {activeId && (
         <>
           <WorktreeSection key={`worktrees:${activeId}`} workspaceId={activeId} onOpen={onOpen} />

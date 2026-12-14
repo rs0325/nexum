@@ -176,12 +176,15 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
 
   const tone = sessionTone(session, timeline);
   const running = session.status === "running";
+  // 引継ぎ時に実行ドライバーが無く、閲覧専用アーカイブとして取り込まれたセッション。
+  const readOnly = session.driver_id.startsWith("import:");
+  const composerDisabled = readOnly || session.status === "stopped";
   const usage = timeline ? totalUsage(timeline) : null;
 
   const submit = async (event?: FormEvent) => {
     event?.preventDefault();
     const text = prompt.trim();
-    if (!text || action.pending) return;
+    if (!text || action.pending || composerDisabled) return;
     stickToBottom.current = true;
     if (await action.run(() => store.sendTurn(sessionId, text))) setPrompt("");
   };
@@ -270,6 +273,11 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
       )}
 
       <form className="composer" onSubmit={submit}>
+        {readOnly && (
+          <p className="inline-notice" role="note">
+            {t("agent.readOnlyImport")}
+          </p>
+        )}
         {action.error && (
           <p className="form-error mono" role="alert">
             {action.error}
@@ -280,7 +288,7 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
           rows={3}
           aria-label={t("agent.promptLabel")}
           placeholder={t("agent.promptPlaceholder")}
-          disabled={session.status === "stopped"}
+          disabled={composerDisabled}
           onChange={(e) => setPrompt(e.target.value)}
           onKeyDown={onKeyDown}
         />
@@ -294,7 +302,7 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
           <button
             type="submit"
             className="button primary"
-            disabled={!prompt.trim() || action.pending || session.status === "stopped"}
+            disabled={!prompt.trim() || action.pending || composerDisabled}
           >
             <Icon name="send" />
             {t("agent.send")}

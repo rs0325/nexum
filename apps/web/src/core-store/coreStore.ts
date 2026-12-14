@@ -21,6 +21,7 @@ import type {
   HarnessSummary,
   ImportDiscoverParams,
   ImportExecuteParams,
+  ImportExecuteResult,
   ImportPreviewParams,
   LeaseAcquireParams,
   LeaseAcquireResult,
@@ -1287,10 +1288,19 @@ export class CoreStore implements SyncHandler {
     return this.rpc("import.preview", params);
   }
 
-  async importSession(params: ImportExecuteParams): Promise<SessionSummary> {
-    const { session } = await this.rpc("import.execute", params);
-    this.set(upsertSession(this.state, session));
-    return session;
+  /**
+   * 自動作成・割当されたワークスペースとセッションを同じ更新で反映し、そのワークスペースをアクティブにする。
+   * 後続の `workspace_updated` / `session_imported` イベントとは同じ値の upsert になるため冪等。
+   */
+  async importSession(params: ImportExecuteParams): Promise<ImportExecuteResult> {
+    const result = await this.rpc("import.execute", params);
+    // アクティブ WS の切替はセッションを開く呼出し元が行う。0 件からの初回だけ upsertWorkspace が補う。
+    const wasZeroWorkspaces = this.state.activeWorkspaceId === null;
+    this.set(upsertSession(upsertWorkspace(this.state, result.workspace), result.session));
+    if (wasZeroWorkspaces || (result.workspace_created && result.workspace.is_git_repo)) {
+      void this.refreshWorktrees(result.workspace.workspace_id).catch(() => {});
+    }
+    return result;
   }
 
   async forkSession(params: SessionForkParams): Promise<SessionSummary> {
