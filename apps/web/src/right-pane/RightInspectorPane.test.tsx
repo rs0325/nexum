@@ -1,0 +1,688 @@
+import type {
+  GithubSummaryResult,
+  SessionSummary,
+  UsageMetricsBucket,
+  UsageSummaryResult,
+  WorkflowRunDetail,
+  WorkspaceRecord,
+} from "@nexum/rpc-types";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RpcCaller } from "../daemon-client/rpc-methods";
+import "../i18n";
+import { GithubInspectorTab, safeExternalUrl } from "./GithubInspectorTab";
+import RightInspectorPane from "./RightInspectorPane";
+import {
+  getRightPanePrefs,
+  LEFT_PANE_OPEN_KEY,
+  RIGHT_PANE_OPEN_KEY,
+  RIGHT_PANE_PREFS_KEY,
+  resetRightPanePrefsForTests,
+  setLeftPaneOpen,
+  setRightPaneOpen,
+  setRightPaneTab,
+  setSectionCollapsed,
+  toggleRightPane,
+} from "./rightPanePrefs";
+import { formatElapsed, SubagentsTasksSection } from "./SubagentsTasksSection";
+import type { RightInspectorPaneProps, RightPaneActions } from "./types";
+import { gaugeLevel, periodStarts, UsageQuotaTab } from "./UsageQuotaTab";
+
+const NOW = Date.UTC(2026, 11, 15, 3, 0, 0);
+
+const workspace: WorkspaceRecord = {
+  workspace_id: "ws1",
+  name: "repo",
+  root_path: "/repo",
+  is_git_repo: true,
+  sort_order: 0,
+  is_collapsed: false,
+  created_at_ms: 0,
+  updated_at_ms: 0,
+};
+
+function session(overrides: Partial<SessionSummary>): SessionSummary {
+  return {
+    session_id: "s",
+    workspace_id: "ws1",
+    driver_id: "claude-code",
+    title: "セッション",
+    status: "idle",
+    target: { kind: "local" },
+    sort_order: 0,
+    project_sort_order: 0,
+    created_at_ms: NOW - 60_000,
+    updated_at_ms: NOW - 60_000,
+    ...overrides,
+  } as SessionSummary;
+}
+
+function run(overrides: Partial<WorkflowRunDetail>): WorkflowRunDetail {
+  return {
+    workflow_run_id: "run",
+    workspace_id: "ws1",
+    harness_name: "h",
+    workflow_id: "wf",
+    display_name: "ワークフロー",
+    goal_prompt: "",
+    status: "running",
+    stages: [],
+    created_at_ms: NOW - 10_000,
+    updated_at_ms: NOW - 10_000,
+    ...overrides,
+  };
+}
+
+function bucket(overrides: Partial<UsageMetricsBucket> = {}): UsageMetricsBucket {
+  return {
+    turn_count: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cached_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    estimated_cost_usd: 0,
+    unpriced_tokens: 0,
+    ...overrides,
+  };
+}
+
+function githubReady(overrides: Partial<GithubSummaryResult> = {}): GithubSummaryResult {
+  return {
+    status: "ready",
+    repo_slug: "owner/repo",
+    issues: [
+      {
+        number: 12,
+        title: "右ペインを追加",
+        state: "OPEN",
+        url: "https://github.com/owner/repo/issues/12",
+        labels: [{ name: "type: feature", color: "a2eeef" }],
+        milestone_title: "v1.5",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      {
+        number: 13,
+        title: "危険なリンク",
+        state: "OPEN",
+        url: "javascript:alert(1)",
+        labels: [],
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+    ],
+    milestones: [{ number: 1, title: "v1.5", state: "open", open_issues: 1, closed_issues: 3 }],
+    available_labels: ["type: feature", "type: bug"],
+    cached: false,
+    fetched_at_ms: NOW,
+    ...overrides,
+  };
+}
+
+function usageResult(): UsageSummaryResult {
+  return {
+    captured_at_ms: NOW,
+    global: {
+      today: bucket({ input_tokens: 100 }),
+      this_month: bucket({ input_tokens: 2000 }),
+      all_time: bucket({ input_tokens: 30000, estimated_cost_usd: 1.5 }),
+    },
+    workspace: {
+      today: bucket({ input_tokens: 10, output_tokens: 5 }),
+      this_month: bucket({ input_tokens: 200 }),
+      all_time: bucket({ input_tokens: 3000, unpriced_tokens: 42 }),
+    },
+    active_session: {
+      session_id: "s-active",
+      workspace_id: "ws1",
+      title: "アクティブ",
+      driver_id: "nexum-harness",
+      auth_layer: "api_key_or_iam",
+      model_label: "claude-sonnet",
+      metrics: bucket({ input_tokens: 777, turn_count: 9 }),
+      compaction_count: 0,
+      budget_gauge: {
+        harness_name: "default",
+        limits_configured: true,
+        turns: { used: 9, limit: 10, remaining: 1, ratio: 0.9 },
+        cost_usd: { used: 2.5, limit: 2, remaining: -0.5, ratio: 1.25 },
+        input_tokens: { used: 777, limit: 10000, remaining: 9223, ratio: 0.0777 },
+      },
+    },
+    top_sessions: [
+      {
+        session_id: "s-active",
+        workspace_id: "ws1",
+        title: "アクティブ",
+        driver_id: "nexum-harness",
+        auth_layer: "api_key_or_iam",
+        model_label: "gpt-5",
+        metrics: bucket({ input_tokens: 777, estimated_cost_usd: 0.12 }),
+        compaction_count: 0,
+      },
+    ],
+    quota_notes: [
+      {
+        driver_or_provider_id: "claude-code",
+        display_name: "Claude Code",
+        auth_layer: "plan_cli",
+        configured: true,
+        pricing_available: false,
+        quota_note_kind: "plan_cli_managed",
+      },
+    ],
+  };
+}
+
+function makeActions(): { [K in keyof RightPaneActions]: ReturnType<typeof vi.fn> } & RightPaneActions {
+  return {
+    openPanel: vi.fn(),
+    requestNewSession: vi.fn(),
+    createWorktree: vi.fn(async () => undefined),
+    removeWorktree: vi.fn(async () => undefined),
+    createTerminal: vi.fn(async () => ({
+      pty_id: "pty-new",
+      workspace_id: "ws1",
+      cwd: "/repo",
+      shell: "/bin/bash",
+      cols: 80,
+      rows: 24,
+      alive: true,
+      created_at_ms: NOW,
+    })),
+    killTerminal: vi.fn(async () => undefined),
+    deleteTerminal: vi.fn(async () => undefined),
+    stopSession: vi.fn(async () => undefined),
+    cancelWorkflow: vi.fn(async () => undefined),
+  } as never;
+}
+
+function renderPane(overrides: Partial<RightInspectorPaneProps> = {}) {
+  const actions = makeActions();
+  const rpc = vi.fn(async (method: string) => {
+    if (method === "github.summary") return githubReady();
+    if (method === "usage.summary") return usageResult();
+    throw new Error(`unexpected ${method}`);
+  });
+  const props: RightInspectorPaneProps = {
+    workspace,
+    activeSessionId: "s-active",
+    worktrees: [
+      { path: "/repo", branch: "develop", is_main: true, is_bare: false, is_detached: false },
+      { path: "/wt/feature-1", branch: "feature/issue-1", is_main: false, is_bare: false, is_detached: false },
+    ],
+    terminals: [
+      {
+        info: { pty_id: "pty-a", workspace_id: "ws1", cwd: "/repo", shell: "/bin/zsh", cols: 80, rows: 24, alive: true, created_at_ms: 1 },
+        exited: false,
+      },
+      {
+        info: { pty_id: "pty-b", workspace_id: "ws1", cwd: "/repo", shell: "/bin/bash", cols: 80, rows: 24, alive: false, created_at_ms: 2 },
+        exited: true,
+      },
+    ],
+    sessions: [
+      session({ session_id: "parent", title: "親" }),
+      session({
+        session_id: "child-run",
+        parent_session_id: "parent",
+        title: "子エージェント",
+        status: "running",
+        driver_id: "codex",
+        model_override: "gpt-5",
+        last_turn_started_at_ms: NOW - 29_000,
+      }),
+      session({ session_id: "child-old", parent_session_id: "parent", title: "古い子", status: "stopped" }),
+    ],
+    workflowRuns: [
+      run({
+        workflow_run_id: "run-1",
+        stages: [
+          {
+            stage_id: "build",
+            display_name: "ビルド",
+            stage_kind: "agent",
+            driver_id: "claude-code",
+            status: "running",
+            depends_on: [],
+            started_at_ms: NOW - 134_000,
+            updated_at_ms: NOW,
+          },
+        ],
+      }),
+      run({ workflow_run_id: "run-2", display_name: "完了済み WF", status: "completed", finished_at_ms: NOW - 1000 }),
+    ],
+    rpc: rpc as unknown as RpcCaller,
+    actions,
+    onClose: vi.fn(),
+    ...overrides,
+  };
+  const view = render(<RightInspectorPane {...props} />);
+  return { ...view, actions, rpc, props };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function issueOnly(title: string): GithubSummaryResult {
+  return githubReady({
+    issues: [{ number: 1, title, state: "OPEN", url: "https://github.com/o/r/issues/1", labels: [], updated_at: "" }],
+  });
+}
+
+function usageWithSession(inputTokens: number): UsageSummaryResult {
+  const base = usageResult();
+  return { ...base, active_session: { ...base.active_session!, metrics: bucket({ input_tokens: inputTokens }) } };
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  resetRightPanePrefsForTests();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("rightPanePrefs", () => {
+  it("左右ペイン開閉・タブ・折りたたみ状態を localStorage へ永続化して再読込で復元する", () => {
+    expect(getRightPanePrefs()).toMatchObject({ leftOpen: true, rightOpen: false, tab: "workspace" });
+    const before = getRightPanePrefs();
+    expect(getRightPanePrefs()).toBe(before);
+
+    setLeftPaneOpen(false);
+    toggleRightPane();
+    setRightPaneTab("usage");
+    setSectionCollapsed("terminals", true);
+
+    expect(localStorage.getItem(LEFT_PANE_OPEN_KEY)).toBe("false");
+    expect(localStorage.getItem(RIGHT_PANE_OPEN_KEY)).toBe("true");
+    expect(JSON.parse(localStorage.getItem(RIGHT_PANE_PREFS_KEY) ?? "{}")).toEqual({
+      tab: "usage",
+      collapsed: { terminals: true },
+    });
+
+    resetRightPanePrefsForTests();
+    expect(getRightPanePrefs()).toEqual({
+      leftOpen: false,
+      rightOpen: true,
+      tab: "usage",
+      collapsed: { terminals: true },
+    });
+  });
+
+  it("localStorage の読み書き例外と破損 JSON でも既定値で動作する", () => {
+    localStorage.setItem(RIGHT_PANE_PREFS_KEY, "{broken");
+    resetRightPanePrefsForTests();
+    expect(getRightPanePrefs().tab).toBe("workspace");
+
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota");
+    });
+    resetRightPanePrefsForTests();
+    expect(getRightPanePrefs()).toMatchObject({ leftOpen: true, rightOpen: false });
+    expect(() => setRightPaneOpen(true)).not.toThrow();
+    expect(getRightPanePrefs().rightOpen).toBe(true);
+  });
+
+  it("window.localStorage の getter 自体が例外を投げても既定値で動作する", () => {
+    vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new Error("SecurityError");
+    });
+    expect(() => resetRightPanePrefsForTests()).not.toThrow();
+    expect(getRightPanePrefs()).toMatchObject({ leftOpen: true, rightOpen: false, tab: "workspace" });
+    expect(() => setRightPaneTab("github")).not.toThrow();
+    expect(getRightPanePrefs().tab).toBe("github");
+  });
+});
+
+describe("RightInspectorPane / ワークスペースタブ", () => {
+  it("遅延チャンク署名を持ち、閉じるボタンで onClose を呼ぶ", () => {
+    const { container, props } = renderPane();
+    expect(container.querySelector("[data-right-inspector-root]")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "右ペインの表示を切り替え" }));
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("ワークツリーを折りたたみ、右クリックメニューから差分・新規ターミナル・削除を実行する", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { actions } = renderPane();
+    const toggle = screen.getByRole("button", { name: /^Worktree\s*2$/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("main")).toBeTruthy();
+
+    fireEvent.contextMenu(screen.getByText("develop"));
+    expect((screen.getByRole("menuitem", { name: "repo を削除" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("menuitem", { name: "差分を開く" }));
+    expect(actions.openPanel).toHaveBeenCalledWith("ws1", { kind: "diff", workspaceId: "ws1", worktreePath: "/repo" });
+
+    fireEvent.contextMenu(screen.getByText("feature/issue-1"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "このワークツリーで新規ターミナル" }));
+    await waitFor(() =>
+      expect(actions.openPanel).toHaveBeenCalledWith("ws1", { kind: "pty", ptyId: "pty-new" }),
+    );
+    expect(actions.createTerminal).toHaveBeenCalledWith({ workspace_id: "ws1", cwd: "/wt/feature-1", cols: 80, rows: 24 });
+
+    fireEvent.click(screen.getByRole("button", { name: "feature/issue-1 の操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "feature-1 を削除" }));
+    await waitFor(() => expect(actions.removeWorktree).toHaveBeenCalledWith("ws1", "/wt/feature-1"));
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("feature/issue-1")).toBeNull();
+    expect(getRightPanePrefs().collapsed.worktrees).toBe(true);
+  });
+
+  it("ターミナルの右クリックで停止・生存中の強制削除・終了済みの即時削除を行う", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { actions } = renderPane();
+
+    fireEvent.contextMenu(screen.getByText("zsh"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "zsh を終了" }));
+    await waitFor(() => expect(actions.killTerminal).toHaveBeenCalledWith("pty-a"));
+
+    fireEvent.contextMenu(screen.getByText("zsh"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "zsh を削除" }));
+    await waitFor(() => expect(actions.deleteTerminal).toHaveBeenCalledWith("pty-a", true));
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    fireEvent.contextMenu(screen.getByText("bash"));
+    expect((screen.getByRole("menuitem", { name: "bash を終了" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("menuitem", { name: "bash を削除" }));
+    await waitFor(() => expect(actions.deleteTerminal).toHaveBeenCalledWith("pty-b", false));
+    expect(confirm).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByText("bash"));
+    expect(actions.openPanel).toHaveBeenCalledWith("ws1", { kind: "pty", ptyId: "pty-b" });
+  });
+
+  it("稼働中サブエージェントとステージを ModelIcon・1 秒刻みの稼働時間付きで表示し、停止できる", async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date", "setInterval", "clearInterval"] });
+    const { actions, container } = renderPane();
+
+    const child = container.querySelector('[data-agent-row="session:child-run"]') as HTMLElement;
+    expect(within(child).getByText("29秒")).toBeTruthy();
+    expect(child.querySelector('[data-model-brand="openai"]')).not.toBeNull();
+    const stage = container.querySelector('[data-agent-row="stage:run-1:build"]') as HTMLElement;
+    expect(within(stage).getByText("02:14")).toBeTruthy();
+    expect(stage.querySelector('[data-model-brand="anthropic"]')).not.toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(within(child).getByText("30秒")).toBeTruthy();
+    expect(within(stage).getByText("02:15")).toBeTruthy();
+
+    fireEvent.click(within(child).getByText("子エージェント"));
+    expect(actions.openPanel).toHaveBeenCalledWith("ws1", { kind: "session", sessionId: "child-run" });
+
+    fireEvent.click(within(child).getByRole("button", { name: "子エージェント の操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "実行停止" }));
+    expect(actions.stopSession).toHaveBeenCalledWith("child-run");
+    await act(async () => {});
+
+    fireEvent.contextMenu(stage);
+    fireEvent.click(screen.getByRole("menuitem", { name: "実行停止" }));
+    expect(actions.cancelWorkflow).toHaveBeenCalledWith("run-1");
+
+    const past = screen.getByRole("button", { name: /以前のエージェント \/ 完了タスク \(2\)/ });
+    expect(past.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("古い子")).toBeNull();
+    fireEvent.click(past);
+    expect(screen.getByText("古い子")).toBeTruthy();
+    expect(screen.getByText("完了済み WF")).toBeTruthy();
+    expect(screen.queryByText("親")).toBeNull();
+  });
+
+  it("非稼働の子セッションに紐づく waiting_gate ステージを重複排除で消さない", () => {
+    const { container } = renderPane({
+      workflowRuns: [
+        run({
+          workflow_run_id: "run-g",
+          status: "waiting_gate",
+          stages: [
+            {
+              stage_id: "gate",
+              display_name: "承認",
+              stage_kind: "agent",
+              driver_id: "claude-code",
+              status: "waiting_gate",
+              depends_on: [],
+              session_id: "child-old",
+              started_at_ms: NOW - 5_000,
+              updated_at_ms: NOW,
+            },
+          ],
+        }),
+      ],
+    });
+    const stage = container.querySelector('[data-agent-row="stage:run-g:gate"]') as HTMLElement;
+    expect(stage).not.toBeNull();
+    expect(within(stage).getByText("承認待ち")).toBeTruthy();
+  });
+
+  it("稼働 0 件・折りたたみ中はタイマーを起動せず、アンマウント時に clearInterval する", () => {
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    const clearIntervalSpy = vi.spyOn(window, "clearInterval");
+    const props = { workspaceId: "ws1", workflowRuns: [], actions: makeActions() };
+    const idle = render(<SubagentsTasksSection {...props} sessions={[session({ parent_session_id: "p", status: "stopped" })]} />);
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+    idle.unmount();
+
+    const running = [session({ session_id: "c", parent_session_id: "p", status: "running" })];
+    setSectionCollapsed("subagents", true);
+    const collapsed = render(<SubagentsTasksSection {...props} sessions={running} />);
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+    collapsed.unmount();
+
+    setSectionCollapsed("subagents", false);
+    const live = render(<SubagentsTasksSection {...props} sessions={running} />);
+    expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+    const timer = setIntervalSpy.mock.results[0]!.value;
+    live.unmount();
+    expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+  });
+
+  it("formatElapsed は秒・分・時間で表記を切り替える", () => {
+    expect(formatElapsed(29_400)).toBe("29秒");
+    expect(formatElapsed(134_000)).toBe("02:14");
+    expect(formatElapsed(3_723_000)).toBe("1:02:03");
+    expect(formatElapsed(-5)).toBe("0秒");
+  });
+});
+
+describe("RightInspectorPane / GitHub タブ", () => {
+  it("マイルストーン進捗と Issue を表示し、状態・ラベルで絞り込み、https 以外のリンクを無効化する", async () => {
+    setRightPaneTab("github");
+    const { rpc, actions, container } = renderPane();
+
+    await screen.findByText("右ペインを追加");
+    expect(rpc).toHaveBeenCalledWith("github.summary", { workspace_id: "ws1", state_filter: "open", force_refresh: false });
+    const progress = screen.getByRole("progressbar", { name: "v1.5" });
+    expect(progress.getAttribute("aria-valuenow")).toBe("75");
+    expect(screen.getByText("3 / 4 · 75%")).toBeTruthy();
+
+    expect(screen.getByRole("link", { name: /右ペインを追加/ }).getAttribute("href")).toBe("https://github.com/owner/repo/issues/12");
+    expect(within(container.querySelector('[data-issue="13"]') as HTMLElement).queryByRole("link")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Closed" }));
+    await waitFor(() =>
+      expect(rpc).toHaveBeenLastCalledWith("github.summary", { workspace_id: "ws1", state_filter: "closed", force_refresh: false }),
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: "すべてのラベル" }), { target: { value: "type: bug" } });
+    await waitFor(() =>
+      expect(rpc).toHaveBeenLastCalledWith("github.summary", {
+        workspace_id: "ws1",
+        state_filter: "closed",
+        label: "type: bug",
+        force_refresh: false,
+      }),
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: "すべてのマイルストーン" }), { target: { value: "v1.5" } });
+    await waitFor(() =>
+      expect(rpc).toHaveBeenLastCalledWith("github.summary", expect.objectContaining({ milestone: "v1.5" })),
+    );
+
+    fireEvent.click(within(container.querySelector('[data-issue="12"]') as HTMLElement).getByRole("button"));
+    expect(actions.requestNewSession).toHaveBeenCalledWith({ workspaceId: "ws1", title: "#12 右ペインを追加" });
+
+    fireEvent.click(screen.getByRole("button", { name: "再読み込み" }));
+    await waitFor(() =>
+      expect(rpc).toHaveBeenLastCalledWith("github.summary", expect.objectContaining({ force_refresh: true })),
+    );
+  });
+
+  it("gh 未認証や RPC 失敗でもクラッシュせず案内カードと再読み込みを表示する", async () => {
+    setRightPaneTab("github");
+    const rpc = vi
+      .fn()
+      .mockResolvedValueOnce({ ...githubReady(), status: "gh_unauthenticated", issues: [], milestones: [] })
+      .mockRejectedValueOnce(new Error("daemon offline"))
+      .mockResolvedValue(githubReady());
+    renderPane({ rpc: rpc as unknown as RpcCaller });
+
+    const card = await screen.findByRole("status");
+    expect(card.getAttribute("data-status")).toBe("gh_unauthenticated");
+    expect(within(card).getByText("gh auth login で GitHub に認証してください。")).toBeTruthy();
+
+    fireEvent.click(within(card).getByRole("button", { name: "再読み込み" }));
+    expect(await screen.findByText("daemon offline")).toBeTruthy();
+    expect(screen.getByRole("status").getAttribute("data-status")).toBe("rpc_error");
+
+    fireEvent.click(screen.getByRole("button", { name: "再読み込み" }));
+    expect(await screen.findByText("右ペインを追加")).toBeTruthy();
+    expect(rpc).toHaveBeenLastCalledWith("github.summary", expect.objectContaining({ force_refresh: true }));
+  });
+
+  it("safeExternalUrl は認証情報・制御文字を含まない https のみを正規化して許可する", () => {
+    expect(safeExternalUrl("https://github.com/a/b")).toBe("https://github.com/a/b");
+    expect(safeExternalUrl("https://GitHub.com/a/../b")).toBe("https://github.com/b");
+    expect(safeExternalUrl("http://github.com/a/b")).toBeNull();
+    expect(safeExternalUrl("javascript:alert(1)")).toBeNull();
+    expect(safeExternalUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+    for (const control of ["\u0000", "\t", "\r\n", "\u001f", "\u007f"]) {
+      expect(safeExternalUrl(`https://github.com/a${control}b`)).toBeNull();
+      expect(safeExternalUrl(`java${control}script:alert(1)`)).toBeNull();
+    }
+    expect(safeExternalUrl(" https://github.com/a/b")).toBeNull();
+    expect(safeExternalUrl("https://github.com/a/b ")).toBeNull();
+    expect(safeExternalUrl("https://user:pass@github.com/a/b")).toBeNull();
+    expect(safeExternalUrl("https://user@github.com/a/b")).toBeNull();
+    expect(safeExternalUrl("not a url")).toBeNull();
+    expect(safeExternalUrl(undefined)).toBeNull();
+  });
+
+  it("逆順に返った古い RPC 応答で新しい表示を上書きしない", async () => {
+    const first = deferred<GithubSummaryResult>();
+    const second = deferred<GithubSummaryResult>();
+    const rpc = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const props = { rpc: rpc as unknown as RpcCaller, actions: makeActions() };
+    const view = render(<GithubInspectorTab workspace={workspace} {...props} />);
+    view.rerender(<GithubInspectorTab workspace={{ ...workspace, workspace_id: "ws2" }} {...props} />);
+    expect(rpc).toHaveBeenLastCalledWith("github.summary", expect.objectContaining({ workspace_id: "ws2" }));
+
+    await act(async () => second.resolve(issueOnly("新しい WS")));
+    await act(async () => first.resolve(issueOnly("古い WS")));
+    expect(screen.getByText("新しい WS")).toBeTruthy();
+    expect(screen.queryByText("古い WS")).toBeNull();
+  });
+
+  it("ワークスペース解除後に届いた応答を反映しない", async () => {
+    const pending = deferred<GithubSummaryResult>();
+    const refetch = deferred<GithubSummaryResult>();
+    const rpc = vi.fn().mockReturnValueOnce(pending.promise).mockReturnValueOnce(refetch.promise);
+    const props = { rpc: rpc as unknown as RpcCaller, actions: makeActions() };
+    const view = render(<GithubInspectorTab workspace={workspace} {...props} />);
+    view.rerender(<GithubInspectorTab workspace={null} {...props} />);
+    await act(async () => pending.resolve(issueOnly("解除前の応答")));
+    expect(screen.getByText("ワークスペースを選択してください。")).toBeTruthy();
+
+    view.rerender(<GithubInspectorTab workspace={workspace} {...props} />);
+    expect(screen.queryByText("解除前の応答")).toBeNull();
+    await act(async () => refetch.resolve(issueOnly("再取得")));
+    expect(screen.getByText("再取得")).toBeTruthy();
+  });
+});
+
+describe("RightInspectorPane / 使用量タブ", () => {
+  it("スコープ・期間を切り替えてトークンとコストを表示し、予算ゲージと ModelIcon を描画する", async () => {
+    setRightPaneTab("usage");
+    const { rpc, container } = renderPane();
+
+    await waitFor(() => expect(container.querySelector('[data-scope="session"]')).not.toBeNull());
+    const call = rpc.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    expect(call[0]).toBe("usage.summary");
+    expect(call[1]).toMatchObject({ workspace_id: "ws1", session_id: "s-active" });
+    expect(typeof call[1].today_start_ms).toBe("number");
+    expect(screen.getAllByText("777").length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "現在の WS" }));
+    const metrics = () => container.querySelector(".nx-ri-metrics") as HTMLElement;
+    expect(within(metrics()).getByText("10")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "累計" }));
+    expect(within(metrics()).getByText("3,000")).toBeTruthy();
+    expect(within(metrics()).getByText("単価未設定トークン")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "全体" }));
+    expect(within(metrics()).getByText("30,000")).toBeTruthy();
+    expect(within(metrics()).getByText("$1.50")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "今月" }));
+    expect(within(metrics()).getByText("2,000")).toBeTruthy();
+
+    const gauges = container.querySelectorAll(".nx-ri-gauge");
+    expect(Array.from(gauges).map((g) => g.getAttribute("data-level"))).toEqual(["warn", "ok", "over"]);
+    expect(screen.getByRole("progressbar", { name: "推定コスト" }).getAttribute("aria-valuenow")).toBe("125");
+    expect(screen.getByText("残り $0.00")).toBeTruthy();
+
+    const row = container.querySelector('[data-usage-session="s-active"]') as HTMLElement;
+    expect(row.querySelector('[data-model-brand="openai"]')).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /課金・利用枠メモ/ }));
+    expect(screen.getByText(/残り利用枠は公開されていない/)).toBeTruthy();
+    expect(screen.getByText(/単価未設定のため USD 換算していません/)).toBeTruthy();
+  });
+
+  it("セッション未選択時はセッションスコープを無効化してワークスペース集計を表示する", async () => {
+    setRightPaneTab("usage");
+    const { container } = renderPane({ activeSessionId: null });
+    await waitFor(() => expect(container.querySelector('[data-scope="workspace"]')).not.toBeNull());
+    expect((screen.getByRole("button", { name: "現在のセッション" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("セッション切替時に古い集計を消し、逆順に返った古い応答を反映しない", async () => {
+    const first = deferred<UsageSummaryResult>();
+    const second = deferred<UsageSummaryResult>();
+    const rpc = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const view = render(<UsageQuotaTab workspace={workspace} activeSessionId="s1" rpc={rpc as unknown as RpcCaller} />);
+    await act(async () => first.resolve(usageWithSession(111)));
+    expect(screen.getAllByText("111").length).toBeGreaterThan(0);
+
+    const third = deferred<UsageSummaryResult>();
+    rpc.mockReset().mockReturnValueOnce(third.promise).mockReturnValueOnce(second.promise);
+    view.rerender(<UsageQuotaTab workspace={workspace} activeSessionId="s2" rpc={rpc as unknown as RpcCaller} />);
+    expect(screen.queryByText("111")).toBeNull();
+    view.rerender(<UsageQuotaTab workspace={workspace} activeSessionId="s3" rpc={rpc as unknown as RpcCaller} />);
+    expect(rpc).toHaveBeenLastCalledWith("usage.summary", expect.objectContaining({ session_id: "s3" }));
+
+    await act(async () => second.resolve(usageWithSession(333)));
+    await act(async () => third.resolve(usageWithSession(222)));
+    expect(screen.getAllByText("333").length).toBeGreaterThan(0);
+    expect(screen.queryByText("222")).toBeNull();
+  });
+
+  it("gaugeLevel と periodStarts の境界", () => {
+    expect(gaugeLevel(0.79)).toBe("ok");
+    expect(gaugeLevel(0.8)).toBe("warn");
+    expect(gaugeLevel(1)).toBe("over");
+    const starts = periodStarts(new Date(2026, 11, 15, 13, 45));
+    expect(starts.today_start_ms).toBe(new Date(2026, 11, 15).getTime());
+    expect(starts.month_start_ms).toBe(new Date(2026, 11, 1).getTime());
+  });
+});

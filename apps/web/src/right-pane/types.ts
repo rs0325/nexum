@@ -1,0 +1,57 @@
+import type {
+  PtyCreateParams,
+  PtyInfo,
+  SessionSummary,
+  WorkflowRunDetail,
+  WorkspaceRecord,
+  WorktreeCreateParams,
+  WorktreeInfo,
+} from "@nexum/rpc-types";
+import type { RpcCaller } from "../daemon-client/rpc-methods";
+import type { DockPanelRef } from "../views/dockTypes";
+
+/** 右ペインに表示するターミナル。`exited` は `pty_exited` 受信後またはプロセス非生存時に `true`。 */
+export interface RightPaneTerminal {
+  info: PtyInfo;
+  exited: boolean;
+}
+
+/** 右ペインから新規セッション作成 UI を開く要求。`worktreePath` と `title` は作成フォームの初期値。 */
+export interface NewSessionRequest {
+  workspaceId: string;
+  worktreePath?: string;
+  title?: string;
+}
+
+/**
+ * 右ペインからの操作。状態の正本（CoreStore）を親が保持するため、変更系はすべて親経由で実行する。
+ * Promise の reject はそれぞれのセクションにエラーとして表示する。
+ */
+export interface RightPaneActions {
+  openPanel: (workspaceId: string, ref: DockPanelRef) => void;
+  requestNewSession: (request: NewSessionRequest) => void;
+  createWorktree: (params: WorktreeCreateParams) => Promise<unknown>;
+  removeWorktree: (workspaceId: string, worktreePath: string) => Promise<unknown>;
+  createTerminal: (params: PtyCreateParams) => Promise<PtyInfo>;
+  killTerminal: (ptyId: string) => Promise<unknown>;
+  /** `forceKill` は生存中のターミナルを停止してから削除する場合に `true`。 */
+  deleteTerminal: (ptyId: string, forceKill: boolean) => Promise<unknown>;
+  stopSession: (sessionId: string) => Promise<unknown>;
+  cancelWorkflow: (workflowRunId: string) => Promise<unknown>;
+}
+
+/**
+ * `RightInspectorPane` の入力。一覧系は選択中ワークスペースに絞り込み済みの値を渡す。
+ * `rpc` は読み取り専用の `github.summary` / `usage.summary` 取得にだけ使う。
+ */
+export interface RightInspectorPaneProps {
+  workspace: WorkspaceRecord | null;
+  activeSessionId?: string | null;
+  worktrees: WorktreeInfo[];
+  terminals: RightPaneTerminal[];
+  sessions: SessionSummary[];
+  workflowRuns: WorkflowRunDetail[];
+  rpc: RpcCaller;
+  actions: RightPaneActions;
+  onClose: () => void;
+}
