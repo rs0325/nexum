@@ -82,6 +82,8 @@ describe("RemoteSettingsModal", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "QR を生成" }));
     const qr = (await screen.findByAltText("ペアリング用 QR コード")) as HTMLImageElement;
+    // act 外の応答で描画された QR の useEffect（setInterval 登録）を、時刻を進める前に確実に実行させる。
+    await act(async () => {});
     expect(callsOf("remote_access.pairing.start")).toEqual([{ rp_origin: "https://host.example.ts.net" }]);
     expect(qr.src.startsWith("data:image/svg+xml;charset=utf-8,")).toBe(true);
     expect(document.querySelector("script")).toBeNull();

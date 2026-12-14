@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **日本語**
 
-`v1.2` | **MIT License** | Windows / macOS / Linux
+`v1.3` | **MIT License** | Windows / macOS / Linux
 
 軽量・高速起動を重視したマルチ AI エージェント統合管理アプリケーションです。
 常駐デーモン **`nexumd`**（Rust 単一バイナリ）、**Tauri v2** 薄型デスクトップシェル、およびデスクトップ / モバイル PWA 共通の **単一 React UI** で構成されます。
@@ -43,13 +43,13 @@ flowchart LR
 | :--- | :--- |
 | `crates/nexum-contracts` | 共有 RPC / イベント / Lease / Harness / PWA 契約型（TS 型自動生成の単一正本） |
 | `crates/nexum-core` | セッション管理、Attention Inbox、設定・ブランドローダ、`AgentDriver` / `SessionImporter` トレイト |
-| `crates/nexum-storage` | `sqlx` 永続化層（SQLite WAL + FTS5 既定 / PostgreSQL 共有台帳モード）、マイグレーション `0001`〜`0005`・PG `0001` |
+| `crates/nexum-storage` | `sqlx` 永続化層（SQLite WAL + FTS5 既定 / PostgreSQL 共有台帳モード）、マイグレーション `0001`〜`0008`・PG `0001` |
 | `crates/nexum-drivers` | 外部エージェント接続（ACP 4 種 + Claude Code CLI + Mock）、`portable-pty` 端末管理、Git worktree 管理 |
 | `crates/nexum-harness` | 7 軸カスタマイズ対応の内蔵ハーネス（`genai` SSE、`rmcp` MCP、6 フック、ステージ DAG 実行） |
 | `crates/nexum-lease` | `host + os_user + scope` 排他 Lease エンジン、`lease_epoch` フェンシング、待機キュー、秘密マスク監査ログ |
 | `crates/nexum-remote` | `russh` / `russh-sftp` 通信、ポートフォワード、`ProxyJump` / `ProxyCommand` / GCP IAP / AWS SSM 接続 |
 | `crates/nexum-db-inspector` | 対象ワークスペース DB 接続（SQLite / PostgreSQL / MySQL）、`sqlparser` Fail-Closed 分類・承認ゲート付き内蔵 DB MCP |
-| `crates/nexum-importer` | 既存ツールの読み取り専用セッションインポート（Codex / Gemini CLI / OpenCode / Claude Code / T3 Code） |
+| `crates/nexum-importer` | 12 ツールのローカル会話検出・読み取り専用インポート（SQLite はロックフリーの読み取り専用スナップショット経由） |
 | `crates/nexum-extensions` | **フォーク境界 #3**: 追加 `AgentDriver` / `CloudConnector` / `SessionImporter` の登録点（`registry.rs`） |
 | `crates/nexumd` | 常駐デーモン（HTTP / JSON-RPC / WS / PWA 配信 / QR + Passkey 認証 / 自己完結 VAPID Web Push） |
 | `crates/nexum-desktop` | Tauri v2 薄型デスクトップシェル（2 段階トレイ常駐・単一インスタンス・デーモン自動起動） |
@@ -58,7 +58,7 @@ flowchart LR
 
 詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
 
-## 主要機能（v1.2）
+## 主要機能（v1.3）
 
 1. **外部エージェント統合 & PTY / Worktree 管理**
    - 統一 `AgentDriver` 契約で外部エージェント（`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`）を接続（[presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)）。
@@ -79,8 +79,10 @@ flowchart LR
    - **Tailscale HTTPS（`tailscale serve`）推奨**のレスポンシブ PWA（`/manifest.webmanifest`, `/sw.js`）。
    - 60 秒単回 QR ペアリング、純 Rust WebAuthn Passkey、`__Host-` HttpOnly Cookie セッション、端末即時失効（WS `4401` 切断）。
    - 自己完結 ECDSA P-256 **VAPID Web Push**（RFC 8291/8292、`410 Gone` 自動掃除）および補助 Webhook（Discord / Slack / ntfy）を搭載。
-7. **既存ツールの読み取り専用セッション移植**
-   - Codex / Gemini CLI / OpenCode / Claude Code / T3 Code の会話ログを非破壊で読み取り専用インポートし、閲覧・全文検索・別エージェントへのフォーク継続が可能。
+7. **他ツールからのゼロ摩擦ダイレクトセッション引継ぎ**
+   - T3 Code / Antigravity / Claude Code / Codex / Gemini CLI / OpenCode / Cursor / GitHub Copilot Chat / Cline / Roo Code / Continue / Aider の 12 ツールの会話を自動検出し、使用中の SQLite もロックや書き込みなしのスナップショットで非破壊に読み取り。
+   - 会話の作業フォルダからワークスペースを自動割当（未登録なら自動作成）し、1 クリックまたは複数選択の一括引継ぎ後、そのまま続きを送信可能。ワークスペース 0 件からでも開始可能。
+   - 会話ログのフォルダ / ファイルや割当先フォルダは、OS ネイティブのダイアログ（ブラウザ・リモート PWA では Web フォルダブラウザ）で参照可能。
 8. **ワンクリック署名付き自動アップデート**
    - デスクトップ UI から 1 クリックで更新確認・ダウンロード・Ed25519（Minisign）署名検証・稼働中 `nexumd` のグレースフル停止・適用・再起動までを完結。
    - 更新確認先と公開鍵はフォーク境界 #1（`branding/brand.toml`）に隔離し、`latest.json` と `.sig` を決定論的に配布。起動時の旧版 `nexumd` 自動入替にも対応。
@@ -149,7 +151,7 @@ cargo build --release -p nexumd -p nexum-desktop
 
 `nexum-desktop` を起動すると、同一ディレクトリ内の `nexumd` をバックグラウンドで自動起動し、2 段階トレイ常駐モードで動作します。ウィンドウ閉鎖後は Stage 1（非表示・即座復帰）となり、一定時間経過後またはトレイメニューから Stage 2（WebView 解放・`nexumd` のみ常駐）へ移行します。
 
-※ `v1.2` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
+※ `v1.3` のヘッドレス・CLI 制御は `nexumd` バイナリを直接使用します（`nexum` CLI 名は `branding/brand.toml` に定義）。
 
 ### ヘッドレス起動（`nexumd`）
 
@@ -233,7 +235,7 @@ node scripts/test-fork-smoke.mjs
 
 - 本リポジトリ自身のソースコードは **100% 純 MIT License**（[LICENSE](LICENSE)）で公開されています。
 - 依存サードパーティのライセンス全文と通知は `THIRD_PARTY_NOTICES.html`、`nexumd` の `/notices`（`/third-party-notices.html`）、および Web UI トップバーの **About / サードパーティライセンス** モーダルから確認できます。
-- [CHANGELOG.md](CHANGELOG.md): `0.1`〜`1.1` のリリース履歴
+- [CHANGELOG.md](CHANGELOG.md): `0.1`〜`1.3` のリリース履歴
 - [CONTRIBUTING.md](CONTRIBUTING.md): 開発環境・規約・検証手順
 - [docs/forking-guide.md](docs/forking-guide.md): フォーク境界 4 箇所の拡張ガイド
 - [docs/architecture.md](docs/architecture.md): アーキテクチャ設計正本

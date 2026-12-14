@@ -1038,3 +1038,77 @@ describe("CoreStore（M4 リモート・リース・DB）", () => {
     expect(store.getState().leases.map((l) => l.lease_id).sort()).toEqual(["l1", "l2", "l3"]);
   });
 });
+
+describe("CoreStore（セッション引継ぎ）", () => {
+  const created: WorkspaceRecord = { ...workspace, workspace_id: "w2", name: "new-app", root_path: "/work/new-app", is_git_repo: false };
+  const handed: SessionSummary = { ...session, session_id: "s-handed", workspace_id: "w2", title: "Handed over" };
+  const result = (ws: WorkspaceRecord, s: SessionSummary, workspaceCreated: boolean) => ({
+    import_record: {},
+    session: s,
+    workspace: ws,
+    workspace_created: workspaceCreated,
+    continuation_mode: "direct_handover",
+  });
+
+  it("ワークスペース 0 件から自動作成された WS とセッションを即時反映してアクティブにし、後続イベントでも重複しない", async () => {
+    const { store } = await liveStore(0, {
+      "workspace.list": () => ({ workspaces: [] }),
+      "session.list": () => ({ sessions: [] }),
+      "import.execute": () => result(created, handed, true),
+    });
+    expect(store.getState().activeWorkspaceId).toBeNull();
+
+    const imported = await store.importSession({ source_kind: "codex", source_path: "/logs/a.jsonl", source_session_key: "k" });
+    expect(imported.workspace_created).toBe(true);
+    let state = store.getState();
+    expect(state.activeWorkspaceId).toBe("w2");
+    expect(state.workspaceOrder).toEqual(["w2"]);
+    expect(state.sessions["s-handed"]).toEqual(handed);
+
+    store.onEnvelope(envelope(1, { type: "workspace_updated", workspace: created }));
+    store.onEnvelope(envelope(2, { type: "session_imported", import_record: {} as never, session: handed }));
+    state = store.getState();
+    expect(state.workspaceOrder).toEqual(["w2"]);
+    expect(Object.keys(state.sessions)).toEqual(["s-handed"]);
+  });
+
+  it("既存のアクティブ WS を上書きせず、新規・既存 WS とセッションを冪等に反映する", async () => {
+    const existing: WorkspaceRecord = { ...workspace, workspace_id: "w3", name: "other", root_path: "/work/other" };
+    const other: SessionSummary = { ...session, session_id: "s-other", workspace_id: "w3", title: "Other" };
+    const { store, calls } = await liveStore(0, {
+      "workspace.list": () => ({ workspaces: [workspace, existing] }),
+      "import.execute": (params) =>
+        (params as { source_session_key: string }).source_session_key === "new"
+          ? result(created, handed, true)
+          : result(existing, other, false),
+    });
+    expect(store.getState().activeWorkspaceId).toBe("w1");
+    const before = calls.length;
+
+    await store.importSession({ source_kind: "cursor", source_path: "/db/state.vscdb", source_session_key: "new" });
+    await store.importSession({ source_kind: "cursor", source_path: "/db/state.vscdb", source_session_key: "old" });
+    await store.importSession({ source_kind: "cursor", source_path: "/db/state.vscdb", source_session_key: "old" });
+    const state = store.getState();
+    expect(state.activeWorkspaceId).toBe("w1");
+    expect(state.workspaceOrder).toEqual(["w1", "w3", "w2"]);
+    expect(state.sessions["s-handed"]).toEqual(handed);
+    expect(state.sessions["s-other"]).toEqual(other);
+    // 非 Git の新規 WS・既存 WS への割当では worktree 一覧を取りに行かない。
+    expect(calls.slice(before).map((c) => c.method)).toEqual(["import.execute", "import.execute", "import.execute"]);
+  });
+
+  it("WorkspaceUpdated / SessionImported が RPC 応答より先に届いても重複・欠落しない", async () => {
+    const pending = deferred<ReturnType<typeof result>>();
+    const { store } = await liveStore(0, { "import.execute": () => pending.promise });
+    const importing = store.importSession({ source_kind: "codex", source_path: "/logs/a.jsonl", source_session_key: "k" });
+    store.onEnvelope(envelope(1, { type: "workspace_updated", workspace: created }));
+    store.onEnvelope(envelope(2, { type: "session_imported", import_record: {} as never, session: handed }));
+    pending.resolve(result(created, handed, true));
+    await importing;
+    const state = store.getState();
+    expect(state.activeWorkspaceId).toBe("w1");
+    expect(state.workspaceOrder).toEqual(["w1", "w2"]);
+    expect(state.workspaces.w2).toEqual(created);
+    expect(Object.keys(state.sessions).sort()).toEqual(["s-handed", "s1"]);
+  });
+});

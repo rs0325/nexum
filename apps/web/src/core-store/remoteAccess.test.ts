@@ -130,15 +130,16 @@ describe("CoreStore M5 同期", () => {
   it("取り込みとフォークの結果をセッション一覧へ即時反映する", async () => {
     const forked = { ...imported, session_id: "s-fork", driver_id: "mock", parent_session_id: "s-imported" };
     const { store } = await hydratedStore({
-      "import.execute": () => ({ import_record: importRecord, session: imported }),
+      "import.execute": () => ({
+        import_record: importRecord,
+        session: imported,
+        workspace: { workspace_id: "w1", name: "repo", root_path: "/w", is_git_repo: false, created_at_ms: 1, updated_at_ms: 1 },
+        workspace_created: false,
+        continuation_mode: "native_resume",
+      }),
       "session.fork": () => forked,
     });
-    await store.importSession({
-      workspace_id: "w1",
-      source_kind: "claude_code",
-      source_path: "/x.jsonl",
-      bind_native_resume: true,
-    });
+    await store.importSession({ source_kind: "claude_code", source_path: "/x.jsonl", source_session_key: "k1" });
     await store.forkSession({ source_session_id: "s-imported", target_driver_id: "mock" });
     expect(Object.keys(store.getState().sessions).sort()).toEqual(["s-fork", "s-imported"]);
   });

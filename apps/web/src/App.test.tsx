@@ -53,10 +53,24 @@ vi.mock("./views/RemoteSettingsModal", () => ({
   default: () => <div data-testid="remote-settings" />,
 }));
 vi.mock("./views/SessionImportModal", () => ({
-  default: ({ onOpenSession }: { onOpenSession: (workspaceId: string, sessionId: string) => void }) => (
-    <button type="button" data-testid="session-import" onClick={() => onOpenSession("w1", "s1")}>
-      import-open
-    </button>
+  default: ({
+    onClose,
+    onOpenSession,
+  }: {
+    onClose: () => void;
+    onOpenSession: (workspaceId: string, sessionId: string) => void;
+  }) => (
+    <>
+      <button type="button" data-testid="session-import" onClick={() => onOpenSession("w1", "s1")}>
+        import-open
+      </button>
+      <button type="button" data-testid="session-import-w2" onClick={() => onOpenSession("w2", "s2")}>
+        import-open-w2
+      </button>
+      <button type="button" data-testid="session-import-close" onClick={onClose}>
+        import-close
+      </button>
+    </>
   ),
 }));
 vi.mock("./components/UpdateModal", () => ({
@@ -332,7 +346,12 @@ describe("App", () => {
     connection.stop();
   });
 
-  async function renderHydrated(authToken = "t", props: { initialAttentionId?: string } = {}) {
+  async function renderHydrated(
+    authToken = "t",
+    props: { initialAttentionId?: string } = {},
+    overrides: Record<string, unknown> = {},
+  ) {
+    const results = { ...rpcResults, ...overrides };
     dockProps.length = 0;
     dockLifecycle.mounts = 0;
     dockLifecycle.unmounts = 0;
@@ -343,7 +362,7 @@ describe("App", () => {
       vi.fn(async (url: string, init?: RequestInit) => {
         if (url.endsWith("/health")) return jsonResponse({ status: "ok", version: "0.2", pid: 1, uptime_ms: 100 });
         const { method } = JSON.parse(String(init?.body)) as { method: string };
-        return jsonResponse({ jsonrpc: "2.0", id: 1, result: rpcResults[method] });
+        return jsonResponse({ jsonrpc: "2.0", id: 1, result: results[method] });
       }),
     );
     const connection = new DaemonConnection({
@@ -361,7 +380,7 @@ describe("App", () => {
       });
     });
 
-    await screen.findByText("Fix login");
+    await screen.findByText("session.list" in overrides ? "ワークスペースを追加してください" : "Fix login");
     return connection;
   }
 
@@ -472,12 +491,45 @@ describe("App", () => {
     fireEvent.click(nav.getByRole("button", { name: "その他" }));
     fireEvent.click(nav.getByRole("button", { name: "遠隔アクセス設定" }));
     await screen.findByTestId("remote-settings");
-    fireEvent.click(screen.getByRole("button", { name: "セッションを取り込む" }));
+    fireEvent.click(nav.getByRole("button", { name: "その他" }));
+    fireEvent.click(nav.getByRole("button", { name: "会話を引き継ぐ" }));
     fireEvent.click(await screen.findByTestId("session-import"));
     expect(screen.queryByTestId("session-import")).toBeNull();
     await vi.waitFor(() =>
       expect(dockProps[dockProps.length - 1].openRequest?.ref).toEqual({ kind: "session", sessionId: "s1" }),
     );
+    connection.stop();
+  });
+
+  it("ワークスペース 0 件でもトップバー・ウェルカム CTA・サイドバーから引継ぎモーダルを開ける", async () => {
+    const connection = await renderHydrated("t", {}, { "workspace.list": { workspaces: [] }, "session.list": { sessions: [] } });
+    const entries = [
+      () => document.querySelector<HTMLButtonElement>(".topbar-import")!,
+      () => screen.getByRole("button", { name: "他のツールの会話を引き継ぐ" }),
+      () => within(screen.getByRole("complementary")).getByRole("button", { name: "会話を引き継ぐ" }),
+    ];
+    for (const entry of entries) {
+      fireEvent.click(entry());
+      fireEvent.click(await screen.findByTestId("session-import-close"));
+      expect(screen.queryByTestId("session-import")).toBeNull();
+    }
+    connection.stop();
+  });
+
+  it("引継ぎ先が別ワークスペースなら、そのワークスペースへ切り替えてから Dock でセッションを開く", async () => {
+    const beta = { workspace_id: "w2", name: "beta-repo", root_path: "/work/beta", is_git_repo: false, created_at_ms: 1, updated_at_ms: 1 };
+    const connection = await renderHydrated("t", {}, {
+      "workspace.list": { workspaces: [(rpcResults["workspace.list"] as { workspaces: unknown[] }).workspaces[0], beta] },
+    });
+    await vi.waitFor(() => expect(dockProps[dockProps.length - 1]?.workspaceId).toBe("w1"));
+    fireEvent.click(document.querySelector<HTMLButtonElement>(".topbar-import")!);
+    fireEvent.click(await screen.findByTestId("session-import-w2"));
+    await vi.waitFor(() => {
+      const last = dockProps[dockProps.length - 1];
+      expect(last.workspaceId).toBe("w2");
+      expect(last.openRequest).toMatchObject({ workspaceId: "w2", ref: { kind: "session", sessionId: "s2" } });
+    });
+    expect((screen.getByRole("combobox", { name: "アクティブなワークスペース" }) as HTMLSelectElement).value).toBe("w2");
     connection.stop();
   });
 
