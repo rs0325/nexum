@@ -20,6 +20,9 @@ interface SessionCreateModalProps {
   initialWorkspaceId?: string;
   /** `null` は「プロジェクトなし」を選択済みとして扱い、プロジェクト選択を飛ばす。 */
   initialProjectId?: string | null;
+  /** 作成するセッションの worktree と題名の初期値（右ペインのワークツリー・Issue から起動した場合）。 */
+  initialWorktreePath?: string;
+  initialTitle?: string;
   onClose: () => void;
   onCreated: (session: SessionSummary) => void;
 }
@@ -27,7 +30,14 @@ interface SessionCreateModalProps {
 const SHORTCUT_COUNT = 9;
 
 /** ワークスペース → プロジェクト → ドライバーを順に選び、選び終えた時点でセッションを作るコマンドパレット。 */
-export default function SessionCreateModal({ initialWorkspaceId, initialProjectId, onClose, onCreated }: SessionCreateModalProps) {
+export default function SessionCreateModal({
+  initialWorkspaceId,
+  initialProjectId,
+  initialWorktreePath,
+  initialTitle,
+  onClose,
+  onCreated,
+}: SessionCreateModalProps) {
   const { t } = useTranslation();
   const { store } = useCore();
   const workspaces = useCoreState((s) => s.workspaces);
@@ -122,6 +132,8 @@ export default function SessionCreateModal({ initialWorkspaceId, initialProjectI
           workspace_id: workspaceId,
           driver_id: option.id!,
           ...(projectId ? { project_id: projectId } : {}),
+          ...(initialWorktreePath ? { worktree_path: initialWorktreePath } : {}),
+          ...(initialTitle ? { title: initialTitle } : {}),
         });
         onCreated(session);
       });

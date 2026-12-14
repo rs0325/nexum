@@ -74,6 +74,8 @@ declare global {
     startDragging(): Promise<void>;
     requestClose(): Promise<void>;
     platform: "windows" | "macos" | "linux";
+    /** OS 標準のタイトルバーを隠し、トップバーをタイトルバーとして使う場合に `true`。 */
+    customTitlebar?: boolean;
     onMaximizeChanged(cb: (maximized: boolean) => void): () => void;
   }
 

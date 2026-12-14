@@ -2,7 +2,7 @@
 
 **English** | [日本語](README.md)
 
-`v1.4` | **MIT License** | Windows / macOS / Linux
+`v1.5` | **MIT License** | Windows / macOS / Linux
 
 Nexum is a lightweight, fast-starting multi-AI agent orchestration application.
 It consists of a single-binary Rust background daemon (**`nexumd`**), a thin **Tauri v2** desktop shell, and a **single React UI** shared between desktop and mobile PWA.
@@ -43,7 +43,7 @@ flowchart LR
 | :--- | :--- |
 | `crates/nexum-contracts` | Single source of truth for RPC, event, lease, harness, and PWA contract types (TS codegen source) |
 | `crates/nexum-core` | Session orchestration core, Attention Inbox, config/brand loader, `AgentDriver` / `SessionImporter` traits |
-| `crates/nexum-storage` | `sqlx` persistence (SQLite WAL + FTS5 default / PostgreSQL shared ledger mode), migrations `0001`–`0008` and PG `0001` |
+| `crates/nexum-storage` | `sqlx` persistence (SQLite WAL + FTS5 default / PostgreSQL shared ledger mode), migrations `0001`–`0009` and PG `0001` |
 | `crates/nexum-drivers` | External agent drivers (4 ACP drivers + Claude Code CLI + Mock), `portable-pty` manager, Git worktree manager |
 | `crates/nexum-harness` | Built-in 7-axis customizable harness (`genai` SSE, `rmcp` MCP client, 6 hooks, stage DAG runner) |
 | `crates/nexum-lease` | `host + os_user + scope` exclusive lease engine, `lease_epoch` fencing, wait queue, secret-masked audit logs |
@@ -52,13 +52,13 @@ flowchart LR
 | `crates/nexum-importer` | Local conversation discovery and read-only import for 12 tools (zero-copy read-only WAL MVCC for large SQLite and snapshot fallback) |
 | `crates/nexum-extensions` | **Fork Boundary #3**: extension registration point for extra `AgentDriver` / `CloudConnector` / `SessionImporter` (`registry.rs`) |
 | `crates/nexumd` | Background daemon (HTTP / JSON-RPC / WS / PWA hosting / QR + Passkey auth / self-contained VAPID Web Push) |
-| `crates/nexum-desktop` | Thin Tauri v2 desktop shell (2-stage tray residency, single instance, automatic daemon launch) |
+| `crates/nexum-desktop` | Thin Tauri v2 desktop shell (custom integrated titlebar, close-behavior prompt, 2-stage tray residency, `--data-dir` isolated launch, auto daemon launch) |
 | `packages/rpc-types` | Auto-generated TypeScript types from `nexum-contracts` (do not edit manually) |
 | `apps/web` | Single React + Vite UI shared by desktop and mobile PWA (**Fork Boundary #4**: `src/extensions/`) |
 
 See [docs/architecture.md](docs/architecture.md) for full architectural details (in Japanese).
 
-## Key Features (v1.4)
+## Key Features (v1.5)
 
 1. **External Agent Integration, PTY & Git Worktrees**
    - Connects external agents (`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`) behind the unified `AgentDriver` contract ([presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)).
@@ -93,9 +93,14 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
 10. **Zero-Downtime Updates with Detached Workers**
     - Agent sessions and local terminals run in the detached `nexum-worker`, so active work keeps running while `nexumd` is switched during an update.
     - The update dialog shows how many agents and terminals will keep running, and terminal screens are restored automatically after reconnecting.
-11. **Acronym & Term Assist (Zero-Token Resolution + Optional Dedicated Agent)**
-    - Acronyms in agent output are resolved at zero token cost from the built-in (Japanese/English) glossary, custom glossaries, and in-conversation definitions, with explanations on hover or tap.
-    - Unknown meanings are researched by an optional dedicated agent only on explicit click, sending a minimal excerpt and caching the result in the workspace glossary (only the selected auth layer is used; no automatic fallback to metered APIs).
+11. **Acronym & Term Assist (688-Term Built-in Glossary, 4-Scope Hierarchy & Zero-Token Resolution)**
+    - Resolves acronyms in agent output at zero token cost from the 688-term built-in (Japanese/English) glossary, 4-scope (`global` / `project` / `workspace` / `session`) custom glossaries with cross-scope import, and in-conversation definitions, displayed in a viewport-clamped popover that avoids clipping at screen edges.
+    - Unknown meanings are researched by an optional dedicated agent only on explicit click, sending a minimal excerpt and caching the result (only the selected auth layer is used; no automatic fallback to metered APIs).
+12. **T3-Style Left Sidebar, Logical Projects & Right Inspector Pane**
+    - Features a redesigned left sidebar with top session search, cross-workspace logical projects, active/completed tabs, and drag reordering, paired with a collapsible right inspector pane for Worktree/Terminal management, subagents/tasks, GitHub summary, and token usage/cost metrics.
+13. **GitHub-Style Rich Previews, Enhanced Prompt Composer & Customization**
+    - Renders GFM Markdown, lazy-loaded Mermaid diagrams, CSV tables, and sandboxed HTML+CSS previews, alongside attachment staging, `@` file search, `$` skill completion, `/` slash commands, and model/reasoning effort controls.
+    - Includes a vertical-tab Harness Studio, custom background image and Canvas dot toggles, Web Audio notification sounds, and desktop enhancements (custom integrated titlebar, configurable close behavior, and `--data-dir` isolated launch).
 
 ## Two-Layer Authentication Policy
 
@@ -151,9 +156,9 @@ cargo build --release -p nexumd -p nexum-desktop
 
 ### Desktop Launch
 
-Launching `nexum-desktop` automatically starts the sibling `nexumd` binary in the background using 2-stage tray residency. Closing the window enters Stage 1 (hidden for instant resume); after the idle timeout (or via tray menu), Stage 2 releases the WebView while keeping `nexumd` resident.
+Launching `nexum-desktop` automatically starts the sibling `nexumd` binary in the background with a custom integrated titlebar. Closing the window prompts you to choose and persist the close behavior (hide to tray, quit UI only while keeping `nexumd` running, or quit everything). When hidden to tray, it enters Stage 1 (instant resume) and transitions to Stage 2 (WebView released while keeping `nexumd` resident) after the idle timeout or via the tray menu. Passing `--data-dir <path>` (or `NEXUM_DATA_DIR`) launches an isolated instance with its own database, settings, and WebView profile.
 
-Note: In `v1.4`, headless/CLI operation uses the `nexumd` binary directly (`cli_name = "nexum"` is declared in `branding/brand.toml`).
+Note: In `v1.5`, headless/CLI operation uses the `nexumd` binary directly (`cli_name = "nexum"` is declared in `branding/brand.toml`).
 
 ### Headless Daemon (`nexumd`)
 
@@ -237,7 +242,7 @@ See [docs/benchmarks/m0-startup.md](docs/benchmarks/m0-startup.md) for startup l
 
 - This repository's own source code is **100% pure MIT License** ([LICENSE](LICENSE)).
 - Full third-party dependency license texts and notices are available in `THIRD_PARTY_NOTICES.html`, at `nexumd` `/notices` (`/third-party-notices.html`), and in the Web UI top-bar **About / Third-Party Licenses** modal.
-- [CHANGELOG.md](CHANGELOG.md): Release history (`0.1`–`1.4`)
+- [CHANGELOG.md](CHANGELOG.md): Release history (`0.1`–`1.5`)
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contributor setup, conventions, and verification workflow
 - [docs/forking-guide.md](docs/forking-guide.md): Customizing the 4 fork boundaries
 - [docs/architecture.md](docs/architecture.md): Architecture design specification

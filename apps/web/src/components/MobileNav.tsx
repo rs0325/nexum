@@ -4,11 +4,13 @@ import type { AppModal } from "../App";
 import { selectPendingAttentionCount, useCore, useCoreState } from "../core-store";
 import { shouldShowUpdatePill, updatePillLabel, useUpdater } from "../desktop-updater";
 import { useGlossaryStore } from "../glossary/glossaryStore";
+import { toggleRightPane } from "../right-pane/rightPanePrefs";
 import { Icon } from "./icons";
 
 /**
  * 768px 未満で表示する下部ナビゲーション。Triage Inbox（未解決件数バッジ付き）・会話ストリーム（Dock）・
- * ワークスペース切替ドロワー・遠隔設定・会話の引継ぎ・リソースモニター・略語辞書のメニューを切り替える。表示幅の判定は CSS が行う。
+ * ワークスペース切替ドロワー・右インスペクター・統合設定・遠隔設定・会話の引継ぎ・リソースモニター・略語辞書のメニューを切り替える。
+ * 表示幅の判定は CSS が行う。
  * デスクトップ版で更新あり・適用中のときは「その他」へ通知ドットを付け、メニュー先頭にアップデート項目を出す。
  */
 export function MobileNav({
@@ -51,6 +53,20 @@ export function MobileNav({
               {updatePillLabel(t, updater)}
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              setMenuOpen(false);
+              toggleRightPane();
+            }}
+          >
+            <Icon name="sidebarRight" />
+            {t("mobileNav.inspector")}
+          </button>
+          <button type="button" onClick={() => choose("settings")}>
+            <Icon name="settings" />
+            {t("settings.openSettings")}
+          </button>
           <button type="button" onClick={() => choose("remote")}>
             <Icon name="remote" />
             {t("remoteSettings.open")}

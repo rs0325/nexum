@@ -84,7 +84,8 @@ export function moveId(ids: string[], id: string, targetId: string, after: boole
   return rest;
 }
 
-function useNow(intervalMs: number | null): number {
+/** `intervalMs` ごとに現在時刻を更新する。`null` なら更新しない。 */
+export function useNow(intervalMs: number | null): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     setNow(Date.now());

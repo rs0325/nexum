@@ -1,6 +1,6 @@
 # Nexum アーキテクチャ設計
 
-本書は公開リポジトリ `rs0325/nexum` のアーキテクチャ設計正本です（**`v1.0` 正式版同期済み**）。
+本書は公開リポジトリ `rs0325/nexum` のアーキテクチャ設計正本です（**`v1.5` 同期済み**）。
 
 ---
 
@@ -97,7 +97,7 @@ flowchart LR
 
 1. **2 段階トレイ常駐**: ウィンドウ閉鎖直後は Stage 1 として非表示化（`hide`）し、短時間内の再表示を即座に復帰（実測中央値 `7 ms`）。アイドルタイムアウト到達時またはトレイメニュー操作時に Stage 2 として WebView を破棄して OS へメモリを返却し、`nexumd`（実測アイドル RSS 中央値 `10.89 MB`）とトレイのみ常駐。
 2. **コールドスタート並列化**: `nexum-desktop` が `nexumd` を非表示（Windows は `CREATE_NO_WINDOW`、Unix 系は独立セッション）で並列起動しつつ WebView を初期化（実測中央値 `788 ms`、基準 `< 800 ms`）。
-3. **遅延ロード徹底**: `@xyflow/react`、`@xterm/xterm`、差分ビューア、SFTP / DB Inspector、7 軸ハーネスエディタ、遠隔設定・インポート UI は初期バンドルから分離し動的読込（初期バンドル gzip 実測 `90.86 KB`、上限 `150 KB`）。
+3. **遅延ロード徹底**: `@xyflow/react`、`@xterm/xterm`、`mermaid`、差分ビューア、SFTP / DB Inspector、7 軸ハーネスエディタ、右インスペクタペイン、各種モーダル（設定・終了確認・プロジェクト管理・セッション作成・辞書・更新・リソースモニター・遠隔設定・インポート等）の **24 遅延チャンク** を初期バンドルから分離し、`apps/web/scripts/check-bundle-size.mjs` で初期バンドル `< 150 KB gzip` および各遅延チャンクの非混入・存在を CI で継続監視。
 
 ---
 
@@ -166,6 +166,10 @@ nexum/
      - `0003_harness_and_workflows.sql`（M3: ハーネス・ワークフロー・コンパクション）
      - `0004_leases_and_remotes.sql`（M4: 排他 Lease・リモート・監査ログ）
      - `0005_remote_pwa_and_imports.sql`（M5: QR ペアリング・Passkey・Web Push・インポート）
+     - `0006_worker_detach_recovery.sql`（`v1.2`: デタッチワーカー復旧・PTY 再接続）
+     - `0007_glossary_assistant.sql`（`v1.2`: 略語・専門用語アシスト辞書）
+     - `0008_direct_session_handover.sql`（`v1.3`: ダイレクトセッション引継ぎ）
+     - `0009_v1_5_projects_sidebar_glossary_and_usage.sql`（`v1.5`: `projects` テーブル、ワークスペース / セッション表示順・折り畳み・手動完了・思考レベル・稼働時刻、`glossary_entries` 4 スコープ拡張、使用量・ターン集計部分インデックス）
    - PostgreSQL 共有台帳（`crates/nexum-storage/migrations_pg/`）:
      - `0001_shared_leases_and_remotes.sql`（M4: 複数 PC 共有 Lease 台帳）
 
@@ -213,6 +217,25 @@ nexum/
 - **多言語（i18n）**: `ja`（第一基準）と `en` を同梱。
 - **SimVer (`MAJOR.MINOR`)**: `VERSION` = `1.0`、3 桁マニフェスト = `1.0.0`。`scripts/check-simver.mjs` で一致検証。
 - **汎用仮想画面確認システム（Post-v1.0 / `1.1+` 境界）**: `v1.0` 時点では VNC / WebRTC クレートや未使用の空抽象を導入していません。既存機構（Dock パネル URI、WS バイナリストリーム路、Lease サブスコープ）の延長上で、`1.1+` にて `crates/nexum-display` として非破壊追加できる境界のみ維持します。
+
+### 5.7 `v1.5` 拡張契約・Desktop 統合・セキュリティ設計
+
+- **新規 RPC（19 メソッド）**:
+  - 論理プロジェクト: `project.list`, `project.create`, `project.update`, `project.delete`, `project.reorder`
+  - ワークスペース拡張: `workspace.update`, `workspace.reorder`, `workspace.search_files`, `workspace.list_skills`
+  - セッション / PTY 拡張: `session.update`, `session.delete`, `session.set_completed`, `session.reorder`, `session.stage_attachment`, `pty.delete`
+  - 4 スコープ辞書 & ローカル画像プレビュー: `glossary.import_scope`, `fs.preview_image`
+  - 右インスペクタ集計: `github.summary`, `usage.summary`
+- **新規 `DaemonEvent`（8 種）**:
+  - `ProjectUpdated`, `ProjectDeleted`, `ProjectsReordered`, `WorkspacesReordered`, `SessionsReordered`, `SessionDeleted`, `PtyDeleted`, `GlossaryUpdated`
+- **初期バンドル予算 & 遅延チャンク監視**:
+  - `apps/web/scripts/check-bundle-size.mjs` により初期ロード JS/CSS 合計を **`< 150 KB gzip`** に制限し、`LAZY_LIBRARIES` に登録した **24 遅延チャンク**（`mermaid`・`RightInspectorPane`・`SettingsModal`・`CloseConfirmModal`・`ProjectManageModal`・`SessionCreateModal` 等を含む）の初期混入およびチャンク欠落を自動検証。
+- **Desktop カスタム統合タイトルバー・終了選択・隔離 `--data-dir` 起動（`crates/nexum-desktop`）**:
+  - **カスタム統合タイトルバー IPC**: 許可オリジンのメインウィンドウ（`ensure_authorized_main_window`）からのみ最小化・最大化トグル・閉鎖・ドラッグ開始 IPC を受理し、ウィンドウ状態変化を `maximize_changed` イベントで同期。
+  - **終了選択永続化（`close_behavior.rs`）**: `<data_dir>/desktop-settings.json`（最大 16 KiB、スキーマ版管理）に `ask`（既定）/ `tray` / `quit_app` / `quit_all` を原子的書込で保存。`ask` 時は WebView 側の確認モーダルへ委譲し、UI 未準備時でも安全なフォールバック動作を維持。
+  - **隔離 `--data-dir` / `NEXUM_DATA_DIR` 起動**: 既定データディレクトリ以外が指定された場合は単一インスタンスロックを通常起動と分離し、子 `nexumd` のデータ保存先および OS WebView のユーザーデータプロファイルを当該 `--data-dir` 配下へ隔離して、本番環境へ影響せず検証・複数環境並走が可能。
+- **多層防御セキュリティ**:
+  - `fs.preview_image` はワークスペース境界外の参照・シンボリックリンク逸脱・未許可 MIME・サイズ上限超過を拒否。Web UI の HTML+CSS プレビューはサンドボックス化 `iframe` で隔離描画。
 
 ---
 

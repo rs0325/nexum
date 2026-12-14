@@ -1,6 +1,19 @@
+import type { DaemonEvent, GlossaryScopeTarget } from "@nexum/rpc-types";
 import brand from "virtual:nexum-brand";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
+import { ViewBackgroundLayer } from "./appearance/ViewBackgroundLayer";
+import { activeBackgroundSlot, useAppearanceSettings, type BackgroundView } from "./appearance/appearanceStore";
 import { Icon } from "./components/icons";
 import { MobileNav } from "./components/MobileNav";
 import { Sidebar } from "./components/Sidebar";
@@ -16,9 +29,19 @@ import {
 } from "./core-store";
 import { isCookieMode, type ConnectionSnapshot, type ConnectionStatus, type DaemonConnection } from "./daemon-client";
 import { subscribeOpenAttention } from "./deep-link";
+import { subscribeCloseRequested } from "./desktop-close/desktopCloseBridge";
 import { getUpdaterSnapshot, shouldShowUpdatePill, updatePillLabel, useAutoUpdateCheck, useUpdater } from "./desktop-updater";
-import { glossaryStoreFor } from "./glossary/glossaryStore";
+import { glossaryStoreFor, useGlossaryStore } from "./glossary/glossaryStore";
 import { LANGUAGES } from "./i18n";
+import {
+  getRightPanePrefs,
+  setLeftPaneOpen,
+  setRightPaneOpen,
+  toggleRightPane,
+  useRightPanePrefs,
+} from "./right-pane/rightPanePrefs";
+import type { NewSessionRequest, RightPaneActions } from "./right-pane/types";
+import { playNotificationSound, type SoundKind } from "./sound/soundSynth";
 import { applyTheme, storedTheme, type Theme } from "./theme";
 import { notifyUiReady, notifyWarmReady } from "./ui-ready";
 import type { DockOpenRequest, DockPanelRef } from "./views/dockTypes";
@@ -34,9 +57,13 @@ const AboutNoticesModal = lazy(() => import("./components/AboutNoticesModal"));
 const UpdateModal = lazy(() => import("./components/UpdateModal"));
 const ResourceMonitorModal = lazy(() => import("./components/ResourceMonitorModal"));
 const GlossaryModal = lazy(() => import("./glossary/GlossaryModal"));
+const RightInspectorPane = lazy(() => import("./right-pane/RightInspectorPane"));
+const SettingsModal = lazy(() => import("./settings/SettingsModal"));
+const CloseConfirmModal = lazy(() => import("./desktop-close/CloseConfirmModal"));
+const SessionCreateModal = lazy(() => import("./components/SessionCreateModal"));
 
 /** トップバー・サイドバー・モバイルナビから開く遅延ロードのモーダル。 */
-export type AppModal = "remote" | "import" | "resources";
+export type AppModal = "remote" | "import" | "resources" | "settings";
 
 const MOBILE_QUERY = "(max-width: 767px)";
 
@@ -73,6 +100,83 @@ function useNow(enabled: boolean): number {
     return () => clearInterval(timer);
   }, [enabled]);
   return now;
+}
+
+/** ライブ受信イベントに対応する通知音。鳴らさないイベントは `null`。 */
+function soundKindFor(event: DaemonEvent): SoundKind | null {
+  if (event.type === "attention_created") return event.item.status === "pending" ? "attention" : null;
+  if (event.type !== "agent_event") return null;
+  if (event.event.kind === "session_error") return "error";
+  if (event.event.kind !== "turn_finished") return null;
+  return event.event.stop_reason === "completed" ? "complete" : event.event.stop_reason === "error" ? "error" : null;
+}
+
+/** カスタム統合タイトルバーが有効なデスクトップシェルのウィンドウ操作ブリッジ。 */
+function customTitlebarBridge(): NexumWindowBridge | undefined {
+  const bridge = window.__NEXUM_WINDOW__;
+  return bridge?.customTitlebar === true ? bridge : undefined;
+}
+
+/** ドラッグを開始しないトップバー内の操作要素。 */
+const TITLEBAR_INTERACTIVE = "button, a, input, select, textarea, label, [role='button'], [role='group']";
+
+/** 非 macOS のカスタムタイトルバーに置く最小化・最大化/復元・閉じるボタン。 */
+function WindowControls({ bridge }: { bridge: NexumWindowBridge }) {
+  const { t } = useTranslation();
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    let active = true;
+    bridge
+      .isMaximized()
+      .then((value) => active && setMaximized(value))
+      .catch(() => {});
+    const unsubscribe = bridge.onMaximizeChanged(setMaximized);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [bridge]);
+  const maximizeLabel = t(maximized ? "windowControls.restore" : "windowControls.maximize");
+  return (
+    <div className="window-controls">
+      <button
+        type="button"
+        aria-label={t("windowControls.minimize")}
+        title={t("windowControls.minimize")}
+        onClick={() => void bridge.minimize().catch(() => {})}
+      >
+        <Icon name="winMinimize" />
+      </button>
+      <button
+        type="button"
+        aria-label={maximizeLabel}
+        title={maximizeLabel}
+        onClick={() => void bridge.toggleMaximize().catch(() => {})}
+      >
+        <Icon name={maximized ? "winRestore" : "winMaximize"} />
+      </button>
+      <button
+        type="button"
+        className="window-close"
+        aria-label={t("windowControls.close")}
+        title={t("windowControls.close")}
+        onClick={() => void bridge.requestClose().catch(() => {})}
+      >
+        <Icon name="winClose" />
+      </button>
+    </div>
+  );
+}
+
+/** 背景画像を最背面に敷けるビュー領域。画像の有無を `data-has-custom-bg` で CSS へ伝える。 */
+function BackgroundViewLayer({ view, hidden, children }: { view: BackgroundView; hidden?: boolean; children: ReactNode }) {
+  const hasBackground = activeBackgroundSlot(useAppearanceSettings(), view) !== null;
+  return (
+    <div className="workbench-layer" data-view={view} data-has-custom-bg={hasBackground ? "true" : undefined} hidden={hidden}>
+      <ViewBackgroundLayer view={view} />
+      {children}
+    </div>
+  );
 }
 
 function LogoMark() {
@@ -314,7 +418,7 @@ function ViewSwitcher() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const view = VIEW_KEYS[event.code];
-      if (!view || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+      if (!view || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing || event.keyCode === 229) return;
       if (isEditableTarget(event.target)) return;
       event.preventDefault();
       store.setActiveView(view);
@@ -368,6 +472,65 @@ function StudioButton() {
   );
 }
 
+interface InspectorPaneProps {
+  workspaceId: string | null;
+  activeSessionId: string | null;
+  onOpen: (workspaceId: string, ref: DockPanelRef) => void;
+  onNewSession: (request: NewSessionRequest) => void;
+}
+
+/** 右ペインへ選択中ワークスペースに絞り込んだ一覧と操作を渡す。開いている間だけ描画し、遅延チャンクもその時に読み込む。 */
+function InspectorPane({ workspaceId, activeSessionId, onOpen, onNewSession }: InspectorPaneProps) {
+  const { store, connection } = useCore();
+  const workspaces = useCoreState((s) => s.workspaces);
+  const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
+  const ptys = useCoreState((s) => s.ptys);
+  const sessionMap = useCoreState((s) => s.sessions);
+  const runsByWorkspace = useCoreState((s) => s.workflowRunsByWorkspace);
+  const terminals = useMemo(
+    () => Object.values(ptys).filter((pty) => pty.info.workspace_id === workspaceId),
+    [ptys, workspaceId],
+  );
+  const sessions = useMemo(
+    () => Object.values(sessionMap).filter((session) => session.workspace_id === workspaceId),
+    [sessionMap, workspaceId],
+  );
+  useEffect(() => {
+    if (!workspaceId) return;
+    void store.refreshWorktrees(workspaceId).catch(() => {});
+    void store.refreshWorkflowRuns(workspaceId).catch(() => {});
+  }, [store, workspaceId]);
+  const actions = useMemo<RightPaneActions>(
+    () => ({
+      openPanel: onOpen,
+      requestNewSession: onNewSession,
+      createWorktree: (params) => store.createWorktree(params),
+      removeWorktree: (id, path) => store.removeWorktree(id, path),
+      createTerminal: (params) => store.createPty(params),
+      killTerminal: (ptyId) => store.killPty(ptyId),
+      deleteTerminal: (ptyId, forceKill) => store.deletePty(ptyId, forceKill),
+      stopSession: (sessionId) => store.stopSession(sessionId),
+      cancelWorkflow: (runId) => store.cancelWorkflow(runId),
+    }),
+    [store, onOpen, onNewSession],
+  );
+  return (
+    <Suspense fallback={null}>
+      <RightInspectorPane
+        workspace={workspaceId ? (workspaces[workspaceId] ?? null) : null}
+        activeSessionId={activeSessionId}
+        worktrees={workspaceId ? (worktreesByWorkspace[workspaceId] ?? []) : []}
+        terminals={terminals}
+        sessions={sessions}
+        workflowRuns={workspaceId ? (runsByWorkspace[workspaceId] ?? []) : []}
+        rpc={connection.callRpc}
+        actions={actions}
+        onClose={() => setRightPaneOpen(false)}
+      />
+    </Suspense>
+  );
+}
+
 interface WorkbenchProps {
   snapshot: ConnectionSnapshot;
   sidebarOpen: boolean;
@@ -401,17 +564,44 @@ function Workbench({
   const { store } = useCore();
   const activeId = useCoreState((s) => s.activeWorkspaceId);
   const activeView = useCoreState((s) => s.activeView);
+  const { rightOpen } = useRightPanePrefs();
+  const glossary = useGlossaryStore();
   const [openRequest, setOpenRequest] = useState<DockOpenRequest | null>(null);
   const [inboxFocus, setInboxFocus] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [newSession, setNewSession] = useState<NewSessionRequest | null>(null);
   const open = useCallback(
     (workspaceId: string, ref: DockPanelRef) => {
       // 引継ぎで別ワークスペースのセッションを開く場合も、その Dock をマウントしてからタブを開く。
       if (store.getState().activeWorkspaceId !== workspaceId) store.setActiveWorkspace(workspaceId);
       store.setActiveView("dock");
       setOpenRequest((prev) => ({ workspaceId, ref, nonce: (prev?.nonce ?? 0) + 1 }));
+      if (ref.kind === "session") setActiveSessionId(ref.sessionId);
       if (isMobileViewport()) onSidebarOpenChange(false);
     },
     [store, onSidebarOpenChange],
+  );
+  // 選択中ワークスペースに属さない（切替・削除された）セッションは選択中として扱わない。
+  const sessions = useCoreState((s) => s.sessions);
+  const activeSession = activeSessionId && sessions[activeSessionId]?.workspace_id === activeId ? sessions[activeSessionId] : null;
+  useEffect(() => {
+    if (activeSessionId && !activeSession) setActiveSessionId(null);
+  }, [activeSessionId, activeSession]);
+  const activeProjectId = activeSession?.project_id ?? null;
+  const activeSessionKey = activeSession?.session_id ?? null;
+  useEffect(() => {
+    void glossary.setContext({ workspaceId: activeId, projectId: activeProjectId, sessionId: activeSessionKey });
+  }, [glossary, activeId, activeProjectId, activeSessionKey]);
+  const openGlossary = useCallback(
+    (target: GlossaryScopeTarget) => {
+      void glossary.setContext({
+        workspaceId: target.workspace_id ?? store.getState().activeWorkspaceId,
+        projectId: target.project_id ?? null,
+        sessionId: target.session_id ?? null,
+      });
+      glossary.openModal("custom");
+    },
+    [glossary, store],
   );
   const openInbox = useCallback(
     (attentionId: string) => {
@@ -438,7 +628,7 @@ function Workbench({
     <div className="workbench">
       {sidebarOpen && (
         <>
-          <Sidebar onOpen={open} onImport={() => onModal("import")} />
+          <Sidebar onOpen={open} onImport={() => onModal("import")} onOpenGlossary={openGlossary} />
           <button
             type="button"
             className="drawer-backdrop"
@@ -449,7 +639,7 @@ function Workbench({
       )}
       <main className="dock-area">
         <Notice snapshot={snapshot} />
-        <div className="workbench-layer" data-view="dock" hidden={activeView !== "dock"}>
+        <BackgroundViewLayer view="dock" hidden={activeView !== "dock"}>
           {activeId ? (
             <Suspense fallback={loading}>
               <WorkspaceDockView
@@ -470,9 +660,9 @@ function Workbench({
               </button>
             </div>
           )}
-        </div>
+        </BackgroundViewLayer>
         {activeView === "canvas" && (
-          <div className="workbench-layer" data-view="canvas">
+          <BackgroundViewLayer view="canvas">
             {activeId ? (
               <Suspense fallback={loading}>
                 <WorkflowCanvasView key={activeId} workspaceId={activeId} onOpenInbox={openInbox} />
@@ -482,14 +672,14 @@ function Workbench({
                 <h2>{t("dock.noWorkspaceTitle")}</h2>
               </div>
             )}
-          </div>
+          </BackgroundViewLayer>
         )}
         {activeView === "inbox" && (
-          <div className="workbench-layer" data-view="inbox">
+          <BackgroundViewLayer view="inbox">
             <Suspense fallback={loading}>
               <TriageInboxView focusAttentionId={inboxFocus} />
             </Suspense>
-          </div>
+          </BackgroundViewLayer>
         )}
         {activeView === "studio" && (
           <div className="workbench-layer" data-view="studio">
@@ -505,6 +695,23 @@ function Workbench({
           </div>
         )}
       </main>
+      {rightOpen && (
+        <InspectorPane workspaceId={activeId} activeSessionId={activeSessionKey} onOpen={open} onNewSession={setNewSession} />
+      )}
+      {newSession && (
+        <Suspense fallback={null}>
+          <SessionCreateModal
+            initialWorkspaceId={newSession.workspaceId}
+            initialWorktreePath={newSession.worktreePath}
+            initialTitle={newSession.title}
+            onClose={() => setNewSession(null)}
+            onCreated={(session) => {
+              setNewSession(null);
+              open(session.workspace_id, { kind: "session", sessionId: session.session_id });
+            }}
+          />
+        </Suspense>
+      )}
       {(modal === "remote" || modal === "import") && (
         <Suspense fallback={null}>
           {modal === "remote" ? (
@@ -551,7 +758,10 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   const sync = useSyncExternalStore(store.subscribe, () => store.getState().connectionStatus);
   const hydrated = useSyncExternalStore(store.subscribe, () => store.getState().hydrated);
   const [theme, setTheme] = useState(storedTheme);
-  const [sidebarOpen, setSidebarOpen] = useState(() => !isMobileViewport());
+  const [sidebarOpen, setSidebarOpen] = useState(() => !isMobileViewport() && getRightPanePrefs().leftOpen);
+  const { rightOpen } = useRightPanePrefs();
+  const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const [windowBridge] = useState(customTitlebarBridge);
   const [pendingPairing, setPendingPairing] = useState(pairingToken);
   const [modal, setModal] = useState<AppModal | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -571,6 +781,44 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   }, [remoteGate, glossary]);
   const { bootstrapReady } = snapshot;
   const coreValue = useMemo(() => ({ store, connection }), [store, connection]);
+  const workbenchReady = hydrated && !remoteGate;
+
+  // モバイルのドロワー開閉はデスクトップ幅の左ペイン設定へ保存しない。
+  const changeSidebarOpen = useCallback((open: boolean) => {
+    setSidebarOpen(open);
+    if (!isMobileViewport()) setLeftPaneOpen(open);
+  }, []);
+
+  useEffect(() => {
+    if (!workbenchReady) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== "KeyB" || !(event.ctrlKey || event.metaKey) || event.shiftKey) return;
+      if (event.isComposing || event.keyCode === 229 || isEditableTarget(event.target)) return;
+      event.preventDefault();
+      if (event.altKey) toggleRightPane();
+      else changeSidebarOpen(!sidebarOpen);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [workbenchReady, sidebarOpen, changeSidebarOpen]);
+
+  useEffect(() => subscribeCloseRequested(() => setCloseConfirmOpen(true)), []);
+
+  useEffect(
+    () =>
+      store.subscribeLiveEvents((event) => {
+        const kind = soundKindFor(event);
+        if (kind) playNotificationSound(kind);
+      }),
+    [store],
+  );
+
+  const onTitlebarMouseDown = (event: MouseEvent<HTMLElement>) => {
+    if (!windowBridge || event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest(TITLEBAR_INTERACTIVE)) return;
+    if (event.detail === 2) void windowBridge.toggleMaximize().catch(() => {});
+    else void windowBridge.startDragging().catch(() => {});
+  };
 
   useEffect(() => {
     connection.setSyncHandler(store);
@@ -632,16 +880,20 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   return (
     <CoreProvider value={coreValue}>
       <div className="shell">
-        <header className="topbar">
+        <header
+          className="topbar"
+          data-titlebar={windowBridge?.platform}
+          onMouseDown={onTitlebarMouseDown}
+        >
           <div className="brand">
             {hydrated && (
               <button
                 type="button"
                 className="icon-button ghost"
                 aria-label={t("header.toggleSidebar")}
-                title={t("header.toggleSidebar")}
+                title={`${t("header.toggleSidebar")} (Ctrl/⌘+B)`}
                 aria-pressed={sidebarOpen}
-                onClick={() => setSidebarOpen(!sidebarOpen)}
+                onClick={() => changeSidebarOpen(!sidebarOpen)}
               >
                 <Icon name="sidebar" />
               </button>
@@ -666,7 +918,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
                 <Icon name="activity" />
               </button>
             )}
-            {hydrated && !remoteGate && (
+            {workbenchReady && (
               <button
                 type="button"
                 className="button topbar-import"
@@ -678,7 +930,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
                 <span className="topbar-import-label">{t("sessionImport.open")}</span>
               </button>
             )}
-            {hydrated && !remoteGate && (
+            {workbenchReady && (
               <button
                 type="button"
                 className="icon-button"
@@ -689,7 +941,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
                 <Icon name="book" />
               </button>
             )}
-            {hydrated && !remoteGate && (
+            {workbenchReady && (
               <button
                 type="button"
                 className="icon-button"
@@ -732,7 +984,31 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
             >
               <ThemeIcon theme={theme} />
             </button>
+            {workbenchReady && (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={t("settings.openSettings")}
+                title={t("settings.openSettings")}
+                onClick={() => setModal("settings")}
+              >
+                <Icon name="settings" />
+              </button>
+            )}
+            {workbenchReady && (
+              <button
+                type="button"
+                className="icon-button ghost"
+                aria-label={t("rightPane.toggleRightPane")}
+                title={`${t("rightPane.toggleRightPane")} (Ctrl/⌘+Alt+B)`}
+                aria-pressed={rightOpen}
+                onClick={toggleRightPane}
+              >
+                <Icon name="sidebarRight" />
+              </button>
+            )}
           </div>
+          {windowBridge && windowBridge.platform !== "macos" && <WindowControls bridge={windowBridge} />}
         </header>
         {remoteGate ? (
           <Suspense fallback={<div className="panel-placeholder">{t("dock.loading")}</div>}>
@@ -746,7 +1022,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
           <Workbench
             snapshot={snapshot}
             sidebarOpen={sidebarOpen}
-            onSidebarOpenChange={setSidebarOpen}
+            onSidebarOpenChange={changeSidebarOpen}
             modal={modal}
             onModal={setModal}
             onOpenUpdater={() => setUpdateOpen(true)}
@@ -772,7 +1048,17 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
             <ResourceMonitorModal onClose={() => setModal(null)} />
           </Suspense>
         )}
-        {glossaryModal && hydrated && !remoteGate && (
+        {modal === "settings" && (
+          <Suspense fallback={null}>
+            <SettingsModal onClose={() => setModal(null)} />
+          </Suspense>
+        )}
+        {closeConfirmOpen && (
+          <Suspense fallback={null}>
+            <CloseConfirmModal onClose={() => setCloseConfirmOpen(false)} />
+          </Suspense>
+        )}
+        {glossaryModal && workbenchReady && (
           <Suspense fallback={null}>
             <GlossaryModal request={glossaryModal} onClose={() => glossary.closeModal()} />
           </Suspense>

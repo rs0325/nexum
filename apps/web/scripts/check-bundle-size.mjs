@@ -27,6 +27,12 @@ export const LAZY_LIBRARIES = [
   { name: "glossary-popover", fileName: /GlossaryPopover/i, signature: "data-glossary-popover-root" },
   { name: "glossary-builtin", fileName: /builtin-dictionary/i, signature: "__NEXUM_BUILTIN_GLOSSARY_V1__" },
   { name: "path-browser", fileName: /LocalPathBrowserModal/i, signature: "data-path-browser-modal-root" },
+  { name: "mermaid", fileName: /mermaid/i, signature: "mermaidAPI" },
+  { name: "right-inspector", fileName: /RightInspectorPane/i, signature: "data-right-inspector-root" },
+  { name: "settings-modal", fileName: /SettingsModal/i, signature: "data-settings-modal-root" },
+  { name: "close-confirm-modal", fileName: /CloseConfirmModal/i, signature: "data-close-confirm-modal-root" },
+  { name: "project-manage-modal", fileName: /ProjectManageModal/i, signature: "data-project-manage-modal-root" },
+  { name: "session-create-modal", fileName: /SessionCreateModal/i, signature: "data-session-create-modal-root" },
 ];
 
 const DEFAULT_DIST_DIR = fileURLToPath(new URL("../dist", import.meta.url));

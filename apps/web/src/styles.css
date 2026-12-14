@@ -94,8 +94,10 @@ svg {
 
 .brand {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--nx-space-2);
+  min-width: 0;
 }
 
 .logo {
@@ -121,9 +123,62 @@ svg {
 
 .topbar-actions {
   display: flex;
+  flex: 1;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--nx-space-2);
+  min-width: 0;
+}
+
+/* カスタム統合タイトルバー: 空き領域はドラッグ、文字選択はさせない。 */
+.topbar[data-titlebar] {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* macOS の信号機ボタンの領域を空ける。 */
+.topbar[data-titlebar="macos"] {
+  padding-left: 76px;
+}
+
+.topbar[data-titlebar="windows"],
+.topbar[data-titlebar="linux"] {
+  padding-top: 0;
+  padding-right: 0;
+  padding-bottom: 0;
+}
+
+.window-controls {
+  display: flex;
+  flex: none;
+  align-self: stretch;
+}
+
+.window-controls button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  min-height: 36px;
+  border: 0;
+  background: transparent;
+  color: var(--nx-text-muted);
+}
+
+.window-controls button:hover {
+  background: var(--nx-surface-hover);
+  color: var(--nx-text);
+}
+
+.window-controls .window-close:hover {
+  background: var(--nx-status-error);
+  color: var(--nx-text-inverse);
+}
+
+.window-controls svg {
+  width: 14px;
+  height: 14px;
 }
 
 /* Connection status pill */
@@ -497,6 +552,17 @@ textarea:focus-visible {
 
 .workbench-layer[hidden] {
   display: none;
+}
+
+/* 背景画像（.view-bg-layer, z-index: 0）を前面の内容より必ず後ろに置く。 */
+.workbench-layer[data-view] {
+  position: relative;
+  isolation: isolate;
+}
+
+.workbench-layer > :not(.view-bg-layer) {
+  position: relative;
+  z-index: 1;
 }
 
 .studio-button[aria-pressed="true"] {

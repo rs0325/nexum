@@ -169,3 +169,10 @@
     padding: var(--nx-space-3);
   }
 }
+
+/* カスタム背景画像の有効時: 一覧・詳細を半透明の面にして背景を透かしつつ読みやすさを保つ。 */
+.workbench-layer[data-has-custom-bg="true"] .inbox-list-pane,
+.workbench-layer[data-has-custom-bg="true"] .inbox-detail {
+  background: color-mix(in srgb, var(--nx-surface) 88%, transparent);
+  backdrop-filter: blur(6px);
+}
