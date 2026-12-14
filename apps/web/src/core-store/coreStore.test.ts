@@ -5,6 +5,7 @@ import type {
   HarnessSummary,
   NormalizedAgentEvent,
   PersistedSessionEvent,
+  ProjectRecord,
   ProviderKeyStatus,
   SessionEventsParams,
   SessionSummary,
@@ -111,6 +112,7 @@ describe("CoreStore", () => {
     expect(calls.map((c) => c.method)).toEqual(
       expect.arrayContaining(["workspace.list", "driver.list", "session.list", "pty.list", "attention.list", "worktree.list"]),
     );
+    expect(calls.find((c) => c.method === "session.list")?.params).toEqual({ include_completed: true });
     expect(state).toMatchObject({
       hydrated: true,
       connectionStatus: "live",
@@ -1114,5 +1116,213 @@ describe("CoreStore（セッション引継ぎ）", () => {
     expect(state.workspaceOrder).toEqual(["w1", "w2"]);
     expect(state.workspaces.w2).toEqual(created);
     expect(Object.keys(state.sessions).sort()).toEqual(["s-handed", "s1"]);
+  });
+});
+
+describe("CoreStore v1.5: プロジェクト・並べ替え・待機キュー・ライブイベント", () => {
+  const project = (id: string, sortOrder: number, extra: Partial<ProjectRecord> = {}): ProjectRecord => ({
+    project_id: id,
+    name: `Project ${id}`,
+    sort_order: sortOrder,
+    is_collapsed: false,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    ...extra,
+  });
+  const w2: WorkspaceRecord = { ...workspace, workspace_id: "w2", name: "other", sort_order: 1 };
+  const s2: SessionSummary = { ...session, session_id: "s2", title: "Session 2", project_id: "p1" };
+
+  it("ハイドレーションで project.list を sort_order 順に取得し、未対応デーモンでは空一覧で同期を続ける", async () => {
+    const { store } = await liveStore(0, { "project.list": () => ({ projects: [project("p2", 1), project("p1", 0)] }) });
+    expect(store.getState().projects.map((p) => p.project_id)).toEqual(["p1", "p2"]);
+
+    const fallback = await liveStore(0, { "project.list": () => Promise.reject(new Error("method not found")) });
+    expect(fallback.store.getState()).toMatchObject({ projects: [], hydrated: true, connectionStatus: "live" });
+  });
+
+  it("project_updated / projects_reordered / project_deleted を反映し、削除時は所属セッションを「プロジェクトなし」へ移す", async () => {
+    const { store } = await liveStore(0, {
+      "project.list": () => ({ projects: [project("p1", 0)] }),
+      "session.list": () => ({ sessions: [session, s2] }),
+    });
+    store.onEnvelope(envelope(1, { type: "project_updated", project: project("p0", -1, { name: "first" }) }));
+    expect(store.getState().projects.map((p) => p.project_id)).toEqual(["p0", "p1"]);
+    store.onEnvelope(envelope(2, { type: "projects_reordered", projects: [project("p0", 1), project("p1", 0)] }));
+    expect(store.getState().projects.map((p) => p.project_id)).toEqual(["p1", "p0"]);
+
+    store.onEnvelope(envelope(3, { type: "project_deleted", project_id: "p1", unassigned_session_ids: ["s2"] }));
+    expect(store.getState().projects.map((p) => p.project_id)).toEqual(["p0"]);
+    expect(store.getState().sessions.s2.project_id).toBeUndefined();
+  });
+
+  it("workspaces_reordered / sessions_reordered / session_deleted / pty_deleted を反映する", async () => {
+    const pty = { pty_id: "pt1", workspace_id: "w1", shell: "bash", cwd: "/work/repo", cols: 80, rows: 24, alive: true, created_at_ms: 1 };
+    const { store } = await liveStore(0, {
+      "workspace.list": () => ({ workspaces: [workspace, w2] }),
+      "session.list": () => ({ sessions: [session, s2] }),
+      "pty.list": () => ({ ptys: [pty] }),
+    });
+    store.setSessionDraft("s2", "draft");
+    store.enqueuePrompt("s2", { id: "q1", prompt: "next", createdAtMs: 1 });
+
+    store.onEnvelope(envelope(1, { type: "workspaces_reordered", workspaces: [{ ...workspace, sort_order: 1 }, { ...w2, sort_order: 0 }] }));
+    expect(store.getState().workspaceOrder).toEqual(["w2", "w1"]);
+    expect(store.getState().workspaces.w1.sort_order).toBe(1);
+
+    store.onEnvelope(
+      envelope(2, {
+        type: "sessions_reordered",
+        scope: "workspace",
+        workspace_id: "w1",
+        orders: [{ session_id: "s2", sort_order: 0, project_sort_order: 3 }, { session_id: "gone", sort_order: 1, project_sort_order: 0 }],
+      }),
+    );
+    expect(store.getState().sessions.s2).toMatchObject({ sort_order: 0, project_sort_order: 3 });
+    expect(store.getState().sessions.gone).toBeUndefined();
+
+    store.onEnvelope(envelope(3, { type: "session_deleted", session_id: "s2", workspace_id: "w1" }));
+    store.onEnvelope(envelope(4, { type: "pty_deleted", pty_id: "pt1", workspace_id: "w1" }));
+    const state = store.getState();
+    expect(state.sessions.s2).toBeUndefined();
+    expect(state.sessionDrafts.s2).toBeUndefined();
+    expect(state.queuedPrompts.s2).toBeUndefined();
+    expect(state.ptys.pt1).toBeUndefined();
+  });
+
+  it("プロジェクト・ワークスペース・セッション・PTY の操作を RPC へ送り、結果でストアを更新する", async () => {
+    const pty = { pty_id: "pt1", workspace_id: "w1", shell: "bash", cwd: "/work/repo", cols: 80, rows: 24, alive: true, created_at_ms: 1 };
+    const { store, calls } = await liveStore(0, {
+      "workspace.list": () => ({ workspaces: [workspace, w2] }),
+      "session.list": () => ({ sessions: [session, s2] }),
+      "pty.list": () => ({ ptys: [pty] }),
+      "project.list": () => ({ projects: [project("p1", 0)] }),
+      "project.create": (params) => project("p2", 1, params as Partial<ProjectRecord>),
+      "project.update": () => project("p2", 1, { name: "renamed", is_collapsed: true }),
+      "project.delete": () => ({ deleted: true, unassigned_session_ids: ["s2"] }),
+      "project.reorder": () => ({ projects: [project("p2", 0, { name: "renamed" }), project("p1", 1)] }),
+      "workspace.update": () => ({ ...workspace, name: "renamed-ws", is_collapsed: true }),
+      "workspace.reorder": () => ({ workspaces: [{ ...w2, sort_order: 0 }, { ...workspace, sort_order: 1 }] }),
+      "session.update": () => ({ ...session, title: "renamed", project_id: "p1" }),
+      "session.set_completed": () => ({ session: { ...session, completed_at_ms: 9 } }),
+      "session.reorder": () => ({ updated: [{ session_id: "s1", sort_order: 5, project_sort_order: 6 }] }),
+      "session.delete": () => ({ deleted: true }),
+      "pty.delete": () => ({ deleted: true }),
+    });
+
+    await store.createProject({ name: "New", color: "#10B981" });
+    await store.updateProject({ project_id: "p2", name: "renamed", update_color: false, update_description: false, is_collapsed: true });
+    await store.reorderProjects(["p2", "p1"]);
+    expect(store.getState().projects.map((p) => [p.project_id, p.name])).toEqual([["p2", "renamed"], ["p1", "Project p1"]]);
+    await store.deleteProject("p1");
+    expect(store.getState().projects.map((p) => p.project_id)).toEqual(["p2"]);
+    expect(store.getState().sessions.s2.project_id).toBeUndefined();
+
+    await store.updateWorkspace({ workspace_id: "w1", name: "renamed-ws", is_collapsed: true });
+    expect(store.getState().workspaces.w1).toMatchObject({ name: "renamed-ws", is_collapsed: true });
+    await store.reorderWorkspaces(["w2", "w1"]);
+    expect(store.getState().workspaceOrder).toEqual(["w2", "w1"]);
+
+    await store.updateSession({ session_id: "s1", title: "renamed", update_project: true, project_id: "p1", update_model: false, update_reasoning_effort: false });
+    expect(store.getState().sessions.s1).toMatchObject({ title: "renamed", project_id: "p1" });
+    await store.setSessionCompleted("s1", true);
+    expect(store.getState().sessions.s1.completed_at_ms).toBe(9);
+    await store.reorderSessions({ scope: "workspace", workspace_id: "w1", session_ids: ["s1"] });
+    expect(store.getState().sessions.s1).toMatchObject({ sort_order: 5, project_sort_order: 6 });
+    await store.deleteSession("s2", true);
+    expect(store.getState().sessions.s2).toBeUndefined();
+    await store.deletePty("pt1", true);
+    expect(store.getState().ptys.pt1).toBeUndefined();
+
+    const sent = (method: string) => calls.find((c) => c.method === method)?.params;
+    expect(sent("project.create")).toEqual({ name: "New", color: "#10B981" });
+    expect(sent("workspace.reorder")).toEqual({ workspace_ids: ["w2", "w1"] });
+    expect(sent("session.set_completed")).toEqual({ session_id: "s1", completed: true });
+    expect(sent("session.delete")).toEqual({ session_id: "s2", force_stop: true });
+    expect(sent("pty.delete")).toEqual({ pty_id: "pt1", force_kill: true });
+  });
+
+  it("推論中待機キューを追加・更新・削除・先頭取り出しでき、空になったキューは保持しない", async () => {
+    const { store } = await liveStore();
+    store.enqueuePrompt("s1", { id: "q1", prompt: "first", createdAtMs: 1 });
+    store.enqueuePrompt("s1", { id: "q2", prompt: "second", createdAtMs: 2 });
+    store.updateQueuedPrompt("s1", "q2", { prompt: "edited" });
+    expect(store.getState().queuedPrompts.s1.map((q) => q.prompt)).toEqual(["first", "edited"]);
+
+    const before = store.getState();
+    store.updateQueuedPrompt("s1", "missing", { prompt: "x" });
+    store.removeQueuedPrompt("s1", "missing");
+    expect(store.getState()).toBe(before);
+
+    expect(store.shiftQueuedPrompt("s1")?.id).toBe("q1");
+    store.removeQueuedPrompt("s1", "q2");
+    expect(store.getState().queuedPrompts.s1).toBeUndefined();
+    expect(store.shiftQueuedPrompt("s1")).toBeUndefined();
+  });
+
+  it("ライブイベント購読者へは受信時点で新しい封筒だけを渡し、リプレイ・重複・ハイドレーション補完は渡さない", async () => {
+    const { store } = await liveStore();
+    const listener = vi.fn();
+    const unsubscribe = store.subscribeLiveEvents(listener);
+
+    const live = { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" } as const;
+    store.onEnvelope(agent(1, live));
+    store.onEnvelope(agent(1, live));
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledWith({ type: "agent_event", session_id: "s1", event: live }, 1);
+
+    store.onDisconnected();
+    store.onEnvelope(connected(3));
+    store.onEnvelope(agent(2, live));
+    store.onEnvelope(envelope(3, { type: "replay_completed", replayed_count: 1, up_to_seq_id: 3 }));
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    unsubscribe();
+    store.onEnvelope(agent(4, live));
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("サイドバーのグループ単位を localStorage に保存し、次のストアへ引き継ぐ", async () => {
+    const { store } = await liveStore();
+    expect(store.getState().sidebarGroupMode).toBe("workspace");
+    store.setSidebarGroupMode("project");
+    expect(store.getState().sidebarGroupMode).toBe("project");
+    expect(new CoreStore(fakeRpc().rpc).getState().sidebarGroupMode).toBe("project");
+    store.setSidebarGroupMode("workspace");
+  });
+
+  it("localStorage へのアクセスが SecurityError でもグループ単位を workspace で始め、切替を反映する", async () => {
+    const denied = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+    try {
+      expect(() => localStorage.getItem("probe")).toThrow("denied");
+      const { store } = await liveStore();
+      expect(store.getState().sidebarGroupMode).toBe("workspace");
+      store.setSidebarGroupMode("project");
+      expect(store.getState().sidebarGroupMode).toBe("project");
+    } finally {
+      denied.mockRestore();
+    }
+  });
+
+  it("並べ替え結果に無い新規プロジェクトを残し、削除時は対象プロジェクトのセッションだけ解除する", async () => {
+    const other: SessionSummary = { ...session, session_id: "s3", title: "Session 3", project_id: "p2" };
+    const reordered = deferred<{ projects: ProjectRecord[] }>();
+    const { store } = await liveStore(0, {
+      "session.list": () => ({ sessions: [session, s2, other] }),
+      "project.list": () => ({ projects: [project("p1", 0), project("p2", 1)] }),
+      "project.create": () => project("p3", 2),
+      "project.reorder": () => reordered.promise,
+      "project.delete": () => ({ deleted: true, unassigned_session_ids: ["s2", "s3"] }),
+    });
+    const reordering = store.reorderProjects(["p2", "p1"]);
+    await store.createProject({ name: "New" });
+    reordered.resolve({ projects: [project("p2", 0), project("p1", 1)] });
+    await reordering;
+    expect(store.getState().projects.map((p) => p.project_id)).toEqual(["p2", "p1", "p3"]);
+
+    await store.deleteProject("p1");
+    expect(store.getState().sessions.s2.project_id).toBeUndefined();
+    expect(store.getState().sessions.s3.project_id).toBe("p2");
   });
 });

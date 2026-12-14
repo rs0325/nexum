@@ -11,7 +11,10 @@ export {
   selectSortedAttentionItems,
   type ActiveView,
   type CoreState,
+  type LiveEventListener,
   type PtyView,
+  type QueuedPromptItem,
+  type SidebarGroupMode,
   type SyncStatus,
 } from "./coreStore";
 export { CoreProvider, useCore, useCoreState } from "./react";
