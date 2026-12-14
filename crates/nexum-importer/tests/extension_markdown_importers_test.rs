@@ -60,7 +60,7 @@ fn clineとroo_codeが1タスク1候補かつ相互誤認ゼロでcwd復元で�
     )
     .expect("write roo api history");
 
-    let registry = ImporterRegistry::with_builtin_and_extensions();
+    let registry = ImporterRegistry::with_builtin();
     let ctx = DiscoverContext {
         explicit_roots: vec![dir.path().to_path_buf()],
         registered_workspace_roots: Vec::new(),
@@ -143,7 +143,7 @@ fn continue_devがsessions_jsonインデックスを除外しつつセッショ�
     )
     .expect("write cont-001.json");
 
-    let registry = ImporterRegistry::with_builtin_and_extensions();
+    let registry = ImporterRegistry::with_builtin();
     let ctx = DiscoverContext {
         explicit_roots: vec![dir.path().to_path_buf()],
         registered_workspace_roots: Vec::new(),
@@ -202,7 +202,7 @@ fn aiderマルチセッションmarkdownが個別キー抽出とノイズ除去�
     )
     .expect("write aider history");
 
-    let registry = ImporterRegistry::with_builtin_and_extensions();
+    let registry = ImporterRegistry::with_builtin();
     let canonical_proj_dir = fs::canonicalize(&proj_dir).unwrap_or_else(|_| proj_dir.clone());
     let ctx = DiscoverContext {
         explicit_roots: Vec::new(),
@@ -213,7 +213,9 @@ fn aiderマルチセッションmarkdownが個別キー抽出とノイズ除去�
         .discover_candidates_with_context(Some(&[ImportSourceKind::Aider]), &ctx, Some(50))
         .into_iter()
         .filter(|c| {
-            c.file.path.starts_with(&canonical_proj_dir) || c.file.path.starts_with(&proj_dir)
+            let cand_canonical =
+                fs::canonicalize(&c.file.path).unwrap_or_else(|_| c.file.path.clone());
+            cand_canonical.starts_with(&canonical_proj_dir)
         })
         .collect();
     assert_eq!(cands.len(), 2, "見出しごとに 2 セッション候補へ分割");
@@ -416,7 +418,7 @@ async fn 全12ツール混在ディレクトリでクロスソース誤判定が
     )
     .unwrap();
 
-    let registry = ImporterRegistry::with_builtin_and_extensions();
+    let registry = ImporterRegistry::with_builtin();
     let ctx = DiscoverContext {
         explicit_roots: vec![PathBuf::from(root)],
         registered_workspace_roots: Vec::new(),

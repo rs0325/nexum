@@ -155,7 +155,7 @@ async fn t3_code_v2稼働中wal_dbから複数スレッドを5プロバイダ自
         .is_file()
         .then(|| fs::read(&shm_path).expect("read shm before"));
 
-    let registry = ImporterRegistry::with_builtin_and_extensions();
+    let registry = ImporterRegistry::with_builtin();
     let ctx = DiscoverContext {
         explicit_roots: vec![dir.path().to_path_buf()],
         registered_workspace_roots: Vec::new(),
@@ -320,7 +320,7 @@ async fn t3_code_v1スキーマとstatev2優先重複除外が動作する() {
     .await
     .expect("init v2 db");
 
-    let registry = ImporterRegistry::with_builtin_and_extensions();
+    let registry = ImporterRegistry::with_builtin();
     let ctx = DiscoverContext {
         explicit_roots: vec![dir.path().to_path_buf()],
         registered_workspace_roots: Vec::new(),
@@ -407,7 +407,7 @@ async fn opencode稼働中wal_dbからマルチセッション抽出と元ファ
     let before_db = fs::read(&db_path).expect("read db before");
     let before_wal = fs::read(&wal_path).expect("read wal before");
 
-    let registry = ImporterRegistry::with_builtin_and_extensions();
+    let registry = ImporterRegistry::with_builtin();
     let ctx = DiscoverContext {
         explicit_roots: vec![dir.path().to_path_buf()],
         registered_workspace_roots: Vec::new(),

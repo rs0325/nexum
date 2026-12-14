@@ -381,20 +381,15 @@ pub fn normalize_display_hint(path: &Path) -> String {
         }
     }
 
-    match path.file_name().and_then(|n| n.to_str()) {
-        Some(name) if !name.is_empty() => name.to_owned(),
-        _ => {
-            if let Some(last) = raw.rsplit('/').find(|seg| !seg.is_empty()) {
-                let is_drive = last.len() == 2
-                    && last.as_bytes()[0].is_ascii_alphabetic()
-                    && last.as_bytes()[1] == b':';
-                if !is_drive {
-                    return last.to_owned();
-                }
-            }
-            "<redacted-path>".to_owned()
+    if let Some(last) = raw.rsplit('/').find(|seg| !seg.is_empty()) {
+        let is_drive = last.len() == 2
+            && last.as_bytes()[0].is_ascii_alphabetic()
+            && last.as_bytes()[1] == b':';
+        if !is_drive && last != "." && last != ".." {
+            return last.to_owned();
         }
     }
+    "<redacted-path>".to_owned()
 }
 
 /// 決定論的な `source_session_key`（`"<source_kind>:<upstream_id または sha256>"`）を生成する。
