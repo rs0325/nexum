@@ -11,7 +11,7 @@ use nexum_core::importer::{
     DiscoveredSourceFile, ImportError, ImportedConversation, ImportedRole, ImportedTurn,
 };
 use nexum_core::security::{
-    MAX_IMPORT_FILE_BYTES, MAX_IMPORT_SQLITE_SNAPSHOT_BYTES, SecurityError,
+    MAX_IMPORT_FILE_BYTES, MAX_IMPORT_SQLITE_DIRECT_BYTES, SecurityError,
     validate_import_source_path,
 };
 use serde_json::Value;
@@ -28,10 +28,13 @@ pub const MAX_DISCOVER_SCAN_ENTRIES: usize = 10_000;
 pub const MAX_DISCOVER_FILES: usize = 300;
 
 /// 探索結果の既定件数上限。
-pub const DEFAULT_DISCOVER_LIMIT: usize = 100;
+pub const DEFAULT_DISCOVER_LIMIT: usize = 240;
 
 /// 1 ツールアダプターあたりの探索取得上限（飢餓防止）。
 pub const PER_SOURCE_DISCOVER_CAP: usize = 100;
+
+/// 複数ツール横断探索時に各非空ツールへ優先確保する最低保証枠。
+pub const GUARANTEED_PER_SOURCE_QUOTA: usize = 15;
 
 /// プレビュー抜粋の最大文字数。
 pub const MAX_PREVIEW_EXCERPT_CHARS: usize = 240;
@@ -971,7 +974,7 @@ pub fn is_sqlite_extension(path: &Path) -> bool {
         && !lower.ends_with(".backup")
 }
 
-/// 指定ディレクトリ配下から対象 SQLite ファイル（通常ファイル・非シンボリックリンク・512 MiB 以内）を安全に列挙する。
+/// 指定ディレクトリ配下から対象 SQLite ファイル（通常ファイル・非シンボリックリンク・16 GiB 以内）を安全に列挙する。
 pub fn walk_sqlite_files(
     root: &Path,
     max_depth: usize,
@@ -984,7 +987,7 @@ pub fn walk_sqlite_files(
         return Vec::new();
     }
     if root_meta.is_file() {
-        if is_sqlite_extension(root) && root_meta.len() <= MAX_IMPORT_SQLITE_SNAPSHOT_BYTES {
+        if is_sqlite_extension(root) && root_meta.len() <= MAX_IMPORT_SQLITE_DIRECT_BYTES {
             return vec![root.to_path_buf()];
         }
         return Vec::new();
@@ -1029,7 +1032,7 @@ pub fn walk_sqlite_files(
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if meta.len() > MAX_IMPORT_SQLITE_SNAPSHOT_BYTES {
+        if meta.len() > MAX_IMPORT_SQLITE_DIRECT_BYTES {
             continue;
         }
         files.push(entry.into_path());

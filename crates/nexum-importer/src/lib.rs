@@ -38,11 +38,12 @@ pub use claude_code::{CLAUDE_CODE_NATIVE_DRIVER_ID, ClaudeCodeImporter};
 pub use cline::ClineImporter;
 pub use codex::{CODEX_NATIVE_DRIVER_ID, CodexImporter};
 pub use common::{
-    DEFAULT_DISCOVER_LIMIT, DEFAULT_MAX_DISCOVER_DEPTH, ImportedFtsMessage, MAX_DISCOVER_FILES,
-    MAX_DISCOVER_SCAN_ENTRIES, MAX_PREVIEW_EXCERPT_CHARS, MAX_UPSTREAM_SESSION_ID_BYTES,
-    PER_SOURCE_DISCOVER_CAP, conversation_to_fts_entries, conversation_to_fts_messages,
-    is_blocked_db_path, normalize_display_hint, sanitize_upstream_session_id, sha256_hex,
-    strip_utf8_bom, truncate_chars, turns_to_normalized_events, walk_regular_files,
+    DEFAULT_DISCOVER_LIMIT, DEFAULT_MAX_DISCOVER_DEPTH, GUARANTEED_PER_SOURCE_QUOTA,
+    ImportedFtsMessage, MAX_DISCOVER_FILES, MAX_DISCOVER_SCAN_ENTRIES, MAX_PREVIEW_EXCERPT_CHARS,
+    MAX_UPSTREAM_SESSION_ID_BYTES, PER_SOURCE_DISCOVER_CAP, conversation_to_fts_entries,
+    conversation_to_fts_messages, is_blocked_db_path, normalize_display_hint,
+    sanitize_upstream_session_id, sha256_hex, strip_utf8_bom, truncate_chars,
+    turns_to_normalized_events, walk_regular_files,
 };
 pub use continue_dev::ContinueDevImporter;
 pub use cursor::CursorImporter;
@@ -113,16 +114,24 @@ impl ImporterRegistry {
         self.importers.is_empty()
     }
 
-    /// ツール別枠収集後に全体最新順ソートを行う拡張候補探索 API。
+    /// ツール別最低保証枠 + 全体最新順充填を行う拡張候補探索 API。
     ///
-    /// 各アダプターから最新順で最大 `PER_SOURCE_DISCOVER_CAP` 件を収集してから
-    /// 全体を `modified_at_ms DESC, source_session_key ASC` でソートし、`limit` 件へ切り詰める。
+    /// 各アダプターから最新順で最大 `PER_SOURCE_DISCOVER_CAP` 件を収集し、
+    /// 複数ツール合算が上限を超える場合も各非空ツールに最低保証枠（最大 `GUARANTEED_PER_SOURCE_QUOTA`）を
+    /// 優先確保したうえで残り枠を全体最新順で充填する。
     pub fn discover_candidates_with_context(
         &self,
         source_kinds: Option<&[ImportSourceKind]>,
         ctx: &DiscoverContext,
         limit: Option<usize>,
     ) -> Vec<DiscoveredSessionCandidate> {
+        let final_cap = limit
+            .unwrap_or(DEFAULT_DISCOVER_LIMIT)
+            .min(MAX_DISCOVER_FILES);
+        if final_cap == 0 {
+            return Vec::new();
+        }
+
         let per_source_cap = if ctx.per_source_limit == 0 {
             PER_SOURCE_DISCOVER_CAP
         } else {
@@ -134,10 +143,19 @@ impl ImporterRegistry {
             per_source_limit: per_source_cap,
         };
 
+        let sort_candidates = |items: &mut [DiscoveredSessionCandidate]| {
+            items.sort_by(|a, b| {
+                b.file
+                    .modified_at_ms
+                    .cmp(&a.file.modified_at_ms)
+                    .then_with(|| a.file.source_session_key.cmp(&b.file.source_session_key))
+            });
+        };
+
         let mut kinds: Vec<&ImportSourceKind> = self.importers.keys().collect();
         kinds.sort_by_key(|k| k.as_str());
 
-        let mut results = Vec::new();
+        let mut non_empty_buckets: Vec<Vec<DiscoveredSessionCandidate>> = Vec::new();
         for kind in kinds {
             if let Some(filter) = source_kinds
                 && !filter.contains(kind)
@@ -146,29 +164,62 @@ impl ImporterRegistry {
             }
             if let Some(importer) = self.importers.get(kind) {
                 let mut found = importer.discover_candidates(&per_source_ctx);
-                found.sort_by(|a, b| {
-                    b.file
-                        .modified_at_ms
-                        .cmp(&a.file.modified_at_ms)
-                        .then_with(|| a.file.source_session_key.cmp(&b.file.source_session_key))
-                });
-                found.truncate(per_source_cap);
-                results.extend(found);
+                if !found.is_empty() {
+                    sort_candidates(&mut found);
+                    found.truncate(per_source_cap);
+                    non_empty_buckets.push(found);
+                }
             }
         }
 
-        results.sort_by(|a, b| {
-            b.file
-                .modified_at_ms
-                .cmp(&a.file.modified_at_ms)
-                .then_with(|| a.file.source_session_key.cmp(&b.file.source_session_key))
-        });
+        let total_count: usize = non_empty_buckets.iter().map(Vec::len).sum();
+        if non_empty_buckets.len() <= 1 || total_count <= final_cap {
+            let mut results: Vec<DiscoveredSessionCandidate> =
+                non_empty_buckets.into_iter().flatten().collect();
+            sort_candidates(&mut results);
+            results.truncate(final_cap);
+            return results;
+        }
 
-        let final_cap = limit
-            .unwrap_or(DEFAULT_DISCOVER_LIMIT)
-            .min(MAX_DISCOVER_FILES);
-        results.truncate(final_cap);
-        results
+        // Phase 1: ツール別最低保証枠（飢餓防止）
+        if final_cap < non_empty_buckets.len() {
+            let mut heads: Vec<DiscoveredSessionCandidate> = non_empty_buckets
+                .into_iter()
+                .filter_map(|mut bucket| {
+                    if bucket.is_empty() {
+                        None
+                    } else {
+                        Some(bucket.remove(0))
+                    }
+                })
+                .collect();
+            sort_candidates(&mut heads);
+            heads.truncate(final_cap);
+            return heads;
+        }
+
+        let quota = (final_cap / non_empty_buckets.len()).clamp(1, GUARANTEED_PER_SOURCE_QUOTA);
+        let mut selected = Vec::with_capacity(final_cap);
+        let mut overflow = Vec::with_capacity(total_count.saturating_sub(final_cap));
+
+        for bucket in non_empty_buckets {
+            let mut iter = bucket.into_iter();
+            for item in iter.by_ref().take(quota) {
+                selected.push(item);
+            }
+            overflow.extend(iter);
+        }
+
+        // Phase 2: 残り枠を全体最新順で充填
+        let remaining = final_cap.saturating_sub(selected.len());
+        if remaining > 0 && !overflow.is_empty() {
+            sort_candidates(&mut overflow);
+            selected.extend(overflow.into_iter().take(remaining));
+        }
+
+        // Phase 3: 最終整列
+        sort_candidates(&mut selected);
+        selected
     }
 
     /// 指定されたソース種別群（省略時は登録済み全種別）に対して候補ファイルを探索する（後方互換 API）。
@@ -369,5 +420,113 @@ mod tests {
             .parse_file(ImportSourceKind::Codex, Path::new("sample.jsonl"))
             .expect_err("unregistered importer must return error");
         assert!(matches!(err, ImportError::UnsupportedFormat(_)));
+    }
+
+    struct StubQuotaImporter {
+        kind: ImportSourceKind,
+        count: usize,
+        base_ts: u64,
+    }
+
+    impl SessionImporter for StubQuotaImporter {
+        fn source_kind(&self) -> ImportSourceKind {
+            self.kind
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Stub Quota Importer"
+        }
+
+        fn default_native_driver_id(&self) -> Option<&'static str> {
+            None
+        }
+
+        fn discover(&self, _search_roots: &[PathBuf]) -> Vec<DiscoveredSourceFile> {
+            Vec::new()
+        }
+
+        fn discover_candidates(&self, _ctx: &DiscoverContext) -> Vec<DiscoveredSessionCandidate> {
+            (0..self.count)
+                .map(|i| DiscoveredSessionCandidate {
+                    file: DiscoveredSourceFile {
+                        source_kind: self.kind,
+                        path: PathBuf::from(format!("/stub/{}/{i}.jsonl", self.kind.as_str())),
+                        source_display_hint: format!("{}/{i}.jsonl", self.kind.as_str()),
+                        source_session_key: format!("{}:sess-{i:04}", self.kind.as_str()),
+                        title: Some(format!("Session {i}")),
+                        cwd_hint: None,
+                        file_size_bytes: 128,
+                        modified_at_ms: Some(self.base_ts + i as u64),
+                    },
+                    worktree_path_hint: None,
+                    source_provider_hint: None,
+                    native_resume_driver_id: None,
+                    native_resume_available: false,
+                    estimated_turn_count: None,
+                })
+                .collect()
+        }
+
+        fn parse_file(&self, _path: &Path) -> Result<ImportedConversation, ImportError> {
+            Err(ImportError::UnsupportedFormat("stub".to_owned()))
+        }
+    }
+
+    #[test]
+    fn 複数ツール横断探索で他ツール大量ログに押し出されず各ツール最低保証枠が残る() {
+        let mut registry = ImporterRegistry::new();
+        // Codex / ClaudeCode / Antigravity は各 100 件（最新タイムスタンプ）
+        registry.register(Arc::new(StubQuotaImporter {
+            kind: ImportSourceKind::Codex,
+            count: 100,
+            base_ts: 1_750_000_000_000,
+        }));
+        registry.register(Arc::new(StubQuotaImporter {
+            kind: ImportSourceKind::ClaudeCode,
+            count: 100,
+            base_ts: 1_740_000_000_000,
+        }));
+        registry.register(Arc::new(StubQuotaImporter {
+            kind: ImportSourceKind::Antigravity,
+            count: 100,
+            base_ts: 1_730_000_000_000,
+        }));
+        // T3Code は 20 件（最古タイムスタンプ）
+        registry.register(Arc::new(StubQuotaImporter {
+            kind: ImportSourceKind::T3Code,
+            count: 20,
+            base_ts: 1_700_000_000_000,
+        }));
+
+        let ctx = DiscoverContext::default();
+
+        // 既定上限 (DEFAULT_DISCOVER_LIMIT = 240): T3 Code は必ず GUARANTEED_PER_SOURCE_QUOTA (15) 件以上残る
+        let default_res = registry.discover_candidates_with_context(None, &ctx, None);
+        assert_eq!(default_res.len(), DEFAULT_DISCOVER_LIMIT);
+        let t3_default_count = default_res
+            .iter()
+            .filter(|c| c.file.source_kind == ImportSourceKind::T3Code)
+            .count();
+        assert!(
+            t3_default_count >= GUARANTEED_PER_SOURCE_QUOTA,
+            "T3 Code must retain at least {GUARANTEED_PER_SOURCE_QUOTA} items, got {t3_default_count}"
+        );
+
+        // limit = 100 指定時も T3 Code は 15 件保証される
+        let lim100_res = registry.discover_candidates_with_context(None, &ctx, Some(100));
+        assert_eq!(lim100_res.len(), 100);
+        let t3_lim100_count = lim100_res
+            .iter()
+            .filter(|c| c.file.source_kind == ImportSourceKind::T3Code)
+            .count();
+        assert_eq!(t3_lim100_count, GUARANTEED_PER_SOURCE_QUOTA);
+
+        // limit = 3 (< 非空ツール数 4): 各ツール先頭から最新 3 件を返す
+        let lim3_res = registry.discover_candidates_with_context(None, &ctx, Some(3));
+        assert_eq!(lim3_res.len(), 3);
+
+        // limit = 0: 空配列
+        let lim0_res = registry.discover_candidates_with_context(None, &ctx, Some(0));
+        assert!(lim0_res.is_empty());
     }
 }
