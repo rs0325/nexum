@@ -10,6 +10,7 @@ import type {
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
+import { PathPickerInput } from "../components/PathPickerInput";
 import { useAction } from "../components/useAction";
 import { isLeaseEnded, useCore, useCoreState } from "../core-store";
 import { formatTime, parsePort, RevokeLeaseButton, RpcErrorNotice, useNow, useVisibleTargets } from "./remoteShared";
@@ -190,10 +191,7 @@ function TargetForm({ workspaceId, targets, onDone }: { workspaceId: string; tar
       </label>
       {authKind === "private_key_file" && (
         <>
-          <label>
-            <span>{t("remotes.keyPath")}</span>
-            <input className="mono" required value={keyPath} onChange={(e) => setKeyPath(e.target.value)} />
-          </label>
+          <PathPickerInput label={t("remotes.keyPath")} fieldClassName="rp-wide" mode="file" required defaultPath="~/.ssh" value={keyPath} onChange={setKeyPath} />
           <label>
             <span>{t("remotes.passphrase")}</span>
             <input

@@ -82,6 +82,33 @@ describe("DbInspectorPanel", () => {
     expect(document.body.innerHTML).not.toContain("pg-p@ss");
   });
 
+  it("SQLite のパスはワークスペースのルートから SQLite フィルタ付きで参照できる", async () => {
+    const invoke = vi.fn(async () => ({ canceled: false, path: "/w/data/app.sqlite" }));
+    window.__TAURI_INTERNALS__ = { invoke } as unknown as TauriInternals;
+    try {
+      const { callsOf } = await mountPanel(
+        { "db.profile.list": () => ({ profiles: [] }), "db.profile.create": () => dbProfile("p1") },
+        <DbInspectorPanel workspaceId="w1" onOpenInbox={vi.fn()} />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "プロファイルを追加" }));
+      const form = screen.getByRole("form", { name: "プロファイルを追加" });
+      fireEvent.change(input("名前"), { target: { value: "local" } });
+      fireEvent.change(input("エンジン"), { target: { value: "sqlite" } });
+      fireEvent.click(screen.getByRole("button", { name: "SQLite ファイルのパスを参照" }));
+      await settle();
+      expect(invoke).toHaveBeenCalledWith("desktop_pick_file", {
+        title: "ファイルを選択",
+        defaultPath: "/w",
+        filters: [{ name: "SQLite Database", extensions: ["sqlite", "db", "sqlite3"] }],
+      });
+      expect(input("SQLite ファイルのパス").value).toBe("/w/data/app.sqlite");
+      fireEvent.submit(form);
+      expect(callsOf("db.profile.create")).toEqual([expect.objectContaining({ engine: "sqlite", sqlite_path: "/w/data/app.sqlite" })]);
+    } finally {
+      delete window.__TAURI_INTERNALS__;
+    }
+  });
+
   it("入力中の SQL をデバウンスして判定し、READ-ONLY / WRITE-GATED のピルを切り替える", async () => {
     const { callsOf } = await mountPanel(
       {

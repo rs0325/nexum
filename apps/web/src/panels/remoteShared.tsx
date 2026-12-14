@@ -48,23 +48,31 @@ export function parsePort(raw: string): number | null {
 
 /**
  * 最新の要求だけを反映する非同期操作。新しい `run` か `reset` で、それ以前の要求の応答・エラー・実行中状態を破棄する。
- * 古い要求の完了を待たずに次の要求を出せる。
+ * 古い要求の完了を待たずに次の要求を出せる。アンマウント後の応答では状態を更新しない。
  */
 export function useLatestRequest() {
   const generation = useRef(0);
+  const mountedRef = useRef(true);
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<unknown>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const run = async <T,>(request: () => Promise<T>, apply: (result: T) => void): Promise<void> => {
     const id = ++generation.current;
+    const latest = () => mountedRef.current && id === generation.current;
     setPending(true);
     setFailure(null);
     try {
       const result = await request();
-      if (id === generation.current) apply(result);
+      if (latest()) apply(result);
     } catch (err) {
-      if (id === generation.current) setFailure(err);
+      if (latest()) setFailure(err);
     } finally {
-      if (id === generation.current) setPending(false);
+      if (latest()) setPending(false);
     }
   };
   const reset = () => {

@@ -993,5 +993,31 @@
       "empty": "No matching terms."
     },
     "mobileMenu": "Glossary & assist"
+  },
+  "pathPicker": {
+    "browse": "Browse…",
+    "browseFor": "Browse for {{label}}",
+    "selectDirectory": "Select folder",
+    "selectFile": "Select file",
+    "confirmDirectory": "Select this folder",
+    "confirmFile": "Select this file",
+    "cancel": "Cancel",
+    "quickRoots": "Locations",
+    "home": "Home",
+    "desktop": "Desktop",
+    "parent": "Parent folder",
+    "pathInput": "Current path",
+    "go": "Go",
+    "refresh": "Reload",
+    "breadcrumb": "Breadcrumb",
+    "showHidden": "Show hidden files",
+    "filterOnly": "Show only {{filter}}",
+    "entries": "Folder contents",
+    "loading": "Loading…",
+    "empty": "No items",
+    "truncated": "Showing the first {{count}} items. Type a subfolder path in the path field to open it directly.",
+    "error": "Couldn't load the folder",
+    "noSelection": "No file selected",
+    "outsideRoot": "Paths outside the workspace ({{root}}) can't be used."
   }
 }

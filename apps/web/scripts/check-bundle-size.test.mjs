@@ -263,6 +263,22 @@ describe("check-bundle-size", () => {
     }
   });
 
+  it("v1.3 パス参照: path-browser を登録し、署名・ファイル名による初期チャンク混入と遅延チャンク欠落を検出する", () => {
+    assertRegisteredLazyChunks([{ label: "path-browser", fileName: "LocalPathBrowserModal-a1b2c3.js" }]);
+
+    const dir = createMockDist({ initialJs: 'const x = "data-path-browser-modal-root";' });
+    try {
+      const result = checkBundleSize({ distDir: dir });
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.leaks.includes("path-browser → assets/index-abc123.js"),
+        `署名による path-browser の初期チャンク混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("異常系 5: ファイル名マッチによる遅延ライブラリ混入を検出し、不明引数 (--unknown) を拒否する", () => {
     const dir = createMockDist({
       initialJsName: "dockview-initial-999.js",
