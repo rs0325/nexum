@@ -296,9 +296,17 @@ fn sqliteファイルと64mib超ファイルは確実に拒否される() {
 
     let registry = ImporterRegistry::with_builtin_and_extensions();
     let err = registry
-        .parse(ImportSourceKind::T3Code, &sqlite_path)
-        .expect_err("sqlite must be rejected");
+        .parse(ImportSourceKind::ClaudeCode, &sqlite_path)
+        .expect_err("text-only importer must reject sqlite with InvalidSourcePath");
     assert!(matches!(err, ImportError::InvalidSourcePath(_)));
+
+    let t3_err = registry
+        .parse(ImportSourceKind::T3Code, &sqlite_path)
+        .expect_err("truncated sqlite must fail safely");
+    assert!(matches!(
+        t3_err,
+        ImportError::ParseFailed(_) | ImportError::UnsupportedFormat(_)
+    ));
 
     let huge_path = dir.path().join("huge.jsonl");
     let huge_file = File::create(&huge_path).expect("create huge file");
@@ -561,6 +569,10 @@ fn windowsパス正規化とmap_security_errorが個人パスを露出しない(
     assert_eq!(h2, "~");
     assert!(!h2.contains("bob"));
 
+    // 非 ASCII ドライブ配下パスでも UTF-8 境界スライスパニックしない
+    let h_ja = normalize_display_hint(Path::new(r"C:\a日本語\repo"));
+    assert_eq!(h_ja, "repo");
+
     let err = map_security_error(SecurityError::PathNotFound(
         r"\\?\C:\Users\alice\secret\session.jsonl".to_owned(),
     ));
@@ -602,6 +614,9 @@ fn rfc3339コンパクトオフセットと不正末尾を正しく判定する(
         parse_timestamp_ms(&json!("2026-04-10T00:00:00+09:60")),
         None
     );
+    // 非 ASCII タイムゾーンでも UTF-8 境界スライスパニックしない
+    assert_eq!(parse_timestamp_ms(&json!("2026-04-10T00:00:00+あa")), None);
+    assert_eq!(parse_timestamp_ms(&json!("2026-04-10T00:00:00+あ:a")), None);
 }
 
 #[test]

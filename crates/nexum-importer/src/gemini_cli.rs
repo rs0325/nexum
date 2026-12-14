@@ -1,18 +1,21 @@
 //! Gemini CLI (`~/.gemini/tmp/**/chats/session-*.{json,jsonl}`) 読み取り専用セッションインポーター。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use nexum_contracts::ImportSourceKind;
 use nexum_core::importer::{
-    DiscoveredSourceFile, ImportError, ImportedConversation, ImportedRole, ImportedTurn,
-    SessionImporter,
+    DiscoverContext, DiscoveredSessionCandidate, DiscoveredSourceFile, ImportError,
+    ImportedConversation, ImportedRole, ImportedSessionBundle, ImportedTurn, SessionImporter,
 };
 use serde_json::Value;
 
 use crate::common::{
-    DEFAULT_MAX_DISCOVER_DEPTH, MAX_DISCOVER_FILES, ParsedDoc, build_conversation,
-    build_discovered_file, default_home_dir, extract_text_from_value, parse_jsonl_tolerant,
-    parse_timestamp_ms, read_verified_file, strip_utf8_bom, value_to_preview, walk_regular_files,
+    DEFAULT_MAX_DISCOVER_DEPTH, FAST_SCAN_BYTES, MAX_DISCOVER_FILES, MAX_TITLE_CHARS,
+    PER_SOURCE_DISCOVER_CAP, ParsedDoc, build_conversation, build_discovered_file, dedup_paths,
+    extract_text_from_value, make_source_session_key, normalize_display_hint, parse_jsonl_tolerant,
+    parse_timestamp_ms, read_file_head_and_tail, read_verified_file, sanitize_upstream_session_id,
+    strip_utf8_bom, truncate_chars, value_to_preview, walk_regular_files,
 };
 
 /// Gemini CLI 用 Layer 2 ネイティブ再開ドライバー ID。
@@ -22,14 +25,41 @@ pub const GEMINI_CLI_NATIVE_DRIVER_ID: &str = "acp:gemini";
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GeminiCliImporter;
 
+/// 環境変数参照を注入可能な Gemini CLI 既定探索ルート解決（3OS 決定論的テスト対応）。
+pub fn resolve_default_roots_with_env<F>(get_env: F) -> Vec<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut roots = Vec::new();
+    if let Some(base) = get_env("GEMINI_CLI_HOME").filter(|s| !s.trim().is_empty()) {
+        roots.push(PathBuf::from(base.trim()).join("tmp"));
+    }
+    let home = get_env("USERPROFILE")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| get_env("HOME").filter(|s| !s.trim().is_empty()))
+        .map(|s| PathBuf::from(s.trim()));
+    if let Some(h) = home {
+        roots.push(h.join(".gemini").join("tmp"));
+    }
+    dedup_paths(roots)
+}
+
 impl GeminiCliImporter {
     fn default_roots() -> Vec<PathBuf> {
-        default_home_dir()
-            .map(|home| vec![home.join(".gemini").join("tmp")])
-            .unwrap_or_default()
+        resolve_default_roots_with_env(|k| std::env::var(k).ok())
+    }
+
+    fn is_in_antigravity_subtree(path: &Path) -> bool {
+        path.components().any(|c| {
+            let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+            s == "antigravity" || s == "antigravity-cli" || s == "antigravity-acp"
+        })
     }
 
     fn is_candidate_file(path: &Path, is_default_root: bool) -> bool {
+        if Self::is_in_antigravity_subtree(path) {
+            return false;
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -222,6 +252,14 @@ impl GeminiCliImporter {
                 "JSON document uses OpenCode 'info' wrapper".to_owned(),
             ));
         }
+        if obj.contains_key("requests")
+            || obj.contains_key("history")
+            || obj.contains_key("workspaceDirectory")
+        {
+            return Err(ImportError::UnsupportedFormat(
+                "JSON document matches another tool format".to_owned(),
+            ));
+        }
 
         let messages = obj
             .get("messages")
@@ -285,7 +323,12 @@ impl GeminiCliImporter {
                 return;
             };
             let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-            if kind == "thread_meta" {
+            if kind == "thread_meta"
+                || obj.contains_key("step_index")
+                || obj.contains_key("conversation_id")
+                || obj.contains_key("conversationId")
+                || obj.get("kind").is_some_and(Value::is_number)
+            {
                 is_t3_export = true;
                 return;
             }
@@ -342,6 +385,73 @@ impl GeminiCliImporter {
             skipped_lines,
         })
     }
+    fn fast_scan_candidate(&self, path: &Path) -> Option<DiscoveredSessionCandidate> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        if ext.as_deref() == Some("jsonl") {
+            let (canonical, head_text, _tail, file_size, modified_at_ms) =
+                read_file_head_and_tail(path, FAST_SCAN_BYTES, 0).ok()?;
+            let doc = Self::parse_jsonl_doc(&head_text).ok()?;
+            if doc.turns.is_empty() {
+                // 1 行目にメタデータがあり 2 行目の巨大ターン (> 64 KiB) で先頭チャンクのターン数が 0 になった場合は下のフルパースへフォールバック
+                if !(file_size > FAST_SCAN_BYTES as u64 && doc.upstream_id.is_some()) {
+                    return None;
+                }
+            } else if let Some(id) = sanitize_upstream_session_id(doc.upstream_id) {
+                let display_hint = normalize_display_hint(&canonical);
+                let title = doc
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, MAX_TITLE_CHARS))
+                    .or_else(|| {
+                        doc.turns
+                            .iter()
+                            .find(|t| t.role == ImportedRole::User && !t.text.trim().is_empty())
+                            .or_else(|| doc.turns.iter().find(|t| !t.text.trim().is_empty()))
+                            .and_then(|t| t.text.lines().find(|l| !l.trim().is_empty()))
+                            .map(|l| truncate_chars(l.trim(), MAX_TITLE_CHARS))
+                    })
+                    .or_else(|| Some(display_hint.clone()));
+                return Some(DiscoveredSessionCandidate {
+                    file: DiscoveredSourceFile {
+                        source_kind: ImportSourceKind::GeminiCli,
+                        path: canonical,
+                        source_display_hint: display_hint,
+                        source_session_key: make_source_session_key(
+                            ImportSourceKind::GeminiCli,
+                            Some(&id),
+                            "",
+                        ),
+                        title,
+                        cwd_hint: doc.cwd_hint,
+                        file_size_bytes: file_size,
+                        modified_at_ms,
+                    },
+                    worktree_path_hint: None,
+                    source_provider_hint: Some(GEMINI_CLI_NATIVE_DRIVER_ID.to_owned()),
+                    native_resume_driver_id: Some(GEMINI_CLI_NATIVE_DRIVER_ID.to_owned()),
+                    native_resume_available: true,
+                    estimated_turn_count: None,
+                });
+            }
+        }
+
+        let conv = self.parse_file(path).ok()?;
+        let file = build_discovered_file(self.source_kind(), path.to_path_buf(), &conv);
+        Some(DiscoveredSessionCandidate {
+            file,
+            worktree_path_hint: None,
+            source_provider_hint: Some(GEMINI_CLI_NATIVE_DRIVER_ID.to_owned()),
+            native_resume_driver_id: conv.native_resume_driver_id,
+            native_resume_available: conv.native_resume_supported,
+            estimated_turn_count: Some(conv.turns.len() as u32),
+        })
+    }
 }
 
 impl SessionImporter for GeminiCliImporter {
@@ -358,24 +468,44 @@ impl SessionImporter for GeminiCliImporter {
     }
 
     fn discover(&self, search_roots: &[PathBuf]) -> Vec<DiscoveredSourceFile> {
-        let is_default_root = search_roots.is_empty();
+        let ctx = DiscoverContext {
+            explicit_roots: search_roots.to_vec(),
+            registered_workspace_roots: Vec::new(),
+            per_source_limit: MAX_DISCOVER_FILES,
+        };
+        self.discover_candidates(&ctx)
+            .into_iter()
+            .map(|c| c.file)
+            .collect()
+    }
+
+    fn discover_candidates(&self, ctx: &DiscoverContext) -> Vec<DiscoveredSessionCandidate> {
+        let limit = if ctx.per_source_limit == 0 {
+            PER_SOURCE_DISCOVER_CAP
+        } else {
+            ctx.per_source_limit.min(MAX_DISCOVER_FILES)
+        };
+        let is_default_root = ctx.explicit_roots.is_empty();
         let roots = if is_default_root {
             Self::default_roots()
         } else {
-            search_roots.to_vec()
+            ctx.explicit_roots.clone()
         };
 
+        let mut seen_keys = HashSet::new();
         let mut discovered = Vec::new();
         for root in roots {
             for path in walk_regular_files(&root, DEFAULT_MAX_DISCOVER_DEPTH) {
-                if discovered.len() >= MAX_DISCOVER_FILES {
+                if discovered.len() >= limit {
                     return discovered;
                 }
                 if !Self::is_candidate_file(&path, is_default_root) {
                     continue;
                 }
-                if let Ok(conv) = self.parse_file(&path) {
-                    discovered.push(build_discovered_file(self.source_kind(), path, &conv));
+                if let Some(cand) = self.fast_scan_candidate(&path)
+                    && seen_keys.insert(cand.file.source_session_key.clone())
+                {
+                    discovered.push(cand);
                 }
             }
         }
@@ -406,5 +536,27 @@ impl SessionImporter for GeminiCliImporter {
             doc.turns,
             doc.skipped_lines,
         )
+    }
+
+    fn parse_session(
+        &self,
+        path: &Path,
+        source_session_key: Option<&str>,
+    ) -> Result<ImportedSessionBundle, ImportError> {
+        let conversation = self.parse_file(path)?;
+        if let Some(expected_key) = source_session_key.map(str::trim).filter(|s| !s.is_empty())
+            && conversation.source_session_key != expected_key
+        {
+            return Err(ImportError::ParseFailed(format!(
+                "requested source_session_key '{expected_key}' did not match '{}'",
+                conversation.source_session_key
+            )));
+        }
+        Ok(ImportedSessionBundle {
+            conversation,
+            worktree_path_hint: None,
+            source_provider_hint: Some(GEMINI_CLI_NATIVE_DRIVER_ID.to_owned()),
+            model_hint: None,
+        })
     }
 }

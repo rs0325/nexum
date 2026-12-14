@@ -1,7 +1,8 @@
 //! 共通の安全読み取り・SHA-256・JSONL 耐障害パーサ・正規化変換ヘルパー。
 
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -9,7 +10,10 @@ use nexum_contracts::{ImportSourceKind, NormalizedAgentEvent, TurnStopReason};
 use nexum_core::importer::{
     DiscoveredSourceFile, ImportError, ImportedConversation, ImportedRole, ImportedTurn,
 };
-use nexum_core::security::{MAX_IMPORT_FILE_BYTES, SecurityError, validate_import_source_path};
+use nexum_core::security::{
+    MAX_IMPORT_FILE_BYTES, MAX_IMPORT_SQLITE_SNAPSHOT_BYTES, SecurityError,
+    validate_import_source_path,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
@@ -40,6 +44,9 @@ pub const MAX_TOOL_PREVIEW_CHARS: usize = 2000;
 
 /// 上流セッション ID の最大バイト長。
 pub const MAX_UPSTREAM_SESSION_ID_BYTES: usize = 256;
+
+/// 高速メタデータ探索時に読み取る先頭・末尾チャンクの上限バイト数（64 KiB）。
+pub const FAST_SCAN_BYTES: usize = 64 * 1024;
 
 /// 探索時も絶対に開かない内部データベースファイル拡張子一覧。
 const BLOCKED_DB_SUFFIXES: &[&str] = &[
@@ -172,15 +179,15 @@ pub fn default_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
             .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
     }
     #[cfg(not(windows))]
     {
         std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
             .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
     }
 }
@@ -324,7 +331,11 @@ fn redact_user_home_pattern(normalized: &str) -> Option<String> {
     let bytes = normalized.as_bytes();
     if bytes.len() >= 9 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let after_drive = &normalized[2..];
-        if after_drive.len() >= 7 && after_drive[..7].eq_ignore_ascii_case("/Users/") {
+        if after_drive
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"/Users/"))
+        {
             let rest = &after_drive[7..];
             if let Some(slash_idx) = rest.find('/') {
                 return Some(format!("~{}", &rest[slash_idx..]));
@@ -560,6 +571,9 @@ fn parse_rfc3339_ms(input: &str) -> Option<u64> {
     let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
         0
     } else if rest.starts_with('+') || rest.starts_with('-') {
+        if !rest.is_ascii() {
+            return None;
+        }
         let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
         let (h_str, m_str) = if rest.len() == 6 && rest.as_bytes()[3] == b':' {
             (&rest[1..3], &rest[4..6])
@@ -939,4 +953,242 @@ pub fn build_discovered_file(
         file_size_bytes,
         modified_at_ms,
     }
+}
+
+/// SQLite データベース本体の拡張子（`.sqlite`, `.sqlite3`, `.db`, `.vscdb`）かどうかを判定する。
+pub fn is_sqlite_extension(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.contains(':') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("sqlite" | "sqlite3" | "db" | "vscdb")
+    ) && !lower.ends_with("-wal")
+        && !lower.ends_with("-shm")
+        && !lower.ends_with("-journal")
+        && !lower.ends_with(".backup")
+}
+
+/// 指定ディレクトリ配下から対象 SQLite ファイル（通常ファイル・非シンボリックリンク・512 MiB 以内）を安全に列挙する。
+pub fn walk_sqlite_files(
+    root: &Path,
+    max_depth: usize,
+    allowed_file_names: &[&str],
+) -> Vec<PathBuf> {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return Vec::new();
+    };
+    if root_meta.file_type().is_symlink() {
+        return Vec::new();
+    }
+    if root_meta.is_file() {
+        if is_sqlite_extension(root) && root_meta.len() <= MAX_IMPORT_SQLITE_SNAPSHOT_BYTES {
+            return vec![root.to_path_buf()];
+        }
+        return Vec::new();
+    }
+    if !root_meta.is_dir() {
+        return Vec::new();
+    }
+
+    let mut files = Vec::new();
+    let mut scanned: usize = 0;
+    for entry in WalkDir::new(root)
+        .max_depth(max_depth)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
+    {
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_DISCOVER_SCAN_ENTRIES {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !is_sqlite_extension(path) {
+            continue;
+        }
+        if !allowed_file_names.is_empty() {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !allowed_file_names
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+            {
+                continue;
+            }
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() > MAX_IMPORT_SQLITE_SNAPSHOT_BYTES {
+            continue;
+        }
+        files.push(entry.into_path());
+        if files.len() >= MAX_DISCOVER_FILES {
+            break;
+        }
+    }
+    files
+}
+
+/// バイト列を UTF-8 境界まで安全に切り詰めて文字列化する（末尾の不完全 UTF-8 シーケンスを除去）。
+fn utf8_prefix_lossless_truncate(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            if err.error_len().is_none() {
+                // 末尾が不完全なマルチバイト文字で切れたケースのみ切り詰める
+                String::from_utf8_lossy(&bytes[..valid_up_to]).into_owned()
+            } else {
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+        }
+    }
+}
+
+/// 先頭・末尾高速サンプリング結果タプル。
+pub type HeadTailSample = (PathBuf, String, Option<String>, u64, Option<u64>);
+
+/// 高速メタデータ探索向けに、ファイル先頭最大 `max_head_bytes` と必要に応じて末尾最大 `max_tail_bytes` のみを読み取る。
+///
+/// 戻り値: `(正規化パス, 先頭テキスト, 末尾テキスト(先頭で全文読了時は None), ファイルサイズ, 更新時刻ms)`。
+pub fn read_file_head_and_tail(
+    path: &Path,
+    max_head_bytes: usize,
+    max_tail_bytes: usize,
+) -> Result<HeadTailSample, ImportError> {
+    let canonical = validate_import_source_path(path).map_err(map_security_error)?;
+    let hint = normalize_display_hint(&canonical);
+    let mut file = File::open(&canonical)
+        .map_err(|err| ImportError::Io(format!("failed to open {hint}: {err}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| ImportError::Io(format!("failed to stat {hint}: {err}")))?;
+    if !meta.is_file() {
+        return Err(ImportError::InvalidSourcePath(format!(
+            "import source must be a regular file: {hint}"
+        )));
+    }
+    let file_size = meta.len();
+    if file_size > MAX_IMPORT_FILE_BYTES {
+        return Err(ImportError::FileTooLarge {
+            path: hint,
+            size_bytes: file_size,
+            limit_bytes: MAX_IMPORT_FILE_BYTES,
+        });
+    }
+    let modified_at_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+
+    let head_cap = (max_head_bytes as u64).min(file_size) as usize;
+    let mut head_bytes = Vec::with_capacity(head_cap);
+    (&file)
+        .take(max_head_bytes as u64)
+        .read_to_end(&mut head_bytes)
+        .map_err(|err| ImportError::Io(format!("failed to read head of {hint}: {err}")))?;
+
+    let mut head_text = utf8_prefix_lossless_truncate(&head_bytes);
+    let truncated_head = file_size > head_bytes.len() as u64;
+    if truncated_head && let Some(last_nl) = head_text.rfind('\n') {
+        head_text.truncate(last_nl + 1);
+    }
+
+    let tail_text = if truncated_head && max_tail_bytes > 0 {
+        let start = file_size.saturating_sub(max_tail_bytes as u64);
+        if file.seek(SeekFrom::Start(start)).is_ok() {
+            let mut tail_bytes = Vec::new();
+            if (&file)
+                .take(max_tail_bytes as u64)
+                .read_to_end(&mut tail_bytes)
+                .is_ok()
+            {
+                let start_idx = tail_bytes
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let slice = &tail_bytes[start_idx..];
+                let text = String::from_utf8_lossy(slice).into_owned();
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((canonical, head_text, tail_text, file_size, modified_at_ms))
+}
+
+/// JSON オブジェクトから最初に非空文字列を持つキーの値を取得する。
+pub fn extract_non_empty_str(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<String> {
+    for key in keys {
+        if let Some(s) = obj
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+/// `source_session_key` から `"<source_kind>:"` 接頭辞を剥がした生 ID 部分を返す。
+pub fn strip_source_key_prefix(raw_key: &str, kind: ImportSourceKind) -> &str {
+    let trimmed = raw_key.trim();
+    let prefix = format!("{}:", kind.as_str());
+    trimmed.strip_prefix(&prefix).unwrap_or(trimmed)
+}
+
+/// パス一覧の順序を維持したまま重複を除去する。
+pub fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let norm = {
+            let s = p.to_string_lossy().replace('\\', "/");
+            #[cfg(windows)]
+            {
+                s.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                s
+            }
+        };
+        if seen.insert(norm) {
+            out.push(p);
+        }
+    }
+    out
 }
