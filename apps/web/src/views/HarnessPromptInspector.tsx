@@ -1,6 +1,7 @@
 import type { HarnessConfig, HarnessInspectPromptResult } from "@nexum/rpc-types";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { ModelIcon } from "../components/icons";
 import { useCore } from "../core-store";
 import { StudioError } from "./StudioError";
 
@@ -66,9 +67,11 @@ export function HarnessPromptInspector({
 
   const route = result?.resolved_model;
   return (
-    <aside className="hs-pane hs-inspector" aria-labelledby="hs-inspector-title">
-      <header className="hs-section-header">
-        <h2 id="hs-inspector-title">{t("harness.inspector.title")}</h2>
+    <section className="hs-panel hs-inspector" aria-labelledby="hs-inspector-title">
+      <header className="hs-panel-header">
+        <h3 id="hs-inspector-title" className="hs-panel-title">
+          {t("harness.inspector.title")}
+        </h3>
         {loading && config && <span className="hs-hint">{t("harness.inspector.updating")}</span>}
       </header>
       <div className="hs-inspector-body">
@@ -98,6 +101,7 @@ export function HarnessPromptInspector({
                 <div>
                   <dt>{t("harness.inspector.model")}</dt>
                   <dd className="mono">
+                    <ModelIcon provider={route.provider_id} model={route.model_id} />
                     {route.provider_id}/{route.model_id}
                     {route.reasoning_effort && <span className="tag">{route.reasoning_effort}</span>}
                   </dd>
@@ -132,6 +136,6 @@ export function HarnessPromptInspector({
           </>
         )}
       </div>
-    </aside>
+    </section>
   );
 }

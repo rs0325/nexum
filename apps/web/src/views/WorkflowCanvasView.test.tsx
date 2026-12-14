@@ -1,7 +1,13 @@
 import type { AttentionItem, CanvasGetGraphResult, LeaseRecord, WorkflowLeaseBadge, WorkflowNode } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import type { ComponentType } from "react";
+import type { ComponentType, ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  getAppearanceSettings,
+  resetAppearanceSettingsForTests,
+  saveBackgroundImage,
+  setBackgroundMode,
+} from "../appearance/appearanceStore";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import { registerCanvasNodeExtension, unregisterCanvasNodeExtension } from "../extensions";
@@ -17,6 +23,7 @@ interface FlowNode {
 }
 
 interface FlowProps {
+  children?: ReactNode;
   nodes: FlowNode[];
   nodeTypes: Record<string, ComponentType<{ id: string; data: unknown; selected: boolean; type: string }>>;
   proOptions?: unknown;
@@ -49,10 +56,11 @@ vi.mock("@xyflow/react", () => ({
             </div>
           );
         })}
+        {props.children}
       </div>
     );
   },
-  Background: () => null,
+  Background: () => <div data-testid="flow-background" />,
   Controls: () => null,
   Handle: () => null,
   Position: { Top: "top", Bottom: "bottom" },
@@ -176,6 +184,40 @@ describe("WorkflowCanvasView", () => {
     cleanup();
     vi.useRealTimers();
     unregisterCanvasNodeExtension("gate");
+    localStorage.clear();
+    resetAppearanceSettingsForTests();
+  });
+
+  it("ツールバーのドット背景トグルで Background の描画を切り替え、設定を永続化する", async () => {
+    await setup({ workspace_id: "w1", nodes: [node("a")], edges: [] });
+    const toggle = screen.getByRole("button", { name: "Canvas ドット背景" });
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("flow-background")).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByTestId("flow-background")).toBeNull();
+    expect(getAppearanceSettings().canvasDotGrid).toBe(false);
+    expect(Object.values({ ...localStorage }).some((raw) => String(raw).includes('"canvasDotGrid":false'))).toBe(true);
+
+    fireEvent.click(toggle);
+    expect(screen.getByTestId("flow-background")).toBeTruthy();
+  });
+
+  it("Canvas に背景画像が設定されているときだけ data-has-custom-bg を付ける", async () => {
+    const { view } = await setup({ workspace_id: "w1", nodes: [node("a")], edges: [] });
+    const root = view.container.querySelector(".nx-canvas")!;
+    expect(root.hasAttribute("data-has-custom-bg")).toBe(false);
+
+    await act(async () => {
+      await saveBackgroundImage("unified", new File(["png"], "bg.png", { type: "image/png" }));
+    });
+    // 背景モードが「なし」なら画像があっても透過しない。
+    expect(root.hasAttribute("data-has-custom-bg")).toBe(false);
+    act(() => setBackgroundMode("unified"));
+    expect(root.getAttribute("data-has-custom-bg")).toBe("true");
+    act(() => setBackgroundMode("per_view"));
+    expect(root.hasAttribute("data-has-custom-bg")).toBe(false);
   });
 
   it("5 色の状態をノードへ投影し、標準 attribution を隠さず、未保存ノードを階層深さで自動配置する", async () => {

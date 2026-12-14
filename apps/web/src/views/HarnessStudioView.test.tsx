@@ -154,26 +154,82 @@ describe("HarnessStudioView", () => {
   });
 
 
-  it("一覧にスコープを表示し、組み込みは削除不可、7 軸タブを切り替えられる", async () => {
-    const { view } = await setup();
+  it("ハーネス選択にスコープを表示し、組み込みは削除不可、縦タブを 2 セクションに分けて並べる", async () => {
+    const { view, settle } = await setup();
     expect(view.container.querySelector('[data-harness-studio-root="true"]')).not.toBeNull();
-    const list = screen.getByRole("list", { name: "ハーネス" });
-    expect(within(list).getByText("Built-in")).toBeTruthy();
-    expect(within(list).getByText("Workspace")).toBeTruthy();
+    const picker = screen.getByRole("combobox", { name: "ハーネス" }) as HTMLSelectElement;
+    expect([...picker.options].map((o) => o.textContent)).toEqual(["Default [Built-in]", "Custom [Workspace]"]);
+    expect(picker.value).toBe("default");
     expect(screen.getByRole("button", { name: "削除" }).hasAttribute("disabled")).toBe(true);
-    expect(screen.getByRole("button", { name: "ワークスペースへ上書き作成" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "上書き作成" }).getAttribute("title")).toBe("ワークスペースへ上書き作成");
 
-    const tabs = screen.getAllByRole("tab").map((tab) => tab.textContent);
-    expect(tabs).toEqual(["Prompt", "Context", "Tools & MCP", "Policy & Budget", "Hooks (6)", "Models", "Workflow DAG"]);
-    expect((screen.getByLabelText("AGENTS.md を自動読込") as HTMLInputElement).checked).toBe(true);
-    fireEvent.click(screen.getByRole("tab", { name: "Hooks (6)" }));
-    expect(screen.getByText("on_stop_check")).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "Workflow DAG" }));
-    expect((screen.getByLabelText("ワークフロー ID") as HTMLInputElement).value).toBe("pipeline");
+    const settings = screen.getByRole("tablist", { name: "ハーネス設定" });
+    expect(settings.getAttribute("aria-orientation")).toBe("vertical");
+    expect(within(settings).getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "Prompt",
+      "Context",
+      "Tools & MCP",
+      "Policy & Budget",
+      "Hooks (6)",
+      "Models",
+      "Workflow DAG",
+      "TOML 編集",
+    ]);
+    const tools = screen.getByRole("tablist", { name: "ツール・管理" });
+    expect(within(tools).getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+      "Prompt Inspector",
+      "プロバイダ API キー",
+      "ワークフロー実行履歴",
+    ]);
+    // ワークフロー起動フォームは Workflow DAG タブ以外のフォームへ出さない。
+    expect(screen.queryByLabelText("目標プロンプト")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /Custom/ }));
-    await act(async () => {});
+    fireEvent.change(picker, { target: { value: "custom" } });
+    await settle();
     expect(screen.getByRole("button", { name: "削除" }).hasAttribute("disabled")).toBe(false);
+    expect(screen.queryByRole("button", { name: "上書き作成" })).toBeNull();
+  });
+
+  it("縦タブで 11 ビューすべてを右ペインへ切り替えて表示する", async () => {
+    const { settle } = await setup({ "workflow.list": () => ({ runs: [run] }) });
+    const open = (name: string | RegExp) => {
+      const tab = screen.getByRole("tab", { name });
+      fireEvent.click(tab);
+      expect(tab.getAttribute("aria-selected")).toBe("true");
+    };
+    expect((screen.getByLabelText("AGENTS.md を自動読込") as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText("表示名") as HTMLInputElement).value).toBe("Default");
+    open("Context");
+    expect((screen.getByLabelText("保持する直近ターン数") as HTMLInputElement).value).toBe("6");
+    open("Tools & MCP");
+    expect(screen.getByText("ネイティブツール")).toBeTruthy();
+    open("Policy & Budget");
+    expect(screen.getByLabelText("max_cost_usd")).toBeTruthy();
+    open("Hooks (6)");
+    expect(screen.getByText("on_stop_check")).toBeTruthy();
+    open("Models");
+    const routes = screen.getByRole("list", { name: "Models" });
+    expect(within(routes).getByText("openai/model-a")).toBeTruthy();
+    expect(routes.querySelector('[data-model-brand="openai"]')).not.toBeNull();
+    open("Workflow DAG");
+    expect((screen.getByLabelText("ワークフロー ID") as HTMLInputElement).value).toBe("pipeline");
+    expect(screen.getByLabelText("目標プロンプト")).toBeTruthy();
+    open("TOML 編集");
+    expect((screen.getByLabelText("TOML ソース") as HTMLTextAreaElement).value).toBe('name = "default"\n');
+    open("Prompt Inspector");
+    await settle(INSPECT_DEBOUNCE_MS + 50);
+    expect(screen.getByTestId("inspector-total").textContent).toBe((1234).toLocaleString());
+    expect(document.querySelector('.hs-inspector [data-model-brand="openai"]')).not.toBeNull();
+    open("プロバイダ API キー");
+    expect(screen.getByLabelText("OpenAI の API キー")).toBeTruthy();
+    open(/^ワークフロー実行履歴/);
+    expect(within(screen.getByRole("tab", { name: /^ワークフロー実行履歴/ })).getByText("1")).toBeTruthy();
+    expect(screen.getByText("Pipeline")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Pipeline を中止" })).toBeTruthy();
+    expect(screen.getByLabelText("目標プロンプト")).toBeTruthy();
+    // 保存・検証ヘッダはどのタブでも右ペイン上部に残る。
+    expect(screen.getByRole("heading", { name: "Default" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "検証" })).toBeTruthy();
   });
 
   it("プロンプトファイルはワークスペース相対パスで参照し、ワークスペース外の選択は反映せず警告する", async () => {
@@ -206,7 +262,7 @@ describe("HarnessStudioView", () => {
     fireEvent.change(screen.getByLabelText("保持する直近ターン数"), { target: { value: "9" } });
     expect(screen.getByText("未保存")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "TOML" }));
+    fireEvent.click(screen.getByRole("tab", { name: "TOML 編集" }));
     // 通信中の再送は弾く。
     fireEvent.click(screen.getByRole("button", { name: "検証" }));
     await settle();
@@ -227,21 +283,23 @@ describe("HarnessStudioView", () => {
         return { summary: summaries[0], config: source.config, raw_toml: "x = 1\n", warnings: [] };
       },
     });
-    fireEvent.click(screen.getByRole("button", { name: "TOML" }));
+    fireEvent.click(screen.getByRole("tab", { name: "TOML 編集" }));
     const editor = screen.getByLabelText("TOML ソース") as HTMLTextAreaElement;
     fireEvent.change(editor, { target: { value: "bogus = true\n" } });
-    fireEvent.click(screen.getByRole("button", { name: "フォーム" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Prompt" }));
     await second.settle();
     const alert = screen.getByRole("alert");
     expect(alert.getAttribute("data-code")).toBe("invalid_harness_config");
     expect(within(alert).getByText("ハーネス設定が不正です")).toBeTruthy();
     expect(within(alert).getByText("unknown field `bogus`")).toBeTruthy();
     expect((screen.getByLabelText("TOML ソース") as HTMLTextAreaElement).value).toBe("bogus = true\n");
-    expect(screen.getByRole("button", { name: "TOML" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("tab", { name: "TOML 編集" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "Prompt" }).getAttribute("aria-selected")).toBe("false");
   });
 
   it("Prompt Inspector が編集中の設定と役割でセクション別トークンを表示する", async () => {
     const { settle, called } = await setup();
+    fireEvent.click(screen.getByRole("tab", { name: "Prompt Inspector" }));
     await settle(INSPECT_DEBOUNCE_MS + 50);
     expect(screen.getByTestId("inspector-total").textContent).toBe((1234).toLocaleString());
     const sections = document.querySelectorAll(".hs-prompt-section");
@@ -258,6 +316,7 @@ describe("HarnessStudioView", () => {
 
   it("API キーは password 入力で送信直後に空へ戻し、キーリング不可なら警告する", async () => {
     const { settle, called } = await setup();
+    fireEvent.click(screen.getByRole("tab", { name: "プロバイダ API キー" }));
     const input = screen.getByLabelText("OpenAI の API キー") as HTMLInputElement;
     expect(input.type).toBe("password");
     expect(input.getAttribute("autocomplete")).toBe("off");
@@ -273,6 +332,7 @@ describe("HarnessStudioView", () => {
     await setup({
       "secret.list_provider_keys": () => ({ providers: [keyStatus], backend_available: false, backend_reason: "no keyring" }),
     });
+    fireEvent.click(screen.getByRole("tab", { name: "プロバイダ API キー" }));
     expect(screen.getByText("OS キーリングを利用できないため、キーを登録できません。")).toBeTruthy();
     expect((screen.getByLabelText("OpenAI の API キー") as HTMLInputElement).disabled).toBe(true);
   });
@@ -294,20 +354,22 @@ describe("HarnessStudioView", () => {
         });
       },
     });
+    const picker = screen.getByRole("combobox", { name: "ハーネス" }) as HTMLSelectElement;
     expect(screen.getByRole("heading", { name: "Default" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /Custom/ }));
-    // 読込中でも一覧は選び直せる。
-    fireEvent.click(screen.getByRole("button", { name: /Default.*Built-in/ }));
+    fireEvent.change(picker, { target: { value: "custom" } });
+    // 読込中でも選択は選び直せる。
+    expect(picker.disabled).toBe(false);
+    fireEvent.change(picker, { target: { value: "default" } });
     pending.default.resolve(null);
     await settle();
     pending.custom.reject(new Error("stale failure"));
     await settle();
     expect(screen.getByRole("heading", { name: "Default" })).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByRole("button", { name: /Default.*Built-in/ }).getAttribute("aria-current")).toBe("true");
+    expect(picker.value).toBe("default");
 
-    fireEvent.click(screen.getByRole("button", { name: /Custom/ }));
-    fireEvent.click(screen.getByRole("button", { name: /Default.*Built-in/ }));
+    fireEvent.change(picker, { target: { value: "custom" } });
+    fireEvent.change(picker, { target: { value: "default" } });
     pending.default.resolve(null);
     await settle();
     pending.custom.resolve(null);
@@ -380,7 +442,9 @@ describe("HarnessStudioView", () => {
       },
     });
     vi.spyOn(window, "confirm").mockReturnValue(true);
-    fireEvent.click(screen.getByRole("button", { name: /Custom/ }));
+    fireEvent.change(screen.getByRole("combobox", { name: "ハーネス" }), { target: { value: "custom" } });
+    await settle();
+    fireEvent.click(screen.getByRole("tab", { name: "Prompt Inspector" }));
     await settle(INSPECT_DEBOUNCE_MS + 50);
     expect(screen.getByTestId("inspector-total")).toBeTruthy();
 
@@ -393,6 +457,7 @@ describe("HarnessStudioView", () => {
 
   it("workflow.run の成功後に Canvas ビューへ遷移する", async () => {
     const { store, settle, called } = await setup();
+    fireEvent.click(screen.getByRole("tab", { name: "Workflow DAG" }));
     fireEvent.change(screen.getByLabelText("目標プロンプト"), { target: { value: "ship it" } });
     fireEvent.click(screen.getByRole("button", { name: "ワークフロー実行" }));
     await settle();
