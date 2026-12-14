@@ -1,0 +1,145 @@
+/* Web 用ローカルフォルダ参照モーダル（遅延ロード）。下層モーダル（z-index: 20）より前面に置く。 */
+
+.lpb-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--nx-space-4);
+  background: color-mix(in srgb, var(--nx-bg) 70%, transparent);
+}
+
+.lpb-modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  width: min(640px, 100%);
+  max-height: 100%;
+  padding-bottom: var(--nx-space-3);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-surface);
+}
+
+.lpb-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--nx-space-2) var(--nx-space-3) var(--nx-space-2) var(--nx-space-4);
+  border-bottom: 1px solid var(--nx-border);
+}
+
+.lpb-header h2 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.lpb-roots,
+.lpb-toolbar,
+.lpb-crumbs,
+.lpb-options,
+.lpb-footer,
+.lpb-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-1);
+  margin: 0;
+  padding: 0 var(--nx-space-4);
+}
+
+.lpb-toolbar {
+  flex-wrap: nowrap;
+}
+
+.lpb-toolbar input {
+  flex: 1;
+  min-width: 0;
+}
+
+.lpb-crumb {
+  padding: 0 var(--nx-space-1);
+  border: none;
+  background: none;
+  color: var(--nx-accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.lpb-crumb + .lpb-crumb::before {
+  content: "›";
+  margin-right: var(--nx-space-1);
+  color: var(--nx-text-muted);
+}
+
+.lpb-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nx-space-1);
+  font-size: 12px;
+}
+
+.lpb-error {
+  color: var(--nx-status-error);
+  font-size: 12px;
+}
+
+.lpb-list {
+  flex: 1;
+  min-height: 160px;
+  margin: 0 var(--nx-space-4);
+  padding: var(--nx-space-1) 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  list-style: none;
+}
+
+.lpb-entry {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+  padding: 2px var(--nx-space-2);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.lpb-entry svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.lpb-entry:hover {
+  background: var(--nx-surface-hover);
+}
+
+.lpb-entry[aria-selected="true"] {
+  background: var(--nx-accent-soft);
+}
+
+.lpb-status {
+  padding: var(--nx-space-1) var(--nx-space-2);
+  color: var(--nx-text-muted);
+  font-size: 12px;
+}
+
+.lpb-footer {
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+}
+
+.lpb-target {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--nx-text-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

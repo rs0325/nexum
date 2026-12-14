@@ -993,5 +993,31 @@
       "empty": "該当する用語はありません。"
     },
     "mobileMenu": "略語辞書・アシスト"
+  },
+  "pathPicker": {
+    "browse": "参照…",
+    "browseFor": "{{label}}を参照",
+    "selectDirectory": "フォルダを選択",
+    "selectFile": "ファイルを選択",
+    "confirmDirectory": "このフォルダを選択",
+    "confirmFile": "このファイルを選択",
+    "cancel": "キャンセル",
+    "quickRoots": "移動先",
+    "home": "ホーム",
+    "desktop": "デスクトップ",
+    "parent": "親フォルダへ",
+    "pathInput": "現在のパス",
+    "go": "移動",
+    "refresh": "再読込",
+    "breadcrumb": "パンくずリスト",
+    "showHidden": "隠しファイルを表示",
+    "filterOnly": "{{filter}} のみ表示",
+    "entries": "フォルダの内容",
+    "loading": "読み込み中…",
+    "empty": "項目がありません",
+    "truncated": "先頭 {{count}} 件を表示しています。パス欄から直接サブフォルダを指定できます。",
+    "error": "フォルダを読み込めませんでした",
+    "noSelection": "ファイルが選択されていません",
+    "outsideRoot": "ワークスペース（{{root}}）の外にあるパスは指定できません。"
   }
 }

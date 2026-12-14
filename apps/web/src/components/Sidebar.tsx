@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useCore, useCoreState } from "../core-store";
 import type { DockPanelRef } from "../views/dockTypes";
 import { Icon } from "./icons";
+import { PathPickerInput } from "./PathPickerInput";
 import { sessionTone } from "./sessionTone";
 import { useAction } from "./useAction";
 
@@ -91,21 +92,23 @@ function WorkspaceSection() {
     >
       {open && (
         <form className="side-form" onSubmit={submit}>
-          <label>
-            <span>{t("workspaces.path")}</span>
-            <input
-              className="mono"
-              required
-              value={path}
-              placeholder={t("workspaces.pathPlaceholder")}
-              onChange={(e) => setPath(e.target.value)}
-            />
-          </label>
+          <PathPickerInput
+            label={t("workspaces.path")}
+            mode="directory"
+            required
+            value={path}
+            placeholder={t("workspaces.pathPlaceholder")}
+            onChange={setPath}
+          />
           <label>
             <span>
               {t("workspaces.name")} <span className="muted">({t("common.optional")})</span>
             </span>
-            <input value={name} placeholder={t("workspaces.namePlaceholder")} onChange={(e) => setName(e.target.value)} />
+            <input
+              value={name}
+              placeholder={path.trim() ? lastSegment(path.trim()) : t("workspaces.namePlaceholder")}
+              onChange={(e) => setName(e.target.value)}
+            />
           </label>
           <button type="submit" className="button primary" disabled={action.pending || !path.trim()}>
             {t("common.create")}

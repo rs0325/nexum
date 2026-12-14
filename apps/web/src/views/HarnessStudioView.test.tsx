@@ -176,6 +176,30 @@ describe("HarnessStudioView", () => {
     expect(screen.getByRole("button", { name: "削除" }).hasAttribute("disabled")).toBe(false);
   });
 
+  it("プロンプトファイルはワークスペース相対パスで参照し、ワークスペース外の選択は反映せず警告する", async () => {
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce({ canceled: false, path: "/w/.nexum/prompts/base.md" })
+      .mockResolvedValueOnce({ canceled: false, path: "/etc/summary.md" });
+    window.__TAURI_INTERNALS__ = { invoke } as unknown as TauriInternals;
+    try {
+      const { settle } = await setup();
+      fireEvent.click(screen.getByRole("button", { name: "ベースプロンプトファイルを参照" }));
+      await settle();
+      expect(invoke).toHaveBeenLastCalledWith("desktop_pick_file", expect.objectContaining({ defaultPath: "/w" }));
+      expect((screen.getByLabelText("ベースプロンプトファイル") as HTMLInputElement).value).toBe(".nexum/prompts/base.md");
+      expect(screen.getByText("未保存")).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("tab", { name: "Context" }));
+      fireEvent.click(screen.getByRole("button", { name: "要約プロンプトファイルを参照" }));
+      await settle();
+      expect((screen.getByLabelText("要約プロンプトファイル") as HTMLInputElement).value).toBe("");
+      expect(screen.getByRole("alert").textContent).toContain("/w");
+    } finally {
+      delete window.__TAURI_INTERNALS__;
+    }
+  });
+
   it("フォーム編集を validate_only で TOML へ変換し、TOML のエラーは構造化表示して編集内容を保持する", async () => {
     const { settle, called } = await setup();
     fireEvent.click(screen.getByRole("tab", { name: "Context" }));

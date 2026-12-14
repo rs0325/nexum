@@ -12,6 +12,7 @@ import type {
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
+import { PathPickerInput } from "../components/PathPickerInput";
 import { useAction } from "../components/useAction";
 import { isLeaseHeld, leaseToken, useCore, useCoreState } from "../core-store";
 import { parsePort, RpcErrorNotice, useLatestRequest, useVisibleTargets } from "./remoteShared";
@@ -21,11 +22,13 @@ const DEFAULT_PORTS: Record<DbEngineKind, string> = { sqlite: "", postgres: "543
 export const CLASSIFY_DEBOUNCE_MS = 300;
 const MAX_ROWS = 500;
 const EMPTY_PROFILES: DbProfileRecord[] = [];
+const SQLITE_FILTERS = [{ name: "SQLite Database", extensions: ["sqlite", "db", "sqlite3"] }];
 
 function ProfileForm({ workspaceId, onDone }: { workspaceId: string; onDone: () => void }) {
   const { t } = useTranslation();
   const { store } = useCore();
   const targets = useVisibleTargets(workspaceId);
+  const workspaceRoot = useCoreState((s) => s.workspaces[workspaceId]?.root_path);
   const action = useAction();
   const [name, setName] = useState("");
   const [engine, setEngine] = useState<DbEngineKind>("postgres");
@@ -124,10 +127,16 @@ function ProfileForm({ workspaceId, onDone }: { workspaceId: string; onDone: () 
         </select>
       </label>
       {sqlite ? (
-        <label className="rp-wide">
-          <span>{t("dbInspector.sqlitePath")}</span>
-          <input className="mono" required value={sqlitePath} onChange={(e) => setSqlitePath(e.target.value)} />
-        </label>
+        <PathPickerInput
+          label={t("dbInspector.sqlitePath")}
+          fieldClassName="rp-wide"
+          mode="file"
+          required
+          defaultPath={workspaceRoot}
+          filters={SQLITE_FILTERS}
+          value={sqlitePath}
+          onChange={setSqlitePath}
+        />
       ) : (
         <>
           <label>

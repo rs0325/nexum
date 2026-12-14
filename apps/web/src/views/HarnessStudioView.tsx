@@ -180,6 +180,7 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
   const { t } = useTranslation();
   const { store } = useCore();
   const harnesses = useCoreState((s) => s.harnessesByWorkspace[workspaceId]);
+  const workspaceRoot = useCoreState((s) => s.workspaces[workspaceId]?.root_path);
   const providers = useCoreState((s) => s.providerPresets);
   const drivers = useCoreState((s) => s.drivers);
   const runs = useCoreState((s) => s.workflowRunsByWorkspace[workspaceId]);
@@ -498,19 +499,19 @@ export default function HarnessStudioView({ workspaceId }: { workspaceId: string
                   </div>
                   <div className="hs-tabpanel" role="tabpanel" id="hs-tabpanel" aria-labelledby={`hs-tab-${tab}`}>
                     {tab === "prompt" && (
-                      <PromptAxisForm value={editor.config.prompt} roles={roles} onChange={(prompt) => editConfig({ ...editor.config, prompt })} />
+                      <PromptAxisForm value={editor.config.prompt} roles={roles} workspaceRoot={workspaceRoot} onChange={(prompt) => editConfig({ ...editor.config, prompt })} />
                     )}
                     {tab === "context" && (
-                      <ContextAxisForm value={editor.config.context} onChange={(context) => editConfig({ ...editor.config, context })} />
+                      <ContextAxisForm value={editor.config.context} workspaceRoot={workspaceRoot} onChange={(context) => editConfig({ ...editor.config, context })} />
                     )}
                     {tab === "tools" && (
-                      <ToolsAxisForm value={editor.config.tools} roles={roles} onChange={(tools) => editConfig({ ...editor.config, tools })} />
+                      <ToolsAxisForm value={editor.config.tools} roles={roles} workspaceRoot={workspaceRoot} onChange={(tools) => editConfig({ ...editor.config, tools })} />
                     )}
                     {tab === "policy" && (
                       <PolicyAxisForm value={editor.config.policy} onChange={(policy) => editConfig({ ...editor.config, policy })} />
                     )}
                     {tab === "hooks" && (
-                      <HooksAxisForm value={editor.config.hooks} onChange={(hooks) => editConfig({ ...editor.config, hooks })} />
+                      <HooksAxisForm value={editor.config.hooks} workspaceRoot={workspaceRoot} onChange={(hooks) => editConfig({ ...editor.config, hooks })} />
                     )}
                     {tab === "models" && (
                       <ModelsAxisForm

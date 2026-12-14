@@ -26,6 +26,7 @@ export const LAZY_LIBRARIES = [
   { name: "glossary-modal", fileName: /GlossaryModal/i, signature: "data-glossary-modal-root" },
   { name: "glossary-popover", fileName: /GlossaryPopover/i, signature: "data-glossary-popover-root" },
   { name: "glossary-builtin", fileName: /builtin-dictionary/i, signature: "__NEXUM_BUILTIN_GLOSSARY_V1__" },
+  { name: "path-browser", fileName: /LocalPathBrowserModal/i, signature: "data-path-browser-modal-root" },
 ];
 
 const DEFAULT_DIST_DIR = fileURLToPath(new URL("../dist", import.meta.url));

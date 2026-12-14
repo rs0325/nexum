@@ -23,6 +23,7 @@ import type {
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
+import { PathPickerInput } from "../components/PathPickerInput";
 
 export const BUILTIN_TOOLS: BuiltinToolKind[] = [
   "fs_read",
@@ -87,6 +88,44 @@ function TextInput({
         onChange={(e) => onChange(e.target.value)}
       />
     </Field>
+  );
+}
+
+const PROMPT_FILTERS = [{ name: "Prompt Files", extensions: ["md", "txt", "prompt"] }];
+
+/**
+ * ワークスペース内のファイルパス入力。配下で選んだファイルは相対パスへ変換する。
+ * `confined` なら配下外の選択を拒否し、そうでなければ絶対パスのまま受け付ける。
+ */
+function FileInput({
+  label,
+  value,
+  onChange,
+  root,
+  confined,
+  wide,
+}: {
+  label: string;
+  value: string | undefined;
+  onChange: (value: string) => void;
+  root: string | undefined;
+  confined?: boolean;
+  wide?: boolean;
+}) {
+  return (
+    <PathPickerInput
+      label={label}
+      labelClassName="hs-label"
+      fieldClassName="hs-field"
+      wide={wide}
+      mode="file"
+      value={value ?? ""}
+      onChange={onChange}
+      defaultPath={root}
+      relativeToRoot={root}
+      requireWithinRoot={confined}
+      filters={confined ? PROMPT_FILTERS : undefined}
+    />
   );
 }
 
@@ -421,14 +460,25 @@ interface AxisProps<T> {
   onChange: (value: T) => void;
 }
 
-export function PromptAxisForm({ value, onChange, roles }: AxisProps<PromptAxisConfig> & { roles: string[] }) {
+/** ファイル参照の基準にするワークスペースのルート。 */
+interface RootProps {
+  workspaceRoot?: string;
+}
+
+export function PromptAxisForm({ value, onChange, roles, workspaceRoot }: AxisProps<PromptAxisConfig> & RootProps & { roles: string[] }) {
   const { t } = useTranslation();
   const set = (patch: Partial<PromptAxisConfig>) => onChange({ ...value, ...patch });
   return (
     <>
       <Group title={t("harness.prompt.base")}>
         <TextArea label={t("harness.prompt.basePrompt")} rows={6} value={value.base_prompt} onChange={(v) => set({ base_prompt: opt(v) })} />
-        <TextInput label={t("harness.prompt.basePromptFile")} mono value={value.base_prompt_file} onChange={(v) => set({ base_prompt_file: opt(v) })} />
+        <FileInput
+          label={t("harness.prompt.basePromptFile")}
+          root={workspaceRoot}
+          confined
+          value={value.base_prompt_file}
+          onChange={(v) => set({ base_prompt_file: opt(v) })}
+        />
       </Group>
       <Group title={t("harness.prompt.rules")}>
         <Checkbox label={t("harness.prompt.autoloadAgentsMd")} checked={value.autoload_agents_md} onChange={(v) => set({ autoload_agents_md: v })} />
@@ -464,7 +514,7 @@ export function PromptAxisForm({ value, onChange, roles }: AxisProps<PromptAxisC
   );
 }
 
-export function ContextAxisForm({ value, onChange }: AxisProps<ContextAxisConfig>) {
+export function ContextAxisForm({ value, onChange, workspaceRoot }: AxisProps<ContextAxisConfig> & RootProps) {
   const { t } = useTranslation();
   const set = (patch: Partial<ContextAxisConfig>) => onChange({ ...value, ...patch });
   return (
@@ -490,7 +540,13 @@ export function ContextAxisForm({ value, onChange }: AxisProps<ContextAxisConfig
           onChange={(strategy) => set({ strategy })}
         />
         <NumberInput label={t("harness.context.keepRecentTurns")} value={value.keep_recent_turns} onChange={(v) => set({ keep_recent_turns: v ?? 0 })} />
-        <TextInput label={t("harness.context.summaryPromptFile")} mono value={value.summary_prompt_file} onChange={(v) => set({ summary_prompt_file: opt(v) })} />
+        <FileInput
+          label={t("harness.context.summaryPromptFile")}
+          root={workspaceRoot}
+          confined
+          value={value.summary_prompt_file}
+          onChange={(v) => set({ summary_prompt_file: opt(v) })}
+        />
         <TextArea label={t("harness.context.summaryPrompt")} value={value.summary_prompt} onChange={(v) => set({ summary_prompt: opt(v) })} />
         <LinesInput label={t("harness.context.pinnedFiles")} hint={t("harness.form.linesHint")} value={value.pinned_files} onChange={(v) => set({ pinned_files: v })} />
       </Group>
@@ -508,7 +564,11 @@ function newMcpServer(index: number): McpServerConfig {
   };
 }
 
-function McpServerForm({ server, update }: { server: McpServerConfig; update: (server: McpServerConfig) => void }) {
+function McpServerForm({
+  server,
+  update,
+  workspaceRoot,
+}: RootProps & { server: McpServerConfig; update: (server: McpServerConfig) => void }) {
   const { t } = useTranslation();
   const { transport } = server;
   return (
@@ -532,7 +592,13 @@ function McpServerForm({ server, update }: { server: McpServerConfig; update: (s
       <Checkbox label={t("harness.tools.enabled")} checked={server.enabled} onChange={(enabled) => update({ ...server, enabled })} />
       {transport.kind === "stdio" ? (
         <>
-          <TextInput label={t("harness.tools.command")} mono wide value={transport.command} onChange={(command) => update({ ...server, transport: { ...transport, command } })} />
+          <FileInput
+            label={t("harness.tools.command")}
+            root={workspaceRoot}
+            wide
+            value={transport.command}
+            onChange={(command) => update({ ...server, transport: { ...transport, command } })}
+          />
           <LinesInput label={t("harness.tools.args")} hint={t("harness.form.linesHint")} value={transport.args} onChange={(args) => update({ ...server, transport: { ...transport, args } })} />
           <PairsInput label={t("harness.tools.env")} value={transport.env} onChange={(env) => update({ ...server, transport: { ...transport, env } })} />
         </>
@@ -548,7 +614,7 @@ function McpServerForm({ server, update }: { server: McpServerConfig; update: (s
   );
 }
 
-export function ToolsAxisForm({ value, onChange, roles }: AxisProps<ToolsAxisConfig> & { roles: string[] }) {
+export function ToolsAxisForm({ value, onChange, roles, workspaceRoot }: AxisProps<ToolsAxisConfig> & RootProps & { roles: string[] }) {
   const { t } = useTranslation();
   const set = (patch: Partial<ToolsAxisConfig>) => onChange({ ...value, ...patch });
   return (
@@ -567,7 +633,7 @@ export function ToolsAxisForm({ value, onChange, roles }: AxisProps<ToolsAxisCon
           create={() => newMcpServer(value.mcp_servers.length)}
           addLabel={t("harness.tools.addServer")}
           title={(server) => server.id || t("harness.tools.serverId")}
-          render={(server, update) => <McpServerForm server={server} update={update} />}
+          render={(server, update) => <McpServerForm server={server} update={update} workspaceRoot={workspaceRoot} />}
         />
       </Group>
       <Group title={t("harness.tools.roles")}>
@@ -657,7 +723,7 @@ export function PolicyAxisForm({ value, onChange }: AxisProps<PolicyAxisConfig>)
 
 const DEFAULT_HOOK: HookSpec = { executable: "", args: [], timeout_ms: 30_000, max_output_bytes: 65_536, fail_closed: true };
 
-export function HooksAxisForm({ value, onChange }: AxisProps<HooksAxisConfig>) {
+export function HooksAxisForm({ value, onChange, workspaceRoot }: AxisProps<HooksAxisConfig> & RootProps) {
   const { t } = useTranslation();
   return (
     <>
@@ -680,7 +746,13 @@ export function HooksAxisForm({ value, onChange }: AxisProps<HooksAxisConfig>) {
             <p className="hs-hint hs-wide">{t(`harness.hooks.events.${event}`)}</p>
             {spec && (
               <>
-                <TextInput label={t("harness.hooks.executable")} mono wide value={spec.executable} onChange={(executable) => update({ ...spec, executable })} />
+                <FileInput
+                  label={t("harness.hooks.executable")}
+                  root={workspaceRoot}
+                  wide
+                  value={spec.executable}
+                  onChange={(executable) => update({ ...spec, executable })}
+                />
                 <LinesInput label={t("harness.tools.args")} hint={t("harness.form.linesHint")} value={spec.args} onChange={(args) => update({ ...spec, args })} />
                 <NumberInput label="timeout_ms" value={spec.timeout_ms} onChange={(v) => update({ ...spec, timeout_ms: v ?? 0 })} />
                 <NumberInput label="max_output_bytes" value={spec.max_output_bytes} onChange={(v) => update({ ...spec, max_output_bytes: v ?? 0 })} />

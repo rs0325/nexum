@@ -46,7 +46,14 @@ declare global {
     onStateChange(cb: (snapshot: UpdaterStateSnapshot) => void): () => void;
   }
 
+  /** Tauri v2 WebView ランタイムが注入する IPC ブリッジ。`this` を参照し得るためメソッドとして呼ぶ。 */
+  interface TauriInternals {
+    invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  }
+
   interface Window {
+    /** Tauri v2 WebView ランタイムが注入する IPC ブリッジ（ブラウザ・PWA では未定義）。 */
+    __TAURI_INTERNALS__?: TauriInternals;
     /** デスクトップシェルが初期化前に注入する接続設定（非同期解決待ちの間は null）。 */
     __NEXUM_BOOTSTRAP__?: NexumBootstrapConfig | null;
     /** デスクトップシェルから最新のブートストラップ設定を非同期取得するブリッジ。 */

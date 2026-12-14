@@ -124,7 +124,7 @@ export async function mountPanel(handlers: Record<string, Handler>, ui: ReactEle
   const store = new CoreStore(rpc);
   store.onEnvelope({ seq_id: 1, timestamp_ms: 1, event: { type: "connected", server_version: "0.5", current_seq_id: 1 } });
   await settle();
-  const view = render(<CoreProvider value={{ store, connection: {} as DaemonConnection }}>{ui}</CoreProvider>);
+  const view = render(<CoreProvider value={{ store, connection: { callRpc: rpc } as unknown as DaemonConnection }}>{ui}</CoreProvider>);
   await settle();
   let seq = 1;
   const emit = (event: DaemonEvent) =>
