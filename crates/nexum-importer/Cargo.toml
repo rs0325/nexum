@@ -13,7 +13,10 @@ nexum-extensions.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]

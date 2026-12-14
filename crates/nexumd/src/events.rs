@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use nexum_contracts::{
-    AttentionItem, DaemonEvent, ImportedSessionRecord, NormalizedAgentEvent, PersistedSessionEvent,
-    SessionStatus, SessionSummary, WsServerEnvelope,
+    AttentionItem, DaemonEvent, ImportContinuationMode, ImportedSessionRecord,
+    NormalizedAgentEvent, PersistedSessionEvent, SessionStatus, SessionSummary, WsServerEnvelope,
 };
 use nexum_core::id::unix_time_ms;
 use nexum_storage::{
@@ -121,12 +121,16 @@ impl EventBus {
     }
 
     /// `EventBus` の `seq_id` 連番を確保した上で `import_session_atomic` を単一トランザクション実行する。
+    #[allow(clippy::too_many_arguments)]
     pub async fn import_session_atomic(
         &self,
         session: SessionSummary,
         normalized_events: Vec<(NormalizedAgentEvent, u64)>,
         fts_messages: Vec<(String, String, String, u64)>,
         import_record: ImportedSessionRecord,
+        continuation_mode: ImportContinuationMode,
+        source_provider_hint: Option<String>,
+        enable_self_handover: bool,
     ) -> Result<(ImportedSessionRecord, SessionSummary), StorageError> {
         let mut guard = self.publisher.lock().await;
         let base_seq = guard.next_seq_id;
@@ -158,18 +162,28 @@ impl EventBus {
             msg_seq = msg_seq.saturating_add(1);
         }
 
+        let self_handover_upto_seq_id = if enable_self_handover {
+            messages.last().map(|m| m.seq_id)
+        } else {
+            None
+        };
+
         let input = ImportSessionAtomicInput {
             session,
             events: persisted_events,
             messages,
             import_record,
+            self_handover_upto_seq_id,
+            continuation_mode,
+            source_provider_hint,
         };
 
         let result = self.storage.import_session_atomic(&input).await?;
 
-        if seq_cursor > base_seq {
-            let last_used = seq_cursor.saturating_sub(1);
-            guard.next_seq_id = seq_cursor;
+        let highest_next = seq_cursor.max(msg_seq);
+        if highest_next > base_seq {
+            let last_used = highest_next.saturating_sub(1);
+            guard.next_seq_id = highest_next;
             self.current_seq_id.store(last_used, Ordering::Release);
         }
 

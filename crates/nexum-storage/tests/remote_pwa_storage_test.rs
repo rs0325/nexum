@@ -1,7 +1,7 @@
 use nexum_contracts::{
-    AttentionKind, DaemonEvent, ExecutionTarget, ImportSourceKind, ImportedSessionRecord,
-    NormalizedAgentEvent, PersistedSessionEvent, SessionStatus, SessionSummary, TurnStopReason,
-    WebhookKind, WorkspaceRecord, WsServerEnvelope,
+    AttentionKind, DaemonEvent, ExecutionTarget, ImportContinuationMode, ImportSourceKind,
+    ImportedSessionRecord, NormalizedAgentEvent, PersistedSessionEvent, SessionStatus,
+    SessionSummary, TurnStopReason, WebhookKind, WorkspaceRecord, WsServerEnvelope,
 };
 use nexum_storage::{
     ImportSessionAtomicInput, ImportSessionMessageInput, NewPairingToken, NewPasskeyCredential,
@@ -775,6 +775,9 @@ async fn セッション原子的インポートがfts5検索と重複拒否と�
                 source_session_key: "codex:bad_seq".to_owned(),
                 ..import_record.clone()
             },
+            self_handover_upto_seq_id: None,
+            continuation_mode: ImportContinuationMode::NativeResume,
+            source_provider_hint: None,
         })
         .await
         .expect_err("seq_id == 0 must fail");
@@ -803,6 +806,9 @@ async fn セッション原子的インポートがfts5検索と重複拒否と�
                 source_session_key: "codex:bad_sid".to_owned(),
                 ..import_record.clone()
             },
+            self_handover_upto_seq_id: None,
+            continuation_mode: ImportContinuationMode::NativeResume,
+            source_provider_hint: None,
         })
         .await
         .expect_err("mismatched event session_id must fail");
@@ -814,6 +820,9 @@ async fn セッション原子的インポートがfts5検索と重複拒否と�
             events: events.clone(),
             messages: messages.clone(),
             import_record: import_record.clone(),
+            self_handover_upto_seq_id: None,
+            continuation_mode: ImportContinuationMode::NativeResume,
+            source_provider_hint: Some("acp:codex".to_owned()),
         })
         .await
         .expect("import atomic");
@@ -890,6 +899,9 @@ async fn セッション原子的インポートがfts5検索と重複拒否と�
                 session_id: "ses_imp_dup".to_owned(),
                 ..import_record
             },
+            self_handover_upto_seq_id: None,
+            continuation_mode: ImportContinuationMode::NativeResume,
+            source_provider_hint: None,
         })
         .await
         .expect_err("duplicate source_session_key must fail");
@@ -917,4 +929,152 @@ async fn セッション原子的インポートがfts5検索と重複拒否と�
         .expect("tail small");
     assert_eq!(small_tail.len(), 1);
     assert_eq!(small_tail[0].role, "assistant");
+}
+
+#[tokio::test]
+async fn migration_0008_自己引継ぎ水位カーソルとseq上限付き末尾抽出が正常動作する() {
+    let (_dir, storage) = open_temp_storage().await;
+
+    storage
+        .create_workspace(&WorkspaceRecord {
+            workspace_id: "ws_dh".to_owned(),
+            name: "DirectHandoverRepo".to_owned(),
+            root_path: "/repo-dh".to_owned(),
+            is_git_repo: true,
+            dock_layout_json: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })
+        .await
+        .expect("create workspace");
+
+    let session = SessionSummary {
+        session_id: "ses_dh_1".to_owned(),
+        workspace_id: "ws_dh".to_owned(),
+        driver_id: "acp:codex".to_owned(),
+        title: "Cursor Handover".to_owned(),
+        status: SessionStatus::Idle,
+        target: ExecutionTarget::Local {
+            working_dir: "/repo-dh".to_owned(),
+        },
+        external_session_id: None,
+        parent_session_id: None,
+        harness_name: None,
+        harness_role: None,
+        workflow_run_id: None,
+        workflow_stage_id: None,
+        worktree_path: None,
+        model_override: None,
+        last_error: None,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+
+    let messages = vec![
+        ImportSessionMessageInput {
+            turn_id: "t1".to_owned(),
+            role: "user".to_owned(),
+            content: "最初の質問です".to_owned(),
+            seq_id: 1,
+            created_at_ms: 1_001,
+        },
+        ImportSessionMessageInput {
+            turn_id: "t1".to_owned(),
+            role: "assistant".to_owned(),
+            content: "最初の回答です。日本語マルチバイト境界テスト。".to_owned(),
+            seq_id: 2,
+            created_at_ms: 1_002,
+        },
+    ];
+
+    let import_record = ImportedSessionRecord {
+        import_id: "imp_dh_1".to_owned(),
+        session_id: "ses_dh_1".to_owned(),
+        workspace_id: "ws_dh".to_owned(),
+        source_kind: ImportSourceKind::Cursor,
+        source_session_key: "cursor:comp_1".to_owned(),
+        source_file_sha256: "deadbeef".to_owned(),
+        source_display_hint: "Cursor/User/state.vscdb".to_owned(),
+        upstream_session_id: None,
+        native_resume_supported: false,
+        native_resume_driver_id: None,
+        imported_turn_count: 1,
+        imported_message_count: 2,
+        imported_event_count: 0,
+        imported_at_ms: 1_002,
+    };
+
+    storage
+        .import_session_atomic(&ImportSessionAtomicInput {
+            session,
+            events: Vec::new(),
+            messages,
+            import_record,
+            self_handover_upto_seq_id: Some(2),
+            continuation_mode: ImportContinuationMode::DirectHandover,
+            source_provider_hint: Some("cursor".to_owned()),
+        })
+        .await
+        .expect("import direct handover session");
+
+    // 1. 水位カーソル取得
+    assert_eq!(
+        storage
+            .get_session_self_handover_upto_seq("ses_dh_1")
+            .await
+            .expect("get upto seq"),
+        Some(2)
+    );
+    assert_eq!(
+        storage
+            .get_session_self_handover_upto_seq("ses_missing")
+            .await
+            .expect("get missing upto seq"),
+        None
+    );
+
+    // 2. インポート後に新規ユーザー発話 (seq_id=3) が追加されても、max_seq_id=2 以下のみ抽出される
+    storage
+        .insert_session_message("ses_dh_1", "t2", "user", "後続の新規プロンプト", 3, 2_000)
+        .await
+        .expect("insert follow-up user message");
+
+    let upto_2 = storage
+        .list_session_messages_tail_up_to_seq("ses_dh_1", 2, 32 * 1024)
+        .await
+        .expect("list tail up to seq 2");
+    assert_eq!(upto_2.len(), 2);
+    assert_eq!(upto_2[0].seq_id, 1);
+    assert_eq!(upto_2[1].seq_id, 2);
+
+    // 3. UTF-8 境界切り詰め（1件目が上限超えでも安全に切り詰める）
+    let utf8_small = storage
+        .list_session_messages_tail_up_to_seq("ses_dh_1", 2, 24)
+        .await
+        .expect("list utf8 truncated tail");
+    assert_eq!(utf8_small.len(), 1);
+    assert_eq!(utf8_small[0].seq_id, 2);
+    assert!(utf8_small[0].role.len() + utf8_small[0].content.len() <= 24);
+    assert!(utf8_small[0].content.ends_with("テスト。"));
+
+    // 4. クリアは初回のみ true、2回目は false
+    assert!(
+        storage
+            .clear_session_self_handover("ses_dh_1", 3_000)
+            .await
+            .expect("clear first")
+    );
+    assert_eq!(
+        storage
+            .get_session_self_handover_upto_seq("ses_dh_1")
+            .await
+            .expect("get after clear"),
+        None
+    );
+    assert!(
+        !storage
+            .clear_session_self_handover("ses_dh_1", 3_100)
+            .await
+            .expect("clear second")
+    );
 }

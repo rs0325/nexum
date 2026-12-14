@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod drivers;
 pub mod events;
+pub mod fs_browser;
 pub mod glossary;
 pub mod m4;
 mod notices;

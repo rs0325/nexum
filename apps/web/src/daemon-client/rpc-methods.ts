@@ -22,6 +22,8 @@ import type {
   DbQueryOutcome,
   DbQueryParams,
   DbSchemaSnapshot,
+  FsBrowseLocalParams,
+  FsBrowseLocalResult,
   LeaseAcquireParams,
   LeaseAcquireResult,
   LeaseHeartbeatParams,
@@ -264,6 +266,7 @@ export interface RpcMethods {
   "glossary.settings.get": [undefined, GlossarySettings];
   "glossary.settings.update": [GlossarySettingsUpdateParams, GlossarySettings];
   "glossary.explain": [GlossaryExplainParams, GlossaryExplainResult];
+  "fs.browse_local": [FsBrowseLocalParams, FsBrowseLocalResult];
 }
 
 export type RpcMethod = keyof RpcMethods;

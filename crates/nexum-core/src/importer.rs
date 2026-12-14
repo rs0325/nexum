@@ -119,10 +119,41 @@ impl fmt::Display for ImportError {
 
 impl std::error::Error for ImportError {}
 
+/// `import.discover` 実行時にインポーターへ渡す探索コンテキスト。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiscoverContext {
+    /// `custom_path` が指定された場合の明示探索ルート（空なら各アダプターの 3OS 既定パスを走査）。
+    pub explicit_roots: Vec<PathBuf>,
+    /// 登録済みワークスペースのルートパス一覧（Aider 等、プロジェクト直下履歴を探索するアダプターが利用）。
+    pub registered_workspace_roots: Vec<PathBuf>,
+    /// 1 アダプターあたりの最大返却候補数（既定 `100`）。
+    pub per_source_limit: usize,
+}
+
+/// 高速探索で得られる拡張候補メタデータ（`DiscoveredSourceFile` を内包）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredSessionCandidate {
+    pub file: DiscoveredSourceFile,
+    pub worktree_path_hint: Option<String>,
+    pub source_provider_hint: Option<String>,
+    pub native_resume_driver_id: Option<String>,
+    pub native_resume_available: bool,
+    pub estimated_turn_count: Option<u32>,
+}
+
+/// 単一セッションのフルパース結果（`ImportedConversation` を内包）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportedSessionBundle {
+    pub conversation: ImportedConversation,
+    pub worktree_path_hint: Option<String>,
+    pub source_provider_hint: Option<String>,
+    pub model_hint: Option<String>,
+}
+
 /// 読み取り専用セッションインポーター契約。
 ///
-/// 実装は他アプリの内部 SQLite DB 等へ一切接続・書き込みを行わず、
-/// 公開 JSON / JSONL ログの読み取りのみを行うこと。
+/// 対象アプリ本体ファイルへの直接 SQLite 接続・書き込みを禁止し、
+/// SQLite ソースは必ず `TempDir` 上の読み取り専用スナップショット経由でのみ読み取ること。
 pub trait SessionImporter: Send + Sync {
     /// 担当するソース種別を返す。
     fn source_kind(&self) -> ImportSourceKind;
@@ -138,4 +169,45 @@ pub trait SessionImporter: Send + Sync {
 
     /// 単一ログファイルを読み取り専用でパースし、正規化済み会話を返す。
     fn parse_file(&self, path: &Path) -> Result<ImportedConversation, ImportError>;
+
+    /// 拡張メタデータ付きの候補探索（既定実装は `discover` へ委譲し `extra_importers()` 互換を維持）。
+    fn discover_candidates(&self, ctx: &DiscoverContext) -> Vec<DiscoveredSessionCandidate> {
+        let default_drv = self.default_native_driver_id().map(str::to_owned);
+        let native_avail = default_drv.is_some();
+        self.discover(&ctx.explicit_roots)
+            .into_iter()
+            .take(ctx.per_source_limit.max(1))
+            .map(|file| DiscoveredSessionCandidate {
+                file,
+                worktree_path_hint: None,
+                source_provider_hint: None,
+                native_resume_driver_id: default_drv.clone(),
+                native_resume_available: native_avail,
+                estimated_turn_count: None,
+            })
+            .collect()
+    }
+
+    /// マルチセッション対応パース（既定実装は `parse_file` へ委譲し、キー指定時は一致検証を行う）。
+    fn parse_session(
+        &self,
+        path: &Path,
+        source_session_key: Option<&str>,
+    ) -> Result<ImportedSessionBundle, ImportError> {
+        let conversation = self.parse_file(path)?;
+        if let Some(expected_key) = source_session_key.map(str::trim).filter(|s| !s.is_empty())
+            && conversation.source_session_key != expected_key
+        {
+            return Err(ImportError::ParseFailed(format!(
+                "requested source_session_key '{expected_key}' did not match '{}'",
+                conversation.source_session_key
+            )));
+        }
+        Ok(ImportedSessionBundle {
+            conversation,
+            worktree_path_hint: None,
+            source_provider_hint: None,
+            model_hint: None,
+        })
+    }
 }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::{AttentionKind, SessionSummary};
+use crate::{AttentionKind, SessionSummary, WorkspaceRecord};
 
 /// M5 で追加された JSON-RPC 2.0 メソッド名定数。
 pub mod rpc_methods {
@@ -372,37 +372,91 @@ pub struct PushWebhookDeleteResult {
     pub deleted: bool,
 }
 
-/// セッションインポート対応ソース種別。
+/// セッションインポート対応ソース種別（全 12 ツール）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportSourceKind {
+    T3Code,
+    Antigravity,
+    ClaudeCode,
     Codex,
     GeminiCli,
     Opencode,
-    ClaudeCode,
-    T3Code,
+    Cursor,
+    GithubCopilot,
+    Cline,
+    RooCode,
+    ContinueDev,
+    Aider,
 }
 
 impl ImportSourceKind {
-    /// SQLite 保存用の安定文字列識別子。
+    /// SQLite 保存・キー接頭辞用の安定文字列識別子。
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::T3Code => "t3_code",
+            Self::Antigravity => "antigravity",
+            Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
             Self::GeminiCli => "gemini_cli",
             Self::Opencode => "opencode",
-            Self::ClaudeCode => "claude_code",
-            Self::T3Code => "t3_code",
+            Self::Cursor => "cursor",
+            Self::GithubCopilot => "github_copilot",
+            Self::Cline => "cline",
+            Self::RooCode => "roo_code",
+            Self::ContinueDev => "continue_dev",
+            Self::Aider => "aider",
         }
     }
 
     /// 文字列識別子から `ImportSourceKind` を復元する。
     pub fn from_db_str(raw: &str) -> Option<Self> {
         match raw {
+            "t3_code" => Some(Self::T3Code),
+            "antigravity" => Some(Self::Antigravity),
+            "claude_code" => Some(Self::ClaudeCode),
             "codex" => Some(Self::Codex),
             "gemini_cli" => Some(Self::GeminiCli),
             "opencode" => Some(Self::Opencode),
-            "claude_code" => Some(Self::ClaudeCode),
-            "t3_code" => Some(Self::T3Code),
+            "cursor" => Some(Self::Cursor),
+            "github_copilot" => Some(Self::GithubCopilot),
+            "cline" => Some(Self::Cline),
+            "roo_code" => Some(Self::RooCode),
+            "continue_dev" => Some(Self::ContinueDev),
+            "aider" => Some(Self::Aider),
+            _ => None,
+        }
+    }
+}
+
+/// インポート後のセッション継続方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportContinuationMode {
+    /// 元ツールの外部セッション ID と対応ネイティブドライバー（ACP / Claude CLI）で直接再開する。
+    NativeResume,
+    /// 利用可能なローカル実行ドライバーへ自動割当し、初回ターン送信時に直近最大 32 KiB の履歴を自己前置注入する。
+    DirectHandover,
+    /// 利用可能な実行ドライバーが 0 件のため、閲覧・全文検索専用のアーカイブ（`import:<kind>`）として保持する。
+    ReadOnlyArchive,
+}
+
+impl ImportContinuationMode {
+    /// SQLite 保存用の安定文字列識別子。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NativeResume => "native_resume",
+            Self::DirectHandover => "direct_handover",
+            Self::ReadOnlyArchive => "read_only_archive",
+        }
+    }
+
+    /// 文字列識別子から `ImportContinuationMode` を復元する。
+    pub fn from_db_str(raw: &str) -> Option<Self> {
+        match raw {
+            "native_resume" => Some(Self::NativeResume),
+            "direct_handover" => Some(Self::DirectHandover),
+            "read_only_archive" => Some(Self::ReadOnlyArchive),
             _ => None,
         }
     }
@@ -437,13 +491,30 @@ pub struct ImportCandidateSummary {
     pub cwd_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub worktree_path_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_provider_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolved_workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub matched_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub matched_workspace_name: Option<String>,
+    #[serde(default)]
+    pub workspace_will_be_created: bool,
     #[ts(type = "number")]
     pub file_size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub modified_at_ms: Option<u64>,
     pub already_imported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub existing_session_id: Option<String>,
     pub native_resume_available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -456,11 +527,14 @@ pub struct ImportDiscoverResult {
     pub candidates: Vec<ImportCandidateSummary>,
 }
 
-/// `import.preview` RPC パラメータ型。
+/// `import.preview` RPC パラメータ型（マルチセッション DB / 複数会話履歴ファイル識別用の `source_session_key` 対応）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ImportPreviewParams {
     pub source_kind: ImportSourceKind,
     pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_session_key: Option<String>,
 }
 
 /// インポートプレビュー用の単一メッセージ抜粋。
@@ -485,6 +559,23 @@ pub struct ImportPreviewResult {
     pub cwd_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub worktree_path_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_provider_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolved_workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub matched_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub matched_workspace_name: Option<String>,
+    #[serde(default)]
+    pub workspace_will_be_created: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub upstream_session_id: Option<String>,
     pub turn_count: u32,
     pub message_count: u32,
@@ -499,13 +590,29 @@ pub struct ImportPreviewResult {
 }
 
 /// `import.execute` RPC パラメータ型。
+///
+/// - `workspace_id` 省略時は `workspace_root_override` または会話の `cwd_hint` から自動解決・自動作成する。
+/// - `auto_create_workspace` 省略時の既定値は `true`。
+/// - `bind_native_resume` 省略時の既定値は `true`（旧クライアントが明示 `false` を渡した場合のみ抑止）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ImportExecuteParams {
-    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_id: Option<String>,
     pub source_kind: ImportSourceKind,
     pub source_path: String,
-    #[serde(default)]
-    pub bind_native_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_session_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auto_create_workspace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_root_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bind_native_resume: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub title_override: Option<String>,
@@ -540,6 +647,9 @@ pub struct ImportedSessionRecord {
 pub struct ImportExecuteResult {
     pub import_record: ImportedSessionRecord,
     pub session: SessionSummary,
+    pub workspace: WorkspaceRecord,
+    pub workspace_created: bool,
+    pub continuation_mode: ImportContinuationMode,
 }
 
 /// `session.fork` RPC パラメータ型（別エージェントドライバーへの会話フォーク継続）。

@@ -763,7 +763,14 @@
       "gemini_cli": "Gemini CLI",
       "opencode": "OpenCode",
       "claude_code": "Claude Code",
-      "t3_code": "T3 Code"
+      "t3_code": "T3 Code",
+      "antigravity": "Antigravity (AGY)",
+      "cursor": "Cursor",
+      "github_copilot": "GitHub Copilot Chat",
+      "cline": "Cline",
+      "roo_code": "Roo Code",
+      "continue_dev": "Continue",
+      "aider": "Aider"
     },
     "customPath": "Search path",
     "discover": "Discover",

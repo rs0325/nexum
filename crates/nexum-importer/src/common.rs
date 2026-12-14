@@ -21,10 +21,13 @@ pub const DEFAULT_MAX_DISCOVER_DEPTH: usize = 8;
 pub const MAX_DISCOVER_SCAN_ENTRIES: usize = 10_000;
 
 /// 探索時に返却するファイル件数上限（DoS 防止）。
-pub const MAX_DISCOVER_FILES: usize = 1_000;
+pub const MAX_DISCOVER_FILES: usize = 300;
 
 /// 探索結果の既定件数上限。
-pub const DEFAULT_DISCOVER_LIMIT: usize = 200;
+pub const DEFAULT_DISCOVER_LIMIT: usize = 100;
+
+/// 1 ツールアダプターあたりの探索取得上限（飢餓防止）。
+pub const PER_SOURCE_DISCOVER_CAP: usize = 100;
 
 /// プレビュー抜粋の最大文字数。
 pub const MAX_PREVIEW_EXCERPT_CHARS: usize = 240;
@@ -52,6 +55,11 @@ const BLOCKED_DB_SUFFIXES: &[&str] = &[
     ".sqlite3-wal",
     ".sqlite3-shm",
     ".sqlite3-journal",
+    ".vscdb",
+    ".vscdb-wal",
+    ".vscdb-shm",
+    ".vscdb-journal",
+    ".vscdb.backup",
 ];
 
 /// バイト列の SHA-256 ダイジェストを小文字 16 進文字列で返す。
@@ -346,10 +354,16 @@ pub fn normalize_display_hint(path: &Path) -> String {
     }
 
     for marker in [
-        "/.codex/",
+        "/.t3/",
         "/.gemini/",
-        "/.local/share/opencode/",
         "/.claude/",
+        "/.codex/",
+        "/.local/share/opencode/",
+        "/Cursor/User/",
+        "/Code/User/",
+        "/Code - Insiders/User/",
+        "/.cline/",
+        "/.continue/",
     ] {
         if let Some(idx) = raw.find(marker) {
             return format!("~{}", &raw[idx..]);
