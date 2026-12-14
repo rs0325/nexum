@@ -532,25 +532,27 @@ export type PushWebhookDeleteParams = { webhook_id: string, };
 
 export type PushWebhookDeleteResult = { deleted: boolean, };
 
-export type ImportSourceKind = "codex" | "gemini_cli" | "opencode" | "claude_code" | "t3_code";
+export type ImportSourceKind = "t3_code" | "antigravity" | "claude_code" | "codex" | "gemini_cli" | "opencode" | "cursor" | "github_copilot" | "cline" | "roo_code" | "continue_dev" | "aider";
+
+export type ImportContinuationMode = "native_resume" | "direct_handover" | "read_only_archive";
 
 export type ImportDiscoverParams = { source_kinds?: Array<ImportSourceKind>, custom_path?: string, limit?: number, };
 
-export type ImportCandidateSummary = { source_kind: ImportSourceKind, source_path: string, source_display_hint: string, source_session_key: string, title?: string, cwd_hint?: string, matched_workspace_id?: string, file_size_bytes: number, modified_at_ms?: number, already_imported: boolean, native_resume_available: boolean, native_resume_driver_id?: string, };
+export type ImportCandidateSummary = { source_kind: ImportSourceKind, source_path: string, source_display_hint: string, source_session_key: string, title?: string, cwd_hint?: string, worktree_path_hint?: string, source_provider_hint?: string, resolved_workspace_root?: string, matched_workspace_id?: string, matched_workspace_name?: string, workspace_will_be_created: boolean, file_size_bytes: number, modified_at_ms?: number, already_imported: boolean, existing_session_id?: string, native_resume_available: boolean, native_resume_driver_id?: string, };
 
 export type ImportDiscoverResult = { candidates: Array<ImportCandidateSummary>, };
 
-export type ImportPreviewParams = { source_kind: ImportSourceKind, source_path: string, };
+export type ImportPreviewParams = { source_kind: ImportSourceKind, source_path: string, source_session_key?: string, };
 
 export type ImportMessagePreview = { role: string, excerpt: string, timestamp_ms?: number, };
 
-export type ImportPreviewResult = { source_kind: ImportSourceKind, source_path: string, source_session_key: string, title: string, cwd_hint?: string, upstream_session_id?: string, turn_count: number, message_count: number, event_count: number, skipped_lines: number, native_resume_available: boolean, native_resume_driver_id?: string, first_messages: Array<ImportMessagePreview>, last_messages: Array<ImportMessagePreview>, };
+export type ImportPreviewResult = { source_kind: ImportSourceKind, source_path: string, source_session_key: string, title: string, cwd_hint?: string, worktree_path_hint?: string, source_provider_hint?: string, resolved_workspace_root?: string, matched_workspace_id?: string, matched_workspace_name?: string, workspace_will_be_created: boolean, upstream_session_id?: string, turn_count: number, message_count: number, event_count: number, skipped_lines: number, native_resume_available: boolean, native_resume_driver_id?: string, first_messages: Array<ImportMessagePreview>, last_messages: Array<ImportMessagePreview>, };
 
-export type ImportExecuteParams = { workspace_id: string, source_kind: ImportSourceKind, source_path: string, bind_native_resume: boolean, title_override?: string, };
+export type ImportExecuteParams = { workspace_id?: string, source_kind: ImportSourceKind, source_path: string, source_session_key?: string, auto_create_workspace?: boolean, workspace_root_override?: string, bind_native_resume?: boolean, title_override?: string, };
 
 export type ImportedSessionRecord = { import_id: string, session_id: string, workspace_id: string, source_kind: ImportSourceKind, source_session_key: string, source_file_sha256: string, source_display_hint: string, upstream_session_id?: string, native_resume_supported: boolean, native_resume_driver_id?: string, imported_turn_count: number, imported_message_count: number, imported_event_count: number, imported_at_ms: number, };
 
-export type ImportExecuteResult = { import_record: ImportedSessionRecord, session: SessionSummary, };
+export type ImportExecuteResult = { import_record: ImportedSessionRecord, session: SessionSummary, workspace: WorkspaceRecord, workspace_created: boolean, continuation_mode: ImportContinuationMode, };
 
 export type SessionForkParams = { source_session_id: string, target_driver_id: string, title?: string, worktree_path?: string, model_override?: string, use_native_fork_if_supported?: boolean, };
 
@@ -745,3 +747,56 @@ cached: boolean,
  * `auto_cache = true` により保存された（または既存の）辞書レコード。
  */
 saved_entry?: GlossaryEntryRecord, input_tokens?: number, output_tokens?: number, duration_ms: number, };
+
+export type FsBrowseEntryKind = "directory" | "file";
+
+export type FsQuickRootKind = "home" | "root" | "drive";
+
+export type FsQuickRoot = { label: string, path: string, kind: FsQuickRootKind, };
+
+export type FsBrowseEntry = { name: string, path: string, kind: FsBrowseEntryKind, is_hidden: boolean, is_symlink: boolean, };
+
+export type FsBrowseLocalParams = { 
+/**
+ * 参照先パス。未指定・空文字時はホームディレクトリ（不在時は `/` または先頭ドライブ）。
+ * ファイルパスや未作成の子パスが渡された場合は最近傍の実在親ディレクトリへ自動フォールバックする。
+ */
+path?: string, 
+/**
+ * 通常ファイルを一覧に含めるか（フォルダ選択モードでは `false`、ファイル選択モードでは `true`）。
+ */
+include_files: boolean, 
+/**
+ * ドットファイル（`.` 始まり）および Windows 隠し属性エントリを含めるか（既定 `false`）。
+ */
+include_hidden: boolean, 
+/**
+ * `include_files == true` 時の拡張子フィルタ（先頭ドットなし小文字比較。空配列なら全ファイル表示）。
+ */
+extensions?: Array<string>, 
+/**
+ * 返却エントリ上限（未指定時 `500`、`1..=1000` にクランプ）。
+ */
+limit?: number, };
+
+export type FsBrowseLocalResult = { 
+/**
+ * 実際に開かれたディレクトリの正規化済み絶対パス。
+ */
+current_path: string, 
+/**
+ * 親ディレクトリパス（ルート到達時は `None`）。
+ */
+parent_path?: string, 
+/**
+ * ディレクトリ優先・名前昇順でソート済みのエントリ一覧。
+ */
+entries: Array<FsBrowseEntry>, 
+/**
+ * 上限により一部エントリが省略された場合 `true`。
+ */
+truncated: boolean, 
+/**
+ * ホスト OS 上で利用可能なクイックルート一覧（Home, `/` または `C:\`, `D:\` 等）。
+ */
+quick_roots: Array<FsQuickRoot>, };

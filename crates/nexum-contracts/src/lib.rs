@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+pub mod fs_browser;
 pub mod glossary;
 pub mod harness;
 pub mod remote;
 pub mod remote_pwa;
 pub mod resources;
 
+pub use fs_browser::*;
 pub use glossary::*;
 pub use harness::*;
 pub use remote::*;
@@ -23,6 +25,7 @@ pub use resources::*;
 
 /// 全マイルストーン横断の JSON-RPC メソッド定数。
 pub mod rpc_methods {
+    pub use crate::fs_browser::rpc_methods::*;
     pub use crate::glossary::rpc_methods::*;
     pub use crate::harness::rpc_methods::*;
     pub use crate::remote::rpc_methods::*;
@@ -1570,6 +1573,7 @@ pub fn render_typescript_definitions() -> String {
         PushWebhookDeleteParams::decl(&config),
         PushWebhookDeleteResult::decl(&config),
         ImportSourceKind::decl(&config),
+        ImportContinuationMode::decl(&config),
         ImportDiscoverParams::decl(&config),
         ImportCandidateSummary::decl(&config),
         ImportDiscoverResult::decl(&config),
@@ -1620,6 +1624,12 @@ pub fn render_typescript_definitions() -> String {
         GlossaryLanguage::decl(&config),
         GlossaryExplainParams::decl(&config),
         GlossaryExplainResult::decl(&config),
+        FsBrowseEntryKind::decl(&config),
+        FsQuickRootKind::decl(&config),
+        FsQuickRoot::decl(&config),
+        FsBrowseEntry::decl(&config),
+        FsBrowseLocalParams::decl(&config),
+        FsBrowseLocalResult::decl(&config),
     ];
 
     let mut out = String::new();
@@ -3066,6 +3076,162 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             "GlossaryLanguage",
             "GlossaryExplainParams",
             "GlossaryExplainResult",
+        ] {
+            assert!(
+                ts.contains(&format!("export type {type_name} =")),
+                "missing TS export for {type_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_3_ダイレクト引継ぎとローカルパス参照の共有契約がラウンドトリップし不整型を含まない() {
+        assert_eq!(rpc_methods::FS_BROWSE_LOCAL, "fs.browse_local");
+
+        let all_sources = [
+            (ImportSourceKind::T3Code, "t3_code"),
+            (ImportSourceKind::Antigravity, "antigravity"),
+            (ImportSourceKind::ClaudeCode, "claude_code"),
+            (ImportSourceKind::Codex, "codex"),
+            (ImportSourceKind::GeminiCli, "gemini_cli"),
+            (ImportSourceKind::Opencode, "opencode"),
+            (ImportSourceKind::Cursor, "cursor"),
+            (ImportSourceKind::GithubCopilot, "github_copilot"),
+            (ImportSourceKind::Cline, "cline"),
+            (ImportSourceKind::RooCode, "roo_code"),
+            (ImportSourceKind::ContinueDev, "continue_dev"),
+            (ImportSourceKind::Aider, "aider"),
+        ];
+        for (kind, expected_str) in all_sources {
+            assert_eq!(kind.as_str(), expected_str);
+            assert_eq!(ImportSourceKind::from_db_str(expected_str), Some(kind));
+            let json = serde_json::to_string(&kind).expect("serialize ImportSourceKind");
+            assert_eq!(json, format!("\"{expected_str}\""));
+            let decoded: ImportSourceKind =
+                serde_json::from_str(&json).expect("deserialize ImportSourceKind");
+            assert_eq!(decoded, kind);
+        }
+        assert_eq!(ImportSourceKind::from_db_str("unknown"), None);
+
+        for (mode, expected_str) in [
+            (ImportContinuationMode::NativeResume, "native_resume"),
+            (ImportContinuationMode::DirectHandover, "direct_handover"),
+            (ImportContinuationMode::ReadOnlyArchive, "read_only_archive"),
+        ] {
+            assert_eq!(mode.as_str(), expected_str);
+            assert_eq!(
+                ImportContinuationMode::from_db_str(expected_str),
+                Some(mode)
+            );
+            let json = serde_json::to_string(&mode).expect("serialize ImportContinuationMode");
+            assert_eq!(json, format!("\"{expected_str}\""));
+            let decoded: ImportContinuationMode =
+                serde_json::from_str(&json).expect("deserialize ImportContinuationMode");
+            assert_eq!(decoded, mode);
+        }
+        assert_eq!(ImportContinuationMode::from_db_str("other"), None);
+
+        // 旧 ImportExecuteParams JSON ペイロードの完全上位互換確認
+        let legacy_exec_json = r#"{
+            "workspace_id": "ws_1",
+            "source_kind": "codex",
+            "source_path": "/tmp/rollout.jsonl",
+            "bind_native_resume": true
+        }"#;
+        let legacy_exec: ImportExecuteParams =
+            serde_json::from_str(legacy_exec_json).expect("deserialize legacy ImportExecuteParams");
+        assert_eq!(legacy_exec.workspace_id.as_deref(), Some("ws_1"));
+        assert_eq!(legacy_exec.source_kind, ImportSourceKind::Codex);
+        assert_eq!(legacy_exec.bind_native_resume, Some(true));
+        assert_eq!(legacy_exec.source_session_key, None);
+        assert_eq!(legacy_exec.auto_create_workspace, None);
+        assert_eq!(legacy_exec.workspace_root_override, None);
+
+        // ワークスペース省略の新規 ImportExecuteParams
+        let zero_friction_exec: ImportExecuteParams = serde_json::from_str(
+            r#"{"source_kind":"t3_code","source_path":"/tmp/statev2.sqlite","source_session_key":"t3_code:thr_1"}"#,
+        )
+        .expect("deserialize zero-friction ImportExecuteParams");
+        assert_eq!(zero_friction_exec.workspace_id, None);
+        assert_eq!(
+            zero_friction_exec.source_session_key.as_deref(),
+            Some("t3_code:thr_1")
+        );
+
+        // fs.browse_local ラウンドトリップ
+        let browse_default: FsBrowseLocalParams =
+            serde_json::from_str("{}").expect("deserialize empty FsBrowseLocalParams");
+        assert_eq!(browse_default, FsBrowseLocalParams::default());
+
+        let browse_params = FsBrowseLocalParams {
+            path: Some("/repo".to_owned()),
+            include_files: true,
+            include_hidden: false,
+            extensions: vec!["sqlite".to_owned(), "db".to_owned()],
+            limit: Some(200),
+        };
+        let decoded_browse_params: FsBrowseLocalParams = serde_json::from_str(
+            &serde_json::to_string(&browse_params).expect("serialize FsBrowseLocalParams"),
+        )
+        .expect("deserialize FsBrowseLocalParams");
+        assert_eq!(decoded_browse_params, browse_params);
+
+        let browse_result = FsBrowseLocalResult {
+            current_path: "/repo".to_owned(),
+            parent_path: Some("/".to_owned()),
+            entries: vec![
+                FsBrowseEntry {
+                    name: "src".to_owned(),
+                    path: "/repo/src".to_owned(),
+                    kind: FsBrowseEntryKind::Directory,
+                    is_hidden: false,
+                    is_symlink: false,
+                },
+                FsBrowseEntry {
+                    name: "app.sqlite".to_owned(),
+                    path: "/repo/app.sqlite".to_owned(),
+                    kind: FsBrowseEntryKind::File,
+                    is_hidden: false,
+                    is_symlink: false,
+                },
+            ],
+            truncated: false,
+            quick_roots: vec![
+                FsQuickRoot {
+                    label: "Home".to_owned(),
+                    path: "/home/dev".to_owned(),
+                    kind: FsQuickRootKind::Home,
+                },
+                FsQuickRoot {
+                    label: "/".to_owned(),
+                    path: "/".to_owned(),
+                    kind: FsQuickRootKind::Root,
+                },
+            ],
+        };
+        let decoded_browse_result: FsBrowseLocalResult = serde_json::from_str(
+            &serde_json::to_string(&browse_result).expect("serialize FsBrowseLocalResult"),
+        )
+        .expect("deserialize FsBrowseLocalResult");
+        assert_eq!(decoded_browse_result, browse_result);
+
+        let ts = render_typescript_definitions();
+        assert!(
+            !ts.contains("bigint"),
+            "TS definitions must not contain bigint"
+        );
+        assert!(
+            !ts.contains("Record<symbol, never>"),
+            "TS definitions must not contain Record<symbol, never>"
+        );
+        for type_name in [
+            "ImportContinuationMode",
+            "FsBrowseEntryKind",
+            "FsQuickRootKind",
+            "FsQuickRoot",
+            "FsBrowseEntry",
+            "FsBrowseLocalParams",
+            "FsBrowseLocalResult",
         ] {
             assert!(
                 ts.contains(&format!("export type {type_name} =")),

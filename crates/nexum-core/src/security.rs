@@ -16,6 +16,9 @@ use crate::brand::BrandConfig;
 /// セッションインポート対象ファイルの最大サイズ上限（64 MiB）。
 pub const MAX_IMPORT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// SQLite スナップショットインポート対象（本体 + WAL + SHM 合計）の最大サイズ上限（512 MiB）。
+pub const MAX_IMPORT_SQLITE_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+
 /// インポート対象として明示拒否する他アプリ内部データベースファイル拡張子。
 const BLOCKED_IMPORT_DB_SUFFIXES: &[&str] = &[
     ".sqlite",
@@ -30,7 +33,18 @@ const BLOCKED_IMPORT_DB_SUFFIXES: &[&str] = &[
     ".sqlite3-wal",
     ".sqlite3-shm",
     ".sqlite3-journal",
+    ".vscdb",
+    ".vscdb-wal",
+    ".vscdb-shm",
+    ".vscdb-journal",
+    ".vscdb.backup",
 ];
+
+/// SQLite スナップショットインポートで許可する本体 DB 拡張子ホワイトリスト。
+const ALLOWED_IMPORT_SQLITE_SUFFIXES: &[&str] = &[".sqlite", ".sqlite3", ".db", ".vscdb"];
+
+/// SQLite スナップショットインポートで単体指定を拒否する随伴ファイル拡張子。
+const BLOCKED_IMPORT_SQLITE_COMPANION_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal", ".backup"];
 
 #[cfg(any(windows, test))]
 const WINDOWS_MAX_PATH: usize = 260;
@@ -637,6 +651,142 @@ pub fn validate_import_source_path(path: &Path) -> Result<PathBuf, SecurityError
     Ok(strip_windows_verbatim_prefix(canonical))
 }
 
+fn has_windows_ads_colon(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(component, std::path::Component::Normal(seg) if seg.to_string_lossy().contains(':'))
+    })
+}
+
+fn check_allowed_import_sqlite_file_name(path: &Path) -> Result<(), SecurityError> {
+    let Some(file_name) = path.file_name() else {
+        return Err(SecurityError::ImportSourceDenied(
+            "SQLite import source must have a file name".to_owned(),
+        ));
+    };
+    let lossy = file_name.to_string_lossy();
+    if lossy.contains(':') {
+        return Err(SecurityError::ImportSourceDenied(
+            "alternate data stream path is not permitted".to_owned(),
+        ));
+    }
+    let lower = lossy.to_ascii_lowercase();
+    if BLOCKED_IMPORT_SQLITE_COMPANION_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        return Err(SecurityError::ImportSourceDenied(
+            "SQLite companion files (-wal/-shm/-journal/.backup) cannot be imported directly"
+                .to_owned(),
+        ));
+    }
+    if !ALLOWED_IMPORT_SQLITE_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        return Err(SecurityError::ImportSourceDenied(
+            "SQLite import source must have .sqlite/.sqlite3/.db/.vscdb extension".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn sqlite_companion_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// SQLite スナップショット用インポート元ファイルパスを検証する。
+///
+/// 空パス・NUL バイト・Windows ADS・随伴ファイル単体・許可外拡張子・
+/// 本体および随伴 `-wal` / `-shm` のシンボリックリンク・非通常ファイル・
+/// 本体 + 随伴 `-wal` / `-shm` 合計サイズ `> 512 MiB` を拒否し、
+/// 正規化済みパスから Windows verbatim プレフィックスを除去して返す。
+pub fn validate_import_sqlite_source_path(path: &Path) -> Result<PathBuf, SecurityError> {
+    if path.as_os_str().is_empty() {
+        return Err(SecurityError::EmptyPath);
+    }
+
+    let raw_str = path.to_string_lossy();
+    if raw_str.contains('\0') {
+        return Err(SecurityError::ImportSourceDenied(
+            "path must not contain NUL bytes".to_owned(),
+        ));
+    }
+
+    if has_windows_ads_colon(path) {
+        return Err(SecurityError::ImportSourceDenied(
+            "alternate data stream path is not permitted".to_owned(),
+        ));
+    }
+
+    check_allowed_import_sqlite_file_name(path)?;
+
+    let raw_meta = fs::symlink_metadata(path).map_err(|err| map_canonicalize_err(path, err))?;
+    if raw_meta.file_type().is_symlink() {
+        return Err(SecurityError::ImportSourceDenied(
+            "symbolic link is not permitted as SQLite import source".to_owned(),
+        ));
+    }
+    if !raw_meta.file_type().is_file() {
+        return Err(SecurityError::ImportSourceDenied(
+            "SQLite import source must be a regular file".to_owned(),
+        ));
+    }
+
+    let canonical = fs::canonicalize(path).map_err(|err| map_canonicalize_err(path, err))?;
+    if has_windows_ads_colon(&canonical) {
+        return Err(SecurityError::ImportSourceDenied(
+            "alternate data stream path is not permitted".to_owned(),
+        ));
+    }
+    check_allowed_import_sqlite_file_name(&canonical)?;
+
+    let metadata =
+        fs::symlink_metadata(&canonical).map_err(|err| map_canonicalize_err(&canonical, err))?;
+    if metadata.file_type().is_symlink() {
+        return Err(SecurityError::ImportSourceDenied(
+            "symbolic link is not permitted as SQLite import source".to_owned(),
+        ));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(SecurityError::ImportSourceDenied(
+            "SQLite import source must be a regular file".to_owned(),
+        ));
+    }
+
+    let mut total_bytes = metadata.len();
+    for suffix in ["-wal", "-shm"] {
+        let companion = sqlite_companion_path(&canonical, suffix);
+        match fs::symlink_metadata(&companion) {
+            Ok(comp_meta) => {
+                if comp_meta.file_type().is_symlink() {
+                    return Err(SecurityError::ImportSourceDenied(format!(
+                        "symbolic link is not permitted for SQLite companion file ({suffix})"
+                    )));
+                }
+                if comp_meta.file_type().is_file() {
+                    total_bytes = total_bytes.saturating_add(comp_meta.len());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(map_canonicalize_err(&companion, err)),
+        }
+    }
+
+    if total_bytes > MAX_IMPORT_SQLITE_SNAPSHOT_BYTES {
+        return Err(SecurityError::ImportFileTooLarge {
+            path: strip_windows_verbatim_prefix(canonical)
+                .to_string_lossy()
+                .into_owned(),
+            size_bytes: total_bytes,
+            limit_bytes: MAX_IMPORT_SQLITE_SNAPSHOT_BYTES,
+        });
+    }
+
+    Ok(strip_windows_verbatim_prefix(canonical))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,6 +1208,11 @@ mod tests {
             "app.db-journal",
             "statev2.sqlite-journal",
             "data.sqlite3-journal",
+            "state.vscdb",
+            "state.vscdb-wal",
+            "state.vscdb-shm",
+            "state.vscdb-journal",
+            "state.vscdb.backup",
             "UPPER.SQLITE",
         ] {
             let p = dir.join(bad_name);
@@ -1110,6 +1265,145 @@ mod tests {
         let nul_err = validate_import_source_path(Path::new("bad\0path.jsonl"))
             .expect_err("NUL must be rejected");
         assert_eq!(nul_err.error_code(), ErrorCode::ImportParseFailed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqliteスナップショットパス検証が許可拡張子を受理し随伴やadsやサイズ超過を拒否する() {
+        let dir = make_temp_dir("import-sqlite-sec");
+
+        for valid_name in [
+            "statev2.sqlite",
+            "data.sqlite3",
+            "opencode.db",
+            "state.vscdb",
+            "UPPER.VSCDB",
+        ] {
+            let p = dir.join(valid_name);
+            fs::write(&p, "SQLite format 3\0").expect("write sqlite candidate");
+            let ok = validate_import_sqlite_source_path(&p).expect("allowed sqlite ext");
+            assert!(ok.is_file());
+            #[cfg(windows)]
+            assert!(!ok.to_string_lossy().starts_with(r"\\?\"));
+        }
+
+        // 空パス・NUL・ADS・ディレクトリ
+        assert_eq!(
+            validate_import_sqlite_source_path(Path::new("")),
+            Err(SecurityError::EmptyPath)
+        );
+        let nul_err = validate_import_sqlite_source_path(Path::new("bad\0.sqlite"))
+            .expect_err("NUL must be rejected");
+        assert_eq!(nul_err.error_code(), ErrorCode::ImportParseFailed);
+
+        let ads_err = validate_import_sqlite_source_path(&dir.join("statev2.sqlite::$DATA"))
+            .expect_err("ADS must be rejected");
+        assert_eq!(ads_err.error_code(), ErrorCode::ImportParseFailed);
+
+        let dir_err =
+            validate_import_sqlite_source_path(&dir).expect_err("directory must be rejected");
+        assert_eq!(dir_err.error_code(), ErrorCode::ImportParseFailed);
+
+        // 随伴ファイル単体・許可外拡張子は拒否
+        for bad_name in [
+            "statev2.sqlite-wal",
+            "statev2.sqlite-shm",
+            "statev2.sqlite-journal",
+            "state.vscdb-wal",
+            "state.vscdb-shm",
+            "state.vscdb.backup",
+            "session.jsonl",
+            "notes.txt",
+        ] {
+            let p = dir.join(bad_name);
+            fs::write(&p, "dummy").expect("write bad file");
+            let err = validate_import_sqlite_source_path(&p).expect_err("must be rejected");
+            assert_eq!(err.error_code(), ErrorCode::ImportParseFailed);
+        }
+
+        // 本体 + WAL 合計が 512 MiB 超なら ImportFileTooLarge
+        let big_db = dir.join("big.sqlite");
+        let big_wal = dir.join("big.sqlite-wal");
+        {
+            let f1 = fs::File::create(&big_db).expect("create big db");
+            f1.set_len(MAX_IMPORT_SQLITE_SNAPSHOT_BYTES)
+                .expect("set_len big db");
+            let f2 = fs::File::create(&big_wal).expect("create big wal");
+            f2.set_len(1).expect("set_len big wal");
+        }
+        let size_err = validate_import_sqlite_source_path(&big_db)
+            .expect_err("db + wal exceeding 512 MiB must be rejected");
+        assert!(matches!(
+            size_err,
+            SecurityError::ImportFileTooLarge {
+                size_bytes,
+                limit_bytes,
+                ..
+            } if size_bytes == MAX_IMPORT_SQLITE_SNAPSHOT_BYTES + 1
+                && limit_bytes == MAX_IMPORT_SQLITE_SNAPSHOT_BYTES
+        ));
+        assert_eq!(size_err.error_code(), ErrorCode::ImportParseFailed);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("create file symlink on unix");
+            true
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            false
+        }
+    }
+
+    #[test]
+    fn sqliteスナップショットパス検証が本体および随伴wal_shmのシンボリックリンクを拒否する() {
+        let dir = make_temp_dir("import-sqlite-symlink");
+
+        let real_db = dir.join("real.sqlite");
+        let real_extra = dir.join("secret.bin");
+        fs::write(&real_db, "SQLite format 3\0").expect("write real db");
+        fs::write(&real_extra, "secret-data").expect("write secret target");
+
+        // 1. 本体 DB がシンボリックリンクの場合は拒否
+        let linked_db = dir.join("linked.sqlite");
+        if try_create_file_symlink(&real_db, &linked_db) {
+            let err = validate_import_sqlite_source_path(&linked_db)
+                .expect_err("main sqlite symlink must be rejected");
+            assert!(matches!(err, SecurityError::ImportSourceDenied(_)));
+            assert_eq!(err.error_code(), ErrorCode::ImportParseFailed);
+        }
+
+        // 2. 随伴 -wal がシンボリックリンクの場合は拒否
+        let db_with_wal_link = dir.join("with_wal_link.sqlite");
+        fs::write(&db_with_wal_link, "SQLite format 3\0").expect("write db_with_wal_link");
+        let linked_wal = sqlite_companion_path(&db_with_wal_link, "-wal");
+        if try_create_file_symlink(&real_extra, &linked_wal) {
+            let err = validate_import_sqlite_source_path(&db_with_wal_link)
+                .expect_err("-wal symlink must be rejected");
+            assert!(matches!(err, SecurityError::ImportSourceDenied(_)));
+            assert_eq!(err.error_code(), ErrorCode::ImportParseFailed);
+        }
+
+        // 3. 随伴 -shm がシンボリックリンクの場合は拒否
+        let db_with_shm_link = dir.join("with_shm_link.sqlite");
+        fs::write(&db_with_shm_link, "SQLite format 3\0").expect("write db_with_shm_link");
+        let linked_shm = sqlite_companion_path(&db_with_shm_link, "-shm");
+        if try_create_file_symlink(&real_extra, &linked_shm) {
+            let err = validate_import_sqlite_source_path(&db_with_shm_link)
+                .expect_err("-shm symlink must be rejected");
+            assert!(matches!(err, SecurityError::ImportSourceDenied(_)));
+            assert_eq!(err.error_code(), ErrorCode::ImportParseFailed);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

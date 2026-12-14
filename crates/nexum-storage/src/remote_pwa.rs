@@ -4,8 +4,8 @@ use std::fmt;
 
 use futures_util::TryStreamExt;
 use nexum_contracts::{
-    AttentionKind, ImportSourceKind, ImportedSessionRecord, PasskeyDeviceRecord,
-    PersistedSessionEvent, PushWebhookRecord, SessionSummary, WebhookKind,
+    AttentionKind, ImportContinuationMode, ImportSourceKind, ImportedSessionRecord,
+    PasskeyDeviceRecord, PersistedSessionEvent, PushWebhookRecord, SessionSummary, WebhookKind,
 };
 use sqlx::FromRow;
 
@@ -279,6 +279,9 @@ pub struct ImportSessionAtomicInput {
     pub events: Vec<PersistedSessionEvent>,
     pub messages: Vec<ImportSessionMessageInput>,
     pub import_record: ImportedSessionRecord,
+    pub self_handover_upto_seq_id: Option<u64>,
+    pub continuation_mode: ImportContinuationMode,
+    pub source_provider_hint: Option<String>,
 }
 
 /// `session_messages` の読み出し行（`session.fork` の親会話引き継ぎコンテキスト構築用）。
@@ -1727,6 +1730,10 @@ impl SqliteStorage {
         let session_created = u64_to_i64(session.created_at_ms, "session.created_at_ms")?;
         let session_updated = u64_to_i64(session.updated_at_ms, "session.updated_at_ms")?;
         let imported_at = u64_to_i64(rec.imported_at_ms, "imported_session.imported_at_ms")?;
+        let self_handover_upto_seq = input
+            .self_handover_upto_seq_id
+            .map(|v| u64_to_i64(v, "session.self_handover_upto_seq_id"))
+            .transpose()?;
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -1734,8 +1741,9 @@ impl SqliteStorage {
             "INSERT INTO sessions \
              (session_id, workspace_id, driver_id, external_session_id, parent_session_id, title, \
               status, target_json, worktree_path, model_override, harness_name, harness_role, \
-              workflow_run_id, workflow_stage_id, last_error, created_at_ms, updated_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+              workflow_run_id, workflow_stage_id, last_error, self_handover_upto_seq_id, \
+              created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         )
         .bind(&session.session_id)
         .bind(&session.workspace_id)
@@ -1752,6 +1760,7 @@ impl SqliteStorage {
         .bind(&session.workflow_run_id)
         .bind(&session.workflow_stage_id)
         .bind(&session.last_error)
+        .bind(self_handover_upto_seq)
         .bind(session_created)
         .bind(session_updated)
         .execute(&mut *tx)
@@ -1803,8 +1812,9 @@ impl SqliteStorage {
              (import_id, session_id, workspace_id, source_kind, source_session_key, \
               source_file_sha256, source_display_hint, upstream_session_id, \
               native_resume_supported, native_resume_driver_id, \
+              continuation_mode, source_provider_hint, \
               imported_turn_count, imported_message_count, imported_event_count, imported_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )
         .bind(&rec.import_id)
         .bind(&rec.session_id)
@@ -1816,6 +1826,8 @@ impl SqliteStorage {
         .bind(&rec.upstream_session_id)
         .bind(i64::from(rec.native_resume_supported))
         .bind(&rec.native_resume_driver_id)
+        .bind(input.continuation_mode.as_str())
+        .bind(&input.source_provider_hint)
         .bind(i64::from(rec.imported_turn_count))
         .bind(i64::from(rec.imported_message_count))
         .bind(i64::from(rec.imported_event_count))
@@ -1826,6 +1838,46 @@ impl SqliteStorage {
         tx.commit().await?;
 
         Ok((rec.clone(), session.clone()))
+    }
+
+    /// セッションの自己引継ぎ待機カーソル（`self_handover_upto_seq_id`）を取得する。
+    pub async fn get_session_self_handover_upto_seq(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<u64>, StorageError> {
+        let row: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT self_handover_upto_seq_id FROM sessions WHERE session_id = ?1")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await?;
+
+        match row.and_then(|(v,)| v) {
+            Some(seq) => Ok(Some(i64_to_u64(seq, "session.self_handover_upto_seq_id")?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 初回ターン送信成功後に `self_handover_upto_seq_id` を `NULL` へクリアする。
+    pub async fn clear_session_self_handover(
+        &self,
+        session_id: &str,
+        updated_at_ms: u64,
+    ) -> Result<bool, StorageError> {
+        let updated_at = u64_to_i64(updated_at_ms, "session.updated_at_ms")?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let res = sqlx::query(
+            "UPDATE sessions \
+             SET self_handover_upto_seq_id = NULL, \
+                 updated_at_ms = ?1 \
+             WHERE session_id = ?2 \
+               AND self_handover_upto_seq_id IS NOT NULL",
+        )
+        .bind(updated_at)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// 親セッションの `session_messages` 末尾から最大 `max_bytes` 以内で時系列昇順メッセージ列を取得する。
@@ -1841,7 +1893,7 @@ impl SqliteStorage {
             return Ok(Vec::new());
         }
 
-        let mut stream = sqlx::query_as::<_, SessionMessageRow>(
+        let stream = sqlx::query_as::<_, SessionMessageRow>(
             "SELECT message_id, session_id, turn_id, role, content, seq_id, created_at_ms \
              FROM session_messages \
              WHERE session_id = ?1 \
@@ -1850,31 +1902,68 @@ impl SqliteStorage {
         .bind(session_id)
         .fetch(&self.pool);
 
-        let mut selected = Vec::new();
-        let mut used_bytes: usize = 0;
+        collect_session_messages_tail(stream, max_bytes).await
+    }
 
-        while let Some(row) = stream.try_next().await? {
-            let entry: SessionMessageEntry = row.try_into()?;
-            let entry_bytes = entry.role.len() + entry.content.len();
-            if used_bytes + entry_bytes > max_bytes {
-                if selected.is_empty() {
-                    // 末尾 1 件自体が max_bytes を超える場合は UTF-8 文字境界で安全に末尾切り詰めして 1 件は含める
-                    let budget = max_bytes.saturating_sub(entry.role.len());
-                    let truncated = truncate_utf8_tail(&entry.content, budget);
-                    selected.push(SessionMessageEntry {
-                        content: truncated,
-                        ..entry
-                    });
-                }
-                break;
-            }
-            used_bytes += entry_bytes;
-            selected.push(entry);
+    /// 指定 `max_seq_id` 以下の `session_messages` 末尾から最大 `max_bytes` 以内で時系列昇順メッセージ列を取得する。
+    ///
+    /// Direct Self-Handover の初回ターン前置注入コンテキスト構築用。
+    pub async fn list_session_messages_tail_up_to_seq(
+        &self,
+        session_id: &str,
+        max_seq_id: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<SessionMessageEntry>, StorageError> {
+        if max_bytes == 0 {
+            return Ok(Vec::new());
         }
 
-        selected.reverse();
-        Ok(selected)
+        let max_seq = u64_to_i64(max_seq_id, "session_message.max_seq_id")?;
+        let stream = sqlx::query_as::<_, SessionMessageRow>(
+            "SELECT message_id, session_id, turn_id, role, content, seq_id, created_at_ms \
+             FROM session_messages \
+             WHERE session_id = ?1 AND seq_id <= ?2 \
+             ORDER BY seq_id DESC, message_id DESC",
+        )
+        .bind(session_id)
+        .bind(max_seq)
+        .fetch(&self.pool);
+
+        collect_session_messages_tail(stream, max_bytes).await
     }
+}
+
+async fn collect_session_messages_tail<'a, S>(
+    mut stream: S,
+    max_bytes: usize,
+) -> Result<Vec<SessionMessageEntry>, StorageError>
+where
+    S: futures_util::Stream<Item = Result<SessionMessageRow, sqlx::Error>> + Unpin + 'a,
+{
+    let mut selected = Vec::new();
+    let mut used_bytes: usize = 0;
+
+    while let Some(row) = stream.try_next().await? {
+        let entry: SessionMessageEntry = row.try_into()?;
+        let entry_bytes = entry.role.len() + entry.content.len();
+        if used_bytes + entry_bytes > max_bytes {
+            if selected.is_empty() {
+                // 末尾 1 件自体が max_bytes を超える場合は UTF-8 文字境界で安全に末尾切り詰めして 1 件は含める
+                let budget = max_bytes.saturating_sub(entry.role.len());
+                let truncated = truncate_utf8_tail(&entry.content, budget);
+                selected.push(SessionMessageEntry {
+                    content: truncated,
+                    ..entry
+                });
+            }
+            break;
+        }
+        used_bytes += entry_bytes;
+        selected.push(entry);
+    }
+
+    selected.reverse();
+    Ok(selected)
 }
 
 fn truncate_utf8_tail(text: &str, max_bytes: usize) -> String {

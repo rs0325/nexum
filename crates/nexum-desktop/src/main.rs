@@ -266,6 +266,7 @@ fn main() -> ExitCode {
     let data_dir = cli.data_dir.unwrap_or_else(|| default_data_dir(&brand));
 
     let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             report_ui_ready,

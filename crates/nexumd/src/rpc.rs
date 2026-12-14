@@ -325,7 +325,16 @@ async fn dispatch_method(
         "session.compactions" => handle_session_compactions(state, parse_params(params)?).await,
 
         _ => {
-            if let Some(glossary_result) = crate::glossary::try_dispatch_glossary_method(
+            if let Some(fs_result) = crate::fs_browser::try_dispatch_fs_browser_method(
+                state,
+                auth_ctx,
+                method,
+                params.clone(),
+            )
+            .await
+            {
+                fs_result
+            } else if let Some(glossary_result) = crate::glossary::try_dispatch_glossary_method(
                 state,
                 auth_ctx,
                 method,

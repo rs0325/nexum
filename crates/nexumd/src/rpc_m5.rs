@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! M5 JSON-RPC 2.0 ハンドラ群（遠隔アクセス・Web Push / Webhook・セッション移植・異種ドライバーフォーク 全 16 メソッド）。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,14 +10,14 @@ use std::time::Duration;
 use nexum_contracts::remote_pwa::rpc_methods;
 use nexum_contracts::{
     AttentionKind, DaemonEvent, ErrorCode, ExecutionTarget, ImportCandidateSummary,
-    ImportDiscoverParams, ImportDiscoverResult, ImportExecuteParams, ImportExecuteResult,
-    ImportPreviewParams, ImportedSessionRecord, PushSubscribeParams, PushSubscriptionListResult,
-    PushSubscriptionRecord, PushSubscriptionSummary, PushTestParams, PushUnsubscribeParams,
-    PushUnsubscribeResult, PushVapidPublicKeyResult, PushWebhookDeleteParams,
-    PushWebhookDeleteResult, PushWebhookListResult, PushWebhookUpsertParams,
-    RemoteAccessStatusResult, RemoteDeviceListResult, RemoteDeviceRevokeParams,
-    RemoteDeviceRevokeResult, RemotePairingStartParams, SessionForkParams, SessionStatus,
-    SessionSummary,
+    ImportContinuationMode, ImportDiscoverParams, ImportDiscoverResult, ImportExecuteParams,
+    ImportExecuteResult, ImportPreviewParams, ImportedSessionRecord, PushSubscribeParams,
+    PushSubscriptionListResult, PushSubscriptionRecord, PushSubscriptionSummary, PushTestParams,
+    PushUnsubscribeParams, PushUnsubscribeResult, PushVapidPublicKeyResult,
+    PushWebhookDeleteParams, PushWebhookDeleteResult, PushWebhookListResult,
+    PushWebhookUpsertParams, RemoteAccessStatusResult, RemoteDeviceListResult,
+    RemoteDeviceRevokeParams, RemoteDeviceRevokeResult, RemotePairingStartParams,
+    SessionForkParams, SessionStatus, SessionSummary,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::importer::ImportError;
@@ -631,27 +631,27 @@ async fn handle_import_discover(
 
     let workspaces = state.storage.list_workspaces().await?;
     let imported = state.storage.list_imported_sessions(None).await?;
-    let imported_keys: HashSet<String> = imported
+    let imported_map: HashMap<String, String> = imported
         .into_iter()
-        .map(|rec| rec.source_session_key)
+        .map(|rec| (rec.source_session_key, rec.session_id))
         .collect();
 
     let candidates = discovered
         .into_iter()
         .map(|item| {
-            let matched_workspace_id = item.cwd_hint.as_deref().and_then(|cwd| {
+            let matched_ws = item.cwd_hint.as_deref().and_then(|cwd| {
                 let cwd_path = Path::new(cwd);
-                workspaces
-                    .iter()
-                    .find(|ws| {
-                        let ws_path = Path::new(&ws.root_path);
-                        paths_equal(cwd_path, ws_path) || path_is_within(cwd_path, ws_path)
-                    })
-                    .map(|ws| ws.workspace_id.clone())
+                workspaces.iter().find(|ws| {
+                    let ws_path = Path::new(&ws.root_path);
+                    paths_equal(cwd_path, ws_path) || path_is_within(cwd_path, ws_path)
+                })
             });
+            let matched_workspace_id = matched_ws.map(|ws| ws.workspace_id.clone());
+            let matched_workspace_name = matched_ws.map(|ws| ws.name.clone());
             let native_resume_driver_id = driver_map.get(&item.source_kind).cloned().flatten();
             let native_resume_available = native_resume_driver_id.is_some();
-            let already_imported = imported_keys.contains(&item.source_session_key);
+            let existing_session_id = imported_map.get(&item.source_session_key).cloned();
+            let already_imported = existing_session_id.is_some();
 
             ImportCandidateSummary {
                 source_kind: item.source_kind,
@@ -660,10 +660,16 @@ async fn handle_import_discover(
                 source_session_key: item.source_session_key,
                 title: item.title,
                 cwd_hint: item.cwd_hint,
+                worktree_path_hint: None,
+                source_provider_hint: None,
+                resolved_workspace_root: None,
                 matched_workspace_id,
+                matched_workspace_name,
+                workspace_will_be_created: false,
                 file_size_bytes: item.file_size_bytes,
                 modified_at_ms: item.modified_at_ms,
                 already_imported,
+                existing_session_id,
                 native_resume_available,
                 native_resume_driver_id,
             }
@@ -676,10 +682,11 @@ async fn handle_import_discover(
 async fn handle_import_preview(params: ImportPreviewParams) -> Result<Value, RpcError> {
     let source_kind = params.source_kind;
     let source_path = PathBuf::from(params.source_path.trim());
+    let source_session_key = params.source_session_key;
 
     let preview = tokio::task::spawn_blocking(move || {
         let registry = ImporterRegistry::with_builtin_and_extensions();
-        registry.preview(source_kind, &source_path)
+        registry.preview_session(source_kind, &source_path, source_session_key.as_deref())
     })
     .await
     .map_err(|err| {
@@ -696,22 +703,34 @@ async fn handle_import_execute(
     state: &Arc<AppState>,
     params: ImportExecuteParams,
 ) -> Result<Value, RpcError> {
+    let workspace_id = params
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InvalidParams,
+                "workspace_id is required until auto workspace resolution is enabled",
+            )
+        })?;
     let workspace = state
         .storage
-        .get_workspace(&params.workspace_id)
+        .get_workspace(workspace_id)
         .await?
         .ok_or_else(|| {
             RpcError::new(
                 ErrorCode::NotFound,
-                format!("workspace not found: {}", params.workspace_id),
+                format!("workspace not found: {workspace_id}"),
             )
         })?;
 
     let source_kind = params.source_kind;
     let source_path = PathBuf::from(params.source_path.trim());
-    let conversation = tokio::task::spawn_blocking(move || {
+    let source_session_key = params.source_session_key;
+    let bundle = tokio::task::spawn_blocking(move || {
         let registry = ImporterRegistry::with_builtin_and_extensions();
-        registry.parse(source_kind, &source_path)
+        registry.parse_session(source_kind, &source_path, source_session_key.as_deref())
     })
     .await
     .map_err(|err| {
@@ -720,6 +739,7 @@ async fn handle_import_execute(
             format!("import execute task failed: {err}"),
         )
     })??;
+    let conversation = bundle.conversation;
 
     if state
         .storage
@@ -736,10 +756,16 @@ async fn handle_import_execute(
         ));
     }
 
-    let bind_native = params.bind_native_resume
+    let bind_native = params.bind_native_resume.unwrap_or(true)
         && conversation.native_resume_supported
         && conversation.native_resume_driver_id.is_some()
         && conversation.upstream_session_id.is_some();
+
+    let continuation_mode = if bind_native {
+        ImportContinuationMode::NativeResume
+    } else {
+        ImportContinuationMode::ReadOnlyArchive
+    };
 
     let (driver_id, external_session_id, native_resume_driver_id) = if bind_native {
         let drv = conversation
@@ -832,7 +858,15 @@ async fn handle_import_execute(
 
     let (persisted_record, persisted_session) = state
         .events
-        .import_session_atomic(session, events_with_ts, messages_with_ts, import_record)
+        .import_session_atomic(
+            session,
+            events_with_ts,
+            messages_with_ts,
+            import_record,
+            continuation_mode,
+            bundle.source_provider_hint,
+            false,
+        )
         .await?;
 
     let _ = state
@@ -849,6 +883,9 @@ async fn handle_import_execute(
     to_json_value(ImportExecuteResult {
         import_record: persisted_record,
         session: persisted_session,
+        workspace,
+        workspace_created: false,
+        continuation_mode,
     })
 }
 
