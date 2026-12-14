@@ -9,21 +9,28 @@ use std::time::Duration;
 
 use nexum_contracts::remote_pwa::rpc_methods;
 use nexum_contracts::{
-    AttentionKind, DaemonEvent, ErrorCode, ExecutionTarget, ImportCandidateSummary,
+    AttentionKind, AuthLayer, DaemonEvent, ErrorCode, ExecutionTarget, ImportCandidateSummary,
     ImportContinuationMode, ImportDiscoverParams, ImportDiscoverResult, ImportExecuteParams,
-    ImportExecuteResult, ImportPreviewParams, ImportedSessionRecord, PushSubscribeParams,
-    PushSubscriptionListResult, PushSubscriptionRecord, PushSubscriptionSummary, PushTestParams,
-    PushUnsubscribeParams, PushUnsubscribeResult, PushVapidPublicKeyResult,
-    PushWebhookDeleteParams, PushWebhookDeleteResult, PushWebhookListResult,
-    PushWebhookUpsertParams, RemoteAccessStatusResult, RemoteDeviceListResult,
-    RemoteDeviceRevokeParams, RemoteDeviceRevokeResult, RemotePairingStartParams,
-    SessionForkParams, SessionStatus, SessionSummary,
+    ImportExecuteResult, ImportPreviewParams, ImportedSessionRecord, ProviderAuthScheme,
+    PushSubscribeParams, PushSubscriptionListResult, PushSubscriptionRecord,
+    PushSubscriptionSummary, PushTestParams, PushUnsubscribeParams, PushUnsubscribeResult,
+    PushVapidPublicKeyResult, PushWebhookDeleteParams, PushWebhookDeleteResult,
+    PushWebhookListResult, PushWebhookUpsertParams, RemoteAccessStatusResult,
+    RemoteDeviceListResult, RemoteDeviceRevokeParams, RemoteDeviceRevokeResult,
+    RemotePairingStartParams, SessionForkParams, SessionStatus, SessionSummary, WorkspaceRecord,
 };
 use nexum_core::id::{new_id, unix_time_ms};
-use nexum_core::importer::ImportError;
-use nexum_core::security::{mask_webhook_url, validate_confined_workdir};
-use nexum_importer::{ImporterRegistry, conversation_to_fts_entries, turns_to_normalized_events};
-use nexum_storage::{StoredPushSubscription, UpsertPushSubscription, UpsertPushWebhook};
+use nexum_core::importer::{DiscoverContext, ImportError, ImportedSessionBundle};
+use nexum_core::security::{mask_webhook_url, validate_confined_workdir, validate_workspace_root};
+use nexum_drivers::worktree::GitTopology;
+use nexum_harness::config::HarnessRepository;
+use nexum_harness::dag::BUILTIN_HARNESS_DRIVER_ID;
+use nexum_importer::{
+    PER_SOURCE_DISCOVER_CAP, conversation_to_fts_entries, turns_to_normalized_events,
+};
+use nexum_storage::{
+    StorageError, StoredPushSubscription, UpsertPushSubscription, UpsertPushWebhook,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -32,6 +39,7 @@ use url::Url;
 
 use crate::AppState;
 use crate::auth::{self, AuthContext};
+use crate::fs_browser::validate_raw_browse_path;
 use crate::orchestrator::{path_is_within, paths_equal};
 use crate::remote_auth::{self, RemoteAuthError};
 use crate::rpc::RpcError;
@@ -113,7 +121,7 @@ pub(crate) async fn try_dispatch_m5_method(
             Err(err) => Err(err),
         }),
         rpc_methods::IMPORT_PREVIEW => Some(match parse_params(params) {
-            Ok(p) => handle_import_preview(p).await,
+            Ok(p) => handle_import_preview(state, p).await,
             Err(err) => Err(err),
         }),
         rpc_methods::IMPORT_EXECUTE => Some(match parse_params(params) {
@@ -591,6 +599,137 @@ async fn handle_push_webhook_delete(
 // 3. import.* & session.fork
 // =========================================================================
 
+const PLAN_CLI_PRIORITY: &[&str] = &[
+    "claude-cli",
+    "acp:codex",
+    "acp:gemini",
+    "acp:agy",
+    "acp:opencode",
+];
+
+struct WorkspaceMatchPreview {
+    resolved_workspace_root: Option<String>,
+    matched_workspace_id: Option<String>,
+    matched_workspace_name: Option<String>,
+    workspace_will_be_created: bool,
+    resolved_worktree_path: Option<String>,
+}
+
+fn first_valid_dir_hint<'a>(candidates: &[Option<&'a str>]) -> Option<&'a str> {
+    for raw in candidates.iter().copied().flatten() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if validate_raw_browse_path(trimmed).is_ok() && Path::new(trimmed).is_dir() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+async fn resolve_topology_cached(
+    state: &Arc<AppState>,
+    hint: &str,
+    cache: &mut HashMap<String, Option<GitTopology>>,
+) -> Option<GitTopology> {
+    if let Some(cached) = cache.get(hint) {
+        return cached.clone();
+    }
+    if validate_raw_browse_path(hint).is_err() {
+        cache.insert(hint.to_owned(), None);
+        return None;
+    }
+    let path = Path::new(hint);
+    let resolved = if path.is_dir() {
+        state.worktrees.resolve_git_topology(path).await.ok()
+    } else {
+        None
+    };
+    cache.insert(hint.to_owned(), resolved.clone());
+    resolved
+}
+
+fn find_matching_workspace<'a>(
+    candidate_path: &Path,
+    candidate_is_git_repo: bool,
+    workspaces: &'a [WorkspaceRecord],
+) -> Option<&'a WorkspaceRecord> {
+    if let Some(exact) = workspaces
+        .iter()
+        .find(|ws| paths_equal(candidate_path, Path::new(&ws.root_path)))
+    {
+        return Some(exact);
+    }
+    if candidate_is_git_repo {
+        return None;
+    }
+    workspaces
+        .iter()
+        .filter(|ws| !ws.is_git_repo && path_is_within(candidate_path, Path::new(&ws.root_path)))
+        .max_by_key(|ws| ws.root_path.len())
+}
+
+async fn predict_workspace_match(
+    state: &Arc<AppState>,
+    hint: Option<&str>,
+    workspaces: &[WorkspaceRecord],
+    topo_cache: &mut HashMap<String, Option<GitTopology>>,
+) -> WorkspaceMatchPreview {
+    let empty = WorkspaceMatchPreview {
+        resolved_workspace_root: None,
+        matched_workspace_id: None,
+        matched_workspace_name: None,
+        workspace_will_be_created: false,
+        resolved_worktree_path: None,
+    };
+    let Some(raw_hint) = hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return empty;
+    };
+    if validate_raw_browse_path(raw_hint).is_err() || !Path::new(raw_hint).is_dir() {
+        return empty;
+    }
+
+    if let Some(topo) = resolve_topology_cached(state, raw_hint, topo_cache).await {
+        let wt_str = topo
+            .worktree_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Some(ws) =
+            find_matching_workspace(&topo.main_repo_root, topo.is_git_repo, workspaces)
+        {
+            return WorkspaceMatchPreview {
+                resolved_workspace_root: Some(ws.root_path.clone()),
+                matched_workspace_id: Some(ws.workspace_id.clone()),
+                matched_workspace_name: Some(ws.name.clone()),
+                workspace_will_be_created: false,
+                resolved_worktree_path: wt_str,
+            };
+        }
+        if topo.main_repo_root.is_dir() {
+            return WorkspaceMatchPreview {
+                resolved_workspace_root: Some(topo.main_repo_root.to_string_lossy().into_owned()),
+                matched_workspace_id: None,
+                matched_workspace_name: None,
+                workspace_will_be_created: true,
+                resolved_worktree_path: wt_str,
+            };
+        }
+    }
+
+    if let Some(ws) = find_matching_workspace(Path::new(raw_hint), false, workspaces) {
+        return WorkspaceMatchPreview {
+            resolved_workspace_root: Some(ws.root_path.clone()),
+            matched_workspace_id: Some(ws.workspace_id.clone()),
+            matched_workspace_name: Some(ws.name.clone()),
+            workspace_will_be_created: false,
+            resolved_worktree_path: None,
+        };
+    }
+
+    empty
+}
+
 async fn handle_import_discover(
     state: &Arc<AppState>,
     params: ImportDiscoverParams,
@@ -604,22 +743,21 @@ async fn handle_import_discover(
         .map(PathBuf::from);
     let limit = params.limit.map(|l| l as usize);
 
-    let (discovered, driver_map) = tokio::task::spawn_blocking(move || {
-        let registry = ImporterRegistry::with_builtin_and_extensions();
-        let files =
-            registry.discover_with_limit(source_kinds.as_deref(), custom_path.as_deref(), limit);
-        let mut drivers = std::collections::HashMap::new();
-        for f in &files {
-            if !drivers.contains_key(&f.source_kind)
-                && let Some(imp) = registry.get(f.source_kind)
-            {
-                drivers.insert(
-                    f.source_kind,
-                    imp.default_native_driver_id().map(str::to_owned),
-                );
-            }
-        }
-        (files, drivers)
+    let workspaces = state.storage.list_workspaces().await?;
+    let registered_workspace_roots: Vec<PathBuf> = workspaces
+        .iter()
+        .map(|ws| PathBuf::from(&ws.root_path))
+        .collect();
+    let explicit_roots: Vec<PathBuf> = custom_path.into_iter().collect();
+
+    let registry = Arc::clone(&state.importer_registry);
+    let discovered = tokio::task::spawn_blocking(move || {
+        let ctx = DiscoverContext {
+            explicit_roots,
+            registered_workspace_roots,
+            per_source_limit: PER_SOURCE_DISCOVER_CAP,
+        };
+        registry.discover_candidates_with_context(source_kinds.as_deref(), &ctx, limit)
     })
     .await
     .map_err(|err| {
@@ -629,63 +767,59 @@ async fn handle_import_discover(
         )
     })?;
 
-    let workspaces = state.storage.list_workspaces().await?;
     let imported = state.storage.list_imported_sessions(None).await?;
     let imported_map: HashMap<String, String> = imported
         .into_iter()
         .map(|rec| (rec.source_session_key, rec.session_id))
         .collect();
 
-    let candidates = discovered
-        .into_iter()
-        .map(|item| {
-            let matched_ws = item.cwd_hint.as_deref().and_then(|cwd| {
-                let cwd_path = Path::new(cwd);
-                workspaces.iter().find(|ws| {
-                    let ws_path = Path::new(&ws.root_path);
-                    paths_equal(cwd_path, ws_path) || path_is_within(cwd_path, ws_path)
-                })
-            });
-            let matched_workspace_id = matched_ws.map(|ws| ws.workspace_id.clone());
-            let matched_workspace_name = matched_ws.map(|ws| ws.name.clone());
-            let native_resume_driver_id = driver_map.get(&item.source_kind).cloned().flatten();
-            let native_resume_available = native_resume_driver_id.is_some();
-            let existing_session_id = imported_map.get(&item.source_session_key).cloned();
-            let already_imported = existing_session_id.is_some();
+    let mut topo_cache: HashMap<String, Option<GitTopology>> = HashMap::new();
+    let mut candidates = Vec::with_capacity(discovered.len());
 
-            ImportCandidateSummary {
-                source_kind: item.source_kind,
-                source_path: item.path.to_string_lossy().into_owned(),
-                source_display_hint: item.source_display_hint,
-                source_session_key: item.source_session_key,
-                title: item.title,
-                cwd_hint: item.cwd_hint,
-                worktree_path_hint: None,
-                source_provider_hint: None,
-                resolved_workspace_root: None,
-                matched_workspace_id,
-                matched_workspace_name,
-                workspace_will_be_created: false,
-                file_size_bytes: item.file_size_bytes,
-                modified_at_ms: item.modified_at_ms,
-                already_imported,
-                existing_session_id,
-                native_resume_available,
-                native_resume_driver_id,
-            }
-        })
-        .collect();
+    for item in discovered {
+        let hint = first_valid_dir_hint(&[
+            item.worktree_path_hint.as_deref(),
+            item.file.cwd_hint.as_deref(),
+        ]);
+        let ws_match = predict_workspace_match(state, hint, &workspaces, &mut topo_cache).await;
+        let existing_session_id = imported_map.get(&item.file.source_session_key).cloned();
+        let already_imported = existing_session_id.is_some();
+
+        candidates.push(ImportCandidateSummary {
+            source_kind: item.file.source_kind,
+            source_path: item.file.path.to_string_lossy().into_owned(),
+            source_display_hint: item.file.source_display_hint,
+            source_session_key: item.file.source_session_key,
+            title: item.file.title,
+            cwd_hint: item.file.cwd_hint,
+            worktree_path_hint: item.worktree_path_hint.or(ws_match.resolved_worktree_path),
+            source_provider_hint: item.source_provider_hint,
+            resolved_workspace_root: ws_match.resolved_workspace_root,
+            matched_workspace_id: ws_match.matched_workspace_id,
+            matched_workspace_name: ws_match.matched_workspace_name,
+            workspace_will_be_created: ws_match.workspace_will_be_created,
+            file_size_bytes: item.file.file_size_bytes,
+            modified_at_ms: item.file.modified_at_ms,
+            already_imported,
+            existing_session_id,
+            native_resume_available: item.native_resume_available,
+            native_resume_driver_id: item.native_resume_driver_id,
+        });
+    }
 
     to_json_value(ImportDiscoverResult { candidates })
 }
 
-async fn handle_import_preview(params: ImportPreviewParams) -> Result<Value, RpcError> {
+async fn handle_import_preview(
+    state: &Arc<AppState>,
+    params: ImportPreviewParams,
+) -> Result<Value, RpcError> {
     let source_kind = params.source_kind;
     let source_path = PathBuf::from(params.source_path.trim());
     let source_session_key = params.source_session_key;
 
-    let preview = tokio::task::spawn_blocking(move || {
-        let registry = ImporterRegistry::with_builtin_and_extensions();
+    let registry = Arc::clone(&state.importer_registry);
+    let mut preview = tokio::task::spawn_blocking(move || {
         registry.preview_session(source_kind, &source_path, source_session_key.as_deref())
     })
     .await
@@ -696,40 +830,472 @@ async fn handle_import_preview(params: ImportPreviewParams) -> Result<Value, Rpc
         )
     })??;
 
+    let workspaces = state.storage.list_workspaces().await?;
+    let mut topo_cache = HashMap::new();
+    let hint = first_valid_dir_hint(&[
+        preview.worktree_path_hint.as_deref(),
+        preview.cwd_hint.as_deref(),
+    ]);
+    let ws_match = predict_workspace_match(state, hint, &workspaces, &mut topo_cache).await;
+    preview.resolved_workspace_root = ws_match.resolved_workspace_root;
+    preview.matched_workspace_id = ws_match.matched_workspace_id;
+    preview.matched_workspace_name = ws_match.matched_workspace_name;
+    preview.workspace_will_be_created = ws_match.workspace_will_be_created;
+    if preview.worktree_path_hint.is_none() {
+        preview.worktree_path_hint = ws_match.resolved_worktree_path;
+    }
+
     to_json_value(preview)
+}
+
+struct ResolvedImportWorkspace {
+    workspace: WorkspaceRecord,
+    workspace_created: bool,
+    worktree_path: Option<String>,
+    working_dir: String,
+}
+
+async fn resolve_or_create_import_workspace(
+    state: &Arc<AppState>,
+    params: &ImportExecuteParams,
+    bundle: &ImportedSessionBundle,
+) -> Result<ResolvedImportWorkspace, RpcError> {
+    // 1. workspace_id 明示指定時（後方互換）
+    if let Some(ws_id) = params
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let workspace = state.storage.get_workspace(ws_id).await?.ok_or_else(|| {
+            RpcError::new(ErrorCode::NotFound, format!("workspace not found: {ws_id}"))
+        })?;
+
+        let mut worktree_path: Option<String> = None;
+        let mut working_dir = workspace.root_path.clone();
+
+        let hint = first_valid_dir_hint(&[
+            bundle.worktree_path_hint.as_deref(),
+            bundle.conversation.cwd_hint.as_deref(),
+        ]);
+
+        if let Some(raw_hint) = hint
+            && let Ok(topo) = state
+                .worktrees
+                .resolve_git_topology(Path::new(raw_hint))
+                .await
+            && paths_equal(&topo.main_repo_root, Path::new(&workspace.root_path))
+            && let Some(wt) = topo.worktree_path
+        {
+            let wt_str = wt.to_string_lossy().into_owned();
+            working_dir = wt_str.clone();
+            worktree_path = Some(wt_str);
+        }
+
+        return Ok(ResolvedImportWorkspace {
+            workspace,
+            workspace_created: false,
+            worktree_path,
+            working_dir,
+        });
+    }
+
+    // 2. workspace_id 省略時:
+    //    workspace_root_override が明示指定された場合は単独分岐で厳格検証し、
+    //    未指定時のみ cwd_hint -> worktree_path_hint から実在ディレクトリを選択する。
+    let explicit_override = params
+        .workspace_root_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let target_path = if let Some(raw_override) = explicit_override {
+        validate_raw_browse_path(raw_override)
+            .map_err(|err| RpcError::new(ErrorCode::PathDenied, err.message))?;
+        let override_path = PathBuf::from(raw_override);
+        if !override_path.is_dir() {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                format!("workspace_root_override must be an existing directory: {raw_override}"),
+            ));
+        }
+        override_path
+    } else {
+        let Some(hint_dir) = first_valid_dir_hint(&[
+            bundle.conversation.cwd_hint.as_deref(),
+            bundle.worktree_path_hint.as_deref(),
+        ]) else {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "workspace_resolution_required: no existing workspace_root_override, cwd_hint, or worktree_path_hint found",
+            ));
+        };
+        PathBuf::from(hint_dir)
+    };
+
+    let topology = state.worktrees.resolve_git_topology(&target_path).await?;
+    let canonical_root = validate_workspace_root(&topology.main_repo_root)?;
+    let root_path_str = canonical_root.to_string_lossy().into_owned();
+
+    // cwd_hint がメインリポを指しつつ worktree_path_hint が別途外部リンクド worktree を持つ場合も保全する
+    let mut linked_wt = topology.worktree_path;
+    if linked_wt.is_none()
+        && explicit_override.is_none()
+        && let Some(wt_hint) = first_valid_dir_hint(&[bundle.worktree_path_hint.as_deref()])
+        && let Ok(wt_topo) = state
+            .worktrees
+            .resolve_git_topology(Path::new(wt_hint))
+            .await
+        && paths_equal(&wt_topo.main_repo_root, &canonical_root)
+    {
+        linked_wt = wt_topo.worktree_path;
+    }
+
+    // 既存ワークスペースと照合（predict_workspace_match と同一基準）
+    let existing_workspaces = state.storage.list_workspaces().await?;
+    if let Some(ws) =
+        find_matching_workspace(&canonical_root, topology.is_git_repo, &existing_workspaces)
+            .cloned()
+    {
+        let wt_str = linked_wt.map(|p| p.to_string_lossy().into_owned());
+        let working_dir = wt_str.clone().unwrap_or_else(|| ws.root_path.clone());
+        return Ok(ResolvedImportWorkspace {
+            workspace: ws,
+            workspace_created: false,
+            worktree_path: wt_str,
+            working_dir,
+        });
+    }
+
+    if !params.auto_create_workspace.unwrap_or(true) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "workspace_resolution_required: matching workspace not found and auto_create_workspace is disabled",
+        ));
+    }
+
+    // 並列自動作成レース防止: ロック取得 → 二重チェック → 作成（Conflict 時は既存回収）
+    let _create_guard = state.workspace_create_lock.lock().await;
+    let rechecked_workspaces = state.storage.list_workspaces().await?;
+    if let Some(ws) =
+        find_matching_workspace(&canonical_root, topology.is_git_repo, &rechecked_workspaces)
+            .cloned()
+    {
+        let wt_str = linked_wt.map(|p| p.to_string_lossy().into_owned());
+        let working_dir = wt_str.clone().unwrap_or_else(|| ws.root_path.clone());
+        return Ok(ResolvedImportWorkspace {
+            workspace: ws,
+            workspace_created: false,
+            worktree_path: wt_str,
+            working_dir,
+        });
+    }
+
+    let name = canonical_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| root_path_str.clone());
+    let now = unix_time_ms();
+    let new_record = WorkspaceRecord {
+        workspace_id: new_id("ws"),
+        name,
+        root_path: root_path_str.clone(),
+        is_git_repo: topology.is_git_repo,
+        dock_layout_json: None,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+
+    let (workspace, workspace_created) = match state.storage.create_workspace(&new_record).await {
+        Ok(persisted) => {
+            let _ = state
+                .events
+                .publish_daemon_event(
+                    None,
+                    DaemonEvent::WorkspaceUpdated {
+                        workspace: persisted.clone(),
+                    },
+                )
+                .await;
+            state
+                .orchestrator
+                .sync_workspace_roots_to_active_workers()
+                .await;
+            (persisted, true)
+        }
+        Err(StorageError::Conflict(_)) => {
+            if let Some(recovered) = state
+                .storage
+                .get_workspace_by_root_path(&root_path_str)
+                .await?
+            {
+                (recovered, false)
+            } else {
+                let list = state.storage.list_workspaces().await?;
+                let recovered =
+                    find_matching_workspace(&canonical_root, topology.is_git_repo, &list)
+                        .cloned()
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                ErrorCode::Conflict,
+                                format!("workspace conflict for root_path: {root_path_str}"),
+                            )
+                        })?;
+                (recovered, false)
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let wt_str = linked_wt.map(|p| p.to_string_lossy().into_owned());
+    let working_dir = wt_str
+        .clone()
+        .unwrap_or_else(|| workspace.root_path.clone());
+    Ok(ResolvedImportWorkspace {
+        workspace,
+        workspace_created,
+        worktree_path: wt_str,
+        working_dir,
+    })
+}
+
+fn map_provider_hint_to_driver_id(hint: &str) -> Option<&str> {
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "claude-cli" | "claude" | "claudeagent" | "claude-code" | "claude_code" => {
+            Some("claude-cli")
+        }
+        "acp:codex" | "codex" | "codex-acp" => Some("acp:codex"),
+        "acp:gemini" | "gemini" | "gemini-cli" | "gemini_cli" => Some("acp:gemini"),
+        "acp:agy" | "antigravity" | "agy" | "antigravity-acp" => Some("acp:agy"),
+        "acp:opencode" | "opencode" | "opencode-acp" => Some("acp:opencode"),
+        _ => Some(trimmed),
+    }
+}
+
+fn has_non_empty_provider_key(state: &Arc<AppState>, provider_id: &str) -> bool {
+    state
+        .secret_store
+        .get_provider_key(provider_id)
+        .ok()
+        .flatten()
+        .is_some_and(|s| !s.expose_secret().trim().is_empty())
+}
+
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    Url::parse(endpoint.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "::1"
+                || host == "[::1]"
+        })
+}
+
+/// 内蔵ハーネスが「明示設定済み API キー」または「default ハーネスのループバック NoneLocalOnly」を
+/// 満たす場合のみ `Some(model_override)` を返す（未設定時は絶対に `None`）。
+fn resolve_configured_harness_override(
+    state: &Arc<AppState>,
+    workspace_root: &str,
+) -> Option<Option<String>> {
+    if !state.drivers.contains(BUILTIN_HARNESS_DRIVER_ID) {
+        return None;
+    }
+
+    // 1. ワークスペースの default ハーネスの primary ルートを検査
+    if let Ok(loaded) = HarnessRepository::new(Some(PathBuf::from(workspace_root))).get("default") {
+        let primary = &loaded.config.models.primary;
+        if let Some(provider) = state
+            .providers
+            .iter()
+            .find(|p| p.provider_id == primary.provider_id)
+        {
+            match provider.auth_scheme {
+                ProviderAuthScheme::KeyringApiKey | ProviderAuthScheme::CloudIam => {
+                    if has_non_empty_provider_key(state, &provider.provider_id) {
+                        return Some(None);
+                    }
+                }
+                ProviderAuthScheme::NoneLocalOnly => {
+                    let endpoint = primary
+                        .endpoint
+                        .as_deref()
+                        .or(provider.default_endpoint.as_deref());
+                    if endpoint.is_some_and(is_loopback_endpoint) {
+                        return Some(None);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 他プロバイダに明示登録された API キーがあればその既定モデルで選択
+    for provider in &state.providers {
+        if matches!(
+            provider.auth_scheme,
+            ProviderAuthScheme::KeyringApiKey | ProviderAuthScheme::CloudIam
+        ) && has_non_empty_provider_key(state, &provider.provider_id)
+        {
+            let Some(first_model) = provider.models.first() else {
+                continue;
+            };
+            return Some(Some(format!(
+                "{}::{}",
+                provider.provider_id, first_model.model_id
+            )));
+        }
+    }
+
+    None
+}
+
+struct ContinuationSelection {
+    continuation_mode: ImportContinuationMode,
+    driver_id: String,
+    external_session_id: Option<String>,
+    native_resume_driver_id: Option<String>,
+    model_override: Option<String>,
+    enable_self_handover: bool,
+}
+
+async fn select_import_continuation(
+    state: &Arc<AppState>,
+    params: &ImportExecuteParams,
+    bundle: &ImportedSessionBundle,
+    workspace_root: &str,
+    has_messages: bool,
+) -> ContinuationSelection {
+    let conversation = &bundle.conversation;
+
+    // Mode A: NativeResume（対応ドライバー登録済みかつ check_availability().available == true）
+    if params.bind_native_resume.unwrap_or(true)
+        && conversation.native_resume_supported
+        && let Some(native_drv_id) = conversation.native_resume_driver_id.as_deref()
+        && let Some(upstream_id) = conversation
+            .upstream_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Some(driver) = state.drivers.get(native_drv_id)
+        && driver.check_availability().await.available
+    {
+        return ContinuationSelection {
+            continuation_mode: ImportContinuationMode::NativeResume,
+            driver_id: native_drv_id.to_owned(),
+            external_session_id: Some(upstream_id.to_owned()),
+            native_resume_driver_id: Some(native_drv_id.to_owned()),
+            model_override: None,
+            enable_self_handover: false,
+        };
+    }
+
+    // Mode B: DirectHandover（認証二層境界を厳守した決定論的ドライバー選定）
+    // 1. 元プロバイダ親和の PlanCli
+    if let Some(hint) = bundle.source_provider_hint.as_deref()
+        && let Some(preferred_id) = map_provider_hint_to_driver_id(hint)
+        && let Some(driver) = state.drivers.get(preferred_id)
+        && driver.capabilities().auth_layer == AuthLayer::PlanCli
+        && driver.check_availability().await.available
+    {
+        return ContinuationSelection {
+            continuation_mode: ImportContinuationMode::DirectHandover,
+            driver_id: preferred_id.to_owned(),
+            external_session_id: None,
+            native_resume_driver_id: None,
+            model_override: None,
+            enable_self_handover: has_messages,
+        };
+    }
+
+    // 2. 他の利用可能な PlanCli（既定優先順 → 登録順の残り）
+    let descriptors = state.drivers.list_descriptors().await;
+    for priority_id in PLAN_CLI_PRIORITY {
+        if let Some(desc) = descriptors.iter().find(|d| d.driver_id == *priority_id)
+            && desc.capabilities.auth_layer == AuthLayer::PlanCli
+            && desc.availability.available
+        {
+            return ContinuationSelection {
+                continuation_mode: ImportContinuationMode::DirectHandover,
+                driver_id: desc.driver_id.clone(),
+                external_session_id: None,
+                native_resume_driver_id: None,
+                model_override: None,
+                enable_self_handover: has_messages,
+            };
+        }
+    }
+    if let Some(desc) = descriptors
+        .iter()
+        .find(|d| d.capabilities.auth_layer == AuthLayer::PlanCli && d.availability.available)
+    {
+        return ContinuationSelection {
+            continuation_mode: ImportContinuationMode::DirectHandover,
+            driver_id: desc.driver_id.clone(),
+            external_session_id: None,
+            native_resume_driver_id: None,
+            model_override: None,
+            enable_self_handover: has_messages,
+        };
+    }
+
+    // 3. API キー設定済み（またはループバック NoneLocalOnly 設定済み）の nexum-harness
+    if let Some(model_override) = resolve_configured_harness_override(state, workspace_root) {
+        return ContinuationSelection {
+            continuation_mode: ImportContinuationMode::DirectHandover,
+            driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+            external_session_id: None,
+            native_resume_driver_id: None,
+            model_override,
+            enable_self_handover: has_messages,
+        };
+    }
+
+    // 4. 拡張 ApiKeyOrIam ドライバー（nexum-harness 以外）またはテスト用 Mock ドライバー
+    if let Some(desc) = descriptors.iter().find(|d| {
+        d.driver_id != BUILTIN_HARNESS_DRIVER_ID
+            && matches!(
+                d.capabilities.auth_layer,
+                AuthLayer::ApiKeyOrIam | AuthLayer::Mock
+            )
+            && d.availability.available
+    }) {
+        return ContinuationSelection {
+            continuation_mode: ImportContinuationMode::DirectHandover,
+            driver_id: desc.driver_id.clone(),
+            external_session_id: None,
+            native_resume_driver_id: None,
+            model_override: None,
+            enable_self_handover: has_messages,
+        };
+    }
+
+    // Mode C: ReadOnlyArchive（利用可能ドライバー 0 件）
+    ContinuationSelection {
+        continuation_mode: ImportContinuationMode::ReadOnlyArchive,
+        driver_id: format!("import:{}", conversation.source_kind.as_str()),
+        external_session_id: None,
+        native_resume_driver_id: None,
+        model_override: None,
+        enable_self_handover: false,
+    }
 }
 
 async fn handle_import_execute(
     state: &Arc<AppState>,
     params: ImportExecuteParams,
 ) -> Result<Value, RpcError> {
-    let workspace_id = params
-        .workspace_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            RpcError::new(
-                ErrorCode::InvalidParams,
-                "workspace_id is required until auto workspace resolution is enabled",
-            )
-        })?;
-    let workspace = state
-        .storage
-        .get_workspace(workspace_id)
-        .await?
-        .ok_or_else(|| {
-            RpcError::new(
-                ErrorCode::NotFound,
-                format!("workspace not found: {workspace_id}"),
-            )
-        })?;
-
     let source_kind = params.source_kind;
     let source_path = PathBuf::from(params.source_path.trim());
-    let source_session_key = params.source_session_key;
+    let source_session_key = params.source_session_key.clone();
+    let registry = Arc::clone(&state.importer_registry);
     let bundle = tokio::task::spawn_blocking(move || {
-        let registry = ImporterRegistry::with_builtin_and_extensions();
         registry.parse_session(source_kind, &source_path, source_session_key.as_deref())
     })
     .await
@@ -739,11 +1305,16 @@ async fn handle_import_execute(
             format!("import execute task failed: {err}"),
         )
     })??;
-    let conversation = bundle.conversation;
+
+    let resolved_ws = resolve_or_create_import_workspace(state, &params, &bundle).await?;
+    let workspace = resolved_ws.workspace;
 
     if state
         .storage
-        .find_imported_session_by_key(&workspace.workspace_id, &conversation.source_session_key)
+        .find_imported_session_by_key(
+            &workspace.workspace_id,
+            &bundle.conversation.source_session_key,
+        )
         .await?
         .is_some()
     {
@@ -751,39 +1322,23 @@ async fn handle_import_execute(
             ErrorCode::Conflict,
             format!(
                 "session '{}' is already imported into workspace '{}'",
-                conversation.source_session_key, workspace.workspace_id
+                bundle.conversation.source_session_key, workspace.workspace_id
             ),
         ));
     }
 
-    let bind_native = params.bind_native_resume.unwrap_or(true)
-        && conversation.native_resume_supported
-        && conversation.native_resume_driver_id.is_some()
-        && conversation.upstream_session_id.is_some();
+    let fts_entries = conversation_to_fts_entries(&bundle.conversation);
+    let selection = select_import_continuation(
+        state,
+        &params,
+        &bundle,
+        &workspace.root_path,
+        !fts_entries.is_empty(),
+    )
+    .await;
 
-    let continuation_mode = if bind_native {
-        ImportContinuationMode::NativeResume
-    } else {
-        ImportContinuationMode::ReadOnlyArchive
-    };
-
-    let (driver_id, external_session_id, native_resume_driver_id) = if bind_native {
-        let drv = conversation
-            .native_resume_driver_id
-            .clone()
-            .unwrap_or_else(|| format!("import:{}", conversation.source_kind.as_str()));
-        (
-            drv.clone(),
-            conversation.upstream_session_id.clone(),
-            Some(drv),
-        )
-    } else {
-        (
-            format!("import:{}", conversation.source_kind.as_str()),
-            None,
-            None,
-        )
-    };
+    let conversation = bundle.conversation;
+    let bind_native = selection.continuation_mode == ImportContinuationMode::NativeResume;
 
     let title = params
         .title_override
@@ -800,12 +1355,11 @@ async fn handle_import_execute(
     let normalized_events = turns_to_normalized_events(
         &conversation.turns,
         if bind_native {
-            external_session_id.as_deref()
+            selection.external_session_id.as_deref()
         } else {
             None
         },
     );
-    let fts_entries = conversation_to_fts_entries(&conversation);
 
     let imported_turn_count = u32::try_from(conversation.turns.len()).unwrap_or(u32::MAX);
     let imported_message_count = u32::try_from(fts_entries.len()).unwrap_or(u32::MAX);
@@ -814,16 +1368,16 @@ async fn handle_import_execute(
     let session = SessionSummary {
         session_id: session_id.clone(),
         workspace_id: workspace.workspace_id.clone(),
-        driver_id,
-        external_session_id,
+        driver_id: selection.driver_id,
+        external_session_id: selection.external_session_id,
         parent_session_id: None,
         title,
         status: SessionStatus::Idle,
         target: ExecutionTarget::Local {
-            working_dir: workspace.root_path.clone(),
+            working_dir: resolved_ws.working_dir,
         },
-        worktree_path: None,
-        model_override: None,
+        worktree_path: resolved_ws.worktree_path,
+        model_override: selection.model_override,
         harness_name: None,
         harness_role: None,
         workflow_run_id: None,
@@ -843,7 +1397,7 @@ async fn handle_import_execute(
         source_display_hint: conversation.source_display_hint.clone(),
         upstream_session_id: conversation.upstream_session_id.clone(),
         native_resume_supported: bind_native,
-        native_resume_driver_id,
+        native_resume_driver_id: selection.native_resume_driver_id,
         imported_turn_count,
         imported_message_count,
         imported_event_count,
@@ -863,9 +1417,9 @@ async fn handle_import_execute(
             events_with_ts,
             messages_with_ts,
             import_record,
-            continuation_mode,
+            selection.continuation_mode,
             bundle.source_provider_hint,
-            false,
+            selection.enable_self_handover,
         )
         .await?;
 
@@ -884,8 +1438,8 @@ async fn handle_import_execute(
         import_record: persisted_record,
         session: persisted_session,
         workspace,
-        workspace_created: false,
-        continuation_mode,
+        workspace_created: resolved_ws.workspace_created,
+        continuation_mode: selection.continuation_mode,
     })
 }
 

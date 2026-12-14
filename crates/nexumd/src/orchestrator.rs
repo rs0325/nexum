@@ -394,35 +394,60 @@ impl SessionOrchestrator {
             ));
         };
 
-        // 層 1 フォークセッション（`session.fork` の非ネイティブ経路で明示登録されたもののみ）の
-        // 初回ターンに限り、親セッション履歴（ラッパー・行プレフィックス込み最大 32 KiB 厳密上限）を
+        // 層 1 フォークセッション（`session.fork` の非ネイティブ経路）または
+        // Direct Self-Handover（`sessions.self_handover_upto_seq_id` が非 NULL）の
+        // 初回ターンに限り、直近履歴（ラッパー・行プレフィックス込み最大 32 KiB 厳密上限）を
         // DriverTurnInput.prompt の先頭にのみ前置注入する（UI UserMessage・DB session_messages は汚さない）。
         let is_pending_handover = self
             .pending_handover_forks
             .lock()
             .await
             .contains(session_id);
-        let driver_prompt = if is_pending_handover
+        let self_handover_upto_seq = match self
+            .storage
+            .get_session_self_handover_upto_seq(session_id)
+            .await
+        {
+            Ok(seq) => seq,
+            Err(err) => {
+                entry.turn_in_progress.store(false, Ordering::Release);
+                return Err(OrchestratorError::new(err.error_code(), err.to_string()));
+            }
+        };
+
+        let prior_messages = if is_pending_handover
             && session.harness_role.is_none()
             && session.workflow_run_id.is_none()
             && session.external_session_id.is_none()
             && let Some(parent_id) = session.parent_session_id.as_deref()
         {
-            let parent_messages = self
-                .storage
+            self.storage
                 .list_session_messages_tail(parent_id, FORK_HANDOVER_CONTEXT_MAX_BYTES)
                 .await
-                .unwrap_or_default();
-            if let Some(handover_block) =
-                build_fork_handover_block(&parent_messages, FORK_HANDOVER_CONTEXT_MAX_BYTES)
-            {
-                let mut combined = String::with_capacity(handover_block.len() + prompt.len());
-                combined.push_str(&handover_block);
-                combined.push_str(&prompt);
-                combined
-            } else {
-                prompt.clone()
-            }
+                .unwrap_or_default()
+        } else if let Some(upto_seq) = self_handover_upto_seq
+            && session.harness_role.is_none()
+            && session.workflow_run_id.is_none()
+        {
+            self.storage
+                .list_session_messages_tail_up_to_seq(
+                    session_id,
+                    upto_seq,
+                    FORK_HANDOVER_CONTEXT_MAX_BYTES,
+                )
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let driver_prompt = if let Some(handover_block) =
+            build_fork_handover_block(&prior_messages, FORK_HANDOVER_CONTEXT_MAX_BYTES)
+        {
+            let mut combined = String::with_capacity(handover_block.len() + prompt.len());
+            combined.push_str(&handover_block);
+            combined.push_str(&prompt);
+            combined
         } else {
             prompt.clone()
         };
@@ -505,6 +530,12 @@ impl SessionOrchestrator {
         // 初回ターン送信が成功した後にのみ引き継ぎ待機マークを解除する（送信失敗時の再送で履歴を失わないため）。
         if is_pending_handover {
             self.pending_handover_forks.lock().await.remove(session_id);
+        }
+        if self_handover_upto_seq.is_some() {
+            let _ = self
+                .storage
+                .clear_session_self_handover(session_id, unix_time_ms())
+                .await;
         }
 
         Ok(SessionSendTurnResult {

@@ -1574,14 +1574,60 @@ async fn scenario_4_import_5_sources_fts5_and_cross_driver_fork_handover() {
     )
     .expect("write t3 fixture");
 
+    struct MockAvailableNativeDriver {
+        id: &'static str,
+    }
+
+    impl AgentDriver for MockAvailableNativeDriver {
+        fn driver_id(&self) -> &str {
+            self.id
+        }
+        fn display_name(&self) -> &str {
+            self.id
+        }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities {
+                supports_streaming: true,
+                supports_native_resume: true,
+                supports_fork_session: false,
+                supports_cancel: false,
+                supports_remote_target: false,
+                auth_layer: AuthLayer::PlanCli,
+            }
+        }
+        fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {
+            Box::pin(async {
+                DriverAvailability {
+                    available: true,
+                    resolved_command: None,
+                    reason: None,
+                }
+            })
+        }
+        fn start_session<'a>(
+            &'a self,
+            _spec: SessionStartSpec,
+            _event_tx: mpsc::Sender<NormalizedAgentEvent>,
+        ) -> BoxFuture<'a, Result<Arc<dyn LiveSession>, DriverError>> {
+            Box::pin(async { Err(DriverError::Unavailable("mock native stub".to_owned())) })
+        }
+    }
+
     let captured_prompts = Arc::new(Mutex::new(Vec::new()));
     let driver = Arc::new(PromptCaptureDriver {
         captured_prompts: Arc::clone(&captured_prompts),
     });
+    let extra_drivers: Vec<Arc<dyn AgentDriver>> = vec![
+        driver,
+        Arc::new(MockAvailableNativeDriver { id: "acp:codex" }),
+        Arc::new(MockAvailableNativeDriver { id: "acp:gemini" }),
+        Arc::new(MockAvailableNativeDriver { id: "acp:opencode" }),
+        Arc::new(MockAvailableNativeDriver { id: "claude-cli" }),
+    ];
 
     let (daemon, _secrets) = start_test_daemon(
         tmp.path().join("data"),
-        vec![driver],
+        extra_drivers,
         DaemonOptions::default(),
     )
     .await;

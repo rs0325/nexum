@@ -50,6 +50,7 @@ use nexum_drivers::worktree::GitWorktreeManager;
 use nexum_harness::driver::NexumHarnessDriver;
 use nexum_harness::llm::{GenaiTransport, LlmTransport};
 use nexum_harness::ports::BuiltinMcpToolBridge;
+use nexum_importer::ImporterRegistry;
 use nexum_lease::LeaseEngine;
 use nexum_remote::{FencedRemoteManager, RemoteManagerConfig, TargetResolver};
 use nexum_storage::{PostgresSharedStorage, SqliteStorage};
@@ -143,6 +144,8 @@ pub struct DaemonOptions {
     pub push_request_timeout: Option<Duration>,
     /// セッション・PTY のワーカー実行モード（既定はテスト互換の `WorkerMode::InProcess`）。
     pub worker_mode: WorkerMode,
+    /// セッションインポーターレジストリ（未指定時は内蔵 + 拡張インポーターを構築）。
+    pub importer_registry: Option<Arc<ImporterRegistry>>,
 }
 
 impl fmt::Debug for DaemonOptions {
@@ -174,6 +177,10 @@ impl fmt::Debug for DaemonOptions {
             )
             .field("push_request_timeout", &self.push_request_timeout)
             .field("worker_mode", &self.worker_mode)
+            .field(
+                "has_custom_importer_registry",
+                &self.importer_registry.is_some(),
+            )
             .finish()
     }
 }
@@ -247,6 +254,8 @@ pub struct AppState {
     pub push_service: Arc<web_push::PushService>,
     pub resource_monitor: Arc<resources::ResourceMonitor>,
     pub glossary: Arc<glossary::GlossaryExplainer>,
+    pub workspace_create_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) importer_registry: Arc<ImporterRegistry>,
 }
 
 impl AppState {
@@ -965,6 +974,11 @@ pub async fn start_daemon_with_options(
         )
     });
 
+    let importer_registry = options
+        .importer_registry
+        .clone()
+        .unwrap_or_else(|| Arc::new(ImporterRegistry::with_builtin_and_extensions()));
+
     let state = Arc::new(AppState {
         brand,
         version,
@@ -996,6 +1010,8 @@ pub async fn start_daemon_with_options(
         push_service,
         resource_monitor: Arc::new(resources::ResourceMonitor::new()),
         glossary: Arc::new(glossary::GlossaryExplainer::new()),
+        workspace_create_lock: Arc::new(tokio::sync::Mutex::new(())),
+        importer_registry,
     });
 
     let state_for_shutdown = Arc::clone(&state);
