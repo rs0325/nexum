@@ -66,8 +66,8 @@ impl ImporterRegistry {
         Self::default()
     }
 
-    /// 内蔵 12 インポーターおよびフォーク境界 #3 拡張インポーターを登録したレジストリを構築する。
-    pub fn with_builtin_and_extensions() -> Self {
+    /// 内蔵 12 インポーターのみを登録したレジストリを構築する。
+    pub fn with_builtin() -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(T3CodeImporter));
         registry.register(Arc::new(AntigravityImporter));
@@ -81,6 +81,12 @@ impl ImporterRegistry {
         registry.register(Arc::new(RooCodeImporter));
         registry.register(Arc::new(ContinueDevImporter));
         registry.register(Arc::new(AiderImporter));
+        registry
+    }
+
+    /// 内蔵 12 インポーターおよびフォーク境界 #3 拡張インポーターを登録したレジストリを構築する。
+    pub fn with_builtin_and_extensions() -> Self {
+        let mut registry = Self::with_builtin();
         for importer in nexum_extensions::extra_importers() {
             registry.register(importer);
         }
