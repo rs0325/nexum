@@ -325,7 +325,11 @@ async fn dispatch_method(
         "session.compactions" => handle_session_compactions(state, parse_params(params)?).await,
 
         _ => {
-            if let Some(fs_result) = crate::fs_browser::try_dispatch_fs_browser_method(
+            if let Some(v15_result) =
+                crate::rpc_v15::try_dispatch_v15_method(state, method, params.clone()).await
+            {
+                v15_result
+            } else if let Some(fs_result) = crate::fs_browser::try_dispatch_fs_browser_method(
                 state,
                 auth_ctx,
                 method,
@@ -946,7 +950,11 @@ async fn handle_session_list(
 ) -> Result<Value, RpcError> {
     let mut sessions = state
         .storage
-        .list_sessions(params.workspace_id.as_deref())
+        .list_sessions_filtered(
+            params.workspace_id.as_deref(),
+            params.project_id.as_deref(),
+            params.include_completed.unwrap_or(true),
+        )
         .await?;
     sessions.retain(|s| s.driver_id != "system");
     to_json_value(SessionListResult { sessions })
@@ -1048,6 +1056,27 @@ async fn handle_session_create(
         None => None,
     };
 
+    let validated_project_id = match params
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(proj_id) => {
+            if state.storage.get_project(proj_id).await?.is_none() {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("project not found: {proj_id}"),
+                ));
+            }
+            Some(proj_id.to_owned())
+        }
+        None => None,
+    };
+
+    let validated_reasoning_effort =
+        nexum_storage::validate_reasoning_effort(params.reasoning_effort.as_deref())?;
+
     let title = params
         .title
         .as_deref()
@@ -1073,8 +1102,8 @@ async fn handle_session_create(
         target: target.clone(),
         worktree_path: validated_worktree,
         model_override: params.model_override.clone(),
-        reasoning_effort: params.reasoning_effort.clone(),
-        project_id: params.project_id.clone(),
+        reasoning_effort: validated_reasoning_effort,
+        project_id: validated_project_id,
         sort_order: 0,
         project_sort_order: 0,
         completed_at_ms: None,
@@ -1131,9 +1160,52 @@ async fn handle_session_send_turn(
     state: &Arc<AppState>,
     params: SessionSendTurnParams,
 ) -> Result<Value, RpcError> {
+    let validated_reasoning_effort =
+        nexum_storage::validate_reasoning_effort(params.reasoning_effort.as_deref())?;
+
+    let attachment_inputs = params.attachments.unwrap_or_default();
+    let (resolved_attachments, attached_context_prefix) =
+        crate::rpc_v15::resolve_turn_attachments(state, &params.session_id, &attachment_inputs)
+            .await?;
+
+    // 添付の解決・境界検証がすべて成功した後にのみ `reasoning_effort` を永続化・配信する。
+    if let Some(effort) = validated_reasoning_effort {
+        let update_params = nexum_contracts::SessionUpdateParams {
+            session_id: params.session_id.clone(),
+            title: None,
+            update_project: false,
+            project_id: None,
+            update_model: false,
+            model_override: None,
+            update_reasoning_effort: true,
+            reasoning_effort: Some(effort),
+        };
+        if let Some(updated) = state
+            .storage
+            .update_session(&update_params, unix_time_ms())
+            .await?
+        {
+            let updated_session_id = updated.session_id.clone();
+            let _ = state
+                .events
+                .publish_daemon_event(
+                    Some(&updated_session_id),
+                    DaemonEvent::SessionUpdated {
+                        session: Box::new(updated),
+                    },
+                )
+                .await;
+        }
+    }
+
     let result = state
         .orchestrator
-        .send_turn(&params.session_id, params.prompt)
+        .send_turn_with_attachments(
+            &params.session_id,
+            params.prompt,
+            resolved_attachments,
+            attached_context_prefix,
+        )
         .await?;
     to_json_value(result)
 }

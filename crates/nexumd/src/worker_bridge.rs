@@ -782,6 +782,20 @@ impl DaemonPtyManager {
         }
     }
 
+    /// 指定 `pty_id` の `PtyInfo` を取得する。
+    pub fn get_pty_info(&self, pty_id: &str) -> Option<PtyInfo> {
+        {
+            let guard = self.detached_ptys.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(pty_id) {
+                return Some(entry.info.lock().unwrap_or_else(|e| e.into_inner()).clone());
+            }
+        }
+        self.in_process
+            .list_ptys(None)
+            .into_iter()
+            .find(|p| p.pty_id == pty_id)
+    }
+
     /// 登録済み PTY 一覧を返す（ワークスペース絞り込み対応）。
     pub fn list_ptys(&self, workspace_id: Option<&str>) -> Vec<PtyInfo> {
         let mut list = self.in_process.list_ptys(workspace_id);

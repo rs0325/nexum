@@ -177,6 +177,20 @@ pub enum LlmStreamDelta {
     Done,
 }
 
+/// キャッシュトークン内訳を含む拡張 LLM ストリーミング差分イベント（既存 `LlmStreamDelta` と後方互換）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LlmDetailedStreamDelta {
+    Base(LlmStreamDelta),
+    UsageDetailed {
+        usage: LlmTokenUsage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_creation_input_tokens: Option<u64>,
+    },
+}
+
 /// LLM チャット呼び出し入力。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmChatRequest {

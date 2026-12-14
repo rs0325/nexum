@@ -954,14 +954,35 @@ async fn process_stream_json_line(
                     .get("output_tokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
+                let cached_input_tokens =
+                    usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+                let cache_creation_input_tokens = usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64);
+                let cost_microdollars = value
+                    .get("total_cost_usd")
+                    .and_then(Value::as_f64)
+                    .or_else(|| usage.get("total_cost_usd").and_then(Value::as_f64))
+                    .and_then(|usd| {
+                        if usd.is_finite() && usd >= 0.0 {
+                            let micro = (usd * 1_000_000.0).round();
+                            if micro.is_finite() && micro >= 0.0 && micro < u64::MAX as f64 {
+                                Some(micro as u64)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
                 let _ = event_tx
                     .send(NormalizedAgentEvent::UsageReported {
                         turn_id: Some(turn_id.to_owned()),
                         input_tokens,
                         output_tokens,
-                        cached_input_tokens: None,
-                        cache_creation_input_tokens: None,
-                        cost_microdollars: None,
+                        cached_input_tokens,
+                        cache_creation_input_tokens,
+                        cost_microdollars,
                     })
                     .await;
             }

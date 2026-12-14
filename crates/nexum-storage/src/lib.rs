@@ -6,8 +6,10 @@ pub mod glossary;
 pub mod lease_scope;
 pub mod lease_types;
 pub mod postgres;
+pub mod project;
 mod remote;
 mod remote_pwa;
+pub mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -36,7 +38,9 @@ pub use lease_types::{
 pub use postgres::{
     LEASE_EVENTS_CHANNEL, PgLeaseEventListener, PostgresSharedStorage, SHARED_MIGRATION_SQL,
 };
+pub use project::*;
 pub use remote_pwa::*;
+pub use usage::*;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: u32 = 8;
@@ -527,17 +531,20 @@ impl SqliteStorage {
         let created_at_ms = u64_to_i64(record.created_at_ms, "workspace.created_at_ms")?;
         let updated_at_ms = u64_to_i64(record.updated_at_ms, "workspace.updated_at_ms")?;
         let is_git_repo = i64::from(record.is_git_repo);
+        let is_collapsed = i64::from(record.is_collapsed);
 
         sqlx::query(
             "INSERT INTO workspaces \
-             (workspace_id, name, root_path, is_git_repo, dock_layout_json, created_at_ms, updated_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(&record.workspace_id)
         .bind(&record.name)
         .bind(&record.root_path)
         .bind(is_git_repo)
         .bind(&record.dock_layout_json)
+        .bind(record.sort_order)
+        .bind(is_collapsed)
         .bind(created_at_ms)
         .bind(updated_at_ms)
         .execute(&self.pool)
@@ -552,7 +559,7 @@ impl SqliteStorage {
         workspace_id: &str,
     ) -> Result<Option<WorkspaceRecord>, StorageError> {
         let row: Option<WorkspaceRow> = sqlx::query_as(
-            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, created_at_ms, updated_at_ms \
+            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, created_at_ms, updated_at_ms \
              FROM workspaces WHERE workspace_id = ?1",
         )
         .bind(workspace_id)
@@ -568,7 +575,7 @@ impl SqliteStorage {
         root_path: &str,
     ) -> Result<Option<WorkspaceRecord>, StorageError> {
         let row: Option<WorkspaceRow> = sqlx::query_as(
-            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, created_at_ms, updated_at_ms \
+            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, created_at_ms, updated_at_ms \
              FROM workspaces WHERE root_path = ?1",
         )
         .bind(root_path)
@@ -578,11 +585,11 @@ impl SqliteStorage {
         row.map(TryInto::try_into).transpose()
     }
 
-    /// 登録済みワークスペース一覧を更新日時の降順で返す。
+    /// 登録済みワークスペース一覧を表示順・更新日時降順で返す。
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StorageError> {
         let rows: Vec<WorkspaceRow> = sqlx::query_as(
-            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, created_at_ms, updated_at_ms \
-             FROM workspaces ORDER BY updated_at_ms DESC, workspace_id ASC",
+            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, created_at_ms, updated_at_ms \
+             FROM workspaces ORDER BY sort_order ASC, updated_at_ms DESC, workspace_id ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -637,16 +644,33 @@ impl SqliteStorage {
         let target_json = serde_json::to_string(target)?;
         let created_at_ms = u64_to_i64(summary.created_at_ms, "session.created_at_ms")?;
         let updated_at_ms = u64_to_i64(summary.updated_at_ms, "session.updated_at_ms")?;
+        let completed_at_ms = summary
+            .completed_at_ms
+            .map(|ts| u64_to_i64(ts, "session.completed_at_ms"))
+            .transpose()?;
+        let last_turn_started_at_ms = summary
+            .last_turn_started_at_ms
+            .map(|ts| u64_to_i64(ts, "session.last_turn_started_at_ms"))
+            .transpose()?;
+        let last_output_at_ms = summary
+            .last_output_at_ms
+            .map(|ts| u64_to_i64(ts, "session.last_output_at_ms"))
+            .transpose()?;
         let effective_parent_session_id =
             parent_session_id.or(summary.parent_session_id.as_deref());
         let effective_model_override = model_override.or(summary.model_override.as_deref());
+        let validated_reasoning_effort =
+            validate_reasoning_effort(summary.reasoning_effort.as_deref())?;
 
         sqlx::query(
             "INSERT INTO sessions \
              (session_id, workspace_id, driver_id, external_session_id, parent_session_id, title, \
-              status, target_json, worktree_path, model_override, harness_name, harness_role, \
-              workflow_run_id, workflow_stage_id, last_error, created_at_ms, updated_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+              status, target_json, worktree_path, model_override, reasoning_effort, project_id, \
+              sort_order, project_sort_order, completed_at_ms, last_turn_started_at_ms, \
+              last_output_at_ms, harness_name, harness_role, workflow_run_id, workflow_stage_id, \
+              last_error, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         )
         .bind(&summary.session_id)
         .bind(&summary.workspace_id)
@@ -658,6 +682,13 @@ impl SqliteStorage {
         .bind(target_json)
         .bind(&summary.worktree_path)
         .bind(effective_model_override)
+        .bind(&validated_reasoning_effort)
+        .bind(&summary.project_id)
+        .bind(summary.sort_order)
+        .bind(summary.project_sort_order)
+        .bind(completed_at_ms)
+        .bind(last_turn_started_at_ms)
+        .bind(last_output_at_ms)
         .bind(&summary.harness_name)
         .bind(&summary.harness_role)
         .bind(&summary.workflow_run_id)
@@ -712,7 +743,9 @@ impl SqliteStorage {
     ) -> Result<Option<SessionSummary>, StorageError> {
         let row: Option<SessionRow> = sqlx::query_as(
             "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
-                    title, status, target_json, worktree_path, model_override, harness_name, \
+                    title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                    project_id, sort_order, project_sort_order, completed_at_ms, \
+                    last_turn_started_at_ms, last_output_at_ms, harness_name, \
                     harness_role, workflow_run_id, workflow_stage_id, last_error, \
                     created_at_ms, updated_at_ms \
              FROM sessions WHERE session_id = ?1",
@@ -737,7 +770,7 @@ impl SqliteStorage {
         Ok(Some((summary, target, model_override)))
     }
 
-    /// セッション一覧を更新日時の降順で取得する（`workspace_id` 指定時は絞り込み）。
+    /// セッション一覧を表示順・更新日時降順で取得する（`workspace_id` 指定時は絞り込み）。
     pub async fn list_sessions(
         &self,
         workspace_id: Option<&str>,
@@ -746,11 +779,13 @@ impl SqliteStorage {
             Some(ws_id) => {
                 sqlx::query_as(
                     "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
-                            title, status, target_json, worktree_path, model_override, harness_name, \
+                            title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                            project_id, sort_order, project_sort_order, completed_at_ms, \
+                            last_turn_started_at_ms, last_output_at_ms, harness_name, \
                             harness_role, workflow_run_id, workflow_stage_id, last_error, \
                             created_at_ms, updated_at_ms \
                      FROM sessions WHERE workspace_id = ?1 \
-                     ORDER BY updated_at_ms DESC, session_id ASC",
+                     ORDER BY sort_order ASC, updated_at_ms DESC, session_id ASC",
                 )
                 .bind(ws_id)
                 .fetch_all(&self.pool)
@@ -759,11 +794,13 @@ impl SqliteStorage {
             None => {
                 sqlx::query_as(
                     "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
-                            title, status, target_json, worktree_path, model_override, harness_name, \
+                            title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                            project_id, sort_order, project_sort_order, completed_at_ms, \
+                            last_turn_started_at_ms, last_output_at_ms, harness_name, \
                             harness_role, workflow_run_id, workflow_stage_id, last_error, \
                             created_at_ms, updated_at_ms \
                      FROM sessions \
-                     ORDER BY updated_at_ms DESC, session_id ASC",
+                     ORDER BY sort_order ASC, updated_at_ms DESC, session_id ASC",
                 )
                 .fetch_all(&self.pool)
                 .await?
@@ -937,7 +974,9 @@ impl SqliteStorage {
              WHERE status = 'running' \
                AND session_id NOT IN (SELECT value FROM json_each(?3)) \
              RETURNING session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
-                       title, status, target_json, worktree_path, model_override, harness_name, \
+                       title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                       project_id, sort_order, project_sort_order, completed_at_ms, \
+                       last_turn_started_at_ms, last_output_at_ms, harness_name, \
                        harness_role, workflow_run_id, workflow_stage_id, last_error, \
                        created_at_ms, updated_at_ms",
         )
@@ -2191,12 +2230,14 @@ impl SqliteStorage {
 // -----------------------------------------------------------------------------
 
 #[derive(FromRow)]
-struct WorkspaceRow {
+pub(crate) struct WorkspaceRow {
     workspace_id: String,
     name: String,
     root_path: String,
     is_git_repo: i64,
     dock_layout_json: Option<String>,
+    sort_order: i64,
+    is_collapsed: i64,
     created_at_ms: i64,
     updated_at_ms: i64,
 }
@@ -2211,8 +2252,8 @@ impl TryFrom<WorkspaceRow> for WorkspaceRecord {
             root_path: row.root_path,
             is_git_repo: row.is_git_repo != 0,
             dock_layout_json: row.dock_layout_json,
-            sort_order: 0,
-            is_collapsed: false,
+            sort_order: row.sort_order,
+            is_collapsed: row.is_collapsed != 0,
             created_at_ms: i64_to_u64(row.created_at_ms, "workspaces.created_at_ms")?,
             updated_at_ms: i64_to_u64(row.updated_at_ms, "workspaces.updated_at_ms")?,
         })
@@ -2220,7 +2261,7 @@ impl TryFrom<WorkspaceRow> for WorkspaceRecord {
 }
 
 #[derive(FromRow)]
-struct SessionRow {
+pub(crate) struct SessionRow {
     session_id: String,
     workspace_id: String,
     driver_id: String,
@@ -2231,6 +2272,13 @@ struct SessionRow {
     target_json: String,
     worktree_path: Option<String>,
     model_override: Option<String>,
+    reasoning_effort: Option<String>,
+    project_id: Option<String>,
+    sort_order: i64,
+    project_sort_order: i64,
+    completed_at_ms: Option<i64>,
+    last_turn_started_at_ms: Option<i64>,
+    last_output_at_ms: Option<i64>,
     harness_name: Option<String>,
     harness_role: Option<String>,
     workflow_run_id: Option<String>,
@@ -2246,6 +2294,18 @@ impl TryFrom<SessionRow> for SessionSummary {
     fn try_from(row: SessionRow) -> Result<Self, Self::Error> {
         let status = parse_session_status(&row.status)?;
         let target: ExecutionTarget = serde_json::from_str(&row.target_json)?;
+        let completed_at_ms = row
+            .completed_at_ms
+            .map(|ts| i64_to_u64(ts, "sessions.completed_at_ms"))
+            .transpose()?;
+        let last_turn_started_at_ms = row
+            .last_turn_started_at_ms
+            .map(|ts| i64_to_u64(ts, "sessions.last_turn_started_at_ms"))
+            .transpose()?;
+        let last_output_at_ms = row
+            .last_output_at_ms
+            .map(|ts| i64_to_u64(ts, "sessions.last_output_at_ms"))
+            .transpose()?;
         Ok(Self {
             session_id: row.session_id,
             workspace_id: row.workspace_id,
@@ -2257,13 +2317,13 @@ impl TryFrom<SessionRow> for SessionSummary {
             target,
             worktree_path: row.worktree_path,
             model_override: row.model_override,
-            reasoning_effort: None,
-            project_id: None,
-            sort_order: 0,
-            project_sort_order: 0,
-            completed_at_ms: None,
-            last_turn_started_at_ms: None,
-            last_output_at_ms: None,
+            reasoning_effort: row.reasoning_effort,
+            project_id: row.project_id,
+            sort_order: row.sort_order,
+            project_sort_order: row.project_sort_order,
+            completed_at_ms,
+            last_turn_started_at_ms,
+            last_output_at_ms,
             harness_name: row.harness_name,
             harness_role: row.harness_role,
             workflow_run_id: row.workflow_run_id,

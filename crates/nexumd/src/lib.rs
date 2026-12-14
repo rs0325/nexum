@@ -4,6 +4,7 @@ pub mod auth;
 pub mod drivers;
 pub mod events;
 pub mod fs_browser;
+pub mod github;
 pub mod glossary;
 pub mod m4;
 mod notices;
@@ -14,6 +15,8 @@ pub mod resources;
 mod rpc;
 mod rpc_m4;
 mod rpc_m5;
+mod rpc_v15;
+pub mod usage;
 pub mod web_push;
 pub mod worker_bridge;
 pub mod workflow;
@@ -31,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, Method, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -254,6 +257,7 @@ pub struct AppState {
     pub push_service: Arc<web_push::PushService>,
     pub resource_monitor: Arc<resources::ResourceMonitor>,
     pub glossary: Arc<glossary::GlossaryExplainer>,
+    pub github_service: Arc<github::GithubSummaryService>,
     pub workspace_create_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) importer_registry: Arc<ImporterRegistry>,
 }
@@ -376,7 +380,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/health", get(handle_health))
-        .route("/api/rpc", post(rpc::handle_rpc))
+        .route(
+            "/api/rpc",
+            post(rpc::handle_rpc).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/api/auth/status", get(pwa::handle_auth_status))
         .route("/api/auth/pairing/redeem", post(pwa::handle_pairing_redeem))
         .route(
@@ -1010,6 +1017,7 @@ pub async fn start_daemon_with_options(
         push_service,
         resource_monitor: Arc::new(resources::ResourceMonitor::new()),
         glossary: Arc::new(glossary::GlossaryExplainer::new()),
+        github_service: Arc::new(github::GithubSummaryService::new()),
         workspace_create_lock: Arc::new(tokio::sync::Mutex::new(())),
         importer_registry,
     });
