@@ -84,9 +84,9 @@ return window.__TAURI_INTERNALS__.invoke(\"updater_get_state\"); \
 }} \
 return Promise.reject(new Error(\"tauri invoke unavailable\")); \
 }}, \
-check: function() {{ \
+check: function(opts) {{ \
 if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
-return window.__TAURI_INTERNALS__.invoke(\"updater_check\"); \
+return window.__TAURI_INTERNALS__.invoke(\"updater_check\", {{ silent: !!(opts && opts.silent) }}); \
 }} \
 return Promise.reject(new Error(\"tauri invoke unavailable\")); \
 }}, \

@@ -92,9 +92,13 @@ async fn updater_check(
     window: WebviewWindow,
     app: AppHandle,
     state: State<'_, AppRuntimeState>,
+    silent: Option<bool>,
 ) -> Result<UpdaterStateSnapshot, String> {
     ensure_authorized_main_window(&window)?;
-    Ok(state.updater.check(&app).await)
+    Ok(state
+        .updater
+        .check_with_mode(&app, silent.unwrap_or(false))
+        .await)
 }
 
 /// 更新パッケージのダウンロード・署名検証・`nexumd` 停止・インストールを実行する Tauri コマンド。
