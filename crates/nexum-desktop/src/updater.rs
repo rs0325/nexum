@@ -520,21 +520,45 @@ impl ProgressThrottle {
     }
 }
 
-struct UpdaterInner {
+/// 更新確認フェッチの結果（本番 `Update` およびテスト用モック型の双方で共通利用する）。
+#[doc(hidden)]
+pub enum CheckFetchOutcome<U> {
+    /// 検証済みの更新パッケージが検出された。
+    Available {
+        update: U,
+        available_version: String,
+        release_notes: Option<String>,
+        pub_date: Option<String>,
+    },
+    /// 現行バージョンが最新である。
+    UpToDate,
+    /// ネットワーク障害・タイムアウト・パース失敗等の一時エラー。
+    TransientError(String),
+    /// URL や署名検証失敗などのセキュリティエラー。
+    SecurityError(String),
+}
+
+struct UpdaterInner<U = Update> {
     snapshot: UpdaterStateSnapshot,
-    pending_update: Option<Update>,
+    pending_update: Option<U>,
 }
 
 /// Single-flight 制御とキャッシュ済み `Update` を管理するアップデータコーディネータ。
-pub struct UpdaterCoordinator {
+pub struct UpdaterCoordinator<U = Update> {
     brand: BrandConfig,
     op_lock: tokio::sync::Mutex<()>,
-    inner: Mutex<UpdaterInner>,
+    inner: Mutex<UpdaterInner<U>>,
 }
 
-impl UpdaterCoordinator {
+impl UpdaterCoordinator<Update> {
     /// `BrandConfig` のアップデータ設定を検証して初期状態を生成する。
     pub fn new(brand: BrandConfig) -> Self {
+        Self::new_generic(brand)
+    }
+}
+
+impl<U> UpdaterCoordinator<U> {
+    fn new_generic(brand: BrandConfig) -> Self {
         let enabled = Self::resolve_validated_credentials(&brand).is_ok();
         let snapshot = UpdaterStateSnapshot {
             enabled,
@@ -564,6 +588,12 @@ impl UpdaterCoordinator {
         }
     }
 
+    /// テスト用ストレージ型 `U` でコーディネータを生成する。
+    #[doc(hidden)]
+    pub fn new_with_mock_storage(brand: BrandConfig) -> Self {
+        Self::new_generic(brand)
+    }
+
     /// 現在のスナップショットを即時返却する。
     pub fn snapshot(&self) -> UpdaterStateSnapshot {
         self.inner
@@ -571,6 +601,26 @@ impl UpdaterCoordinator {
             .expect("updater mutex poisoned")
             .snapshot
             .clone()
+    }
+
+    /// テスト用に現在保持中の `pending_update` を複製取得する。
+    #[doc(hidden)]
+    pub fn pending_update_snapshot(&self) -> Option<U>
+    where
+        U: Clone,
+    {
+        self.inner
+            .lock()
+            .expect("updater mutex poisoned")
+            .pending_update
+            .clone()
+    }
+
+    /// テスト用に現在の状態フェーズを直接設定する（進行中フェーズの排他検証用）。
+    #[doc(hidden)]
+    pub fn set_phase_for_test(&self, phase: UpdaterPhase) {
+        let mut inner = self.inner.lock().expect("updater mutex poisoned");
+        inner.snapshot.status = phase;
     }
 
     fn resolve_validated_credentials(brand: &BrandConfig) -> Result<(String, Url), String> {
@@ -586,7 +636,7 @@ impl UpdaterCoordinator {
 
     fn mutate_snapshot<F>(&self, mutate: F) -> UpdaterStateSnapshot
     where
-        F: FnOnce(&mut UpdaterInner),
+        F: FnOnce(&mut UpdaterInner<U>),
     {
         let mut inner = self.inner.lock().expect("updater mutex poisoned");
         mutate(&mut inner);
@@ -595,7 +645,7 @@ impl UpdaterCoordinator {
 
     fn update_and_emit<F>(&self, app: &AppHandle, mutate: F) -> UpdaterStateSnapshot
     where
-        F: FnOnce(&mut UpdaterInner),
+        F: FnOnce(&mut UpdaterInner<U>),
     {
         let snapshot = self.mutate_snapshot(mutate);
         emit_updater_state(app, &snapshot);
@@ -627,113 +677,88 @@ impl UpdaterCoordinator {
         })
     }
 
-    /// 更新確認を実行する（Single-flight）。
-    pub async fn check(&self, app: &AppHandle) -> UpdaterStateSnapshot {
-        let _guard = self.op_lock.lock().await;
-        self.check_locked(app).await
+    async fn acquire_op_lock_for_check(
+        &self,
+        silent: bool,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if silent {
+            self.op_lock.try_lock().ok()
+        } else {
+            Some(self.op_lock.lock().await)
+        }
     }
 
-    async fn check_locked(&self, app: &AppHandle) -> UpdaterStateSnapshot {
+    /// 任意のフェッチャと通知コールバックを用いて更新確認を実行する（Single-flight、テスト兼用）。
+    #[doc(hidden)]
+    pub async fn check_with_fetcher<F, Fut, Emit>(
+        &self,
+        silent: bool,
+        fetcher: F,
+        emit_state: Emit,
+    ) -> UpdaterStateSnapshot
+    where
+        F: FnOnce(String, Url) -> Fut,
+        Fut: std::future::Future<Output = CheckFetchOutcome<U>>,
+        Emit: FnMut(&UpdaterStateSnapshot),
+    {
+        let Some(_guard) = self.acquire_op_lock_for_check(silent).await else {
+            return self.snapshot();
+        };
+        self.check_locked_with_fetcher(silent, fetcher, emit_state)
+            .await
+    }
+
+    async fn check_locked_with_fetcher<F, Fut, Emit>(
+        &self,
+        silent: bool,
+        fetcher: F,
+        mut emit_state: Emit,
+    ) -> UpdaterStateSnapshot
+    where
+        F: FnOnce(String, Url) -> Fut,
+        Fut: std::future::Future<Output = CheckFetchOutcome<U>>,
+        Emit: FnMut(&UpdaterStateSnapshot),
+    {
         let current = self.snapshot();
-        if current.status.is_busy_install_flow() || !current.enabled {
+        if current.status.is_busy_install_flow()
+            || !current.enabled
+            || (silent && current.status == UpdaterPhase::Checking)
+        {
             return current;
         }
 
         let (pubkey, endpoint_url) = match Self::resolve_validated_credentials(&self.brand) {
             Ok(creds) => creds,
             Err(_) => {
-                return self.update_and_emit(app, |inner| {
+                let disabled_snap = self.mutate_snapshot(|inner| {
                     inner.snapshot.enabled = false;
                     inner.snapshot.status = UpdaterPhase::Disabled;
                     inner.pending_update = None;
                 });
+                emit_state(&disabled_snap);
+                return disabled_snap;
             }
         };
 
-        self.update_and_emit(app, |inner| {
-            inner.snapshot.status = UpdaterPhase::Checking;
-            inner.snapshot.error_message = None;
-        });
+        // サイレント確認時は通信開始で Checking へ遷移せず（既存 Available のチラつきと
+        // 通信失敗時の状態破壊を根本防止）、成功時のみ確定更新する。
+        if !silent {
+            let checking_snap = self.mutate_snapshot(|inner| {
+                inner.snapshot.status = UpdaterPhase::Checking;
+                inner.snapshot.error_message = None;
+            });
+            emit_state(&checking_snap);
+        }
 
-        // 初期 URL・download_url は validate_https_public_url で公開 HTTPS のみ許可し、
-        // リダイレクト先にも https_only(true) および SSRF 防止リダイレクトポリシーを適用する。
-        let updater = match app
-            .updater_builder()
-            .pubkey(pubkey.clone())
-            .endpoints(vec![endpoint_url])
-            .and_then(|builder| {
-                builder
-                    .timeout(CHECK_TIMEOUT)
-                    .configure_client(|client| {
-                        client
-                            .https_only(true)
-                            .redirect(build_updater_redirect_policy())
-                    })
-                    .build()
-            }) {
-            Ok(updater) => updater,
-            Err(err) => {
-                return self
-                    .set_error_and_emit(app, &format!("failed to initialize updater: {err}"));
-            }
-        };
-
-        let check_result = updater.check().await;
-        match check_result {
-            Ok(Some(raw_update)) => {
-                if let Err(err) = validate_https_public_url(&raw_update.download_url, false) {
-                    return self.set_security_error_and_emit(
-                        app,
-                        &format!("rejected insecure update download URL: {err}"),
-                    );
-                }
-
-                if let Err(err) =
-                    validate_minisign_signature(&pubkey, &raw_update.signature, &raw_update.version)
-                {
-                    return self.set_security_error_and_emit(
-                        app,
-                        &format!("rejected invalid update signature metadata: {err}"),
-                    );
-                }
-
-                // restore_update を経由することで require_signed_version = true を強制有効化する。
-                let mut verified_update = match updater.restore_update(raw_update.raw_json.clone())
-                {
-                    Ok(Some(restored)) => restored,
-                    Ok(None) => {
-                        return self.update_and_emit(app, |inner| {
-                            inner.pending_update = None;
-                            inner.snapshot.status = UpdaterPhase::UpToDate;
-                            inner.snapshot.available_version = None;
-                            inner.snapshot.release_notes = None;
-                            inner.snapshot.pub_date = None;
-                            inner.snapshot.downloaded_bytes = 0;
-                            inner.snapshot.total_bytes = None;
-                            inner.snapshot.error_message = None;
-                            inner.snapshot.checked_at_epoch_ms = Some(current_epoch_ms());
-                        });
-                    }
-                    Err(err) => {
-                        return self.set_error_and_emit(
-                            app,
-                            &format!("failed to prepare verified update: {err}"),
-                        );
-                    }
-                };
-                verified_update.timeout = Some(DOWNLOAD_TIMEOUT);
-
-                let available_version = verified_update.version.clone();
-                let release_notes = verified_update.body.clone();
-                let pub_date = verified_update
-                    .raw_json
-                    .get("pub_date")
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned)
-                    .or_else(|| verified_update.date.map(|d| d.to_string()));
-
-                self.update_and_emit(app, |inner| {
-                    inner.pending_update = Some(verified_update);
+        match fetcher(pubkey, endpoint_url).await {
+            CheckFetchOutcome::Available {
+                update,
+                available_version,
+                release_notes,
+                pub_date,
+            } => {
+                let snapshot = self.mutate_snapshot(|inner| {
+                    inner.pending_update = Some(update);
                     inner.snapshot.status = UpdaterPhase::Available;
                     inner.snapshot.available_version = Some(available_version);
                     inner.snapshot.release_notes = release_notes;
@@ -742,21 +767,158 @@ impl UpdaterCoordinator {
                     inner.snapshot.total_bytes = None;
                     inner.snapshot.error_message = None;
                     inner.snapshot.checked_at_epoch_ms = Some(current_epoch_ms());
-                })
+                });
+                emit_state(&snapshot);
+                snapshot
             }
-            Ok(None) => self.update_and_emit(app, |inner| {
-                inner.pending_update = None;
-                inner.snapshot.status = UpdaterPhase::UpToDate;
-                inner.snapshot.available_version = None;
-                inner.snapshot.release_notes = None;
-                inner.snapshot.pub_date = None;
-                inner.snapshot.downloaded_bytes = 0;
-                inner.snapshot.total_bytes = None;
-                inner.snapshot.error_message = None;
-                inner.snapshot.checked_at_epoch_ms = Some(current_epoch_ms());
-            }),
-            Err(err) => self.set_error_and_emit(app, &format!("update check failed: {err}")),
+            CheckFetchOutcome::UpToDate => {
+                let snapshot = self.mutate_snapshot(|inner| {
+                    inner.pending_update = None;
+                    inner.snapshot.status = UpdaterPhase::UpToDate;
+                    inner.snapshot.available_version = None;
+                    inner.snapshot.release_notes = None;
+                    inner.snapshot.pub_date = None;
+                    inner.snapshot.downloaded_bytes = 0;
+                    inner.snapshot.total_bytes = None;
+                    inner.snapshot.error_message = None;
+                    inner.snapshot.checked_at_epoch_ms = Some(current_epoch_ms());
+                });
+                emit_state(&snapshot);
+                snapshot
+            }
+            CheckFetchOutcome::TransientError(raw_err) => {
+                if silent {
+                    // サイレント確認失敗時は Error へ遷移させず、既存状態（Available + pending_update
+                    // または Idle / UpToDate）をそのまま保持する。
+                    return self.snapshot();
+                }
+                let snapshot = self.set_error_snapshot(&raw_err);
+                emit_state(&snapshot);
+                snapshot
+            }
+            CheckFetchOutcome::SecurityError(raw_err) => {
+                if silent {
+                    // サイレント確認時の検証失敗でも不正更新は採用せず、既存状態を破壊しない。
+                    return self.snapshot();
+                }
+                let safe = sanitize_error_message(&raw_err);
+                let snapshot = self.mutate_snapshot(|inner| {
+                    inner.pending_update = None;
+                    inner.snapshot.status = UpdaterPhase::Error;
+                    inner.snapshot.error_message = Some(safe);
+                    inner.snapshot.checked_at_epoch_ms = Some(current_epoch_ms());
+                });
+                emit_state(&snapshot);
+                snapshot
+            }
         }
+    }
+}
+
+impl UpdaterCoordinator<Update> {
+    /// 更新確認を実行する（手動モード・Single-flight）。
+    pub async fn check(&self, app: &AppHandle) -> UpdaterStateSnapshot {
+        self.check_with_mode(app, false).await
+    }
+
+    /// モード指定で更新確認を実行する（Single-flight）。
+    ///
+    /// `silent == true` の場合はバックグラウンド自動確認モードとして動作し、
+    /// 別の確認・インストール処理が実行中、または進行中フェーズでは待機せず通信をスキップする。
+    /// 通信失敗時にも `UpdaterPhase::Error` へ遷移させず
+    /// 既存の `Available`・`pending_update`・`Idle`・`UpToDate` 状態を破壊せず維持する。
+    pub async fn check_with_mode(&self, app: &AppHandle, silent: bool) -> UpdaterStateSnapshot {
+        let Some(_guard) = self.acquire_op_lock_for_check(silent).await else {
+            return self.snapshot();
+        };
+        self.check_locked(app, silent).await
+    }
+
+    async fn check_locked(&self, app: &AppHandle, silent: bool) -> UpdaterStateSnapshot {
+        self.check_locked_with_fetcher(
+            silent,
+            |pubkey, endpoint_url| async move {
+                // 初期 URL・download_url は validate_https_public_url で公開 HTTPS のみ許可し、
+                // リダイレクト先にも https_only(true) および SSRF 防止リダイレクトポリシーを適用する。
+                let updater = match app
+                    .updater_builder()
+                    .pubkey(pubkey.clone())
+                    .endpoints(vec![endpoint_url])
+                    .and_then(|builder| {
+                        builder
+                            .timeout(CHECK_TIMEOUT)
+                            .configure_client(|client| {
+                                client
+                                    .https_only(true)
+                                    .redirect(build_updater_redirect_policy())
+                            })
+                            .build()
+                    }) {
+                    Ok(updater) => updater,
+                    Err(err) => {
+                        return CheckFetchOutcome::TransientError(format!(
+                            "failed to initialize updater: {err}"
+                        ));
+                    }
+                };
+
+                match updater.check().await {
+                    Ok(Some(raw_update)) => {
+                        if let Err(err) = validate_https_public_url(&raw_update.download_url, false)
+                        {
+                            return CheckFetchOutcome::SecurityError(format!(
+                                "rejected insecure update download URL: {err}"
+                            ));
+                        }
+
+                        if let Err(err) = validate_minisign_signature(
+                            &pubkey,
+                            &raw_update.signature,
+                            &raw_update.version,
+                        ) {
+                            return CheckFetchOutcome::SecurityError(format!(
+                                "rejected invalid update signature metadata: {err}"
+                            ));
+                        }
+
+                        // restore_update を経由することで require_signed_version = true を強制有効化する。
+                        let mut verified_update =
+                            match updater.restore_update(raw_update.raw_json.clone()) {
+                                Ok(Some(restored)) => restored,
+                                Ok(None) => return CheckFetchOutcome::UpToDate,
+                                Err(err) => {
+                                    return CheckFetchOutcome::TransientError(format!(
+                                        "failed to prepare verified update: {err}"
+                                    ));
+                                }
+                            };
+                        verified_update.timeout = Some(DOWNLOAD_TIMEOUT);
+
+                        let available_version = verified_update.version.clone();
+                        let release_notes = verified_update.body.clone();
+                        let pub_date = verified_update
+                            .raw_json
+                            .get("pub_date")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned)
+                            .or_else(|| verified_update.date.map(|d| d.to_string()));
+
+                        CheckFetchOutcome::Available {
+                            update: verified_update,
+                            available_version,
+                            release_notes,
+                            pub_date,
+                        }
+                    }
+                    Ok(None) => CheckFetchOutcome::UpToDate,
+                    Err(err) => {
+                        CheckFetchOutcome::TransientError(format!("update check failed: {err}"))
+                    }
+                }
+            },
+            |snap| emit_updater_state(app, snap),
+        )
+        .await
     }
 
     /// ダウンロード・Ed25519 署名検証・稼働中 `nexumd` 停止・インストール・再起動を一貫実行する。
@@ -786,7 +948,7 @@ impl UpdaterCoordinator {
         let update = match maybe_update {
             Some(u) => u,
             None => {
-                let checked = self.check_locked(app).await;
+                let checked = self.check_locked(app, false).await;
                 let fetched = {
                     let inner = self.inner.lock().expect("updater mutex poisoned");
                     inner.pending_update.clone()
@@ -1130,5 +1292,210 @@ mod tests {
                 "expected redirect error for {location}, got: {err}"
             );
         }
+    }
+
+    fn enabled_test_brand() -> BrandConfig {
+        // テスト専用の使い捨て Minisign 公開鍵（desktop_tests.rs と同一ベクタ）
+        const TEST_PUBKEY_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE0OUVGN\
+Dc0NkZBNkU2RDcKUl\
+dUWDVxWnZkUFNlcERHV2cyYno4bjZBclFuQk13Z1FLMWdlVm9zb3JjYkx6Y3VuRCtLSitjWWU=";
+        BrandConfig {
+            app_name: "TestApp".to_owned(),
+            cli_name: "testapp".to_owned(),
+            daemon_name: "testappd".to_owned(),
+            bundle_identifier: "com.example.testapp".to_owned(),
+            repo_url: "https://example.com/testapp".to_owned(),
+            data_dir_name: "testapp".to_owned(),
+            default_daemon_port: 47820,
+            updater_pubkey: Some(TEST_PUBKEY_B64.to_owned()),
+            updater_endpoint: Some(
+                "https://example.com/releases/latest/download/latest.json".to_owned(),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_check_available_populates_snapshot_and_pending_without_checking_flicker() {
+        let coord = UpdaterCoordinator::<String>::new_with_mock_storage(enabled_test_brand());
+        assert_eq!(coord.snapshot().status, UpdaterPhase::Idle);
+
+        let mut emitted = Vec::new();
+        let snap = coord
+            .check_with_fetcher(
+                true,
+                |_pubkey, _url| async {
+                    CheckFetchOutcome::Available {
+                        update: "verified-pkg-v1.4.0".to_owned(),
+                        available_version: "1.4.0".to_owned(),
+                        release_notes: Some("Release 1.4".to_owned()),
+                        pub_date: Some("2026-06-01T00:00:00Z".to_owned()),
+                    }
+                },
+                |s| emitted.push(s.status),
+            )
+            .await;
+
+        assert_eq!(emitted, vec![UpdaterPhase::Available]);
+        assert_eq!(snap.status, UpdaterPhase::Available);
+        assert_eq!(snap.available_version.as_deref(), Some("1.4.0"));
+        assert_eq!(snap.release_notes.as_deref(), Some("Release 1.4"));
+        assert_eq!(snap.pub_date.as_deref(), Some("2026-06-01T00:00:00Z"));
+        assert!(snap.error_message.is_none());
+        assert!(snap.checked_at_epoch_ms.is_some());
+        assert_eq!(
+            coord.pending_update_snapshot().as_deref(),
+            Some("verified-pkg-v1.4.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_check_failure_from_idle_keeps_idle_without_error_transition() {
+        let coord = UpdaterCoordinator::<String>::new_with_mock_storage(enabled_test_brand());
+        let mut emitted = Vec::new();
+
+        let snap = coord
+            .check_with_fetcher(
+                true,
+                |_pubkey, _url| async {
+                    CheckFetchOutcome::TransientError("network unreachable: timeout".to_owned())
+                },
+                |s| emitted.push(s.status),
+            )
+            .await;
+
+        assert!(emitted.is_empty(), "silent failure must not emit events");
+        assert_eq!(snap.status, UpdaterPhase::Idle);
+        assert!(snap.error_message.is_none());
+        assert!(coord.pending_update_snapshot().is_none());
+    }
+
+    #[tokio::test]
+    async fn silent_check_failure_preserves_cached_available_and_pending_update() {
+        let coord = UpdaterCoordinator::<String>::new_with_mock_storage(enabled_test_brand());
+
+        // 1. 先に Available + pending_update をキャッシュする
+        let initial = coord
+            .check_with_fetcher(
+                true,
+                |_pubkey, _url| async {
+                    CheckFetchOutcome::Available {
+                        update: "cached-pkg-v1.4.0".to_owned(),
+                        available_version: "1.4.0".to_owned(),
+                        release_notes: Some("Cached notes".to_owned()),
+                        pub_date: Some("2026-06-01T00:00:00Z".to_owned()),
+                    }
+                },
+                |_s| {},
+            )
+            .await;
+        assert_eq!(initial.status, UpdaterPhase::Available);
+        assert_eq!(
+            coord.pending_update_snapshot().as_deref(),
+            Some("cached-pkg-v1.4.0")
+        );
+
+        // 2. ネットワーク障害によるサイレント再確認失敗でもキャッシュと状態が一切破壊されない
+        let mut emitted = Vec::new();
+        let after_transient = coord
+            .check_with_fetcher(
+                true,
+                |_pubkey, _url| async {
+                    CheckFetchOutcome::TransientError("HTTP 503 Service Unavailable".to_owned())
+                },
+                |s| emitted.push(s.status),
+            )
+            .await;
+
+        assert!(emitted.is_empty());
+        assert_eq!(after_transient, initial);
+        assert_eq!(
+            coord.pending_update_snapshot().as_deref(),
+            Some("cached-pkg-v1.4.0")
+        );
+
+        // 3. セキュリティ検証失敗でも不正更新は採用せず既存キャッシュを保護する
+        let after_security = coord
+            .check_with_fetcher(
+                true,
+                |_pubkey, _url| async {
+                    CheckFetchOutcome::SecurityError("invalid signature".to_owned())
+                },
+                |s| emitted.push(s.status),
+            )
+            .await;
+
+        assert!(emitted.is_empty());
+        assert_eq!(after_security, initial);
+        assert_eq!(
+            coord.pending_update_snapshot().as_deref(),
+            Some("cached-pkg-v1.4.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_check_skips_network_while_busy_phases_are_active() {
+        use std::sync::atomic::AtomicUsize;
+
+        let busy_phases = [
+            UpdaterPhase::Checking,
+            UpdaterPhase::Downloading,
+            UpdaterPhase::Verifying,
+            UpdaterPhase::ShuttingDownDaemon,
+            UpdaterPhase::Installing,
+            UpdaterPhase::Restarting,
+        ];
+
+        for phase in busy_phases {
+            let coord = UpdaterCoordinator::<String>::new_with_mock_storage(enabled_test_brand());
+            coord.set_phase_for_test(phase);
+
+            let fetch_calls = AtomicUsize::new(0);
+            let mut emitted = Vec::new();
+            let snap = coord
+                .check_with_fetcher(
+                    true,
+                    |_pubkey, _url| {
+                        fetch_calls.fetch_add(1, Ordering::SeqCst);
+                        async { CheckFetchOutcome::UpToDate }
+                    },
+                    |s| emitted.push(s.status),
+                )
+                .await;
+
+            assert_eq!(
+                fetch_calls.load(Ordering::SeqCst),
+                0,
+                "silent check must skip network during {phase:?}"
+            );
+            assert!(emitted.is_empty());
+            assert_eq!(snap.status, phase);
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_check_failure_transitions_to_error_as_before() {
+        let coord = UpdaterCoordinator::<String>::new_with_mock_storage(enabled_test_brand());
+        let mut emitted = Vec::new();
+
+        let snap = coord
+            .check_with_fetcher(
+                false,
+                |_pubkey, _url| async {
+                    CheckFetchOutcome::TransientError(
+                        "request failed for https://user:secret@example.com/latest.json?tok=1"
+                            .to_owned(),
+                    )
+                },
+                |s| emitted.push(s.status),
+            )
+            .await;
+
+        assert_eq!(emitted, vec![UpdaterPhase::Checking, UpdaterPhase::Error]);
+        assert_eq!(snap.status, UpdaterPhase::Error);
+        let err_msg = snap.error_message.as_deref().expect("error message set");
+        assert!(err_msg.contains("https://example.com/latest.json"));
+        assert!(!err_msg.contains("secret"));
+        assert!(!err_msg.contains("tok=1"));
+        assert!(snap.checked_at_epoch_ms.is_some());
     }
 }

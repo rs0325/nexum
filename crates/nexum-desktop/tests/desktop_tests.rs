@@ -22,8 +22,8 @@ use nexum_desktop::state::{
     WindowResidency, exit_disposition, parse_cli_args,
 };
 use nexum_desktop::updater::{
-    UpdaterCoordinator, UpdaterPhase, UpdaterStateSnapshot, validate_https_public_url,
-    validate_minisign_pubkey, validate_minisign_signature,
+    CheckFetchOutcome, UpdaterCoordinator, UpdaterPhase, UpdaterStateSnapshot,
+    validate_https_public_url, validate_minisign_pubkey, validate_minisign_signature,
 };
 use nexum_desktop::window::{
     build_initialization_script, build_updater_state_push_script, is_allowed_webview_url,
@@ -161,7 +161,9 @@ fn initialization_script_escapes_json_and_defines_bridge() {
     assert!(null_script.contains("window.__NEXUM_UPDATER__ = {"));
     assert!(null_script.contains("window.__NEXUM_TRIGGER_UPDATER_STATE__ = function(snapshot)"));
     assert!(null_script.contains("updater_get_state"));
+    assert!(null_script.contains("check: function(opts)"));
     assert!(null_script.contains("updater_check"));
+    assert!(null_script.contains("silent: !!(opts && opts.silent)"));
     assert!(null_script.contains("updater_download_and_install"));
     assert!(null_script.contains("Promise.reject(new Error(\"tauri invoke unavailable\"))"));
     assert!(!null_script.contains("return Promise.resolve(null);"));
@@ -2051,6 +2053,400 @@ async fn updater_handoff_proceeds_when_daemon_json_and_fallback_bootstrap_are_ab
     assert_eq!(restart_count.load(Ordering::SeqCst), 1);
     assert_eq!(recovery_count.load(Ordering::SeqCst), 0);
     assert_eq!(runtime_state.exit_disposition(), ExitDisposition::AllowExit);
+}
+
+fn enabled_updater_test_brand() -> BrandConfig {
+    let pubkey_b64 = encode_std_base64(
+        b"untrusted comment: minisign public key: A49EF4746FA6E6D7\n\
+RWTX5qZvdPSepDGWg2bz8n6ArQnBMwgQK1geVosorcbLzcunD+KJ+cYe",
+    );
+    BrandConfig {
+        app_name: "TestApp".to_owned(),
+        cli_name: "testapp".to_owned(),
+        daemon_name: "testappd".to_owned(),
+        bundle_identifier: "com.example.testapp".to_owned(),
+        repo_url: "https://example.com/testapp".to_owned(),
+        data_dir_name: "testapp".to_owned(),
+        default_daemon_port: 47820,
+        updater_pubkey: Some(pubkey_b64),
+        updater_endpoint: Some(
+            "https://example.com/releases/latest/download/latest.json".to_owned(),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn updater_silent_mode_preserves_state_on_failure_and_skips_when_busy() {
+    use std::sync::atomic::AtomicUsize;
+
+    let coord = UpdaterCoordinator::<String>::new_with_mock_storage(enabled_updater_test_brand());
+    assert_eq!(coord.snapshot().status, UpdaterPhase::Idle);
+
+    // 1. silent = true で初期 Idle から通信失敗 → Error に遷移せず Idle を維持
+    let mut emitted = Vec::new();
+    let idle_after_err = coord
+        .check_with_fetcher(
+            true,
+            |_pk, _url| async { CheckFetchOutcome::TransientError("DNS lookup failed".to_owned()) },
+            |s| emitted.push(s.status),
+        )
+        .await;
+    assert_eq!(idle_after_err.status, UpdaterPhase::Idle);
+    assert!(idle_after_err.error_message.is_none());
+    assert!(emitted.is_empty());
+
+    // 2. silent = true で更新検出成功 → Checking を挟まず Available + pending_update 保持
+    let available = coord
+        .check_with_fetcher(
+            true,
+            |_pk, _url| async {
+                CheckFetchOutcome::Available {
+                    update: "pkg-1.4.0".to_owned(),
+                    available_version: "1.4.0".to_owned(),
+                    release_notes: Some("v1.4 notes".to_owned()),
+                    pub_date: Some("2026-07-01T00:00:00Z".to_owned()),
+                }
+            },
+            |s| emitted.push(s.status),
+        )
+        .await;
+    assert_eq!(emitted, vec![UpdaterPhase::Available]);
+    assert_eq!(available.status, UpdaterPhase::Available);
+    assert_eq!(available.available_version.as_deref(), Some("1.4.0"));
+    assert_eq!(
+        coord.pending_update_snapshot().as_deref(),
+        Some("pkg-1.4.0")
+    );
+
+    // 3. silent = true で既存 Available + pending_update がある状態で通信失敗 → 完全維持
+    emitted.clear();
+    let preserved = coord
+        .check_with_fetcher(
+            true,
+            |_pk, _url| async { CheckFetchOutcome::TransientError("request timed out".to_owned()) },
+            |s| emitted.push(s.status),
+        )
+        .await;
+    assert!(emitted.is_empty());
+    assert_eq!(preserved, available);
+    assert_eq!(
+        coord.pending_update_snapshot().as_deref(),
+        Some("pkg-1.4.0")
+    );
+
+    // 4. silent = true で Installing 進行中 → ネットワーク確認をスキップして現在状態を維持
+    coord.set_phase_for_test(UpdaterPhase::Installing);
+    let fetch_count = AtomicUsize::new(0);
+    let skipped = coord
+        .check_with_fetcher(
+            true,
+            |_pk, _url| {
+                fetch_count.fetch_add(1, Ordering::SeqCst);
+                async { CheckFetchOutcome::UpToDate }
+            },
+            |s| emitted.push(s.status),
+        )
+        .await;
+    assert_eq!(fetch_count.load(Ordering::SeqCst), 0);
+    assert!(emitted.is_empty());
+    assert_eq!(skipped.status, UpdaterPhase::Installing);
+    assert_eq!(
+        coord.pending_update_snapshot().as_deref(),
+        Some("pkg-1.4.0")
+    );
+
+    // 5. silent = false（手動確認）で通信失敗 → 従来どおり Checking -> Error 遷移
+    coord.set_phase_for_test(UpdaterPhase::Idle);
+    let manual_err = coord
+        .check_with_fetcher(
+            false,
+            |_pk, _url| async {
+                CheckFetchOutcome::TransientError("HTTP 502 Bad Gateway".to_owned())
+            },
+            |s| emitted.push(s.status),
+        )
+        .await;
+    assert_eq!(emitted, vec![UpdaterPhase::Checking, UpdaterPhase::Error]);
+    assert_eq!(manual_err.status, UpdaterPhase::Error);
+    assert!(
+        manual_err
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("HTTP 502 Bad Gateway"))
+    );
+
+    // 6. silent = false でセキュリティエラー時は pending_update が確実に破棄される
+    emitted.clear();
+    let sec_err = coord
+        .check_with_fetcher(
+            false,
+            |_pk, _url| async { CheckFetchOutcome::SecurityError("signature mismatch".to_owned()) },
+            |s| emitted.push(s.status),
+        )
+        .await;
+    assert_eq!(emitted, vec![UpdaterPhase::Checking, UpdaterPhase::Error]);
+    assert_eq!(sec_err.status, UpdaterPhase::Error);
+    assert!(coord.pending_update_snapshot().is_none());
+
+    // 7. silent = true で最新応答（UpToDate）を受けた場合は前回の手動 Error からも回復する
+    emitted.clear();
+    let up_to_date = coord
+        .check_with_fetcher(
+            true,
+            |_pk, _url| async { CheckFetchOutcome::UpToDate },
+            |s| emitted.push(s.status),
+        )
+        .await;
+    assert_eq!(emitted, vec![UpdaterPhase::UpToDate]);
+    assert_eq!(up_to_date.status, UpdaterPhase::UpToDate);
+    assert!(up_to_date.error_message.is_none());
+}
+
+#[tokio::test]
+async fn updater_concurrent_silent_checks_skip_second_without_blocking() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+
+    let coord = UpdaterCoordinator::<String>::new_with_mock_storage(enabled_updater_test_brand());
+    let entered_first = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let fetch_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut emitted_first = Vec::new();
+    let mut emitted_second = Vec::new();
+
+    let first = {
+        let entered_first = Arc::clone(&entered_first);
+        let release_first = Arc::clone(&release_first);
+        let fetch_calls = Arc::clone(&fetch_calls);
+        coord.check_with_fetcher(
+            true,
+            move |_pk, _url| {
+                fetch_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    entered_first.notify_one();
+                    release_first.notified().await;
+                    CheckFetchOutcome::Available {
+                        update: "silent-pkg-1.5.0".to_owned(),
+                        available_version: "1.5.0".to_owned(),
+                        release_notes: Some("Release 1.5".to_owned()),
+                        pub_date: Some("2026-08-01T00:00:00Z".to_owned()),
+                    }
+                }
+            },
+            |s| emitted_first.push(s.status),
+        )
+    };
+
+    let second = async {
+        entered_first.notified().await;
+        let fetch_calls = Arc::clone(&fetch_calls);
+        let snap = coord
+            .check_with_fetcher(
+                true,
+                move |_pk, _url| {
+                    fetch_calls.fetch_add(1, Ordering::SeqCst);
+                    async { CheckFetchOutcome::UpToDate }
+                },
+                |s| emitted_second.push(s.status),
+            )
+            .await;
+        // 2 回目がロック待機せず即時リターンした後に 1 回目を解放する（待機していればタイムアウトする）
+        release_first.notify_one();
+        snap
+    };
+
+    let (snap_first, snap_second) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .expect("concurrent silent checks must not deadlock");
+
+    assert_eq!(fetch_calls.load(Ordering::SeqCst), 1);
+    assert!(emitted_second.is_empty());
+    assert_eq!(snap_second.status, UpdaterPhase::Idle);
+    assert_eq!(emitted_first, vec![UpdaterPhase::Available]);
+    assert_eq!(snap_first.status, UpdaterPhase::Available);
+    assert_eq!(snap_first.available_version.as_deref(), Some("1.5.0"));
+    assert_eq!(
+        coord.pending_update_snapshot().as_deref(),
+        Some("silent-pkg-1.5.0")
+    );
+}
+
+#[tokio::test]
+async fn updater_silent_check_skips_immediately_while_manual_check_is_in_flight() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Notify;
+
+    let coord = UpdaterCoordinator::<String>::new_with_mock_storage(enabled_updater_test_brand());
+    let entered_manual = Arc::new(Notify::new());
+    let release_manual = Arc::new(Notify::new());
+    let silent_fetch_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut emitted_manual = Vec::new();
+    let mut emitted_silent = Vec::new();
+
+    let manual = {
+        let entered_manual = Arc::clone(&entered_manual);
+        let release_manual = Arc::clone(&release_manual);
+        coord.check_with_fetcher(
+            false,
+            move |_pk, _url| async move {
+                entered_manual.notify_one();
+                release_manual.notified().await;
+                CheckFetchOutcome::Available {
+                    update: "manual-pkg-1.6.0".to_owned(),
+                    available_version: "1.6.0".to_owned(),
+                    release_notes: Some("Manual 1.6".to_owned()),
+                    pub_date: Some("2026-09-01T00:00:00Z".to_owned()),
+                }
+            },
+            |s| emitted_manual.push(s.status),
+        )
+    };
+
+    let silent = async {
+        entered_manual.notified().await;
+        let silent_fetch_calls = Arc::clone(&silent_fetch_calls);
+        let snap = coord
+            .check_with_fetcher(
+                true,
+                move |_pk, _url| {
+                    silent_fetch_calls.fetch_add(1, Ordering::SeqCst);
+                    async { CheckFetchOutcome::UpToDate }
+                },
+                |s| emitted_silent.push(s.status),
+            )
+            .await;
+        // 手動確認のネットワーク待機中にサイレント確認が即スキップされたことを解放順序で証明する
+        release_manual.notify_one();
+        snap
+    };
+
+    let (manual_snap, silent_snap) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(manual, silent)
+    })
+    .await
+    .expect("silent check during manual check must not deadlock");
+
+    assert_eq!(silent_fetch_calls.load(Ordering::SeqCst), 0);
+    assert!(emitted_silent.is_empty());
+    assert_eq!(silent_snap.status, UpdaterPhase::Checking);
+    assert_eq!(
+        emitted_manual,
+        vec![UpdaterPhase::Checking, UpdaterPhase::Available]
+    );
+    assert_eq!(manual_snap.status, UpdaterPhase::Available);
+    assert_eq!(manual_snap.available_version.as_deref(), Some("1.6.0"));
+    assert_eq!(coord.snapshot().status, UpdaterPhase::Available);
+    assert_eq!(
+        coord.pending_update_snapshot().as_deref(),
+        Some("manual-pkg-1.6.0")
+    );
+}
+
+#[tokio::test]
+async fn updater_manual_check_serializes_after_in_flight_silent_check_and_wins_final_state() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    let coord = UpdaterCoordinator::<String>::new_with_mock_storage(enabled_updater_test_brand());
+    let entered_silent = Arc::new(Notify::new());
+    let manual_queued = Arc::new(Notify::new());
+    let release_silent = Arc::new(Notify::new());
+    let silent_finished = Arc::new(AtomicBool::new(false));
+    let manual_started = Arc::new(AtomicBool::new(false));
+    let manual_saw_silent_finished = Arc::new(AtomicBool::new(false));
+
+    let mut emitted_silent = Vec::new();
+    let mut emitted_manual = Vec::new();
+
+    let silent = {
+        let entered_silent = Arc::clone(&entered_silent);
+        let release_silent = Arc::clone(&release_silent);
+        let silent_finished = Arc::clone(&silent_finished);
+        coord.check_with_fetcher(
+            true,
+            move |_pk, _url| async move {
+                entered_silent.notify_one();
+                release_silent.notified().await;
+                silent_finished.store(true, Ordering::SeqCst);
+                CheckFetchOutcome::Available {
+                    update: "stale-silent-pkg-1.4.0".to_owned(),
+                    available_version: "1.4.0".to_owned(),
+                    release_notes: Some("Stale silent".to_owned()),
+                    pub_date: Some("2026-07-01T00:00:00Z".to_owned()),
+                }
+            },
+            |s| emitted_silent.push(s.status),
+        )
+    };
+
+    let manual = async {
+        entered_silent.notified().await;
+        manual_queued.notify_one();
+        let silent_finished = Arc::clone(&silent_finished);
+        let manual_started = Arc::clone(&manual_started);
+        let manual_saw_silent_finished = Arc::clone(&manual_saw_silent_finished);
+        coord
+            .check_with_fetcher(
+                false,
+                move |_pk, _url| {
+                    manual_started.store(true, Ordering::SeqCst);
+                    manual_saw_silent_finished
+                        .store(silent_finished.load(Ordering::SeqCst), Ordering::SeqCst);
+                    async {
+                        CheckFetchOutcome::Available {
+                            update: "fresh-manual-pkg-1.5.0".to_owned(),
+                            available_version: "1.5.0".to_owned(),
+                            release_notes: Some("Fresh manual".to_owned()),
+                            pub_date: Some("2026-08-01T00:00:00Z".to_owned()),
+                        }
+                    }
+                },
+                |s| emitted_manual.push(s.status),
+            )
+            .await
+    };
+
+    let releaser = async {
+        manual_queued.notified().await;
+        // manual が op_lock.lock().await に入って待機するまでポーリング機会を与える
+        tokio::task::yield_now().await;
+        assert!(
+            !manual_started.load(Ordering::SeqCst),
+            "manual check must wait for in-flight silent check to release op_lock"
+        );
+        release_silent.notify_one();
+    };
+
+    let (silent_snap, manual_snap, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(silent, manual, releaser)
+    })
+    .await
+    .expect("serialized silent then manual check must complete");
+
+    assert!(
+        manual_saw_silent_finished.load(Ordering::SeqCst),
+        "manual fetcher must execute only after silent check completes"
+    );
+    assert_eq!(emitted_silent, vec![UpdaterPhase::Available]);
+    assert_eq!(
+        emitted_manual,
+        vec![UpdaterPhase::Checking, UpdaterPhase::Available]
+    );
+    assert_eq!(silent_snap.available_version.as_deref(), Some("1.4.0"));
+    assert_eq!(manual_snap.available_version.as_deref(), Some("1.5.0"));
+
+    let final_snap = coord.snapshot();
+    assert_eq!(final_snap.status, UpdaterPhase::Available);
+    assert_eq!(final_snap.available_version.as_deref(), Some("1.5.0"));
+    assert_eq!(final_snap.release_notes.as_deref(), Some("Fresh manual"));
+    assert_eq!(
+        coord.pending_update_snapshot().as_deref(),
+        Some("fresh-manual-pkg-1.5.0")
+    );
 }
 
 #[test]
