@@ -9,6 +9,7 @@ use nexum_contracts::NexumBootstrapConfig;
 use nexum_desktop::bench::{BenchState, StartupBenchReport};
 use nexum_desktop::brand::{BrandConfig, default_data_dir};
 use nexum_desktop::daemon;
+use nexum_desktop::dialog::DialogState;
 use nexum_desktop::state::{
     AppRuntimeState, DEFAULT_IDLE_RELEASE_SECS, ExitDisposition, MainWindowPhase, parse_cli_args,
 };
@@ -266,6 +267,7 @@ fn main() -> ExitCode {
     let data_dir = cli.data_dir.unwrap_or_else(|| default_data_dir(&brand));
 
     let mut builder = tauri::Builder::default()
+        .manage(DialogState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
@@ -274,7 +276,9 @@ fn main() -> ExitCode {
             get_bootstrap_config,
             updater_get_state,
             updater_check,
-            updater_download_and_install
+            updater_download_and_install,
+            nexum_desktop::dialog::desktop_pick_directory,
+            nexum_desktop::dialog::desktop_pick_file
         ]);
 
     if !cli.bench_startup {
