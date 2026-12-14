@@ -16,8 +16,14 @@ use crate::brand::BrandConfig;
 /// セッションインポート対象ファイルの最大サイズ上限（64 MiB）。
 pub const MAX_IMPORT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// SQLite スナップショットインポート対象（本体 + WAL + SHM 合計）の最大サイズ上限（512 MiB）。
+/// SQLite スナップショットインポート対象（TempDir 複製フォールバック経路）の最大サイズ上限（512 MiB）。
 pub const MAX_IMPORT_SQLITE_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// SQLite ゼロコピー直接読み取り専用 WAL MVCC 経路の最大サイズ上限（16 GiB）。
+pub const MAX_IMPORT_SQLITE_DIRECT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// TempDir 複製よりもゼロコピー直接読み取りを優先する閾値（64 MiB）。
+pub const DIRECT_SQLITE_PREFER_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// インポート対象として明示拒否する他アプリ内部データベースファイル拡張子。
 const BLOCKED_IMPORT_DB_SUFFIXES: &[&str] = &[
@@ -696,13 +702,16 @@ fn sqlite_companion_path(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// SQLite スナップショット用インポート元ファイルパスを検証する。
+/// SQLite インポート元ファイルパスを指定上限サイズ付きで検証する。
 ///
 /// 空パス・NUL バイト・Windows ADS・随伴ファイル単体・許可外拡張子・
 /// 本体および随伴 `-wal` / `-shm` のシンボリックリンク・非通常ファイル・
-/// 本体 + 随伴 `-wal` / `-shm` 合計サイズ `> 512 MiB` を拒否し、
-/// 正規化済みパスから Windows verbatim プレフィックスを除去して返す。
-pub fn validate_import_sqlite_source_path(path: &Path) -> Result<PathBuf, SecurityError> {
+/// 本体 + 随伴 `-wal` / `-shm` 合計サイズ `> max_total_bytes` を拒否し、
+/// 正規化済みパス（Windows verbatim プレフィックス除去済み）と合計バイト数を返す。
+pub fn validate_import_sqlite_source_path_with_limit(
+    path: &Path,
+    max_total_bytes: u64,
+) -> Result<(PathBuf, u64), SecurityError> {
     if path.as_os_str().is_empty() {
         return Err(SecurityError::EmptyPath);
     }
@@ -774,17 +783,28 @@ pub fn validate_import_sqlite_source_path(path: &Path) -> Result<PathBuf, Securi
         }
     }
 
-    if total_bytes > MAX_IMPORT_SQLITE_SNAPSHOT_BYTES {
+    if total_bytes > max_total_bytes {
         return Err(SecurityError::ImportFileTooLarge {
             path: strip_windows_verbatim_prefix(canonical)
                 .to_string_lossy()
                 .into_owned(),
             size_bytes: total_bytes,
-            limit_bytes: MAX_IMPORT_SQLITE_SNAPSHOT_BYTES,
+            limit_bytes: max_total_bytes,
         });
     }
 
-    Ok(strip_windows_verbatim_prefix(canonical))
+    Ok((strip_windows_verbatim_prefix(canonical), total_bytes))
+}
+
+/// SQLite インポート元ファイルパスを既定上限（16 GiB）で検証する。
+///
+/// 空パス・NUL バイト・Windows ADS・随伴ファイル単体・許可外拡張子・
+/// 本体および随伴 `-wal` / `-shm` のシンボリックリンク・非通常ファイル・
+/// 本体 + 随伴 `-wal` / `-shm` 合計サイズ `> 16 GiB` を拒否し、
+/// 正規化済みパスから Windows verbatim プレフィックスを除去して返す。
+pub fn validate_import_sqlite_source_path(path: &Path) -> Result<PathBuf, SecurityError> {
+    validate_import_sqlite_source_path_with_limit(path, MAX_IMPORT_SQLITE_DIRECT_BYTES)
+        .map(|(canonical, _)| canonical)
 }
 
 #[cfg(test)]
@@ -1322,7 +1342,8 @@ mod tests {
             assert_eq!(err.error_code(), ErrorCode::ImportParseFailed);
         }
 
-        // 本体 + WAL 合計が 512 MiB 超なら ImportFileTooLarge
+        // 本体 + WAL 合計が 512 MiB 超（<= 16 GiB）のケース:
+        // 既定の直接読取経路（16 GiB 上限）は受理し、スナップショット上限（512 MiB）指定では拒否される
         let big_db = dir.join("big.sqlite");
         let big_wal = dir.join("big.sqlite-wal");
         {
@@ -1332,8 +1353,21 @@ mod tests {
             let f2 = fs::File::create(&big_wal).expect("create big wal");
             f2.set_len(1).expect("set_len big wal");
         }
-        let size_err = validate_import_sqlite_source_path(&big_db)
-            .expect_err("db + wal exceeding 512 MiB must be rejected");
+        let direct_ok = validate_import_sqlite_source_path(&big_db)
+            .expect("db + wal within 16 GiB must be accepted for direct WAL read");
+        assert!(direct_ok.is_file());
+
+        let (checked_path, total_bytes) =
+            validate_import_sqlite_source_path_with_limit(&big_db, MAX_IMPORT_SQLITE_DIRECT_BYTES)
+                .expect("db + wal within 16 GiB must succeed with total bytes");
+        assert!(checked_path.is_file());
+        assert_eq!(total_bytes, MAX_IMPORT_SQLITE_SNAPSHOT_BYTES + 1);
+
+        let size_err = validate_import_sqlite_source_path_with_limit(
+            &big_db,
+            MAX_IMPORT_SQLITE_SNAPSHOT_BYTES,
+        )
+        .expect_err("db + wal exceeding 512 MiB must be rejected for snapshot limit");
         assert!(matches!(
             size_err,
             SecurityError::ImportFileTooLarge {
@@ -1344,6 +1378,8 @@ mod tests {
                 && limit_bytes == MAX_IMPORT_SQLITE_SNAPSHOT_BYTES
         ));
         assert_eq!(size_err.error_code(), ErrorCode::ImportParseFailed);
+        assert_eq!(MAX_IMPORT_SQLITE_DIRECT_BYTES, 16 * 1024 * 1024 * 1024);
+        assert_eq!(DIRECT_SQLITE_PREFER_THRESHOLD_BYTES, 64 * 1024 * 1024);
 
         let _ = fs::remove_dir_all(&dir);
     }

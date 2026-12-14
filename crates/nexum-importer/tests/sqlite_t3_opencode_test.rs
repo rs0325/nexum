@@ -463,11 +463,30 @@ async fn opencode稼働中wal_dbからマルチセッション抽出と元ファ
 fn t3プロバイダ5種マッピングと3os環境変数パス解決が正しい() {
     assert_eq!(map_t3_provider_to_driver("claude"), Some("claude-cli"));
     assert_eq!(map_t3_provider_to_driver("claudeAgent"), Some("claude-cli"));
+    assert_eq!(
+        map_t3_provider_to_driver("claude-agent"),
+        Some("claude-cli")
+    );
+    assert_eq!(
+        map_t3_provider_to_driver("claude:default"),
+        Some("claude-cli")
+    );
     assert_eq!(map_t3_provider_to_driver("codex"), Some("acp:codex"));
+    assert_eq!(map_t3_provider_to_driver("codex-cli"), Some("acp:codex"));
+    assert_eq!(map_t3_provider_to_driver("codex:work"), Some("acp:codex"));
     assert_eq!(map_t3_provider_to_driver("gemini"), Some("acp:gemini"));
     assert_eq!(map_t3_provider_to_driver("antigravity"), Some("acp:agy"));
+    assert_eq!(
+        map_t3_provider_to_driver("google-antigravity"),
+        Some("acp:agy")
+    );
+    assert_eq!(
+        map_t3_provider_to_driver("antigravity:local"),
+        Some("acp:agy")
+    );
     assert_eq!(map_t3_provider_to_driver("opencode"), Some("acp:opencode"));
     assert_eq!(map_t3_provider_to_driver("unknown"), None);
+    assert_eq!(map_t3_provider_to_driver("unknown:inst"), None);
 
     let env_map: HashMap<&str, &str> = HashMap::from([
         ("T3CODE_HOME", "/custom/t3"),
@@ -505,4 +524,458 @@ fn t3プロバイダ5種マッピングと3os環境変数パス解決が正し�
             .iter()
             .any(|p| p.to_string_lossy().contains(".xdg-data"))
     );
+}
+
+#[tokio::test]
+async fn t3_code_v2実スキーマ完全再現_子スレッド450件除外とpayload_json本文とnative_id抽出() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("statev2.sqlite");
+    let live_pool = open_live_wal_pool(&db_path).await;
+
+    // 実 T3 Code V2 と同一カラム構成（threads に worktree_path / model_selection_json 無し、
+    // messages に text / content カラム無し、events は 0 行）
+    sqlx::query(
+        r#"
+        CREATE TABLE projection_projects (
+            project_id TEXT PRIMARY KEY,
+            workspace_root TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            project_id TEXT,
+            title TEXT,
+            active_provider_thread_id TEXT,
+            payload_json TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            deleted_at TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_messages (
+            message_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            node_id TEXT,
+            role TEXT NOT NULL,
+            streaming INTEGER,
+            created_at TEXT,
+            updated_at TEXT,
+            payload_json TEXT,
+            search_text TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            parent_thread_id TEXT,
+            child_thread_id TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            provider_session_id TEXT,
+            payload_json TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        );
+        CREATE TABLE orchestration_v2_events (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            seq INTEGER,
+            event_type TEXT,
+            payload_json TEXT,
+            created_at TEXT
+        );
+        "#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("create real v2 schema");
+
+    sqlx::query(
+        "INSERT INTO projection_projects (project_id, workspace_root) VALUES ('proj-real', '/workspace/real-app')",
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert project");
+
+    // 1. ユーザー会話 #1: Claude (strong nativeThreadRef.nativeId + worktreePath + modelSelection + attachments)
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_threads
+           (thread_id, project_id, title, active_provider_thread_id, payload_json, created_at, updated_at, deleted_at)
+           VALUES (
+               'thr-user-claude',
+               'proj-real',
+               '実 V2 Claude 会話',
+               'pt-internal-claude-001',
+               '{"worktreePath":"/workspace/real-app-wt","modelSelection":{"model":"claude-sonnet-4"},"providerInstanceId":"claude:default","lineage":{"parentThreadId":null}}',
+               '2026-04-01T10:00:00Z',
+               '2026-04-01T10:05:00Z',
+               NULL
+           )"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert thr-user-claude");
+
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_provider_threads
+           (provider_thread_id, thread_id, driver, provider_instance_id, provider_session_id, payload_json, created_at, updated_at)
+           VALUES (
+               'pt-internal-claude-001',
+               'thr-user-claude',
+               'claude-agent',
+               'claude:default',
+               NULL,
+               '{"nativeThreadRef":{"nativeId":"11111111-2222-3333-4444-555555555555","strength":"strong"}}',
+               '2026-04-01T10:00:00Z',
+               '2026-04-01T10:05:00Z'
+           )"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert pt claude");
+
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_messages
+           (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json, search_text)
+           VALUES
+           ('m-c1', 'thr-user-claude', 'r1', 'n1', 'user', 0, '2026-04-01T10:00:01Z', '2026-04-01T10:00:01Z', '{"text":"V2 payload_json 本文を抽出して"}', 'fallback search'),
+           ('m-c2', 'thr-user-claude', 'r1', 'n2', 'assistant', 0, '2026-04-01T10:00:02Z', '2026-04-01T10:00:02Z', '{"text":"payload_json から応答を復元しました","reasoning":"スキーマを確認","toolName":"read_file","toolInput":{"path":"lib.rs"},"toolOutput":"ok"}', NULL),
+           ('m-c3', 'thr-user-claude', 'r1', 'n3', 'user', 0, '2026-04-01T10:00:03Z', '2026-04-01T10:00:03Z', '{"text":"","attachments":[{"path":"/fixture/dir/screenshot.png","mimeType":"image/png"}]}', NULL)"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert claude messages");
+
+    // 2. ユーザー会話 #2: Codex (strong nativeId + parts / search_text フォールバック)
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_threads
+           (thread_id, project_id, title, active_provider_thread_id, payload_json, created_at, updated_at, deleted_at)
+           VALUES (
+               'thr-user-codex',
+               'proj-real',
+               '実 V2 Codex 会話',
+               'pt-internal-codex-001',
+               '{"modelSelection":{"model":"gpt-5-codex"}}',
+               '2026-04-01T09:00:00Z',
+               '2026-04-01T09:05:00Z',
+               NULL
+           )"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert thr-user-codex");
+
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_provider_threads
+           (provider_thread_id, thread_id, driver, provider_instance_id, provider_session_id, payload_json, created_at, updated_at)
+           VALUES (
+               'pt-internal-codex-001',
+               'thr-user-codex',
+               'codex-cli',
+               'codex:default',
+               NULL,
+               '{"nativeThreadRef":{"nativeId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","strength":"strong"}}',
+               '2026-04-01T09:00:00Z',
+               '2026-04-01T09:05:00Z'
+           )"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert pt codex");
+
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_messages
+           (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json, search_text)
+           VALUES
+           ('m-x1', 'thr-user-codex', 'r2', 'n1', 'user', 0, '2026-04-01T09:00:01Z', '2026-04-01T09:00:01Z', '{"parts":[{"type":"text","text":"パーツ配列の質問"}]}', NULL),
+           ('m-x2', 'thr-user-codex', 'r2', 'n2', 'assistant', 0, '2026-04-01T09:00:02Z', '2026-04-01T09:00:02Z', '{}', 'search_text フォールバック本文')"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert codex messages");
+
+    // 3. ユーザー会話 #3: Antigravity (weak nativeThreadRef -> DirectHandover へ安全誘導)
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_threads
+           (thread_id, project_id, title, active_provider_thread_id, payload_json, created_at, updated_at, deleted_at)
+           VALUES (
+               'thr-user-weak-agy',
+               'proj-real',
+               '実 V2 Weak Ref 会話',
+               'pt-internal-agy-001',
+               '{"providerInstanceId":"antigravity:local"}',
+               '2026-04-01T08:00:00Z',
+               '2026-04-01T08:05:00Z',
+               NULL
+           )"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert thr-user-weak-agy");
+
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_provider_threads
+           (provider_thread_id, thread_id, driver, provider_instance_id, provider_session_id, payload_json, created_at, updated_at)
+           VALUES (
+               'pt-internal-agy-001',
+               'thr-user-weak-agy',
+               'google-antigravity',
+               'antigravity:local',
+               'pt-internal-agy-001',
+               '{"nativeThreadRef":{"nativeId":"weak-should-not-resume","strength":"weak"}}',
+               '2026-04-01T08:00:00Z',
+               '2026-04-01T08:05:00Z'
+           )"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert pt agy");
+
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_messages
+           (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json, search_text)
+           VALUES ('m-a1', 'thr-user-weak-agy', 'r3', 'n1', 'user', 0, '2026-04-01T08:00:01Z', '2026-04-01T08:00:01Z', '{"text":"弱参照の会話"}', NULL)"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert agy messages");
+
+    // 4. 空ドラフトスレッド（最新タイムスタンプだがメッセージ 0 件 -> discover から除外）
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_threads
+           (thread_id, project_id, title, active_provider_thread_id, payload_json, created_at, updated_at, deleted_at)
+           VALUES ('thr-empty-draft', 'proj-real', '空ドラフト', NULL, '{}', '2026-04-02T12:00:00Z', '2026-04-02T12:00:00Z', NULL)"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert empty draft");
+
+    // 5. 450 件の内部サブエージェント子スレッド（すべてユーザー会話より新しい updated_at）
+    let mut tx = live_pool.begin().await.expect("begin tx");
+    for i in 0..150 {
+        let tid = format!("thread:delegated-task:sub-{i:03}");
+        let mid = format!("m-del-{i:03}");
+        sqlx::query(
+            r#"INSERT INTO orchestration_v2_projection_threads
+               (thread_id, project_id, title, active_provider_thread_id, payload_json, created_at, updated_at, deleted_at)
+               VALUES (?1, 'proj-real', 'Delegated Child', NULL, '{}', '2026-04-02T10:00:00Z', '2026-04-02T10:00:00Z', NULL)"#,
+        )
+        .bind(&tid)
+        .execute(&mut *tx)
+        .await
+        .expect("insert delegated child");
+        sqlx::query(
+            r#"INSERT INTO orchestration_v2_projection_messages
+               (message_id, thread_id, role, created_at, payload_json)
+               VALUES (?1, ?2, 'user', '2026-04-02T10:00:01Z', '{"text":"delegated child prompt"}')"#,
+        )
+        .bind(&mid)
+        .bind(&tid)
+        .execute(&mut *tx)
+        .await
+        .expect("insert delegated child msg");
+    }
+    for i in 0..150 {
+        let tid = format!("thr-subagent-table-{i:03}");
+        let sid = format!("sub-{i:03}");
+        let mid = format!("m-sub-{i:03}");
+        sqlx::query(
+            r#"INSERT INTO orchestration_v2_projection_threads
+               (thread_id, project_id, title, active_provider_thread_id, payload_json, created_at, updated_at, deleted_at)
+               VALUES (?1, 'proj-real', 'Subagent Table Child', NULL, '{}', '2026-04-02T10:01:00Z', '2026-04-02T10:01:00Z', NULL)"#,
+        )
+        .bind(&tid)
+        .execute(&mut *tx)
+        .await
+        .expect("insert subagent table child");
+        sqlx::query(
+            "INSERT INTO orchestration_v2_projection_subagents (subagent_id, parent_thread_id, child_thread_id) VALUES (?1, 'thr-user-claude', ?2)",
+        )
+        .bind(&sid)
+        .bind(&tid)
+        .execute(&mut *tx)
+        .await
+        .expect("insert subagents row");
+        sqlx::query(
+            r#"INSERT INTO orchestration_v2_projection_messages
+               (message_id, thread_id, role, created_at, payload_json)
+               VALUES (?1, ?2, 'user', '2026-04-02T10:01:01Z', '{"text":"subagent table prompt"}')"#,
+        )
+        .bind(&mid)
+        .bind(&tid)
+        .execute(&mut *tx)
+        .await
+        .expect("insert subagent table msg");
+    }
+    for i in 0..150 {
+        let tid = format!("thr-lineage-child-{i:03}");
+        let mid = format!("m-lin-{i:03}");
+        sqlx::query(
+            r#"INSERT INTO orchestration_v2_projection_threads
+               (thread_id, project_id, title, active_provider_thread_id, payload_json, created_at, updated_at, deleted_at)
+               VALUES (?1, 'proj-real', 'Lineage Child', NULL, '{"lineage":{"parentThreadId":"thr-user-claude"}}', '2026-04-02T10:02:00Z', '2026-04-02T10:02:00Z', NULL)"#,
+        )
+        .bind(&tid)
+        .execute(&mut *tx)
+        .await
+        .expect("insert lineage child");
+        sqlx::query(
+            r#"INSERT INTO orchestration_v2_projection_messages
+               (message_id, thread_id, role, created_at, payload_json)
+               VALUES (?1, ?2, 'user', '2026-04-02T10:02:01Z', '{"text":"lineage child prompt"}')"#,
+        )
+        .bind(&mid)
+        .bind(&tid)
+        .execute(&mut *tx)
+        .await
+        .expect("insert lineage child msg");
+    }
+    tx.commit().await.expect("commit 450 children");
+
+    let wal_path = companion(&db_path, "-wal");
+    let before_db = fs::read(&db_path).expect("read db before");
+    let before_wal = fs::read(&wal_path).expect("read wal before");
+
+    let registry = ImporterRegistry::with_builtin();
+    let ctx = DiscoverContext {
+        explicit_roots: vec![dir.path().to_path_buf()],
+        registered_workspace_roots: Vec::new(),
+        per_source_limit: 50,
+    };
+    let cands = registry.discover_candidates_with_context(
+        Some(&[ImportSourceKind::T3Code]),
+        &ctx,
+        Some(50),
+    );
+
+    // 450 件の子スレッドおよび空ドラフトが完全に除外され、ユーザー会話 3 件のみ返ること
+    assert_eq!(cands.len(), 3, "only 3 top-level user threads must remain");
+    assert!(
+        cands
+            .iter()
+            .all(|c| !c.file.source_session_key.contains("delegated-task")
+                && !c.file.source_session_key.contains("subagent-table")
+                && !c.file.source_session_key.contains("lineage-child")
+                && !c.file.source_session_key.contains("empty-draft"))
+    );
+
+    let claude_cand = cands
+        .iter()
+        .find(|c| c.file.source_session_key == "t3_code:thr-user-claude")
+        .expect("thr-user-claude discovered");
+    assert_eq!(
+        claude_cand.file.cwd_hint.as_deref(),
+        Some("/workspace/real-app")
+    );
+    assert_eq!(
+        claude_cand.worktree_path_hint.as_deref(),
+        Some("/workspace/real-app-wt")
+    );
+    assert!(claude_cand.native_resume_available);
+    assert_eq!(
+        claude_cand.native_resume_driver_id.as_deref(),
+        Some("claude-cli")
+    );
+
+    let weak_cand = cands
+        .iter()
+        .find(|c| c.file.source_session_key == "t3_code:thr-user-weak-agy")
+        .expect("thr-user-weak-agy discovered");
+    assert!(!weak_cand.native_resume_available);
+    assert!(weak_cand.native_resume_driver_id.is_none());
+    assert_eq!(weak_cand.source_provider_hint.as_deref(), Some("acp:agy"));
+
+    // parse_session: Claude 会話の本文・添付ベース名・真の nativeId・modelSelection 検証
+    let claude_bundle = registry
+        .parse_session(
+            ImportSourceKind::T3Code,
+            &db_path,
+            Some("t3_code:thr-user-claude"),
+        )
+        .expect("parse thr-user-claude");
+    assert_eq!(
+        claude_bundle.conversation.upstream_session_id.as_deref(),
+        Some("11111111-2222-3333-4444-555555555555")
+    );
+    assert!(claude_bundle.conversation.native_resume_supported);
+    assert_eq!(
+        claude_bundle
+            .conversation
+            .native_resume_driver_id
+            .as_deref(),
+        Some("claude-cli")
+    );
+    assert_eq!(claude_bundle.model_hint.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(
+        claude_bundle.worktree_path_hint.as_deref(),
+        Some("/workspace/real-app-wt")
+    );
+    assert_eq!(claude_bundle.conversation.turns.len(), 3);
+    assert_eq!(
+        claude_bundle.conversation.turns[0].text,
+        "V2 payload_json 本文を抽出して"
+    );
+    assert_eq!(
+        claude_bundle.conversation.turns[1].reasoning.as_deref(),
+        Some("スキーマを確認")
+    );
+    assert_eq!(
+        claude_bundle.conversation.turns[1].tool_name.as_deref(),
+        Some("read_file")
+    );
+    assert_eq!(
+        claude_bundle.conversation.turns[2].text,
+        "[attachment: screenshot.png]"
+    );
+
+    // parse_session: Codex 会話の parts + search_text フォールバック・真の nativeId 検証
+    let codex_bundle = registry
+        .parse_session(
+            ImportSourceKind::T3Code,
+            &db_path,
+            Some("t3_code:thr-user-codex"),
+        )
+        .expect("parse thr-user-codex");
+    assert_eq!(
+        codex_bundle.conversation.upstream_session_id.as_deref(),
+        Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    );
+    assert_eq!(
+        codex_bundle.conversation.native_resume_driver_id.as_deref(),
+        Some("acp:codex")
+    );
+    assert_eq!(codex_bundle.conversation.turns.len(), 2);
+    assert_eq!(codex_bundle.conversation.turns[0].text, "パーツ配列の質問");
+    assert_eq!(
+        codex_bundle.conversation.turns[1].text,
+        "search_text フォールバック本文"
+    );
+
+    // parse_session: weak nativeThreadRef は内部 ID を誤用せず upstream_session_id = None
+    let weak_bundle = registry
+        .parse_session(
+            ImportSourceKind::T3Code,
+            &db_path,
+            Some("t3_code:thr-user-weak-agy"),
+        )
+        .expect("parse thr-user-weak-agy");
+    assert!(weak_bundle.conversation.upstream_session_id.is_none());
+    assert!(!weak_bundle.conversation.native_resume_supported);
+
+    // 明示指定時は子スレッド ID でも parse_session できること
+    let explicit_child = registry
+        .parse_session(
+            ImportSourceKind::T3Code,
+            &db_path,
+            Some("t3_code:thread:delegated-task:sub-000"),
+        )
+        .expect("explicit child parse_session must still be allowed");
+    assert_eq!(explicit_child.conversation.turns.len(), 1);
+
+    // 元 DB / WAL バイト不変検証
+    assert_eq!(fs::read(&db_path).expect("read db after"), before_db);
+    assert_eq!(fs::read(&wal_path).expect("read wal after"), before_wal);
+
+    live_pool.close().await;
 }

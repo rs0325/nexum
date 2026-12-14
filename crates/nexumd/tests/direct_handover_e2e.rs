@@ -1033,3 +1033,219 @@ async fn e2e_4_import_execute_rejects_invalid_workspace_root_override() {
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");
 }
+
+// =========================================================================
+// E2E 5: 実 T3 Code V2 スキーマ（payload_json メッセージ・nativeThreadRef.nativeId・
+//        サブエージェント子スレッド除外）で discover -> preview -> execute が成功する
+// =========================================================================
+
+#[tokio::test]
+async fn e2e_5_real_t3_v2_schema_payload_json_native_id_and_subagent_exclusion() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws_dir = tmp.path().join("real-v2-ws");
+    fs::create_dir_all(&ws_dir).expect("create ws_dir");
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+
+    let t3_dir = tmp.path().join("t3-v2-real");
+    fs::create_dir_all(&t3_dir).expect("create t3 dir");
+    let db_path = t3_dir.join("statev2.sqlite");
+
+    let opts = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal);
+    let live_pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(opts)
+        .await
+        .expect("open live wal pool");
+    sqlx::query("PRAGMA wal_autocheckpoint = 0;")
+        .execute(&live_pool)
+        .await
+        .expect("disable autocheckpoint");
+
+    sqlx::query(
+        r#"
+        CREATE TABLE projection_projects (
+            project_id TEXT PRIMARY KEY,
+            workspace_root TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            project_id TEXT,
+            title TEXT,
+            active_provider_thread_id TEXT,
+            payload_json TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            deleted_at TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_messages (
+            message_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            created_at TEXT,
+            payload_json TEXT,
+            search_text TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            parent_thread_id TEXT,
+            child_thread_id TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            driver TEXT,
+            provider_instance_id TEXT,
+            payload_json TEXT,
+            updated_at TEXT
+        );
+        "#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("create real v2 tables");
+
+    sqlx::query("INSERT INTO projection_projects (project_id, workspace_root) VALUES ('p-1', ?1)")
+        .bind(&ws_str)
+        .execute(&live_pool)
+        .await
+        .expect("insert project");
+
+    // 本命のユーザー会話
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_threads
+           (thread_id, project_id, title, active_provider_thread_id, payload_json, created_at, updated_at, deleted_at)
+           VALUES ('thr-real-v2-e2e', 'p-1', '実 V2 E2E 会話', 'pt-int-1', '{"modelSelection":{"model":"claude-sonnet-4"}}', '2026-04-01T10:00:00Z', '2026-04-01T10:05:00Z', NULL)"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert main thread");
+
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_provider_threads
+           (provider_thread_id, thread_id, driver, provider_instance_id, payload_json, updated_at)
+           VALUES ('pt-int-1', 'thr-real-v2-e2e', 'claude-agent', 'claude:default', '{"nativeThreadRef":{"nativeId":"99999999-8888-7777-6666-555555555555","strength":"strong"}}', '2026-04-01T10:05:00Z')"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert provider thread");
+
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_messages
+           (message_id, thread_id, role, created_at, payload_json, search_text)
+           VALUES
+           ('m1', 'thr-real-v2-e2e', 'user', '2026-04-01T10:00:01Z', '{"text":"実 V2 スキーマから引き継いで"}', NULL),
+           ('m2', 'thr-real-v2-e2e', 'assistant', '2026-04-01T10:00:02Z', '{"text":"payload_json から正常に引き継ぎます"}', NULL)"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert main messages");
+
+    // 除外されるべき子スレッド 2 種 + 空ドラフト
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_threads
+           (thread_id, project_id, title, payload_json, created_at, updated_at)
+           VALUES
+           ('thread:delegated-task:e2e-child', 'p-1', 'Delegated', '{}', '2026-04-02T10:00:00Z', '2026-04-02T10:00:00Z'),
+           ('thr-lineage-e2e-child', 'p-1', 'Lineage', '{"lineage":{"parentThreadId":"thr-real-v2-e2e"}}', '2026-04-02T10:01:00Z', '2026-04-02T10:01:00Z'),
+           ('thr-empty-e2e-draft', 'p-1', 'Empty', '{}', '2026-04-02T10:02:00Z', '2026-04-02T10:02:00Z')"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert noise threads");
+
+    sqlx::query(
+        r#"INSERT INTO orchestration_v2_projection_messages
+           (message_id, thread_id, role, created_at, payload_json)
+           VALUES
+           ('m-n1', 'thread:delegated-task:e2e-child', 'user', '2026-04-02T10:00:01Z', '{"text":"child"}'),
+           ('m-n2', 'thr-lineage-e2e-child', 'user', '2026-04-02T10:01:01Z', '{"text":"child"}')"#,
+    )
+    .execute(&live_pool)
+    .await
+    .expect("insert noise messages");
+
+    let captured_prompts = Arc::new(Mutex::new(Vec::new()));
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let mut drivers = unavailable_builtin_plan_cli_drivers();
+    drivers.push(Arc::new(CapturePlanCliDriver {
+        id: "claude-cli",
+        captured_prompts,
+        fail_next,
+    }));
+
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let daemon = start_test_daemon(tmp.path().join("daemon-data"), drivers, secrets).await;
+    let client = Client::new();
+
+    // 1. discover: 子スレッド・空ドラフト除外で 1 件のみ検出
+    let discovered: ImportDiscoverResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "import.discover",
+        Some(json!({
+            "source_kinds": ["t3_code"],
+            "custom_path": db_path.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(discovered.candidates.len(), 1);
+    let cand = &discovered.candidates[0];
+    assert_eq!(cand.source_session_key, "t3_code:thr-real-v2-e2e");
+    assert!(cand.native_resume_available);
+    assert_eq!(cand.native_resume_driver_id.as_deref(), Some("claude-cli"));
+
+    // 2. preview: payload_json 本文と真の nativeThreadRef.nativeId が抽出されること
+    let preview: ImportPreviewResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "import.preview",
+        Some(json!({
+            "source_kind": "t3_code",
+            "source_path": db_path.to_string_lossy(),
+            "source_session_key": "t3_code:thr-real-v2-e2e",
+        })),
+    )
+    .await;
+    assert_eq!(preview.turn_count, 2);
+    assert_eq!(preview.message_count, 2);
+    assert_eq!(
+        preview.upstream_session_id.as_deref(),
+        Some("99999999-8888-7777-6666-555555555555")
+    );
+    assert_eq!(preview.first_messages.len(), 2);
+
+    // 3. execute: 自動 WS 作成 + 2 ターン取り込み成功
+    let executed: ImportExecuteResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "import.execute",
+        Some(json!({
+            "source_kind": "t3_code",
+            "source_path": db_path.to_string_lossy(),
+            "source_session_key": "t3_code:thr-real-v2-e2e",
+        })),
+    )
+    .await;
+    assert!(executed.workspace_created);
+    assert_eq!(executed.import_record.imported_turn_count, 2);
+    assert_eq!(executed.import_record.imported_message_count, 2);
+    assert_eq!(executed.session.driver_id, "claude-cli");
+    assert_eq!(
+        executed.continuation_mode,
+        ImportContinuationMode::NativeResume
+    );
+    assert_eq!(
+        executed.session.external_session_id.as_deref(),
+        Some("99999999-8888-7777-6666-555555555555")
+    );
+
+    live_pool.close().await;
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon shutdown");
+}
