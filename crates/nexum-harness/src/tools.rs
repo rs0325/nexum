@@ -2562,7 +2562,7 @@ mod tests {
         let symlink_parent_root = data_dir.join("attachments_symlink_root");
         #[cfg(unix)]
         let parent_link_created =
-            std::os::unix::fs::symlink(&dir.path(), &symlink_parent_root).is_ok();
+            std::os::unix::fs::symlink(dir.path(), &symlink_parent_root).is_ok();
         #[cfg(windows)]
         let parent_link_created =
             std::os::windows::fs::symlink_dir(dir.path(), &symlink_parent_root).is_ok();
