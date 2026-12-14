@@ -12,6 +12,11 @@ use nexum_desktop::daemon::{
     ensure_daemon_running_with_binary, fetch_health, shutdown_daemon, stop_running_daemon_and_wait,
     try_connect_existing,
 };
+use nexum_desktop::dialog::{
+    DialogBusyGuard, DialogFileFilterInput, DialogState, MAX_DIALOG_FILTERS,
+    MAX_EXTENSIONS_PER_FILTER, PickPathResult, normalize_picked_file_path,
+    resolve_initial_dialog_dir, sanitize_dialog_filters,
+};
 use nexum_desktop::state::{
     AppRuntimeState, DEFAULT_IDLE_RELEASE_SECS, ExitDisposition, MainWindowPhase, ShowAction,
     WindowResidency, exit_disposition, parse_cli_args,
@@ -2046,4 +2051,296 @@ async fn updater_handoff_proceeds_when_daemon_json_and_fallback_bootstrap_are_ab
     assert_eq!(restart_count.load(Ordering::SeqCst), 1);
     assert_eq!(recovery_count.load(Ordering::SeqCst), 0);
     assert_eq!(runtime_state.exit_disposition(), ExitDisposition::AllowExit);
+}
+
+#[test]
+fn dialog_resolve_initial_dir_handles_existing_ancestor_tilde_and_unsafe_paths() {
+    let tmp = TempDirGuard::new("dialog-initial-dir");
+    let nested_dir = tmp.path.join("project").join("sub");
+    fs::create_dir_all(&nested_dir).expect("create nested dir");
+    let existing_file = nested_dir.join("sample.sqlite");
+    fs::write(&existing_file, b"sqlite-placeholder").expect("create sample file");
+
+    // 1. 既存ディレクトリ → そのまま返す
+    let dir_str = nested_dir.to_string_lossy().into_owned();
+    assert_eq!(
+        resolve_initial_dialog_dir(Some(&dir_str)),
+        Some(nested_dir.clone())
+    );
+
+    // 2. 既存ファイル → 親ディレクトリを返す
+    let file_str = existing_file.to_string_lossy().into_owned();
+    assert_eq!(
+        resolve_initial_dialog_dir(Some(&file_str)),
+        Some(nested_dir.clone())
+    );
+
+    // 3. 未存在の多段子パス → 最寄りの既存祖先ディレクトリを返す
+    let missing_child = nested_dir.join("not-yet").join("deep").join("id_ed25519");
+    let missing_str = missing_child.to_string_lossy().into_owned();
+    assert_eq!(
+        resolve_initial_dialog_dir(Some(&missing_str)),
+        Some(nested_dir.clone())
+    );
+
+    // 3b. Windows では `/` 混在パスも OS 正規区切り文字 (`\`) へ統一して返す
+    #[cfg(windows)]
+    {
+        let slash_existing = dir_str.replace('\\', "/");
+        assert!(slash_existing.contains('/'));
+        let resolved_existing = resolve_initial_dialog_dir(Some(&slash_existing))
+            .expect("slash-separated existing dir must resolve");
+        assert_eq!(resolved_existing, nested_dir);
+        assert!(
+            !resolved_existing.to_string_lossy().contains('/'),
+            "resolved existing dir must not contain '/': {resolved_existing:?}"
+        );
+
+        let slash_missing = format!("{slash_existing}/not-yet/deep/id_ed25519");
+        let resolved_missing = resolve_initial_dialog_dir(Some(&slash_missing))
+            .expect("slash-separated missing child must resolve to nearest ancestor");
+        assert_eq!(resolved_missing, nested_dir);
+        assert!(
+            !resolved_missing.to_string_lossy().contains('/'),
+            "resolved ancestor dir must not contain '/': {resolved_missing:?}"
+        );
+    }
+
+    // 4. None / 空文字 → ホームディレクトリへフォールバック
+    let home = resolve_initial_dialog_dir(None);
+    assert_eq!(resolve_initial_dialog_dir(Some("")), home);
+    assert_eq!(resolve_initial_dialog_dir(Some("   \t  ")), home);
+
+    // 5. ~ / ~/... 展開
+    if let Some(expected_home) = home.as_ref() {
+        assert_eq!(
+            resolve_initial_dialog_dir(Some("~")),
+            Some(expected_home.clone())
+        );
+        assert_eq!(
+            resolve_initial_dialog_dir(Some("~/__nexum_nonexistent_child_dir__/file.key")),
+            Some(expected_home.clone())
+        );
+        assert_eq!(
+            resolve_initial_dialog_dir(Some(r"~\__nexum_nonexistent_child_dir__\file.key")),
+            Some(expected_home.clone())
+        );
+    }
+
+    // 6. NUL バイト・制御文字・UNC・デバイス名前空間・予約デバイス名は拒否してホームへ安全フォールバック
+    let unsafe_inputs = [
+        format!("{dir_str}\0injected"),
+        format!("{dir_str}\ninjected"),
+        r"\\192.0.2.1\share\repo".to_owned(),
+        "//192.0.2.1/share/repo".to_owned(),
+        r"\\.\PhysicalDrive0".to_owned(),
+        r"\\?\C:\Windows\System32".to_owned(),
+        r"\\?\UNC\192.0.2.1\share".to_owned(),
+        "CON".to_owned(),
+        "NUL.txt".to_owned(),
+        "CON ".to_owned(),
+        format!("{dir_str}/CON /nested"),
+    ];
+    for raw in &unsafe_inputs {
+        assert_eq!(
+            resolve_initial_dialog_dir(Some(raw)),
+            home,
+            "unsafe path must be rejected and fall back to home: {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn dialog_sanitize_filters_normalizes_and_enforces_limits() {
+    assert!(sanitize_dialog_filters(None).is_empty());
+
+    let filters = vec![
+        // 先頭ドット除去・小文字化・重複排除・不正文字除外
+        DialogFileFilterInput {
+            name: "  SQLite\tDatabase\n ".to_owned(),
+            extensions: vec![
+                ".sqlite".to_owned(),
+                "DB".to_owned(),
+                "..sqlite3".to_owned(),
+                "db".to_owned(),
+                "*".to_owned(),
+                "bad/ext".to_owned(),
+                r"bad\ext".to_owned(),
+                "has space".to_owned(),
+                "has\0nul".to_owned(),
+                "my-ext_2".to_owned(),
+                "日本語".to_owned(),
+                "".to_owned(),
+            ],
+        },
+        // 有効拡張子が 0 件のフィルタはスキップされる
+        DialogFileFilterInput {
+            name: "Invalid Only".to_owned(),
+            extensions: vec!["*.*".to_owned(), ".".to_owned(), "a/b".to_owned()],
+        },
+        // 空ラベルは "Files" にフォールバックし、極端に長い拡張子は除外される
+        DialogFileFilterInput {
+            name: "   \r\n  ".to_owned(),
+            extensions: vec!["a".repeat(64), ".md".to_owned()],
+        },
+    ];
+
+    let sanitized = sanitize_dialog_filters(Some(filters));
+    assert_eq!(
+        sanitized,
+        vec![
+            (
+                "SQLiteDatabase".to_owned(),
+                vec![
+                    "sqlite".to_owned(),
+                    "db".to_owned(),
+                    "sqlite3".to_owned(),
+                    "my-ext_2".to_owned(),
+                ],
+            ),
+            ("Files".to_owned(), vec!["md".to_owned()]),
+        ]
+    );
+
+    // フィルタ件数上限 (MAX_DIALOG_FILTERS) および 1 フィルタあたり拡張子件数上限 (MAX_EXTENSIONS_PER_FILTER)
+    let many_filters: Vec<DialogFileFilterInput> = (0..(MAX_DIALOG_FILTERS + 5))
+        .map(|idx| DialogFileFilterInput {
+            name: format!("{}-{}", "A".repeat(80), idx),
+            extensions: (0..(MAX_EXTENSIONS_PER_FILTER + 6))
+                .map(|ext_idx| format!(".ext{ext_idx}"))
+                .collect(),
+        })
+        .collect();
+    let bounded = sanitize_dialog_filters(Some(many_filters));
+    assert_eq!(bounded.len(), MAX_DIALOG_FILTERS);
+    for (name, exts) in &bounded {
+        assert!(name.chars().count() <= 64);
+        assert_eq!(exts.len(), MAX_EXTENSIONS_PER_FILTER);
+    }
+}
+
+#[test]
+fn dialog_busy_guard_enforces_single_flight_and_releases_on_drop_and_panic() {
+    let state = DialogState::default();
+    assert!(!state.is_busy());
+
+    {
+        let _guard = DialogBusyGuard::try_acquire(&state).expect("first acquire must succeed");
+        assert!(state.is_busy());
+
+        let second = DialogBusyGuard::try_acquire(&state);
+        assert!(second.is_err(), "concurrent acquire must be rejected");
+    }
+
+    assert!(!state.is_busy(), "drop must release busy flag");
+
+    // パニック巻き戻し時にも Drop が確実に解放することを確認する
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = DialogBusyGuard::try_acquire(&state).expect("reacquire after drop");
+        assert!(state.is_busy());
+        panic!("simulated dialog task panic");
+    }));
+    assert!(unwind.is_err());
+    assert!(!state.is_busy(), "panic unwind must release busy flag");
+
+    let _final_guard = DialogBusyGuard::try_acquire(&state).expect("acquire after panic unwind");
+    assert!(state.is_busy());
+}
+
+#[test]
+fn dialog_types_roundtrip_camel_case_json_and_normalize_file_path() {
+    let filter = DialogFileFilterInput {
+        name: "Prompt Files".to_owned(),
+        extensions: vec!["md".to_owned(), "txt".to_owned()],
+    };
+    let filter_json = serde_json::to_string(&filter).expect("serialize DialogFileFilterInput");
+    assert_eq!(
+        filter_json,
+        r#"{"name":"Prompt Files","extensions":["md","txt"]}"#
+    );
+    let decoded_filter: DialogFileFilterInput =
+        serde_json::from_str(&filter_json).expect("deserialize DialogFileFilterInput");
+    assert_eq!(decoded_filter, filter);
+
+    let default_ext_filter: DialogFileFilterInput =
+        serde_json::from_str(r#"{"name":"All"}"#).expect("deserialize without extensions");
+    assert!(default_ext_filter.extensions.is_empty());
+
+    let selected = PickPathResult::selected("/workspace/demo".to_owned());
+    let selected_json = serde_json::to_string(&selected).expect("serialize PickPathResult");
+    assert_eq!(
+        selected_json,
+        r#"{"canceled":false,"path":"/workspace/demo"}"#
+    );
+    let decoded_selected: PickPathResult =
+        serde_json::from_str(&selected_json).expect("deserialize PickPathResult");
+    assert_eq!(decoded_selected, selected);
+
+    let canceled = PickPathResult::canceled();
+    let canceled_json = serde_json::to_string(&canceled).expect("serialize canceled result");
+    assert_eq!(canceled_json, r#"{"canceled":true,"path":null}"#);
+    let decoded_canceled: PickPathResult =
+        serde_json::from_str(&canceled_json).expect("deserialize canceled result");
+    assert_eq!(decoded_canceled, canceled);
+
+    #[cfg(windows)]
+    {
+        let picked = tauri_plugin_dialog::FilePath::Path(PathBuf::from(r"\\?\C:\demo\repo"));
+        assert_eq!(
+            normalize_picked_file_path(picked).expect("normalize windows verbatim path"),
+            r"C:\demo\repo"
+        );
+
+        let unc_picked =
+            tauri_plugin_dialog::FilePath::Path(PathBuf::from(r"\\?\UNC\192.0.2.1\share\repo"));
+        assert_eq!(
+            normalize_picked_file_path(unc_picked).expect("normalize windows verbatim UNC path"),
+            r"\\192.0.2.1\share\repo"
+        );
+    }
+
+    #[cfg(not(windows))]
+    {
+        let picked = tauri_plugin_dialog::FilePath::Path(PathBuf::from("/tmp/demo/repo"));
+        assert_eq!(
+            normalize_picked_file_path(picked).expect("normalize unix path"),
+            "/tmp/demo/repo"
+        );
+    }
+
+    // 非ローカル URL はローカルパス化できないため Err を返す
+    let non_local_url = tauri_plugin_dialog::FilePath::Url(
+        tauri::Url::parse("https://example.com/a").expect("valid https url"),
+    );
+    assert!(
+        normalize_picked_file_path(non_local_url).is_err(),
+        "non-local URL must be rejected"
+    );
+
+    // 非 UTF-8 OsString は Err を返す
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let invalid = OsString::from_vec(vec![b'/', 0xff]);
+        let picked = tauri_plugin_dialog::FilePath::Path(PathBuf::from(invalid));
+        assert!(
+            normalize_picked_file_path(picked).is_err(),
+            "non-UTF-8 Unix path must be rejected"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let invalid = OsString::from_wide(&[0xD800]);
+        let picked = tauri_plugin_dialog::FilePath::Path(PathBuf::from(invalid));
+        assert!(
+            normalize_picked_file_path(picked).is_err(),
+            "non-UTF-8 Windows path must be rejected"
+        );
+    }
 }

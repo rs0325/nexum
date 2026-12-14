@@ -3,6 +3,7 @@
 pub mod bench;
 pub use nexum_core::brand;
 pub mod daemon;
+pub mod dialog;
 pub mod state;
 pub mod tray;
 pub mod updater;
