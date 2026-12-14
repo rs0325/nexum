@@ -7,16 +7,19 @@ use std::time::{Duration, Instant};
 
 use nexum_contracts::NexumBootstrapConfig;
 use nexum_desktop::bench::{BenchState, StartupBenchReport};
-use nexum_desktop::brand::{BrandConfig, default_data_dir};
+use nexum_desktop::brand::BrandConfig;
+use nexum_desktop::close_behavior::{CloseAction, CloseBehavior, DesktopCloseBehaviorSnapshot};
 use nexum_desktop::daemon;
 use nexum_desktop::dialog::DialogState;
 use nexum_desktop::state::{
-    AppRuntimeState, DEFAULT_IDLE_RELEASE_SECS, ExitDisposition, MainWindowPhase, parse_cli_args,
+    AppRuntimeState, DATA_DIR_ENV_VAR, DEFAULT_IDLE_RELEASE_SECS, ExitDisposition, MainWindowPhase,
+    parse_cli_args, resolve_data_dir,
 };
 use nexum_desktop::tray;
 use nexum_desktop::updater::UpdaterStateSnapshot;
 use nexum_desktop::window::{
-    MAIN_WINDOW_LABEL, hide_main_window_to_tray, is_allowed_webview_url,
+    MAIN_WINDOW_LABEL, emit_maximize_changed, execute_close_action,
+    handle_main_window_close_request, hide_main_window_to_tray, is_allowed_webview_url,
     release_main_window_webview, show_or_create_main_window,
 };
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow};
@@ -42,6 +45,7 @@ fn report_ui_ready(
     ui_ready_epoch_ms: Option<u64>,
 ) -> Result<(), String> {
     ensure_authorized_main_window(&window)?;
+    state.set_close_dialog_ready(true);
     let _ = state.bench.record_ui_ready(ui_ready_epoch_ms);
     Ok(())
 }
@@ -110,6 +114,126 @@ async fn updater_download_and_install(
 ) -> Result<UpdaterStateSnapshot, String> {
     ensure_authorized_main_window(&window)?;
     state.updater.download_and_install(&app, &state).await
+}
+
+/// 現在のウィンドウ閉鎖動作設定を返却する Tauri コマンド。
+#[tauri::command]
+fn desktop_get_close_behavior(
+    window: WebviewWindow,
+    state: State<'_, AppRuntimeState>,
+) -> Result<DesktopCloseBehaviorSnapshot, String> {
+    ensure_authorized_main_window(&window)?;
+    Ok(state.close_behavior_snapshot())
+}
+
+/// ウィンドウ閉鎖動作設定を検証・永続化・更新する Tauri コマンド。
+#[tauri::command]
+fn desktop_set_close_behavior(
+    window: WebviewWindow,
+    state: State<'_, AppRuntimeState>,
+    behavior: CloseBehavior,
+) -> Result<DesktopCloseBehaviorSnapshot, String> {
+    ensure_authorized_main_window(&window)?;
+    state
+        .set_close_behavior(behavior)
+        .map_err(|err| format!("failed to persist close behavior: {err}"))
+}
+
+/// 選択された閉鎖アクションを実行し、`remember == Some(true)` の場合は設定も同時に永続化する。
+#[tauri::command]
+fn desktop_execute_close_action(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    action: CloseAction,
+    remember: Option<bool>,
+) -> Result<(), String> {
+    ensure_authorized_main_window(&window)?;
+    if remember.unwrap_or(false) {
+        state
+            .set_close_behavior(CloseBehavior::from(action))
+            .map_err(|err| format!("failed to persist close behavior: {err}"))?;
+    }
+    execute_close_action(&app, action);
+    Ok(())
+}
+
+/// WebView 側に閉鎖確認リスナーが未登録または例外終了だった場合の安全フォールバック（トレイ格納）。
+#[tauri::command]
+fn desktop_close_fallback_tray(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+) -> Result<(), String> {
+    ensure_authorized_main_window(&window)?;
+    if !state.is_shutting_down() {
+        hide_main_window_to_tray(&app);
+    }
+    Ok(())
+}
+
+/// メインウィンドウを最小化する Tauri コマンド。
+#[tauri::command]
+fn desktop_window_minimize(window: WebviewWindow) -> Result<(), String> {
+    ensure_authorized_main_window(&window)?;
+    window
+        .minimize()
+        .map_err(|err| format!("failed to minimize window: {err}"))
+}
+
+/// メインウィンドウの最大化 / 復元を切り替え、新しい最大化状態を返す Tauri コマンド。
+#[tauri::command]
+fn desktop_window_toggle_maximize(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+) -> Result<bool, String> {
+    ensure_authorized_main_window(&window)?;
+    let currently_maximized = window
+        .is_maximized()
+        .map_err(|err| format!("failed to query maximized state: {err}"))?;
+    if currently_maximized {
+        window
+            .unmaximize()
+            .map_err(|err| format!("failed to unmaximize window: {err}"))?;
+    } else {
+        window
+            .maximize()
+            .map_err(|err| format!("failed to maximize window: {err}"))?;
+    }
+    let next_maximized = window.is_maximized().unwrap_or(!currently_maximized);
+    if state.update_maximized_state(next_maximized) {
+        emit_maximize_changed(&app, next_maximized);
+    }
+    Ok(next_maximized)
+}
+
+/// メインウィンドウが最大化されているか返す Tauri コマンド。
+#[tauri::command]
+fn desktop_window_is_maximized(window: WebviewWindow) -> Result<bool, String> {
+    ensure_authorized_main_window(&window)?;
+    window
+        .is_maximized()
+        .map_err(|err| format!("failed to query maximized state: {err}"))
+}
+
+/// カスタムタイトルバーからのウィンドウドラッグ移動を開始する Tauri コマンド。
+#[tauri::command]
+fn desktop_window_start_dragging(window: WebviewWindow) -> Result<(), String> {
+    ensure_authorized_main_window(&window)?;
+    window
+        .start_dragging()
+        .map_err(|err| format!("failed to start window dragging: {err}"))
+}
+
+/// カスタムタイトルバーの `×` ボタン押下時に `CloseRequested` と同一の閉鎖判定を実行する。
+#[tauri::command]
+fn desktop_window_request_close(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    ensure_authorized_main_window(&window)?;
+    if handle_main_window_close_request(&app) {
+        let _ = window.close();
+    }
+    Ok(())
 }
 
 fn spawn_bench_task(app: AppHandle, brand: BrandConfig, visible: bool) {
@@ -268,7 +392,10 @@ fn main() -> ExitCode {
         }
     };
 
-    let data_dir = cli.data_dir.unwrap_or_else(|| default_data_dir(&brand));
+    let env_data_dir = std::env::var_os(DATA_DIR_ENV_VAR);
+    let resolved_data_dir = resolve_data_dir(cli.data_dir, env_data_dir.as_deref(), &brand);
+    let data_dir = resolved_data_dir.path;
+    let is_isolated_data_dir = resolved_data_dir.is_isolated;
 
     let mut builder = tauri::Builder::default()
         .manage(DialogState::default())
@@ -281,11 +408,21 @@ fn main() -> ExitCode {
             updater_get_state,
             updater_check,
             updater_download_and_install,
+            desktop_get_close_behavior,
+            desktop_set_close_behavior,
+            desktop_execute_close_action,
+            desktop_close_fallback_tray,
+            desktop_window_minimize,
+            desktop_window_toggle_maximize,
+            desktop_window_is_maximized,
+            desktop_window_start_dragging,
+            desktop_window_request_close,
             nexum_desktop::dialog::desktop_pick_directory,
             nexum_desktop::dialog::desktop_pick_file
         ]);
 
-    if !cli.bench_startup {
+    // 隔離データ起動時は稼働中の通常インスタンスへ干渉しないよう単一インスタンス抑止をバイパスする。
+    if !cli.bench_startup && !is_isolated_data_dir {
         let brand_for_single = brand.clone();
         builder = builder.plugin(tauri_plugin_single_instance::init(
             move |app, _args, _cwd| {

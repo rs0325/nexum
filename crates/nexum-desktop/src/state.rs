@@ -1,5 +1,6 @@
 //! アプリケーション共有ランタイム状態・Single-flight ブートストラップ・2 段階常駐状態機械。
 
+use std::ffi::OsStr;
 use std::fs;
 use std::hint::black_box;
 use std::io;
@@ -11,12 +12,73 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use nexum_contracts::{DaemonRuntimeInfo, NexumBootstrapConfig};
 
 use crate::bench::BenchState;
-use crate::brand::{BrandConfig, simver};
+use crate::brand::{BrandConfig, default_data_dir, simver};
+use crate::close_behavior::{
+    CloseBehavior, DesktopCloseBehaviorSnapshot, load_close_behavior, save_close_behavior,
+};
 use crate::daemon;
 use crate::updater::UpdaterCoordinator;
 
+/// 隔離データディレクトリを指定する環境変数名。
+pub const DATA_DIR_ENV_VAR: &str = "NEXUM_DATA_DIR";
+
 /// 既定の Stage 1 → Stage 2 アイドル解放タイムアウト（秒）。
 pub const DEFAULT_IDLE_RELEASE_SECS: u64 = 300;
+
+/// 解決済みデータディレクトリと隔離起動フラグ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDataDir {
+    pub path: PathBuf,
+    pub is_isolated: bool,
+}
+
+/// CLI `--data-dir` > 環境変数 `NEXUM_DATA_DIR` > OS 既定データディレクトリの優先順で解決する。
+pub fn resolve_data_dir(
+    cli_data_dir: Option<PathBuf>,
+    env_data_dir: Option<&OsStr>,
+    brand: &BrandConfig,
+) -> ResolvedDataDir {
+    let default_dir = default_data_dir(brand);
+    let explicit = cli_data_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            env_data_dir.and_then(|raw| {
+                let text = raw.to_string_lossy();
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(raw))
+                }
+            })
+        });
+
+    match explicit {
+        Some(path) => {
+            let is_isolated = !paths_refer_to_same_dir(&path, &default_dir);
+            ResolvedDataDir { path, is_isolated }
+        }
+        None => ResolvedDataDir {
+            path: default_dir,
+            is_isolated: false,
+        },
+    }
+}
+
+/// 指定 `data_dir` が OS 既定のユーザー実環境データディレクトリから隔離されているか返す。
+pub fn is_isolated_data_dir(data_dir: &Path, brand: &BrandConfig) -> bool {
+    let default_dir = default_data_dir(brand);
+    !paths_refer_to_same_dir(data_dir, &default_dir)
+}
+
+fn paths_refer_to_same_dir(lhs: &Path, rhs: &Path) -> bool {
+    if lhs == rhs {
+        return true;
+    }
+    if let (Ok(lhs_canon), Ok(rhs_canon)) = (fs::canonicalize(lhs), fs::canonicalize(rhs)) {
+        return lhs_canon == rhs_canon;
+    }
+    false
+}
 
 /// CLI 起動引数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +109,9 @@ where
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--data-dir requires a value".to_owned())?;
+                if raw.as_ref().trim().is_empty() {
+                    return Err("--data-dir cannot be empty".to_owned());
+                }
                 opts.data_dir = Some(PathBuf::from(raw.as_ref()));
             }
             "--idle-release-secs" => {
@@ -343,6 +408,10 @@ pub struct AppRuntimeState {
     brand: BrandConfig,
     data_dir: PathBuf,
     explicit_exit: AtomicBool,
+    shutdown_in_progress: AtomicBool,
+    close_behavior: Mutex<CloseBehavior>,
+    close_dialog_ready: AtomicBool,
+    last_maximized: Mutex<Option<bool>>,
     bootstrap_cache: Mutex<Option<NexumBootstrapConfig>>,
     bootstrap_op_lock: tokio::sync::Mutex<()>,
     daemon_spawned: AtomicBool,
@@ -360,10 +429,15 @@ impl AppRuntimeState {
         bench: BenchState,
     ) -> Self {
         let updater = UpdaterCoordinator::new(brand.clone());
+        let initial_close_behavior = load_close_behavior(&data_dir);
         Self {
             brand,
             data_dir,
             explicit_exit: AtomicBool::new(false),
+            shutdown_in_progress: AtomicBool::new(false),
+            close_behavior: Mutex::new(initial_close_behavior),
+            close_dialog_ready: AtomicBool::new(false),
+            last_maximized: Mutex::new(None),
             bootstrap_cache: Mutex::new(None),
             bootstrap_op_lock: tokio::sync::Mutex::new(()),
             daemon_spawned: AtomicBool::new(false),
@@ -398,9 +472,81 @@ impl AppRuntimeState {
         self.explicit_exit.load(Ordering::SeqCst)
     }
 
+    /// 単一フライトの終了処理開始を試行する。初回のみ `true` を返し、重複終了を抑止する。
+    pub fn try_begin_shutdown(&self) -> bool {
+        self.shutdown_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// 終了処理（`QuitApp` / `QuitAll`）が進行中かを返す。
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_in_progress.load(Ordering::SeqCst)
+    }
+
     /// `ExitRequested` イベントの処理方針を返す。
     pub fn exit_disposition(&self) -> ExitDisposition {
         exit_disposition(self.is_explicit_exit())
+    }
+
+    /// 現在のウィンドウ閉鎖動作設定を返す。
+    pub fn close_behavior(&self) -> CloseBehavior {
+        *self
+            .close_behavior
+            .lock()
+            .expect("close_behavior mutex poisoned")
+    }
+
+    /// 現在のウィンドウ閉鎖動作スナップショットを返す。
+    pub fn close_behavior_snapshot(&self) -> DesktopCloseBehaviorSnapshot {
+        DesktopCloseBehaviorSnapshot {
+            behavior: self.close_behavior(),
+        }
+    }
+
+    /// ウィンドウ閉鎖動作設定を `<data_dir>/desktop-settings.json` へ永続化し、メモリ状態を更新する。
+    pub fn set_close_behavior(
+        &self,
+        behavior: CloseBehavior,
+    ) -> io::Result<DesktopCloseBehaviorSnapshot> {
+        let mut guard = self
+            .close_behavior
+            .lock()
+            .expect("close_behavior mutex poisoned");
+        save_close_behavior(&self.data_dir, behavior)?;
+        *guard = behavior;
+        Ok(DesktopCloseBehaviorSnapshot { behavior })
+    }
+
+    /// WebView 側の閉鎖確認モーダル受信準備フラグを更新する。
+    pub fn set_close_dialog_ready(&self, ready: bool) {
+        self.close_dialog_ready.store(ready, Ordering::SeqCst);
+    }
+
+    /// WebView 側が閉鎖確認モーダルを表示可能か返す。
+    pub fn is_close_dialog_ready(&self) -> bool {
+        self.close_dialog_ready.load(Ordering::SeqCst)
+    }
+
+    /// メインウィンドウ生成時の初期最大化状態を記録する。
+    pub fn set_maximized_state(&self, maximized: bool) {
+        *self
+            .last_maximized
+            .lock()
+            .expect("last_maximized mutex poisoned") = Some(maximized);
+    }
+
+    /// 最大化状態を更新し、前回記録値から変化した場合のみ `true` を返す。
+    pub fn update_maximized_state(&self, maximized: bool) -> bool {
+        let mut guard = self
+            .last_maximized
+            .lock()
+            .expect("last_maximized mutex poisoned");
+        if *guard == Some(maximized) {
+            return false;
+        }
+        *guard = Some(maximized);
+        true
     }
 
     /// キャッシュ済み起動設定のスナップショットを返す。

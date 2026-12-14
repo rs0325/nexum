@@ -1,14 +1,13 @@
 //! システムトレイ常駐と 2 段階常駐メニュー操作。
 
+use tauri::AppHandle;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
 
 use crate::brand::BrandConfig;
-use crate::daemon;
-use crate::state::AppRuntimeState;
+use crate::close_behavior::CloseAction;
 use crate::window::{
-    hide_main_window_to_tray, release_main_window_webview, show_or_create_main_window,
+    execute_close_action, release_main_window_webview, show_or_create_main_window,
 };
 
 pub const MENU_ID_SHOW: &str = "show";
@@ -80,28 +79,16 @@ pub fn setup_tray(app: &AppHandle, brand: &BrandConfig) -> tauri::Result<()> {
                 }
             }
             MENU_ID_HIDE_RESIDENT => {
-                hide_main_window_to_tray(app);
+                execute_close_action(app, CloseAction::Tray);
             }
             MENU_ID_RELEASE_WEBVIEW => {
                 release_main_window_webview(app);
             }
             MENU_ID_QUIT_APP => {
-                app.state::<AppRuntimeState>().request_explicit_exit();
-                app.exit(0);
+                execute_close_action(app, CloseAction::QuitApp);
             }
             MENU_ID_QUIT_ALL => {
-                let app_handle = app.clone();
-                app.state::<AppRuntimeState>().request_explicit_exit();
-                tauri::async_runtime::spawn(async move {
-                    let state = app_handle.state::<AppRuntimeState>();
-                    // ユーザー明示の完全終了のため、稼働中ワーカーも含めてクリーン停止する。
-                    if let Some(bootstrap) = state.latest_bootstrap_for_shutdown().await
-                        && let Err(err) = daemon::shutdown_daemon(&bootstrap, false).await
-                    {
-                        eprintln!("failed to shutdown daemon: {err}");
-                    }
-                    app_handle.exit(0);
-                });
+                execute_close_action(app, CloseAction::QuitAll);
             }
             _ => {}
         })

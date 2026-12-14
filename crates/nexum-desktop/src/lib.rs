@@ -2,6 +2,7 @@
 
 pub mod bench;
 pub use nexum_core::brand;
+pub mod close_behavior;
 pub mod daemon;
 pub mod dialog;
 pub mod state;
