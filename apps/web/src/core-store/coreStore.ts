@@ -31,6 +31,10 @@ import type {
   LeaseToken,
   NormalizedAgentEvent,
   PasskeyDeviceRecord,
+  ProjectCreateParams,
+  ProjectRecord,
+  ProjectUpdateParams,
+  PromptAttachmentInput,
   ProviderKeyStatus,
   ProviderPresetDescriptor,
   PtyCreateParams,
@@ -45,9 +49,12 @@ import type {
   RemoteTargetRecord,
   RemoteTargetTestParams,
   SessionCreateParams,
+  SessionOrderEntry,
   SessionForkParams,
+  SessionReorderParams,
   SessionSearchHit,
   SessionSummary,
+  SessionUpdateParams,
   SftpListDirParams,
   SftpMkdirParams,
   SftpReadFileParams,
@@ -58,12 +65,14 @@ import type {
   WorkflowRunParams,
   WorkspaceCreateParams,
   WorkspaceRecord,
+  WorkspaceUpdateParams,
   WorktreeCreateParams,
   WorktreeDiffParams,
   WorktreeDiffResult,
   WorktreeInfo,
   WsServerEnvelope,
 } from "@nexum/rpc-types";
+import brand from "virtual:nexum-brand";
 import type { RpcCaller, SyncHandler } from "../daemon-client";
 import { applyAgentEvent, emptyTimeline, type SessionTimeline } from "./timeline";
 
@@ -76,6 +85,20 @@ export type SyncStatus = "offline" | "hydrating" | "replaying" | "live" | "error
 /** トップバーで即時切替する 3 ビューと、ヘッダーの起動ボタンから開く Harness Studio。 */
 export type ActiveView = "dock" | "canvas" | "inbox" | "studio";
 
+/** 左サイドバーのグループ単位。 */
+export type SidebarGroupMode = "workspace" | "project";
+
+/** 推論中に送信され、現行ターン終了後に送る待機プロンプト。 */
+export interface QueuedPromptItem {
+  id: string;
+  prompt: string;
+  attachments?: PromptAttachmentInput[];
+  createdAtMs: number;
+}
+
+/** リプレイ・ハイドレーション補完を除く、受信時点で新しい状態変更イベントの購読者。 */
+export type LiveEventListener = (event: DaemonEvent, seqId: number) => void;
+
 export interface PtyView {
   info: PtyInfo;
   exited: boolean;
@@ -86,6 +109,8 @@ export interface CoreState {
   workspaces: Record<string, WorkspaceRecord>;
   workspaceOrder: string[];
   activeWorkspaceId: string | null;
+  /** `sort_order` 順の論理プロジェクト。 */
+  projects: ProjectRecord[];
   worktreesByWorkspace: Record<string, WorktreeInfo[]>;
   drivers: DriverDescriptor[];
   sessions: Record<string, SessionSummary>;
@@ -102,6 +127,9 @@ export interface CoreState {
   canvasGraphs: Record<string, CanvasGetGraphResult>;
   /** セッションごとの未送信プロンプト。ビュー切替やパネル再配置でも入力を失わない。 */
   sessionDrafts: Record<string, string>;
+  /** セッションごとの推論中待機キュー。先頭から順に送る。 */
+  queuedPrompts: Record<string, QueuedPromptItem[]>;
+  sidebarGroupMode: SidebarGroupMode;
   /** `harness.list` を取得したワークスペースだけを保持する。 */
   harnessesByWorkspace: Record<string, HarnessSummary[]>;
   providerPresets: ProviderPresetDescriptor[];
@@ -162,11 +190,22 @@ export function leaseToken(lease: LeaseRecord): LeaseToken {
   return { lease_id: lease.lease_id, lease_epoch: lease.lease_epoch };
 }
 
+const SIDEBAR_GROUP_MODE_KEY = `${brand.cliName}.sidebarGroupMode`;
+
+function storedSidebarGroupMode(): SidebarGroupMode {
+  try {
+    return localStorage.getItem(SIDEBAR_GROUP_MODE_KEY) === "project" ? "project" : "workspace";
+  } catch {
+    return "workspace";
+  }
+}
+
 function initialState(): CoreState {
   return {
     workspaces: {},
     workspaceOrder: [],
     activeWorkspaceId: null,
+    projects: [],
     worktreesByWorkspace: {},
     drivers: [],
     sessions: {},
@@ -179,6 +218,8 @@ function initialState(): CoreState {
     attentionItems: {},
     canvasGraphs: {},
     sessionDrafts: {},
+    queuedPrompts: {},
+    sidebarGroupMode: storedSidebarGroupMode(),
     harnessesByWorkspace: {},
     providerPresets: [],
     providerKeyStatuses: [],
@@ -420,6 +461,70 @@ function upsertSession(state: CoreState, session: SessionSummary): CoreState {
   return { ...state, sessions: { ...state.sessions, [session.session_id]: session } };
 }
 
+function bySortOrder<T extends { sort_order: number }>(a: T, b: T): number {
+  return a.sort_order - b.sort_order;
+}
+
+function upsertProject(state: CoreState, project: ProjectRecord): CoreState {
+  return { ...state, projects: upsertById(state.projects, project, (p) => p.project_id).sort(bySortOrder) };
+}
+
+/** プロジェクトを取り除き、所属セッションを「プロジェクトなし」へ移す。 */
+function removeProject(state: CoreState, projectId: string): CoreState {
+  const sessions = Object.fromEntries(
+    Object.entries(state.sessions).map(([id, session]) => {
+      if (session.project_id !== projectId) return [id, session];
+      const { project_id: _removed, ...rest } = session;
+      return [id, rest];
+    }),
+  );
+  return { ...state, projects: state.projects.filter((p) => p.project_id !== projectId), sessions };
+}
+
+/** 並べ替え結果の `sort_order` を反映する。結果に無いプロジェクト（並べ替え中に作成されたものなど）は末尾に残す。 */
+function applyProjectOrder(state: CoreState, projects: ProjectRecord[]): CoreState {
+  const listed = new Set(projects.map((p) => p.project_id));
+  return {
+    ...state,
+    projects: [...[...projects].sort(bySortOrder), ...state.projects.filter((p) => !listed.has(p.project_id))],
+  };
+}
+
+/** 並べ替え結果の `sort_order` で一覧を置き換え、`workspaceOrder` を並べ直す。一覧に無いワークスペースは末尾に残す。 */
+function applyWorkspaceOrder(state: CoreState, workspaces: WorkspaceRecord[]): CoreState {
+  const known = workspaces.filter((w) => state.workspaces[w.workspace_id]).sort(bySortOrder);
+  const listed = new Set(known.map((w) => w.workspace_id));
+  return {
+    ...state,
+    workspaces: { ...state.workspaces, ...Object.fromEntries(known.map((w) => [w.workspace_id, w])) },
+    workspaceOrder: [...known.map((w) => w.workspace_id), ...state.workspaceOrder.filter((id) => !listed.has(id))],
+  };
+}
+
+function applySessionOrders(state: CoreState, orders: SessionOrderEntry[]): CoreState {
+  const sessions = { ...state.sessions };
+  for (const { session_id, sort_order, project_sort_order } of orders) {
+    const session = sessions[session_id];
+    if (session) sessions[session_id] = { ...session, sort_order, project_sort_order };
+  }
+  return { ...state, sessions };
+}
+
+function removeSession(state: CoreState, sessionId: string): CoreState {
+  return {
+    ...state,
+    sessions: omit(state.sessions, sessionId),
+    sessionTurns: omit(state.sessionTurns, sessionId),
+    sessionLoadErrors: omit(state.sessionLoadErrors, sessionId),
+    sessionDrafts: omit(state.sessionDrafts, sessionId),
+    queuedPrompts: omit(state.queuedPrompts, sessionId),
+    searchResults: state.searchResults.filter((hit) => hit.session_id !== sessionId),
+    attentionItems: Object.fromEntries(
+      Object.entries(state.attentionItems).filter(([, item]) => item.session_id !== sessionId),
+    ),
+  };
+}
+
 function upsertById<T>(list: T[], item: T, id: (value: T) => string): T[] {
   return list.some((x) => id(x) === id(item)) ? list.map((x) => (id(x) === id(item) ? item : x)) : [...list, item];
 }
@@ -461,6 +566,7 @@ function upsertPty(state: CoreState, info: PtyInfo): CoreState {
 export class CoreStore implements SyncHandler {
   private state = initialState();
   private readonly listeners = new Set<() => void>();
+  private readonly liveListeners = new Set<LiveEventListener>();
   /** ハイドレーション中に届いた状態変更封筒。完了後に適用する。 */
   private hydrationBuffer: WsServerEnvelope[] | null = null;
   /** 接続ごとの世代番号。切断後に完了した古いハイドレーション結果を破棄する。 */
@@ -485,6 +591,12 @@ export class CoreStore implements SyncHandler {
   };
 
   getState = (): CoreState => this.state;
+
+  /** 通知音などのため、ライブ受信した状態変更イベントを購読する。 */
+  subscribeLiveEvents(listener: LiveEventListener): () => void {
+    this.liveListeners.add(listener);
+    return () => this.liveListeners.delete(listener);
+  }
 
   private set(next: CoreState): void {
     if (next === this.state) return;
@@ -536,6 +648,7 @@ export class CoreStore implements SyncHandler {
       ),
       canvasGraphs: omit(state.canvasGraphs, workspaceId),
       sessionDrafts: omitKeys(state.sessionDrafts, sessionIds),
+      queuedPrompts: omitKeys(state.queuedPrompts, sessionIds),
       harnessesByWorkspace: omit(state.harnessesByWorkspace, workspaceId),
       workflowRunsByWorkspace: omit(state.workflowRunsByWorkspace, workspaceId),
       activeWorkspaceId: state.activeWorkspaceId === workspaceId ? (workspaceOrder[0] ?? null) : state.activeWorkspaceId,
@@ -570,7 +683,9 @@ export class CoreStore implements SyncHandler {
       default:
         if (this.hydrationBuffer) this.hydrationBuffer.push(envelope);
         // 未ハイドレーションの封筒は次回のハイドレーションで取り直すため適用しない。
-        else if (this.state.hydrated) this.applyStateEnvelope(envelope);
+        else if (this.state.hydrated && this.applyStateEnvelope(envelope) && !this.state.isReplaying) {
+          for (const listener of this.liveListeners) listener(envelope.event, envelope.seq_id);
+        }
     }
   }
 
@@ -623,12 +738,14 @@ export class CoreStore implements SyncHandler {
       ...emptyRemoteState(),
     });
     try {
-      const [workspaceList, driverList, sessionList, ptyList, attentionList] = await Promise.all([
+      const [workspaceList, driverList, sessionList, ptyList, attentionList, projectList] = await Promise.all([
         this.rpc("workspace.list"),
         this.rpc("driver.list"),
-        this.rpc("session.list", {}),
+        this.rpc("session.list", { include_completed: true }),
         this.rpc("pty.list", {}),
         this.rpc("attention.list", {}),
+        // プロジェクト未対応のデーモンでもサイドバーを表示できるよう、取得失敗は空一覧として扱う。
+        this.rpc("project.list").catch(() => undefined),
       ]);
       if (generation !== this.syncGeneration) return;
 
@@ -641,6 +758,7 @@ export class CoreStore implements SyncHandler {
         workspaces,
         workspaceOrder,
         activeWorkspaceId: active && workspaces[active] ? active : (workspaceOrder[0] ?? null),
+        projects: [...(projectList?.projects ?? [])].sort(bySortOrder),
         drivers: driverList.drivers,
         sessions,
         sessionTurns: {},
@@ -652,6 +770,7 @@ export class CoreStore implements SyncHandler {
           attentionList.items.filter((item) => workspaces[item.workspace_id]).map((item) => [item.attention_id, item]),
         ),
         sessionDrafts: Object.fromEntries(Object.entries(this.state.sessionDrafts).filter(([id]) => sessions[id])),
+        queuedPrompts: Object.fromEntries(Object.entries(this.state.queuedPrompts).filter(([id]) => sessions[id])),
         lastConfirmedSeqId: currentSeqId,
         highestSeenSeqId: currentSeqId,
         hydrated: true,
@@ -683,8 +802,9 @@ export class CoreStore implements SyncHandler {
     }
   }
 
-  private applyStateEnvelope(envelope: WsServerEnvelope): void {
-    if (envelope.seq_id <= this.state.highestSeenSeqId) return;
+  /** 重複でなく適用した場合に `true` を返す。 */
+  private applyStateEnvelope(envelope: WsServerEnvelope): boolean {
+    if (envelope.seq_id <= this.state.highestSeenSeqId) return false;
     const { event } = envelope;
     const before = this.state;
     const next = this.reduce(before, envelope.seq_id, event);
@@ -701,6 +821,7 @@ export class CoreStore implements SyncHandler {
       if (next.isReplaying) this.staleHarnessWorkspaces.add(event.workspace_id);
       else void this.loadHarnesses(event.workspace_id).catch(() => {});
     }
+    return true;
   }
 
   private reduce(state: CoreState, seqId: number, event: DaemonEvent): CoreState {
@@ -768,6 +889,22 @@ export class CoreStore implements SyncHandler {
         };
       case "session_imported":
         return upsertSession(state, event.session);
+      case "session_deleted":
+        this.loadTokens.delete(event.session_id);
+        this.pendingAgentEvents.delete(event.session_id);
+        return removeSession(state, event.session_id);
+      case "sessions_reordered":
+        return applySessionOrders(state, event.orders);
+      case "workspaces_reordered":
+        return applyWorkspaceOrder(state, event.workspaces);
+      case "project_updated":
+        return upsertProject(state, event.project);
+      case "project_deleted":
+        return removeProject(state, event.project_id);
+      case "projects_reordered":
+        return { ...state, projects: [...event.projects].sort(bySortOrder) };
+      case "pty_deleted":
+        return { ...state, ptys: omit(state.ptys, event.pty_id) };
       case "pty_exited": {
         const pty = state.ptys[event.pty_id];
         if (!pty) return state;
@@ -891,6 +1028,52 @@ export class CoreStore implements SyncHandler {
     await this.rpc("workspace.update_layout", { workspace_id: workspaceId, dock_layout_json: dockLayoutJson });
   }
 
+  async updateWorkspace(params: WorkspaceUpdateParams): Promise<WorkspaceRecord> {
+    const workspace = await this.rpc("workspace.update", params);
+    if (this.state.workspaces[workspace.workspace_id]) this.set(upsertWorkspace(this.state, workspace));
+    return workspace;
+  }
+
+  async reorderWorkspaces(workspaceIds: string[]): Promise<void> {
+    const { workspaces } = await this.rpc("workspace.reorder", { workspace_ids: workspaceIds });
+    this.set(applyWorkspaceOrder(this.state, workspaces));
+  }
+
+  setSidebarGroupMode(mode: SidebarGroupMode): void {
+    if (this.state.sidebarGroupMode === mode) return;
+    try {
+      localStorage.setItem(SIDEBAR_GROUP_MODE_KEY, mode);
+    } catch {
+      // 保存できなくても、この画面での切替は反映する。
+    }
+    this.patch({ sidebarGroupMode: mode });
+  }
+
+  // --- プロジェクト -------------------------------------------------------------
+
+  async createProject(params: ProjectCreateParams): Promise<ProjectRecord> {
+    const project = await this.rpc("project.create", params);
+    this.set(upsertProject(this.state, project));
+    return project;
+  }
+
+  async updateProject(params: ProjectUpdateParams): Promise<ProjectRecord> {
+    const project = await this.rpc("project.update", params);
+    this.set(upsertProject(this.state, project));
+    return project;
+  }
+
+  /** 所属セッションは削除せず「プロジェクトなし」へ移す。 */
+  async deleteProject(projectId: string): Promise<void> {
+    await this.rpc("project.delete", { project_id: projectId });
+    this.set(removeProject(this.state, projectId));
+  }
+
+  async reorderProjects(projectIds: string[]): Promise<void> {
+    const { projects } = await this.rpc("project.reorder", { project_ids: projectIds });
+    this.set(applyProjectOrder(this.state, projects));
+  }
+
   async refreshWorktrees(workspaceId: string): Promise<void> {
     const workspace = this.state.workspaces[workspaceId];
     if (!workspace?.is_git_repo) return;
@@ -925,6 +1108,73 @@ export class CoreStore implements SyncHandler {
 
   async stopSession(sessionId: string): Promise<void> {
     await this.rpc("session.stop", { session_id: sessionId });
+  }
+
+  /** タイトル・プロジェクト・モデル・推論レベルを更新する。 */
+  async updateSession(params: SessionUpdateParams): Promise<SessionSummary> {
+    const session = await this.rpc("session.update", params);
+    this.set(upsertSession(this.state, session));
+    return session;
+  }
+
+  /** 実行中のセッションは `forceStop` で停止してから削除する。 */
+  async deleteSession(sessionId: string, forceStop = false): Promise<void> {
+    await this.rpc("session.delete", { session_id: sessionId, force_stop: forceStop });
+    this.loadTokens.delete(sessionId);
+    this.pendingAgentEvents.delete(sessionId);
+    this.set(removeSession(this.state, sessionId));
+  }
+
+  async setSessionCompleted(sessionId: string, completed: boolean): Promise<SessionSummary> {
+    const { session } = await this.rpc("session.set_completed", { session_id: sessionId, completed });
+    this.set(upsertSession(this.state, session));
+    return session;
+  }
+
+  async reorderSessions(params: SessionReorderParams): Promise<void> {
+    const { updated } = await this.rpc("session.reorder", params);
+    this.set(applySessionOrders(this.state, updated));
+  }
+
+  // --- 推論中待機キュー -------------------------------------------------------------
+
+  enqueuePrompt(sessionId: string, item: QueuedPromptItem): void {
+    this.patch({
+      queuedPrompts: { ...this.state.queuedPrompts, [sessionId]: [...(this.state.queuedPrompts[sessionId] ?? []), item] },
+    });
+  }
+
+  updateQueuedPrompt(sessionId: string, itemId: string, patch: Partial<Omit<QueuedPromptItem, "id">>): void {
+    const queue = this.state.queuedPrompts[sessionId];
+    if (!queue?.some((item) => item.id === itemId)) return;
+    this.patch({
+      queuedPrompts: {
+        ...this.state.queuedPrompts,
+        [sessionId]: queue.map((item) => (item.id === itemId ? { ...item, ...patch } : item)),
+      },
+    });
+  }
+
+  removeQueuedPrompt(sessionId: string, itemId: string): void {
+    const queue = this.state.queuedPrompts[sessionId];
+    if (!queue?.some((item) => item.id === itemId)) return;
+    this.setQueue(sessionId, queue.filter((item) => item.id !== itemId));
+  }
+
+  /** 先頭の待機プロンプトを取り出す。空なら `undefined`。 */
+  shiftQueuedPrompt(sessionId: string): QueuedPromptItem | undefined {
+    const [head, ...rest] = this.state.queuedPrompts[sessionId] ?? [];
+    if (head) this.setQueue(sessionId, rest);
+    return head;
+  }
+
+  /** 空になったキューは保持しない。 */
+  private setQueue(sessionId: string, queue: QueuedPromptItem[]): void {
+    this.patch({
+      queuedPrompts: queue.length
+        ? { ...this.state.queuedPrompts, [sessionId]: queue }
+        : omit(this.state.queuedPrompts, sessionId),
+    });
   }
 
   async search(query: string): Promise<void> {
@@ -1013,6 +1263,12 @@ export class CoreStore implements SyncHandler {
 
   async killPty(ptyId: string): Promise<void> {
     await this.rpc("pty.kill", { pty_id: ptyId });
+  }
+
+  /** 生存中の PTY は `forceKill` で終了させてから削除する。 */
+  async deletePty(ptyId: string, forceKill = false): Promise<void> {
+    await this.rpc("pty.delete", { pty_id: ptyId, force_kill: forceKill });
+    this.patch({ ptys: omit(this.state.ptys, ptyId) });
   }
 
   // --- ハーネス・プロバイダキー・ワークフロー --------------------------------------
