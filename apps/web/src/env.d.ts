@@ -40,7 +40,8 @@ declare global {
   /** デスクトップシェルが注入するアップデータブリッジ。各操作は完了時点のスナップショットを返す。 */
   interface NexumUpdaterBridge {
     getState(): Promise<UpdaterStateSnapshot>;
-    check(): Promise<UpdaterStateSnapshot>;
+    /** 更新を確認する。`silent` ならシェル側でも失敗を状態へ反映しない（未対応のシェルは引数を無視する）。 */
+    check(opts?: { silent?: boolean }): Promise<UpdaterStateSnapshot>;
     downloadAndInstall(): Promise<UpdaterStateSnapshot>;
     /** 状態変化の購読。解除関数を返す。 */
     onStateChange(cb: (snapshot: UpdaterStateSnapshot) => void): () => void;

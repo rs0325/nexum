@@ -219,6 +219,32 @@ svg {
   height: 14px;
 }
 
+.update-pill[data-status="available"] {
+  border-color: var(--nx-accent);
+  background: var(--nx-accent);
+  color: var(--nx-text-inverse);
+  transition: transform 0.15s ease;
+}
+
+.update-pill[data-status="available"]:hover {
+  border-color: var(--nx-accent-hover);
+  background: var(--nx-accent-hover);
+  color: var(--nx-text-inverse);
+  transform: translateY(-1px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-pill[data-status="available"]:hover {
+    transform: none;
+  }
+}
+
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--nx-space-2);
+}
+
 .about-update {
   display: flex;
   flex-wrap: wrap;
@@ -885,6 +911,16 @@ textarea:focus-visible {
     left: calc(50% + 6px);
   }
 
+  .mobile-nav .update-dot {
+    position: absolute;
+    top: 8px;
+    left: calc(50% + 8px);
+    width: 8px;
+    height: 8px;
+    border-radius: var(--nx-radius-full);
+    background: var(--nx-accent);
+  }
+
   .mobile-nav-menu {
     position: absolute;
     right: var(--nx-space-2);
@@ -904,6 +940,11 @@ textarea:focus-visible {
     padding: 0 var(--nx-space-3);
     color: var(--nx-text);
     font-size: 13px;
+  }
+
+  .mobile-nav-menu > .mobile-nav-update {
+    color: var(--nx-accent);
+    font-weight: 600;
   }
 
   .dock-area {

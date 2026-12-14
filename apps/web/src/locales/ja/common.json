@@ -825,7 +825,7 @@
     "openUpdateModal": "v{{version}} の更新を開く"
   },
   "updater": {
-    "badgeAvailable": "v{{version}} 利用可能",
+    "badgeAvailable": "{{version}} に更新",
     "badgeInstalling": "更新中…",
     "badgeDownloading": "更新を取得中 {{percent}}%",
     "title": "{{app}} のアップデート",

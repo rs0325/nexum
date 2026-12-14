@@ -5,7 +5,7 @@ import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { DaemonConnection } from "./daemon-client";
-import { resetDesktopUpdaterForTest } from "./desktop-updater";
+import { AUTO_UPDATE_INTERVAL_MS, AUTO_UPDATE_STARTUP_DELAY_MS, resetDesktopUpdaterForTest } from "./desktop-updater";
 import i18n, { LANGUAGE_STORAGE_KEY } from "./i18n";
 import { FakeWebSocket, jsonResponse } from "./test-support";
 import { THEME_STORAGE_KEY } from "./theme";
@@ -74,8 +74,14 @@ vi.mock("./views/SessionImportModal", () => ({
   ),
 }));
 vi.mock("./components/UpdateModal", () => ({
-  default: ({ onClose }: { onClose: () => void }) => (
-    <button type="button" data-testid="update-modal" onClick={onClose}>
+  default: ({ onClose, initialSnapshot }: { onClose: () => void; initialSnapshot?: UpdaterStateSnapshot | null }) => (
+    <button
+      type="button"
+      data-testid="update-modal"
+      data-initial-status={initialSnapshot?.status ?? ""}
+      data-initial-version={initialSnapshot?.availableVersion ?? ""}
+      onClick={onClose}
+    >
       update-close
     </button>
   ),
@@ -570,12 +576,12 @@ describe("App", () => {
     connection.stop();
   });
 
-  it("デスクトップ版は起動後に 1 回だけ更新を確認し、更新ピルからアップデートモーダルを開く", async () => {
+  describe("自動アップデート確認", () => {
     const idle: UpdaterStateSnapshot = {
       enabled: true,
       canAutoInstall: true,
       status: "idle",
-      currentVersion: "1.1.0",
+      currentVersion: "1.3.0",
       availableVersion: null,
       releaseNotes: null,
       pubDate: null,
@@ -584,36 +590,89 @@ describe("App", () => {
       errorMessage: null,
       checkedAtEpochMs: null,
     };
-    let push: (snapshot: UpdaterStateSnapshot) => void = () => {};
-    const bridge = {
-      getState: vi.fn(async () => idle),
-      check: vi.fn(async () => ({ ...idle, status: "available" as const, availableVersion: "1.2.0" })),
-      downloadAndInstall: vi.fn(async () => idle),
-      onStateChange: vi.fn((cb: (snapshot: UpdaterStateSnapshot) => void) => {
-        push = cb;
-        return () => {};
-      }),
-    };
-    window.__NEXUM_UPDATER__ = bridge;
-    const { unmount } = render(<App connection={new DaemonConnection(null)} />);
-    expect(bridge.check).not.toHaveBeenCalled();
-    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
 
-    const pill = await screen.findByRole("button", { name: "v1.2.0 利用可能" }, { timeout: 3000 });
-    expect(bridge.check).toHaveBeenCalledTimes(1);
-    fireEvent.click(pill);
-    fireEvent.click(await screen.findByTestId("update-modal", {}, { timeout: 3000 }));
-    expect(screen.queryByTestId("update-modal")).toBeNull();
+    function installUpdater(checked: UpdaterStateSnapshot) {
+      let push: (snapshot: UpdaterStateSnapshot) => void = () => {};
+      const bridge = {
+        getState: vi.fn(async () => idle),
+        check: vi.fn(async () => checked),
+        downloadAndInstall: vi.fn(async () => idle),
+        onStateChange: vi.fn((cb: (snapshot: UpdaterStateSnapshot) => void) => {
+          push = cb;
+          return () => {};
+        }),
+      };
+      window.__NEXUM_UPDATER__ = bridge;
+      return { bridge, push: (snapshot: UpdaterStateSnapshot) => act(() => push(snapshot)) };
+    }
 
-    act(() => push({ ...idle, status: "downloading", availableVersion: "1.2.0", downloadedBytes: 50, totalBytes: 100 }));
-    expect(screen.getByRole("button", { name: "更新を取得中 50%" })).toBeTruthy();
-    act(() => push({ ...idle, status: "error", errorMessage: "offline" }));
-    expect(screen.queryByRole("button", { name: /更新/ })).toBeNull();
+    async function startApp() {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+      const view = render(<App connection={new DaemonConnection(null)} />);
+      await act(() => vi.advanceTimersByTimeAsync(AUTO_UPDATE_STARTUP_DELAY_MS));
+      return view;
+    }
 
-    unmount();
-    render(<App connection={new DaemonConnection(null)} />);
-    await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
-    expect(bridge.check).toHaveBeenCalledTimes(1);
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("起動 5 秒後に更新を検出したらトップバーへ「v1.4 に更新」を出し、取得済みの状態でモーダルを開く", async () => {
+      const { bridge, push } = installUpdater({ ...idle, status: "available", availableVersion: "1.4.0" });
+      await startApp();
+      expect(bridge.check).toHaveBeenCalledWith({ silent: true });
+
+      const pill = screen.getByRole("button", { name: "v1.4 に更新" });
+      vi.useRealTimers();
+      fireEvent.click(pill);
+      const modal = await screen.findByTestId("update-modal", {}, { timeout: 3000 });
+      expect(modal.dataset.initialStatus).toBe("available");
+      expect(modal.dataset.initialVersion).toBe("1.4.0");
+      fireEvent.click(modal);
+      expect(screen.queryByTestId("update-modal")).toBeNull();
+
+      push({ ...idle, status: "downloading", availableVersion: "1.4.0", downloadedBytes: 50, totalBytes: 100 });
+      expect(screen.getByRole("button", { name: "更新を取得中 50%" })).toBeTruthy();
+      push({ ...idle, status: "up_to_date" });
+      expect(screen.queryByRole("button", { name: /に更新|更新を取得中/ })).toBeNull();
+    });
+
+    it("最新版のときと英語表示の文言", async () => {
+      const { bridge } = installUpdater({ ...idle, status: "up_to_date" });
+      await startApp();
+      expect(bridge.check).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("button", { name: /に更新/ })).toBeNull();
+      cleanup();
+      resetDesktopUpdaterForTest();
+
+      installUpdater({ ...idle, status: "available", availableVersion: "1.4.1" });
+      await i18n.changeLanguage("en");
+      await startApp();
+      expect(screen.getByRole("button", { name: "Update to v1.4.1" })).toBeTruthy();
+    });
+
+    it("モバイルナビは更新ありのとき「その他」へ通知ドットを付け、メニュー先頭からモーダルを開く", async () => {
+      const { push } = installUpdater({ ...idle, status: "up_to_date" });
+      await renderHydrated();
+      const nav = within(screen.getByRole("navigation", { name: "モバイルナビゲーション" }));
+      const more = nav.getByRole("button", { name: "その他" });
+      expect(more.querySelector(".update-dot")).toBeNull();
+
+      push({ ...idle, status: "available", availableVersion: "1.4.0" });
+      expect(more.querySelector(".update-dot")).toBeTruthy();
+      fireEvent.click(more);
+      fireEvent.click(nav.getByRole("button", { name: "v1.4 に更新" }));
+      const modal = await screen.findByTestId("update-modal", {}, { timeout: 3000 });
+      expect(modal.dataset.initialVersion).toBe("1.4.0");
+      expect(nav.queryByRole("button", { name: "遠隔アクセス設定" })).toBeNull();
+    });
+
+    it("Web・Remote PWA では自動確認せず更新ボタンも表示しない", async () => {
+      await startApp();
+      await act(() => vi.advanceTimersByTimeAsync(AUTO_UPDATE_INTERVAL_MS));
+      expect(screen.queryByRole("button", { name: /に更新/ })).toBeNull();
+      expect(document.querySelector(".update-pill")).toBeNull();
+    });
   });
 
   it("起動 URL の要対応と Service Worker の nexum:open-attention で Triage Inbox の該当カードを開く", async () => {

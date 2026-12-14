@@ -4,7 +4,7 @@ import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
-import { resetDesktopUpdaterForTest } from "../desktop-updater";
+import { getUpdaterSnapshot, resetDesktopUpdaterForTest } from "../desktop-updater";
 import "../i18n";
 import UpdateModal, { releasesUrl } from "./UpdateModal";
 
@@ -224,6 +224,29 @@ describe("UpdateModal", () => {
 
     push(state({ status: "error", availableVersion: null, errorMessage: "offline" }));
     fireEvent.click(screen.getByRole("button", { name: "再試行" }));
+    await act(async () => {});
+    expect(bridge.check).toHaveBeenCalledTimes(1);
+  });
+
+  it("取得済みスナップショットを渡すと状態を再取得せず即時表示し、再確認の結果を共有ストアへ反映する", async () => {
+    const { bridge } = installBridge(state({ status: "idle", availableVersion: null }));
+    bridge.check.mockResolvedValueOnce(state({ status: "up_to_date", availableVersion: null, releaseNotes: null }));
+    await renderWithCore(<UpdateModal initialSnapshot={state()} onClose={() => {}} />);
+    expect(screen.getByText("現在 v1.1.0 → 最新 v1.2.0")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "ダウンロードしてインストール" })).toBeTruthy();
+    expect(screen.queryByText("更新を確認しています…")).toBeNull();
+    expect(bridge.getState).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "再確認" }));
+    await act(async () => {});
+    expect(bridge.check).toHaveBeenCalledTimes(1);
+    expect(getUpdaterSnapshot()?.status).toBe("up_to_date");
+    expect(screen.getByText("最新バージョン（v1.1.0）を利用中です。")).toBeTruthy();
+  });
+
+  it("ポータブル版の更新ありでも再確認ボタンを併設する", async () => {
+    const { bridge } = await renderModal(state({ canAutoInstall: false }));
+    fireEvent.click(screen.getByRole("button", { name: "再確認" }));
     await act(async () => {});
     expect(bridge.check).toHaveBeenCalledTimes(1);
   });
