@@ -825,7 +825,7 @@
     "openUpdateModal": "View v{{version}} update"
   },
   "updater": {
-    "badgeAvailable": "v{{version}} available",
+    "badgeAvailable": "Update to {{version}}",
     "badgeInstalling": "Updating…",
     "badgeDownloading": "Downloading {{percent}}%",
     "title": "Update {{app}}",

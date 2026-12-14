@@ -16,7 +16,7 @@ import {
 } from "./core-store";
 import { isCookieMode, type ConnectionSnapshot, type ConnectionStatus, type DaemonConnection } from "./daemon-client";
 import { subscribeOpenAttention } from "./deep-link";
-import { checkForUpdatesOnStartup, downloadPercent, shouldShowUpdatePill, useUpdater } from "./desktop-updater";
+import { getUpdaterSnapshot, shouldShowUpdatePill, updatePillLabel, useAutoUpdateCheck, useUpdater } from "./desktop-updater";
 import { glossaryStoreFor } from "./glossary/glossaryStore";
 import { LANGUAGES } from "./i18n";
 import { applyTheme, storedTheme, type Theme } from "./theme";
@@ -118,15 +118,9 @@ function UpdatePill({ onOpen }: { onOpen: () => void }) {
   const { t } = useTranslation();
   const updater = useUpdater();
   if (updater === null || !shouldShowUpdatePill(updater)) return null;
-  const percent = updater.status === "downloading" ? downloadPercent(updater) : null;
-  const label =
-    updater.status === "available"
-      ? t("updater.badgeAvailable", { version: updater.availableVersion ?? "" })
-      : percent === null
-        ? t("updater.badgeInstalling")
-        : t("updater.badgeDownloading", { percent });
+  const label = updatePillLabel(t, updater);
   return (
-    <button type="button" className="update-pill" data-status={updater.status} onClick={onOpen}>
+    <button type="button" className="update-pill" data-status={updater.status} aria-label={label} onClick={onOpen}>
       <Icon name="update" />
       {label}
     </button>
@@ -380,6 +374,7 @@ interface WorkbenchProps {
   onSidebarOpenChange: (open: boolean) => void;
   modal: AppModal | null;
   onModal: (modal: AppModal | null) => void;
+  onOpenUpdater: () => void;
   /** 起動 URL の `?view=triage&attention=<id>` で指定された要対応。開いた後に `onInitialAttentionConsumed` を呼ぶ。 */
   initialAttentionId: string | null;
   onInitialAttentionConsumed: () => void;
@@ -398,6 +393,7 @@ function Workbench({
   onSidebarOpenChange,
   modal,
   onModal,
+  onOpenUpdater,
   initialAttentionId,
   onInitialAttentionConsumed,
 }: WorkbenchProps) {
@@ -528,6 +524,7 @@ function Workbench({
         drawerOpen={sidebarOpen}
         onToggleDrawer={() => onSidebarOpenChange(!sidebarOpen)}
         onModal={onModal}
+        onOpenUpdater={onOpenUpdater}
       />
     </div>
   );
@@ -559,6 +556,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   const [modal, setModal] = useState<AppModal | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
+  useAutoUpdateCheck({ paused: updateOpen || aboutOpen });
   const [attentionId, setAttentionId] = useState(initialAttentionId);
   const consumeAttention = useCallback(() => setAttentionId(null), []);
   const glossary = glossaryStoreFor(connection);
@@ -585,10 +583,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
 
   useEffect(() => {
     if (!bootstrapReady) return;
-    const frame = requestAnimationFrame(() => {
-      notifyUiReady();
-      void checkForUpdatesOnStartup();
-    });
+    const frame = requestAnimationFrame(() => notifyUiReady());
     return () => cancelAnimationFrame(frame);
   }, [bootstrapReady]);
 
@@ -754,6 +749,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
             onSidebarOpenChange={setSidebarOpen}
             modal={modal}
             onModal={setModal}
+            onOpenUpdater={() => setUpdateOpen(true)}
             initialAttentionId={attentionId}
             onInitialAttentionConsumed={consumeAttention}
           />
@@ -783,7 +779,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
         )}
         {updateOpen && (
           <Suspense fallback={null}>
-            <UpdateModal onClose={() => setUpdateOpen(false)} />
+            <UpdateModal initialSnapshot={getUpdaterSnapshot()} onClose={() => setUpdateOpen(false)} />
           </Suspense>
         )}
       </div>

@@ -72,10 +72,20 @@ function PhaseLine({ text, busy = true }: { text: string; busy?: boolean }) {
  * デスクトップ版の更新確認・適用モーダル。リリースノートはプレーンテキストとして描画する。
  * デーモン停止・インストール・再起動の間は閉じる操作を無効化する。
  * 稼働中のエージェント・ターミナルがあれば、デーモン切替後もワーカー側で継続実行されることを示す。
+ * `initialSnapshot` は自動確認などで取得済みの状態で、渡された場合は状態の再取得を待たずに即時描画する。
+ * 初回マウント時の値だけを使い、以後の再描画で渡し直された値は参照しない。
+ * 手動確認・適用の結果は共有ストア経由でトップバー・モバイルナビへ反映される。
  */
-export default function UpdateModal({ onClose }: { onClose: () => void }) {
+export default function UpdateModal({
+  onClose,
+  initialSnapshot = null,
+}: {
+  onClose: () => void;
+  initialSnapshot?: UpdaterStateSnapshot | null;
+}) {
   const { t, i18n } = useTranslation();
-  const state = useUpdater();
+  const initialSnapshotRef = useRef(initialSnapshot);
+  const state = useUpdater() ?? initialSnapshotRef.current;
   const runningAgentCount = useCoreState(
     (s) => Object.values(s.sessions).filter((sess) => sess.status === "running").length,
   );
@@ -86,7 +96,7 @@ export default function UpdateModal({ onClose }: { onClose: () => void }) {
   const action = useAction();
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    void refreshUpdaterState().catch(() => {});
+    if (initialSnapshotRef.current === null) void refreshUpdaterState().catch(() => {});
   }, []);
   const locked = state !== null && LOCKED_PHASES.includes(state.status);
   useEffect(() => {
@@ -101,6 +111,11 @@ export default function UpdateModal({ onClose }: { onClose: () => void }) {
     };
   }, [locked]);
   const releases = releasesUrl(brand.repoUrl);
+  const checkAgain = (
+    <button type="button" className="button" disabled={action.pending} onClick={() => void action.run(checkForUpdates)}>
+      {t("updater.checkAgain")}
+    </button>
+  );
   const retry = () =>
     action.run(() =>
       state?.availableVersion && state.canAutoInstall ? downloadAndInstallUpdate() : checkForUpdates(),
@@ -112,7 +127,7 @@ export default function UpdateModal({ onClose }: { onClose: () => void }) {
         return <PhaseLine text={t("updater.phase.checking")} />;
       case "available":
         return s.canAutoInstall ? (
-          <div>
+          <div className="update-actions">
             <button
               type="button"
               className="button primary"
@@ -121,15 +136,19 @@ export default function UpdateModal({ onClose }: { onClose: () => void }) {
             >
               {t("updater.downloadAndInstall")}
             </button>
+            {checkAgain}
           </div>
         ) : (
           <div className="update-portable">
             <p>{t("updater.portableNotice")}</p>
-            {releases && (
-              <a className="button primary" href={releases} target="_blank" rel="noopener noreferrer">
-                {t("updater.openReleases")}
-              </a>
-            )}
+            <div className="update-actions">
+              {releases && (
+                <a className="button primary" href={releases} target="_blank" rel="noopener noreferrer">
+                  {t("updater.openReleases")}
+                </a>
+              )}
+              {checkAgain}
+            </div>
           </div>
         );
       case "downloading":
