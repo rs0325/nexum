@@ -201,9 +201,20 @@ impl GitWorktreeManager {
         let canonical_dir = normalize_existing_path(&target_dir)
             .unwrap_or_else(|_| strip_windows_verbatim_prefix(target_dir));
 
-        if !self.is_git_repository(&canonical_dir).await? {
+        if let Some(fast) = try_resolve_git_topology_fast(&canonical_dir) {
+            return Ok(fast);
+        }
+
+        self.resolve_git_topology_via_git(&canonical_dir).await
+    }
+
+    async fn resolve_git_topology_via_git(
+        &self,
+        canonical_dir: &Path,
+    ) -> Result<GitTopology, WorktreeError> {
+        if !self.is_git_repository(canonical_dir).await? {
             return Ok(GitTopology {
-                main_repo_root: canonical_dir,
+                main_repo_root: canonical_dir.to_path_buf(),
                 worktree_path: None,
                 is_git_repo: false,
                 current_branch: None,
@@ -211,12 +222,12 @@ impl GitWorktreeManager {
         }
 
         let toplevel = self
-            .resolve_toplevel(&canonical_dir)
+            .resolve_toplevel(canonical_dir)
             .await
-            .unwrap_or_else(|| canonical_dir.clone());
-        let mut current_branch = self.resolve_current_branch(&canonical_dir).await;
+            .unwrap_or_else(|| canonical_dir.to_path_buf());
+        let mut current_branch = self.resolve_current_branch(canonical_dir).await;
 
-        if let Ok(worktrees) = self.list_worktrees(&canonical_dir).await
+        if let Ok(worktrees) = self.list_worktrees(canonical_dir).await
             && !worktrees.is_empty()
         {
             if current_branch.is_none()
@@ -255,7 +266,7 @@ impl GitWorktreeManager {
         }
 
         // フォールバック: `git rev-parse --git-common-dir` の親ディレクトリからメインリポを推定
-        if let Some(common_dir) = self.resolve_git_common_dir(&canonical_dir).await
+        if let Some(common_dir) = self.resolve_git_common_dir(canonical_dir).await
             && common_dir.file_name().and_then(OsStr::to_str) == Some(".git")
             && let Some(parent) = common_dir.parent()
             && parent.is_dir()
@@ -1177,6 +1188,330 @@ fn paths_equivalent(a: &Path, b: &Path) -> bool {
     }
 }
 
+const GIT_OVERRIDE_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_INDEX_FILE",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+];
+
+fn has_git_env_override_with<F>(mut is_set: F) -> bool
+where
+    F: FnMut(&str) -> bool,
+{
+    GIT_OVERRIDE_ENV_VARS.iter().any(|key| is_set(key))
+}
+
+fn has_git_env_override() -> bool {
+    has_git_env_override_with(|key| std::env::var_os(key).is_some())
+}
+
+fn path_contains_dot_git_component(path: &Path) -> bool {
+    path.components().any(|comp| match comp {
+        std::path::Component::Normal(name) => {
+            #[cfg(windows)]
+            {
+                name.to_string_lossy().eq_ignore_ascii_case(".git")
+            }
+            #[cfg(not(windows))]
+            {
+                name == OsStr::new(".git")
+            }
+        }
+        _ => false,
+    })
+}
+
+/// 末尾の `\r` / `\n` のみを除去し、途中に改行を含む複数行なら `None` を返す。
+fn parse_single_line_trim_eol(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// `HEAD` ファイルを厳密解析する。
+///
+/// - `Some(Some(branch))`: `ref: refs/heads/<branch>`
+/// - `Some(None)`: 妥当な 40 桁（SHA-1）または 64 桁（SHA-256）ASCII hex OID の detached HEAD
+/// - `None`: 欠損・読取失敗・不正 UTF-8・空・未知 ref（`refs/tags/...` 等）・壊れた形式のため `git` 経路へフォールバック
+fn read_branch_from_head_file(git_dir: &Path) -> Option<Option<String>> {
+    let raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let line = parse_single_line_trim_eol(&raw)?;
+    if line.is_empty() {
+        return None;
+    }
+    if let Some(ref_target) = line.strip_prefix("ref: ") {
+        let branch = ref_target.strip_prefix("refs/heads/")?;
+        if branch.is_empty() || branch.chars().any(char::is_control) {
+            return None;
+        }
+        return Some(Some(branch.to_owned()));
+    }
+    if (line.len() == 40 || line.len() == 64) && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(None);
+    }
+    None
+}
+
+fn strip_git_config_comment(input: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' | ';' if !in_quotes => return &input[..idx],
+            _ => {}
+        }
+    }
+    input
+}
+
+fn unquote_git_config_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_explicit_git_false(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "" | "false" | "0" | "no" | "off"
+    )
+}
+
+/// `.git/config` を検査し、`core.bare = true` / `core.worktree` / `[include]` / `[includeIf]` /
+/// 読取失敗・不正 UTF-8 など安全側で `git` 経路へフォールバックすべき設定がある場合は `true` を返す。
+fn config_requires_git_fallback(config_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return true;
+    };
+
+    let mut in_core = false;
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim_start();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+
+        if let Some(after_open) = line.strip_prefix('[') {
+            let Some(close_idx) = after_open.find(']') else {
+                return true;
+            };
+            let header = after_open[..close_idx].trim();
+            let section_name = header
+                .split(|c: char| c.is_ascii_whitespace() || c == '"')
+                .next()
+                .unwrap_or("");
+            if section_name.eq_ignore_ascii_case("include")
+                || section_name.eq_ignore_ascii_case("includeif")
+            {
+                return true;
+            }
+            in_core = header.eq_ignore_ascii_case("core");
+
+            line = after_open[close_idx + 1..].trim_start();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+        }
+
+        if !in_core {
+            continue;
+        }
+
+        let effective = strip_git_config_comment(line).trim();
+        if effective.is_empty() {
+            continue;
+        }
+
+        if let Some((raw_key, raw_val)) = effective.split_once('=') {
+            let key = raw_key.trim();
+            if key.eq_ignore_ascii_case("worktree") {
+                return true;
+            }
+            if key.eq_ignore_ascii_case("bare") {
+                let val = unquote_git_config_value(raw_val);
+                if !is_explicit_git_false(&val) {
+                    return true;
+                }
+            }
+        } else if effective.eq_ignore_ascii_case("bare")
+            || effective.eq_ignore_ascii_case("worktree")
+        {
+            // 値なしの真偽キー（例: `bare`）は true 相当としてフォールバックする
+            return true;
+        }
+    }
+
+    false
+}
+
+/// `.git` ディレクトリ/ファイルを直接走査してサブプロセス起動なしで Git トポロジーを高速解決する。
+/// シンボリックリンク・サブモジュール・bare リポジトリ・`.git` 配下・環境変数上書き等の特殊構成では
+/// `None` を返し、既存の `git` コマンド経路へ安全にフォールバックする。
+fn try_resolve_git_topology_fast(canonical_dir: &Path) -> Option<GitTopology> {
+    try_resolve_git_topology_fast_with_env_check(canonical_dir, has_git_env_override)
+}
+
+fn try_resolve_git_topology_fast_with_env_check<F>(
+    canonical_dir: &Path,
+    has_env_override: F,
+) -> Option<GitTopology>
+where
+    F: FnOnce() -> bool,
+{
+    if !canonical_dir.is_absolute() {
+        return None;
+    }
+    if has_env_override() {
+        return None;
+    }
+    if path_contains_dot_git_component(canonical_dir) {
+        return None;
+    }
+
+    let mut cursor = Some(canonical_dir);
+    while let Some(dir) = cursor {
+        // Bare リポジトリ（または親リポ配下のネスト bare リポジトリ）候補を検知したらフォールバック
+        if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+            return None;
+        }
+
+        let dot_git = dir.join(".git");
+        if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            if meta.is_dir() {
+                if paths_equivalent(canonical_dir, &dot_git)
+                    || is_strictly_inside(canonical_dir, &dot_git)
+                {
+                    return None;
+                }
+                if !dot_git.join("HEAD").is_file() || !dot_git.join("objects").is_dir() {
+                    return None;
+                }
+                if config_requires_git_fallback(&dot_git.join("config")) {
+                    return None;
+                }
+                let current_branch = read_branch_from_head_file(&dot_git)?;
+                let toplevel = normalize_existing_path(dir)
+                    .unwrap_or_else(|_| strip_windows_verbatim_prefix(dir.to_path_buf()));
+                return Some(GitTopology {
+                    main_repo_root: toplevel,
+                    worktree_path: None,
+                    is_git_repo: true,
+                    current_branch,
+                });
+            }
+            if meta.is_file() {
+                let raw = fs::read_to_string(&dot_git).ok()?;
+                let line = parse_single_line_trim_eol(&raw)?;
+                let gitdir_spec = line.strip_prefix("gitdir:")?.trim_start_matches(' ');
+                if gitdir_spec.is_empty() {
+                    return None;
+                }
+                let gitdir_raw = PathBuf::from(gitdir_spec);
+                let gitdir_abs = if gitdir_raw.is_absolute() {
+                    gitdir_raw
+                } else {
+                    dir.join(gitdir_raw)
+                };
+                let gitdir_meta = fs::symlink_metadata(&gitdir_abs).ok()?;
+                if gitdir_meta.file_type().is_symlink() || !gitdir_meta.is_dir() {
+                    return None;
+                }
+                if !gitdir_abs.join("HEAD").is_file() || !gitdir_abs.join("gitdir").is_file() {
+                    return None;
+                }
+                let commondir_file = gitdir_abs.join("commondir");
+                let commondir_meta = fs::symlink_metadata(&commondir_file).ok()?;
+                if commondir_meta.file_type().is_symlink() || !commondir_meta.is_file() {
+                    return None;
+                }
+                let common_raw_str = fs::read_to_string(&commondir_file).ok()?;
+                let common_spec = parse_single_line_trim_eol(&common_raw_str)?;
+                if common_spec.is_empty() {
+                    return None;
+                }
+                let common_raw = PathBuf::from(common_spec);
+                let common_abs = if common_raw.is_absolute() {
+                    common_raw
+                } else {
+                    gitdir_abs.join(common_raw)
+                };
+                let common_norm = normalize_existing_path(&common_abs).ok()?;
+                if common_norm.file_name().and_then(OsStr::to_str) != Some(".git") {
+                    return None;
+                }
+                if !common_norm.join("objects").is_dir() {
+                    return None;
+                }
+                if config_requires_git_fallback(&common_norm.join("config")) {
+                    return None;
+                }
+                let main_parent = common_norm.parent()?;
+                if !main_parent.is_dir() {
+                    return None;
+                }
+                let current_branch = read_branch_from_head_file(&gitdir_abs)?;
+                let main_root = normalize_existing_path(main_parent)
+                    .unwrap_or_else(|_| strip_windows_verbatim_prefix(main_parent.to_path_buf()));
+                let toplevel = normalize_existing_path(dir)
+                    .unwrap_or_else(|_| strip_windows_verbatim_prefix(dir.to_path_buf()));
+                let worktree_path = if paths_equivalent(&main_root, &toplevel) {
+                    None
+                } else {
+                    Some(toplevel)
+                };
+                return Some(GitTopology {
+                    main_repo_root: main_root,
+                    worktree_path,
+                    is_git_repo: true,
+                    current_branch,
+                });
+            }
+            return None;
+        }
+        cursor = dir.parent();
+    }
+
+    Some(GitTopology {
+        main_repo_root: canonical_dir.to_path_buf(),
+        worktree_path: None,
+        is_git_repo: false,
+        current_branch: None,
+    })
+}
+
 fn is_strictly_inside(candidate: &Path, root: &Path) -> bool {
     let norm_candidate = normalize_for_compare(candidate);
     let norm_root = normalize_for_compare(root);
@@ -1604,5 +1939,498 @@ invalid_line_without_tabs\n";
         assert!(!missing_topo.is_git_repo);
         assert_eq!(missing_topo.worktree_path, None);
         assert_eq!(missing_topo.current_branch, None);
+    }
+
+    fn run_git_sync(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed in {dir:?}");
+    }
+
+    #[tokio::test]
+    async fn fast_pathが通常リポとリンクworktreeと非gitでgit経路と完全等価である() {
+        let tmp = TestTempDir::new("fast-eq");
+        let mgr = GitWorktreeManager::new();
+
+        // 1. 通常リポ（ルート・深いサブディレクトリ・スラッシュ入りブランチ・detached HEAD）
+        let main_repo = tmp.path().join("main-repo");
+        let deep_sub = main_repo.join("a").join("b").join("c");
+        fs::create_dir_all(&deep_sub).expect("create deep_sub");
+        init_test_git_repo(&main_repo);
+        run_git_sync(&main_repo, &["checkout", "-b", "feature/nested/test"]);
+
+        for probe in [main_repo.as_path(), deep_sub.as_path()] {
+            let canonical = normalize_existing_path(probe).expect("canonical probe");
+            let fast = try_resolve_git_topology_fast(&canonical)
+                .expect("fast path must succeed on normal repo");
+            let via_git = mgr
+                .resolve_git_topology_via_git(&canonical)
+                .await
+                .expect("git path");
+            assert_eq!(fast, via_git, "mismatch for {probe:?}");
+            assert_eq!(fast.current_branch.as_deref(), Some("feature/nested/test"));
+        }
+
+        // 2. unborn branch（コミット未作成リポ）
+        let unborn_repo = tmp.path().join("unborn-repo");
+        fs::create_dir_all(&unborn_repo).expect("create unborn_repo");
+        run_git_sync(&unborn_repo, &["init", "-b", "develop"]);
+        let canonical_unborn = normalize_existing_path(&unborn_repo).expect("canonical unborn");
+        let fast_unborn = try_resolve_git_topology_fast(&canonical_unborn)
+            .expect("fast path must succeed on unborn branch");
+        let via_git_unborn = mgr
+            .resolve_git_topology_via_git(&canonical_unborn)
+            .await
+            .expect("git path unborn");
+        assert_eq!(fast_unborn, via_git_unborn);
+        assert_eq!(fast_unborn.current_branch.as_deref(), Some("develop"));
+
+        // 3. detached HEAD
+        let detached_repo = tmp.path().join("detached-repo");
+        fs::create_dir_all(&detached_repo).expect("create detached_repo");
+        init_test_git_repo(&detached_repo);
+        run_git_sync(&detached_repo, &["checkout", "--detach", "HEAD"]);
+        let canonical_detached =
+            normalize_existing_path(&detached_repo).expect("canonical detached");
+        let fast_detached = try_resolve_git_topology_fast(&canonical_detached)
+            .expect("fast path must succeed on detached HEAD");
+        let via_git_detached = mgr
+            .resolve_git_topology_via_git(&canonical_detached)
+            .await
+            .expect("git path detached");
+        assert_eq!(fast_detached, via_git_detached);
+        assert_eq!(fast_detached.current_branch, None);
+
+        // 4. linked worktree（絶対 gitdir:）
+        let wt_abs = tmp.path().join("wt-abs");
+        run_git_sync(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/abs-wt",
+                "--",
+                &wt_abs.to_string_lossy(),
+            ],
+        );
+        let canonical_wt_abs = normalize_existing_path(&wt_abs).expect("canonical wt_abs");
+        let fast_wt_abs = try_resolve_git_topology_fast(&canonical_wt_abs)
+            .expect("fast path must succeed on absolute linked worktree");
+        let via_git_wt_abs = mgr
+            .resolve_git_topology_via_git(&canonical_wt_abs)
+            .await
+            .expect("git path wt_abs");
+        assert_eq!(fast_wt_abs, via_git_wt_abs);
+        assert_eq!(
+            fast_wt_abs.current_branch.as_deref(),
+            Some("feature/abs-wt")
+        );
+
+        // 5. linked worktree（相対 gitdir: + CRLF 末尾の .git / commondir / HEAD）
+        let wt_rel = tmp.path().join("wt-rel");
+        run_git_sync(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/rel-wt",
+                "--",
+                &wt_rel.to_string_lossy(),
+            ],
+        );
+        let wt_git_admin = main_repo.join(".git").join("worktrees").join("wt-rel");
+        fs::write(
+            wt_rel.join(".git"),
+            "gitdir: ../main-repo/.git/worktrees/wt-rel\r\n",
+        )
+        .expect("write relative crlf .git");
+        fs::write(wt_git_admin.join("commondir"), "../..\r\n").expect("write crlf commondir");
+        fs::write(
+            wt_git_admin.join("HEAD"),
+            "ref: refs/heads/feature/rel-wt\r\n",
+        )
+        .expect("write crlf HEAD");
+
+        let canonical_wt_rel = normalize_existing_path(&wt_rel).expect("canonical wt_rel");
+        let fast_wt_rel = try_resolve_git_topology_fast(&canonical_wt_rel)
+            .expect("fast path must succeed on relative crlf linked worktree");
+        let via_git_wt_rel = mgr
+            .resolve_git_topology_via_git(&canonical_wt_rel)
+            .await
+            .expect("git path wt_rel");
+        assert_eq!(fast_wt_rel, via_git_wt_rel);
+        assert_eq!(
+            fast_wt_rel.current_branch.as_deref(),
+            Some("feature/rel-wt")
+        );
+
+        // 6. 非 Git ディレクトリ
+        let non_git = tmp.path().join("plain-non-git");
+        fs::create_dir_all(&non_git).expect("create non_git");
+        let canonical_non_git = normalize_existing_path(&non_git).expect("canonical non_git");
+        let fast_non_git = try_resolve_git_topology_fast(&canonical_non_git)
+            .expect("fast path must succeed on non-git dir");
+        let via_git_non_git = mgr
+            .resolve_git_topology_via_git(&canonical_non_git)
+            .await
+            .expect("git path non_git");
+        assert_eq!(fast_non_git, via_git_non_git);
+        assert!(!fast_non_git.is_git_repo);
+    }
+
+    #[tokio::test]
+    async fn fast_pathがdot_git配下とbare構成とネストbareで必ずフォールバックしgit経路と一致する() {
+        let tmp = TestTempDir::new("fast-fb-bare");
+        let mgr = GitWorktreeManager::new();
+
+        // 1. <repo>/.git および <repo>/.git/hooks
+        let repo = tmp.path().join("normal-repo");
+        fs::create_dir_all(&repo).expect("create repo");
+        init_test_git_repo(&repo);
+        let dot_git = repo.join(".git");
+        let dot_git_hooks = dot_git.join("hooks");
+        fs::create_dir_all(&dot_git_hooks).expect("ensure hooks dir");
+
+        for probe in [dot_git.as_path(), dot_git_hooks.as_path()] {
+            let canonical = normalize_existing_path(probe).expect("canonical dot_git probe");
+            assert_eq!(
+                try_resolve_git_topology_fast(&canonical),
+                None,
+                "must fallback for {probe:?}"
+            );
+            let resolved = mgr.resolve_git_topology(probe).await.expect("resolve");
+            let via_git = mgr
+                .resolve_git_topology_via_git(&canonical)
+                .await
+                .expect("via_git");
+            assert_eq!(resolved, via_git);
+            assert!(!resolved.is_git_repo);
+        }
+
+        // 2. bare リポジトリ（git init --bare）
+        let bare_repo = tmp.path().join("standalone.git");
+        fs::create_dir_all(&bare_repo).expect("create bare_repo");
+        run_git_sync(&bare_repo, &["init", "--bare"]);
+        let canonical_bare = normalize_existing_path(&bare_repo).expect("canonical bare");
+        assert_eq!(try_resolve_git_topology_fast(&canonical_bare), None);
+        let resolved_bare = mgr.resolve_git_topology(&bare_repo).await.expect("resolve");
+        let via_git_bare = mgr
+            .resolve_git_topology_via_git(&canonical_bare)
+            .await
+            .expect("via_git");
+        assert_eq!(resolved_bare, via_git_bare);
+        assert!(!resolved_bare.is_git_repo);
+
+        // 3. bare .git + linked worktree（project/.git bare + project/main）
+        let project = tmp.path().join("bare-project");
+        let project_git = project.join(".git");
+        fs::create_dir_all(&project_git).expect("create project/.git");
+        run_git_sync(&project_git, &["init", "--bare", "-b", "main"]);
+        let project_main = project.join("main");
+        run_git_sync(
+            &project_git,
+            &[
+                "worktree",
+                "add",
+                "--orphan",
+                "-b",
+                "main",
+                &project_main.to_string_lossy(),
+            ],
+        );
+        let canonical_project_main =
+            normalize_existing_path(&project_main).expect("canonical project/main");
+        assert_eq!(
+            try_resolve_git_topology_fast(&canonical_project_main),
+            None,
+            "bare .git + linked worktree must fallback to git"
+        );
+        let resolved_pm = mgr
+            .resolve_git_topology(&project_main)
+            .await
+            .expect("resolve project/main");
+        let via_git_pm = mgr
+            .resolve_git_topology_via_git(&canonical_project_main)
+            .await
+            .expect("via_git project/main");
+        assert_eq!(resolved_pm, via_git_pm);
+        assert!(resolved_pm.is_git_repo);
+        assert!(paths_equivalent(
+            &resolved_pm.main_repo_root,
+            &canonical_project_main
+        ));
+        assert_eq!(resolved_pm.worktree_path, None);
+
+        // 4. 親リポ配下のネスト bare リポジトリ（outer/nested.git）
+        let outer = tmp.path().join("outer-repo");
+        fs::create_dir_all(&outer).expect("create outer");
+        init_test_git_repo(&outer);
+        let nested_bare = outer.join("nested.git");
+        fs::create_dir_all(&nested_bare).expect("create nested.git");
+        run_git_sync(&nested_bare, &["init", "--bare"]);
+        let canonical_nested_bare =
+            normalize_existing_path(&nested_bare).expect("canonical nested bare");
+        assert_eq!(
+            try_resolve_git_topology_fast(&canonical_nested_bare),
+            None,
+            "nested bare repo must fallback"
+        );
+        let resolved_nested = mgr
+            .resolve_git_topology(&nested_bare)
+            .await
+            .expect("resolve nested bare");
+        let via_git_nested = mgr
+            .resolve_git_topology_via_git(&canonical_nested_bare)
+            .await
+            .expect("via_git nested bare");
+        assert_eq!(resolved_nested, via_git_nested);
+    }
+
+    #[tokio::test]
+    async fn fast_pathがcore設定上書きと壊れたdot_gitとサブモジュール風で必ずフォールバックしgit経路と一致する()
+     {
+        let tmp = TestTempDir::new("fast-fb-broken");
+        let mgr = GitWorktreeManager::new();
+
+        // 1. core.bare = true 付き .git/config
+        let bare_cfg_repo = tmp.path().join("bare-cfg");
+        fs::create_dir_all(&bare_cfg_repo).expect("create bare_cfg_repo");
+        init_test_git_repo(&bare_cfg_repo);
+        run_git_sync(&bare_cfg_repo, &["config", "core.bare", "true"]);
+        let canonical_bare_cfg =
+            normalize_existing_path(&bare_cfg_repo).expect("canonical bare_cfg");
+        assert_eq!(try_resolve_git_topology_fast(&canonical_bare_cfg), None);
+        assert_eq!(
+            mgr.resolve_git_topology(&bare_cfg_repo)
+                .await
+                .expect("resolve bare_cfg"),
+            mgr.resolve_git_topology_via_git(&canonical_bare_cfg)
+                .await
+                .expect("via_git bare_cfg")
+        );
+
+        // 2. core.worktree = ... 付き .git/config
+        let custom_wt_repo = tmp.path().join("custom-wt-repo");
+        let external_tree = tmp.path().join("external-tree");
+        fs::create_dir_all(&custom_wt_repo).expect("create custom_wt_repo");
+        fs::create_dir_all(&external_tree).expect("create external_tree");
+        init_test_git_repo(&custom_wt_repo);
+        run_git_sync(
+            &custom_wt_repo,
+            &["config", "core.worktree", &external_tree.to_string_lossy()],
+        );
+        let canonical_custom_wt =
+            normalize_existing_path(&custom_wt_repo).expect("canonical custom_wt");
+        assert_eq!(try_resolve_git_topology_fast(&canonical_custom_wt), None);
+        assert_eq!(
+            mgr.resolve_git_topology(&custom_wt_repo)
+                .await
+                .expect("resolve custom_wt"),
+            mgr.resolve_git_topology_via_git(&canonical_custom_wt)
+                .await
+                .expect("via_git custom_wt")
+        );
+
+        // 3. 先頭空白 " gitdir: ..." の壊れた .git ファイル
+        let bad_space_git = tmp.path().join("bad-space-gitfile");
+        fs::create_dir_all(&bad_space_git).expect("create bad_space_git");
+        fs::write(bad_space_git.join(".git"), " gitdir: ../somewhere\n").expect("write bad .git");
+        let canonical_bad_space =
+            normalize_existing_path(&bad_space_git).expect("canonical bad_space");
+        assert_eq!(try_resolve_git_topology_fast(&canonical_bad_space), None);
+        assert_eq!(
+            mgr.resolve_git_topology(&bad_space_git)
+                .await
+                .expect("resolve bad_space"),
+            mgr.resolve_git_topology_via_git(&canonical_bad_space)
+                .await
+                .expect("via_git bad_space")
+        );
+
+        // 4. 空 HEAD
+        let empty_head_repo = tmp.path().join("empty-head-repo");
+        fs::create_dir_all(&empty_head_repo).expect("create empty_head_repo");
+        init_test_git_repo(&empty_head_repo);
+        fs::write(empty_head_repo.join(".git").join("HEAD"), "").expect("write empty HEAD");
+        let canonical_empty_head =
+            normalize_existing_path(&empty_head_repo).expect("canonical empty_head");
+        assert_eq!(try_resolve_git_topology_fast(&canonical_empty_head), None);
+        assert_eq!(
+            mgr.resolve_git_topology(&empty_head_repo)
+                .await
+                .expect("resolve empty_head"),
+            mgr.resolve_git_topology_via_git(&canonical_empty_head)
+                .await
+                .expect("via_git empty_head")
+        );
+
+        // 5. objects/ 欠損
+        let no_objects_repo = tmp.path().join("no-objects-repo");
+        fs::create_dir_all(no_objects_repo.join(".git")).expect("create no_objects/.git");
+        fs::write(
+            no_objects_repo.join(".git").join("HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .expect("write HEAD");
+        fs::write(
+            no_objects_repo.join(".git").join("config"),
+            "[core]\n\tbare = false\n",
+        )
+        .expect("write config");
+        let canonical_no_objects =
+            normalize_existing_path(&no_objects_repo).expect("canonical no_objects");
+        assert_eq!(try_resolve_git_topology_fast(&canonical_no_objects), None);
+        assert_eq!(
+            mgr.resolve_git_topology(&no_objects_repo)
+                .await
+                .expect("resolve no_objects"),
+            mgr.resolve_git_topology_via_git(&canonical_no_objects)
+                .await
+                .expect("via_git no_objects")
+        );
+
+        // 6. linked worktree の HEAD 欠損
+        let base_repo = tmp.path().join("base-for-broken-wt");
+        fs::create_dir_all(&base_repo).expect("create base_repo");
+        init_test_git_repo(&base_repo);
+        let broken_wt = tmp.path().join("broken-wt-no-head");
+        run_git_sync(
+            &base_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/broken-wt",
+                "--",
+                &broken_wt.to_string_lossy(),
+            ],
+        );
+        let broken_wt_admin = base_repo
+            .join(".git")
+            .join("worktrees")
+            .join("broken-wt-no-head");
+        fs::remove_file(broken_wt_admin.join("HEAD")).expect("remove linked wt HEAD");
+        let canonical_broken_wt = normalize_existing_path(&broken_wt).expect("canonical broken_wt");
+        assert_eq!(try_resolve_git_topology_fast(&canonical_broken_wt), None);
+        assert_eq!(
+            mgr.resolve_git_topology(&broken_wt)
+                .await
+                .expect("resolve broken_wt"),
+            mgr.resolve_git_topology_via_git(&canonical_broken_wt)
+                .await
+                .expect("via_git broken_wt")
+        );
+
+        // 7. ref: refs/tags/v1 の HEAD
+        let tag_head_repo = tmp.path().join("tag-head-repo");
+        fs::create_dir_all(&tag_head_repo).expect("create tag_head_repo");
+        init_test_git_repo(&tag_head_repo);
+        run_git_sync(&tag_head_repo, &["tag", "v1"]);
+        fs::write(
+            tag_head_repo.join(".git").join("HEAD"),
+            "ref: refs/tags/v1\n",
+        )
+        .expect("write tag HEAD");
+        let canonical_tag_head =
+            normalize_existing_path(&tag_head_repo).expect("canonical tag_head");
+        assert_eq!(try_resolve_git_topology_fast(&canonical_tag_head), None);
+        assert_eq!(
+            mgr.resolve_git_topology(&tag_head_repo)
+                .await
+                .expect("resolve tag_head"),
+            mgr.resolve_git_topology_via_git(&canonical_tag_head)
+                .await
+                .expect("via_git tag_head")
+        );
+
+        // 8. サブモジュール風 .git（.git/modules/<name> 参照）
+        let submod_parent = tmp.path().join("submod-parent");
+        fs::create_dir_all(&submod_parent).expect("create submod_parent");
+        init_test_git_repo(&submod_parent);
+        let mod_git_dir = submod_parent.join(".git").join("modules").join("child");
+        fs::create_dir_all(&mod_git_dir).expect("create modules/child");
+        run_git_sync(&mod_git_dir, &["init", "--bare"]);
+        let submod_dir = submod_parent.join("child");
+        fs::create_dir_all(&submod_dir).expect("create submod_dir");
+        fs::write(
+            submod_dir.join(".git"),
+            format!("gitdir: {}\n", mod_git_dir.to_string_lossy()),
+        )
+        .expect("write submod .git");
+        let canonical_submod = normalize_existing_path(&submod_dir).expect("canonical submod");
+        assert_eq!(try_resolve_git_topology_fast(&canonical_submod), None);
+        assert_eq!(
+            mgr.resolve_git_topology(&submod_dir)
+                .await
+                .expect("resolve submod"),
+            mgr.resolve_git_topology_via_git(&canonical_submod)
+                .await
+                .expect("via_git submod")
+        );
+    }
+
+    #[test]
+    fn fast_pathの環境変数上書きと非絶対パスとconfig解析ガードが正確に機能する() {
+        let tmp = TestTempDir::new("fast-guards");
+        let repo = tmp.path().join("guard-repo");
+        fs::create_dir_all(&repo).expect("create guard_repo");
+        init_test_git_repo(&repo);
+        let canonical_repo = normalize_existing_path(&repo).expect("canonical guard_repo");
+
+        // 1. 非絶対パスは即座に None
+        assert_eq!(
+            try_resolve_git_topology_fast(Path::new("relative/repo/path")),
+            None
+        );
+
+        // 2. 全 10 種の GIT_* 環境変数上書きを純粋ヘルパーで網羅検証
+        for var in GIT_OVERRIDE_ENV_VARS {
+            assert!(
+                has_git_env_override_with(|k| k == *var),
+                "expected override detection for {var}"
+            );
+            assert_eq!(
+                try_resolve_git_topology_fast_with_env_check(&canonical_repo, || {
+                    has_git_env_override_with(|k| k == *var)
+                }),
+                None,
+                "expected fast path None when {var} is set"
+            );
+        }
+        assert!(!has_git_env_override_with(|_| false));
+        assert!(try_resolve_git_topology_fast_with_env_check(&canonical_repo, || false).is_some());
+
+        // 3. config_requires_git_fallback の各種パターン（[include], [includeIf], bare 各種表記）
+        let cfg_cases = [
+            ("[core]\n\tbare = false\n", false),
+            ("[core]\n\tbare = 0\n", false),
+            ("[core]\n\tbare = no\n", false),
+            ("[core]\n\tbare = off\n", false),
+            ("[core]\n\tbare = true\n", true),
+            ("[core]\n\tbare = TRUE\n", true),
+            ("[core]\n\tbare = 1\n", true),
+            ("[core]\n\tbare = yes\n", true),
+            ("[core]\n\tbare = on\n", true),
+            ("[core]\n\tbare\n", true),
+            ("[core]\n\tworktree = ../wt\n", true),
+            ("[include]\n\tpath = ~/.gitconfig-extra\n", true),
+            ("[includeIf \"gitdir:/tmp/\"]\n\tpath = extra\n", true),
+        ];
+        for (idx, (content, expect_fallback)) in cfg_cases.iter().enumerate() {
+            let p = tmp.path().join(format!("config-{idx}"));
+            fs::write(&p, content).expect("write test config");
+            assert_eq!(
+                config_requires_git_fallback(&p),
+                *expect_fallback,
+                "config case #{idx} failed: {content:?}"
+            );
+        }
     }
 }

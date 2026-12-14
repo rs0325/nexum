@@ -1249,3 +1249,249 @@ async fn e2e_5_real_t3_v2_schema_payload_json_native_id_and_subagent_exclusion()
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");
 }
+
+#[tokio::test]
+#[ignore = "実環境 T3 Code statev2.sqlite 読み取り専用 E2E 実証（NEXUM_VERIFY_REAL_T3=1 指定時のみ実行）"]
+async fn verify_real_local_t3_code_handover_readonly() {
+    use std::ffi::OsString;
+    use std::io::Read;
+    use std::time::Instant;
+
+    if std::env::var("NEXUM_VERIFY_REAL_T3").ok().as_deref() != Some("1") {
+        return;
+    }
+
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return;
+    };
+    let db_path = PathBuf::from(home)
+        .join(".t3")
+        .join("userdata")
+        .join("statev2.sqlite");
+    if !db_path.is_file() {
+        return;
+    }
+
+    let read_header_sha256 = |path: &Path| -> String {
+        let mut f = fs::File::open(path).expect("open sqlite readonly for header hash");
+        let mut buf = [0u8; 100];
+        let n = f.read(&mut buf).expect("read sqlite header");
+        let mut hasher = Sha256::new();
+        hasher.update(&buf[..n]);
+        hex::encode(hasher.finalize())
+    };
+
+    let wal_path = companion_path(&db_path, "-wal");
+    let shm_path = companion_path(&db_path, "-shm");
+    let parent_dir = db_path.parent().expect("db parent dir");
+
+    let before_db_size = fs::symlink_metadata(&db_path)
+        .expect("before db metadata")
+        .len();
+    let before_wal_size = fs::symlink_metadata(&wal_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let before_shm_exists = fs::symlink_metadata(&shm_path).is_ok();
+    let before_header_sha256 = read_header_sha256(&db_path);
+    let before_dir_entries: BTreeSet<OsString> = fs::read_dir(parent_dir)
+        .expect("read parent dir before")
+        .filter_map(|e| e.ok().map(|entry| entry.file_name()))
+        .collect();
+
+    // 隔離 TempDir 内に初期ワークスペース 0 件の Nexum デーモンを起動
+    let tmp = TempDir::new().expect("create isolated tempdir");
+    let secrets = Arc::new(InMemorySecretStore::new());
+    let daemon = start_test_daemon(tmp.path().join("daemon-data"), Vec::new(), secrets).await;
+    let client = Client::new();
+
+    // Step 1a: 12 ツール横断探索 (source_kinds: None)
+    let t_all = Instant::now();
+    let discovered_all: ImportDiscoverResult =
+        rpc_ok(&client, daemon.addr, &daemon.token, "import.discover", None).await;
+    let discover_all_ms = t_all.elapsed().as_millis() as u64;
+    let all_tools_t3_candidates = discovered_all
+        .candidates
+        .iter()
+        .filter(|c| c.source_kind == ImportSourceKind::T3Code)
+        .count();
+
+    // Step 1b: T3 Code 単独探索 (source_kinds: ["t3_code"])
+    let t_t3 = Instant::now();
+    let discovered_t3: ImportDiscoverResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "import.discover",
+        Some(json!({ "source_kinds": ["t3_code"] })),
+    )
+    .await;
+    let discover_t3_ms = t_t3.elapsed().as_millis() as u64;
+    let t3_focused_candidates = discovered_t3.candidates.len();
+    let child_leaks = discovered_t3
+        .candidates
+        .iter()
+        .filter(|c| c.source_session_key.contains("thread:delegated-task:"))
+        .count();
+    let native_id_resolved_count = discovered_t3
+        .candidates
+        .iter()
+        .filter(|c| c.native_resume_available)
+        .count();
+
+    assert!(
+        all_tools_t3_candidates > 0,
+        "12-tool discover returned 0 T3 Code candidates"
+    );
+    assert!(
+        t3_focused_candidates > 0,
+        "focused T3 Code discover returned 0 candidates"
+    );
+    assert_eq!(
+        child_leaks, 0,
+        "delegated child threads leaked into T3 Code discovery"
+    );
+    // opt-in 実環境実証における性能目標（T3 Code 単独探索 < 2000ms）
+    assert!(
+        discover_t3_ms < 2000,
+        "focused T3 Code discover exceeded 2000ms: {discover_t3_ms}ms"
+    );
+
+    // Step 2: 先頭最大 5 件に対して import.preview を実行
+    let sample_limit = t3_focused_candidates.min(5);
+    let t_preview = Instant::now();
+    let mut preview_tested = 0usize;
+    let mut preview_with_turns = 0usize;
+    let mut chosen_with_real_ws: Option<usize> = None;
+    let mut chosen_first_with_turns: Option<usize> = None;
+
+    for (idx, cand) in discovered_t3
+        .candidates
+        .iter()
+        .take(sample_limit)
+        .enumerate()
+    {
+        preview_tested += 1;
+        let preview: ImportPreviewResult = rpc_ok(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            "import.preview",
+            Some(json!({
+                "source_kind": "t3_code",
+                "source_path": cand.source_path,
+                "source_session_key": cand.source_session_key,
+            })),
+        )
+        .await;
+        if preview.turn_count > 0 && preview.message_count > 0 && !preview.first_messages.is_empty()
+        {
+            preview_with_turns += 1;
+            if chosen_first_with_turns.is_none() {
+                chosen_first_with_turns = Some(idx);
+            }
+            let has_real_ws = cand
+                .resolved_workspace_root
+                .as_deref()
+                .or(cand.cwd_hint.as_deref())
+                .map(|p| Path::new(p).is_dir())
+                .unwrap_or(false);
+            if has_real_ws && chosen_with_real_ws.is_none() {
+                chosen_with_real_ws = Some(idx);
+            }
+        }
+    }
+    let preview_ms = t_preview.elapsed().as_millis() as u64;
+
+    assert!(
+        preview_with_turns > 0,
+        "none of the {preview_tested} previewed T3 Code candidates had turns"
+    );
+
+    // Step 3: 0 ワークスペース状態から import.execute を実行
+    let chosen_idx = chosen_with_real_ws
+        .or(chosen_first_with_turns)
+        .expect("chosen candidate index");
+    let chosen = &discovered_t3.candidates[chosen_idx];
+    let used_fallback_ws = chosen_with_real_ws.is_none();
+
+    let execute_params = if used_fallback_ws {
+        let fallback_dir = tmp.path().join("fallback-ws");
+        fs::create_dir_all(&fallback_dir).expect("create fallback ws dir");
+        json!({
+            "source_kind": "t3_code",
+            "source_path": chosen.source_path,
+            "source_session_key": chosen.source_session_key,
+            "workspace_root_override": fallback_dir.to_string_lossy(),
+        })
+    } else {
+        json!({
+            "source_kind": "t3_code",
+            "source_path": chosen.source_path,
+            "source_session_key": chosen.source_session_key,
+        })
+    };
+
+    let t_exec = Instant::now();
+    let executed: ImportExecuteResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "import.execute",
+        Some(execute_params),
+    )
+    .await;
+    let execute_ms = t_exec.elapsed().as_millis() as u64;
+
+    assert!(executed.import_record.imported_turn_count > 0);
+    assert!(executed.import_record.imported_message_count > 0);
+    assert!(executed.import_record.imported_event_count > 0);
+    assert!(!executed.workspace.workspace_id.is_empty());
+    assert!(!executed.session.session_id.is_empty());
+    assert!(!executed.session.driver_id.is_empty());
+
+    let events: SessionEventsResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "session.events",
+        Some(json!({ "session_id": executed.session.session_id })),
+    )
+    .await;
+    let persisted_events = events.events.len();
+    assert!(persisted_events > 0, "persisted session events must be > 0");
+
+    // Step 4: 隔離環境を閉じて元 DB 無改変と未知ファイル未生成を確認
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon shutdown");
+    drop(tmp);
+
+    let after_db_size = fs::symlink_metadata(&db_path)
+        .expect("after db metadata")
+        .len();
+    let after_header_sha256 = read_header_sha256(&db_path);
+    let after_dir_entries: BTreeSet<OsString> = fs::read_dir(parent_dir)
+        .expect("read parent dir after")
+        .filter_map(|e| e.ok().map(|entry| entry.file_name()))
+        .collect();
+    let unexpected_new_files = after_dir_entries.difference(&before_dir_entries).count();
+    assert_eq!(
+        unexpected_new_files, 0,
+        "unexpected files created in T3 userdata directory: {unexpected_new_files}"
+    );
+
+    // 稼働中 T3 Code 側の並行チェックポイント書き込みを考慮し、header_unchanged / db_size_unchanged は
+    // 診断メトリクスとして記録する（未知ファイルの未生成は上の assert_eq! で厳密検証する）
+    let db_size_mib = before_db_size / (1024 * 1024);
+    let header_unchanged = before_header_sha256 == after_header_sha256;
+    let db_size_unchanged = before_db_size == after_db_size;
+
+    println!(
+        "[REAL-T3-E2E] db_size_mib={db_size_mib} discover_all_ms={discover_all_ms} discover_t3_ms={discover_t3_ms} all_tools_t3_candidates={all_tools_t3_candidates} t3_focused_candidates={t3_focused_candidates} child_leaks={child_leaks} native_id_resolved_count={native_id_resolved_count} preview_tested={preview_tested} preview_with_turns={preview_with_turns} preview_ms={preview_ms} execute_ms={execute_ms} imported_turns={} imported_messages={} imported_events={} persisted_events={persisted_events} ws_auto_created={} used_fallback_ws={used_fallback_ws} continuation_mode={:?} header_unchanged={header_unchanged} db_size_unchanged={db_size_unchanged} wal_size_before_kib={} shm_exists_before={before_shm_exists}",
+        executed.import_record.imported_turn_count,
+        executed.import_record.imported_message_count,
+        executed.import_record.imported_event_count,
+        executed.workspace_created,
+        executed.continuation_mode,
+        before_wal_size / 1024,
+    );
+}

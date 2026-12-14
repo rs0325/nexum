@@ -686,7 +686,9 @@ async fn predict_workspace_match(
     let Some(raw_hint) = hint.map(str::trim).filter(|s| !s.is_empty()) else {
         return empty;
     };
-    if validate_raw_browse_path(raw_hint).is_err() || !Path::new(raw_hint).is_dir() {
+    if !topo_cache.contains_key(raw_hint)
+        && (validate_raw_browse_path(raw_hint).is_err() || !Path::new(raw_hint).is_dir())
+    {
         return empty;
     }
 
@@ -774,14 +776,52 @@ async fn handle_import_discover(
         .collect();
 
     let mut topo_cache: HashMap<String, Option<GitTopology>> = HashMap::new();
-    let mut candidates = Vec::with_capacity(discovered.len());
-
-    for item in discovered {
-        let hint = first_valid_dir_hint(&[
+    // 各候補の有効ディレクトリヒントを初回走査で 1 回だけ解決し、重複検証を避けつつ並列（最大 8 同時実行）で事前解決する
+    let mut resolved_hints: Vec<Option<String>> = Vec::with_capacity(discovered.len());
+    let mut unique_hints: Vec<String> = Vec::new();
+    let mut seen_hints: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in &discovered {
+        let resolved_hint = first_valid_dir_hint(&[
             item.worktree_path_hint.as_deref(),
             item.file.cwd_hint.as_deref(),
-        ]);
-        let ws_match = predict_workspace_match(state, hint, &workspaces, &mut topo_cache).await;
+        ])
+        .map(str::to_owned);
+        if let Some(ref hint) = resolved_hint
+            && seen_hints.insert(hint.clone())
+        {
+            unique_hints.push(hint.clone());
+        }
+        resolved_hints.push(resolved_hint);
+    }
+    if !unique_hints.is_empty() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut join_set = tokio::task::JoinSet::new();
+        for hint in unique_hints {
+            let state_cl = Arc::clone(state);
+            let sem_cl = Arc::clone(&sem);
+            join_set.spawn(async move {
+                let Ok(_permit) = sem_cl.acquire_owned().await else {
+                    return (hint, None);
+                };
+                let resolved = state_cl
+                    .worktrees
+                    .resolve_git_topology(Path::new(&hint))
+                    .await
+                    .ok();
+                (hint, resolved)
+            });
+        }
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((hint, resolved)) = joined {
+                topo_cache.insert(hint, resolved);
+            }
+        }
+    }
+    let mut candidates = Vec::with_capacity(discovered.len());
+
+    for (item, hint) in discovered.into_iter().zip(resolved_hints) {
+        let ws_match =
+            predict_workspace_match(state, hint.as_deref(), &workspaces, &mut topo_cache).await;
         let existing_session_id = imported_map.get(&item.file.source_session_key).cloned();
         let already_imported = existing_session_id.is_some();
 
