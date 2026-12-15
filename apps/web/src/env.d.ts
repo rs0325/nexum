@@ -79,6 +79,78 @@ declare global {
     onMaximizeChanged(cb: (maximized: boolean) => void): () => void;
   }
 
+  /** 外部エディタ起動の厳格ホワイトリスト種別（Rust `EditorKind` の snake_case / 小文字識別子と一致）。 */
+  type EditorKind = "vscode" | "intellij" | "cursor" | "zed";
+
+  /** ホスト OS 上で検出された外部エディタ情報。 */
+  interface DetectedEditorInfo {
+    kind: EditorKind;
+    displayName: string;
+    available: boolean;
+    shortcutHint?: string;
+  }
+
+  /** デスクトップネイティブ D&D で受け取った単一ドロップ項目メタデータ。 */
+  interface DesktopDroppedEntry {
+    path: string;
+    name: string;
+    isDirectory: boolean;
+    byteLength?: number;
+  }
+
+  /** デスクトップネイティブ D&D イベントフェーズ。 */
+  type DesktopFileDropPhase = "enter" | "over" | "drop" | "leave";
+
+  /** デスクトップシェルから WebView へ配信される座標付きファイルドロップ通知。 */
+  interface DesktopFileDropPayload {
+    phase: DesktopFileDropPhase;
+    /** 論理 CSS ピクセル X 座標（`leave` 時は省略）。 */
+    x?: number;
+    /** 論理 CSS ピクセル Y 座標（`leave` 時は省略）。 */
+    y?: number;
+    /** ドロップ対象項目一覧（`enter` / `drop` 時に付与）。 */
+    items?: DesktopDroppedEntry[];
+  }
+
+  /** ドロップ許可証付きで読み取ったワークスペース外ファイル内容。 */
+  interface DesktopDroppedFileContent {
+    fileName: string;
+    mimeType: string;
+    byteLength: number;
+    dataBase64: string;
+  }
+
+  /** デスクトップシェルが注入する外部エディタ・エクスプローラー・外部 URL 起動ブリッジ。 */
+  interface NexumDesktopShellBridge {
+    platform: "windows" | "macos" | "linux";
+    detectEditors(): Promise<DetectedEditorInfo[]>;
+    openFileWith(opts: {
+      workspaceId: string;
+      sessionId?: string;
+      path: string;
+      editor: EditorKind;
+      line?: number;
+      column?: number;
+    }): Promise<void>;
+    revealInExplorer(opts: {
+      workspaceId: string;
+      sessionId?: string;
+      path: string;
+    }): Promise<void>;
+    openExternalUrl(url: string): Promise<void>;
+    openLocalHtmlInBrowser(opts: {
+      workspaceId: string;
+      sessionId?: string;
+      path: string;
+    }): Promise<void>;
+    readDroppedFile(path: string): Promise<DesktopDroppedFileContent>;
+  }
+
+  /** デスクトップシェルが注入するネイティブ D&D 購読ブリッジ。 */
+  interface NexumFileDropBridge {
+    onDropEvent(cb: (payload: DesktopFileDropPayload) => void): () => void;
+  }
+
   /** Tauri v2 WebView ランタイムが注入する IPC ブリッジ。`this` を参照し得るためメソッドとして呼ぶ。 */
   interface TauriInternals {
     invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
@@ -103,5 +175,11 @@ declare global {
     __NEXUM_CLOSE__?: NexumCloseBridge;
     /** デスクトップシェルだけが注入するカスタム統合タイトルバー制御ブリッジ（ブラウザ・PWA では未定義）。 */
     __NEXUM_WINDOW__?: NexumWindowBridge;
+    /** デスクトップシェルだけが注入する外部エディタ・URL・エクスプローラー連携ブリッジ（ブラウザ・PWA では未定義）。 */
+    __NEXUM_DESKTOP_SHELL__?: NexumDesktopShellBridge;
+    /** デスクトップシェルだけが注入するネイティブファイル D&D ブリッジ（ブラウザ・PWA では未定義）。 */
+    __NEXUM_FILE_DROP__?: NexumFileDropBridge;
+    /** デスクトップシェル内部から WebView へファイル D&D イベントをプッシュするディスパッチャ。 */
+    __NEXUM_TRIGGER_FILE_DROP__?: (payload: DesktopFileDropPayload) => void;
   }
 }

@@ -1733,6 +1733,12 @@ pub fn render_typescript_definitions() -> String {
         FsBrowseLocalResult::decl(&config),
         FsPreviewImageParams::decl(&config),
         FsPreviewImageResult::decl(&config),
+        FsFileContentKind::decl(&config),
+        FsReadFileParams::decl(&config),
+        FsReadFileResult::decl(&config),
+        FsListDirParams::decl(&config),
+        FsListDirEntry::decl(&config),
+        FsListDirResult::decl(&config),
         ProjectRecord::decl(&config),
         ProjectListResult::decl(&config),
         ProjectCreateParams::decl(&config),
@@ -3669,6 +3675,131 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             "GlossaryImportScopeResult",
             "FsPreviewImageParams",
             "FsPreviewImageResult",
+        ] {
+            assert!(
+                ts.contains(&format!("export type {type_name} =")),
+                "missing TS export for {type_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_5_rc2ファイル読取とディレクトリ一覧共有契約がラウンドトリップしts定義に不整型を含まない()
+    {
+        assert_eq!(rpc_methods::FS_READ_FILE, "fs.read_file");
+        assert_eq!(rpc_methods::FS_LIST_DIR, "fs.list_dir");
+
+        for (kind, expected) in [
+            (FsFileContentKind::Utf8Text, "\"utf8_text\""),
+            (FsFileContentKind::Base64Binary, "\"base64_binary\""),
+            (FsFileContentKind::MetadataOnly, "\"metadata_only\""),
+        ] {
+            let json = serde_json::to_string(&kind).expect("serialize FsFileContentKind");
+            assert_eq!(json, expected);
+            let decoded: FsFileContentKind =
+                serde_json::from_str(&json).expect("deserialize FsFileContentKind");
+            assert_eq!(decoded, kind);
+        }
+
+        let minimal_read: FsReadFileParams =
+            serde_json::from_str(r#"{"workspace_id":"ws_1","path":"README.md"}"#)
+                .expect("deserialize minimal FsReadFileParams");
+        assert_eq!(minimal_read.workspace_id, "ws_1");
+        assert_eq!(minimal_read.session_id, None);
+        assert_eq!(minimal_read.path, "README.md");
+        assert_eq!(minimal_read.max_bytes, None);
+        assert!(!minimal_read.include_binary_base64);
+
+        let read_params = FsReadFileParams {
+            workspace_id: "ws_1".to_owned(),
+            session_id: Some("ses_1".to_owned()),
+            path: "src/main.rs".to_owned(),
+            max_bytes: Some(2 * 1024 * 1024),
+            include_binary_base64: true,
+        };
+        let decoded_read_params: FsReadFileParams = serde_json::from_str(
+            &serde_json::to_string(&read_params).expect("serialize FsReadFileParams"),
+        )
+        .expect("deserialize FsReadFileParams");
+        assert_eq!(decoded_read_params, read_params);
+
+        let read_result = FsReadFileResult {
+            resolved_path: "/repo/src/main.rs".to_owned(),
+            relative_path: "src/main.rs".to_owned(),
+            root_path: "/repo".to_owned(),
+            file_name: "main.rs".to_owned(),
+            mime_type: Some("text/x-rust".to_owned()),
+            byte_length: 42,
+            is_binary: false,
+            truncated: false,
+            content_kind: FsFileContentKind::Utf8Text,
+            content: Some("fn main() {}\n".to_owned()),
+            data_base64: None,
+        };
+        let decoded_read_result: FsReadFileResult = serde_json::from_str(
+            &serde_json::to_string(&read_result).expect("serialize FsReadFileResult"),
+        )
+        .expect("deserialize FsReadFileResult");
+        assert_eq!(decoded_read_result, read_result);
+
+        let minimal_list: FsListDirParams = serde_json::from_str(r#"{"workspace_id":"ws_1"}"#)
+            .expect("deserialize minimal FsListDirParams");
+        assert_eq!(minimal_list.workspace_id, "ws_1");
+        assert_eq!(minimal_list.session_id, None);
+        assert_eq!(minimal_list.path, None);
+        assert!(!minimal_list.include_hidden);
+        assert_eq!(minimal_list.limit, None);
+
+        let list_params = FsListDirParams {
+            workspace_id: "ws_1".to_owned(),
+            session_id: Some("ses_1".to_owned()),
+            path: Some("src".to_owned()),
+            include_hidden: true,
+            limit: Some(500),
+        };
+        let decoded_list_params: FsListDirParams = serde_json::from_str(
+            &serde_json::to_string(&list_params).expect("serialize FsListDirParams"),
+        )
+        .expect("deserialize FsListDirParams");
+        assert_eq!(decoded_list_params, list_params);
+
+        let list_result = FsListDirResult {
+            root_path: "/repo".to_owned(),
+            current_path: "/repo/src".to_owned(),
+            relative_path: "src".to_owned(),
+            parent_path: Some("/repo".to_owned()),
+            entries: vec![FsListDirEntry {
+                name: "main.rs".to_owned(),
+                path: "/repo/src/main.rs".to_owned(),
+                relative_path: "src/main.rs".to_owned(),
+                kind: FsBrowseEntryKind::File,
+                byte_length: 42,
+                is_hidden: false,
+            }],
+            truncated: false,
+        };
+        let decoded_list_result: FsListDirResult = serde_json::from_str(
+            &serde_json::to_string(&list_result).expect("serialize FsListDirResult"),
+        )
+        .expect("deserialize FsListDirResult");
+        assert_eq!(decoded_list_result, list_result);
+
+        let ts = render_typescript_definitions();
+        assert!(
+            !ts.contains("bigint"),
+            "TS definitions must not contain bigint"
+        );
+        assert!(
+            !ts.contains("Record<symbol, never>"),
+            "TS definitions must not contain Record<symbol, never>"
+        );
+        for type_name in [
+            "FsFileContentKind",
+            "FsReadFileParams",
+            "FsReadFileResult",
+            "FsListDirParams",
+            "FsListDirEntry",
+            "FsListDirResult",
         ] {
             assert!(
                 ts.contains(&format!("export type {type_name} =")),
