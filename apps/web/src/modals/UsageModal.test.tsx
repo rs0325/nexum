@@ -1,10 +1,14 @@
 import type { SessionSummary, UsageMetricsBucket, UsageSummaryResult, WorkspaceRecord } from "@nexum/rpc-types";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DaemonRpcError } from "../daemon-client/http";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
 import "../i18n";
-import { cacheHitRate, contextLevel, safeRatio, totalTokens } from "../right-pane/UsageQuotaTab";
-import UsageModalDefault, { UsageModal, type UsageModalProps } from "./UsageModal";
+import { cacheHitRate, safeRatio, totalTokens } from "../right-pane/UsageQuotaTab";
+import { niceTicks, remainingLevel } from "./UsageCharts";
+import UsageModalDefault, { formatCompact, formatMicroUsd, formatRemaining, UsageModal, type UsageModalProps } from "./UsageModal";
+
+const NOW = 1_800_000_000_000;
 
 const workspace: WorkspaceRecord = {
   workspace_id: "ws1",
@@ -32,17 +36,8 @@ function bucket(overrides: Partial<UsageMetricsBucket> = {}): UsageMetricsBucket
 
 function usage(overrides: Partial<UsageSummaryResult> = {}): UsageSummaryResult {
   return {
-    captured_at_ms: 0,
-    global: {
-      today: bucket({ input_tokens: 100 }),
-      this_month: bucket({ input_tokens: 1_000 }),
-      all_time: bucket({ input_tokens: 4_000, estimated_cost_usd: 3 }),
-    },
-    workspace: {
-      today: bucket({ input_tokens: 50, output_tokens: 50 }),
-      this_month: bucket({ input_tokens: 200 }),
-      all_time: bucket({ input_tokens: 400 }),
-    },
+    captured_at_ms: NOW,
+    global: { today: bucket(), this_month: bucket(), all_time: bucket() },
     active_session: {
       session_id: "s1",
       workspace_id: "ws1",
@@ -50,31 +45,10 @@ function usage(overrides: Partial<UsageSummaryResult> = {}): UsageSummaryResult 
       driver_id: "claude-code",
       auth_layer: "plan_cli",
       model_label: "claude-opus-4-6",
-      metrics: bucket({ input_tokens: 200, cached_input_tokens: 600, cache_creation_input_tokens: 200, output_tokens: 1_000 }),
+      metrics: bucket(),
       compaction_count: 0,
     },
-    top_sessions: [
-      {
-        session_id: "s1",
-        workspace_id: "ws1",
-        title: "アクティブ",
-        driver_id: "claude-code",
-        auth_layer: "plan_cli",
-        model_label: "claude-opus-4-6",
-        metrics: bucket({ input_tokens: 800, output_tokens: 200 }),
-        compaction_count: 0,
-      },
-      {
-        session_id: "s2",
-        workspace_id: "ws2",
-        title: "別セッション",
-        driver_id: "codex",
-        auth_layer: "api_key_or_iam",
-        model_label: "gpt-5",
-        metrics: bucket({ input_tokens: 250, estimated_cost_usd: 0.5 }),
-        compaction_count: 0,
-      },
-    ],
+    top_sessions: [],
     quota_notes: [],
     selected_period: "30d",
     window_totals: {
@@ -102,6 +76,137 @@ function usage(overrides: Partial<UsageSummaryResult> = {}): UsageSummaryResult 
   };
 }
 
+function provider(id: string, name: string, sessions: number, cost: number, tokens: number, costShare: number, tokenShare: number) {
+  return {
+    provider_id: id,
+    display_name: name,
+    session_count: sessions,
+    processed_tokens: tokens,
+    cost_microdollars: cost,
+    pricing_known: true,
+    cost_share_ratio: costShare,
+    token_share_ratio: tokenShare,
+  };
+}
+
+function model(id: string, providerId: string, cost: number, tokens: number, costShare: number, tokenShare: number, priced = true) {
+  return {
+    provider_id: providerId,
+    provider_display_name: providerId,
+    model_id: id,
+    model_display_name: id,
+    session_count: 1,
+    processed_tokens: tokens,
+    cost_microdollars: cost,
+    pricing_known: priced,
+    cost_share_ratio: costShare,
+    token_share_ratio: tokenShare,
+  };
+}
+
+function day(key: string, cost: number, tokens: number, cells: [string, number][]) {
+  return {
+    date_key: key,
+    bucket_start_ms: 0,
+    total_cost_microdollars: cost,
+    total_processed_tokens: tokens,
+    providers: cells.map(([id, value]) => ({ provider_id: id, cost_microdollars: value, processed_tokens: value * 2 })),
+  };
+}
+
+function dashboard(): UsageSummaryResult {
+  return usage({
+    window_totals: {
+      session_count: 808,
+      turn_count: 9_000,
+      processed_tokens: 13_100_000_000,
+      cached_input_tokens: 12_800_000_000,
+      uncached_input_tokens: 251_000_000,
+      cache_creation_input_tokens: 10_000_000,
+      output_tokens: 39_500_000,
+      unpriced_tokens: 0,
+      total_cost_microdollars: 2_608_340_000,
+      input_cost_microdollars: 449_060_000,
+      cache_read_cost_microdollars: 1_684_570_000,
+      cache_write_cost_microdollars: 21_140_000,
+      output_cost_microdollars: 453_570_000,
+      cache_savings_microdollars: 31_725_330_000,
+    },
+    cache_savings_microdollars: 31_725_330_000,
+    by_provider: [
+      provider("claude-code", "Claude Code", 5, 52_500_000, 141_000_000, 0.02, 0.011),
+      provider("codex", "Codex", 796, 2_547_270_000, 12_900_000_000, 0.977, 0.95),
+      provider("antigravity", "Antigravity", 7, 8_570_000, 500_000_000, 0.003, 0.039),
+    ],
+    by_model: [
+      model("codex-auto-review", "codex", 0, 13_300_000_000, 0, 0.6, false),
+      model("claude-opus-5-5", "claude-code", 24_100_000, 60_200_000, 0.009, 0.05),
+      model("gpt-6.1-sol", "codex", 2_506_290_000, 12_100_000_000, 0.961, 0.35),
+    ],
+    daily_series: [
+      day("2026-12-13", 769_930_000, 2_010_000_000, [
+        ["codex", 670_000],
+        ["claude-code", 297_780_000],
+        ["antigravity", 471_480_000],
+      ]),
+      day("2026-12-14", 330_790_000, 858_000_000, [
+        ["codex", 910_000],
+        ["claude-code", 145_860_000],
+        ["antigravity", 184_020_000],
+      ]),
+      day("2026-12-15", 226_030_000, 768_000_000, [
+        ["codex", 720_000],
+        ["antigravity", 225_310_000],
+      ]),
+    ],
+    quota_windows: [
+      {
+        provider_id: "codex",
+        provider_display_name: "Codex",
+        window_id: "session",
+        window_label: "Session",
+        measure_kind: "exact_limit",
+        remaining_percent: 94,
+        used_value: 6,
+        limit_value: 100,
+        value_unit: "percent",
+        resets_at_ms: NOW + 71 * 60_000,
+      },
+      {
+        provider_id: "codex",
+        provider_display_name: "Codex",
+        window_id: "weekly",
+        window_label: "Weekly",
+        measure_kind: "exact_limit",
+        remaining_percent: 12,
+        used_value: 88,
+        limit_value: 100,
+        value_unit: "percent",
+      },
+      {
+        provider_id: "claude",
+        provider_display_name: "Claude",
+        window_id: "5h",
+        window_label: "Session (5h)",
+        measure_kind: "observed_window_only",
+        used_value: 150_000,
+        value_unit: "tokens",
+        resets_at_ms: NOW + (3 * 24 + 21) * 3_600_000,
+      },
+      {
+        provider_id: "nexum-harness",
+        provider_display_name: "Nexum Harness",
+        window_id: "harness_cost",
+        window_label: "Harness Budget",
+        measure_kind: "exact_limit",
+        used_value: 970_000,
+        limit_value: 1_000_000,
+        value_unit: "microdollars",
+      },
+    ],
+  });
+}
+
 const sessions = [
   {
     session_id: "s1",
@@ -119,7 +224,7 @@ const sessions = [
   },
 ] as SessionSummary[];
 
-function renderModal(overrides: Partial<UsageModalProps> = {}, result: UsageSummaryResult = usage()) {
+function renderModal(overrides: Partial<UsageModalProps> = {}, result: UsageSummaryResult = dashboard()) {
   const rpc = vi.fn(async () => result);
   const onClose = vi.fn();
   const view = render(
@@ -135,105 +240,270 @@ function renderModal(overrides: Partial<UsageModalProps> = {}, result: UsageSumm
   return { ...view, rpc, onClose };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+const root = () => document.querySelector('[data-usage-modal-root="true"]') as HTMLElement;
+const cellTexts = (row: HTMLTableRowElement) => Array.from(row.cells).map((cell, index) => (index === 1 ? cell.querySelector(".nx-usage-model")!.lastChild!.textContent : cell.textContent));
+const pressed = (name: string) => screen.getByRole("button", { name }).getAttribute("aria-pressed");
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
 });
 
 describe("UsageModal", () => {
-  it("遅延チャンク署名・default export を持ち、Escape で閉じる", async () => {
+  it("遅延チャンク署名・default export を持ち、ヘッダ左はタイトルのみで環境・プロバイダーのフィルタを置かない", async () => {
     expect(UsageModalDefault).toBe(UsageModal);
-    const { container, onClose, rpc } = renderModal();
-    expect(screen.getByRole("dialog", { name: "使用量・上限" })).toBeTruthy();
-    expect(container.ownerDocument.querySelector('[data-usage-modal-root="true"]')).not.toBeNull();
-    await waitFor(() => expect(rpc).toHaveBeenCalledWith("usage.summary", expect.objectContaining({ session_id: "s1" })));
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it("トークン構成比を SVG 積層バーで描き、キャッシュ有効率をリングで示す", async () => {
-    renderModal();
-    const bar = await screen.findByRole("img", { name: "トークン構成比" });
-    const widths = Object.fromEntries(
-      Array.from(bar.querySelectorAll("rect[data-segment]")).map((rect) => [rect.getAttribute("data-segment"), Number(rect.getAttribute("width"))]),
+    const { rpc, onClose } = renderModal();
+    const dialog = screen.getByRole("dialog", { name: "使用量" });
+    expect(root()).not.toBeNull();
+    expect(within(dialog).getByRole("heading", { level: 2 }).textContent).toBe("使用量");
+    expect(within(dialog).queryByRole("combobox")).toBeNull();
+    expect(dialog.textContent).not.toMatch(/すべての環境|すべてのプロバイダー/);
+    expect(["過去 24 時間", "7 日間", "30 日間", "90 日間", "コスト", "トークン", "上限"].map(pressed)).toEqual([
+      "false",
+      "false",
+      "true",
+      "false",
+      "true",
+      "false",
+      "false",
+    ]);
+    await waitFor(() =>
+      expect(rpc).toHaveBeenCalledWith("usage.summary", {
+        period: "30d",
+        tz_offset_minutes: new Date().getTimezoneOffset(),
+        workspace_id: "ws1",
+        session_id: "s1",
+      }),
     );
-    expect(widths).toEqual({ new_input: 10, cached_read: 30, cache_write: 10, output: 50 });
-    expect(Number(bar.querySelector('[data-segment="output"]')!.getAttribute("x"))).toBe(50);
-    const ring = screen.getByRole("progressbar", { name: "キャッシュ有効率" });
-    expect(ring.getAttribute("aria-valuenow")).toBe("60");
-    expect(within(ring).getByText("60%")).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "閉じる" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(dialog);
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it("期間比較の縦棒は最大値比の高さで描き、全期間 0 でも NaN を出さない", async () => {
-    const { container, unmount } = renderModal({ activeSessionId: null });
-    const chart = await screen.findByRole("img", { name: "期間比較" });
-    const heights = Array.from(chart.querySelectorAll(".nx-usage-column")).map((rect) => Number(rect.getAttribute("height")));
-    expect(heights).toEqual([24, 48, 96]);
-    expect(within(chart).getByText("今日")).toBeTruthy();
-    expect(container.ownerDocument.querySelector('[data-scope="workspace"]')).not.toBeNull();
-    unmount();
+  it("期間切替・更新ボタンで再取得し、古い応答は反映しない", async () => {
+    const first = deferred<UsageSummaryResult>();
+    const second = deferred<UsageSummaryResult>();
+    const rpc = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    render(<UsageModal workspace={null} rpc={rpc as unknown as RpcCaller} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "7 日間" }));
+    expect(rpc).toHaveBeenLastCalledWith("usage.summary", { period: "7d", tz_offset_minutes: new Date().getTimezoneOffset() });
+    expect(pressed("7 日間")).toBe("true");
 
-    const zero = { today: bucket(), this_month: bucket(), all_time: bucket() };
-    renderModal({ activeSessionId: null }, usage({ global: zero, workspace: zero, top_sessions: [] }));
-    const empty = await screen.findByRole("img", { name: "期間比較" });
-    expect(Array.from(empty.querySelectorAll(".nx-usage-column")).map((rect) => rect.getAttribute("height"))).toEqual(["0", "0", "0"]);
+    await act(async () => second.resolve(dashboard()));
+    await act(async () => first.resolve(usage()));
+    expect(screen.getByText("$2,608.34")).toBeTruthy();
+
+    rpc.mockResolvedValue(dashboard());
+    fireEvent.click(screen.getByRole("button", { name: "再読み込み" }));
+    await waitFor(() => expect(rpc).toHaveBeenCalledTimes(3));
+  });
+
+  it("コストモード: ヒーロー額・プロバイダー別行・日別折れ線・合計 KPI・種類別帯バー・モデル内訳を描く", async () => {
+    renderModal();
+    expect(await screen.findByText("$2,608.34")).toBeTruthy();
+    expect(root().querySelector(".nx-usage-hero-sub")!.textContent).toMatch(/^808 セッション · API の推定額/);
+    expect(screen.getByTitle(/従量 API 参考単価に基づく推定額/).textContent).toContain("API の推定額");
+
+    const providers = Array.from(root().querySelectorAll("[data-usage-provider]"));
+    expect(providers.map((item) => item.getAttribute("data-usage-provider"))).toEqual(["codex", "claude-code", "antigravity"]);
+    expect(within(providers[0] as HTMLElement).getByText("$2,547.27")).toBeTruthy();
+    expect(within(providers[0] as HTMLElement).getByText("コストの 97.7% · 12.9B トークン")).toBeTruthy();
+    expect(providers[0].querySelector('[data-model-brand="openai"]')).not.toBeNull();
+
+    const chart = screen.getByRole("img", { name: "1 日ごとのコスト" });
+    expect(chart.querySelectorAll(".nx-usage-stroke")).toHaveLength(3);
+    expect(Array.from(chart.querySelectorAll(".nx-usage-axis")).map((item) => item.textContent)).toEqual([
+      "0",
+      "$200.00",
+      "$400.00",
+      "$600.00",
+      "12月13日",
+      "12月14日",
+      "12月15日",
+    ]);
+    fireEvent.mouseEnter(chart.querySelector('[data-date="2026-12-14"]')!);
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip.textContent).toContain("12月14日");
+    expect(tooltip.textContent).toContain("$145.86");
+    fireEvent.mouseLeave(chart);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    const kpis = Array.from(root().querySelectorAll(".nx-usage-kpis > div")).map((item) => item.textContent);
+    expect(kpis).toEqual([
+      "処理トークン13.1B",
+      "キャッシュされた入力12.8B",
+      "キャッシュされていない入力251M",
+      "出力39.5M",
+      "キャッシュによる節約$31,725.33",
+    ]);
+
+    const bar = screen.getByRole("img", { name: "種類別のコスト" });
+    const grow = (key: string) => Number((bar.querySelector(`[data-segment="${key}"]`) as HTMLElement).style.flexGrow);
+    expect(grow("cached_read")).toBeCloseTo(1_684.57 / 2_608.34, 5);
+    expect(screen.getByText("$1,684.57")).toBeTruthy();
+
+    const rows = Array.from(root().querySelectorAll("[data-usage-model]")) as HTMLTableRowElement[];
+    expect(rows.map((row) => row.getAttribute("data-usage-model"))).toEqual(["gpt-6.1-sol", "claude-opus-5-5", "codex-auto-review"]);
+    expect(cellTexts(rows[0])).toEqual(["1", "gpt-6.1-sol", "$2,506.29", "96.1%", "12.1B"]);
+    expect(within(rows[2]).getByText("価格不明")).toBeTruthy();
+    const barWidth = (row: HTMLTableRowElement) => (row.querySelector(".nx-usage-model-bar") as HTMLElement).style.width;
+    expect(barWidth(rows[0])).toBe("100%");
+    expect(parseFloat(barWidth(rows[1]))).toBeCloseTo((0.009 / 0.961) * 100, 5);
     expect(document.body.innerHTML).not.toContain("NaN");
-    expect(screen.getByText("使用量データはまだありません。")).toBeTruthy();
   });
 
-  it("コンテキスト使用率をモデル上限から算出し、75%/90% で段階を変え、未取得・上限不明時は % を出さない", async () => {
-    const first = renderModal({ contextUsedTokens: 84_200 });
-    const gauge = await screen.findByRole("progressbar", { name: "コンテキスト使用率" });
-    expect(gauge.getAttribute("data-level")).toBe("ok");
-    expect(within(gauge).getByText("42%")).toBeTruthy();
-    expect(within(gauge).getByText("84.2k / 200k")).toBeTruthy();
+  it("内訳を「日」に切り替えると日付降順・プロバイダー別列・太字合計の表になる", async () => {
+    renderModal();
+    await screen.findByText("$2,608.34");
+    fireEvent.click(screen.getByRole("button", { name: "日" }));
+    expect(pressed("日")).toBe("true");
+    const table = root().querySelector(".nx-usage-breakdown table") as HTMLTableElement;
+    expect(Array.from(table.tHead!.rows[0].cells).map((cell) => cell.textContent)).toEqual([
+      "日",
+      "Codex",
+      "Claude Code",
+      "Antigravity",
+      "合計",
+      "トークン",
+    ]);
+    const rows = Array.from(table.tBodies[0].rows);
+    expect(rows.map((row) => row.getAttribute("data-usage-day"))).toEqual(["2026-12-15", "2026-12-14", "2026-12-13"]);
+    expect(Array.from(rows[0].cells).map((cell) => cell.textContent)).toEqual(["12月15日", "$0.72", "—", "$225.31", "$226.03", "768M"]);
+    expect(rows[0].cells[4].className).toContain("nx-usage-strong");
+  });
+
+  it("トークンモード: 総処理トークン・日別処理トークン・種類別トークン・トークン降順の内訳へ切り替える", async () => {
+    renderModal();
+    await screen.findByText("$2,608.34");
+    fireEvent.click(screen.getByRole("button", { name: "トークン" }));
+    expect(root().querySelector(".nx-usage-hero-value")!.textContent).toBe("13.1B");
+    expect(screen.getByRole("img", { name: "1 日ごとの処理トークン" })).toBeTruthy();
+    expect(screen.getByRole("img", { name: "種類別のトークン" })).toBeTruthy();
+    expect(screen.queryByText("API の推定額")).toBeNull();
+
+    const providers = Array.from(root().querySelectorAll("[data-usage-provider]")) as HTMLElement[];
+    expect(providers.map((item) => item.getAttribute("data-usage-provider"))).toEqual(["codex", "antigravity", "claude-code"]);
+    expect(within(providers[0]).getByText("トークンの 95.0% · $2,547.27")).toBeTruthy();
+
+    const rows = Array.from(root().querySelectorAll("[data-usage-model]")) as HTMLTableRowElement[];
+    expect(rows.map((row) => row.getAttribute("data-usage-model"))).toEqual(["codex-auto-review", "gpt-6.1-sol", "claude-opus-5-5"]);
+    expect(cellTexts(rows[0])).toEqual(["1", "codex-auto-review", "価格不明", "60.0%", "13.3B"]);
+  });
+
+  it("上限モード: プロバイダー別にドーナツ円グラフで残り % とリセット残時間を示し、定額 CLI 枠は % を捏造しない", async () => {
+    renderModal();
+    await screen.findByText("$2,608.34");
+    fireEvent.click(screen.getByRole("button", { name: "上限" }));
+    expect(screen.queryByRole("button", { name: "7 日間" })).toBeNull();
+    expect(Array.from(root().querySelectorAll("[data-usage-provider]")).map((item) => item.getAttribute("data-usage-provider"))).toEqual([
+      "codex",
+      "claude",
+      "nexum-harness",
+    ]);
+
+    const session = screen.getByRole("meter", { name: "Session" });
+    expect(session.getAttribute("aria-valuenow")).toBe("94");
+    expect(session.getAttribute("data-level")).toBe("ok");
+    expect(within(session).getByText("94%")).toBeTruthy();
+    expect(within(session).getByText("残り")).toBeTruthy();
+    const sessionCard = root().querySelector('[data-usage-window="session"]') as HTMLElement;
+    expect(within(sessionCard).getByText("↻ リセットまで 1時間11分")).toBeTruthy();
+    expect(screen.getByRole("meter", { name: "Weekly" }).getAttribute("data-level")).toBe("low");
+
+    const harness = screen.getByRole("meter", { name: "Harness Budget" });
+    expect(harness.getAttribute("data-level")).toBe("critical");
+    expect(within(harness).getByText("3%")).toBeTruthy();
+    expect(within(root().querySelector('[data-usage-window="harness_cost"]') as HTMLElement).getByText("$0.97 / $1.00")).toBeTruthy();
+
+    const observedCard = root().querySelector('[data-usage-window="5h"]') as HTMLElement;
+    const observed = within(observedCard).getByRole("img", { name: "Session (5h)" });
+    expect(observed.getAttribute("data-level")).toBe("observed");
+    expect(observed.hasAttribute("aria-valuenow")).toBe(false);
+    expect(observed.querySelector(".nx-usage-donut-value")).toBeNull();
+    expect(within(observed).getByText("150K")).toBeTruthy();
+    expect(observedCard.textContent).not.toContain("%");
+    expect(within(observedCard).getByText("CLI 定額枠（残枠非公開）· 実測集計")).toBeTruthy();
+    expect(within(observedCard).getByText("↻ リセットまで 3日21時間")).toBeTruthy();
+  });
+
+  it("daemon が context_window 枠を返さないとき、アクティブセッションのコンテキスト占有量から枠を補う", async () => {
+    const first = renderModal({ contextUsedTokens: 84_200 }, usage());
+    fireEvent.click(screen.getByRole("button", { name: "上限" }));
+    const gauge = await screen.findByRole("meter", { name: "コンテキスト使用率" });
+    expect(within(gauge).getByText("58%")).toBeTruthy();
+    expect(screen.getByText("84.2K / 200K")).toBeTruthy();
     first.unmount();
 
-    const over = renderModal({ contextUsedTokens: 190_000 });
-    expect((await screen.findByRole("progressbar", { name: "コンテキスト使用率" })).getAttribute("data-level")).toBe("over");
-    over.unmount();
-
-    const missing = renderModal();
-    expect(await screen.findByText("コンテキスト使用量はまだ取得できません。")).toBeTruthy();
-    missing.unmount();
-
-    const unknownModel = usage();
-    unknownModel.active_session = { ...unknownModel.active_session!, model_label: "my-local-model" };
-    renderModal({ sessions: [], contextUsedTokens: 84_200 }, unknownModel);
-    expect(await screen.findByText("コンテキスト使用率 84.2k tok")).toBeTruthy();
-    expect(screen.queryByRole("progressbar", { name: "コンテキスト使用率" })).toBeNull();
+    renderModal({}, usage());
+    fireEvent.click(screen.getByRole("button", { name: "上限" }));
+    expect(await screen.findByText("表示できる上限枠データはまだありません。")).toBeTruthy();
   });
 
-  it("セッション別ランキングを最大値比の横棒・モデル＋Effort 付きで表示し、クリックでセッションを開いて閉じる", async () => {
-    const onOpenSession = vi.fn();
-    const { container, onClose } = renderModal({ onOpenSession });
-    await screen.findByText("別セッション");
-    const row = (id: string) => container.ownerDocument.querySelector(`[data-usage-session="${id}"]`) as HTMLElement;
-    const width = (id: string) => Number(row(id).querySelector(".nx-usage-hbar-value")!.getAttribute("width"));
-    expect(width("s1")).toBe(100);
-    expect(width("s2")).toBe(25);
-    expect(within(row("s1")).getByText("Claude Opus 4.6 · High")).toBeTruthy();
-    expect(within(row("s2")).getByText("GPT-5")).toBeTruthy();
-    expect(row("s2").querySelector('[data-model-brand="openai"]')).not.toBeNull();
+  it("データが 0・空配列でもクラッシュや NaN を出さず、空の内訳案内を表示する", async () => {
+    const first = renderModal({}, usage({ daily_series: [] }));
+    await waitFor(() => expect(root().querySelector(".nx-usage-hero-value")?.textContent).toBe("$0.00"));
+    expect(screen.getByText("この期間の使用量データはありません。")).toBeTruthy();
+    expect(document.body.innerHTML).not.toContain("NaN");
+    first.unmount();
 
-    fireEvent.click(within(row("s2")).getByRole("button", { name: /別セッション/ }));
-    expect(onOpenSession).toHaveBeenCalledWith("s2", "ws2");
-    expect(onClose).toHaveBeenCalledTimes(1);
+    renderModal({}, usage({ daily_series: [day("2026-12-14", 0, 0, []), day("2026-12-15", 0, 0, [])] }));
+    await waitFor(() => expect(root().querySelector(".nx-usage-hero-value")?.textContent).toBe("$0.00"));
+    const chart = screen.getByRole("img", { name: "1 日ごとのコスト" });
+    expect(chart.querySelectorAll(".nx-usage-stroke")).toHaveLength(1);
+    expect(screen.getByText("この期間の使用量データはありません。")).toBeTruthy();
+    expect(document.body.innerHTML).not.toContain("NaN");
   });
 
-  it("onOpenSession 未指定時はランキング行をボタンにしない", async () => {
-    const { container } = renderModal();
-    await screen.findByText("別セッション");
-    const row = container.ownerDocument.querySelector('[data-usage-session="s2"]') as HTMLElement;
-    expect(within(row).queryByRole("button")).toBeNull();
+  it("取得エラーは内部値を出さずに共通サニタイザの文言で表示する", async () => {
+    const rpc = vi.fn(async () => {
+      throw new DaemonRpcError({ code: "internal_error", message: "sqlite: no such table at C:\\secret\\nexum.db" });
+    });
+    render(<UsageModal workspace={workspace} rpc={rpc as unknown as RpcCaller} onClose={() => {}} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).not.toMatch(/sqlite|secret|internal_error/);
+    expect(alert.textContent!.length).toBeGreaterThan(0);
   });
 
-  it("グラフ計算はゼロ・非有限値で安全に 0 または null を返す", () => {
+  it("整形・目盛り・段階の計算は境界・極端値・ゼロで安全に振る舞う", () => {
+    expect(niceTicks(300)).toEqual([0, 100, 200, 300]);
+    expect(niceTicks(471.48)).toEqual([0, 200, 400, 600]);
+    expect(niceTicks(0)).toEqual([0]);
+    expect(niceTicks(Number.NaN)).toEqual([0]);
+    expect(niceTicks(1.6e308).every(Number.isFinite)).toBe(true);
+    expect(niceTicks(1e-323).every(Number.isFinite)).toBe(true);
+    expect([4.9, 5, 14.9, 15].map(remainingLevel)).toEqual(["critical", "low", "low", "ok"]);
+    expect([0, 0.5, 999, 4_500, 251_000_000, 1_980_000_000, 89_200_000_000, 999_600].map(formatCompact)).toEqual([
+      "0",
+      "1",
+      "999",
+      "4.5K",
+      "251M",
+      "1.98B",
+      "89.2B",
+      "1M",
+    ]);
+    expect([2_608_340_000, 0, 1_500, Number.NaN, Number.POSITIVE_INFINITY].map(formatMicroUsd)).toEqual([
+      "$2,608.34",
+      "$0.00",
+      "$0.0015",
+      "$0.00",
+      "$0.00",
+    ]);
+    expect(formatRemaining(71 * 60_000, "ja")).toBe("1時間11分");
+    expect(formatRemaining(93 * 3_600_000, "en")).toBe("3d 21h");
+    expect(formatRemaining(-1, "ja")).toBeNull();
     expect(safeRatio(5, 0)).toBe(0);
-    expect(safeRatio(5, Number.NaN)).toBe(0);
-    expect(safeRatio(15, 10)).toBe(1);
     expect(cacheHitRate(bucket({ output_tokens: 10 }))).toBeNull();
     expect(totalTokens(bucket({ input_tokens: 1, cached_input_tokens: 2, cache_creation_input_tokens: 3, output_tokens: 4 }))).toBe(10);
-    expect([74, 75, 89, 90].map(contextLevel)).toEqual(["ok", "warn", "warn", "over"]);
   });
 });
