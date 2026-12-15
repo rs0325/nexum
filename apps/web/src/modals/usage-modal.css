@@ -1,0 +1,222 @@
+/* 使用量・上限モーダル（遅延ロード）。グラフはすべて純 SVG で描画する。 */
+
+.rpwa-modal:has([data-usage-modal-root]) {
+  width: min(900px, 94vw);
+  max-height: min(700px, 88vh);
+}
+
+.nx-usage-modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  padding: var(--nx-space-3) var(--nx-space-4) var(--nx-space-4);
+  font-size: 13px;
+  --nx-usage-new-input: var(--nx-accent);
+  --nx-usage-cached-read: var(--nx-status-done);
+  --nx-usage-cache-write: var(--nx-status-attention);
+  --nx-usage-output: var(--nx-status-running);
+}
+
+.nx-usage-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  padding: var(--nx-space-2) var(--nx-space-3);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface-elevated);
+}
+
+.nx-usage-card h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--nx-text-muted);
+  font-size: 12px;
+}
+
+.nx-usage-breakdown {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-3);
+}
+
+.nx-usage-breakdown-bar {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  min-width: 0;
+}
+
+.nx-usage-stack {
+  width: 100%;
+  height: 14px;
+  border-radius: var(--nx-radius-sm);
+  overflow: hidden;
+}
+
+.nx-usage-track {
+  fill: var(--nx-border);
+}
+
+.nx-usage-modal [data-segment="new_input"] {
+  fill: var(--nx-usage-new-input);
+  background: var(--nx-usage-new-input);
+}
+
+.nx-usage-modal [data-segment="cached_read"] {
+  fill: var(--nx-usage-cached-read);
+  background: var(--nx-usage-cached-read);
+}
+
+.nx-usage-modal [data-segment="cache_write"] {
+  fill: var(--nx-usage-cache-write);
+  background: var(--nx-usage-cache-write);
+}
+
+.nx-usage-modal [data-segment="output"] {
+  fill: var(--nx-usage-output);
+  background: var(--nx-usage-output);
+}
+
+.nx-usage-legend {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px var(--nx-space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.nx-usage-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nx-usage-legend .mono {
+  margin-left: auto;
+  color: var(--nx-text-muted);
+}
+
+.nx-usage-swatch {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+  border-radius: 2px;
+}
+
+.nx-usage-gauges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--nx-space-3);
+}
+
+.nx-usage-gauge {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 120px;
+  text-align: center;
+}
+
+.nx-usage-ring {
+  width: 72px;
+  height: 72px;
+}
+
+.nx-usage-ring-track,
+.nx-usage-ring-value {
+  fill: none;
+  stroke-width: 7;
+}
+
+.nx-usage-ring-track {
+  stroke: var(--nx-border);
+}
+
+.nx-usage-ring-value {
+  stroke: var(--nx-accent);
+  stroke-linecap: round;
+}
+
+.nx-usage-gauge[data-level="warn"] .nx-usage-ring-value {
+  stroke: var(--nx-status-attention);
+}
+
+.nx-usage-gauge[data-level="over"] .nx-usage-ring-value {
+  stroke: var(--nx-status-error);
+}
+
+.nx-usage-gauge[data-level="over"] .nx-usage-gauge-label {
+  color: var(--nx-status-error);
+}
+
+.nx-usage-ring-text {
+  fill: var(--nx-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.nx-usage-gauge-label {
+  font-size: 12px;
+}
+
+.nx-usage-gauge-detail {
+  color: var(--nx-text-muted);
+  font-size: 11px;
+}
+
+.nx-usage-columns {
+  width: 100%;
+  max-height: 200px;
+}
+
+.nx-usage-grid {
+  stroke: var(--nx-border);
+  stroke-dasharray: 3 3;
+}
+
+.nx-usage-column {
+  fill: var(--nx-accent);
+}
+
+.nx-usage-chart-value,
+.nx-usage-chart-label {
+  fill: var(--nx-text);
+  font-size: 11px;
+}
+
+.nx-usage-chart-sub {
+  fill: var(--nx-text-muted);
+  font-size: 10px;
+}
+
+.nx-usage-hbar {
+  width: 100%;
+  height: 6px;
+  margin: 2px 0;
+  border-radius: var(--nx-radius-full);
+  overflow: hidden;
+}
+
+.nx-usage-hbar-value {
+  fill: var(--nx-accent);
+}
+
+@media (max-width: 640px) {
+  .nx-usage-breakdown {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .nx-usage-legend {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

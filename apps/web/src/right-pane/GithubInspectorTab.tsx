@@ -5,7 +5,7 @@ import type {
   GithubSummaryResult,
   WorkspaceRecord,
 } from "@nexum/rpc-types";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
@@ -44,15 +44,20 @@ function labelStyle(label: GithubLabelChip) {
   return label.color && /^[0-9a-f]{6}$/i.test(label.color) ? { borderColor: `#${label.color}`, color: `#${label.color}` } : undefined;
 }
 
-/** 第 2 タブ: 選択中ワークスペースの GitHub マイルストーン進捗と Issue 一覧（読み取り専用）。 */
+/**
+ * 選択中ワークスペースの GitHub マイルストーン進捗と Issue 一覧（読み取り専用）。`GithubModal` の本体。
+ * `onOpenUrl` を渡すと Issue リンクの修飾キーなし左クリックを委譲し、未指定時は新規タブで外部リンクとして開く。
+ */
 export function GithubInspectorTab({
   workspace,
   rpc,
   actions,
+  onOpenUrl,
 }: {
   workspace: WorkspaceRecord | null;
   rpc: RpcCaller;
-  actions: RightPaneActions;
+  actions: Pick<RightPaneActions, "requestNewSession">;
+  onOpenUrl?: (url: string) => void;
 }) {
   const { t } = useTranslation();
   const [stateFilter, setStateFilter] = useState<GithubIssueStateFilter>("open");
@@ -129,6 +134,11 @@ export function GithubInspectorTab({
   }
 
   const issues = summary?.issues ?? [];
+  const handleLinkClick = (event: MouseEvent<HTMLAnchorElement>, href: string) => {
+    if (!onOpenUrl || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    onOpenUrl(href);
+  };
   const milestones = summary?.milestones ?? [];
 
   return (
@@ -221,7 +231,13 @@ export function GithubInspectorTab({
                   <span className="nx-ri-issue-state" data-state={issue.state.toLowerCase()} />
                   <div className="nx-ri-row-main">
                     {href ? (
-                      <a className="nx-ri-row-title" href={href} target="_blank" rel="noopener noreferrer">
+                      <a
+                        className="nx-ri-row-title"
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={(event) => handleLinkClick(event, href)}
+                      >
                         <span className="mono">#{issue.number}</span> {issue.title}
                       </a>
                     ) : (

@@ -18,36 +18,16 @@
   border-bottom: 1px solid var(--nx-border);
 }
 
-.nx-ri-tabs {
-  display: flex;
-  flex: 1;
-  gap: 2px;
-  min-width: 0;
-  padding: 2px;
-  border-radius: var(--nx-radius-md);
-  background: var(--nx-bg);
-}
-
-.nx-ri-tab {
+.nx-ri-heading {
   flex: 1;
   min-width: 0;
-  padding: 4px 6px;
-  border: none;
-  border-radius: var(--nx-radius-sm);
-  background: transparent;
-  color: var(--nx-text-muted);
-  font: inherit;
-  font-size: 12px;
+  margin: 0;
+  padding-left: var(--nx-space-1);
+  font-size: 13px;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  cursor: pointer;
-}
-
-.nx-ri-tab[aria-selected="true"] {
-  background: var(--nx-surface-elevated);
-  color: var(--nx-text);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
 }
 
 .nx-ri-body {
@@ -239,6 +219,15 @@ a.nx-ri-row-title:hover {
   font-size: 11px;
 }
 
+.nx-ri-row-model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--nx-text);
+  font-size: 11px;
+  opacity: 0.85;
+}
+
 .nx-ri-empty {
   margin: 4px;
   color: var(--nx-text-muted);
@@ -382,30 +371,6 @@ a.nx-ri-row-title:hover {
   background: var(--nx-accent);
 }
 
-.nx-ri-gauge[data-level="warn"] .nx-ri-progress > span {
-  background: var(--nx-status-attention);
-}
-
-.nx-ri-gauge[data-level="over"] .nx-ri-progress > span {
-  background: var(--nx-status-error);
-}
-
-.nx-ri-gauge[data-level="over"] .nx-ri-card-head {
-  color: var(--nx-status-error);
-}
-
-.nx-ri-gauges {
-  display: flex;
-  flex-direction: column;
-  gap: var(--nx-space-2);
-}
-
-.nx-ri-gauge {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
 .nx-ri-issue-state {
   width: 8px;
   height: 8px;
@@ -483,4 +448,49 @@ a.nx-ri-row-title:hover {
     width: min(320px, 88vw);
     box-shadow: -12px 0 32px rgba(0, 0, 0, 0.35);
   }
+}
+
+/* 右ペインから独立した GitHub モーダル・ハーネス設定モーダル（遅延ロード） */
+
+.rpwa-modal:has([data-github-modal-root]) {
+  width: min(860px, 92vw);
+  max-height: min(680px, 86vh);
+}
+
+.nx-gh-modal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  padding: var(--nx-space-3) var(--nx-space-4) var(--nx-space-4);
+  font-size: 13px;
+}
+
+.nx-gh-modal-picker {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+  font-size: 12px;
+  color: var(--nx-text-muted);
+}
+
+.rpwa-modal:has(.nx-harness-modal) {
+  width: min(1120px, 95vw);
+  height: min(820px, 90vh);
+}
+
+.rpwa-modal:has(.nx-harness-modal) .rpwa-modal-body {
+  display: flex;
+  overflow: hidden;
+}
+
+.nx-harness-modal {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.nx-harness-modal > p {
+  margin: auto;
+  color: var(--nx-text-muted);
 }

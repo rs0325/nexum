@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { ContextMenuItem } from "../components/ContextMenu";
 import { ModelIcon } from "../components/icons";
 import { useAction } from "../components/useAction";
+import { formatSessionModelEffort } from "../model-meta/modelMeta";
 import { InspectorError, InspectorSection, RowMenuButton, useRowMenu } from "./InspectorSection";
 import { isSectionCollapsed, useRightPanePrefs } from "./rightPanePrefs";
 import type { RightPaneActions } from "./types";
@@ -51,6 +52,7 @@ interface AgentRow {
   status: string;
   driverId: string;
   model?: string;
+  effort?: string;
   startedAtMs: number;
   finishedAtMs?: number;
   sessionId?: string;
@@ -65,6 +67,7 @@ function sessionRow(session: SessionSummary): AgentRow {
     status: session.status,
     driverId: session.driver_id,
     model: session.model_override,
+    effort: session.reasoning_effort,
     startedAtMs: session.last_turn_started_at_ms ?? session.created_at_ms,
     finishedAtMs: session.status === "running" ? undefined : session.updated_at_ms,
     sessionId: session.session_id,
@@ -82,6 +85,7 @@ function splitRows(sessions: SessionSummary[], workflowRuns: WorkflowRunDetail[]
   const runningChildIds = new Set(
     sessions.filter((s) => s.parent_session_id && s.status === "running").map((s) => s.session_id),
   );
+  const sessionsById = new Map(sessions.map((s) => [s.session_id, s]));
   for (const run of workflowRuns) {
     const runActive = run.status === "running" || run.status === "waiting_gate";
     if (!runActive) {
@@ -98,11 +102,14 @@ function splitRows(sessions: SessionSummary[], workflowRuns: WorkflowRunDetail[]
     for (const stage of run.stages) {
       if (!ACTIVE_STAGE_STATUSES.has(stage.status)) continue;
       if (stage.session_id && runningChildIds.has(stage.session_id)) continue;
+      const stageSession = stage.session_id ? sessionsById.get(stage.session_id) : undefined;
       active.push({
         id: `stage:${run.workflow_run_id}:${stage.stage_id}`,
         title: `${run.display_name} / ${stage.display_name}`,
         status: stage.status,
         driverId: stage.driver_id,
+        model: stageSession?.model_override,
+        effort: stageSession?.reasoning_effort,
         startedAtMs: stage.started_at_ms ?? run.created_at_ms,
         sessionId: stage.session_id,
         stop: { kind: "workflow", id: run.workflow_run_id },
@@ -151,6 +158,7 @@ export function SubagentsTasksSection({
   const renderRow = (row: AgentRow, live: boolean) => {
     const openMenu = (e: MouseEvent<HTMLElement>) => menu.openAt(e, menuItems(row));
     const elapsed = (live ? now : (row.finishedAtMs ?? row.startedAtMs)) - row.startedAtMs;
+    const modelLabel = formatSessionModelEffort(row.model, row.effort, row.driverId);
     return (
       <li key={row.id} className="nx-ri-row" data-agent-row={row.id} onContextMenu={openMenu}>
         <span className="nx-ri-row-icon">
@@ -158,6 +166,7 @@ export function SubagentsTasksSection({
         </span>
         <button type="button" className="nx-ri-row-main" disabled={!row.sessionId} onClick={() => open(row)}>
           <span className="nx-ri-row-title">{row.title}</span>
+          {modelLabel && <span className="nx-ri-row-model">{modelLabel}</span>}
           <span className="nx-ri-row-sub">
             <span className="nx-ri-status" data-status={row.status}>
               {STATUS_KEYS[row.status] ? t(STATUS_KEYS[row.status]) : row.status}
