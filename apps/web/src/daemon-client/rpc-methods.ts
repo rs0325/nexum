@@ -24,8 +24,12 @@ import type {
   DbSchemaSnapshot,
   FsBrowseLocalParams,
   FsBrowseLocalResult,
+  FsListDirParams,
+  FsListDirResult,
   FsPreviewImageParams,
   FsPreviewImageResult,
+  FsReadFileParams,
+  FsReadFileResult,
   GithubSummaryParams,
   GithubSummaryResult,
   GlossaryImportScopeParams,
@@ -303,6 +307,8 @@ export interface RpcMethods {
   "glossary.import_scope": [GlossaryImportScopeParams, GlossaryImportScopeResult];
   "fs.browse_local": [FsBrowseLocalParams, FsBrowseLocalResult];
   "fs.preview_image": [FsPreviewImageParams, FsPreviewImageResult];
+  "fs.read_file": [FsReadFileParams, FsReadFileResult];
+  "fs.list_dir": [FsListDirParams, FsListDirResult];
   "project.list": [undefined, ProjectListResult];
   "project.create": [ProjectCreateParams, ProjectRecord];
   "project.update": [ProjectUpdateParams, ProjectRecord];

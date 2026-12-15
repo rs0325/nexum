@@ -813,6 +813,42 @@ export type FsPreviewImageParams = { workspace_id: string, session_id?: string, 
 
 export type FsPreviewImageResult = { mime_type: string, byte_length: number, data_base64: string, };
 
+export type FsFileContentKind = "utf8_text" | "base64_binary" | "metadata_only";
+
+export type FsReadFileParams = { workspace_id: string, session_id?: string, path: string, 
+/**
+ * 読み取り上限バイト数（省略時: テキスト 2 MiB / バイナリDL用明示指定時最大 16 MiB にサーバ側でクランプ）。
+ */
+max_bytes?: number, 
+/**
+ * `true` の場合、バイナリファイルやダウンロード用途として `Base64Binary` 返却を要求する。
+ */
+include_binary_base64: boolean, };
+
+export type FsReadFileResult = { 
+/**
+ * 正規化済み絶対パス（Windows `\\?\` 除去済み）。
+ */
+resolved_path: string, 
+/**
+ * 所属境界ルート（ワークスペースまたは Worktree ルート）からの `/` 区切り相対パス。
+ */
+relative_path: string, 
+/**
+ * 解決された基準ルートディレクトリ（右側ファイルツリーのルートに利用）。
+ */
+root_path: string, file_name: string, mime_type?: string, byte_length: number, is_binary: boolean, truncated: boolean, content_kind: FsFileContentKind, content?: string, data_base64?: string, };
+
+export type FsListDirParams = { workspace_id: string, session_id?: string, 
+/**
+ * 省略時はセッション作業ディレクトリまたはワークスペースルート。
+ */
+path?: string, include_hidden: boolean, limit?: number, };
+
+export type FsListDirEntry = { name: string, path: string, relative_path: string, kind: FsBrowseEntryKind, byte_length: number, is_hidden: boolean, };
+
+export type FsListDirResult = { root_path: string, current_path: string, relative_path: string, parent_path?: string, entries: Array<FsListDirEntry>, truncated: boolean, };
+
 export type ProjectRecord = { project_id: string, name: string, color?: string, description?: string, sort_order: number, is_collapsed: boolean, created_at_ms: number, updated_at_ms: number, };
 
 export type ProjectListResult = { projects: Array<ProjectRecord>, };

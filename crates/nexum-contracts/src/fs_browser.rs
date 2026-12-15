@@ -7,6 +7,8 @@ use ts_rs::TS;
 pub mod rpc_methods {
     pub const FS_BROWSE_LOCAL: &str = "fs.browse_local";
     pub const FS_PREVIEW_IMAGE: &str = "fs.preview_image";
+    pub const FS_READ_FILE: &str = "fs.read_file";
+    pub const FS_LIST_DIR: &str = "fs.list_dir";
 }
 
 /// 参照エントリ種別（ファイル内容は一切扱わずディレクトリ／通常ファイル種別のみ）。
@@ -101,4 +103,102 @@ pub struct FsPreviewImageResult {
     #[ts(type = "number")]
     pub byte_length: u64,
     pub data_base64: String,
+}
+
+/// `fs.read_file` の返却エンコーディング種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FsFileContentKind {
+    /// UTF-8 テキスト（`content` に文字列を格納）。
+    Utf8Text,
+    /// ラスタ画像または安全なバイナリ（上限内のみ `data_base64` に格納）。
+    Base64Binary,
+    /// プレビュー上限超過または大容量バイナリ（本文は返さずメタデータのみ）。
+    MetadataOnly,
+}
+
+/// `fs.read_file` RPC パラメータ型（登録 WS / 管理 Worktree / 自セッション添付境界内のみ）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsReadFileParams {
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
+    pub path: String,
+    /// 読み取り上限バイト数（省略時: テキスト 2 MiB / バイナリDL用明示指定時最大 16 MiB にサーバ側でクランプ）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub max_bytes: Option<u64>,
+    /// `true` の場合、バイナリファイルやダウンロード用途として `Base64Binary` 返却を要求する。
+    #[serde(default)]
+    pub include_binary_base64: bool,
+}
+
+/// `fs.read_file` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsReadFileResult {
+    /// 正規化済み絶対パス（Windows `\\?\` 除去済み）。
+    pub resolved_path: String,
+    /// 所属境界ルート（ワークスペースまたは Worktree ルート）からの `/` 区切り相対パス。
+    pub relative_path: String,
+    /// 解決された基準ルートディレクトリ（右側ファイルツリーのルートに利用）。
+    pub root_path: String,
+    pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mime_type: Option<String>,
+    #[ts(type = "number")]
+    pub byte_length: u64,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub content_kind: FsFileContentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub data_base64: Option<String>,
+}
+
+/// `fs.list_dir` RPC パラメータ型（インアプリファイルビューア右側ツリー探索用・境界厳格閉じ込め）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsListDirParams {
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
+    /// 省略時はセッション作業ディレクトリまたはワークスペースルート。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub include_hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+/// `fs.list_dir` の単一エントリ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsListDirEntry {
+    pub name: String,
+    pub path: String,
+    pub relative_path: String,
+    pub kind: FsBrowseEntryKind,
+    #[ts(type = "number")]
+    pub byte_length: u64,
+    pub is_hidden: bool,
+}
+
+/// `fs.list_dir` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsListDirResult {
+    pub root_path: String,
+    pub current_path: String,
+    pub relative_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_path: Option<String>,
+    pub entries: Vec<FsListDirEntry>,
+    pub truncated: bool,
 }

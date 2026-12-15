@@ -117,6 +117,7 @@
     "title": "メッセージ検索",
     "placeholder": "全セッションのメッセージを検索",
     "submit": "検索",
+    "clear": "検索をクリア",
     "empty": "一致するメッセージはありません。"
   },
   "dock": {
@@ -170,7 +171,17 @@
     "attachmentFailed": "添付できませんでした（{{name}}）: {{message}}",
     "attachmentTooLarge": "{{max}} を超えるファイルは添付できません: {{names}}",
     "attachmentStaging": "添付ファイルを準備中です",
-    "interruptTimeout": "現行ターンが停止しなかったため、待機プロンプトを送信しませんでした"
+    "interruptTimeout": "現行ターンが停止しなかったため、待機プロンプトを送信しませんでした",
+    "workInProgress": "作業中 {{time}}",
+    "workInProgressDetail": "作業中 {{time}}（ツール {{tools}} 件・{{latest}}）",
+    "workedSeconds": "{{seconds}}秒作業しました",
+    "workedMinutesSeconds": "{{minutes}}分{{seconds}}秒作業しました",
+    "workSummaryThoughts": "思考 {{count}}",
+    "workSummaryTools": "ツール {{count}}",
+    "workSummaryErrors": "エラー {{count}}",
+    "contextUsage": "コンテキスト {{percent}}%",
+    "contextUsageDetail": "コンテキスト {{used}} / {{limit}} ({{percent}}%)",
+    "contextUsageUnknownLimit": "コンテキスト {{used}} tok"
   },
   "pty": {
     "notFound": "このターミナルは存在しません。",
@@ -185,6 +196,7 @@
   "views": {
     "label": "表示ビュー",
     "dock": "Dock",
+    "sessions": "セッション",
     "canvas": "Canvas",
     "inbox": "Inbox",
     "shortcut": "{{view}}（Alt+{{key}}）",
@@ -253,6 +265,14 @@
     "openSecretInInbox": "Inbox でマスク入力",
     "replyInInbox": "Inbox で回答",
     "pendingCount": "未処理 {{count}} 件",
+    "scopeLabel": "表示範囲",
+    "scopeAll": "すべてのセッション",
+    "scopeSession": "このセッション内のみ",
+    "scopeProject": "このプロジェクト内のみ",
+    "scopeWorkspace": "このワークスペース内のみ",
+    "projectFilter": "プロジェクト",
+    "openSession": "開く",
+    "openSplitRight": "右に分割して開く",
     "tone": {
       "running": "実行中",
       "attention": "要対応",
@@ -1084,7 +1104,12 @@
     "moreActions": "{{name}} の操作",
     "newSessionIn": "{{name}} に新規セッション",
     "groupMode": "表示グループ",
-    "statusTabs": "セッションの状態"
+    "statusTabs": "セッションの状態",
+    "groupByWorkspaceShort": "ワークスペース",
+    "groupByProjectShort": "プロジェクト",
+    "openSplitRight": "右に分割して開く",
+    "openSplitDown": "下に分割して開く",
+    "dragHandle": "ドラッグして並び替え"
   },
   "projects": {
     "title": "プロジェクト",
@@ -1182,7 +1207,13 @@
     "resendPrompt": "再送信",
     "modelSelect": "モデル",
     "reasoningEffort": "思考レベル",
-    "elapsedLabel": "経過 {{elapsed}}"
+    "elapsedLabel": "経過 {{elapsed}}",
+    "modeMarkdown": "Markdown",
+    "modeRaw": "Raw",
+    "modeToggleLabel": "入力モード切替",
+    "dropOverlay": "ファイルをドロップして添付",
+    "dropFolderOutsideRoot": "ワークスペース外のフォルダは直接添付できません。",
+    "dropFolderBrowserUnsupported": "ブラウザではフォルダの直接ドロップに対応していません。「フォルダを添付」ボタンを使用してください。"
   },
   "richMessage": {
     "previewMode": "プレビュー",
@@ -1205,8 +1236,20 @@
     "tabSound": "通知サウンド",
     "tabPrompt": "プロンプト操作",
     "tabClose": "閉じ方・常駐",
+    "tabGeneral": "一般",
+    "tabKeybindings": "キーバインド",
+    "tabGlossary": "略語・用語辞書",
+    "tabRemoteAccess": "遠隔アクセス",
+    "tabImport": "会話の引き継ぎ",
+    "tabAbout": "アプリ情報・ライセンス",
+    "navLabel": "設定カテゴリ",
     "theme": "テーマ",
+    "themeDark": "ダーク",
+    "themeLight": "ライト",
     "language": "表示言語",
+    "composerInputMode": "プロンプト入力モード",
+    "composerInputMarkdown": "Markdown 自動整形",
+    "composerInputRaw": "生テキスト (Raw)",
     "bgModeNone": "なし",
     "bgModeUnified": "全ビュー統一",
     "bgModePerView": "ビュー別",
@@ -1291,5 +1334,179 @@
     "guideSelect": "選択",
     "guideBack": "戻る",
     "guideClose": "閉じる"
+  },
+  "keybindings": {
+    "title": "キーバインド",
+    "searchPlaceholder": "操作名またはキーで検索…",
+    "empty": "一致するショートカットはありません。",
+    "record": "キーを入力…",
+    "recordingHint": "割り当てるキーを押してください（Esc でキャンセル、Backspace で解除）",
+    "unbound": "未割当",
+    "clear": "解除",
+    "reset": "既定に戻す",
+    "resetAll": "すべて既定に戻す",
+    "resetAllConfirm": "すべてのキーバインドを既定値に戻しますか？",
+    "modifierRequired": "文字入力と衝突するため、Ctrl / Alt 等の修飾キーと組み合わせてください。",
+    "conflictTitle": "「{{combo}}」は「{{action}}」と重複しています。",
+    "conflictOverride": "競合先を解除して上書き",
+    "conflictCancel": "キャンセル",
+    "category": {
+      "navigation": "表示・ナビゲーション",
+      "sessionSplit": "セッション・分割",
+      "search": "検索",
+      "modals": "モーダル",
+      "editor": "エディタ・入力",
+      "attention": "要対応操作"
+    },
+    "scope": {
+      "global": "グローバル",
+      "nonInput": "非入力時",
+      "split": "分割時",
+      "fileViewer": "ファイルビューア開時",
+      "composer": "コンポーザ内",
+      "attention": "要対応選択時"
+    },
+    "actions": {
+      "view": {
+        "sessions": "セッション画面へ切替",
+        "canvas": "Workflow Canvas へ切替",
+        "inbox": "Triage Inbox へ切替"
+      },
+      "pane": {
+        "toggleLeft": "左サイドバーの開閉",
+        "toggleRight": "右ペインの開閉",
+        "splitRight": "セッションを右に分割",
+        "splitDown": "セッションを下に分割",
+        "closeActive": "現在の分割ペインを閉じる"
+      },
+      "app": {
+        "reload": "状態再同期・画面再読み込み"
+      },
+      "session": {
+        "new": "新規セッションを作成"
+      },
+      "search": {
+        "focusSidebar": "サイドバー絞り込み検索へ移動",
+        "focusMessages": "全文メッセージ検索へ移動"
+      },
+      "modal": {
+        "settings": "設定を開く",
+        "harness": "ハーネス設定を開く",
+        "usage": "使用量・上限グラフを開く",
+        "github": "GitHub を開く",
+        "remoteTools": "リモートツールを開く",
+        "resources": "リソースモニターを開く"
+      },
+      "fileViewer": {
+        "openExternal": "外部エディタ（VS Code 等）で開く"
+      },
+      "composer": {
+        "toggleMarkdown": "プロンプト Markdown / Raw 切替"
+      },
+      "attention": {
+        "approve": "選択中の要対応を承認",
+        "deny": "選択中の要対応を拒否"
+      }
+    }
+  },
+  "glossarySelection": {
+    "registerPill": "「{{term}}」を辞書に登録",
+    "registerMenu": "「{{term}}」を辞書に登録…",
+    "copySelection": "コピー"
+  },
+  "usageModal": {
+    "title": "使用量・上限",
+    "open": "使用量",
+    "tokenBreakdown": "トークン構成比",
+    "cacheHitRate": "キャッシュ有効率",
+    "periodComparison": "期間比較",
+    "contextGauge": "コンテキスト使用率",
+    "budgetGauge": "ハーネス予算残枠",
+    "sessionRanking": "セッション別ランキング",
+    "openSession": "セッションを開く",
+    "newInput": "新規入力",
+    "cachedRead": "キャッシュ読取",
+    "cacheWrite": "キャッシュ書込",
+    "output": "出力"
+  },
+  "githubModal": {
+    "title": "GitHub",
+    "open": "GitHub",
+    "workspaceLabel": "ワークスペース"
+  },
+  "harnessModal": {
+    "title": "ハーネス設定",
+    "open": "ハーネス設定",
+    "discardCloseConfirm": "未保存の変更があります。破棄して閉じますか？"
+  },
+  "remoteToolsModal": {
+    "title": "リモートツール",
+    "tabLease": "リース監視",
+    "tabSftp": "SFTP",
+    "tabDb": "DB インスペクタ",
+    "navLabel": "リモートツール一覧"
+  },
+  "fileViewer": {
+    "title": "ファイルビューア",
+    "loading": "ファイルを読み込んでいます…",
+    "loadFailed": "ファイルを読み込めませんでした: {{message}}",
+    "openWith": "外部アプリで開く",
+    "openWithEditor": "{{editor}} で開く",
+    "editorVsCode": "VS Code",
+    "editorIntellij": "IntelliJ IDEA",
+    "editorCursor": "Cursor",
+    "editorZed": "Zed",
+    "revealWindows": "エクスプローラー",
+    "revealMac": "Finder",
+    "revealLinux": "ファイルマネージャー",
+    "wordWrap": "折り返し",
+    "copyContent": "全文コピー",
+    "download": "ダウンロード",
+    "toggleTree": "ファイルツリー開閉",
+    "maximize": "最大化",
+    "restoreSize": "元のサイズに戻す",
+    "viewCode": "コード",
+    "viewPreview": "プレビュー",
+    "searchFiles": "ファイル検索",
+    "expandAll": "すべて展開",
+    "collapseAll": "すべて折りたたむ",
+    "emptyDir": "ファイルがありません",
+    "binaryNotice": "バイナリファイル（{{size}}）のためテキスト表示できません。",
+    "truncatedNotice": "ファイルが大きいため先頭部分のみ表示しています（全体 {{size}}）。",
+    "closeTab": "タブを閉じる",
+    "desktopOnlyHint": "デスクトップアプリでのみ利用できます"
+  },
+  "integratedBrowser": {
+    "title": "統合ブラウザー",
+    "back": "戻る",
+    "forward": "進む",
+    "reload": "再読込",
+    "copyLink": "リンクをコピー",
+    "openExternal": "デフォルトブラウザーで開く",
+    "embedNotice": "サイト側の埋め込み保護（CSP / X-Frame-Options）により表示されない場合は「デフォルトブラウザーで開く」を押してください。",
+    "invalidUrl": "開けない URL 形式です（http / https のみ対応）。",
+    "localHtmlBadge": "ローカル HTML プレビュー"
+  },
+  "linkMenu": {
+    "openInIntegratedBrowser": "統合ブラウザーで開く",
+    "openInDefaultBrowser": "デフォルトブラウザーで開く",
+    "copyLink": "リンクをコピー",
+    "openInVsCode": "VS Code で開く",
+    "revealInExplorer": "エクスプローラーで表示",
+    "revealInFinder": "Finder で表示",
+    "revealInFileManager": "ファイルマネージャーで表示",
+    "download": "ダウンロード",
+    "copyRelativePath": "相対パスをコピー",
+    "copyFullPath": "フルパスをコピー"
+  },
+  "splitPane": {
+    "splitRight": "右に分割",
+    "splitDown": "下に分割",
+    "closePane": "ペインを閉じる",
+    "maxPanesReached": "分割は最大 4 ペインまでです",
+    "emptyTitle": "表示するセッションを選択",
+    "emptyBody": "以下のセッションから選ぶか、新規セッションを作成してください。",
+    "newSession": "新規セッション",
+    "resizeHandle": "ペイン境界のサイズを変更"
   }
 }

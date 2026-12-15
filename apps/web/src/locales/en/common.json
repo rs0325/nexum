@@ -117,6 +117,7 @@
     "title": "Message search",
     "placeholder": "Search messages across sessions",
     "submit": "Search",
+    "clear": "Clear search",
     "empty": "No matching messages."
   },
   "dock": {
@@ -170,7 +171,17 @@
     "attachmentFailed": "Could not attach {{name}}: {{message}}",
     "attachmentTooLarge": "Files larger than {{max}} cannot be attached: {{names}}",
     "attachmentStaging": "Preparing attachments",
-    "interruptTimeout": "The current turn did not stop, so the queued prompt was not sent"
+    "interruptTimeout": "The current turn did not stop, so the queued prompt was not sent",
+    "workInProgress": "Working {{time}}",
+    "workInProgressDetail": "Working {{time}} ({{tools}} tools · {{latest}})",
+    "workedSeconds": "Worked for {{seconds}}s",
+    "workedMinutesSeconds": "Worked for {{minutes}}m {{seconds}}s",
+    "workSummaryThoughts": "{{count}} thoughts",
+    "workSummaryTools": "{{count}} tools",
+    "workSummaryErrors": "{{count}} errors",
+    "contextUsage": "Context {{percent}}%",
+    "contextUsageDetail": "Context {{used}} / {{limit}} ({{percent}}%)",
+    "contextUsageUnknownLimit": "Context {{used}} tok"
   },
   "pty": {
     "notFound": "This terminal does not exist.",
@@ -185,6 +196,7 @@
   "views": {
     "label": "View",
     "dock": "Dock",
+    "sessions": "Sessions",
     "canvas": "Canvas",
     "inbox": "Inbox",
     "shortcut": "{{view}} (Alt+{{key}})",
@@ -253,6 +265,14 @@
     "openSecretInInbox": "Enter in Inbox (masked)",
     "replyInInbox": "Reply in Inbox",
     "pendingCount": "{{count}} pending",
+    "scopeLabel": "Scope",
+    "scopeAll": "All sessions",
+    "scopeSession": "This session",
+    "scopeProject": "This project",
+    "scopeWorkspace": "This workspace",
+    "projectFilter": "Project",
+    "openSession": "Open",
+    "openSplitRight": "Open in right split",
     "tone": {
       "running": "Running",
       "attention": "Attention",
@@ -1084,7 +1104,12 @@
     "moreActions": "Actions for {{name}}",
     "newSessionIn": "New session in {{name}}",
     "groupMode": "Grouping",
-    "statusTabs": "Session status"
+    "statusTabs": "Session status",
+    "groupByWorkspaceShort": "Workspaces",
+    "groupByProjectShort": "Projects",
+    "openSplitRight": "Open in right split",
+    "openSplitDown": "Open in bottom split",
+    "dragHandle": "Drag to reorder"
   },
   "projects": {
     "title": "Projects",
@@ -1182,7 +1207,13 @@
     "resendPrompt": "Resend",
     "modelSelect": "Model",
     "reasoningEffort": "Reasoning effort",
-    "elapsedLabel": "Elapsed {{elapsed}}"
+    "elapsedLabel": "Elapsed {{elapsed}}",
+    "modeMarkdown": "Markdown",
+    "modeRaw": "Raw",
+    "modeToggleLabel": "Input mode",
+    "dropOverlay": "Drop files to attach",
+    "dropFolderOutsideRoot": "Folders outside the workspace cannot be attached directly.",
+    "dropFolderBrowserUnsupported": "Browser drag-and-drop does not support folders. Use the \"Attach folder\" button instead."
   },
   "richMessage": {
     "previewMode": "Preview",
@@ -1205,8 +1236,20 @@
     "tabSound": "Notifications",
     "tabPrompt": "Prompt",
     "tabClose": "Window & tray",
+    "tabGeneral": "General",
+    "tabKeybindings": "Keybindings",
+    "tabGlossary": "Dictionary",
+    "tabRemoteAccess": "Remote Access",
+    "tabImport": "Import Sessions",
+    "tabAbout": "About & Licenses",
+    "navLabel": "Settings categories",
     "theme": "Theme",
+    "themeDark": "Dark",
+    "themeLight": "Light",
     "language": "Language",
+    "composerInputMode": "Prompt input mode",
+    "composerInputMarkdown": "Markdown live formatting",
+    "composerInputRaw": "Raw text",
     "bgModeNone": "None",
     "bgModeUnified": "Unified",
     "bgModePerView": "Per view",
@@ -1291,5 +1334,179 @@
     "guideSelect": "Select",
     "guideBack": "Back",
     "guideClose": "Close"
+  },
+  "keybindings": {
+    "title": "Keybindings",
+    "searchPlaceholder": "Search actions or keys…",
+    "empty": "No matching keybindings.",
+    "record": "Press keys…",
+    "recordingHint": "Press keys to bind (Esc to cancel, Backspace to clear)",
+    "unbound": "Unbound",
+    "clear": "Clear",
+    "reset": "Reset",
+    "resetAll": "Reset all",
+    "resetAllConfirm": "Reset all keybindings to defaults?",
+    "modifierRequired": "Combine with Ctrl / Alt or another modifier to avoid typing conflicts.",
+    "conflictTitle": "\"{{combo}}\" conflicts with \"{{action}}\".",
+    "conflictOverride": "Clear conflict & bind",
+    "conflictCancel": "Cancel",
+    "category": {
+      "navigation": "Navigation & Views",
+      "sessionSplit": "Sessions & Split Panes",
+      "search": "Search",
+      "modals": "Modals",
+      "editor": "Editor & Input",
+      "attention": "Attention Actions"
+    },
+    "scope": {
+      "global": "Global",
+      "nonInput": "Non-input",
+      "split": "When split",
+      "fileViewer": "In file viewer",
+      "composer": "In composer",
+      "attention": "Attention selected"
+    },
+    "actions": {
+      "view": {
+        "sessions": "Switch to Sessions",
+        "canvas": "Switch to Workflow Canvas",
+        "inbox": "Switch to Triage Inbox"
+      },
+      "pane": {
+        "toggleLeft": "Toggle left sidebar",
+        "toggleRight": "Toggle right pane",
+        "splitRight": "Split session right",
+        "splitDown": "Split session down",
+        "closeActive": "Close active split pane"
+      },
+      "app": {
+        "reload": "Resync state / Reload"
+      },
+      "session": {
+        "new": "Create new session"
+      },
+      "search": {
+        "focusSidebar": "Focus sidebar filter",
+        "focusMessages": "Focus message search"
+      },
+      "modal": {
+        "settings": "Open Settings",
+        "harness": "Open Harness Settings",
+        "usage": "Open Usage & Quotas",
+        "github": "Open GitHub",
+        "remoteTools": "Open Remote Tools",
+        "resources": "Open Resource Monitor"
+      },
+      "fileViewer": {
+        "openExternal": "Open in external editor (VS Code, etc.)"
+      },
+      "composer": {
+        "toggleMarkdown": "Toggle prompt Markdown / Raw"
+      },
+      "attention": {
+        "approve": "Approve selected attention item",
+        "deny": "Deny selected attention item"
+      }
+    }
+  },
+  "glossarySelection": {
+    "registerPill": "Add \"{{term}}\" to dictionary",
+    "registerMenu": "Add \"{{term}}\" to dictionary…",
+    "copySelection": "Copy"
+  },
+  "usageModal": {
+    "title": "Usage & Quotas",
+    "open": "Usage",
+    "tokenBreakdown": "Token breakdown",
+    "cacheHitRate": "Cache hit rate",
+    "periodComparison": "Period comparison",
+    "contextGauge": "Context usage",
+    "budgetGauge": "Harness budget remaining",
+    "sessionRanking": "Top sessions",
+    "openSession": "Open session",
+    "newInput": "New input",
+    "cachedRead": "Cached read",
+    "cacheWrite": "Cache write",
+    "output": "Output"
+  },
+  "githubModal": {
+    "title": "GitHub",
+    "open": "GitHub",
+    "workspaceLabel": "Workspace"
+  },
+  "harnessModal": {
+    "title": "Harness Settings",
+    "open": "Harness Settings",
+    "discardCloseConfirm": "You have unsaved changes. Discard and close?"
+  },
+  "remoteToolsModal": {
+    "title": "Remote Tools",
+    "tabLease": "Lease Monitor",
+    "tabSftp": "SFTP",
+    "tabDb": "DB Inspector",
+    "navLabel": "Remote tools"
+  },
+  "fileViewer": {
+    "title": "File Viewer",
+    "loading": "Loading file…",
+    "loadFailed": "Failed to load file: {{message}}",
+    "openWith": "Open with",
+    "openWithEditor": "Open in {{editor}}",
+    "editorVsCode": "VS Code",
+    "editorIntellij": "IntelliJ IDEA",
+    "editorCursor": "Cursor",
+    "editorZed": "Zed",
+    "revealWindows": "Explorer",
+    "revealMac": "Finder",
+    "revealLinux": "File Manager",
+    "wordWrap": "Word wrap",
+    "copyContent": "Copy content",
+    "download": "Download",
+    "toggleTree": "Toggle file tree",
+    "maximize": "Maximize",
+    "restoreSize": "Restore size",
+    "viewCode": "Code",
+    "viewPreview": "Preview",
+    "searchFiles": "Search files",
+    "expandAll": "Expand all",
+    "collapseAll": "Collapse all",
+    "emptyDir": "Empty directory",
+    "binaryNotice": "Binary file ({{size}}) cannot be displayed as text.",
+    "truncatedNotice": "File is large; showing the beginning only (total {{size}}).",
+    "closeTab": "Close tab",
+    "desktopOnlyHint": "Available in the desktop app only"
+  },
+  "integratedBrowser": {
+    "title": "Integrated Browser",
+    "back": "Back",
+    "forward": "Forward",
+    "reload": "Reload",
+    "copyLink": "Copy link",
+    "openExternal": "Open in default browser",
+    "embedNotice": "If the page is blocked by CSP or X-Frame-Options, click \"Open in default browser\".",
+    "invalidUrl": "Unsupported URL scheme (only http / https are supported).",
+    "localHtmlBadge": "Local HTML preview"
+  },
+  "linkMenu": {
+    "openInIntegratedBrowser": "Open in integrated browser",
+    "openInDefaultBrowser": "Open in default browser",
+    "copyLink": "Copy link",
+    "openInVsCode": "Open in VS Code",
+    "revealInExplorer": "Reveal in Explorer",
+    "revealInFinder": "Reveal in Finder",
+    "revealInFileManager": "Reveal in File Manager",
+    "download": "Download",
+    "copyRelativePath": "Copy relative path",
+    "copyFullPath": "Copy full path"
+  },
+  "splitPane": {
+    "splitRight": "Split right",
+    "splitDown": "Split down",
+    "closePane": "Close pane",
+    "maxPanesReached": "Maximum of 4 split panes reached",
+    "emptyTitle": "Select a session to display",
+    "emptyBody": "Choose a session below or create a new one.",
+    "newSession": "New session",
+    "resizeHandle": "Resize split pane"
   }
 }
