@@ -42,7 +42,7 @@ export default function KeybindingsSettingsPanel({ platform = detectPlatform() }
       if (event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       event.stopPropagation();
-      const combo = comboFromEvent(event, platform);
+      const combo = comboFromEvent(event, platform, { allowEnterCombos: recordingId === "composer.submit" });
       if (!combo) return;
       setRecordingId(null);
       if (combo === "Escape") return;
@@ -108,6 +108,7 @@ export default function KeybindingsSettingsPanel({ platform = detectPlatform() }
       {recordingId && (
         <p className="kb-hint" role="status">
           {t("keybindings.recordingHint")}
+          {recordingId === "composer.submit" && ` ${t("keybindings.enterAllowedHint")}`}
         </p>
       )}
 

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { getAppearanceSettings, resetAppearanceSettingsForTests } from "../appearance/appearanceStore";
 import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
 import i18n from "../i18n";
+import { reloadKeybindsForTests, setKeybind } from "../keybindings/keybindStore";
 import { getSoundSettings, resetSoundSettingsForTests } from "../sound/soundSettingsStore";
 import * as synth from "../sound/soundSynth";
 import SettingsModal from "./SettingsModal";
@@ -49,6 +50,7 @@ afterEach(async () => {
   resetAppearanceSettingsForTests();
   resetSoundSettingsForTests();
   resetPromptSettingsForTests();
+  reloadKeybindsForTests();
   delete document.documentElement.dataset.theme;
 });
 
@@ -219,12 +221,27 @@ describe("SettingsModal", () => {
     expect(screen.getByLabelText("音量").matches(":disabled")).toBe(true);
   });
 
-  it("プロンプト操作タブで送信キーと既定表示を promptSettingsStore へ反映する", () => {
+  it("プロンプト操作タブは旧 2 択ラジオを出さず、現在の送信キーバインドを表示してキーバインドタブへ移動する", () => {
+    renderModal({ renderKeybindingsTab: () => <p>keybindings-panel</p> });
+    openTab("プロンプト操作");
+    expect(screen.queryByLabelText("Enter で送信（Shift+Enter で改行）")).toBeNull();
+    expect(screen.queryByLabelText("Ctrl/Cmd+Enter で送信")).toBeNull();
+    const panel = screen.getByRole("tabpanel");
+    expect(panel.querySelector("kbd")?.textContent).toBe("Enter");
+    act(() => setKeybind("composer.submit", "Mod+Shift+Enter"));
+    expect(panel.querySelector("kbd")?.textContent).toBe("Ctrl+Shift+Enter");
+    expect(panel.textContent).toContain("（現在の設定: Ctrl+Shift+Enter）");
+
+    fireEvent.click(screen.getByRole("button", { name: "キーバインド設定で変更…" }));
+    const keybindingsTab = screen.getByRole("tab", { name: "キーバインド" });
+    expect(keybindingsTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(keybindingsTab);
+    expect(screen.getByRole("tabpanel").textContent).toBe("keybindings-panel");
+  });
+
+  it("プロンプト操作タブで既定表示を promptSettingsStore へ反映する", () => {
     renderModal();
     openTab("プロンプト操作");
-    expect((screen.getByLabelText("Enter で送信（Shift+Enter で改行）") as HTMLInputElement).checked).toBe(true);
-    fireEvent.click(screen.getByLabelText("Ctrl/Cmd+Enter で送信"));
-    expect(getPromptSettings().sendKeybind).toBe("mod_enter");
     fireEvent.click(screen.getByLabelText("生テキスト"));
     expect(getPromptSettings().defaultMessageViewMode).toBe("raw");
     expect(screen.queryByText("プロンプト入力モード")).toBeNull();

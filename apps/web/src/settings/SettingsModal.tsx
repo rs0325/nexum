@@ -13,12 +13,13 @@ import {
   type BackgroundMode,
   type BackgroundSlot,
 } from "../appearance/appearanceStore";
-import { setDefaultMessageViewMode, setPromptSendKeybind, usePromptSettings } from "../composer/promptSettingsStore";
+import { setDefaultMessageViewMode, usePromptSettings } from "../composer/promptSettingsStore";
 import { Icon, type IconName } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { getCloseBehavior, isDesktopCloseSupported, setCloseBehavior } from "../desktop-close/desktopCloseBridge";
 import type { GlossaryModalRequest } from "../glossary/glossaryStore";
 import { LANGUAGES, type Language } from "../i18n";
+import { formatCombo, useKeybindStore } from "../keybindings/keybindStore";
 import { updateSoundSettings, useSoundSettings } from "../sound/soundSettingsStore";
 import { testPlaySound, type SoundKind } from "../sound/soundSynth";
 import { applyTheme, type Theme } from "../theme";
@@ -286,24 +287,28 @@ function SoundTab() {
 function PromptTab({
   composerInputMode,
   onComposerInputModeChange,
+  onOpenKeybindings,
 }: {
   composerInputMode?: ComposerInputMode;
   onComposerInputModeChange?: (mode: ComposerInputMode) => void;
+  onOpenKeybindings: () => void;
 }) {
   const { t } = useTranslation();
   const settings = usePromptSettings();
+  const submitCombo = useKeybindStore()["composer.submit"];
+  const submitLabel = submitCombo ? formatCombo(submitCombo) : t("keybindings.unbound");
   return (
     <>
-      <RadioGroup
-        name="settings-send-keybind"
-        label={t("settings.sendKeybind")}
-        value={settings.sendKeybind}
-        options={[
-          { value: "enter", label: t("settings.sendKeybindEnter") },
-          { value: "mod_enter", label: t("settings.sendKeybindModEnter") },
-        ]}
-        onChange={setPromptSendKeybind}
-      />
+      <fieldset className="settings-group">
+        <legend>{t("settings.sendKeybind")}</legend>
+        <div className="settings-row nx-settings-submit-keybind">
+          {submitCombo ? <kbd>{submitLabel}</kbd> : <span className="muted">{submitLabel}</span>}
+          <button type="button" className="button" onClick={onOpenKeybindings}>
+            {t("settings.openKeybindingsButton")}
+          </button>
+        </div>
+        <p className="nx-settings-submit-hint muted">{t("settings.promptSubmitHint", { combo: submitLabel })}</p>
+      </fieldset>
       <RadioGroup
         name="settings-message-view"
         label={t("settings.defaultMessageView")}
@@ -568,7 +573,14 @@ export function SettingsModal({
             {tab === "general" && <GeneralTab theme={theme} onThemeChange={onThemeChange} onLanguageChange={onLanguageChange} />}
             {tab === "appearance" && <AppearanceTab />}
             {tab === "prompt" && (
-              <PromptTab composerInputMode={composerInputMode} onComposerInputModeChange={onComposerInputModeChange} />
+              <PromptTab
+                composerInputMode={composerInputMode}
+                onComposerInputModeChange={onComposerInputModeChange}
+                onOpenKeybindings={() => {
+                  setTab("keybindings");
+                  tabRefs.current.get("keybindings")?.focus();
+                }}
+              />
             )}
             {tab === "keybindings" &&
               (renderKeybindingsTab ? (

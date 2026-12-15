@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import brand from "virtual:nexum-brand";
+import { getPromptSettings, setPromptSendKeybind } from "../composer/promptSettingsStore";
 
 export type KeybindCategory = "navigation" | "sessionSplit" | "search" | "modals" | "editor" | "attention";
 export type KeybindScope = "global" | "nonInput" | "split" | "fileViewer" | "composer" | "attention";
@@ -31,6 +32,7 @@ export const KEYBIND_ACTIONS = [
   { id: "modal.github", category: "modals", scope: "global", defaultCombo: "Mod+Shift+KeyG" },
   { id: "modal.remoteTools", category: "modals", scope: "global", defaultCombo: "Mod+Shift+KeyL" },
   { id: "modal.resources", category: "modals", scope: "global", defaultCombo: "Mod+Shift+KeyR" },
+  { id: "composer.submit", category: "editor", scope: "composer", defaultCombo: "Enter" },
   { id: "fileViewer.openExternal", category: "editor", scope: "fileViewer", defaultCombo: "Mod+KeyO" },
   { id: "composer.toggleMarkdown", category: "editor", scope: "composer", defaultCombo: "Mod+Shift+KeyM" },
   { id: "attention.approve", category: "attention", scope: "attention", defaultCombo: "KeyY" },
@@ -111,13 +113,26 @@ export function getKeybindAction(id: KeybindActionId): KeybindAction {
 
 type KeyEventLike = Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "isComposing" | "keyCode">;
 
+/** Enter 単体や修飾キー＋Enter を送信操作として扱うアクション。 */
+const SUBMIT_ACTION_ID = "composer.submit";
+
+export interface ComboFromEventOptions {
+  /** `true` のとき `NumpadEnter` を `Enter` へ正規化する（`composer.submit` の録音・判定用）。 */
+  allowEnterCombos?: boolean;
+}
+
 /**
  * キーボードイベントを {@link KeyCombo} へ正規化する。
  * 修飾キー単体の押下中と IME 変換中（`isComposing` / `keyCode === 229`）は確定させず `null` を返す。
  */
-export function comboFromEvent(event: KeyEventLike, platform: KeybindPlatform = detectPlatform()): KeyCombo | null {
+export function comboFromEvent(
+  event: KeyEventLike,
+  platform: KeybindPlatform = detectPlatform(),
+  { allowEnterCombos = false }: ComboFromEventOptions = {},
+): KeyCombo | null {
   if (event.isComposing || event.keyCode === 229) return null;
-  if (MODIFIER_KEYS.has(event.key) || !event.code || /^(?:Control|Shift|Alt|Meta|OS)(?:Left|Right)?$/.test(event.code)) {
+  const rawCode = allowEnterCombos && !event.code && event.key === "Enter" ? "Enter" : event.code;
+  if (MODIFIER_KEYS.has(event.key) || !rawCode || /^(?:Control|Shift|Alt|Meta|OS)(?:Left|Right)?$/.test(rawCode)) {
     return null;
   }
   const mac = platform === "mac";
@@ -127,7 +142,7 @@ export function comboFromEvent(event: KeyEventLike, platform: KeybindPlatform = 
   if (!mac && event.metaKey) parts.push("Meta");
   if (event.altKey) parts.push("Alt");
   if (event.shiftKey) parts.push("Shift");
-  parts.push(event.code);
+  parts.push(allowEnterCombos && rawCode === "NumpadEnter" ? "Enter" : rawCode);
   return parts.join("+");
 }
 
@@ -151,11 +166,15 @@ export function formatCombo(combo: KeyCombo, platform: KeybindPlatform = detectP
   return parts.join(platform === "mac" ? "" : "+");
 }
 
-/** スコープ上、修飾キーなしでは文字入力と衝突する組み合わせなら `true`。F1〜F12 は単体でも許可する。 */
+/**
+ * スコープ上、修飾キーなしでは文字入力と衝突する組み合わせなら `true`。
+ * F1〜F12 は単体でも許可し、`composer.submit` は Enter 単体・修飾キー＋Enter も許可する。
+ */
 export function requiresModifier(id: KeybindActionId, combo: KeyCombo): boolean {
   if (!TYPING_SCOPES.has(getKeybindAction(id).scope)) return false;
   const { modifiers, code } = splitCombo(combo);
   if (/^F(?:[1-9]|1[0-2])$/.test(code)) return false;
+  if (id === SUBMIT_ACTION_ID && code === "Enter") return false;
   return !modifiers.some((modifier) => modifier !== "Shift");
 }
 
@@ -179,13 +198,21 @@ function getSafeStorage(): Storage | null {
   }
 }
 
+/** 旧プロンプト設定の `sendKeybind: "mod_enter"` を `composer.submit` の初期値として引き継ぐ。 */
+function migratedDefaults(): KeybindMap {
+  return getPromptSettings().sendKeybind === "mod_enter"
+    ? { ...DEFAULT_KEYBINDS, [SUBMIT_ACTION_ID]: "Mod+Enter" }
+    : DEFAULT_KEYBINDS;
+}
+
 function loadFromStorage(): KeybindMap {
+  const defaults = migratedDefaults();
   const storage = getSafeStorage();
-  if (!storage) return DEFAULT_KEYBINDS;
+  if (!storage) return defaults;
   try {
     const parsed: unknown = JSON.parse(storage.getItem(STORAGE_KEY) ?? "null");
-    if (!parsed || typeof parsed !== "object") return DEFAULT_KEYBINDS;
-    const next: Record<string, KeyCombo | null> = { ...DEFAULT_KEYBINDS };
+    if (!parsed || typeof parsed !== "object") return defaults;
+    const next: Record<string, KeyCombo | null> = { ...defaults };
     for (const [id, combo] of Object.entries(parsed)) {
       if (ACTION_BY_ID.has(id) && (combo === null || (typeof combo === "string" && COMBO_PATTERN.test(combo)))) {
         next[id] = combo;
@@ -193,13 +220,17 @@ function loadFromStorage(): KeybindMap {
     }
     return next as KeybindMap;
   } catch {
-    return DEFAULT_KEYBINDS;
+    return defaults;
   }
 }
 
-/** 既定値との差分だけを保存し、既定値の変更が未変更のアクションへ反映されるようにする。 */
+/**
+ * 既定値との差分だけを保存し、既定値の変更が未変更のアクションへ反映されるようにする。
+ * `composer.submit` は旧プロンプト設定の `sendKeybind` にも反映し、再読込時の再移行と旧参照元とのずれを防ぐ。
+ */
 function persist(next: KeybindMap): void {
   cachedKeybinds = next;
+  setPromptSendKeybind(next[SUBMIT_ACTION_ID] === "Mod+Enter" ? "mod_enter" : "enter");
   const storage = getSafeStorage();
   if (storage) {
     try {
@@ -248,10 +279,10 @@ export function reloadKeybindsForTests(): void {
   for (const listener of listeners) listener();
 }
 
-/** IME 変換中は常に `false`。未割当のアクションには一致しない。 */
+/** IME 変換中は常に `false`。未割当のアクションには一致しない。`composer.submit` は `NumpadEnter` も `Enter` として扱う。 */
 export function matchesKeybind(event: KeyEventLike, id: KeybindActionId, platform: KeybindPlatform = detectPlatform()): boolean {
   const combo = cachedKeybinds[id];
-  return combo !== null && comboFromEvent(event, platform) === combo;
+  return combo !== null && comboFromEvent(event, platform, { allowEnterCombos: id === SUBMIT_ACTION_ID }) === combo;
 }
 
 function subscribe(listener: () => void): () => void {
