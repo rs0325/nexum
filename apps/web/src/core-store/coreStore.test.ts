@@ -182,6 +182,19 @@ describe("CoreStore", () => {
     expect(store.getState().lastConfirmedSeqId).toBe(events.length);
   });
 
+  it("session_error の本文は RPC コードの翻訳か安全な文言だけを保持し、内部診断・パスを残さない", async () => {
+    const { store } = await liveStore();
+    store.onEnvelope(agent(1, { kind: "session_error", code: "driver_crashed", message: "failed" }));
+    store.onEnvelope(
+      agent(2, { kind: "session_error", code: "driver_crashed", message: "panicked at src/main.rs:10:5 in /home/dev/.nexum" }),
+    );
+    store.onEnvelope(agent(3, { kind: "session_error", code: "driver_unavailable", message: "spawn /usr/bin/claude: os error 2" }));
+    const messages = store
+      .getState()
+      .sessionTurns.s1.items.map((item) => (item.type === "notice" && item.notice.kind === "session_error" ? item.notice.message : null));
+    expect(messages).toEqual(["failed", "処理に失敗しました。しばらく待ってから再度お試しください。", "ドライバーを利用できません"]);
+  });
+
   it("ツール呼び出しのエラー完了をエラー状態として投影する", async () => {
     const { store } = await liveStore();
     store.onEnvelope(agent(1, { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "x", arguments_json: "{}" }));
@@ -403,7 +416,7 @@ describe("CoreStore", () => {
     let fail = true;
     const fake = fakeRpc({
       "workspace.list": () => {
-        if (fail) throw new Error("db busy");
+        if (fail) throw new Error("SQLITE_BUSY: database is locked at /home/dev/.nexum/nexum.db");
         return { workspaces: [workspace] };
       },
     });
@@ -414,7 +427,7 @@ describe("CoreStore", () => {
     expect(store.getState()).toMatchObject({
       hydrated: false,
       connectionStatus: "error",
-      lastError: "db busy",
+      lastError: "処理に失敗しました。しばらく待ってから再度お試しください。",
       lastConfirmedSeqId: 0,
       highestSeenSeqId: 0,
     });
@@ -525,7 +538,7 @@ describe("CoreStore", () => {
     let fail = true;
     const fake = fakeRpc({
       "session.events": () => {
-        if (fail) throw new Error("io");
+        if (fail) throw new Error("invalid_params: unknown variant `foo`, expected one of `a`, `b`");
         return { events: [persisted(1, { kind: "text_delta", turn_id: "t1", delta: "ok" })], has_more: false };
       },
     });
@@ -533,7 +546,7 @@ describe("CoreStore", () => {
     store.onEnvelope(connected(0));
     await flush();
     await store.ensureSessionEvents("s1");
-    expect(store.getState().sessionLoadErrors.s1).toBe("io");
+    expect(store.getState().sessionLoadErrors.s1).toBe("処理に失敗しました。しばらく待ってから再度お試しください。");
     expect(store.getState().sessionTurns.s1).toBeUndefined();
 
     fail = false;

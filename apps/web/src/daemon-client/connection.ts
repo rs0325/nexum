@@ -2,6 +2,8 @@ import type { NexumBootstrapConfig, SystemInfoResult, WsServerEnvelope } from "@
 import { isCookieMode, type BootstrapLoader } from "./bootstrap";
 import { DaemonRpcError, DaemonUnauthorizedError, callRpc, fetchHealth } from "./http";
 import type { RpcCaller } from "./rpc-methods";
+import { formatUserErrorMessage } from "../errors/formatUserError";
+import i18n from "../i18n";
 
 export type ConnectionStatus =
   | "unconfigured"
@@ -24,7 +26,10 @@ export interface ConnectionSnapshot {
   /** 連続失敗回数。接続確立で 0 に戻る。 */
   retryAttempt: number;
   nextRetryAt: number | null;
+  /** 内部値を含まない表示用の直近エラー文言。 */
   lastError: string | null;
+  /** 端末失効（`DEVICE_REVOKED_CLOSE_CODE`）で切断されたか。接続開始・確立で `false` に戻る。 */
+  deviceRevoked?: boolean;
 }
 
 const BASE_RETRY_MS = 1_000;
@@ -34,7 +39,7 @@ export function retryDelayMs(attempt: number): number {
   return Math.min(BASE_RETRY_MS * 2 ** (attempt - 1), MAX_RETRY_MS);
 }
 
-/** 端末失効でデーモンが WS を閉じるときの Close コード（`device_revoked`）。 */
+/** 端末失効でデーモンが WS を閉じるときの Close コード。受信時は `deviceRevoked` を立てる。 */
 export const DEVICE_REVOKED_CLOSE_CODE = 4401;
 
 /** `last_seq_id` は再接続時（`lastSeqId > 0`）だけ、`token` は空でない（Cookie モードでない）場合だけ付与する。 */
@@ -102,6 +107,7 @@ export class DaemonConnection {
       retryAttempt: 0,
       nextRetryAt: null,
       lastError: null,
+      deviceRevoked: false,
     };
   }
 
@@ -144,7 +150,7 @@ export class DaemonConnection {
   reconnect(): void {
     if (this.bootstrapLoader) {
       this.teardown();
-      this.update({ status: "connecting", retryAttempt: 0, nextRetryAt: null, lastError: null });
+      this.update({ status: "connecting", retryAttempt: 0, nextRetryAt: null, lastError: null, deviceRevoked: false });
       if (!this._config) {
         void this.resolveInitialBootstrap(this.generation, true);
       } else {
@@ -154,7 +160,7 @@ export class DaemonConnection {
     }
     if (!this._config) return;
     this.teardown();
-    this.update({ retryAttempt: 0, nextRetryAt: null });
+    this.update({ retryAttempt: 0, nextRetryAt: null, lastError: null, deviceRevoked: false });
     void this.connect(this.generation, false);
   }
 
@@ -201,6 +207,7 @@ export class DaemonConnection {
         retryAttempt: 0,
         nextRetryAt: null,
         lastError: null,
+        deviceRevoked: false,
       });
       void this.connect(this.generation, false);
     } else if (this.snapshot.status !== "connected" && this.snapshot.status !== "connecting") {
@@ -234,7 +241,7 @@ export class DaemonConnection {
   }
 
   private async resolveInitialBootstrap(generation: number, refresh = false): Promise<void> {
-    this.update({ status: "connecting", nextRetryAt: null });
+    this.update({ status: "connecting", nextRetryAt: null, deviceRevoked: false });
     try {
       const cfg = await this.bootstrapLoader!(refresh);
       if (generation !== this.generation) return;
@@ -251,7 +258,7 @@ export class DaemonConnection {
       this.update({
         status: "error",
         bootstrapReady: false,
-        lastError: err instanceof Error ? err.message : String(err),
+        lastError: formatUserErrorMessage(err),
       });
     }
   }
@@ -275,7 +282,11 @@ export class DaemonConnection {
 
   private async connect(generation: number, tokenRefreshed: boolean): Promise<void> {
     const config = this._config!;
-    this.update({ status: this.snapshot.retryAttempt > 0 ? "reconnecting" : "connecting", nextRetryAt: null });
+    this.update({
+      status: this.snapshot.retryAttempt > 0 ? "reconnecting" : "connecting",
+      nextRetryAt: null,
+      deviceRevoked: false,
+    });
     try {
       await fetchHealth(config.daemon_http_url);
       const info = await callRpc<SystemInfoResult>(config, "system.info");
@@ -308,9 +319,9 @@ export class DaemonConnection {
         }
         this.update({ status: "unauthorized", lastError: null });
       } else if (err instanceof DaemonRpcError) {
-        this.update({ status: "error", lastError: err.message });
+        this.update({ status: "error", lastError: formatUserErrorMessage(err) });
       } else {
-        this.scheduleRetry(err instanceof Error ? err.message : String(err));
+        this.scheduleRetry(formatUserErrorMessage(err));
       }
     }
   }
@@ -328,7 +339,7 @@ export class DaemonConnection {
       if (typeof envelope?.seq_id !== "number" || typeof envelope.event?.type !== "string") return;
       const lastSeqId = Math.max(this.snapshot.lastSeqId, envelope.seq_id);
       if (envelope.event.type === "connected") {
-        this.update({ status: "connected", lastSeqId, retryAttempt: 0, lastError: null });
+        this.update({ status: "connected", lastSeqId, retryAttempt: 0, lastError: null, deviceRevoked: false });
       } else if (envelope.event.type === "heartbeat") {
         this.update({ lastSeqId, uptimeMs: envelope.event.uptime_ms, lastHeartbeatAt: envelope.timestamp_ms });
       } else {
@@ -342,13 +353,21 @@ export class DaemonConnection {
       this.sync?.onDisconnected();
       // 端末失効は再接続しても回復しないため、再試行を止めて未認証として扱う。
       if (event.code === DEVICE_REVOKED_CLOSE_CODE) {
-        this.update({ status: "unauthorized", retryAttempt: 0, nextRetryAt: null, lastError: "device_revoked" });
+        this.update({
+          status: "unauthorized",
+          retryAttempt: 0,
+          nextRetryAt: null,
+          // App.tsx が deviceRevoked 判定へ移行するまで、既存の文字列比較との互換のため識別子を残す。
+          lastError: "device_revoked",
+          deviceRevoked: true,
+        });
       } else {
-        this.scheduleRetry("websocket closed");
+        this.scheduleRetry(i18n.t("error.networkDisconnected"));
       }
     };
   }
 
+  /** `reason` は表示用に整形済みの文言を渡す。 */
   private scheduleRetry(reason: string): void {
     const retryAttempt = this.snapshot.retryAttempt + 1;
     const delay = retryDelayMs(retryAttempt);

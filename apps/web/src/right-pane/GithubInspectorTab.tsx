@@ -8,6 +8,7 @@ import type {
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
 import { InspectorSection } from "./InspectorSection";
 import type { RightPaneActions } from "./types";
@@ -85,7 +86,7 @@ export function GithubInspectorTab({
         });
         if (id === requestId.current) setSummary(result);
       } catch (err) {
-        if (id === requestId.current) setError(err instanceof Error ? err.message : String(err));
+        if (id === requestId.current) setError(formatUserErrorMessage(err));
       } finally {
         if (id === requestId.current) setLoading(false);
       }
@@ -118,14 +119,19 @@ export function GithubInspectorTab({
   );
 
   if (error || (summary && summary.status !== "ready")) {
+    const fallbackKey = summary && summary.status !== "ready"
+      ? GUIDANCE_KEYS[summary.status as Exclude<GithubAvailabilityStatus, "ready">]
+      : undefined;
     const message = error
       ? t("rightPane.githubError")
-      : (summary?.guidance_message ?? t(GUIDANCE_KEYS[summary!.status as Exclude<GithubAvailabilityStatus, "ready">]));
+      : summary?.guidance_message
+        ? formatUserErrorMessage(summary.guidance_message, fallbackKey)
+        : t(fallbackKey!);
     return (
       <div className="nx-ri-guidance" role="status" data-status={error ? "rpc_error" : summary?.status}>
         <Icon name="github" />
         <p>{message}</p>
-        {error && <p className="nx-ri-row-sub mono">{error}</p>}
+        {error && <p className="nx-ri-row-sub">{error}</p>}
         <button type="button" className="button" disabled={loading} onClick={() => void load(true)}>
           {t("rightPane.refresh", { defaultValue: "再読み込み" })}
         </button>

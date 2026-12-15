@@ -144,11 +144,16 @@ describe("Cookie モード接続", () => {
     expect(sync.onDisconnected).toHaveBeenCalledTimes(1);
     expect(connection.getSnapshot()).toMatchObject({
       status: "unauthorized",
+      deviceRevoked: true,
       lastError: "device_revoked",
       nextRetryAt: null,
     });
     await vi.advanceTimersByTimeAsync(60_000);
     expect(FakeWebSocket.instances).toHaveLength(1);
+
+    connection.reconnect();
+    expect(connection.getSnapshot().deviceRevoked).toBe(false);
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     connection.stop();
   });
 });

@@ -42,6 +42,7 @@ import { Icon, ModelIcon } from "../components/icons";
 import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
 import { compareAttention, useCore, useCoreState } from "../core-store";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import { listCanvasNodeExtensions, type CanvasNodeExtensionProps } from "../extensions";
 import { formatSessionModelEffort } from "../model-meta/modelMeta";
 import { RevokeLeaseButton } from "../panels/remoteShared";
@@ -417,7 +418,7 @@ export default function WorkflowCanvasView({
   const reload = useCallback(() => {
     setLoadError(null);
     Promise.all(neededIds.map((id) => store.loadCanvasGraph(id))).catch((err: unknown) =>
-      setLoadError(err instanceof Error ? err.message : String(err)),
+      setLoadError(formatUserErrorMessage(err)),
     );
   }, [store, neededIds]);
 
@@ -632,13 +633,13 @@ export default function WorkflowCanvasView({
         </div>
       </header>
       {action.error && (
-        <p className="form-error mono" role="alert">
+        <p className="form-error" role="alert">
           {action.error}
         </p>
       )}
       {loadError ? (
         <div className="panel-placeholder" role="alert">
-          <p className="mono">{t("canvas.loadFailed", { message: loadError })}</p>
+          <p>{t("canvas.loadFailed", { message: loadError })}</p>
         </div>
       ) : scope === "session" && !activeSession ? (
         <p className="panel-placeholder">{t("splitPane.emptyTitle")}</p>

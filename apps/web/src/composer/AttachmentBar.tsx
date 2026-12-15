@@ -10,6 +10,7 @@ import {
 import { useTranslation } from "react-i18next";
 import type { PromptAttachmentInput, PromptAttachmentKind } from "@nexum/rpc-types";
 import { Icon } from "../components/icons";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import {
   isDesktopDialogAvailable,
   isDesktopDialogUnavailableError,
@@ -342,11 +343,13 @@ export function useDesktopComposerFileDrop(options: DesktopComposerFileDropOptio
           current.onError(`${translate("composer.dropFolderOutsideRoot")} (${entry.name})`);
         } else {
           const token = generation.current;
-          const fail = (message: string) =>
-            latest.current.options.onError(translate("agent.attachmentFailed", { name: entry.name, message }));
+          const fail = (err: unknown) =>
+            latest.current.options.onError(
+              translate("agent.attachmentFailed", { name: entry.name, message: formatUserErrorMessage(err) }),
+            );
           const shell = window.__NEXUM_DESKTOP_SHELL__;
           if (!shell) {
-            fail("desktop shell unavailable");
+            fail(null);
             continue;
           }
           shell.readDroppedFile(entry.path).then(
@@ -359,7 +362,7 @@ export function useDesktopComposerFileDrop(options: DesktopComposerFileDropOptio
             },
             (err: unknown) => {
               if (token !== generation.current) return;
-              fail(err instanceof Error ? err.message : String(err));
+              fail(err);
             },
           );
         }
@@ -521,7 +524,7 @@ export function AttachmentBar({
               )}
               {item.staging && <span className="nx-attachment-status">…</span>}
               {item.error && (
-                <span className="nx-attachment-error" title={item.error}>
+                <span className="nx-attachment-error" title={formatUserErrorMessage(item.error)}>
                   !
                 </span>
               )}

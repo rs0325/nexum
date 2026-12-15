@@ -5,21 +5,18 @@ import { useTranslation } from "react-i18next";
 import { useAction } from "../components/useAction";
 import { useCore, useCoreState } from "../core-store";
 import { DaemonRpcError } from "../daemon-client/http";
+import { formatUserError } from "../errors/formatUserError";
 
 export function rpcErrorCode(failure: unknown): ErrorCode | undefined {
   return failure instanceof DaemonRpcError ? failure.rpcError.code : undefined;
 }
 
-/** RPC エラーを翻訳済みの要約とデーモンの本文に分けて表示する。 */
+/** RPC エラーを内部値を含まない翻訳済みの文言だけで表示する。 */
 export function RpcErrorNotice({ failure }: { failure: unknown }) {
-  const { t } = useTranslation();
   if (failure === null || failure === undefined) return null;
-  const code = rpcErrorCode(failure);
-  const message = failure instanceof DaemonRpcError ? failure.rpcError.message : failure instanceof Error ? failure.message : String(failure);
   return (
-    <div className="rp-error" role="alert" data-code={code}>
-      {code && <strong>{t(`error.${code}`)}</strong>}
-      <span className="mono">{message}</span>
+    <div className="rp-error" role="alert" data-code={rpcErrorCode(failure)}>
+      <strong>{formatUserError(failure).message}</strong>
     </div>
   );
 }

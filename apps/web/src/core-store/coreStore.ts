@@ -75,6 +75,7 @@ import type {
 } from "@nexum/rpc-types";
 import brand from "virtual:nexum-brand";
 import type { RpcCaller, SyncHandler } from "../daemon-client";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import { applyAgentEvent, emptyTimeline, type SessionTimeline } from "./timeline";
 
 /**
@@ -259,10 +260,6 @@ function emptyRemoteState(): Pick<
     remoteAuditLogs: [],
     dbProfilesByWorkspace: {},
   };
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 function omit<T>(record: Record<string, T>, key: string): Record<string, T> {
@@ -798,7 +795,7 @@ export class CoreStore implements SyncHandler {
         connectionStatus: "error",
         lastConfirmedSeqId: 0,
         highestSeenSeqId: 0,
-        lastError: errorMessage(err),
+        lastError: formatUserErrorMessage(err),
       });
     }
   }
@@ -978,7 +975,7 @@ export class CoreStore implements SyncHandler {
       if (this.loadTokens.get(sessionId) !== token) return;
       this.patch({
         sessionTurns: omit(this.state.sessionTurns, sessionId),
-        sessionLoadErrors: { ...this.state.sessionLoadErrors, [sessionId]: errorMessage(err) },
+        sessionLoadErrors: { ...this.state.sessionLoadErrors, [sessionId]: formatUserErrorMessage(err) },
       });
     } finally {
       if (this.loadTokens.get(sessionId) === token) {

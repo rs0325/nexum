@@ -20,6 +20,7 @@ import {
 } from "../appearance/appearanceStore";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
+import { DaemonRpcError } from "../daemon-client/http";
 import { registerCanvasNodeExtension, unregisterCanvasNodeExtension } from "../extensions";
 import "../i18n";
 import WorkflowCanvasView from "./WorkflowCanvasView";
@@ -120,6 +121,8 @@ interface SetupOptions {
   projects?: ProjectRecord[];
   activeSessionId?: string | null;
   onOpenSession?: (workspaceId: string, sessionId: string) => void;
+  /** 指定時は `canvas.get_graph` をこの値で失敗させる。 */
+  graphFailure?: unknown;
 }
 
 function attention(id: string, sessionId: string, overrides: Partial<AttentionItem> = {}): AttentionItem {
@@ -196,6 +199,7 @@ async function setup(graph: CanvasGetGraphResult, items: AttentionItem[] = [], o
       case "attention.list":
         return { items };
       case "canvas.get_graph":
+        if (options.graphFailure) throw options.graphFailure;
         return graphs.find((g) => g.workspace_id === (params as { workspace_id: string }).workspace_id)!;
       case "canvas.save_layout":
         return { layout: { workspace_id: "w1", ...(params as object), updated_at_ms: 2 } };
@@ -439,6 +443,19 @@ describe("WorkflowCanvasView", () => {
     expect(toneOf("q1")).toBe("lease-wait");
     expect(screen.getByTestId("node-q1").querySelector("[data-lease-wait]")!.textContent).toBe("待機 #1: deploy@gpu-01 [*]");
     expect(screen.getByTestId("node-q1").querySelector("[data-lease-badge]")).toBeNull();
+  });
+
+  it("グラフ取得失敗は RPC コード・serde 診断・パスを出さず翻訳済みの文言だけを表示する", async () => {
+    await setup({ workspace_id: "w1", nodes: [], edges: [] }, [], {
+      graphFailure: new DaemonRpcError({
+        code: "invalid_params",
+        message: "missing field `workspace_id` at line 1 column 2 in /home/dev/.nexum/canvas.json",
+        data: { field: "workspace_id" },
+      }),
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe("ワークフローを取得できませんでした: 不正なパラメータ");
+    expect(alert.textContent).not.toMatch(/invalid_params|missing field|home|workspace_id/);
   });
 
   it("保持中リースのノードにバッジと強制回収ボタンを出し、二重クリックせず回収後にグラフを取り直す", async () => {

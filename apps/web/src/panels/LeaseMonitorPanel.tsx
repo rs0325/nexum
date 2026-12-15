@@ -13,6 +13,7 @@ import { Icon } from "../components/icons";
 import { PathPickerInput } from "../components/PathPickerInput";
 import { useAction } from "../components/useAction";
 import { isLeaseEnded, useCore, useCoreState } from "../core-store";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import { formatTime, parsePort, RevokeLeaseButton, RpcErrorNotice, useNow, useVisibleTargets } from "./remoteShared";
 
 const DIRECT_TRANSPORTS = ["direct_ssh", "proxy_jump", "proxy_command"] as const;
@@ -278,7 +279,11 @@ function TargetRow({ target }: { target: RemoteTargetRecord }) {
           </button>
           {result && (
             <span className={result.reachable ? "tag accent" : "tag"} role="status">
-              {result.reachable ? t("remotes.testOk", { latency: result.latency_ms }) : (result.message ?? t("remotes.testFailed"))}
+              {result.reachable
+                ? t("remotes.testOk", { latency: result.latency_ms })
+                : result.message
+                  ? formatUserErrorMessage(result.message, "remotes.testFailed")
+                  : t("remotes.testFailed")}
             </span>
           )}
           <button

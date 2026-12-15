@@ -327,7 +327,8 @@ describe("SessionImportModal", () => {
     expect(callsOf("import.execute")).toHaveLength(2);
     expect(onOpenSession).not.toHaveBeenCalled();
     expect(screen.getByText("1 件を引き継げませんでした。残りの会話は引き継ぎ済みです。")).toBeTruthy();
-    expect(screen.getByText("broken log")).toBeTruthy();
+    expect(screen.getByText("取り込むファイルを解析できません")).toBeTruthy();
+    expect(screen.queryByText(/broken log/)).toBeNull();
     expect(within(rowOf(/Refactor parser/)).getByText("引き継ぎ済み")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "「Session c1」を開く" }));
     expect(onOpenSession).toHaveBeenCalledWith("ws:/projects/parser", "s-c1");

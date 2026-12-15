@@ -80,6 +80,16 @@ describe("desktop-dialog", () => {
     expect(invoke).toHaveBeenCalledTimes(3);
   });
 
+  it("OS・Tauri の生エラー文言は内部値を除いた表示用文言に置き換えて reject する", async () => {
+    window.__TAURI_INTERNALS__ = {
+      invoke: () => Promise.reject("failed to open C:\Users\dev\secret: os error 5"),
+    } as unknown as TauriInternals;
+    const failure = await pickDesktopDirectory().catch((err: unknown) => err);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toBe("処理に失敗しました。しばらく待ってから再度お試しください。");
+    expect(isDesktopDialogUnavailableError(failure)).toBe(false);
+  });
+
   it("Web への切替対象はブリッジ未定義とコマンド未登録だけに限る", () => {
     expect(isDesktopDialogUnavailableError(new Error("desktop dialog bridge unavailable"))).toBe(true);
     expect(isDesktopDialogUnavailableError(new Error("Command desktop_pick_file not found"))).toBe(true);

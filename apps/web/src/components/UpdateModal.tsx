@@ -3,6 +3,7 @@ import brand from "virtual:nexum-brand";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useCoreState } from "../core-store";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import {
   checkForUpdates,
   downloadAndInstallUpdate,
@@ -176,7 +177,7 @@ export default function UpdateModal({
         return (
           <div className="update-error" role="alert">
             <strong>{t("updater.errorTitle")}</strong>
-            {s.errorMessage && <span className="mono">{s.errorMessage}</span>}
+            {s.errorMessage && <span>{formatUserErrorMessage(s.errorMessage)}</span>}
             <div>
               <button type="button" className="button" disabled={action.pending} onClick={() => void retry()}>
                 {t("updater.retry")}

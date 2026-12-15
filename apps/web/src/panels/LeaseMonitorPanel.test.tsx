@@ -139,7 +139,7 @@ describe("LeaseMonitorPanel", () => {
     await settle();
     const alert = document.querySelector('[data-code="lease_fencing_rejected"]') as HTMLElement;
     expect(alert.textContent).toContain("リースのフェンシング検証で拒否されました");
-    expect(alert.textContent).toContain("stale epoch");
+    expect(alert.textContent).not.toContain("stale epoch");
   });
 
   it("監査ログをイベントで追記し、ターゲットで絞り込む", async () => {

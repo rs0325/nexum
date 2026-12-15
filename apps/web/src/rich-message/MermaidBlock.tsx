@@ -548,21 +548,21 @@ let mermaidRenderSeq = 0;
 export default function MermaidBlock({ source, streaming = false }: MermaidBlockProps) {
   const { t } = useTranslation();
   const [renderedState, setRenderedState] = useState<{ svg: string; renderId: string } | null>(null);
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
   const [showSource, setShowSource] = useState(false);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (streaming) {
       setRenderedState(null);
-      setErrorText(null);
+      setFailed(false);
       return;
     }
 
     let cancelled = false;
     mermaidRenderSeq += 1;
     const renderId = `nx-mermaid-${mermaidRenderSeq}`;
-    setErrorText(null);
+    setFailed(false);
 
     void (async () => {
       try {
@@ -580,7 +580,7 @@ export default function MermaidBlock({ source, streaming = false }: MermaidBlock
         if (cancelled) return;
         const clean = sanitizeMermaidSvg(rendered.svg, renderId);
         if (!clean) {
-          setErrorText("Empty or invalid SVG output");
+          setFailed(true);
           setRenderedState(null);
           return;
         }
@@ -588,7 +588,7 @@ export default function MermaidBlock({ source, streaming = false }: MermaidBlock
       } catch (err) {
         if (cancelled) return;
         setRenderedState(null);
-        setErrorText(err instanceof Error ? err.message : String(err));
+        setFailed(true);
       }
     })();
 
@@ -645,10 +645,9 @@ export default function MermaidBlock({ source, streaming = false }: MermaidBlock
         <pre className="rm-code-pre">
           <code>{source}</code>
         </pre>
-      ) : errorText ? (
+      ) : failed ? (
         <div className="rm-mermaid-error" role="alert">
           <p className="rm-mermaid-error-title">{t("richMessage.mermaidError")}</p>
-          <p className="rm-mermaid-error-detail mono">{errorText}</p>
           <pre className="rm-code-pre">
             <code>{source}</code>
           </pre>
