@@ -1427,7 +1427,8 @@
     "newInput": "New input",
     "cachedRead": "Cached read",
     "cacheWrite": "Cache write",
-    "output": "Output"
+    "output": "Output",
+    "contextUnavailable": "Context usage is not available yet."
   },
   "githubModal": {
     "title": "GitHub",

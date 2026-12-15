@@ -1110,7 +1110,12 @@ export default function GlossaryModal({ request, onClose }: { request: GlossaryM
   }, [connection]);
 
   const initialDraft = (req: GlossaryModalRequest) =>
-    req.term ? emptyDraft(req.term, workspaceId ? "workspace" : "global") : null;
+    req.term
+      ? {
+          ...emptyDraft(req.term, workspaceId ? "workspace" : "global"),
+          contextNote: Array.from(req.contextExcerpt?.trim() ?? "").slice(0, CONTEXT_NOTE_MAX).join(""),
+        }
+      : null;
   const [tab, setTab] = useState(request.tab);
   const [custom, setCustom] = useState(() => ({ seq: 0, draft: initialDraft(request) }));
   const [lastRequest, setLastRequest] = useState(request);

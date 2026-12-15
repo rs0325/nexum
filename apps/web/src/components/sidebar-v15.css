@@ -57,10 +57,10 @@
   height: 24px;
 }
 
-/* 220px 幅でも見切れないよう、グループ切替を 1 段目、新規セッションと追加・取込を 2 段目に置く。 */
+/* 220px〜280px 幅でも見切れないよう、グループ切替を 1 段目、新規セッションと追加を 2 段目に置く。 */
 .nx-sb-toolbar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--nx-space-1);
 }

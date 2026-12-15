@@ -1,10 +1,10 @@
 import type { NormalizedAgentEvent, PersistedSessionEvent, SessionSummary } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resetPromptSettingsForTests, setPromptSendKeybind } from "../composer/promptSettingsStore";
+import { getPromptSettings, resetPromptSettingsForTests, setPromptSendKeybind } from "../composer/promptSettingsStore";
 import { applyAgentEvent, emptyTimeline, latestContextUsage, type SessionTimeline } from "../core-store";
 import i18n from "../i18n";
-import type { PaneActions } from "../views/dockTypes";
+import type { PaneActions, SessionShellActions } from "../views/dockTypes";
 import { AgentSessionPanel, groupTurnParts, WorkProgressGroup } from "./AgentSessionPanel";
 import { mountPanel } from "./remoteTestSupport";
 
@@ -52,11 +52,13 @@ async function mount(
     events = [] as PersistedSessionEvent[],
     handlers = {} as Record<string, (params: unknown) => unknown>,
     paneActions,
+    shellActions,
   }: {
     overrides?: Partial<SessionSummary>;
     events?: PersistedSessionEvent[];
     handlers?: Record<string, (params: unknown) => unknown>;
     paneActions?: PaneActions;
+    shellActions?: SessionShellActions;
   } = {},
 ) {
   let current = session("s1", driverId, overrides);
@@ -82,9 +84,11 @@ async function mount(
       "glossary.list": () => ({ entries: [] }),
       ...handlers,
     },
-    <AgentSessionPanel sessionId="s1" onTitle={() => {}} paneActions={paneActions} />,
+    <AgentSessionPanel sessionId="s1" onTitle={() => {}} paneActions={paneActions} shellActions={shellActions} />,
   );
   const prompt = screen.getByRole("textbox", { name: "プロンプト" }) as HTMLTextAreaElement;
+  // Markdown ライブ編集は編集中（フォーカス中）だけ入力欄を出すため、実操作と同じく先にフォーカスする。
+  act(() => prompt.focus());
   return { ...mounted, prompt };
 }
 
@@ -479,9 +483,13 @@ describe("AgentSessionPanel", () => {
     persisted(10, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
   ];
 
-  it("連続する思考・ツールを既定で折りたたみ、件数とエラー件数を示し、展開すると全カードを時系列で表示する", async () => {
-    await mount("claude-cli", { events: WORK_HISTORY });
-    const toggle = await screen.findByRole("button", { name: /思考 1 · ツール 2/ });
+  /** 履歴の `created_at_ms` を `times` で差し替える（作業経過の時刻表示は履歴の時刻から求める）。 */
+  const timed = (times: number[]) => WORK_HISTORY.map((event, i) => ({ ...event, created_at_ms: times[i] }));
+  const WORK_TIMES = [0, 1_000, 2_000, 3_000, 30_000, 40_000, 100_000, 137_000, 140_000, 141_000];
+
+  it("連続する思考・ツールを既定で折りたたみ、履歴の時刻から作業時間とエラー件数を示し、展開すると全カードを時系列で表示する", async () => {
+    await mount("claude-cli", { events: timed(WORK_TIMES) });
+    const toggle = await screen.findByRole("button", { name: /2分15秒作業しました/ });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(toggle.textContent).toContain("エラー 1");
     expect(toggle.textContent).toContain("▸");
@@ -499,8 +507,8 @@ describe("AgentSessionPanel", () => {
 
   it("実行中の末尾作業区間はパルスと経過秒数・ツール件数・最新ツール名を表示する", async () => {
     await mount("claude-cli", {
-      overrides: { status: "running", last_turn_started_at_ms: Date.now() - 14_000 },
-      events: WORK_HISTORY.slice(0, 4),
+      overrides: { status: "running" },
+      events: timed(WORK_TIMES.map((ms) => Date.now() - 14_000 + ms / 1_000)).slice(0, 4),
     });
     const toggle = await screen.findByRole("button", { name: /^作業中 1\d秒（ツール 1 件・Bash）/ });
     expect(toggle.querySelector(".work-pulse")).toBeTruthy();
@@ -670,5 +678,48 @@ describe("AgentSessionPanel", () => {
 
     await mount("claude-cli");
     expect(within(document.querySelector<HTMLElement>(".agent-header")!).queryByRole("button", { name: "右に分割" })).toBeNull();
+  });
+
+  describe("RC2 アプリシェル配線", () => {
+    it("コンポーザーにセッション ID を付け、入力モード切替を設定へ保存する", async () => {
+      await mount("claude-cli");
+      expect(document.querySelector(".composer[data-composer-session-id='s1']")).toBeTruthy();
+      expect(getPromptSettings().composerInputMode).toBe("markdown_live");
+      fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+      expect(getPromptSettings().composerInputMode).toBe("raw");
+    });
+
+    it("タイムラインのファイル参照・URL をシェル操作へスコープ付きで振り分ける", async () => {
+      const shellActions: SessionShellActions = {
+        openFile: vi.fn(),
+        openUrl: vi.fn(),
+        openLocalHtml: vi.fn(),
+        registerGlossaryTerm: vi.fn(),
+      };
+      await mount("claude-cli", {
+        shellActions,
+        events: [
+          persisted(1, { kind: "turn_started", turn_id: "t1" }),
+          persisted(2, {
+            kind: "text_delta",
+            turn_id: "t1",
+            delta: "`apps/web/src/main.tsx:7` を参照。詳細は https://example.com/docs",
+          }),
+          persisted(3, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+        ],
+      });
+      const inline = await waitFor(() => {
+        const el = document.querySelector(".rm-inline-file-link") as HTMLElement | null;
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      });
+      fireEvent.click(inline);
+      expect(shellActions.openFile).toHaveBeenCalledWith(
+        { path: "apps/web/src/main.tsx", startLine: 7 },
+        { workspaceId: "w1", sessionId: "s1", workspaceRoot: "/w" },
+      );
+      fireEvent.click(document.querySelector("a.rm-link") as HTMLAnchorElement);
+      expect(shellActions.openUrl).toHaveBeenCalledWith("https://example.com/docs");
+    });
   });
 });

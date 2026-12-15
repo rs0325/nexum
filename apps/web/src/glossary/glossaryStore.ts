@@ -22,6 +22,8 @@ export type GlossaryModalTab = "settings" | "custom" | "builtin";
 export interface GlossaryModalRequest {
   tab: GlossaryModalTab;
   term?: string;
+  /** 追加フォームの文脈メモへ事前入力する、選択語の周辺文脈。 */
+  contextExcerpt?: string;
 }
 
 export interface BuiltinGlossary {

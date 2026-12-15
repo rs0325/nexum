@@ -2,7 +2,7 @@ import "./triage-inbox.css";
 import type { AttentionDecision, AttentionItem } from "@nexum/rpc-types";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision } from "../components/attention";
+import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent } from "../components/attention";
 import { useAction } from "../components/useAction";
 import { selectSortedAttentionItems, useCore, useCoreState } from "../core-store";
 
@@ -245,7 +245,8 @@ export default function TriageInboxView({ focusAttentionId }: { focusAttentionId
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!selected || pendingRef.current || isOneKeyBlocked(event)) return;
-      const decision = oneKeyDecision(selected, event.key);
+      const key = oneKeyFromEvent(event);
+      const decision = key && oneKeyDecision(selected, key);
       if (!decision) return;
       event.preventDefault();
       void decideRef.current(selected, decision);

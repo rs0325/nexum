@@ -1,3 +1,6 @@
+import type { FileLinkTarget } from "../file-viewer/fileLinkParser";
+import type { SettingsGlossaryRequest } from "../settings/SettingsModal";
+
 /** Dock に開くパネルの参照。パネル ID は `kind:id` 形式で一意にする。 */
 export type DockPanelRef =
   | { kind: "session"; sessionId: string }
@@ -57,4 +60,19 @@ export function dockPanelId(ref: DockPanelRef): string {
 
 export function dockPanelDescriptor(ref: DockPanelRef): DockPanelDescriptor {
   return { id: dockPanelId(ref), ref };
+}
+
+/** セッションのファイル・URL 参照の表示先。相対パスは `workspaceRoot` 基準で解決する。 */
+export interface SessionLinkScope {
+  workspaceId: string;
+  sessionId: string;
+  workspaceRoot?: string;
+}
+
+/** セッションパネルからアプリシェルのビューア・設定モーダルを開く操作。 */
+export interface SessionShellActions {
+  openFile: (target: FileLinkTarget, scope: SessionLinkScope) => void;
+  openUrl: (url: string) => void;
+  openLocalHtml: (target: FileLinkTarget, scope: SessionLinkScope) => void;
+  registerGlossaryTerm: (request: SettingsGlossaryRequest) => void;
 }

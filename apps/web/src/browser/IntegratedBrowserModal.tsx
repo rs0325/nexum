@@ -112,6 +112,8 @@ export function IntegratedBrowserModal({ source, rpc, onClose }: IntegratedBrows
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== "Escape") return;
+      // 子のコンテキストメニューは自身の Escape 処理で閉じる。
+      if (document.querySelector(".nx-context-menu")) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();

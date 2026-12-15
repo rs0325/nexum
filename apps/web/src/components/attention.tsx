@@ -1,6 +1,7 @@
 import "./attention.css";
 import type { AttentionDecision, AttentionItem } from "@nexum/rpc-types";
 import { useTranslation } from "react-i18next";
+import { formatCombo, matchesKeybind, useKeybindStore } from "../keybindings/keybindStore";
 
 /** 承認系の 3 択（`Approve` / `ApproveAlways` / `Deny`）で答える要対応か。 */
 export function usesApproval(item: AttentionItem): boolean {
@@ -35,9 +36,24 @@ export function oneKeyDecision(item: AttentionItem, key: string, allowed = "yan1
   return option && !usesApproval(item) ? { kind: "select_option", option_id: option.option_id } : null;
 }
 
-/** キー長押しの自動リピート・テキスト入力中・IME 変換中・修飾キー併用時はワンキー回答を発火させない。 */
+/**
+ * ワンキー回答の判定キー。承認・拒否はキーバインド設定（`attention.approve` / `attention.deny`）で判定し、
+ * 修飾キー付きの割り当て（`Ctrl+Y` など）も受け付ける。既定の `y` / `n` を別キーへ割り当て直した場合は元のキーを無効にする。
+ * それ以外のワンキー（`a` / `1-9`）は修飾キー併用時を除き押下キーをそのまま返す。
+ */
+export function oneKeyFromEvent(event: KeyboardEvent): string | null {
+  if (matchesKeybind(event, "attention.approve")) return "y";
+  if (matchesKeybind(event, "attention.deny")) return "n";
+  if (event.ctrlKey || event.metaKey || event.altKey) return null;
+  // 仮想キーボード等で物理キーが取れない場合は、押下文字だけで判定する。
+  if (!event.code) return event.key;
+  return event.key === "y" || event.key === "n" ? null : event.key;
+}
+
+/** 処理済み・キー長押しの自動リピート・IME 変換中・モーダル表示中・テキスト入力中はワンキー回答を発火させない。 */
 export function isOneKeyBlocked(event: KeyboardEvent): boolean {
-  if (event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return true;
+  if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229) return true;
+  if (document.querySelector('[aria-modal="true"]')) return true;
   const target = event.target;
   if (!(target instanceof HTMLElement)) return false;
   return target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
@@ -56,13 +72,16 @@ export function AttentionQuickActions({
   showKeys?: boolean;
 }) {
   const { t } = useTranslation();
+  const keybinds = useKeybindStore();
   if (usesApproval(item)) {
-    const buttons: { decision: AttentionDecision; label: string; key: string; tone: string }[] = [
-      { decision: { kind: "approve" }, label: t("attention.approve"), key: "y", tone: "approve" },
+    const approveKey = keybinds["attention.approve"];
+    const denyKey = keybinds["attention.deny"];
+    const buttons: { decision: AttentionDecision; label: string; key: string; hint: string | null; tone: string }[] = [
+      { decision: { kind: "approve" }, label: t("attention.approve"), key: "y", hint: approveKey && formatCombo(approveKey), tone: "approve" },
       ...(allowsApproveAlways(item)
-        ? [{ decision: { kind: "approve_always" } as AttentionDecision, label: t("attention.approveAlways"), key: "a", tone: "approve" }]
+        ? [{ decision: { kind: "approve_always" } as AttentionDecision, label: t("attention.approveAlways"), key: "a", hint: "a", tone: "approve" }]
         : []),
-      { decision: { kind: "deny" }, label: t("attention.deny"), key: "n", tone: "deny" },
+      { decision: { kind: "deny" }, label: t("attention.deny"), key: "n", hint: denyKey && formatCombo(denyKey), tone: "deny" },
     ];
     return (
       <div className="attention-actions">
@@ -76,7 +95,7 @@ export function AttentionQuickActions({
             onClick={() => onDecide(button.decision)}
           >
             {button.label}
-            {showKeys && <kbd>{button.key}</kbd>}
+            {showKeys && button.hint && <kbd>{button.hint}</kbd>}
           </button>
         ))}
       </div>

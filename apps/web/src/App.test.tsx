@@ -1,6 +1,6 @@
 import type { DaemonEvent, NexumBootstrapConfig, SessionSummary } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { useEffect } from "react";
+import { useEffect, useImperativeHandle, type ReactNode, type Ref } from "react";
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -11,16 +11,28 @@ import i18n, { LANGUAGE_STORAGE_KEY } from "./i18n";
 import { glossaryStoreFor } from "./glossary/glossaryStore";
 import { FakeWebSocket, jsonResponse } from "./test-support";
 import { THEME_STORAGE_KEY } from "./theme";
+import { getPromptSettings, resetPromptSettingsForTests } from "./composer/promptSettingsStore";
 import { resetRightPanePrefsForTests } from "./right-pane/rightPanePrefs";
+import type { SettingsModalProps, SettingsTab } from "./settings/SettingsModal";
 import type { NewSessionRequest, RightInspectorPaneProps } from "./right-pane/types";
 import { resetUiReadyForTest } from "./ui-ready";
-import type { DockOpenRequest } from "./views/dockTypes";
+import type { DockOpenRequest, SessionShellActions } from "./views/dockTypes";
+import type { WorkspaceDockHandle } from "./views/WorkspaceDockView";
 
-const dockProps = vi.hoisted(() => [] as { workspaceId: string; openRequest: DockOpenRequest | null }[]);
+interface DockMockProps {
+  workspaceId: string;
+  openRequest: DockOpenRequest | null;
+  onRequestNewSession?: (workspaceId: string) => void;
+  sessionShellActions?: SessionShellActions;
+  ref?: Ref<WorkspaceDockHandle>;
+}
+const dockProps = vi.hoisted(() => [] as DockMockProps[]);
 const dockLifecycle = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }));
+const dockHandle = vi.hoisted(() => ({ openPanel: vi.fn(), splitActivePane: vi.fn(), closeActivePane: vi.fn(), multi: false }));
 vi.mock("./views/WorkspaceDockView", () => ({
-  default: (props: { workspaceId: string; openRequest: DockOpenRequest | null }) => {
+  default: (props: DockMockProps) => {
     dockProps.push(props);
+    useImperativeHandle(props.ref, () => dockHandle, []);
     useEffect(() => {
       dockLifecycle.mounts++;
       return () => {
@@ -29,8 +41,19 @@ vi.mock("./views/WorkspaceDockView", () => ({
     }, []);
     return (
       <div data-testid="dock">
-        {props.workspaceId}
+        <span>{props.workspaceId}</span>
         <input aria-label="dock-state" />
+        <div className="nx-split-root" data-multi={dockHandle.multi}>
+          <div className="agent-panel" data-session-id="s1">
+            <div className="timeline">
+              <p data-testid="timeline-text">API</p>
+              <p data-testid="timeline-long">{"x".repeat(40)}</p>
+            </div>
+            <div className="composer" data-composer-session-id="s1">
+              <textarea aria-label="composer-input" />
+            </div>
+          </div>
+        </div>
       </div>
     );
   },
@@ -59,14 +82,29 @@ vi.mock("./right-pane/RightInspectorPane", () => {
     },
   };
 });
+const settingsProps = vi.hoisted(() => [] as SettingsModalProps[]);
 vi.mock("./settings/SettingsModal", () => {
   lazyLoads.settings++;
   return {
-    default: ({ onClose }: { onClose: () => void }) => (
-      <button type="button" data-testid="settings-modal" onClick={onClose}>
-        settings-close
-      </button>
-    ),
+    default: (props: SettingsModalProps) => {
+      settingsProps.push(props);
+      const renderers: Partial<Record<SettingsTab, (() => ReactNode) | undefined>> = {
+        keybindings: props.renderKeybindingsTab,
+        glossary: props.renderGlossaryTab,
+        remoteAccess: props.renderRemoteAccessTab,
+        import: props.renderImportTab,
+        about: props.renderAboutTab,
+      };
+      const renderTab = renderers[props.initialTab ?? "general"];
+      return (
+        <div data-testid="settings-modal" data-tab={props.initialTab ?? "general"}>
+          <button type="button" onClick={props.onClose}>
+            settings-close
+          </button>
+          {renderTab?.()}
+        </div>
+      );
+    },
   };
 });
 vi.mock("./desktop-close/CloseConfirmModal", () => {
@@ -85,8 +123,12 @@ vi.mock("./components/SessionCreateModal", () => ({
     return <div data-testid="session-create" />;
   },
 }));
+const canvasProps = vi.hoisted(() => [] as { workspaceId: string; activeSessionId?: string | null; onOpenSession?: (w: string, s: string) => void }[]);
 vi.mock("./views/WorkflowCanvasView", () => ({
-  default: ({ workspaceId }: { workspaceId: string }) => <div data-testid="canvas">{workspaceId}</div>,
+  default: (props: { workspaceId: string; activeSessionId?: string | null; onOpenSession?: (w: string, s: string) => void }) => {
+    canvasProps.push(props);
+    return <div data-testid="canvas">{props.workspaceId}</div>;
+  },
 }));
 vi.mock("./views/TriageInboxView", () => ({
   default: ({ focusAttentionId }: { focusAttentionId?: string | null }) => (
@@ -147,25 +189,41 @@ vi.mock("./components/ResourceMonitorModal", () => ({
     </button>
   ),
 }));
+const glossaryRequests = vi.hoisted(() => [] as unknown[]);
 vi.mock("./glossary/GlossaryModal", () => ({
-  default: ({ request, onClose }: { request: { tab: string; term?: string }; onClose: () => void }) => (
-    <button type="button" data-testid="glossary-modal" data-tab={request.tab} onClick={onClose}>
-      glossary-close
-    </button>
-  ),
+  default: ({ request, onClose }: { request: { tab: string; term?: string }; onClose: () => void }) => {
+    glossaryRequests.push(request);
+    return (
+      <>
+        <button type="button" data-testid="glossary-modal" data-tab={request.tab} onClick={onClose}>
+          glossary-close
+        </button>
+        <input aria-label="glossary-draft" />
+      </>
+    );
+  },
 }));
-vi.mock("./views/HarnessStudioView", () => ({
-  default: ({ workspaceId }: { workspaceId: string }) => (
-    <div data-testid="studio">
-      {workspaceId}
-      <input aria-label="studio-input" />
-      <textarea aria-label="studio-textarea" />
-      <select aria-label="studio-select">
-        <option value="a" />
-      </select>
-    </div>
-  ),
-}));
+const modalProps = vi.hoisted(() => ({}) as Record<string, Record<string, unknown>>);
+function modalMock(testId: string) {
+  return {
+    default: (props: Record<string, unknown> & { onClose: () => void }) => {
+      modalProps[testId] = props;
+      return (
+        <button type="button" data-testid={testId} onClick={props.onClose}>
+          {testId}-close
+        </button>
+      );
+    },
+  };
+}
+vi.mock("./modals/HarnessSettingsModal", () => modalMock("harness-modal"));
+vi.mock("./modals/UsageModal", () => modalMock("usage-modal"));
+vi.mock("./modals/GithubModal", () => modalMock("github-modal"));
+vi.mock("./modals/RemoteToolsModal", () => modalMock("remote-tools-modal"));
+vi.mock("./file-viewer/FileViewerModal", () => modalMock("file-viewer"));
+vi.mock("./browser/IntegratedBrowserModal", () => modalMock("integrated-browser"));
+vi.mock("./components/AboutNoticesModal", () => modalMock("about-notices"));
+vi.mock("./keybindings/KeybindingsSettingsPanel", () => ({ default: () => <div data-testid="keybindings-panel" /> }));
 
 const rpcResults: Record<string, unknown> = {
   "system.info": { app_name: "Nexum", daemon_name: "nexumd", version: "0.2", pid: 1, uptime_ms: 100 },
@@ -241,6 +299,10 @@ describe("App", () => {
     localStorage.clear();
     resetRightPanePrefsForTests();
     resetAppearanceSettingsForTests();
+    resetPromptSettingsForTests();
+    settingsProps.length = 0;
+    canvasProps.length = 0;
+    dockHandle.multi = false;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -452,10 +514,11 @@ describe("App", () => {
   it("初回接続のハイドレーション後にサイドバーと遅延 Dock を表示し、セッション選択を Dock へ渡す", async () => {
     const connection = await renderHydrated();
     expect(screen.getAllByText("alpha-repo").length).toBeGreaterThan(0);
-    expect((screen.getByRole("combobox", { name: "アクティブなワークスペース" }) as HTMLSelectElement).value).toBe("w1");
+    // 左上のワークスペース切替は廃止し、サイドバーのグループで切り替える。
+    expect(screen.queryByRole("combobox", { name: "アクティブなワークスペース" })).toBeNull();
     expect(screen.getByRole("status").textContent).toContain("接続済み");
     expect(await screen.findByText("develop")).toBeTruthy();
-    expect((await screen.findByTestId("dock")).textContent).toBe("w1");
+    expect((await screen.findByTestId("dock")).firstChild?.textContent).toBe("w1");
 
     fireEvent.click(screen.getByText("Fix login"));
     await vi.waitFor(() =>
@@ -504,32 +567,19 @@ describe("App", () => {
     connection.stop();
   });
 
-  it("ヘッダの Harness Studio ボタンで遅延ビューを開き、実行中ワークフロー数を示し、Alt+数字の 3 ビュー切替も維持する", async () => {
+  it("ハーネス設定ボタンで遅延モーダルを開いて実行中ワークフロー数を示し、ビューは Dock / Canvas / Inbox の 3 つに限る", async () => {
     const connection = await renderHydrated();
-    const studioButton = screen.getByRole("button", { name: /Harness Studio/ });
-    await vi.waitFor(() => expect(screen.getByLabelText("実行中のワークフロー 1 件").textContent).toBe("1"));
-    expect(screen.queryByTestId("studio")).toBeNull();
+    const views = within(screen.getByRole("group", { name: "表示ビュー" })).getAllByRole("button");
+    expect(views.map((button) => button.textContent?.replace(/\d+$/, ""))).toEqual(["Dock", "Canvas", "Inbox"]);
+    const harness = screen.getByRole("button", { name: "ハーネス設定" });
+    await vi.waitFor(() => expect(within(harness).getByLabelText("実行中のワークフロー 1 件").textContent).toBe("1"));
+    expect(screen.queryByTestId("harness-modal")).toBeNull();
 
-    fireEvent.click(studioButton);
-    expect((await screen.findByTestId("studio")).textContent).toBe("w1");
-    expect(studioButton.getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByTestId("dock").closest(".workbench-layer")?.hasAttribute("hidden")).toBe(true);
-
-    // Studio の入力欄にフォーカスがある間の Alt+数字はビューを切り替えない。
-    for (const label of ["studio-input", "studio-textarea", "studio-select"]) {
-      const field = screen.getByLabelText(label);
-      field.focus();
-      for (const [key, code] of [["1", "Digit1"], ["2", "Digit2"], ["3", "Digit3"]]) {
-        fireEvent.keyDown(field, { key, code, altKey: true });
-      }
-    }
-    expect(screen.getByTestId("studio")).toBeTruthy();
-    expect(studioButton.getAttribute("aria-pressed")).toBe("true");
-
-    fireEvent.keyDown(window, { key: "2", code: "Digit2", altKey: true });
-    await screen.findByTestId("canvas");
-    expect(screen.queryByTestId("studio")).toBeNull();
-    expect(dockLifecycle.unmounts).toBe(0);
+    fireEvent.click(harness);
+    fireEvent.click(await screen.findByTestId("harness-modal"));
+    expect(modalProps["harness-modal"].workspaceId).toBe("w1");
+    expect(screen.queryByTestId("harness-modal")).toBeNull();
+    expect(screen.getByTestId("dock").closest(".workbench-layer")?.hasAttribute("hidden")).toBe(false);
     connection.stop();
   });
 
@@ -553,31 +603,32 @@ describe("App", () => {
     fireEvent.click(drawer);
     expect(screen.getByText("Fix login")).toBeTruthy();
 
+    // 遠隔アクセス設定・引継ぎは設定モーダルの該当タブへ埋め込む。
     fireEvent.click(nav.getByRole("button", { name: "その他" }));
     fireEvent.click(nav.getByRole("button", { name: "遠隔アクセス設定" }));
-    await screen.findByTestId("remote-settings");
+    expect((await screen.findByTestId("settings-modal")).dataset.tab).toBe("remoteAccess");
+    expect((await screen.findByTestId("remote-settings")).closest(".nx-settings-embedded-host")).toBeTruthy();
     fireEvent.click(nav.getByRole("button", { name: "その他" }));
     fireEvent.click(nav.getByRole("button", { name: "会話を引き継ぐ" }));
+    await vi.waitFor(() => expect(screen.getByTestId("settings-modal").dataset.tab).toBe("import"));
     fireEvent.click(await screen.findByTestId("session-import"));
     expect(screen.queryByTestId("session-import")).toBeNull();
+    expect(screen.queryByTestId("settings-modal")).toBeNull();
     await vi.waitFor(() =>
       expect(dockProps[dockProps.length - 1].openRequest?.ref).toEqual({ kind: "session", sessionId: "s1" }),
     );
     connection.stop();
   });
 
-  it("ワークスペース 0 件でもトップバー・ウェルカム CTA・サイドバーから引継ぎモーダルを開ける", async () => {
+  it("ワークスペース 0 件ではウェルカム CTA から設定モーダルの引継ぎタブを開き、トップバー・サイドバーには引継ぎボタンを置かない", async () => {
     const connection = await renderHydrated("t", {}, { "workspace.list": { workspaces: [] }, "session.list": { sessions: [] } });
-    const entries = [
-      () => document.querySelector<HTMLButtonElement>(".topbar-import")!,
-      () => screen.getByRole("button", { name: "他のツールの会話を引き継ぐ" }),
-      () => within(screen.getByRole("complementary")).getByRole("button", { name: "会話を引き継ぐ" }),
-    ];
-    for (const entry of entries) {
-      fireEvent.click(entry());
-      fireEvent.click(await screen.findByTestId("session-import-close"));
-      expect(screen.queryByTestId("session-import")).toBeNull();
-    }
+    expect(document.querySelector(".topbar-import")).toBeNull();
+    expect(within(screen.getByRole("complementary")).queryByRole("button", { name: "会話を引き継ぐ" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "他のツールの会話を引き継ぐ" }));
+    expect((await screen.findByTestId("settings-modal")).dataset.tab).toBe("import");
+    fireEvent.click(await screen.findByTestId("session-import-close"));
+    fireEvent.click(screen.getByText("settings-close"));
+    expect(screen.queryByTestId("settings-modal")).toBeNull();
     connection.stop();
   });
 
@@ -587,14 +638,15 @@ describe("App", () => {
       "workspace.list": { workspaces: [(rpcResults["workspace.list"] as { workspaces: unknown[] }).workspaces[0], beta] },
     });
     await vi.waitFor(() => expect(dockProps[dockProps.length - 1]?.workspaceId).toBe("w1"));
-    fireEvent.click(document.querySelector<HTMLButtonElement>(".topbar-import")!);
+    const nav = within(screen.getByRole("navigation", { name: "モバイルナビゲーション" }));
+    fireEvent.click(nav.getByRole("button", { name: "その他" }));
+    fireEvent.click(nav.getByRole("button", { name: "会話を引き継ぐ" }));
     fireEvent.click(await screen.findByTestId("session-import-w2"));
     await vi.waitFor(() => {
       const last = dockProps[dockProps.length - 1];
       expect(last.workspaceId).toBe("w2");
       expect(last.openRequest).toMatchObject({ workspaceId: "w2", ref: { kind: "session", sessionId: "s2" } });
     });
-    expect((screen.getByRole("combobox", { name: "アクティブなワークスペース" }) as HTMLSelectElement).value).toBe("w2");
     connection.stop();
   });
 
@@ -634,22 +686,43 @@ describe("App", () => {
     connection.stop();
   });
 
-  it("トップバーとモバイルナビから略語辞書モーダルを遅延表示し、遠隔認証画面へ移ると閉じる", async () => {
+  it("略語辞書は設定モーダルの辞書タブへ集約し、辞書ストアの表示要求も同じタブで受け、遠隔認証画面へ移ると閉じる", async () => {
     const connection = await renderHydrated("");
-    fireEvent.click(screen.getByRole("button", { name: "略語辞書・用語アシスト" }));
-    const modal = await screen.findByTestId("glossary-modal", {}, { timeout: 3000 });
-    expect(modal.getAttribute("data-tab")).toBe("settings");
-    fireEvent.click(modal);
-    expect(screen.queryByTestId("glossary-modal")).toBeNull();
-
+    expect(screen.queryByRole("button", { name: "略語辞書・用語アシスト" })).toBeNull();
     const nav = within(screen.getByRole("navigation", { name: "モバイルナビゲーション" }));
     fireEvent.click(nav.getByRole("button", { name: "その他" }));
     fireEvent.click(nav.getByRole("button", { name: "略語辞書・アシスト" }));
-    await screen.findByTestId("glossary-modal", {}, { timeout: 3000 });
+    expect((await screen.findByTestId("settings-modal")).dataset.tab).toBe("glossary");
+    const modal = await screen.findByTestId("glossary-modal", {}, { timeout: 3000 });
+    expect(modal.getAttribute("data-tab")).toBe("settings");
+    fireEvent.click(screen.getByText("settings-close"));
+
+    // 用語ポップオーバー等からの要求（辞書ストア経由）も設定モーダルの辞書タブで開く。
+    act(() => glossaryStoreFor(connection).openModal("custom", "LGTM"));
+    expect((await screen.findByTestId("glossary-modal")).getAttribute("data-tab")).toBe("custom");
+    expect(glossaryStoreFor(connection).getState().modal).toBeNull();
 
     act(() => FakeWebSocket.latest.serverClose(4401));
     await screen.findByTestId("remote-auth-gate", {}, { timeout: 3000 });
     expect(screen.queryByTestId("glossary-modal")).toBeNull();
+    expect(screen.queryByTestId("settings-modal")).toBeNull();
+    connection.stop();
+  });
+
+  it("設定モーダルの辞書タブは親の再レンダーで表示要求を作り直さず、入力中のフォームを保持する", async () => {
+    const connection = await renderHydrated();
+    const nav = within(screen.getByRole("navigation", { name: "モバイルナビゲーション" }));
+    fireEvent.click(nav.getByRole("button", { name: "その他" }));
+    fireEvent.click(nav.getByRole("button", { name: "略語辞書・アシスト" }));
+    const draft = (await screen.findByLabelText("glossary-draft", {}, { timeout: 3000 })) as HTMLInputElement;
+    fireEvent.change(draft, { target: { value: "入力中" } });
+    glossaryRequests.length = 0;
+
+    fireEvent.click(screen.getByRole("button", { name: "サイドバーの表示を切り替え" }));
+    fireEvent.click(screen.getByRole("button", { name: "サイドバーの表示を切り替え" }));
+    expect(glossaryRequests.length).toBeGreaterThan(0);
+    expect(new Set(glossaryRequests).size).toBe(1);
+    expect((screen.getByLabelText("glossary-draft") as HTMLInputElement).value).toBe("入力中");
     connection.stop();
   });
 
@@ -794,21 +867,27 @@ describe("App", () => {
     expect(screen.getByText(/VITE_NEXUM_AUTH_TOKEN/)).toBeTruthy();
   });
 
-  it("ヘッダから言語とテーマを切り替え brand.cliName 由来のキーへ保存する", async () => {
+  it("言語・テーマ・アプリ情報はトップバーから外し、設定モーダルのテーマ切替を brand.cliName 由来のキーへ保存する", async () => {
     expect(LANGUAGE_STORAGE_KEY).toBe(`${brand.cliName}.language`);
     expect(THEME_STORAGE_KEY).toBe(`${brand.cliName}.theme`);
+    const connection = await renderHydrated();
+    const topbar = within(document.querySelector<HTMLElement>(".topbar")!);
+    expect(topbar.queryByRole("group", { name: "表示言語" })).toBeNull();
+    expect(topbar.queryByRole("button", { name: /テーマに切り替え/ })).toBeNull();
+    expect(topbar.queryByRole("button", { name: "アプリ情報とライセンス" })).toBeNull();
 
-    render(<App connection={new DaemonConnection(null)} />);
-    fireEvent.click(screen.getByRole("button", { name: "English" }));
-    // 英語の翻訳は遅延チャンクから読み込んでから切り替わる。
-    await vi.waitFor(() => expect(screen.getByRole("status").textContent).toContain("Not configured"));
-    expect(document.documentElement.lang).toBe("en");
-    expect(localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe("en");
-
-    fireEvent.click(screen.getByRole("button", { name: "Switch to light theme" }));
+    fireEvent.click(screen.getByRole("button", { name: "設定を開く" }));
+    await screen.findByTestId("settings-modal");
+    const props = settingsProps[settingsProps.length - 1];
+    act(() => props.onThemeChange?.("light"));
     expect(document.documentElement.dataset.theme).toBe("light");
     expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe("light");
+    expect(settingsProps[settingsProps.length - 1].theme).toBe("light");
+    act(() => props.onComposerInputModeChange?.("raw"));
+    expect(getPromptSettings().composerInputMode).toBe("raw");
+    connection.stop();
   });
+
   describe("v1.5 シェル統合", () => {
     function windowBridge(platform: NexumWindowBridge["platform"]) {
       let maximizeChanged: (maximized: boolean) => void = () => {};
@@ -835,8 +914,8 @@ describe("App", () => {
       fireEvent.keyDown(window, { code: "KeyB", key: "b", ctrlKey: true });
       expect(screen.queryByText("Fix login")).toBeNull();
       expect(localStorage.getItem(`${brand.cliName}.leftPaneOpen`)).toBe("false");
-      fireEvent.keyDown(window, { code: "KeyB", key: "b", metaKey: true });
-      expect(screen.getByText("Fix login")).toBeTruthy();
+      fireEvent.keyDown(window, { code: "KeyB", key: "b", ctrlKey: true });
+      expect(await screen.findByText("Fix login")).toBeTruthy();
 
       fireEvent.keyDown(screen.getByLabelText("dock-state"), { code: "KeyB", key: "b", ctrlKey: true });
       fireEvent.keyDown(window, { code: "KeyB", key: "b", ctrlKey: true, isComposing: true });
@@ -887,9 +966,11 @@ describe("App", () => {
     it("トップバーの歯車とモバイルナビから遅延の統合設定モーダルを開き、モバイルナビから右インスペクターも開ける", async () => {
       const connection = await renderHydrated();
       expect(screen.queryByTestId("settings-modal")).toBeNull();
-      expect(lazyLoads.settings).toBe(0);
+      // 遅延チャンクはファイル内で 1 度だけ読み込まれる（先行テストで読み込み済みでも 1 回に留まる）。
+      expect(lazyLoads.settings).toBeLessThanOrEqual(1);
       fireEvent.click(screen.getByRole("button", { name: "設定を開く" }));
-      fireEvent.click(await screen.findByTestId("settings-modal", {}, { timeout: 3000 }));
+      await screen.findByTestId("settings-modal", {}, { timeout: 3000 });
+      fireEvent.click(screen.getByText("settings-close"));
       expect(lazyLoads.settings).toBe(1);
       expect(screen.queryByTestId("settings-modal")).toBeNull();
 
@@ -983,7 +1064,8 @@ describe("App", () => {
         type: "attention_created",
         item: { ...(rpcResults["attention.list"] as { items: Extract<DaemonEvent, { type: "attention_created" }>["item"][] }).items[0], attention_id: "a2" },
       });
-      expect(playSound.mock.calls.map(([kind]) => kind)).toEqual(["complete", "error", "error", "attention"]);
+      // 通知音の合成処理は初回再生時に動的 import で読み込む。
+      await vi.waitFor(() => expect(playSound.mock.calls.map(([kind]) => kind)).toEqual(["complete", "error", "error", "attention"]));
       connection.stop();
     });
 
@@ -1011,11 +1093,248 @@ describe("App", () => {
       await screen.findByTestId("right-pane");
       await vi.waitFor(() => expect(rightPaneProps[rightPaneProps.length - 1].activeSessionId).toBe("s1"));
 
-      fireEvent.change(screen.getByRole("combobox", { name: "アクティブなワークスペース" }), { target: { value: "w2" } });
+      fireEvent.click(screen.getByText("beta-repo", { selector: ".nx-sb-group-name" }));
       await vi.waitFor(() => expect(rightPaneProps[rightPaneProps.length - 1].workspace?.workspace_id).toBe("w2"));
       expect(rightPaneProps.filter((props) => props.workspace?.workspace_id === "w2").map((props) => props.activeSessionId)).not.toContain("s1");
       expect(rightPaneProps[rightPaneProps.length - 1].activeSessionId).toBeNull();
       expect(glossaryStoreFor(connection).getState()).toMatchObject({ workspaceId: "w2", projectId: null, sessionId: null });
+      connection.stop();
+    });
+  });
+  describe("RC2 アプリシェル統合", () => {
+    const keyDown = (target: Window | Element, init: KeyboardEventInit) => fireEvent.keyDown(target, init);
+
+    it("トップバーは左ゾーン・ドラッグ余白・右ゾーン・ウィンドウ操作の単一行で、右ゾーンにツール群だけを置く", async () => {
+      window.__NEXUM_WINDOW__ = {
+        minimize: vi.fn(async () => {}),
+        toggleMaximize: vi.fn(async () => {}),
+        isMaximized: vi.fn(async () => false),
+        startDragging: vi.fn(async () => {}),
+        requestClose: vi.fn(async () => {}),
+        platform: "windows",
+        customTitlebar: true,
+        onMaximizeChanged: vi.fn(() => () => {}),
+      };
+      const connection = await renderHydrated();
+      const topbar = document.querySelector<HTMLElement>(".topbar")!;
+      expect([...topbar.children].map((child) => child.className)).toEqual([
+        "topbar-left",
+        "topbar-drag-spacer",
+        "topbar-actions",
+        "window-controls",
+      ]);
+      const actions = within(topbar.querySelector<HTMLElement>(".topbar-actions")!);
+      expect(actions.getAllByRole("button").map((button) => button.getAttribute("aria-label"))).toEqual([
+        "ハーネス設定",
+        "GitHub",
+        "使用量",
+        "リソースモニター",
+        "設定を開く",
+        "右ペインの表示を切り替え",
+      ]);
+      expect(actions.getByRole("status").textContent).toContain("接続済み");
+
+      // 中央の余白はドラッグ・ダブルクリック最大化を受ける。
+      const spacer = topbar.querySelector<HTMLElement>(".topbar-drag-spacer")!;
+      fireEvent.mouseDown(spacer, { button: 0, detail: 1 });
+      fireEvent.mouseDown(spacer, { button: 0, detail: 2 });
+      expect(window.__NEXUM_WINDOW__.startDragging).toHaveBeenCalledTimes(1);
+      expect(window.__NEXUM_WINDOW__.toggleMaximize).toHaveBeenCalledTimes(1);
+      connection.stop();
+    });
+
+    it("空白領域・ヘッダ・ボタンでは標準の右クリックメニューを抑止し、入力欄と子の独自メニューは妨げない", async () => {
+      const connection = await renderHydrated();
+      expect(fireEvent.contextMenu(document.querySelector(".topbar")!)).toBe(false);
+      expect(fireEvent.contextMenu(screen.getByRole("button", { name: "設定を開く" }))).toBe(false);
+      expect(fireEvent.contextMenu(screen.getByTestId("dock"))).toBe(false);
+      expect(fireEvent.contextMenu(screen.getByLabelText("dock-state"))).toBe(true);
+      expect(fireEvent.contextMenu(screen.getByLabelText("composer-input"))).toBe(true);
+      // サイドバーのセッション行は独自メニューを出すため、選択テキスト用メニューは重ねない。
+      fireEvent.contextMenu(screen.getByText("Fix login"), { clientX: 5, clientY: 5 });
+      await screen.findByRole("menuitem", { name: "名前を変更" });
+      expect(screen.queryByRole("menuitem", { name: "コピー" })).toBeNull();
+      connection.stop();
+    });
+
+    it("タイムラインの選択テキストを右クリックするとコピーと辞書登録を出し、登録で設定モーダルの辞書タブを開く", async () => {
+      Object.defineProperty(Range.prototype, "getBoundingClientRect", {
+        configurable: true,
+        value: () => new DOMRect(10, 10, 40, 16),
+      });
+      try {
+        const connection = await renderHydrated();
+        const select = (element: HTMLElement) => {
+          const range = document.createRange();
+          range.selectNodeContents(element);
+          const selection = window.getSelection()!;
+          selection.removeAllRanges();
+          selection.addRange(range);
+        };
+
+        select(screen.getByTestId("timeline-long"));
+        expect(fireEvent.contextMenu(screen.getByTestId("timeline-long"), { clientX: 20, clientY: 20 })).toBe(false);
+        expect(await screen.findByRole("menuitem", { name: "コピー" })).toBeTruthy();
+        // 32 コードポイントを超える選択は辞書登録の対象にしない。
+        expect(screen.queryByRole("menuitem", { name: /辞書に登録/ })).toBeNull();
+        fireEvent.keyDown(document.activeElement ?? window, { key: "Escape" });
+        await vi.waitFor(() => expect(screen.queryByRole("menuitem", { name: "コピー" })).toBeNull());
+
+        select(screen.getByTestId("timeline-text"));
+        fireEvent.contextMenu(screen.getByTestId("timeline-text"), { clientX: 20, clientY: 20 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "「API」を辞書に登録…" }));
+        expect((await screen.findByTestId("settings-modal")).dataset.tab).toBe("glossary");
+        expect(settingsProps[settingsProps.length - 1].initialGlossaryRequest).toMatchObject({
+          term: "API",
+          workspaceId: "w1",
+          sessionId: "s1",
+        });
+        expect((await screen.findByTestId("glossary-modal")).getAttribute("data-tab")).toBe("custom");
+        expect(glossaryStoreFor(connection).getState()).toMatchObject({ workspaceId: "w1", sessionId: "s1" });
+        window.getSelection()?.removeAllRanges();
+        connection.stop();
+      } finally {
+        delete (Range.prototype as { getBoundingClientRect?: unknown }).getBoundingClientRect;
+      }
+    });
+
+    it("keybindStore の割当てで再読込・分割・モーダル・新規セッション・検索・入力モードを一元的に実行する", async () => {
+      dockHandle.splitActivePane.mockClear();
+      dockHandle.closeActivePane.mockClear();
+      const connection = await renderHydrated();
+      const reconnect = vi.spyOn(connection, "reconnect").mockImplementation(() => {});
+
+      // Mod+R は状態を再同期し、Shift+Mod+R（リソースモニター）とは衝突しない。
+      expect(keyDown(window, { key: "r", code: "KeyR", ctrlKey: true })).toBe(false);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+      keyDown(window, { key: "R", code: "KeyR", ctrlKey: true, shiftKey: true });
+      fireEvent.click(await screen.findByTestId("resource-monitor"));
+      expect(reconnect).toHaveBeenCalledTimes(1);
+
+      keyDown(window, { key: "\\", code: "Backslash", ctrlKey: true });
+      keyDown(window, { key: "|", code: "Backslash", ctrlKey: true, shiftKey: true });
+      expect(dockHandle.splitActivePane.mock.calls).toEqual([["horizontal"], ["vertical"]]);
+      // 単一ペインでは閉じる操作を受け付けず、既定動作も妨げない。
+      expect(keyDown(window, { key: "w", code: "KeyW", ctrlKey: true })).toBe(true);
+      expect(dockHandle.closeActivePane).not.toHaveBeenCalled();
+
+      for (const [code, testId] of [
+        ["KeyH", "harness-modal"],
+        ["KeyU", "usage-modal"],
+        ["KeyG", "github-modal"],
+        ["KeyL", "remote-tools-modal"],
+      ]) {
+        keyDown(window, { key: code.slice(3), code, ctrlKey: true, shiftKey: true });
+        fireEvent.click(await screen.findByTestId(testId));
+        expect(screen.queryByTestId(testId)).toBeNull();
+      }
+      keyDown(window, { key: ",", code: "Comma", ctrlKey: true });
+      await screen.findByTestId("settings-modal");
+      fireEvent.click(screen.getByText("settings-close"));
+
+      keyDown(window, { key: "n", code: "KeyN", ctrlKey: true });
+      await screen.findByTestId("session-create");
+      expect(sessionCreateProps[sessionCreateProps.length - 1]).toMatchObject({ initialWorkspaceId: "w1" });
+
+      keyDown(window, { key: "k", code: "KeyK", ctrlKey: true });
+      await vi.waitFor(() =>
+        expect(document.activeElement).toBe(document.querySelector(".sidebar .nx-sb-header input[type='search']")),
+      );
+
+      // 入力モード切替はコンポーザ内だけで効き、IME 変換中は無視する。
+      expect(getPromptSettings().composerInputMode).toBe("markdown_live");
+      keyDown(window, { key: "M", code: "KeyM", ctrlKey: true, shiftKey: true });
+      expect(getPromptSettings().composerInputMode).toBe("markdown_live");
+      const composer = screen.getByLabelText("composer-input");
+      keyDown(composer, { key: "M", code: "KeyM", ctrlKey: true, shiftKey: true, isComposing: true });
+      expect(getPromptSettings().composerInputMode).toBe("markdown_live");
+      keyDown(composer, { key: "M", code: "KeyM", ctrlKey: true, shiftKey: true });
+      expect(getPromptSettings().composerInputMode).toBe("raw");
+
+      // 入力欄内では単キー・非入力スコープの操作（Alt+数字・Mod+B）を発火させない。
+      keyDown(composer, { key: "2", code: "Digit2", altKey: true });
+      expect(screen.queryByTestId("canvas")).toBeNull();
+      connection.stop();
+    });
+
+    it("2 ペイン以上の Dock では Mod+W でアクティブペインを閉じる", async () => {
+      dockHandle.multi = true;
+      dockHandle.closeActivePane.mockClear();
+      const connection = await renderHydrated();
+      expect(keyDown(window, { key: "w", code: "KeyW", ctrlKey: true })).toBe(false);
+      expect(dockHandle.closeActivePane).toHaveBeenCalledTimes(1);
+      connection.stop();
+    });
+
+    it("モーダル表示中は Mod+W・Alt+数字のワークベンチ操作を背後で発火しない", async () => {
+      dockHandle.multi = true;
+      dockHandle.closeActivePane.mockClear();
+      const connection = await renderHydrated();
+      const modal = document.createElement("div");
+      modal.setAttribute("aria-modal", "true");
+      document.body.append(modal);
+      expect(keyDown(window, { key: "w", code: "KeyW", ctrlKey: true })).toBe(true);
+      keyDown(window, { key: "2", code: "Digit2", altKey: true });
+      expect(dockHandle.closeActivePane).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("canvas")).toBeNull();
+
+      modal.remove();
+      expect(keyDown(window, { key: "w", code: "KeyW", ctrlKey: true })).toBe(false);
+      expect(dockHandle.closeActivePane).toHaveBeenCalledTimes(1);
+      connection.stop();
+    });
+
+    it("使用量・GitHub・Canvas・セッション本文の参照をセッション遷移・統合ブラウザー・ファイルビューアへ結線する", async () => {
+      const connection = await renderHydrated();
+      fireEvent.click(screen.getByRole("button", { name: "使用量" }));
+      await screen.findByTestId("usage-modal");
+      const usage = modalProps["usage-modal"] as { contextUsedTokens: number | null; sessions: SessionSummary[]; onOpenSession: (s: string, w: string) => void };
+      expect(usage.contextUsedTokens).toBeNull();
+      expect(usage.sessions.map((session) => session.session_id)).toEqual(["s1"]);
+      act(() => usage.onOpenSession("s1", "w1"));
+      await vi.waitFor(() =>
+        expect(dockProps[dockProps.length - 1].openRequest?.ref).toEqual({ kind: "session", sessionId: "s1" }),
+      );
+      fireEvent.click(screen.getByTestId("usage-modal"));
+
+      fireEvent.click(screen.getByRole("button", { name: "GitHub" }));
+      await screen.findByTestId("github-modal");
+      const github = modalProps["github-modal"] as { initialWorkspaceId: string; onOpenUrl: (url: string) => void };
+      expect(github.initialWorkspaceId).toBe("w1");
+      act(() => github.onOpenUrl("https://example.com/issues/1"));
+      await screen.findByTestId("integrated-browser");
+      expect(modalProps["integrated-browser"].source).toEqual({ kind: "url", url: "https://example.com/issues/1" });
+      fireEvent.click(screen.getByTestId("integrated-browser"));
+      fireEvent.click(screen.getByTestId("github-modal"));
+
+      const shell = dockProps[dockProps.length - 1].sessionShellActions!;
+      const scope = { workspaceId: "w1", sessionId: "s1", workspaceRoot: "/work/alpha" };
+      act(() => shell.openFile({ path: "src/main.rs", startLine: 3 }, scope));
+      await screen.findByTestId("file-viewer");
+      expect(modalProps["file-viewer"]).toMatchObject({
+        workspaceId: "w1",
+        sessionId: "s1",
+        workspaceRoot: "/work/alpha",
+        initialTarget: { path: "src/main.rs", startLine: 3 },
+      });
+      act(() => (modalProps["file-viewer"].onOpenHtmlInBrowser as (target: { path: string }) => void)({ path: "/work/alpha/index.html" }));
+      await screen.findByTestId("integrated-browser");
+      expect(modalProps["integrated-browser"].source).toEqual({
+        kind: "local_html",
+        workspaceId: "w1",
+        sessionId: "s1",
+        path: "/work/alpha/index.html",
+      });
+
+      dockProps[dockProps.length - 1].onRequestNewSession?.("w1");
+      await screen.findByTestId("session-create");
+
+      fireEvent.click(within(screen.getByRole("group", { name: "表示ビュー" })).getByRole("button", { name: /Canvas/ }));
+      await screen.findByTestId("canvas");
+      const canvas = canvasProps[canvasProps.length - 1];
+      expect(canvas.activeSessionId).toBe("s1");
+      act(() => canvas.onOpenSession?.("w1", "s1"));
+      expect(screen.queryByTestId("canvas")).toBeNull();
       connection.stop();
     });
   });

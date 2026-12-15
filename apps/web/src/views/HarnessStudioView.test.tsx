@@ -135,7 +135,6 @@ async function setup(overrides: Record<string, Handler> = {}) {
       await new Promise((resolve) => setTimeout(resolve, ms));
     });
   await settle();
-  store.setActiveView("studio");
   const view = render(
     <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
       <HarnessStudioView workspaceId="w1" />

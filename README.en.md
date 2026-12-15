@@ -74,7 +74,7 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
    - Uses `sqlparser` fail-closed static classification to route mutating, DDL, and multi-statement queries through a SHA-256 approval gate in the Attention Inbox.
 5. **Attention Inbox & 3 Instant Views**
    - Centralizes tool approvals, clarification questions, lease conflicts, secret inputs, and stage/budget gates in the **Attention Inbox**, prioritized by downstream block count and wait time.
-   - Instantly switches between **Workspace Dock** (`dockview-react`), **Workflow Canvas** (`@xyflow/react` DAG & lease state), and **Triage Inbox** (one-key responses) over a single normalized state store.
+   - Instantly switches between **Workspace Dock** (tabless flat-projection resizable split view up to 4 panes with zero unmounting), **Workflow Canvas** (`@xyflow/react` 4-scope DAG with node open actions, model/uptime badges, and lease state), and **Triage Inbox** (one-key responses) over a single normalized state store.
 6. **Mobile Remote PWA & Self-Contained Web Push**
    - Responsive PWA (`/manifest.webmanifest`, `/sw.js`), recommended over **Tailscale HTTPS (`tailscale serve`)**.
    - Protected by 60-second single-use QR pairing, pure-Rust WebAuthn Passkeys, `__Host-` HttpOnly cookies, and instant device revocation (WS `4401` disconnect).
@@ -93,14 +93,15 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
 10. **Zero-Downtime Updates with Detached Workers**
     - Agent sessions and local terminals run in the detached `nexum-worker`, so active work keeps running while `nexumd` is switched during an update.
     - The update dialog shows how many agents and terminals will keep running, and terminal screens are restored automatically after reconnecting.
-11. **Acronym & Term Assist (688-Term Built-in Glossary, 4-Scope Hierarchy & Zero-Token Resolution)**
-    - Resolves acronyms in agent output at zero token cost from the 688-term built-in (Japanese/English) glossary, 4-scope (`global` / `project` / `workspace` / `session`) custom glossaries with cross-scope import, and in-conversation definitions, displayed in a viewport-clamped popover that avoids clipping at screen edges.
+11. **Acronym & Term Assist (700-Term Built-in Glossary, 4-Scope Hierarchy & Zero-Token Resolution)**
+    - Resolves acronyms in agent output at zero token cost from the 700-term built-in (Japanese/English) glossary, 4-scope (`global` / `project` / `workspace` / `session`) custom glossaries with drag-selection registration and cross-scope import, and in-conversation definitions, displayed in a viewport-clamped popover that avoids clipping at screen edges.
     - Unknown meanings are researched by an optional dedicated agent only on explicit click, sending a minimal excerpt and caching the result (only the selected auth layer is used; no automatic fallback to metered APIs).
-12. **T3-Style Left Sidebar, Logical Projects & Right Inspector Pane**
-    - Features a redesigned left sidebar with top session search, cross-workspace logical projects, active/completed tabs, and drag reordering, paired with a collapsible right inspector pane for Worktree/Terminal management, subagents/tasks, GitHub summary, and token usage/cost metrics.
-13. **GitHub-Style Rich Previews, Enhanced Prompt Composer & Customization**
-    - Renders GFM Markdown, lazy-loaded Mermaid diagrams, CSV tables, and sandboxed HTML+CSS previews, alongside attachment staging, `@` file search, `$` skill completion, `/` slash commands, and model/reasoning effort controls.
-    - Includes a vertical-tab Harness Studio, custom background image and Canvas dot toggles, Web Audio notification sounds, and desktop enhancements (custom integrated titlebar, configurable close behavior, and `--data-dir` isolated launch).
+12. **T3-Style Left Sidebar, Logical Projects, Right Inspector & In-App File Viewer / Integrated Browser**
+    - Features a single-row 40px custom titlebar, a redesigned left sidebar with top session search, cross-workspace logical projects, and active/completed tabs, plus a collapsible right inspector pane for Worktree/Terminal management, subagents/tasks, GitHub summary, and token usage/cost metrics.
+    - Adds an in-app file viewer (breadcrumbs, external editor split dropdown `Ctrl+O`, line numbers/preview toggle, right file tree), integrated browser, URL/file context menus, and desktop native `DragDrop` attachment staging.
+13. **GitHub-Style Rich Previews, Enhanced Prompt Composer & Unified Settings Modal**
+    - Renders GFM Markdown, lazy-loaded Mermaid diagrams, CSV tables, and sandboxed HTML+CSS previews, alongside default-collapsed work-progress summaries, context usage `%` + SVG mini-gauge, and model + reasoning level badges across 5 UI surfaces.
+    - Supports live Markdown auto-formatting ⇔ Raw prompt switching, attachment staging, `@` file search, `$` skill completion, `/` slash commands, standalone modals (SVG-chart Usage/Limits, GitHub, Harness Settings, vertical-tab Remote Tools), and a 10-category vertical-tab unified settings modal (including a 22-action keyboard shortcut recorder, background/Canvas dot options, Web Audio sounds, close behavior, and App Info).
 
 ## Two-Layer Authentication Policy
 
@@ -187,7 +188,7 @@ Key HTTP endpoints:
 - `POST /api/rpc`: JSON-RPC 2.0 endpoint
 - `GET /ws`, `GET /ws/pty/{pty_id}`: Event stream / binary PTY stream
 - `GET /manifest.webmanifest`, `GET /sw.js`: PWA manifest / Service Worker
-- `GET /notices`, `GET /third-party-notices.html`: Third-party license notices (also viewable in the top-bar About modal)
+- `GET /notices`, `GET /third-party-notices.html`: Third-party license notices (also viewable under **App Info** in the Web UI settings modal)
 
 ### Mobile Remote Access (Tailscale HTTPS Recommended)
 
@@ -241,7 +242,7 @@ See [docs/benchmarks/m0-startup.md](docs/benchmarks/m0-startup.md) for startup l
 ## License & Documentation
 
 - This repository's own source code is **100% pure MIT License** ([LICENSE](LICENSE)).
-- Full third-party dependency license texts and notices are available in `THIRD_PARTY_NOTICES.html`, at `nexumd` `/notices` (`/third-party-notices.html`), and in the Web UI top-bar **About / Third-Party Licenses** modal.
+- Full third-party dependency license texts and notices are available in `THIRD_PARTY_NOTICES.html`, at `nexumd` `/notices` (`/third-party-notices.html`), and under **App Info / Third-Party Licenses** in the Web UI settings modal.
 - [CHANGELOG.md](CHANGELOG.md): Release history (`0.1`–`1.5`)
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contributor setup, conventions, and verification workflow
 - [docs/forking-guide.md](docs/forking-guide.md): Customizing the 4 fork boundaries

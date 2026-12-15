@@ -37,7 +37,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { activeBackgroundSlot, setCanvasDotGrid, useAppearanceSettings } from "../appearance/appearanceStore";
-import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, usesApproval } from "../components/attention";
+import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent, usesApproval } from "../components/attention";
 import { Icon, ModelIcon } from "../components/icons";
 import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
@@ -555,7 +555,8 @@ export default function WorkflowCanvasView({
     if (!selectedAttention || action.pending) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (isOneKeyBlocked(event)) return;
-      const decision = oneKeyDecision(selectedAttention, event.key, "yn");
+      const key = oneKeyFromEvent(event);
+      const decision = key && oneKeyDecision(selectedAttention, key, "yn");
       if (!decision) return;
       event.preventDefault();
       decide(selectedAttention, decision);
