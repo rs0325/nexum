@@ -11,8 +11,9 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use base64::Engine as _;
 use nexum_contracts::{
-    ErrorCode, FsBrowseEntryKind, FsBrowseLocalResult, FsPreviewImageResult, FsQuickRootKind,
-    JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse, WorkspaceRecord, rpc_methods,
+    ErrorCode, FsBrowseEntryKind, FsBrowseLocalResult, FsFileContentKind, FsListDirResult,
+    FsPreviewImageResult, FsQuickRootKind, FsReadFileResult, JSONRPC_VERSION, JsonRpcRequest,
+    JsonRpcResponse, WorkspaceRecord, rpc_methods,
 };
 use nexum_core::secrets::{SecretStore, SecretStoreError, SecretString};
 use nexumd::{DaemonOptions, RunningDaemon, ServerConfig, start_daemon_with_options};
@@ -941,6 +942,651 @@ async fn fs_preview_image_enforces_session_attachment_sibling_worktree_url_riff_
         "windows verbatim prefix must not leak in message: {}",
         nf_err.message
     );
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn fs_read_file_supports_utf8_truncation_binary_and_managed_worktree() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(ws_root.join("src")).expect("create ws src");
+
+    let text_path = ws_root.join("src").join("hello.ts");
+    let text_body = "export const greeting = \"こんにちは世界\";\n";
+    fs::write(&text_path, text_body).expect("write hello.ts");
+
+    let utf8_path = ws_root.join("src").join("multibyte.txt");
+    fs::write(&utf8_path, "日本語テスト").expect("write multibyte.txt");
+
+    let bin_path = ws_root.join("src").join("blob.bin");
+    let bin_bytes: Vec<u8> = vec![0x00, 0x01, 0x02, 0xFF, 0xFE, 0x00, b'A'];
+    fs::write(&bin_path, &bin_bytes).expect("write blob.bin");
+
+    let png_path = ws_root.join("src").join("icon.png");
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    ];
+    fs::write(&png_path, &png_bytes).expect("write icon.png");
+
+    let daemon = start_test_daemon(data_dir.clone()).await;
+    let client = Client::new();
+
+    let ws: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": ws_root.to_string_lossy() })),
+    )
+    .await;
+    insert_test_session(&data_dir, "sid_read", &ws.workspace_id, &ws_root).await;
+
+    let wt_dir = data_dir
+        .join("worktrees")
+        .join(&ws.workspace_id)
+        .join("wt_read");
+    fs::create_dir_all(&wt_dir).expect("create wt_read");
+    let wt_file = wt_dir.join("note.md");
+    fs::write(&wt_file, "# worktree note\n").expect("write wt note");
+
+    let att_dir = data_dir.join("attachments").join("sid_read");
+    fs::create_dir_all(&att_dir).expect("create att dir");
+    let att_file = att_dir.join("snippet.txt");
+    fs::write(&att_file, "attached text").expect("write att file");
+
+    // 1. 未認証は 401
+    let (status, _) = rpc_raw(
+        &client,
+        daemon.addr,
+        None,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": "src/hello.ts",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 2. 相対パス / 絶対パス / file:// ローカル URL / 管理 Worktree / 自セッション添付を正常読取
+    let rel_res: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": "src/hello.ts",
+        })),
+    )
+    .await;
+    assert_eq!(rel_res.content_kind, FsFileContentKind::Utf8Text);
+    assert!(!rel_res.is_binary);
+    assert!(!rel_res.truncated);
+    assert_eq!(rel_res.relative_path, "src/hello.ts");
+    assert_eq!(rel_res.file_name, "hello.ts");
+    assert_eq!(rel_res.content.as_deref(), Some(text_body));
+    assert!(!rel_res.resolved_path.contains(r"\\?\"));
+
+    let file_url = url::Url::from_file_path(&text_path)
+        .expect("file url")
+        .to_string();
+    let url_res: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": file_url,
+        })),
+    )
+    .await;
+    assert_eq!(url_res.content.as_deref(), Some(text_body));
+
+    let wt_res: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": wt_file.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(wt_res.content.as_deref(), Some("# worktree note\n"));
+
+    let att_res: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "session_id": "sid_read",
+            "path": att_file.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(att_res.content.as_deref(), Some("attached text"));
+
+    // 3. UTF-8 マルチバイト境界途中の max_bytes（1 / 4 バイト）でもパニック・バイナリ誤判定しない
+    for max_b in [1u64, 4u64] {
+        let trunc_res: FsReadFileResult = rpc_ok(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_READ_FILE,
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "path": "src/multibyte.txt",
+                "max_bytes": max_b,
+            })),
+        )
+        .await;
+        assert_eq!(trunc_res.content_kind, FsFileContentKind::Utf8Text);
+        assert!(!trunc_res.is_binary);
+        assert!(trunc_res.truncated);
+        let snippet = trunc_res.content.as_deref().unwrap_or_default();
+        assert!(snippet.len() <= max_b as usize);
+    }
+
+    // 4. バイナリファイルは既定 MetadataOnly、include_binary_base64=true で Base64Binary
+    let meta_bin: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": "src/blob.bin",
+        })),
+    )
+    .await;
+    assert_eq!(meta_bin.content_kind, FsFileContentKind::MetadataOnly);
+    assert!(meta_bin.is_binary);
+    assert!(meta_bin.content.is_none());
+    assert!(meta_bin.data_base64.is_none());
+
+    let b64_bin: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": "src/blob.bin",
+            "include_binary_base64": true,
+        })),
+    )
+    .await;
+    assert_eq!(b64_bin.content_kind, FsFileContentKind::Base64Binary);
+    assert!(b64_bin.is_binary);
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64_bin.data_base64.as_deref().expect("data_base64"))
+        .expect("decode base64");
+    assert_eq!(decoded, bin_bytes);
+
+    let png_res: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": "src/icon.png",
+        })),
+    )
+    .await;
+    assert_eq!(png_res.mime_type.as_deref(), Some("image/png"));
+    assert_eq!(png_res.content_kind, FsFileContentKind::Base64Binary);
+
+    // 5. ディレクトリ指定は InvalidParams、不存在は NotFound（\\?\ 非混入）
+    let dir_code = rpc_err_code(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": "src",
+        })),
+    )
+    .await;
+    assert_eq!(dir_code, ErrorCode::InvalidParams);
+
+    let (_, nf_body) = rpc_raw(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": "src/missing.rs",
+        })),
+    )
+    .await;
+    let nf_resp: JsonRpcResponse = serde_json::from_value(nf_body).expect("parse response");
+    let nf_err = nf_resp.error.expect("expected NotFound");
+    assert_eq!(nf_err.code, ErrorCode::NotFound);
+    assert!(!nf_err.message.contains(r"\\?\"));
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn fs_list_dir_supports_sorting_hidden_filter_limit_and_symlink_or_junction_exclusion() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let ws_root = tmp.path().join("workspace");
+    let outside_dir = tmp.path().join("outside_secret");
+    fs::create_dir_all(ws_root.join("alpha_dir")).expect("create alpha_dir");
+    fs::create_dir_all(ws_root.join("beta_dir")).expect("create beta_dir");
+    fs::create_dir_all(&outside_dir).expect("create outside_dir");
+    fs::write(ws_root.join("b_file.txt"), "b").expect("write b_file");
+    fs::write(ws_root.join("a_file.txt"), "aa").expect("write a_file");
+    fs::write(ws_root.join(".env_hidden"), "hidden").expect("write hidden");
+    fs::write(ws_root.join("alpha_dir").join("inner.rs"), "fn main() {}").expect("write inner");
+    fs::write(outside_dir.join("secret.txt"), "secret").expect("write outside secret");
+
+    // 脱出 symlink / Windows NTFS ジャンクションを作成
+    let escape_link = ws_root.join("escape_link");
+    #[cfg(unix)]
+    let escape_link_created = {
+        std::os::unix::fs::symlink(&outside_dir, &escape_link).expect("create unix symlink");
+        true
+    };
+    #[cfg(windows)]
+    let escape_link_created = std::os::windows::fs::symlink_dir(&outside_dir, &escape_link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let escape_link_created = false;
+
+    #[cfg(windows)]
+    let junction_created = {
+        let junction_path = ws_root.join("escape_junction");
+        std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_path.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    #[cfg(not(windows))]
+    let junction_created = false;
+
+    let daemon = start_test_daemon(data_dir.clone()).await;
+    let client = Client::new();
+
+    let ws: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": ws_root.to_string_lossy() })),
+    )
+    .await;
+
+    // 1. 既定（path: None, include_hidden: false）はディレクトリ優先・名前昇順、隠し/脱出リンク除外
+    let root_list: FsListDirResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_LIST_DIR,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+        })),
+    )
+    .await;
+    assert_eq!(root_list.relative_path, "");
+    assert!(root_list.parent_path.is_none());
+    let names: Vec<&str> = root_list.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["alpha_dir", "beta_dir", "a_file.txt", "b_file.txt"]
+    );
+    assert_eq!(root_list.entries[0].kind, FsBrowseEntryKind::Directory);
+    assert_eq!(root_list.entries[2].kind, FsBrowseEntryKind::File);
+    if escape_link_created {
+        assert!(!names.contains(&"escape_link"));
+    }
+    if junction_created {
+        assert!(!names.contains(&"escape_junction"));
+    }
+
+    // 2. include_hidden=true と limit=2 による切り詰め
+    let hidden_list: FsListDirResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_LIST_DIR,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "include_hidden": true,
+        })),
+    )
+    .await;
+    assert!(
+        hidden_list
+            .entries
+            .iter()
+            .any(|e| e.name == ".env_hidden" && e.is_hidden)
+    );
+
+    let limited: FsListDirResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_LIST_DIR,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "limit": 2,
+        })),
+    )
+    .await;
+    assert_eq!(limited.entries.len(), 2);
+    assert!(limited.truncated);
+
+    // 3. サブディレクトリ取得では parent_path がルートを指す
+    let sub_list: FsListDirResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_LIST_DIR,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": "alpha_dir",
+        })),
+    )
+    .await;
+    assert_eq!(sub_list.relative_path, "alpha_dir");
+    assert!(sub_list.parent_path.is_some());
+    assert_eq!(sub_list.entries.len(), 1);
+    assert_eq!(sub_list.entries[0].relative_path, "alpha_dir/inner.rs");
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn fs_read_file_and_list_dir_enforce_five_layer_security_and_escaped_working_dir() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let ws_root = tmp.path().join("workspace");
+    let ws_sibling = tmp.path().join("workspace-secret");
+    let ws2_root = tmp.path().join("workspace_two");
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(ws_root.join("src")).expect("create ws src");
+    fs::create_dir_all(&ws_sibling).expect("create sibling");
+    fs::create_dir_all(&ws2_root).expect("create ws2");
+    fs::create_dir_all(&outside_dir).expect("create outside");
+
+    fs::write(ws_root.join("src").join("lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
+    fs::write(ws_sibling.join("secret.txt"), "sibling").expect("write sibling secret");
+    fs::write(outside_dir.join("outside.txt"), "outside").expect("write outside");
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    ];
+    fs::write(outside_dir.join("outside.png"), &png_bytes).expect("write outside png");
+
+    let dir_escape = ws_root.join("src").join("escape_dir");
+    #[cfg(unix)]
+    let dir_symlink_created = {
+        std::os::unix::fs::symlink(&outside_dir, &dir_escape).expect("create unix dir symlink");
+        true
+    };
+    #[cfg(windows)]
+    let dir_symlink_created = std::os::windows::fs::symlink_dir(&outside_dir, &dir_escape).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let dir_symlink_created = false;
+
+    let daemon = start_test_daemon(data_dir.clone()).await;
+    let client = Client::new();
+
+    let ws1: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": ws_root.to_string_lossy() })),
+    )
+    .await;
+    let ws2: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": ws2_root.to_string_lossy() })),
+    )
+    .await;
+
+    insert_test_session(&data_dir, "sid_a", &ws1.workspace_id, &ws_root).await;
+    insert_test_session(&data_dir, "sid_a_2", &ws1.workspace_id, &ws_root).await;
+    insert_test_session(&data_dir, "sid_ws2", &ws2.workspace_id, &ws2_root).await;
+    // 境界外や <data_dir> 直下を指す不正 session.working_dir（第 2・3 層で許可昇格させない）
+    insert_test_session(&data_dir, "sid_outside_wd", &ws1.workspace_id, &outside_dir).await;
+    insert_test_session(&data_dir, "sid_datadir_wd", &ws1.workspace_id, &data_dir).await;
+
+    let ws2_wt_dir = data_dir
+        .join("worktrees")
+        .join(&ws2.workspace_id)
+        .join("wt2");
+    fs::create_dir_all(&ws2_wt_dir).expect("create ws2 wt");
+    fs::write(ws2_wt_dir.join("other.txt"), "ws2 wt").expect("write ws2 wt file");
+
+    let att_a2_dir = data_dir.join("attachments").join("sid_a_2");
+    fs::create_dir_all(&att_a2_dir).expect("create att sid_a_2");
+    fs::write(att_a2_dir.join("other.txt"), "other att").expect("write att_a2");
+
+    // 1. クロス WS の session_id は拒否
+    for method in [rpc_methods::FS_READ_FILE, rpc_methods::FS_LIST_DIR] {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            method,
+            Some(json!({
+                "workspace_id": ws1.workspace_id,
+                "session_id": "sid_ws2",
+                "path": "src",
+            })),
+        )
+        .await;
+        assert_eq!(code, ErrorCode::PermissionDenied);
+    }
+
+    // 2. 境界外・兄弟プレフィックス・<data_dir> 秘密・別 WS Worktree・別セッション添付・symlink 脱出拒否
+    let mut denied_reads = vec![
+        outside_dir
+            .join("outside.txt")
+            .to_string_lossy()
+            .into_owned(),
+        "../outside/outside.txt".to_owned(),
+        ws_sibling.join("secret.txt").to_string_lossy().into_owned(),
+        data_dir.join("daemon.token").to_string_lossy().into_owned(),
+        data_dir.join("state.db").to_string_lossy().into_owned(),
+        ws2_wt_dir.join("other.txt").to_string_lossy().into_owned(),
+        att_a2_dir.join("other.txt").to_string_lossy().into_owned(),
+    ];
+    if dir_symlink_created {
+        denied_reads.push("src/escape_dir/outside.txt".to_owned());
+    }
+    for bad_path in denied_reads {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_READ_FILE,
+            Some(json!({
+                "workspace_id": ws1.workspace_id,
+                "session_id": "sid_a",
+                "path": bad_path,
+            })),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::PermissionDenied,
+            "expected PermissionDenied for fs.read_file {bad_path}"
+        );
+    }
+
+    // 3. 不正な session.working_dir（境界外 / <data_dir>）が fs.read_file / fs.preview_image / fs.list_dir で昇格しないこと
+    for (sid, target) in [
+        (
+            "sid_outside_wd",
+            outside_dir
+                .join("outside.txt")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "sid_datadir_wd",
+            data_dir.join("daemon.token").to_string_lossy().into_owned(),
+        ),
+    ] {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_READ_FILE,
+            Some(json!({
+                "workspace_id": ws1.workspace_id,
+                "session_id": sid,
+                "path": target,
+            })),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::PermissionDenied,
+            "escaped session working_dir ({sid}) must not authorize {target}"
+        );
+    }
+
+    let preview_escaped = rpc_err_code(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_PREVIEW_IMAGE,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "session_id": "sid_outside_wd",
+            "path": outside_dir.join("outside.png").to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(preview_escaped, ErrorCode::PermissionDenied);
+
+    for sid in ["sid_outside_wd", "sid_datadir_wd"] {
+        let fallback_list: FsListDirResult = rpc_ok(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_LIST_DIR,
+            Some(json!({
+                "workspace_id": ws1.workspace_id,
+                "session_id": sid,
+            })),
+        )
+        .await;
+        assert!(fallback_list.entries.iter().any(|e| e.name == "src"));
+        assert!(
+            !fallback_list
+                .entries
+                .iter()
+                .any(|e| e.name == "outside.txt" || e.name == "daemon.token")
+        );
+    }
+
+    // 4. 第 1 層攻撃（UNC / DeviceNS / ADS / 予約デバイス名 / file:// エンコード / NUL / 制御文字のみ）
+    let base_src_url = url::Url::from_file_path(ws_root.join("src"))
+        .expect("src file url")
+        .to_string();
+    let layer1_cases = [
+        (
+            r"\\server\share\a.txt".to_owned(),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            "//server/share/a.txt".to_owned(),
+            ErrorCode::PermissionDenied,
+        ),
+        (r"\\.\COM1".to_owned(), ErrorCode::PermissionDenied),
+        (
+            r"\\?\C:\Windows\win.ini".to_owned(),
+            ErrorCode::PermissionDenied,
+        ),
+        ("src/lib.rs:secret".to_owned(), ErrorCode::PermissionDenied),
+        ("CON".to_owned(), ErrorCode::PermissionDenied),
+        ("PRN.txt".to_owned(), ErrorCode::PermissionDenied),
+        ("AUX".to_owned(), ErrorCode::PermissionDenied),
+        ("NUL".to_owned(), ErrorCode::PermissionDenied),
+        ("COM1".to_owned(), ErrorCode::PermissionDenied),
+        ("LPT9".to_owned(), ErrorCode::PermissionDenied),
+        (
+            "file://evil.example/share/a.txt".to_owned(),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            "file://127.0.0.1/c$/secret.txt".to_owned(),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            format!("{base_src_url}/%2e./src/lib.rs"),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            format!("{base_src_url}/%2e%2e/src/lib.rs"),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            format!("{base_src_url}%2flib.rs"),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            format!("{base_src_url}%5clib.rs"),
+            ErrorCode::PermissionDenied,
+        ),
+        (
+            format!("{base_src_url}/lib%00.rs"),
+            ErrorCode::InvalidParams,
+        ),
+        ("src/bad\0.rs".to_owned(), ErrorCode::InvalidParams),
+        (
+            "https://example.com/lib.rs".to_owned(),
+            ErrorCode::InvalidParams,
+        ),
+        ("\n".to_owned(), ErrorCode::InvalidParams),
+        ("\t".to_owned(), ErrorCode::InvalidParams),
+    ];
+    for (attack_path, expected_code) in layer1_cases {
+        for method in [rpc_methods::FS_READ_FILE, rpc_methods::FS_LIST_DIR] {
+            let code = rpc_err_code(
+                &client,
+                daemon.addr,
+                &daemon.token,
+                method,
+                Some(json!({
+                    "workspace_id": ws1.workspace_id,
+                    "path": attack_path,
+                })),
+            )
+            .await;
+            assert_eq!(
+                code, expected_code,
+                "unexpected error code for {method} path {attack_path:?}"
+            );
+        }
+    }
 
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");
