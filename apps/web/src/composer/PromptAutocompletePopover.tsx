@@ -144,7 +144,8 @@ export const PromptAutocompletePopover = forwardRef<
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   const [asyncCandidates, setAsyncCandidates] = useState<AutocompleteCandidate[]>([]);
   const [loading, setLoading] = useState(false);
-  const [activeIndex, setActiveIndex] = useState(0);
+  // 候補集合が変わった直後の受動 effect 競合を避けるため、選択位置はトリガ＋候補数スコープに紐付けて管理する。
+  const [selection, setSelection] = useState<{ scope: string; index: number }>({ scope: "", index: 0 });
 
   const triggerKind = trigger?.kind ?? null;
   const triggerQuery = trigger?.query ?? "";
@@ -243,9 +244,8 @@ export const PromptAutocompletePopover = forwardRef<
     return asyncCandidates;
   }, [trigger, isDismissed, slashCommands, asyncCandidates]);
 
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [triggerKey, candidates.length]);
+  const selectionScope = `${triggerKey ?? ""}:${candidates.length}`;
+  const activeIndex = selection.scope === selectionScope && selection.index < candidates.length ? selection.index : 0;
 
   const selectCandidate = useCallback(
     (candidate: AutocompleteCandidate) => {
@@ -279,14 +279,20 @@ export const PromptAutocompletePopover = forwardRef<
         if (event.key === "ArrowDown") {
           event.preventDefault();
           if (candidates.length > 0) {
-            setActiveIndex((prev) => (prev + 1) % candidates.length);
+            setSelection((prev) => ({
+              scope: selectionScope,
+              index: ((prev.scope === selectionScope ? prev.index : 0) + 1) % candidates.length,
+            }));
           }
           return true;
         }
         if (event.key === "ArrowUp") {
           event.preventDefault();
           if (candidates.length > 0) {
-            setActiveIndex((prev) => (prev - 1 + candidates.length) % candidates.length);
+            setSelection((prev) => ({
+              scope: selectionScope,
+              index: ((prev.scope === selectionScope ? prev.index : 0) - 1 + candidates.length) % candidates.length,
+            }));
           }
           return true;
         }
@@ -308,7 +314,7 @@ export const PromptAutocompletePopover = forwardRef<
         return false;
       },
     }),
-    [isOpen, candidates, activeIndex, selectCandidate, triggerKey, onDismiss],
+    [isOpen, candidates, activeIndex, selectionScope, selectCandidate, triggerKey, onDismiss],
   );
 
   if (!isOpen || !trigger) {
@@ -340,7 +346,7 @@ export const PromptAutocompletePopover = forwardRef<
               role="option"
               aria-selected={isActive}
               className={isActive ? "nx-autocomplete-item is-active" : "nx-autocomplete-item"}
-              onMouseEnter={() => setActiveIndex(idx)}
+              onMouseEnter={() => setSelection({ scope: selectionScope, index: idx })}
               onMouseDown={(event) => {
                 // テキストエリアからフォーカスを奪わずに選択確定する。
                 event.preventDefault();
