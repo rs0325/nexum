@@ -7,9 +7,14 @@ const URL_TERMINATORS = new Set(["）", "」", "』", "】", "、", "。"]);
 
 // 未登録略語候補から外す一般語・予約語・単位。
 const CANDIDATE_STOP_WORDS = new Set([
-  "OK", "NG", "ID", "UI", "UX", "OS", "PC", "NO", "ON", "OR", "IF", "IS", "IT", "IN", "OF", "TO", "AT", "BY",
+  "OK", "NG", "ID", "UI", "UX", "OS", "PC", "NO", "ON", "OFF", "OR", "IF", "IS", "IT", "IN", "OF", "TO", "AT", "BY",
   "AS", "BE", "DO", "GO", "UP", "AN", "WE", "US", "AM", "PM", "AND", "NOT", "FOR", "THE", "ALL", "ANY",
-  "NEW", "OLD", "MAX", "MIN", "GET", "PUT", "POST", "HEAD", "TODO", "NOTE", "WARN", "INFO", "PASS", "FAIL",
+  "NEW", "OLD", "MAX", "MIN", "GET", "PUT", "POST", "HEAD", "ADD", "SET", "RUN", "OUT", "TOP",
+  "DOWN", "LEFT", "RIGHT", "OPEN", "CLOSE", "START", "STOP", "END", "AUTO", "FULL", "HIGH", "LOW",
+  "DARK", "LIGHT", "MAIN", "NEXT", "PREV", "BACK", "SKIP", "WAIT", "EXIT", "STEP", "WAVE", "MODE",
+  "VIEW", "TAB", "PANE", "FILE", "PATH", "LINE", "TEXT", "CODE", "DATA", "LIST", "ITEM", "NODE",
+  "EDGE", "RAW", "EDIT", "SAVE", "LOAD", "SEND", "COPY",
+  "TODO", "NOTE", "WARN", "INFO", "PASS", "FAIL",
   "TRUE", "FALSE", "NULL", "NONE", "SELF", "TYPE", "KB", "MB", "GB", "TB", "MS", "PX", "YES", "ERROR",
   "DEBUG", "TRACE", "FIXME", "DONE", "WITH", "THIS", "THAT", "FROM", "BUT", "ARE", "WAS", "HAS", "CAN",
 ]);
@@ -205,7 +210,13 @@ export function createGlossaryTermMatcher(surfaces: Iterable<string>): GlossaryT
   const seen = new Set<string>();
   for (const surface of surfaces) {
     const trimmed = surface.trim();
-    for (const form of [trimmed, normalizeTermKey(trimmed)]) {
+    const forms = [trimmed, normalizeTermKey(trimmed)];
+    // 5 文字以上の大小混在語（例: Markdown, Mermaid, TypeScript）は小文字表記も索引化し、
+    // 2〜4 文字の短い一般英単語への誤爆を避けつつ会話中の小文字言及を拾う。
+    if (trimmed.length >= 5 && /[A-Z]/.test(trimmed) && /[a-z]/.test(trimmed)) {
+      forms.push(trimmed.toLowerCase());
+    }
+    for (const form of forms) {
       if (form.length < 2 || seen.has(form)) continue;
       seen.add(form);
       const bucket = byFirstChar.get(form[0]);
@@ -219,43 +230,53 @@ export function createGlossaryTermMatcher(surfaces: Iterable<string>): GlossaryT
 
 const isPathChar = (ch: string): boolean => isAsciiWord(ch) || ch === "/" || ch === "\\" || ch === "." || ch === "-";
 
+interface PathChainInfo {
+  ok: boolean;
+  hasStopWord: boolean;
+}
+
 /**
  * 区切り位置を含む `/`・`\` 連結の鎖が、末尾の `.`・`-` を除いてすべて大文字略語のセグメントから成るかを返す
- * 判定関数を作る（`C0/C1` は真、`api/C0/C1`・`MCP/ACP/index.ts` は偽）。走査位置は単調増加するため直近の鎖だけ覚える。
+ * 判定関数を作る（`C0/C1` は真、`api/C0/C1`・`MCP/ACP/index.ts` は偽）。
+ * あわせて `ON/OFF` や `IN/OUT` のようにストップワードを含むトグル対かどうかも判定する。
+ * 走査位置は単調増加するため直近の鎖だけ覚える。
  */
-function createPathChainCheck(text: string): (separator: number) => boolean {
+function createPathChainCheck(text: string): (separator: number) => PathChainInfo {
   let chainStart = -1;
   let chainEnd = -1;
-  let ok = false;
+  let info: PathChainInfo = { ok: false, hasStopWord: false };
   return (separator) => {
-    if (separator >= chainStart && separator < chainEnd) return ok;
+    if (separator >= chainStart && separator < chainEnd) return info;
     chainStart = separator;
     while (chainStart > 0 && isPathChar(text[chainStart - 1])) chainStart -= 1;
     chainEnd = separator + 1;
     while (chainEnd < text.length && isPathChar(text[chainEnd])) chainEnd += 1;
     let end = chainEnd;
     while (end > chainStart && (text[end - 1] === "." || text[end - 1] === "-")) end -= 1;
-    ok = text.slice(chainStart, end).split(/[/\\]/).every((segment) => UPPER_ACRONYM_TOKEN.test(segment));
-    return ok;
+    const segments = text.slice(chainStart, end).split(/[/\\]/);
+    const ok = segments.every((segment) => UPPER_ACRONYM_TOKEN.test(segment));
+    const hasStopWord = ok && segments.some((segment) => CANDIDATE_STOP_WORDS.has(segment));
+    info = { ok, hasStopWord };
+    return info;
   };
 }
 
-function leftBoundaryOk(text: string, start: number, pathChainOk: (separator: number) => boolean): boolean {
+function leftBoundaryOk(text: string, start: number, pathChainInfo: (separator: number) => PathChainInfo): boolean {
   if (start === 0) return true;
   const prev = text[start - 1];
   if (isAsciiWord(prev) || prev === "." || prev === "-" || prev === "$" || prev === "@" || prev === "#") return false;
-  if (prev === "/" || prev === "\\") return pathChainOk(start - 1);
+  if (prev === "/" || prev === "\\") return pathChainInfo(start - 1).ok;
   return true;
 }
 
-function rightBoundaryOk(text: string, end: number, pathChainOk: (separator: number) => boolean): boolean {
+function rightBoundaryOk(text: string, end: number, pathChainInfo: (separator: number) => PathChainInfo): boolean {
   if (end >= text.length) return true;
   const next = text[end];
   const after = text[end + 1] ?? "";
   if (isAsciiWord(next)) return false;
   if ((next === "." || next === "-") && after !== "" && isAsciiWord(after)) return false;
   if (next === ":" && after === "/") return false;
-  if (next === "/" || next === "\\") return pathChainOk(end);
+  if (next === "/" || next === "\\") return pathChainInfo(end).ok;
   return true;
 }
 
@@ -316,7 +337,7 @@ export function annotateMessageText(text: string, { matcher, highlightUnknownAcr
     count += 1;
   };
 
-  const pathChainOk = createPathChainCheck(text);
+  const pathChainInfo = createPathChainCheck(text);
   for (const span of splitProtectedSpans(text)) {
     if (count >= MAX_ANNOTATIONS_PER_PART) break;
     if (span.kind === "protected") continue;
@@ -326,13 +347,13 @@ export function annotateMessageText(text: string, { matcher, highlightUnknownAcr
     let i = span.start;
     while (i < spanEnd && count < MAX_ANNOTATIONS_PER_PART) {
       const word = isAsciiWord(text[i]);
-      if (!leftBoundaryOk(text, i, pathChainOk)) {
+      if (!leftBoundaryOk(text, i, pathChainInfo)) {
         i += 1;
         continue;
       }
       const matched = matcher.byFirstChar
         .get(text[i])
-        ?.find((form) => i + form.length <= spanEnd && text.startsWith(form, i) && rightBoundaryOk(text, i + form.length, pathChainOk));
+        ?.find((form) => i + form.length <= spanEnd && text.startsWith(form, i) && rightBoundaryOk(text, i + form.length, pathChainInfo));
       if (matched) {
         emit(i, i + matched.length, true);
         i += matched.length;
@@ -348,11 +369,15 @@ export function annotateMessageText(text: string, { matcher, highlightUnknownAcr
         while (heading < headings.length && headings[heading][1] <= i) heading += 1;
         const inHeading = heading < headings.length && headings[heading][0] <= i;
         const candidate = text.slice(i, j);
+        const inStopWordSlashChain =
+          (i > 0 && (text[i - 1] === "/" || text[i - 1] === "\\") && pathChainInfo(i - 1).hasStopWord) ||
+          (j < text.length && (text[j] === "/" || text[j] === "\\") && pathChainInfo(j).hasStopWord);
         if (
           !inHeading &&
+          !inStopWordSlashChain &&
           UNREGISTERED_CANDIDATE.test(candidate) &&
           !CANDIDATE_STOP_WORDS.has(candidate) &&
-          rightBoundaryOk(text, j, pathChainOk)
+          rightBoundaryOk(text, j, pathChainInfo)
         ) {
           emit(i, j, false);
         }

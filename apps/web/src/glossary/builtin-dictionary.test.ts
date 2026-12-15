@@ -69,4 +69,36 @@ describe("builtin-dictionary", () => {
     const serialized = JSON.stringify(BUILTIN_GLOSSARY_ENTRIES).toLowerCase();
     expect(serialized).not.toContain("nexum");
   });
+
+  it("Markdown・Mermaid 等の文書記法と主要プロトコル・設定形式を漏れなく収録する", () => {
+    const index = buildBuiltinGlossaryIndex();
+    for (const [query, expectedTerm] of [
+      ["Markdown", "Markdown"],
+      ["markdown", "Markdown"],
+      ["MD", "Markdown"],
+      ["GFM", "GFM"],
+      ["GitHub Flavored Markdown", "GFM"],
+      ["CommonMark", "CommonMark"],
+      ["Mermaid", "Mermaid"],
+      ["mermaid", "Mermaid"],
+      ["MDX", "MDX"],
+      ["Frontmatter", "Frontmatter"],
+      ["LaTeX", "LaTeX"],
+      ["KaTeX", "KaTeX"],
+      ["AsciiDoc", "AsciiDoc"],
+      ["JSONC", "JSONC"],
+      ["JSON5", "JSON5"],
+      ["RegExp", "RegExp"],
+      ["Regex", "RegExp"],
+      ["ACP", "ACP"],
+      ["MCP", "MCP"],
+      ["LSP", "LSP"],
+      ["YAML", "YAML"],
+      ["TOML", "TOML"],
+      ["HTML", "HTML"],
+      ["CSS", "CSS"],
+    ] as const) {
+      expect(index.get(normalizeTermKey(query))?.term, query).toBe(expectedTerm);
+    }
+  });
 });

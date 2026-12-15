@@ -90,6 +90,45 @@ describe("annotateMessageText", () => {
     expect(terms("gRPC と GRPC と grpc")).toEqual(["gRPC", "GRPC"]);
   });
 
+  it("5 文字以上の大小混在語は小文字表記にも単語境界で一致する", () => {
+    const mixedMatcher = createGlossaryTermMatcher(["Markdown", "Mermaid", "TypeScript", "GraphQL", "CI/CD", "I/O", "TCP/IP"]);
+    const matchTerms = (text: string, highlightUnknownAcronyms = false) =>
+      annotateMessageText(text, { matcher: mixedMatcher, highlightUnknownAcronyms }).flatMap((segment) =>
+        segment.kind === "term" ? [segment.text] : [],
+      );
+    expect(matchTerms("Markdown と markdown と MARKDOWN を変換する")).toEqual(["Markdown", "markdown", "MARKDOWN"]);
+    expect(matchTerms("Mermaid と mermaid と MERMAID 図")).toEqual(["Mermaid", "mermaid", "MERMAID"]);
+    expect(matchTerms("typescript と graphql の型定義")).toEqual(["typescript", "graphql"]);
+    // 識別子やファイル名の一部には誤爆しない。
+    expect(matchTerms("use_markdown_parser と README.markdown と markdown-it")).toEqual([]);
+  });
+
+  it("ON/OFF 等のトグル対や一般大文字語を未登録候補として誤抽出せず、技術略語スラッシュ表記は維持する", () => {
+    const techMatcher = createGlossaryTermMatcher(["C0", "C1", "CI/CD", "I/O", "TCP/IP", "MC/DC"]);
+    const matchAll = (text: string) =>
+      annotateMessageText(text, { matcher: techMatcher, highlightUnknownAcronyms: true }).flatMap((segment) =>
+        segment.kind === "term" ? [{ text: segment.text, registered: segment.registered }] : [],
+      );
+    expect(matchAll("通知の ON/OFF と IN/OUT と YES/NO と TRUE/FALSE を切り替える")).toEqual([]);
+    expect(matchAll("ADD や SET や RUN や TOP や END や OPEN や CLOSE や OFF")).toEqual([]);
+    // トグル対の片側がストップワードなら、もう片側も未登録候補として誤抽出しない。
+    expect(matchAll("ON/FOO の切替")).toEqual([]);
+    // 技術用語のスラッシュ連結は引き続き正常ヒットする。
+    expect(matchAll("CI/CD と C0/C1 と I/O と TCP/IP と MC/DC")).toEqual([
+      { text: "CI/CD", registered: true },
+      { text: "C0", registered: true },
+      { text: "C1", registered: true },
+      { text: "I/O", registered: true },
+      { text: "TCP/IP", registered: true },
+      { text: "MC/DC", registered: true },
+    ]);
+    // 双方ともストップワードでない未登録略語ペアは引き続き検出する。
+    expect(matchAll("DRP/BCP の訓練")).toEqual([
+      { text: "DRP", registered: false },
+      { text: "BCP", registered: false },
+    ]);
+  });
+
   it("英単語・識別子・数値・パスの一部は検出しない", () => {
     for (const text of [
       "SC1ENCE and SPECIFY and RPCMethods",

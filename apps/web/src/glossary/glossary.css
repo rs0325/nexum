@@ -272,3 +272,50 @@
   background: var(--nx-accent-soft);
   color: var(--nx-accent);
 }
+
+/* テキスト選択範囲からの辞書登録フローティングピル */
+.nx-glossary-selection-toolbar {
+  position: fixed;
+  z-index: 35;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-full);
+  background: var(--nx-surface-elevated);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
+}
+
+.nx-glossary-selection-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nx-space-1);
+  max-width: min(320px, calc(100vw - 32px));
+  padding: 4px var(--nx-space-2);
+  border: none;
+  border-radius: var(--nx-radius-full);
+  background: transparent;
+  color: var(--nx-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nx-glossary-selection-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nx-glossary-selection-pill:hover,
+.nx-glossary-selection-pill:focus-visible {
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
+  outline: none;
+}
+
+.nx-glossary-selection-popover {
+  z-index: 36;
+}
