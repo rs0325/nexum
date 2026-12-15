@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon, ModelIcon } from "../components/icons";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import {
   computeContextUsagePercent,
   formatCompactTokenCount,
@@ -317,7 +318,7 @@ export function UsageQuotaTab({
       });
       if (id === requestId.current) setSummary(result);
     } catch (err) {
-      if (id === requestId.current) setError(err instanceof Error ? err.message : String(err));
+      if (id === requestId.current) setError(formatUserErrorMessage(err));
     } finally {
       if (id === requestId.current) setLoading(false);
     }
