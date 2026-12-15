@@ -1,80 +1,34 @@
-import type { WorkspaceRecord } from "@nexum/rpc-types";
-import { act, cleanup, render, screen } from "@testing-library/react";
-import { useEffect, useState, type ComponentType } from "react";
+import type { SessionSummary, WorkspaceRecord } from "@nexum/rpc-types";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { createRef, useEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import { registerDockPanelExtension, unregisterDockPanelExtension } from "../extensions";
 import "../i18n";
-import type { DockOpenRequest } from "./dockTypes";
-import WorkspaceDockView from "./WorkspaceDockView";
+import type { DockOpenRequest, PaneActions } from "./dockTypes";
+import WorkspaceDockView, { type WorkspaceDockHandle } from "./WorkspaceDockView";
 
-interface PanelOptions {
-  id: string;
-  component: string;
-  params: Record<string, unknown>;
-}
+const lifecycle = vi.hoisted(() => ({ mounts: new Map<string, number>(), unmounts: new Map<string, number>() }));
 
-class FakeDockApi {
-  static latest: FakeDockApi;
-  panels = new Map<string, { api: { setActive: () => void } }>();
-  layoutListeners = new Set<() => void>();
-  onAdd: (options: PanelOptions) => void = () => {};
-  fromJSON = vi.fn((_layout: unknown) => {});
-  clear = vi.fn();
-  toJSON = vi.fn((): unknown => ({ grid: "ok" }));
-  addPanel = vi.fn((options: PanelOptions) => {
-    this.panels.set(options.id, { api: { setActive: vi.fn() } });
-    this.onAdd(options);
-  });
-
-  constructor() {
-    FakeDockApi.latest = this;
-  }
-
-  getPanel(id: string) {
-    return this.panels.get(id);
-  }
-
-  onDidLayoutChange(listener: () => void) {
-    this.layoutListeners.add(listener);
-    return { dispose: () => this.layoutListeners.delete(listener) };
-  }
-
-  changeLayout() {
-    for (const listener of this.layoutListeners) listener();
-  }
-}
-
-vi.mock("dockview-react", () => ({
-  themeDark: {},
-  DockviewReact: ({
-    onReady,
-    components,
-  }: {
-    onReady: (event: { api: FakeDockApi }) => void;
-    components: Record<string, ComponentType<{ params: Record<string, unknown> }>>;
-  }) => {
-    const [added, setAdded] = useState<PanelOptions[]>([]);
-    useEffect(() => {
-      const api = new FakeDockApi();
-      api.onAdd = (options) => setAdded((current) => [...current, options]);
-      onReady({ api });
-    }, []);
-    return (
-      <div data-testid="dockview">
-        {added.map((options) => {
-          const Component = components[options.component];
-          return (
-            <div key={options.id} data-testid={`panel-${options.id}`}>
-              <Component params={options.params} />
-            </div>
-          );
-        })}
-      </div>
-    );
-  },
-}));
+vi.mock("../panels/AgentSessionPanel", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../panels/AgentSessionPanel")>();
+  return {
+    ...original,
+    AgentSessionPanel: ({ sessionId, paneActions }: { sessionId: string; paneActions?: PaneActions }) => {
+      useEffect(() => {
+        lifecycle.mounts.set(sessionId, (lifecycle.mounts.get(sessionId) ?? 0) + 1);
+        return () => void lifecycle.unmounts.set(sessionId, (lifecycle.unmounts.get(sessionId) ?? 0) + 1);
+      }, [sessionId]);
+      return (
+        <section data-session={sessionId}>
+          <span>{`session:${sessionId}`}</span>
+          {paneActions && <original.PaneActionButtons actions={paneActions} />}
+        </section>
+      );
+    },
+  };
+});
 
 const workspace = (id: string, layout?: string): WorkspaceRecord => ({
   workspace_id: id,
@@ -88,6 +42,19 @@ const workspace = (id: string, layout?: string): WorkspaceRecord => ({
   ...(layout ? { dock_layout_json: layout } : {}),
 });
 
+const sessionSummary = (id: string, workspaceId: string, updatedAtMs: number): SessionSummary => ({
+  session_id: id,
+  workspace_id: workspaceId,
+  driver_id: "mock",
+  title: `Chat ${id}`,
+  status: "idle",
+  target: { kind: "local", working_dir: "/w" },
+  sort_order: 0,
+  project_sort_order: 0,
+  created_at_ms: 1,
+  updated_at_ms: updatedAtMs,
+});
+
 async function setup(layout?: string) {
   const calls: { method: string; params: unknown }[] = [];
   const rpc = (async (method: string, params?: unknown) => {
@@ -98,7 +65,7 @@ async function setup(layout?: string) {
       case "driver.list":
         return { drivers: [] };
       case "session.list":
-        return { sessions: [] };
+        return { sessions: [sessionSummary("s1", "w1", 1), sessionSummary("s2", "w1", 2), sessionSummary("x9", "w2", 3)] };
       case "pty.list":
         return { ptys: [] };
       case "attention.list":
@@ -113,16 +80,38 @@ async function setup(layout?: string) {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   const value = { store, connection: {} as DaemonConnection };
-  const dock = (openRequest: DockOpenRequest | null, onOpenHandled: (nonce: number) => void) => (
+  const handle = createRef<WorkspaceDockHandle>();
+  const onRequestNewSession = vi.fn();
+  const dock = (openRequest: DockOpenRequest | null, onOpenHandled: (nonce: number) => void, workspaceId = "w1") => (
     <CoreProvider value={value}>
-      <WorkspaceDockView workspaceId="w1" openRequest={openRequest} onOpenHandled={onOpenHandled} onOpenInbox={vi.fn()} />
+      <WorkspaceDockView
+        ref={handle}
+        workspaceId={workspaceId}
+        openRequest={openRequest}
+        onOpenHandled={onOpenHandled}
+        onOpenInbox={vi.fn()}
+        onRequestNewSession={onRequestNewSession}
+      />
     </CoreProvider>
   );
   const renderDock = (openRequest: DockOpenRequest | null, onOpenHandled = vi.fn()) => {
     const view = render(dock(openRequest, onOpenHandled));
-    return { ...view, request: (next: DockOpenRequest) => view.rerender(dock(next, onOpenHandled)) };
+    return {
+      ...view,
+      request: (next: DockOpenRequest) => view.rerender(dock(next, onOpenHandled)),
+      switchWorkspace: (workspaceId: string) => view.rerender(dock(null, onOpenHandled, workspaceId)),
+    };
   };
-  return { store, calls, renderDock };
+  return { store, calls, renderDock, handle, onRequestNewSession };
+}
+
+const countLeavesOf = (json: string) => (json.match(/"kind":"leaf"/g) ?? []).length;
+const panes = () => [...document.querySelectorAll<HTMLElement>(".nx-split-pane")];
+const savedLayouts = (calls: { method: string; params: unknown }[]) =>
+  calls.filter((c) => c.method === "workspace.update_layout");
+
+function sessionRequest(sessionId: string, nonce: number, mode?: DockOpenRequest["mode"]): DockOpenRequest {
+  return { workspaceId: "w1", ref: { kind: "session", sessionId }, nonce, ...(mode ? { mode } : {}) };
 }
 
 describe("WorkspaceDockView", () => {
@@ -130,54 +119,231 @@ describe("WorkspaceDockView", () => {
     cleanup();
     vi.useRealTimers();
     unregisterDockPanelExtension("notes");
+    lifecycle.mounts.clear();
+    lifecycle.unmounts.clear();
+  });
+
+  it("上部タブを持たず、1 ペインのときはセッションをフルブリードで表示する", async () => {
+    const { renderDock } = await setup();
+    renderDock(sessionRequest("s1", 1));
+    const root = document.querySelector<HTMLElement>("[data-workspace-split-root]")!;
+    expect(root.dataset.workspaceSplitRoot).toBe("true");
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(panes()).toHaveLength(1);
+    expect(panes()[0].style.width).toBe("100%");
+    expect(screen.getByText("session:s1")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "ペインを閉じる" })).toBeNull();
   });
 
   it("破損したレイアウト JSON は空レイアウトで開き、復元失敗を通知する", async () => {
     const { renderDock } = await setup("{broken");
     renderDock(null);
-    expect(FakeDockApi.latest.clear).toHaveBeenCalled();
     expect(screen.getByRole("alert").textContent).toMatch(/.+/);
+    expect(screen.getByText("表示するセッションを選択")).toBeTruthy();
   });
 
   it("別ワークスペース宛ての openRequest は開かず消費もしない", async () => {
     const { renderDock } = await setup();
     const handled = vi.fn();
     const view = renderDock({ workspaceId: "w2", ref: { kind: "session", sessionId: "s1" }, nonce: 1 }, handled);
-    expect(FakeDockApi.latest.addPanel).not.toHaveBeenCalled();
+    expect(screen.queryByText("session:s1")).toBeNull();
     expect(handled).not.toHaveBeenCalled();
 
-    view.request({ workspaceId: "w1", ref: { kind: "session", sessionId: "s1" }, nonce: 2 });
-    expect(FakeDockApi.latest.addPanel).toHaveBeenCalledWith(expect.objectContaining({ id: "session:s1" }));
+    view.request(sessionRequest("s1", 2));
+    expect(screen.getByText("session:s1")).toBeTruthy();
     expect(handled).toHaveBeenCalledWith(2);
   });
 
-  it("アンマウント時の保存は削除済みワークスペースへ送らず、toJSON の例外でも落ちない", async () => {
-    const { store, calls, renderDock } = await setup();
-    vi.useFakeTimers();
-    const view = renderDock(null);
-    const api = FakeDockApi.latest;
+  it("1→2→3→4 分割で既存ペインを再マウントせず、5 枚目を拒否し、閉じると兄弟を昇格する", async () => {
+    const { renderDock } = await setup();
+    renderDock(sessionRequest("s1", 1));
+    const first = panes()[0];
+    for (const name of ["右に分割", "下に分割", "右に分割"]) fireEvent.click(within(first).getByRole("button", { name }));
+    expect(panes()).toHaveLength(4);
+    expect(panes()[0]).toBe(first);
+    expect(lifecycle.mounts.get("s1")).toBe(1);
+    expect(lifecycle.unmounts.get("s1")).toBeUndefined();
+    expect(within(first).getByRole("button", { name: "右に分割" }).hasAttribute("disabled")).toBe(true);
+    expect(panes()[3].dataset.active).toBe("true");
 
-    api.toJSON.mockImplementationOnce(() => {
-      throw new Error("serialize");
-    });
-    api.changeLayout();
-    expect(() => vi.advanceTimersByTime(500)).not.toThrow();
-    expect(calls.some((c) => c.method === "workspace.update_layout")).toBe(false);
+    const area = panes().reduce((sum, pane) => sum + parseFloat(pane.style.width) * parseFloat(pane.style.height), 0);
+    expect(area).toBeCloseTo(100 * 100);
 
-    api.changeLayout();
-    store.onEnvelope({ seq_id: 2, timestamp_ms: 2, event: { type: "workspace_deleted", workspace_id: "w1" } });
-    view.unmount();
-    expect(calls.some((c) => c.method === "workspace.update_layout")).toBe(false);
+    fireEvent.click(within(panes()[3]).getByRole("button", { name: "ペインを閉じる" }));
+    expect(panes()).toHaveLength(3);
+    expect(panes()[0]).toBe(first);
+    expect(lifecycle.mounts.get("s1")).toBe(1);
   });
 
-  it("デバウンス後にレイアウトを保存する", async () => {
+  it("空ペインで同じワークスペースのセッションを選び、新規セッション要求とペイン閉鎖ができる", async () => {
+    const { renderDock, onRequestNewSession } = await setup();
+    renderDock(sessionRequest("s1", 1));
+    fireEvent.click(screen.getByRole("button", { name: "右に分割" }));
+    const empty = panes()[1];
+    const options = within(empty)
+      .getAllByRole("button")
+      .map((button) => button.textContent);
+    expect(options).toEqual(["Chat s2", "Chat s1", "新規セッション", "ペインを閉じる"]);
+
+    fireEvent.click(within(empty).getByRole("button", { name: "新規セッション" }));
+    expect(onRequestNewSession).toHaveBeenCalledWith("w1");
+
+    fireEvent.click(within(empty).getByRole("button", { name: "Chat s2" }));
+    expect(within(empty).getByText("session:s2")).toBeTruthy();
+  });
+
+  it("サッシをキーボードで ±5% 調整し、比率を 15〜85% に収める", async () => {
+    const { renderDock } = await setup();
+    renderDock(sessionRequest("s1", 1));
+    fireEvent.click(screen.getByRole("button", { name: "右に分割" }));
+    const sash = screen.getByRole("separator", { name: "ペイン境界のサイズを変更" });
+    expect(sash.getAttribute("aria-orientation")).toBe("vertical");
+    fireEvent.keyDown(sash, { key: "ArrowRight" });
+    expect(sash.getAttribute("aria-valuenow")).toBe("55");
+    expect(panes()[0].style.width).toBe("55%");
+    fireEvent.keyDown(sash, { key: "ArrowUp" });
+    expect(sash.getAttribute("aria-valuenow")).toBe("55");
+    for (let i = 0; i < 20; i++) fireEvent.keyDown(sash, { key: "ArrowLeft" });
+    expect(sash.getAttribute("aria-valuenow")).toBe("15");
+  });
+
+  it("ハンドルと openRequest の mode で分割・閉鎖でき、同じパネルは重複させずフォーカスする", async () => {
+    const { renderDock, handle } = await setup();
+    const view = renderDock(sessionRequest("s1", 1));
+    view.request(sessionRequest("s2", 2, "split-down"));
+    expect(panes()).toHaveLength(2);
+    view.request(sessionRequest("s1", 3, "split-right"));
+    expect(panes()).toHaveLength(2);
+    expect(panes()[0].dataset.active).toBe("true");
+
+    act(() => handle.current!.splitActivePane("horizontal", { kind: "extension", panelTypeId: "none", instanceId: "i" }));
+    expect(panes()).toHaveLength(3);
+    act(() => handle.current!.closeActivePane());
+    expect(panes()).toHaveLength(2);
+    act(() => handle.current!.openPanel({ kind: "session", sessionId: "s2" }));
+    expect(panes()[1].dataset.active).toBe("true");
+  });
+
+  it("サッシのポインタドラッグはネスト分岐の領域基準で比率を変え、主ボタン以外・0 幅・キャプチャ喪失では動かさない", async () => {
+    const { renderDock } = await setup();
+    renderDock(sessionRequest("s1", 1));
+    fireEvent.click(screen.getByRole("button", { name: "右に分割" }));
+    fireEvent.click(within(panes()[1]).getByRole("button", { name: "Chat s2" }));
+    fireEvent.click(within(panes()[1]).getByRole("button", { name: "右に分割" }));
+    const root = document.querySelector<HTMLElement>(".nx-split-root")!;
+    const rect = { left: 0, top: 0, width: 1000, height: 400 };
+    vi.spyOn(root, "getBoundingClientRect").mockImplementation(() => ({ ...rect, right: rect.width, bottom: rect.height, x: 0, y: 0, toJSON: () => ({}) }));
+    const sash = screen.getAllByRole("separator")[1];
+    sash.setPointerCapture = () => {
+      throw new Error("capture failed");
+    };
+    const drag = (clientX: number) => fireEvent.pointerMove(sash, { clientX, pointerType: "mouse", buttons: 1 });
+
+    fireEvent.pointerDown(sash, { button: 0, pointerId: 1, pointerType: "mouse", buttons: 1 });
+    drag(800);
+    expect(sash.getAttribute("aria-valuenow")).toBe("60");
+    expect(panes()[1].style.width).toBe("30%");
+    fireEvent.pointerUp(sash);
+
+    fireEvent.pointerDown(sash, { button: 2, pointerId: 1, pointerType: "mouse", buttons: 2 });
+    drag(700);
+    expect(sash.getAttribute("aria-valuenow")).toBe("60");
+
+    fireEvent.pointerDown(sash, { button: 0, pointerId: 1, pointerType: "mouse", buttons: 1 });
+    fireEvent.lostPointerCapture(sash, { pointerId: 1 });
+    drag(700);
+    expect(sash.getAttribute("aria-valuenow")).toBe("60");
+
+    fireEvent.pointerDown(sash, { button: 0, pointerId: 1, pointerType: "mouse", buttons: 1 });
+    fireEvent.pointerMove(sash, { clientX: 700, pointerType: "mouse", buttons: 0 });
+    drag(700);
+    expect(sash.getAttribute("aria-valuenow")).toBe("60");
+
+    rect.width = 0;
+    fireEvent.pointerDown(sash, { button: 0, pointerId: 1, pointerType: "mouse", buttons: 1 });
+    expect(() => drag(700)).not.toThrow();
+    expect(sash.getAttribute("aria-valuenow")).toBe("60");
+    expect(panes()[1].style.width).toBe("30%");
+  });
+
+  it("非アクティブペインを閉じても、閉じる前のアクティブペインを維持する", async () => {
+    const { renderDock } = await setup();
+    renderDock(sessionRequest("s1", 1));
+    fireEvent.click(screen.getByRole("button", { name: "右に分割" }));
+    fireEvent.click(within(panes()[1]).getByRole("button", { name: "Chat s2" }));
+    fireEvent.click(within(panes()[1]).getByRole("button", { name: "右に分割" }));
+    expect(panes()[2].dataset.active).toBe("true");
+    const close = within(panes()[1]).getByRole("button", { name: "ペインを閉じる" });
+    fireEvent.pointerDown(close);
+    fireEvent.focus(close);
+    fireEvent.click(close);
+    expect(panes().map((pane) => pane.dataset.paneId)).toEqual(["pane-1", "pane-3"]);
+    expect(panes()[1].dataset.active).toBe("true");
+
+    fireEvent.pointerDown(panes()[0]);
+    expect(panes()[0].dataset.active).toBe("true");
+  });
+
+  it("外部 key なしで workspaceId を切り替えても旧レイアウトを新ワークスペースへ漏らさず、保留中の保存は旧ワークスペースへ確定する", async () => {
+    const { calls, renderDock } = await setup();
+    vi.useFakeTimers();
+    const view = renderDock(sessionRequest("s1", 1));
+    fireEvent.click(screen.getByRole("button", { name: "右に分割" }));
+    expect(savedLayouts(calls)).toHaveLength(0);
+
+    view.switchWorkspace("w2");
+    const saves = savedLayouts(calls).map((c) => c.params as { workspace_id: string; dock_layout_json: string });
+    expect(saves.map((save) => save.workspace_id)).toEqual(["w1"]);
+    expect(countLeavesOf(saves[0].dock_layout_json)).toBe(2);
+    expect(panes()).toHaveLength(1);
+    expect(screen.queryByText("session:s1")).toBeNull();
+    expect(screen.getByText("表示するセッションを選択")).toBeTruthy();
+
+    vi.advanceTimersByTime(1_000);
+    expect(savedLayouts(calls).map((c) => (c.params as { workspace_id: string }).workspace_id)).toEqual(["w1"]);
+  });
+
+  it("アンマウント時の保存は削除済みワークスペースへ送らない", async () => {
     const { store, calls, renderDock } = await setup();
     vi.useFakeTimers();
+    const view = renderDock(sessionRequest("s1", 1));
+    fireEvent.click(screen.getByRole("button", { name: "右に分割" }));
+    store.onEnvelope({ seq_id: 2, timestamp_ms: 2, event: { type: "workspace_deleted", workspace_id: "w1" } });
+    view.unmount();
+    expect(savedLayouts(calls)).toHaveLength(0);
+  });
+
+  it("デバウンス後に version 2 のレイアウトを保存し、アンマウント時は保留分を即時保存する", async () => {
+    const { store, calls, renderDock } = await setup();
+    vi.useFakeTimers();
+    const view = renderDock(sessionRequest("s1", 1));
+    vi.advanceTimersByTime(300);
+    fireEvent.click(screen.getByRole("button", { name: "下に分割" }));
+    vi.advanceTimersByTime(399);
+    expect(savedLayouts(calls)).toHaveLength(0);
+    vi.advanceTimersByTime(1);
+    expect(savedLayouts(calls)).toHaveLength(1);
+    const saved = JSON.parse(store.getState().workspaces.w1.dock_layout_json!);
+    expect(saved).toMatchObject({ version: 2, root: { kind: "branch", direction: "vertical" } });
+
+    fireEvent.click(within(panes()[1]).getByRole("button", { name: "ペインを閉じる" }));
+    view.unmount();
+    expect(savedLayouts(calls)).toHaveLength(2);
+  });
+
+  it("旧 Dockview レイアウトを移行して表示し、移行結果を保存し直す", async () => {
+    const legacy = JSON.stringify({
+      grid: { root: { type: "branch", data: [{ type: "leaf", data: { views: ["session:s1"], activeView: "session:s1" } }] } },
+      panels: { "session:s1": { id: "session:s1", contentComponent: "session", params: { sessionId: "s1" } } },
+    });
+    const { calls, renderDock } = await setup(legacy);
+    vi.useFakeTimers();
     renderDock(null);
-    FakeDockApi.latest.changeLayout();
-    vi.advanceTimersByTime(500);
-    expect(calls.filter((c) => c.method === "workspace.update_layout")).toHaveLength(1);
-    expect(store.getState().workspaces.w1.dock_layout_json).toBe('{"grid":"ok"}');
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("session:s1")).toBeTruthy();
+    vi.advanceTimersByTime(400);
+    expect(savedLayouts(calls)).toHaveLength(1);
   });
 
   it("フォーク境界 #4 に登録した拡張パネルをワークスペース ID と引数付きで描画し、未登録なら案内を表示する", async () => {
@@ -192,10 +358,11 @@ describe("WorkspaceDockView", () => {
       ref: { kind: "extension", panelTypeId: "notes", instanceId: "i1", params: { topic: "t" } },
       nonce: 1,
     });
-    expect(FakeDockApi.latest.addPanel).toHaveBeenCalledWith(expect.objectContaining({ title: "Notes" }));
     expect(screen.getByText("notes:w1:i1:t")).toBeTruthy();
+    expect(document.querySelector(".nx-pane-title")!.textContent).toBe("Notes");
 
     act(() => view.request({ workspaceId: "w1", ref: { kind: "extension", panelTypeId: "missing", instanceId: "i2" }, nonce: 2 }));
-    expect(screen.getByTestId("panel-extension:missing:i2").textContent).toBe("拡張パネル missing が登録されていません。");
+    const frame = document.querySelector<HTMLElement>('[data-panel-id="extension:missing:i2"]')!;
+    expect(frame.querySelector(".nx-pane-body")!.textContent).toBe("拡張パネル missing が登録されていません。");
   });
 });

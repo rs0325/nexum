@@ -141,7 +141,7 @@ describe("check-bundle-size", () => {
 
   it("異常系 2: 遅延対象ライブラリ署名が初期チャンクに混入していたら FAIL する", () => {
     const leakedSignatures = [
-      { label: "dockview", content: "const x = 'dv-tabs-and-actions-container';" },
+      { label: "workspace-split-dock", content: "const x = 'data-workspace-split-root';" },
       { label: "xterm", content: "const x = 'xterm-helper-textarea';" },
       { label: "xyflow", content: "const x = 'react-flow__attribution';" },
       { label: "remote-auth-gate", content: "const x = 'data-remote-auth-gate-root';" },
@@ -219,14 +219,14 @@ describe("check-bundle-size", () => {
   });
 
   it("異常系 4: 遅延チャンクから検出用署名文字列が欠落した場合（undetectable 非空）で FAIL する", () => {
-    const partialLazy = LAZY_LIBRARIES.filter((lib) => lib.name !== "dockview")
+    const partialLazy = LAZY_LIBRARIES.filter((lib) => lib.name !== "workspace-split-dock")
       .map((lib) => `/* ${lib.name} */ "${lib.signature}";`)
       .join("\n");
     const dir = createMockDist({ extraLazyChunkContent: partialLazy });
     try {
       const result = checkBundleSize({ distDir: dir });
       assert.equal(result.ok, false);
-      assert.deepEqual(result.undetectable, ["dockview"]);
+      assert.deepEqual(result.undetectable, ["workspace-split-dock"]);
       assert.ok(result.errors.some((e) => e.includes("検出用の固有文字列が見つかりません")));
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -308,14 +308,14 @@ describe("check-bundle-size", () => {
 
   it("異常系 5: ファイル名マッチによる遅延ライブラリ混入を検出し、不明引数 (--unknown) を拒否する", () => {
     const dir = createMockDist({
-      initialJsName: "dockview-initial-999.js",
+      initialJsName: "WorkspaceDockView-initial-999.js",
       initialJs: "console.log('harmless body without signature');",
     });
     try {
       const result = checkBundleSize({ distDir: dir });
       assert.equal(result.ok, false);
       assert.ok(
-        result.leaks.includes("dockview → assets/dockview-initial-999.js"),
+        result.leaks.includes("workspace-split-dock → assets/WorkspaceDockView-initial-999.js"),
         `ファイル名マッチによる混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
       );
     } finally {

@@ -8,12 +8,32 @@ export type DockPanelRef =
   | { kind: "sftp"; targetId?: string; leaseId?: string }
   | { kind: "db-inspector"; profileId?: string };
 
+/** 分割ペインへ置くパネル。`id` は `dockPanelId(ref)` と一致させる。 */
+export interface DockPanelDescriptor {
+  id: string;
+  ref: DockPanelRef;
+}
+
+/** 分割ペインがパネルのヘッダへ渡す分割・閉鎖操作。 */
+export interface PaneActions {
+  canSplit: boolean;
+  canClose: boolean;
+  onSplitRight: () => void;
+  onSplitDown: () => void;
+  onClosePane: () => void;
+}
+
+/** パネルを開く位置。`active` はアクティブペインへ置き、`split-*` はアクティブペインを分割して新ペインへ置く。 */
+export type DockOpenMode = "active" | "split-right" | "split-down";
+
 /** サイドバーから Dock へのパネル表示要求。`nonce` で同じ参照の再要求を区別する。 */
 export interface DockOpenRequest {
   /** 要求先のワークスペース。別ワークスペースの Dock は消費しない。 */
   workspaceId: string;
   ref: DockPanelRef;
   nonce: number;
+  /** 省略時は `active`。 */
+  mode?: DockOpenMode;
 }
 
 export function dockPanelId(ref: DockPanelRef): string {
@@ -33,4 +53,8 @@ export function dockPanelId(ref: DockPanelRef): string {
     case "db-inspector":
       return `db-inspector:${ref.profileId ?? ""}`;
   }
+}
+
+export function dockPanelDescriptor(ref: DockPanelRef): DockPanelDescriptor {
+  return { id: dockPanelId(ref), ref };
 }

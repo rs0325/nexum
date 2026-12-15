@@ -24,14 +24,18 @@ import { sessionTone } from "../components/sessionTone";
 import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
 import {
+  latestContextUsage,
   totalUsage,
   useCore,
   useCoreState,
+  type ContextUsage,
   type CoreStore,
   type QueuedPromptItem,
   type SessionNotice,
   type ToolCallView,
+  type TurnPart,
   type TurnView,
+  type UsageView,
 } from "../core-store";
 import {
   AnnotatedMessageText,
@@ -40,8 +44,15 @@ import {
   type GlossaryAnnotation,
 } from "../glossary/AnnotatedMessageText";
 import { useGlossaryStore, type GlossaryModalTab } from "../glossary/glossaryStore";
+import {
+  computeContextUsagePercent,
+  formatCompactTokenCount,
+  formatSessionModelEffort,
+  resolveContextWindowTokens,
+} from "../model-meta/modelMeta";
 import { RichMessageView } from "../rich-message";
 import { copyToClipboard } from "../rich-message/clipboardFormatters";
+import type { PaneActions } from "../views/dockTypes";
 
 const GlossaryPopover = lazy(() => import("../glossary/GlossaryPopover"));
 const LocalPathBrowserModal = lazy(() => import("../components/LocalPathBrowserModal"));
@@ -101,7 +112,7 @@ function ToolCallCard({ call }: { call: ToolCallView }) {
   const { t } = useTranslation();
   const label = { running: "agent.toolRunning", ok: "agent.toolOk", error: "agent.toolError" }[call.status];
   return (
-    <details className="tool-card" data-status={call.status}>
+    <details className="tool-card" data-status={call.status} open>
       <summary>
         <span className="tool-name mono">{call.toolName}</span>
         {call.summary && <span className="tool-summary">{call.summary}</span>}
@@ -168,8 +179,122 @@ function UserMessage({ text, editDisabled, onEdit }: { text: string; editDisable
   );
 }
 
+type WorkPart = Extract<TurnPart, { kind: "thought" | "tool" }>;
+
+/** 表示単位。連続する思考・ツール断片は 1 つの作業区間へ束ね、本文は独立させる。 */
+export type TurnSegment =
+  | { kind: "text"; index: number; text: string }
+  | { kind: "work"; index: number; parts: WorkPart[] };
+
+export function groupTurnParts(parts: TurnPart[]): TurnSegment[] {
+  const segments: TurnSegment[] = [];
+  parts.forEach((part, index) => {
+    if (part.kind === "text") {
+      segments.push({ kind: "text", index, text: part.text });
+      return;
+    }
+    const last = segments[segments.length - 1];
+    if (last?.kind === "work") last.parts.push(part);
+    else segments.push({ kind: "work", index, parts: [part] });
+  });
+  return segments;
+}
+
+/** `14秒` / `2分15秒`（英語 UI は `14s` / `2m 15s`）。 */
+function shortDuration(ms: number, language: string | undefined): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  if (language?.startsWith("ja")) return minutes > 0 ? `${minutes}分${seconds}秒` : `${seconds}秒`;
+  return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
+}
+
+/**
+ * 作業経過（思考・ツール実行）の折りたたみ表示。既定は閉じ、実行中は経過秒数、完了後は作業時間を示す。
+ * 時刻が分からない場合は思考・ツールの件数で要約する。
+ */
+export function WorkProgressGroup({
+  parts,
+  toolCalls,
+  live,
+  fallbackStartedAtMs,
+  fallbackFinishedAtMs,
+}: {
+  parts: WorkPart[];
+  toolCalls: Record<string, ToolCallView>;
+  live: boolean;
+  fallbackStartedAtMs?: number;
+  fallbackFinishedAtMs?: number;
+}) {
+  const { t, i18n } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const startedAtMs = parts[0].startedAtMs ?? fallbackStartedAtMs;
+  const finishTimes = parts.flatMap((part) => (part.updatedAtMs === undefined ? [] : [part.updatedAtMs]));
+  const finishedAtMs = finishTimes.length > 0 ? Math.max(...finishTimes) : fallbackFinishedAtMs;
+  const now = useNow(live && startedAtMs !== undefined ? 1000 : null);
+  const calls = parts.flatMap((part) => (part.kind === "tool" && toolCalls[part.callId] ? [toolCalls[part.callId]] : []));
+  const thoughts = parts.filter((part) => part.kind === "thought").length;
+  const errors = calls.filter((call) => call.status === "error").length;
+  const summary = [
+    thoughts > 0 ? t("agent.workSummaryThoughts", { count: thoughts }) : null,
+    calls.length > 0 ? t("agent.workSummaryTools", { count: calls.length }) : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  let label = summary;
+  if (live && startedAtMs !== undefined) {
+    const time = shortDuration(now - startedAtMs, i18n.resolvedLanguage);
+    const latest = calls[calls.length - 1];
+    label = latest
+      ? t("agent.workInProgressDetail", { time, tools: calls.length, latest: latest.toolName })
+      : t("agent.workInProgress", { time });
+  } else if (!live && startedAtMs !== undefined && finishedAtMs !== undefined) {
+    const total = Math.max(0, Math.floor((finishedAtMs - startedAtMs) / 1000));
+    label =
+      total < 60
+        ? t("agent.workedSeconds", { seconds: total })
+        : t("agent.workedMinutesSeconds", { minutes: Math.floor(total / 60), seconds: total % 60 });
+  }
+
+  return (
+    <div className="work-group" data-live={live}>
+      <button type="button" className="work-group-toggle" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+        {live && <span className="work-pulse" aria-hidden="true" />}
+        <span className="work-group-label">{label}</span>
+        {errors > 0 && (
+          <span className="tool-badge" data-status="error">
+            {t("agent.workSummaryErrors", { count: errors })}
+          </span>
+        )}
+        <span className="work-group-chevron" aria-hidden="true">
+          {open ? "▾" : "▸"}
+        </span>
+      </button>
+      {open && (
+        <div className="work-group-body">
+          {parts.map((part, index) => {
+            if (part.kind === "thought") {
+              return (
+                <div key={`thought:${index}`} className="thought">
+                  <div className="thought-label">{t("agent.thinking")}</div>
+                  <div className="thought-body">{part.text}</div>
+                </div>
+              );
+            }
+            const call = toolCalls[part.callId];
+            return call ? <ToolCallCard key={`tool:${part.callId}`} call={call} /> : null;
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface TurnProps {
   turn: TurnView;
+  /** 実行中ターンで断片時刻が無い場合の開始時刻。 */
+  runningStartedAtMs?: number;
   annotation: GlossaryAnnotation | null;
   renderText: RenderText | undefined;
   previewImage: PreviewImage;
@@ -178,8 +303,17 @@ interface TurnProps {
 }
 
 /** 完了済みターンは `TurnView` の参照が変わらないため、ストリーミング中も再描画・再注釈しない。 */
-const Turn = memo(function Turn({ turn, annotation, renderText, previewImage, editDisabled, onEditPrompt }: TurnProps) {
+const Turn = memo(function Turn({
+  turn,
+  runningStartedAtMs,
+  annotation,
+  renderText,
+  previewImage,
+  editDisabled,
+  onEditPrompt,
+}: TurnProps) {
   const { t } = useTranslation();
+  const segments = groupTurnParts(turn.parts);
   return (
     <article className="turn">
       {turn.userMessage !== undefined && (
@@ -191,28 +325,29 @@ const Turn = memo(function Turn({ turn, annotation, renderText, previewImage, ed
             {t("agent.assistant")}
             {turn.running && <span className="tone-dot" data-tone="running" />}
           </span>
-          {turn.parts.map((part, index) => {
-            if (part.kind === "text") {
+          {segments.map((segment, position) => {
+            if (segment.kind === "text") {
               return (
                 <RichMessageView
-                  key={index}
-                  text={part.text}
+                  key={segment.index}
+                  text={segment.text}
                   running={turn.running}
                   renderText={annotation ? renderText : undefined}
                   previewImage={previewImage}
                 />
               );
             }
-            if (part.kind === "thought") {
-              return (
-                <details key={index} className="thought">
-                  <summary>{t("agent.thinking")}</summary>
-                  <div className="thought-body">{part.text}</div>
-                </details>
-              );
-            }
-            const call = turn.toolCalls[part.callId];
-            return call ? <ToolCallCard key={part.callId} call={call} /> : null;
+            const last = position === segments.length - 1;
+            return (
+              <WorkProgressGroup
+                key={segment.index}
+                parts={segment.parts}
+                toolCalls={turn.toolCalls}
+                live={turn.running && last}
+                fallbackStartedAtMs={(position === 0 ? turn.startedAtMs : undefined) ?? (last ? runningStartedAtMs : undefined)}
+                fallbackFinishedAtMs={last ? turn.finishedAtMs : undefined}
+              />
+            );
           })}
           {turn.attention.map((item) => (
             <p key={item.attentionId} className="inline-notice" data-tone="attention">
@@ -284,8 +419,117 @@ function SessionTiming({ running, startedAtMs, lastOutputAtMs }: { running: bool
   );
 }
 
-/** エージェントセッションの会話タイムラインと入力コンポーザ。 */
-export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; onTitle: (title: string) => void }) {
+function SplitIcon({ direction }: { direction: "right" | "down" }) {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d={direction === "right" ? "M4 5h16v14H4z M12 5v14" : "M4 5h16v14H4z M4 12h16"} />
+    </svg>
+  );
+}
+
+/** 分割ペインの「右に分割」「下に分割」「ペインを閉じる」。閉じる操作は 2 ペイン以上の時だけ出す。 */
+export function PaneActionButtons({ actions }: { actions: PaneActions }) {
+  const { t } = useTranslation();
+  const splitTitle = (key: string) => (actions.canSplit ? t(key) : t("splitPane.maxPanesReached"));
+  return (
+    <div className="pane-actions">
+      <button
+        type="button"
+        className="icon-button ghost"
+        aria-label={t("splitPane.splitRight")}
+        title={splitTitle("splitPane.splitRight")}
+        disabled={!actions.canSplit}
+        onClick={actions.onSplitRight}
+      >
+        <SplitIcon direction="right" />
+      </button>
+      <button
+        type="button"
+        className="icon-button ghost"
+        aria-label={t("splitPane.splitDown")}
+        title={splitTitle("splitPane.splitDown")}
+        disabled={!actions.canSplit}
+        onClick={actions.onSplitDown}
+      >
+        <SplitIcon direction="down" />
+      </button>
+      {actions.canClose && (
+        <button
+          type="button"
+          className="icon-button ghost"
+          aria-label={t("splitPane.closePane")}
+          title={t("splitPane.closePane")}
+          data-pane-close-button=""
+          onClick={actions.onClosePane}
+        >
+          <Icon name="x" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+const RING_RADIUS = 6;
+const RING_LENGTH = 2 * Math.PI * RING_RADIUS;
+
+/**
+ * 最新ターンのコンテキスト占有率。上限が分かる場合はリングゲージと `%`、不明なら使用トークン数だけを出す。
+ * 未報告・0 トークンでは表示しない。
+ */
+function ContextUsageIndicator({ usage, limit, total }: { usage: ContextUsage | null; limit: number | null; total: UsageView | null }) {
+  const { t } = useTranslation();
+  if (!usage || usage.usedTokens <= 0) return null;
+  const used = formatCompactTokenCount(usage.usedTokens);
+  const percent = computeContextUsagePercent(usage.usedTokens, limit);
+  const totals = total ? t("agent.usage", { input: total.inputTokens, output: total.outputTokens }) : "";
+  if (limit === null || percent === null) {
+    const label = t("agent.contextUsageUnknownLimit", { used });
+    return (
+      <span className="context-usage mono" title={[label, totals].filter(Boolean).join("\n")}>
+        {label}
+      </span>
+    );
+  }
+  const roundedPct = Math.round(percent);
+  const detail = t("agent.contextUsageDetail", { used, limit: formatCompactTokenCount(limit), percent: roundedPct });
+  const level = roundedPct >= 90 ? "error" : roundedPct >= 75 ? "attention" : "normal";
+  return (
+    <span
+      className="context-usage mono"
+      data-level={level}
+      role="img"
+      aria-label={detail}
+      title={[detail, totals].filter(Boolean).join("\n")}
+    >
+      <svg className="context-ring" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+        <circle className="context-ring-track" cx="8" cy="8" r={RING_RADIUS} />
+        <circle
+          className="context-ring-value"
+          cx="8"
+          cy="8"
+          r={RING_RADIUS}
+          strokeDasharray={`${(RING_LENGTH * percent) / 100} ${RING_LENGTH}`}
+          transform="rotate(-90 8 8)"
+        />
+      </svg>
+      <span>{roundedPct}%</span>
+      <span className="context-usage-detail">
+        {used} / {formatCompactTokenCount(limit)}
+      </span>
+    </span>
+  );
+}
+
+/** エージェントセッションの会話タイムラインと入力コンポーザ。`paneActions` を渡すとヘッダへ分割操作を出す。 */
+export function AgentSessionPanel({
+  sessionId,
+  onTitle,
+  paneActions,
+}: {
+  sessionId: string;
+  onTitle: (title: string) => void;
+  paneActions?: PaneActions;
+}) {
   const { t, i18n } = useTranslation();
   const { store, connection } = useCore();
   const session = useCoreState((s) => s.sessions[sessionId]);
@@ -550,12 +794,32 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
   }, [providerPresets, session?.model_override, session?.driver_id]);
 
   if (!session) {
-    return <div className="panel-placeholder">{hydrated ? t("agent.notFound") : t("agent.loading")}</div>;
+    const placeholder = <div className="panel-placeholder">{hydrated ? t("agent.notFound") : t("agent.loading")}</div>;
+    if (!paneActions) return placeholder;
+    return (
+      <div className="nx-pane-frame">
+        <header className="nx-pane-header">
+          <span className="nx-pane-title">{sessionId}</span>
+          <PaneActionButtons actions={paneActions} />
+        </header>
+        {placeholder}
+      </div>
+    );
   }
 
   const tone = sessionTone(session, timeline);
   const running = session.status === "running";
   const usage = timeline ? totalUsage(timeline) : null;
+  const contextUsage = timeline ? latestContextUsage(timeline) : null;
+  const presetWindow = providerPresets
+    .flatMap((preset) => preset.models)
+    .find((model) => model.model_id === session.model_override)?.context_window_tokens;
+  const contextLimit = resolveContextWindowTokens(session.model_override, session.driver_id, presetWindow);
+  const contextIndicator = <ContextUsageIndicator usage={contextUsage} limit={contextLimit} total={usage} />;
+  const modelEffort =
+    session.model_override || session.reasoning_effort
+      ? formatSessionModelEffort(session.model_override, session.reasoning_effort)
+      : "";
   const staging = attachments.some((item) => item.staging);
   const driverName = drivers.find((driver) => driver.driver_id === session.driver_id)?.display_name ?? session.driver_id;
 
@@ -644,7 +908,7 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
           <h2>{session.title}</h2>
           <span className="agent-sub mono">
             {driverName}
-            {session.model_override && ` · ${session.model_override}`} · {session.worktree_path ?? session.target.working_dir}
+            {modelEffort && ` · ${modelEffort}`} · {session.worktree_path ?? session.target.working_dir}
             {timeline?.externalSessionId && ` · ${t("agent.externalSession", { id: timeline.externalSessionId })}`}
           </span>
         </div>
@@ -652,11 +916,7 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
         <span className="tone-badge" data-tone={tone}>
           {t(`sessionStatus.${tone}`)}
         </span>
-        {usage && (usage.inputTokens > 0 || usage.outputTokens > 0) && (
-          <span className="agent-usage mono">
-            {t("agent.usage", { input: usage.inputTokens, output: usage.outputTokens })}
-          </span>
-        )}
+        {contextIndicator}
         <button
           type="button"
           className="button"
@@ -666,6 +926,7 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
           <Icon name="stop" />
           {t("agent.stop")}
         </button>
+        {paneActions && <PaneActionButtons actions={paneActions} />}
       </header>
 
       <div
@@ -696,6 +957,7 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
               <Turn
                 key={item.turnId}
                 turn={timeline.turns[item.turnId]}
+                runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
                 annotation={annotation}
                 renderText={renderText}
                 previewImage={previewImage}
@@ -801,6 +1063,7 @@ export function AgentSessionPanel({ sessionId, onTitle }: { sessionId: string; o
             onSelectReasoning={selectReasoning}
             disabled={composerDisabled || settingAction.pending}
           />
+          {contextIndicator}
           <button
             type="button"
             className="nx-composer-icon-btn composer-voice"

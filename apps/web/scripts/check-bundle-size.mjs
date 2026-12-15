@@ -9,7 +9,7 @@ export const DEFAULT_LIMIT_BYTES = 150 * 1024;
 
 // 遅延チャンクにだけ含まれるべきライブラリ・画面。ファイル名と本文の固有文字列で混入を検出する。
 export const LAZY_LIBRARIES = [
-  { name: "dockview", fileName: /dockview/i, signature: "dv-tabs-and-actions-container" },
+  { name: "workspace-split-dock", fileName: /WorkspaceDockView/i, signature: "data-workspace-split-root" },
   { name: "xterm", fileName: /xterm/i, signature: "xterm-helper-textarea" },
   { name: "xyflow", fileName: /xyflow|react-flow/i, signature: "react-flow__attribution" },
   { name: "harness-studio", fileName: /HarnessStudio/i, signature: "data-harness-studio-root" },
