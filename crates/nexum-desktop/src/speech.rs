@@ -233,6 +233,10 @@ mod platform {
     }
 
     impl SpeechState {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
         fn next_generation(&self) -> u64 {
             self.generation.fetch_add(1, Ordering::AcqRel) + 1
         }
@@ -544,6 +548,12 @@ mod platform {
     /// 非 Windows 環境向けの音声認識管理状態（安全縮退用）。
     #[derive(Debug, Default)]
     pub struct SpeechState;
+
+    impl SpeechState {
+        pub fn new() -> Self {
+            Self
+        }
+    }
 
     pub async fn query_status() -> SpeechStatus {
         SpeechStatus {

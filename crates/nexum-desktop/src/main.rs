@@ -397,7 +397,7 @@ fn main() -> ExitCode {
         .manage(DialogState::default())
         .manage(RecentDroppedPaths::default())
         .manage(IntegratedBrowserState::default())
-        .manage(SpeechState::default())
+        .manage(SpeechState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
