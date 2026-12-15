@@ -1,10 +1,11 @@
-import type { SessionSummary } from "@nexum/rpc-types";
+import type { PermissionMode, SessionSummary } from "@nexum/rpc-types";
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useCore, useCoreState } from "../core-store";
 import { ModelIcon } from "./icons";
 import { colorFor, Monogram } from "./Sidebar";
 import { useAction } from "./useAction";
+import "./sidebar.css";
 
 type Step = "workspace" | "project" | "driver";
 
@@ -17,7 +18,8 @@ interface Option {
 }
 
 interface SessionCreateModalProps {
-  initialWorkspaceId?: string;
+  /** `null` は「ワークスペースなし（Scratch）」を選択済みとして扱い、ワークスペース選択を飛ばす。 */
+  initialWorkspaceId?: string | null;
   /** `null` は「プロジェクトなし」を選択済みとして扱い、プロジェクト選択を飛ばす。 */
   initialProjectId?: string | null;
   /** 作成するセッションの worktree と題名の初期値（右ペインのワークツリー・Issue から起動した場合）。 */
@@ -28,6 +30,7 @@ interface SessionCreateModalProps {
 }
 
 const SHORTCUT_COUNT = 9;
+const PERMISSION_MODES: readonly PermissionMode[] = ["approval_required", "auto_edit", "auto", "full_access", "plan"];
 
 /** ワークスペース → プロジェクト → ドライバーを順に選び、選び終えた時点でセッションを作るコマンドパレット。 */
 export default function SessionCreateModal({
@@ -45,24 +48,41 @@ export default function SessionCreateModal({
   const activeId = useCoreState((s) => s.activeWorkspaceId);
   const projects = useCoreState((s) => s.projects);
   const drivers = useCoreState((s) => s.drivers);
-  const [workspaceId, setWorkspaceId] = useState(initialWorkspaceId);
+  // `null` は Scratch、`undefined`（空文字を含む）は未選択。既存の Scratch ワークスペース ID も `null` へ正規化する。
+  const [workspaceId, setWorkspaceId] = useState<string | null | undefined>(() => {
+    if (initialWorkspaceId === "" || initialWorkspaceId === undefined) return undefined;
+    if (initialWorkspaceId === null) return null;
+    return workspaces[initialWorkspaceId]?.is_scratch ? null : initialWorkspaceId;
+  });
+  const effectiveWorkspaceId: string | null | undefined =
+    typeof workspaceId === "string" && workspaces[workspaceId]?.is_scratch ? null : workspaceId;
   const [projectId, setProjectId] = useState(initialProjectId);
   const [history, setHistory] = useState<Step[]>([]);
   const [step, setStep] = useState<Step>(() =>
-    !initialWorkspaceId ? "workspace" : initialProjectId === undefined ? "project" : "driver",
+    initialWorkspaceId === undefined || initialWorkspaceId === "" ? "workspace" : initialProjectId === undefined ? "project" : "driver",
   );
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>("approval_required");
   const action = useAction();
 
   const options = useMemo<Option[]>(() => {
     if (step === "workspace") {
-      return workspaceOrder.map((id) => ({
-        id,
-        label: workspaces[id].name,
-        sub: workspaces[id].root_path,
-        badge: <Monogram name={workspaces[id].name} color={colorFor(id)} />,
-      }));
+      return [
+        ...workspaceOrder
+          .filter((id) => Boolean(workspaces[id]) && !workspaces[id].is_scratch)
+          .map((id) => ({
+            id,
+            label: workspaces[id].name,
+            sub: workspaces[id].root_path,
+            badge: <Monogram name={workspaces[id].name} color={colorFor(id)} />,
+          })),
+        {
+          id: null,
+          label: t("sessionCreate.noWorkspaceOption"),
+          badge: <Monogram name={t("sidebar.noWorkspace")} color="var(--nx-text-muted)" />,
+        },
+      ];
     }
     if (step === "project") {
       return [
@@ -96,15 +116,29 @@ export default function SessionCreateModal({
   const current = Math.min(highlight, filtered.length - 1);
 
   // 段階が変わったら、選択済みの値（なければ最初の選択可能な候補）を強調する。
+  const normalizedActiveId = activeId && workspaces[activeId]?.is_scratch ? null : activeId;
   useEffect(() => {
-    const selected = step === "workspace" ? (workspaceId ?? activeId) : step === "project" ? projectId : undefined;
+    const selected =
+      step === "workspace"
+        ? effectiveWorkspaceId !== undefined
+          ? effectiveWorkspaceId
+          : normalizedActiveId
+        : step === "project"
+          ? projectId
+          : undefined;
     const index = options.findIndex((o) => (selected !== undefined ? o.id === selected : !o.disabled));
     setHighlight(Math.max(0, index));
-  }, [step, options, workspaceId, projectId, activeId]);
+  }, [step, options, effectiveWorkspaceId, projectId, normalizedActiveId]);
 
-  // 選択済みのワークスペースが削除されたら、ワークスペース選択からやり直す。
+  // 遅延ロード等で選択中 ID が Scratch ワークスペースと判明したら `null` へ正規化し、削除されたら選択をやり直す。
   useEffect(() => {
-    if (!workspaceId || workspaces[workspaceId]) return;
+    if (!workspaceId) return;
+    const target = workspaces[workspaceId];
+    if (target?.is_scratch) {
+      setWorkspaceId(null);
+      return;
+    }
+    if (target) return;
     setWorkspaceId(undefined);
     setHistory([]);
     setStep("workspace");
@@ -120,19 +154,20 @@ export default function SessionCreateModal({
   const choose = (option: Option | undefined) => {
     if (!option || option.disabled || action.pending) return;
     if (step === "workspace") {
-      setWorkspaceId(option.id!);
+      setWorkspaceId(option.id);
       advance(projectId === undefined ? "project" : "driver");
     } else if (step === "project") {
       setProjectId(option.id);
       advance("driver");
     } else {
-      if (!workspaceId || !workspaces[workspaceId]) return;
+      if (effectiveWorkspaceId === undefined || (effectiveWorkspaceId && !workspaces[effectiveWorkspaceId])) return;
       void action.run(async () => {
         const session = await store.createSession({
-          workspace_id: workspaceId,
+          ...(effectiveWorkspaceId ? { workspace_id: effectiveWorkspaceId } : {}),
           driver_id: option.id!,
+          permission_mode: permissionMode,
           ...(projectId ? { project_id: projectId } : {}),
-          ...(initialWorktreePath ? { worktree_path: initialWorktreePath } : {}),
+          ...(effectiveWorkspaceId && initialWorktreePath ? { worktree_path: initialWorktreePath } : {}),
           ...(initialTitle ? { title: initialTitle } : {}),
         });
         onCreated(session);
@@ -150,6 +185,7 @@ export default function SessionCreateModal({
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.target instanceof HTMLSelectElement && event.key !== "Escape") return;
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
@@ -194,7 +230,11 @@ export default function SessionCreateModal({
       >
         <header className="nx-palette-header">
           <span className="nx-palette-title">{title}</span>
-          {workspaceId && step !== "workspace" && <span className="nx-palette-chip">{workspaces[workspaceId]?.name}</span>}
+          {effectiveWorkspaceId !== undefined && step !== "workspace" && (
+            <span className="nx-palette-chip">
+              {effectiveWorkspaceId === null ? t("sidebar.noWorkspace") : workspaces[effectiveWorkspaceId]?.name}
+            </span>
+          )}
           {selectedProjectName && step === "driver" && <span className="nx-palette-chip">{selectedProjectName}</span>}
           <span className="nx-palette-step">{stepLabels[step]}</span>
         </header>
@@ -216,9 +256,7 @@ export default function SessionCreateModal({
         <ul id={listId} className="nx-palette-list" role="listbox" aria-label={stepLabels[step]}>
           {filtered.length === 0 ? (
             <li className="side-empty">
-              {step === "workspace" && workspaceOrder.length === 0
-                ? t("workspaces.empty")
-                : step === "driver" && drivers.length === 0
+              {step === "driver" && drivers.length === 0
                   ? t("sessions.noDrivers")
                   : t("sessionCreate.noResults", { defaultValue: "一致する候補はありません。" })}
             </li>
@@ -244,6 +282,23 @@ export default function SessionCreateModal({
             ))
           )}
         </ul>
+        <div className="nx-palette-permission">
+          <label>
+            <span>{t("sessionCreate.permissionModeLabel")}</span>
+            <select value={permissionMode} onChange={(e) => setPermissionMode(e.target.value as PermissionMode)}>
+              {PERMISSION_MODES.map((mode) => (
+                <option key={mode} value={mode}>
+                  {t(`permissionMode.${mode}`)}
+                </option>
+              ))}
+            </select>
+          </label>
+          {permissionMode === "full_access" && (
+            <p className="nx-palette-permission-warn" role="note">
+              {t("permissionMode.full_access_warn")}
+            </p>
+          )}
+        </div>
         {action.error && (
           <p className="form-error mono" role="alert">
             {action.error}

@@ -19,12 +19,14 @@ import { formatUserErrorMessage } from "../errors/formatUserError";
 import type { RemoteToolTab } from "../modals/RemoteToolsModal";
 import { formatSessionModelEffort } from "../model-meta/modelMeta";
 import type { DockPanelRef } from "../views/dockTypes";
+import { Collapsible } from "./Collapsible";
 import type { ContextMenuItem } from "./ContextMenu";
 import { Icon, ModelIcon } from "./icons";
 import { PathPickerInput } from "./PathPickerInput";
 import { sessionTone } from "./sessionTone";
 import { useAction } from "./useAction";
 import "./sidebar-v15.css";
+import "./sidebar.css";
 
 const SessionCreateModal = lazy(() => import("./SessionCreateModal"));
 const ProjectManageModal = lazy(() => import("./ProjectManageModal"));
@@ -45,6 +47,8 @@ export interface SidebarProps {
   activeSessionId?: string | null;
   /** Dock のいずれかのペインに表示中のセッション。 */
   openSessionIds?: readonly string[];
+  /** 「ワークスペースなし」の新規セッション作成を要求する。未指定ならサイドバー内の作成モーダルを開く。 */
+  onNewScratchSession?: () => void;
 }
 
 export type DropPosition = "before" | "after" | "inside";
@@ -228,7 +232,8 @@ type DragItem = { kind: "workspace" | "project" | "session"; id: string; groupKe
 type DropState = { key: string; position: DropPosition } | null;
 type Renaming = { kind: "workspace" | "session"; id: string } | null;
 interface CreateRequest {
-  workspaceId?: string;
+  /** `null` は「ワークスペースなし（Scratch）」を選択済み、`undefined` は未選択。 */
+  workspaceId?: string | null;
   /** `null` は「プロジェクトなし」を選択済み、`undefined` は未選択。 */
   projectId?: string | null;
 }
@@ -253,10 +258,19 @@ interface SidebarGroup {
   visible: SessionSummary[];
   branch?: string;
   path?: string;
+  scratch?: boolean;
 }
 
 /** ワークスペース／プロジェクト別のグループ、横断検索、状態タブ、並べ替え、コンテキストメニューを備えた左サイドバー。 */
-export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool, activeSessionId, openSessionIds }: SidebarProps) {
+export function Sidebar({
+  onOpen,
+  onOpenGlossary,
+  onOpenSplit,
+  onOpenRemoteTool,
+  activeSessionId,
+  openSessionIds,
+  onNewScratchSession,
+}: SidebarProps) {
   const { t } = useTranslation();
   const { store } = useCore();
   const workspaces = useCoreState((s) => s.workspaces);
@@ -288,6 +302,9 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
   const closeMenu = useCallback(() => setMenu(null), []);
   const closeProjectModal = useCallback(() => setEditingProject(null), []);
 
+  /** Scratch ワークスペースは一時パス由来の名前を出さず、固定の表示名にする。 */
+  const workspaceName = (workspace: WorkspaceRecord) => (workspace.is_scratch ? t("sidebar.noWorkspace") : workspace.name);
+
   const projectById = useMemo(() => new Map(projects.map((p) => [p.project_id, p])), [projects]);
   const driverNames = useMemo(() => new Map(drivers.map((d) => [d.driver_id, d.display_name])), [drivers]);
   const pendingBySession = useMemo(() => {
@@ -316,7 +333,7 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
         session.driver_id,
         session.harness_name,
         session.model_override,
-        workspaces[session.workspace_id]?.name,
+        workspaces[session.workspace_id] && workspaceName(workspaces[session.workspace_id]),
         session.project_id ? projectById.get(session.project_id)?.name : undefined,
       ]
         .filter(Boolean)
@@ -353,16 +370,18 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
     if (groupMode === "workspace") {
       return workspaceOrder.map((id) => {
         const workspace = workspaces[id];
+        const scratch = workspace.is_scratch === true;
         return build(
           {
             key: `ws:${id}`,
             kind: "workspace",
             id,
-            name: workspace.name,
-            color: colorFor(id),
+            name: workspaceName(workspace),
+            color: scratch ? "var(--nx-text-muted)" : colorFor(id),
             collapsed: workspace.is_collapsed,
-            branch: worktreesByWorkspace[id]?.find((w) => w.is_main)?.branch,
-            path: workspace.root_path,
+            ...(scratch
+              ? { scratch }
+              : { branch: worktreesByWorkspace[id]?.find((w) => w.is_main)?.branch, path: workspace.root_path }),
           },
           sessions.filter((s) => s.workspace_id === id),
           "sort_order",
@@ -506,6 +525,7 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
     };
     if (group.kind === "workspace") {
       const workspace = workspaces[group.id!];
+      if (group.scratch) return [...common, ...order, collapse];
       return [
         ...common,
         { id: "rename", label: t("sidebar.rename"), icon: "edit", onSelect: () => setRenaming({ kind: "workspace", id: group.id! }) },
@@ -608,7 +628,7 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
   };
 
   const createRequestFor = (group: SidebarGroup): CreateRequest =>
-    group.kind === "workspace" ? { workspaceId: group.id! } : { projectId: group.id };
+    group.kind === "workspace" ? { workspaceId: group.scratch ? null : group.id! } : { projectId: group.id };
 
   const removeWorkspace = (workspace: WorkspaceRecord) => {
     if (window.confirm(t("workspaces.deleteConfirm", { name: workspace.name }))) {
@@ -732,7 +752,9 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
     const workspace = workspaces[session.workspace_id];
     const project = session.project_id ? projectById.get(session.project_id) : undefined;
     const badge = groupMode === "project" || !project
-      ? { name: workspace?.name ?? session.workspace_id, color: colorFor(session.workspace_id) }
+      ? workspace?.is_scratch
+        ? { name: workspaceName(workspace), color: "var(--nx-text-muted)" }
+        : { name: workspace?.name ?? session.workspace_id, color: colorFor(session.workspace_id) }
       : { name: project.name, color: colorFor(project.project_id, project.color) };
     const branch = branchOf(session);
     const lastActivity = session.last_output_at_ms ?? session.updated_at_ms;
@@ -783,7 +805,7 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
                     session.model_override ? undefined : driverNames.get(session.driver_id),
                   )}
                 </span>
-                {groupMode === "project" && workspace && <span className="nx-sb-ws-badge">{workspace.name}</span>}
+                {groupMode === "project" && workspace && <span className="nx-sb-ws-badge">{workspaceName(workspace)}</span>}
                 {branch && (
                   <span className="nx-sb-branch mono">
                     <Icon name="branch" />
@@ -831,6 +853,7 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
     const groupBusy = collapsed && group.visible.some((s) => s.status === "running" || pendingBySession.has(s.session_id));
     const isActive = group.kind === "workspace" && group.id === activeId;
     const items = () => groupMenu(group);
+    const sessionsId = `nx-sb-sessions-${group.key}`;
     const renamingGroup = group.kind === "workspace" && renaming?.kind === "workspace" && renaming.id === group.id;
     const draggable = group.kind !== "none" && !renamingGroup;
     return (
@@ -854,10 +877,13 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
             type="button"
             className="icon-button ghost nx-sb-chevron"
             aria-expanded={!collapsed}
+            aria-controls={group.visible.length > 0 ? sessionsId : undefined}
             aria-label={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
             onClick={() => toggleCollapse(group)}
           >
-            <Icon name={collapsed ? "chevronRight" : "chevronDown"} />
+            <span className="nx-collapsible-chevron" data-open={!collapsed}>
+              <Icon name="chevronRight" />
+            </span>
           </button>
           {renamingGroup ? (
             <InlineRename value={group.name} onCommit={commitRename} onCancel={() => setRenaming(null)} />
@@ -894,8 +920,10 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
             <Icon name="moreHorizontal" />
           </button>
         </div>
-        {!collapsed && group.visible.length > 0 && (
-          <ul className="nx-sb-sessions">{group.visible.map((session) => renderSession(group, session))}</ul>
+        {group.visible.length > 0 && (
+          <Collapsible id={sessionsId} open={!collapsed}>
+            <ul className="nx-sb-sessions">{group.visible.map((session) => renderSession(group, session))}</ul>
+          </Collapsible>
         )}
       </li>
     );
@@ -954,11 +982,19 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool,
             type="button"
             className="button nx-sb-new-session"
             title={t("sidebar.newSession")}
-            disabled={workspaceOrder.length === 0}
             onClick={() => setCreating({})}
           >
             <Icon name="edit" />
             <span>{t("sidebar.newSession")}</span>
+          </button>
+          <button
+            type="button"
+            className="icon-button ghost nx-sb-new-scratch"
+            aria-label={t("sidebar.newScratchSession")}
+            title={t("sidebar.newScratchSession")}
+            onClick={() => (onNewScratchSession ? onNewScratchSession() : setCreating({ workspaceId: null }))}
+          >
+            <Icon name="file" />
           </button>
           <button
             type="button"

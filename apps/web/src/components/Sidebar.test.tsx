@@ -127,7 +127,7 @@ function connected(seqId: number): WsServerEnvelope {
   return { seq_id: seqId, timestamp_ms: seqId, event: { type: "connected", server_version: "1.5", current_seq_id: seqId } };
 }
 
-async function renderSidebar(overrides: Handlers = {}, props: Partial<SidebarProps> = {}) {
+async function renderSidebar(overrides: Handlers = {}, props: Partial<SidebarProps> = {}, waitForText = "develop") {
   const fake = fakeRpc(overrides);
   const store = new CoreStore(fake.rpc);
   store.onEnvelope(connected(1));
@@ -139,7 +139,7 @@ async function renderSidebar(overrides: Handlers = {}, props: Partial<SidebarPro
       <Sidebar onOpen={onOpen} onOpenGlossary={onOpenGlossary} {...props} />
     </CoreProvider>,
   );
-  await screen.findByText("develop");
+  await screen.findByText(waitForText);
   const sent = (method: string) => fake.calls.filter((c) => c.method === method).map((c) => c.params);
   return { store, onOpen, onOpenGlossary, sent };
 }
@@ -148,6 +148,9 @@ const titles = () => [...document.querySelectorAll(".nx-sb-session-title-text")]
 const card = (title: string) => screen.getByText(title).closest("li")!;
 const groupHeader = (name: string) => screen.getByText(name, { selector: ".nx-sb-group-name" }).closest(".nx-sb-group-header")! as HTMLElement;
 const search = () => screen.getByRole("searchbox", { name: "セッションを検索…" });
+const paletteInput = (dialog: HTMLElement) => within(dialog).getByRole("combobox", { name: /を検索/ });
+/** 折りたたみ後もアニメーションのため DOM に残るので、`Collapsible` の閉状態で判定する。 */
+const collapsedText = (text: string) => screen.getByText(text).closest(".nx-collapsible")?.getAttribute("aria-hidden") === "true";
 const dataTransfer = () => ({ setData: vi.fn(), effectAllowed: "", dropEffect: "" });
 /** jsdom は寸法を持たないため、上下半分判定用に行の位置を与える。 */
 const placeRow = (el: Element, top: number) =>
@@ -254,7 +257,7 @@ describe("Sidebar v1.5", () => {
 
     // 「プロジェクトなし」はローカルで折り畳む
     fireEvent.click(within(groupHeader("プロジェクトなし")).getByRole("button", { name: "折りたたむ" }));
-    expect(screen.queryByText("Refactor api")).toBeNull();
+    expect(collapsedText("Refactor api")).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "ワークスペース別" }));
     expect(screen.getByText("alpha-repo")).toBeTruthy();
   });
@@ -262,10 +265,11 @@ describe("Sidebar v1.5", () => {
   it("シェブロンで WS を折り畳んで永続化し、検索中は一致グループを自動展開する", async () => {
     const { sent } = await renderSidebar();
     fireEvent.click(within(groupHeader("alpha-repo")).getByRole("button", { name: "折りたたむ" }));
-    await vi.waitFor(() => expect(screen.queryByText("Fix login")).toBeNull());
+    await vi.waitFor(() => expect(collapsedText("Fix login")).toBe(true));
     expect(sent("workspace.update")).toEqual([{ workspace_id: "w1", is_collapsed: true }]);
     fireEvent.change(search(), { target: { value: "login" } });
     expect(titles()).toEqual(["Fix login"]);
+    expect(collapsedText("Fix login")).toBe(false);
   });
 
   it("⋯ メニューの上へ/下へとドラッグ＆ドロップで WS・セッションを並べ替える", async () => {
@@ -425,13 +429,13 @@ describe("Sidebar v1.5", () => {
     fireEvent.click(screen.getByRole("button", { name: "新規セッション" }));
     const dialog = await screen.findByRole("dialog", { name: "新規セッション" }, { timeout: 3000 });
     expect(dialog.hasAttribute("data-session-create-modal-root")).toBe(true);
-    const input = within(dialog).getByRole("combobox");
+    const input = paletteInput(dialog);
     expect(within(dialog).getByText("/work/alpha-repo")).toBeTruthy();
     expect(within(dialog).getByText("Ctrl+1")).toBeTruthy();
     expect(within(dialog).getByText("移動")).toBeTruthy();
 
     fireEvent.change(input, { target: { value: "beta" } });
-    expect(within(dialog).getAllByRole("option").map((o) => o.textContent)).toEqual([expect.stringContaining("beta-svc")]);
+    expect(within(within(dialog).getByRole("listbox")).getAllByRole("option").map((o) => o.textContent)).toEqual([expect.stringContaining("beta-svc")]);
     fireEvent.keyDown(input, { key: "Enter" });
 
     // プロジェクト段階: Backspace で戻れる
@@ -440,7 +444,7 @@ describe("Sidebar v1.5", () => {
     expect(within(dialog).getByText("/work/alpha-repo")).toBeTruthy();
     fireEvent.keyDown(input, { key: "2", ctrlKey: true });
     fireEvent.keyDown(input, { key: "ArrowDown" });
-    expect(within(dialog).getAllByRole("option")[1].getAttribute("aria-selected")).toBe("true");
+    expect(within(within(dialog).getByRole("listbox")).getAllByRole("option")[1].getAttribute("aria-selected")).toBe("true");
     fireEvent.keyDown(input, { key: "Enter" });
 
     // ドライバー段階: 利用不可は選べない
@@ -450,7 +454,7 @@ describe("Sidebar v1.5", () => {
     expect(sent("session.create")).toEqual([]);
     fireEvent.keyDown(input, { key: "2", ctrlKey: true });
     await vi.waitFor(() => expect(onOpen).toHaveBeenCalledWith("w2", { kind: "session", sessionId: "s-new" }));
-    expect(sent("session.create")).toEqual([{ workspace_id: "w2", driver_id: "codex", project_id: "p2" }]);
+    expect(sent("session.create")).toEqual([{ workspace_id: "w2", driver_id: "codex", permission_mode: "approval_required", project_id: "p2" }]);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
@@ -459,17 +463,17 @@ describe("Sidebar v1.5", () => {
     fireEvent.click(within(groupHeader("alpha-repo")).getByRole("button", { name: "alpha-repo に新規セッション" }));
     let dialog = await screen.findByRole("dialog", { name: "新規セッション" }, { timeout: 3000 });
     expect(within(dialog).getByText("プロジェクトなし")).toBeTruthy();
-    fireEvent.keyDown(within(dialog).getByRole("combobox"), { key: "Escape" });
+    fireEvent.keyDown(paletteInput(dialog), { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "プロジェクト別" }));
     fireEvent.click(within(groupHeader("Docs")).getByRole("button", { name: "Docs に新規セッション" }));
     dialog = await screen.findByRole("dialog", { name: "新規セッション" }, { timeout: 3000 });
-    const input = within(dialog).getByRole("combobox");
+    const input = paletteInput(dialog);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(within(dialog).getByText("Claude Code")).toBeTruthy();
     fireEvent.keyDown(input, { key: "Enter" });
-    await vi.waitFor(() => expect(sent("session.create")).toEqual([{ workspace_id: "w1", driver_id: "claude-code", project_id: "p2" }]));
+    await vi.waitFor(() => expect(sent("session.create")).toEqual([{ workspace_id: "w1", driver_id: "claude-code", permission_mode: "approval_required", project_id: "p2" }]));
   });
 
   it("IME 変換中の Enter では名前変更を確定せず、モーダルの候補も選ばない", async () => {
@@ -485,7 +489,7 @@ describe("Sidebar v1.5", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "新規セッション" }));
     const dialog = await screen.findByRole("dialog", { name: "新規セッション" }, { timeout: 3000 });
-    const input = within(dialog).getByRole("combobox");
+    const input = paletteInput(dialog);
     fireEvent.keyDown(input, { key: "Enter", isComposing: true });
     expect(within(dialog).getByText("/work/alpha-repo")).toBeTruthy();
     fireEvent.keyDown(input, { key: "Escape", isComposing: true });
@@ -513,7 +517,7 @@ describe("Sidebar v1.5", () => {
     await renderSidebar({ "project.list": () => Promise.reject(new Error("method not found")) });
     expect(titles()).toHaveLength(3);
     expect(screen.queryByRole("button", { name: "会話を引き継ぐ" })).toBeNull();
-    expect(document.querySelectorAll(".nx-sb-toolbar > button")).toHaveLength(2);
+    expect(document.querySelectorAll(".nx-sb-toolbar > button")).toHaveLength(3);
   });
 
   it("ルートに遅延分離用の属性を持ち、default export でも同じコンポーネントを公開する", async () => {
@@ -524,6 +528,112 @@ describe("Sidebar v1.5", () => {
     expect(workspaceMode.textContent).toBe("ワークスペース");
     expect(workspaceMode.getAttribute("title")).toBe("ワークスペース別");
     expect(screen.getByRole("button", { name: "新規セッション" }).textContent).toBe("新規セッション");
+  });
+
+  it("Scratch ワークスペースは固定名で表示し、一時パスとパス・削除系メニューを出さない", async () => {
+    const scratch = ws("w9", "nexum-scratch-1a2b", 2, { root_path: "/tmp/nexum-scratch-1a2b", is_git_repo: false, is_scratch: true });
+    await renderSidebar({
+      "workspace.list": () => ({ workspaces: [...workspaces, scratch] }),
+      "session.list": () => ({ sessions: [...sessions, session("s9", "w9", "Scratch idea")] }),
+    });
+    const header = groupHeader("ワークスペースなし");
+    expect(screen.queryByText("nexum-scratch-1a2b")).toBeNull();
+    expect(document.querySelector('[title="/tmp/nexum-scratch-1a2b"]')).toBeNull();
+    expect(card("Scratch idea").querySelector(".nx-sb-mono")?.getAttribute("title")).toBe("ワークスペースなし");
+
+    fireEvent.click(within(header).getByRole("button", { name: "ワークスペースなし の操作" }));
+    const labels = (await screen.findAllByRole("menuitem")).map((item) => item.textContent);
+    expect(labels).toEqual(expect.arrayContaining(["新規セッション", "上へ移動", "折りたたむ"]));
+    expect(screen.queryByRole("menuitem", { name: "名前を変更" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "パスをコピー" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "ワークスペースを削除" })).toBeNull();
+  });
+
+  it("Scratch ボタンは onNewScratchSession を優先し、未指定ならワークスペースなしでセッションを作成する", async () => {
+    const onNewScratchSession = vi.fn();
+    await renderSidebar({}, { onNewScratchSession });
+    fireEvent.click(screen.getByRole("button", { name: "ワークスペースなしで新規セッション" }));
+    expect(onNewScratchSession).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    cleanup();
+
+    const { sent, onOpen } = await renderSidebar({
+      "session.create": (p: { driver_id: string }) => session("s-new", "w9", "New session", { driver_id: p.driver_id }),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "ワークスペースなしで新規セッション" }));
+    const dialog = await screen.findByRole("dialog", { name: "新規セッション" }, { timeout: 3000 });
+    expect(within(dialog).getByText("ワークスペースなし")).toBeTruthy();
+    const input = paletteInput(dialog);
+    fireEvent.change(input, { target: { value: "プロジェクトなし" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledWith("w9", { kind: "session", sessionId: "s-new" }));
+    expect(sent("session.create")).toEqual([{ driver_id: "claude-code", permission_mode: "approval_required" }]);
+  });
+
+  it("既存 Scratch グループの「新規セッション」操作でも生名を出さず Scratch 作成する", async () => {
+    const scratch = ws("w9", "nexum-scratch-1a2b", 2, { root_path: "/tmp/nexum-scratch-1a2b", is_git_repo: false, is_scratch: true });
+    const { sent, onOpen } = await renderSidebar({
+      "workspace.list": () => ({ workspaces: [...workspaces, scratch] }),
+      "session.list": () => ({ sessions: [...sessions, session("s9", "w9", "Scratch idea")] }),
+      "session.create": (p: { driver_id: string }) => session("s-new-scratch", "w9", "New scratch", { driver_id: p.driver_id }),
+    });
+    const header = groupHeader("ワークスペースなし");
+    fireEvent.click(within(header).getByRole("button", { name: "ワークスペースなし の操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "新規セッション" }));
+    const dialog = await screen.findByRole("dialog", { name: "新規セッション" }, { timeout: 3000 });
+    expect(within(dialog).getByText("ワークスペースなし")).toBeTruthy();
+    expect(within(dialog).queryByText("nexum-scratch-1a2b")).toBeNull();
+    const input = paletteInput(dialog);
+    fireEvent.change(input, { target: { value: "プロジェクトなし" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledWith("w9", { kind: "session", sessionId: "s-new-scratch" }));
+    expect(sent("session.create")).toEqual([{ driver_id: "claude-code", permission_mode: "approval_required" }]);
+  });
+
+  it("ワークスペース 0 件でも新規セッションと Scratch ボタンから作成できる", async () => {
+    const { sent, onOpen } = await renderSidebar(
+      {
+        "workspace.list": () => ({ workspaces: [] }),
+        "session.list": () => ({ sessions: [] }),
+        "project.list": () => ({ projects: [] }),
+        "session.create": (p: { driver_id: string }) => session("s-zero", "w9", "Zero WS", { driver_id: p.driver_id }),
+      },
+      {},
+      "ワークスペースが登録されていません。",
+    );
+    const newBtn = screen.getByRole("button", { name: "新規セッション" }) as HTMLButtonElement;
+    expect(newBtn.disabled).toBe(false);
+    fireEvent.click(newBtn);
+    const dialog = await screen.findByRole("dialog", { name: "新規セッション" }, { timeout: 3000 });
+    const input = paletteInput(dialog);
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await vi.waitFor(() => expect(onOpen).toHaveBeenCalledWith("w9", { kind: "session", sessionId: "s-zero" }));
+    expect(sent("session.create")).toEqual([{ driver_id: "claude-code", permission_mode: "approval_required" }]);
+  });
+
+  it("グループの折りたたみは Collapsible で滑らかに開閉し、閉状態を aria-hidden と inert で同期する", async () => {
+    await renderSidebar();
+    const header = groupHeader("alpha-repo");
+    const toggle = within(header).getByRole("button", { name: "折りたたむ" });
+    const region = card("Fix login").closest(".nx-collapsible")!;
+    expect(toggle.getAttribute("aria-controls")).toBe(region.id);
+    expect(region.getAttribute("data-open")).toBe("true");
+    expect(header.querySelector(".nx-collapsible-chevron")?.getAttribute("data-open")).toBe("true");
+
+    fireEvent.click(toggle);
+    await vi.waitFor(() => expect(region.getAttribute("data-open")).toBe("false"));
+    expect(region.getAttribute("aria-hidden")).toBe("true");
+    expect(region.hasAttribute("inert")).toBe(true);
+    expect(header.querySelector(".nx-collapsible-chevron")?.getAttribute("data-open")).toBe("false");
+
+    fireEvent.click(within(header).getByRole("button", { name: "展開" }));
+    await vi.waitFor(() => expect(region.getAttribute("data-open")).toBe("true"));
+    expect(region.getAttribute("aria-hidden")).toBe("false");
+    expect(region.hasAttribute("inert")).toBe(false);
   });
 
   it("セッション行にモデル表示名と Effort を示し、モデル未指定はドライバー名を示す", async () => {

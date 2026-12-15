@@ -57,18 +57,30 @@
   padding-bottom: var(--nx-space-3);
 }
 
+/* グループ間は区切り線で分け、見出しとタブの階層を明確にする。 */
+.hs-nav-section + .hs-nav-section {
+  margin-top: var(--nx-space-1);
+  padding-top: var(--nx-space-2);
+  border-top: 1px solid var(--nx-border);
+}
+
 .hs-nav-heading {
-  padding: var(--nx-space-1) var(--nx-space-2);
+  margin: 0;
+  padding: var(--nx-space-1) var(--nx-space-1) 2px;
   color: var(--nx-text-muted);
-  font-size: 11px;
-  letter-spacing: 0.06em;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
+  text-align: left;
+  user-select: none;
 }
 
 .hs-nav-tabs {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  padding-left: 8px;
 }
 
 .hs-nav-tabs button {
@@ -77,11 +89,11 @@
   justify-content: space-between;
   gap: var(--nx-space-2);
   min-height: 30px;
-  padding: 0 var(--nx-space-2);
+  padding: 6px 10px;
   border: 1px solid transparent;
   border-radius: var(--nx-radius-md);
   background: transparent;
-  color: var(--nx-text-muted);
+  color: color-mix(in srgb, var(--nx-text) 82%, var(--nx-text-muted));
   font-size: 12px;
   text-align: left;
 }
@@ -92,10 +104,10 @@
 }
 
 .hs-nav-tabs button[aria-selected="true"] {
-  border-color: color-mix(in srgb, var(--nx-accent) 45%, transparent);
-  background: var(--nx-accent-soft);
+  border: 1px solid color-mix(in srgb, var(--nx-accent) 42%, var(--nx-border));
+  background: var(--nx-surface-selected, var(--nx-accent-soft));
   color: var(--nx-text);
-  box-shadow: inset 2px 0 0 var(--nx-accent);
+  font-weight: 600;
 }
 
 /* Right content pane */
