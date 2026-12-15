@@ -320,7 +320,7 @@ describe("check-bundle-size", () => {
         signature: "data-integrated-browser-modal-root",
       },
     ];
-    assert.equal(LAZY_LIBRARIES.length, 31);
+    assert.ok(LAZY_LIBRARIES.length >= 31);
     assertRegisteredLazyChunks(samples);
 
     for (const sample of samples) {
@@ -335,6 +335,25 @@ describe("check-bundle-size", () => {
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  it("RC3 シンタックスハイライト: prismEngine の遅延チャンクを登録し、計 32 項目で混入と欠落を検出する", () => {
+    assert.equal(LAZY_LIBRARIES.length, 32);
+    assertRegisteredLazyChunks([
+      { label: "prism-syntax", fileName: "prismEngine-a1b2c3.js", signature: "nx-prism-syntax-engine" },
+    ]);
+
+    const dir = createMockDist({ initialJs: 'throw new Error("nx-prism-syntax-engine: grammar");' });
+    try {
+      const result = checkBundleSize({ distDir: dir });
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.leaks.includes("prism-syntax → assets/index-abc123.js"),
+        `署名による prism-syntax の初期チャンク混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

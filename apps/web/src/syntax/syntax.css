@@ -1,0 +1,82 @@
+/* シンタックスハイライト配色（モノクロームテーマ向けの低彩度トークン色） */
+
+:root {
+  --nx-tok-keyword: #c4b5fd;
+  --nx-tok-string: #a7d7a0;
+  --nx-tok-comment: #71717a;
+  --nx-tok-function: #93c5fd;
+  --nx-tok-number: #fcbf80;
+  --nx-tok-type: #7dd3c0;
+  --nx-tok-operator: #d4d4d8;
+  --nx-tok-punctuation: #a1a1aa;
+  --nx-tok-variable: #f0abc0;
+  --nx-tok-property: #e4c48c;
+  --nx-tok-tag: #f29a9a;
+}
+
+[data-theme="light"] {
+  --nx-tok-keyword: #6d28d9;
+  --nx-tok-string: #2f6b2a;
+  --nx-tok-comment: #71717a;
+  --nx-tok-function: #1d4ed8;
+  --nx-tok-number: #b45309;
+  --nx-tok-type: #0f766e;
+  --nx-tok-operator: #3f3f46;
+  --nx-tok-punctuation: #52525b;
+  --nx-tok-variable: #be185d;
+  --nx-tok-property: #8a5a00;
+  --nx-tok-tag: #b91c1c;
+}
+
+.nx-tok-keyword {
+  color: var(--nx-tok-keyword);
+}
+
+.nx-tok-string {
+  color: var(--nx-tok-string);
+}
+
+.nx-tok-comment {
+  color: var(--nx-tok-comment);
+  font-style: italic;
+}
+
+.nx-tok-function {
+  color: var(--nx-tok-function);
+}
+
+.nx-tok-number {
+  color: var(--nx-tok-number);
+}
+
+.nx-tok-type {
+  color: var(--nx-tok-type);
+}
+
+.nx-tok-operator {
+  color: var(--nx-tok-operator);
+}
+
+.nx-tok-punctuation {
+  color: var(--nx-tok-punctuation);
+}
+
+.nx-tok-variable {
+  color: var(--nx-tok-variable);
+}
+
+.nx-tok-property {
+  color: var(--nx-tok-property);
+}
+
+.nx-tok-tag {
+  color: var(--nx-tok-tag);
+}
+
+.nx-tok-inserted {
+  color: var(--nx-status-done);
+}
+
+.nx-tok-deleted {
+  color: var(--nx-status-error);
+}

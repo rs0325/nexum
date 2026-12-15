@@ -1,5 +1,5 @@
 import type { WorktreeDiffParams, WorktreeDiffResult } from "@nexum/rpc-types";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
@@ -94,6 +94,15 @@ async function setup(respond: (params: WorktreeDiffParams) => WorktreeDiffResult
   return requests;
 }
 
+/** ハイライト済み（トークン span 分割後）でも行テキストから差分行を引く。 */
+function rowOf(text: string): HTMLTableRowElement {
+  const row = [...document.querySelectorAll<HTMLTableRowElement>("tr.diff-row")].find(
+    (tr) => tr.querySelector(".diff-code")?.textContent?.slice(1) === text,
+  );
+  if (!row) throw new Error(`差分行が見つかりません: ${text}`);
+  return row;
+}
+
 function result(staged: boolean, overrides: Partial<WorktreeDiffResult> = {}): WorktreeDiffResult {
   return {
     worktree_path: "/work/feature",
@@ -118,10 +127,10 @@ describe("DiffViewerPanel", () => {
     expect(screen.getByText("+2")).toBeTruthy();
     expect(screen.getByText("-1")).toBeTruthy();
     expect(screen.getByText("バイナリ")).toBeTruthy();
-    const added = screen.getByText("const c = 4;").closest("tr")!;
+    const added = rowOf("const c = 4;");
     expect(added.dataset.kind).toBe("add");
     expect([...added.querySelectorAll(".diff-line-no")].map((cell) => cell.textContent)).toEqual(["", "12"]);
-    expect(screen.getByText("const b = 2;").closest("tr")!.dataset.kind).toBe("del");
+    expect(rowOf("const b = 2;").dataset.kind).toBe("del");
     expect(screen.queryByRole("status")).toBeNull();
 
     await act(async () => {
@@ -133,6 +142,23 @@ describe("DiffViewerPanel", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(requests.map((r) => r.staged)).toEqual([false, true, true]);
+  });
+
+  it("追加・削除・文脈行へ拡張子ベースのシンタックスハイライトを適用し、差分種別の背景を維持する", async () => {
+    await setup((params) => result(params.staged));
+    await waitFor(() => expect(document.querySelector(".diff-code .nx-tok-keyword")).toBeTruthy());
+    for (const [text, kind] of [
+      ["const a = 1;", "context"],
+      ["const b = 2;", "del"],
+      ["const c = 4;", "add"],
+    ] as const) {
+      const row = rowOf(text);
+      expect(row.dataset.kind).toBe(kind);
+      expect(row.querySelector(".nx-tok-keyword")?.textContent).toBe("const");
+      expect(row.querySelector(".nx-tok-number")?.textContent).toMatch(/^\d$/);
+    }
+    const hunk = document.querySelector<HTMLTableRowElement>('tr.diff-row[data-kind="hunk"]')!;
+    expect(hunk.querySelector("[class^='nx-tok-']")).toBeNull();
   });
 
   it("ハンクのない 100% rename をメタ行として表示する", async () => {

@@ -18,6 +18,8 @@ import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { Icon } from "../components/icons";
 import { usePromptSettings, type MessageViewMode } from "../composer/promptSettingsStore";
 import type { RpcCaller } from "../daemon-client";
+import { formatUserErrorMessage } from "../errors/formatUserError";
+import { HighlightedCodeBlock } from "../syntax/syntaxHighlighter";
 import {
   desktopPlatform,
   downloadWorkspaceFile,
@@ -279,7 +281,7 @@ function GenericCodeBlock({ code, lang }: { code: string; lang: string }) {
         </div>
       </div>
       <pre className="rm-code-pre">
-        <code>{code}</code>
+        <HighlightedCodeBlock code={code} language={lang} />
       </pre>
     </div>
   );
@@ -383,7 +385,7 @@ export function RichMessageView({
   const closeMenu = useCallback(() => setMenu(null), []);
 
   const reportError = (error: unknown) => {
-    setActionError(error instanceof Error ? error.message : String(error));
+    setActionError(formatUserErrorMessage(error));
   };
 
   const openMenu = (event: ReactMouseEvent, items: ContextMenuItem[]) => {

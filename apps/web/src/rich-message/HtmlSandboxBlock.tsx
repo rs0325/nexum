@@ -21,7 +21,7 @@ function buildCssPreviewTemplate(source: string): string {
     '<meta charset="utf-8">',
     CSP_META_TAG,
     "<style>",
-    "body { font-family: system-ui, sans-serif; margin: 12px; color: #1f2937; }",
+    "body { font-family: system-ui, sans-serif; margin: 12px; color: #18181b; }",
     safeCss,
     "</style>",
     "</head>",
