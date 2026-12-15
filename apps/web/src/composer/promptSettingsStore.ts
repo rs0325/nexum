@@ -7,6 +7,10 @@ export type MessageViewMode = "preview" | "raw";
 export type ComposerInputMode = "markdown_live" | "raw";
 
 export interface PromptSettings {
+  /**
+   * 旧送信キー設定。正本はキーバインド設定の `composer.submit` で、`keybindStore` が変更時に同期し、
+   * 初回読込時は `mod_enter` を `Mod+Enter` として引き継ぐ。
+   */
   sendKeybind: PromptSendKeybind;
   defaultMessageViewMode: MessageViewMode;
   composerInputMode: ComposerInputMode;

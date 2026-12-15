@@ -3,9 +3,11 @@ import brand from "virtual:nexum-brand";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import KeybindingsSettingsPanel from "./KeybindingsSettingsPanel";
+import { resetPromptSettingsForTests } from "../composer/promptSettingsStore";
 import { getKeybinds, reloadKeybindsForTests, setKeybind } from "./keybindStore";
 
 const STORAGE_KEY = `${brand.cliName}.keybindings.v1`;
+const PROMPT_STORAGE_KEY = `${brand.cliName}.promptSettings.v1`;
 
 function row(actionId: string): HTMLElement {
   return document.querySelector(`[data-action-id="${actionId}"]`) as HTMLElement;
@@ -29,6 +31,8 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   window.localStorage.removeItem(STORAGE_KEY);
+  window.localStorage.removeItem(PROMPT_STORAGE_KEY);
+  resetPromptSettingsForTests();
   reloadKeybindsForTests();
 });
 
@@ -37,7 +41,7 @@ describe("KeybindingsSettingsPanel", () => {
     const { container } = render(<KeybindingsSettingsPanel platform="other" />);
     expect(container.querySelector('[data-keybindings-panel-root="true"]')).not.toBeNull();
     expect(container.querySelectorAll(".kb-category")).toHaveLength(6);
-    expect(container.querySelectorAll(".kb-row")).toHaveLength(22);
+    expect(container.querySelectorAll(".kb-row")).toHaveLength(23);
     expect(screen.getByRole("heading", { name: "モーダル" })).toBeTruthy();
     expect(within(row("pane.splitDown")).getByText("Ctrl+Shift+\\")).toBeTruthy();
   });
@@ -74,6 +78,59 @@ describe("KeybindingsSettingsPanel", () => {
     expect(getKeybinds()["modal.github"]).toBe("Mod+Alt+KeyG");
     expect(within(row("modal.github")).getByText("Ctrl+Alt+G")).toBeTruthy();
     expect(recordButton("modal.github").getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("エディタカテゴリに composer.submit を表示し、Enter 系の押下をボタンのクリックなしで記録する", () => {
+    render(<KeybindingsSettingsPanel platform="other" />);
+    expect(within(row("composer.submit")).getByText("プロンプトを送信")).toBeTruthy();
+    expect(within(row("composer.submit")).getByText("Enter")).toBeTruthy();
+
+    for (const [init, expected, label] of [
+      [{ shiftKey: true }, "Shift+Enter", "Shift+Enter"],
+      [{ ctrlKey: true }, "Mod+Enter", "Ctrl+Enter"],
+      [{ altKey: true }, "Alt+Enter", "Alt+Enter"],
+      [{}, "Enter", "Enter"],
+    ] as const) {
+      const button = recordButton("composer.submit");
+      fireEvent.click(button);
+      expect(screen.getByRole("status").textContent).toContain("Enter 単体または修飾キー＋Enter");
+      button.focus();
+      const event = new KeyboardEvent("keydown", { code: "Enter", key: "Enter", bubbles: true, cancelable: true, ...init });
+      act(() => {
+        button.dispatchEvent(event);
+      });
+      expect(event.defaultPrevented).toBe(true);
+      expect(getKeybinds()["composer.submit"]).toBe(expected);
+      expect(recordButton("composer.submit").getAttribute("aria-pressed")).toBe("false");
+      expect(within(row("composer.submit")).getByText(label)).toBeTruthy();
+      expect(within(row("composer.submit")).queryByRole("alert")).toBeNull();
+    }
+  });
+
+  it("composer.submit に通常の単キーは割り当てず、NumpadEnter は Enter として記録する", () => {
+    act(() => setKeybind("composer.submit", "Mod+Enter"));
+    render(<KeybindingsSettingsPanel platform="other" />);
+    fireEvent.click(recordButton("composer.submit"));
+    press("KeyA");
+    expect(getKeybinds()["composer.submit"]).toBe("Mod+Enter");
+    expect(within(row("composer.submit")).getByRole("alert").textContent).toContain("修飾キー");
+
+    fireEvent.click(recordButton("composer.submit"));
+    press("NumpadEnter", { key: "Enter" });
+    expect(getKeybinds()["composer.submit"]).toBe("Enter");
+  });
+
+  it("composer.submit の競合警告と個別リセットができる", () => {
+    render(<KeybindingsSettingsPanel platform="other" />);
+    fireEvent.click(recordButton("composer.submit"));
+    press("KeyM", { ctrlKey: true, shiftKey: true });
+    expect((document.querySelector(".kb-conflict") as HTMLElement).textContent).toContain("プロンプト Markdown / Raw 切替");
+    fireEvent.click(screen.getByRole("button", { name: "競合先を解除して上書き" }));
+    expect(getKeybinds()["composer.submit"]).toBe("Mod+Shift+KeyM");
+    expect(getKeybinds()["composer.toggleMarkdown"]).toBeNull();
+
+    fireEvent.click(within(row("composer.submit")).getByRole("button", { name: "既定に戻す" }));
+    expect(getKeybinds()["composer.submit"]).toBe("Enter");
   });
 
   it("Escape で録音をキャンセルし、Backspace で解除する", () => {

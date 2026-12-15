@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { act, cleanup, render } from "@testing-library/react";
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it } from "vitest";
+import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
 import {
   KEYBIND_ACTIONS,
   assignKeybindOverridingConflicts,
@@ -19,6 +20,7 @@ import {
 } from "./keybindStore";
 
 const STORAGE_KEY = `${brand.cliName}.keybindings.v1`;
+const PROMPT_STORAGE_KEY = `${brand.cliName}.promptSettings.v1`;
 const originalLocalStorageDescriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
 
 function key(code: string, init: Partial<KeyboardEventInit> & { keyCode?: number } = {}) {
@@ -31,19 +33,27 @@ afterEach(() => {
   cleanup();
   if (originalLocalStorageDescriptor) Object.defineProperty(window, "localStorage", originalLocalStorageDescriptor);
   window.localStorage.removeItem(STORAGE_KEY);
+  window.localStorage.removeItem(PROMPT_STORAGE_KEY);
+  resetPromptSettingsForTests();
   reloadKeybindsForTests();
 });
 
 describe("カタログ", () => {
-  it("設計どおり 22 アクションを重複なく定義し、既定バインドに競合がない", () => {
-    expect(KEYBIND_ACTIONS).toHaveLength(22);
-    expect(new Set(KEYBIND_ACTIONS.map((a) => a.id)).size).toBe(22);
+  it("設計どおり 23 アクションを重複なく定義し、既定バインドに競合がない", () => {
+    expect(KEYBIND_ACTIONS).toHaveLength(23);
+    expect(new Set(KEYBIND_ACTIONS.map((a) => a.id)).size).toBe(23);
     for (const action of KEYBIND_ACTIONS) {
       expect(findConflicts(action.id, action.defaultCombo)).toEqual([]);
     }
     expect(getKeybinds()["app.reload"]).toBe("Mod+KeyR");
     expect(getKeybinds()["fileViewer.openExternal"]).toBe("Mod+KeyO");
     expect(getKeybinds()["pane.splitDown"]).toBe("Mod+Shift+Backslash");
+  });
+
+  it("composer.submit をエディタカテゴリ先頭に既定 Enter で定義する", () => {
+    const editor = KEYBIND_ACTIONS.filter((a) => a.category === "editor");
+    expect(editor[0]).toEqual({ id: "composer.submit", category: "editor", scope: "composer", defaultCombo: "Enter" });
+    expect(getKeybinds()["composer.submit"]).toBe("Enter");
   });
 });
 
@@ -62,6 +72,20 @@ describe("comboFromEvent", () => {
     expect(comboFromEvent(key("ShiftRight", { key: "Shift", shiftKey: true }), "other")).toBeNull();
     expect(comboFromEvent(key("KeyA", { isComposing: true }), "other")).toBeNull();
     expect(comboFromEvent(key("KeyA", { key: "Process", keyCode: 229 }), "other")).toBeNull();
+  });
+
+  it("allowEnterCombos 指定時は NumpadEnter を Enter へ正規化し、修飾キー＋Enter を受理する", () => {
+    const enter = { allowEnterCombos: true };
+    expect(comboFromEvent(key("Enter"), "other", enter)).toBe("Enter");
+    expect(comboFromEvent(key("NumpadEnter", { key: "Enter" }), "other", enter)).toBe("Enter");
+    expect(comboFromEvent(key("NumpadEnter", { key: "Enter" }), "other")).toBe("NumpadEnter");
+    expect(comboFromEvent(key("Enter", { shiftKey: true }), "other", enter)).toBe("Shift+Enter");
+    expect(comboFromEvent(key("Enter", { altKey: true }), "other", enter)).toBe("Alt+Enter");
+    expect(comboFromEvent(key("Enter", { ctrlKey: true }), "other", enter)).toBe("Mod+Enter");
+    expect(comboFromEvent(key("Enter", { metaKey: true }), "mac", enter)).toBe("Mod+Enter");
+    expect(comboFromEvent(key("Enter", { ctrlKey: true }), "mac", enter)).toBe("Ctrl+Enter");
+    expect(comboFromEvent(key("Enter", { ctrlKey: true, shiftKey: true }), "other", enter)).toBe("Mod+Shift+Enter");
+    expect(comboFromEvent(key("Enter", { ctrlKey: true, altKey: true }), "other", enter)).toBe("Mod+Alt+Enter");
   });
 });
 
@@ -84,6 +108,16 @@ describe("requiresModifier", () => {
     expect(requiresModifier("modal.settings", "Alt+KeyS")).toBe(false);
     expect(requiresModifier("attention.approve", "KeyA")).toBe(false);
   });
+
+  it("composer.submit は Enter 単体・修飾キー＋Enter・修飾付きショートカットを許可し、通常単キーは拒否する", () => {
+    for (const combo of ["Enter", "Shift+Enter", "Alt+Enter", "Mod+Enter", "Ctrl+Enter", "Mod+Shift+Enter", "Mod+KeyS"]) {
+      expect(requiresModifier("composer.submit", combo)).toBe(false);
+    }
+    for (const combo of ["KeyA", "Space", "Backspace", "Shift+KeyA"]) {
+      expect(requiresModifier("composer.submit", combo)).toBe(true);
+    }
+    expect(requiresModifier("composer.toggleMarkdown", "Enter")).toBe(true);
+  });
 });
 
 describe("findConflicts", () => {
@@ -92,6 +126,9 @@ describe("findConflicts", () => {
     expect(findConflicts("view.sessions", "KeyY")).toEqual(["attention.approve"]);
     expect(findConflicts("composer.toggleMarkdown", "Mod+KeyO")).toEqual([]);
     expect(findConflicts("fileViewer.openExternal", "Mod+KeyB")).toEqual([]);
+    expect(findConflicts("composer.submit", "Mod+Shift+KeyM")).toEqual(["composer.toggleMarkdown"]);
+    expect(findConflicts("composer.submit", "Mod+KeyR")).toEqual(["app.reload"]);
+    expect(findConflicts("composer.submit", "Mod+KeyO")).toEqual([]);
   });
 });
 
@@ -149,6 +186,46 @@ describe("永続化とリセット", () => {
   });
 });
 
+describe("旧プロンプト設定からの移行", () => {
+  function loadWith(prompt: unknown, keybinds?: unknown) {
+    window.localStorage.setItem(PROMPT_STORAGE_KEY, JSON.stringify(prompt));
+    if (keybinds !== undefined) window.localStorage.setItem(STORAGE_KEY, JSON.stringify(keybinds));
+    resetPromptSettingsForTests();
+    reloadKeybindsForTests();
+  }
+
+  it("sendKeybind が mod_enter なら composer.submit を Mod+Enter で初期化する", () => {
+    loadWith({ sendKeybind: "mod_enter" });
+    expect(getKeybinds()["composer.submit"]).toBe("Mod+Enter");
+  });
+
+  it("sendKeybind が enter または未保存なら既定 Enter を使う", () => {
+    loadWith({ sendKeybind: "enter" });
+    expect(getKeybinds()["composer.submit"]).toBe("Enter");
+    window.localStorage.removeItem(PROMPT_STORAGE_KEY);
+    resetPromptSettingsForTests();
+    reloadKeybindsForTests();
+    expect(getKeybinds()["composer.submit"]).toBe("Enter");
+  });
+
+  it("composer.submit が明示保存済みならそちらを優先する", () => {
+    loadWith({ sendKeybind: "mod_enter" }, { "composer.submit": "Shift+Enter" });
+    expect(getKeybinds()["composer.submit"]).toBe("Shift+Enter");
+  });
+
+  it("移行後に既定へ戻すと旧設定も更新され、再読込で再移行しない", () => {
+    loadWith({ sendKeybind: "mod_enter" });
+    resetKeybind("composer.submit");
+    expect(getPromptSettings().sendKeybind).toBe("enter");
+    resetPromptSettingsForTests();
+    reloadKeybindsForTests();
+    expect(getKeybinds()["composer.submit"]).toBe("Enter");
+
+    setKeybind("composer.submit", "Mod+Enter");
+    expect(getPromptSettings().sendKeybind).toBe("mod_enter");
+  });
+});
+
 describe("matchesKeybind / useKeybindStore", () => {
   it("現在のバインドと一致する押下だけを判定し、未割当や IME 中は一致しない", () => {
     expect(matchesKeybind(key("KeyR", { ctrlKey: true }), "app.reload", "other")).toBe(true);
@@ -157,6 +234,26 @@ describe("matchesKeybind / useKeybindStore", () => {
     expect(matchesKeybind(key("KeyY", { isComposing: true }), "attention.approve", "other")).toBe(false);
     setKeybind("app.reload", null);
     expect(matchesKeybind(key("KeyR", { ctrlKey: true }), "app.reload", "other")).toBe(false);
+  });
+
+  it("composer.submit は Enter / NumpadEnter と設定した修飾キー＋Enter だけに一致する", () => {
+    expect(matchesKeybind(key("Enter"), "composer.submit", "other")).toBe(true);
+    expect(matchesKeybind(key("NumpadEnter", { key: "Enter" }), "composer.submit", "other")).toBe(true);
+    expect(matchesKeybind(key("Enter", { shiftKey: true }), "composer.submit", "other")).toBe(false);
+    expect(matchesKeybind(key("Enter", { isComposing: true }), "composer.submit", "other")).toBe(false);
+
+    for (const [combo, init] of [
+      ["Shift+Enter", { shiftKey: true }],
+      ["Alt+Enter", { altKey: true }],
+      ["Mod+Enter", { ctrlKey: true }],
+    ] as const) {
+      setKeybind("composer.submit", combo);
+      expect(matchesKeybind(key("Enter", init), "composer.submit", "other")).toBe(true);
+      expect(matchesKeybind(key("NumpadEnter", { key: "Enter", ...init }), "composer.submit", "other")).toBe(true);
+      expect(matchesKeybind(key("Enter"), "composer.submit", "other")).toBe(false);
+    }
+    setKeybind("composer.submit", "Mod+Enter");
+    expect(matchesKeybind(key("Enter", { metaKey: true }), "composer.submit", "mac")).toBe(true);
   });
 
   it("フックは変更を購読して再描画する", () => {
