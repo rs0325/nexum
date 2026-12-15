@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the Nexum desktop shell main window",
-  "windows": ["main"],
+  "description": "Default capability for the Nexum desktop shell main webview",
+  "webviews": ["main"],
   "permissions": [
     "core:default"
   ]

@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 use nexum_contracts::NexumBootstrapConfig;
 use nexum_desktop::bench::{BenchState, StartupBenchReport};
 use nexum_desktop::brand::BrandConfig;
+use nexum_desktop::browser::IntegratedBrowserState;
 use nexum_desktop::close_behavior::{CloseAction, CloseBehavior, DesktopCloseBehaviorSnapshot};
 use nexum_desktop::daemon;
 use nexum_desktop::dialog::DialogState;
 use nexum_desktop::drag_drop::RecentDroppedPaths;
+use nexum_desktop::speech::SpeechState;
 use nexum_desktop::state::{
     AppRuntimeState, DATA_DIR_ENV_VAR, DEFAULT_IDLE_RELEASE_SECS, ExitDisposition, MainWindowPhase,
     parse_cli_args, resolve_data_dir,
@@ -19,33 +21,20 @@ use nexum_desktop::state::{
 use nexum_desktop::tray;
 use nexum_desktop::updater::UpdaterStateSnapshot;
 use nexum_desktop::window::{
-    MAIN_WINDOW_LABEL, emit_maximize_changed, execute_close_action,
-    handle_main_window_close_request, hide_main_window_to_tray, is_allowed_webview_url,
-    release_main_window_webview, show_or_create_main_window,
+    MAIN_WINDOW_LABEL, emit_maximize_changed, ensure_authorized_main_webview, execute_close_action,
+    handle_main_window_close_request, hide_main_window_to_tray, release_main_window_webview,
+    show_or_create_main_window,
 };
-use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow};
-
-/// 許可オリジンのメインウィンドウからの呼び出しのみを通過させる共通検証ヘルパー。
-fn ensure_authorized_main_window(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() != MAIN_WINDOW_LABEL
-        || !window
-            .url()
-            .ok()
-            .is_some_and(|u| is_allowed_webview_url(&u))
-    {
-        return Err("unauthorized webview origin".to_owned());
-    }
-    Ok(())
-}
+use tauri::{AppHandle, Manager, RunEvent, State, Webview};
 
 /// WebView から初回 UI 描画完了を受け取る Tauri コマンド。
 #[tauri::command]
 fn report_ui_ready(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
     ui_ready_epoch_ms: Option<u64>,
 ) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     state.set_close_dialog_ready(true);
     let _ = state.bench.record_ui_ready(ui_ready_epoch_ms);
     Ok(())
@@ -54,12 +43,12 @@ fn report_ui_ready(
 /// WebView から Warm 再表示の次フレーム描画完了を受け取る Tauri コマンド。
 #[tauri::command]
 fn report_warm_ready(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
     reopen_seq: u64,
     warm_ready_epoch_ms: Option<u64>,
 ) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     let _ = state
         .bench
         .record_warm_ready(reopen_seq, warm_ready_epoch_ms);
@@ -69,11 +58,11 @@ fn report_warm_ready(
 /// 許可オリジンのメイン WebView からのみブートストラップ設定を返す Tauri コマンド。
 #[tauri::command]
 async fn get_bootstrap_config(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
     refresh: Option<bool>,
 ) -> Result<NexumBootstrapConfig, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
 
     state
         .get_or_refresh_bootstrap(refresh.unwrap_or(false))
@@ -84,22 +73,22 @@ async fn get_bootstrap_config(
 /// 現在のアップデータ状態スナップショットを即時返却する Tauri コマンド。
 #[tauri::command]
 fn updater_get_state(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
 ) -> Result<UpdaterStateSnapshot, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     Ok(state.updater.snapshot())
 }
 
 /// リモートの更新マニフェストを確認する Tauri コマンド（Single-flight）。
 #[tauri::command]
 async fn updater_check(
-    window: WebviewWindow,
+    webview: Webview,
     app: AppHandle,
     state: State<'_, AppRuntimeState>,
     silent: Option<bool>,
 ) -> Result<UpdaterStateSnapshot, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     Ok(state
         .updater
         .check_with_mode(&app, silent.unwrap_or(false))
@@ -109,32 +98,32 @@ async fn updater_check(
 /// 更新パッケージのダウンロード・署名検証・`nexumd` 停止・インストールを実行する Tauri コマンド。
 #[tauri::command]
 async fn updater_download_and_install(
-    window: WebviewWindow,
+    webview: Webview,
     app: AppHandle,
     state: State<'_, AppRuntimeState>,
 ) -> Result<UpdaterStateSnapshot, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     state.updater.download_and_install(&app, &state).await
 }
 
 /// 現在のウィンドウ閉鎖動作設定を返却する Tauri コマンド。
 #[tauri::command]
 fn desktop_get_close_behavior(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
 ) -> Result<DesktopCloseBehaviorSnapshot, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     Ok(state.close_behavior_snapshot())
 }
 
 /// ウィンドウ閉鎖動作設定を検証・永続化・更新する Tauri コマンド。
 #[tauri::command]
 fn desktop_set_close_behavior(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
     behavior: CloseBehavior,
 ) -> Result<DesktopCloseBehaviorSnapshot, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     state
         .set_close_behavior(behavior)
         .map_err(|err| format!("failed to persist close behavior: {err}"))
@@ -143,13 +132,13 @@ fn desktop_set_close_behavior(
 /// 選択された閉鎖アクションを実行し、`remember == Some(true)` の場合は設定も同時に永続化する。
 #[tauri::command]
 fn desktop_execute_close_action(
-    window: WebviewWindow,
+    webview: Webview,
     app: AppHandle,
     state: State<'_, AppRuntimeState>,
     action: CloseAction,
     remember: Option<bool>,
 ) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     if remember.unwrap_or(false) {
         state
             .set_close_behavior(CloseBehavior::from(action))
@@ -162,11 +151,11 @@ fn desktop_execute_close_action(
 /// WebView 側に閉鎖確認リスナーが未登録または例外終了だった場合の安全フォールバック（トレイ格納）。
 #[tauri::command]
 fn desktop_close_fallback_tray(
-    window: WebviewWindow,
+    webview: Webview,
     app: AppHandle,
     state: State<'_, AppRuntimeState>,
 ) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     if !state.is_shutting_down() {
         hide_main_window_to_tray(&app);
     }
@@ -175,9 +164,10 @@ fn desktop_close_fallback_tray(
 
 /// メインウィンドウを最小化する Tauri コマンド。
 #[tauri::command]
-fn desktop_window_minimize(window: WebviewWindow) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
-    window
+fn desktop_window_minimize(webview: Webview) -> Result<(), String> {
+    ensure_authorized_main_webview(&webview)?;
+    webview
+        .window()
         .minimize()
         .map_err(|err| format!("failed to minimize window: {err}"))
 }
@@ -185,11 +175,12 @@ fn desktop_window_minimize(window: WebviewWindow) -> Result<(), String> {
 /// メインウィンドウの最大化 / 復元を切り替え、新しい最大化状態を返す Tauri コマンド。
 #[tauri::command]
 fn desktop_window_toggle_maximize(
-    window: WebviewWindow,
+    webview: Webview,
     app: AppHandle,
     state: State<'_, AppRuntimeState>,
 ) -> Result<bool, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
+    let window = webview.window();
     let currently_maximized = window
         .is_maximized()
         .map_err(|err| format!("failed to query maximized state: {err}"))?;
@@ -211,28 +202,30 @@ fn desktop_window_toggle_maximize(
 
 /// メインウィンドウが最大化されているか返す Tauri コマンド。
 #[tauri::command]
-fn desktop_window_is_maximized(window: WebviewWindow) -> Result<bool, String> {
-    ensure_authorized_main_window(&window)?;
-    window
+fn desktop_window_is_maximized(webview: Webview) -> Result<bool, String> {
+    ensure_authorized_main_webview(&webview)?;
+    webview
+        .window()
         .is_maximized()
         .map_err(|err| format!("failed to query maximized state: {err}"))
 }
 
 /// カスタムタイトルバーからのウィンドウドラッグ移動を開始する Tauri コマンド。
 #[tauri::command]
-fn desktop_window_start_dragging(window: WebviewWindow) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
-    window
+fn desktop_window_start_dragging(webview: Webview) -> Result<(), String> {
+    ensure_authorized_main_webview(&webview)?;
+    webview
+        .window()
         .start_dragging()
         .map_err(|err| format!("failed to start window dragging: {err}"))
 }
 
 /// カスタムタイトルバーの `×` ボタン押下時に `CloseRequested` と同一の閉鎖判定を実行する。
 #[tauri::command]
-fn desktop_window_request_close(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
+fn desktop_window_request_close(webview: Webview, app: AppHandle) -> Result<(), String> {
+    ensure_authorized_main_webview(&webview)?;
     if handle_main_window_close_request(&app) {
-        let _ = window.close();
+        let _ = webview.window().close();
     }
     Ok(())
 }
@@ -292,7 +285,7 @@ async fn run_startup_benchmark(
         let mut hidden = false;
         while Instant::now() < hide_deadline {
             if app
-                .get_webview_window(MAIN_WINDOW_LABEL)
+                .get_window(MAIN_WINDOW_LABEL)
                 .is_some_and(|w| w.is_visible().ok() == Some(false))
             {
                 hidden = true;
@@ -330,7 +323,8 @@ async fn run_startup_benchmark(
     }
     let destroy_deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < destroy_deadline {
-        let released = app.get_webview_window(MAIN_WINDOW_LABEL).is_none()
+        let released = app.get_window(MAIN_WINDOW_LABEL).is_none()
+            && app.get_webview(MAIN_WINDOW_LABEL).is_none()
             && app.state::<AppRuntimeState>().residency.phase() == MainWindowPhase::Released;
         if released {
             break;
@@ -339,7 +333,8 @@ async fn run_startup_benchmark(
     }
     let stage2_release_ms =
         u64::try_from(release_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let webview_released = app.get_webview_window(MAIN_WINDOW_LABEL).is_none()
+    let webview_released = app.get_window(MAIN_WINDOW_LABEL).is_none()
+        && app.get_webview(MAIN_WINDOW_LABEL).is_none()
         && app.state::<AppRuntimeState>().residency.phase() == MainWindowPhase::Released;
     if !webview_released {
         return Err("timed out waiting for stage2 webview release".to_owned());
@@ -401,6 +396,8 @@ fn main() -> ExitCode {
     let mut builder = tauri::Builder::default()
         .manage(DialogState::default())
         .manage(RecentDroppedPaths::default())
+        .manage(IntegratedBrowserState::default())
+        .manage(SpeechState::new())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
@@ -426,7 +423,18 @@ fn main() -> ExitCode {
             nexum_desktop::external_open::desktop_reveal_in_explorer,
             nexum_desktop::external_open::desktop_open_external_url,
             nexum_desktop::external_open::desktop_open_local_html_in_browser,
-            nexum_desktop::drag_drop::desktop_read_dropped_file
+            nexum_desktop::drag_drop::desktop_read_dropped_file,
+            nexum_desktop::browser::desktop_browser_open,
+            nexum_desktop::browser::desktop_browser_navigate,
+            nexum_desktop::browser::desktop_browser_set_bounds,
+            nexum_desktop::browser::desktop_browser_set_visible,
+            nexum_desktop::browser::desktop_browser_go_back,
+            nexum_desktop::browser::desktop_browser_go_forward,
+            nexum_desktop::browser::desktop_browser_reload,
+            nexum_desktop::browser::desktop_browser_close,
+            nexum_desktop::speech::desktop_speech_status,
+            nexum_desktop::speech::desktop_speech_start,
+            nexum_desktop::speech::desktop_speech_stop
         ]);
 
     // 隔離データ起動時は稼働中の通常インスタンスへ干渉しないよう単一インスタンス抑止をバイパスする。
@@ -495,13 +503,21 @@ fn main() -> ExitCode {
         }
     };
 
-    app.run(|app_handle, event| {
-        if let RunEvent::ExitRequested { api, .. } = event {
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
             let state = app_handle.state::<AppRuntimeState>();
             if state.exit_disposition() == ExitDisposition::PreventAndStayResident {
                 api.prevent_exit();
+            } else {
+                nexum_desktop::speech::stop_active_recognition(app_handle);
+                nexum_desktop::browser::close_integrated_browser(app_handle);
             }
         }
+        RunEvent::Exit => {
+            nexum_desktop::speech::stop_active_recognition(app_handle);
+            nexum_desktop::browser::close_integrated_browser(app_handle);
+        }
+        _ => {}
     });
 
     ExitCode::SUCCESS
