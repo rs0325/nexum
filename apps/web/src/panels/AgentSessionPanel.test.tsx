@@ -1,8 +1,11 @@
 import type { NormalizedAgentEvent, PersistedSessionEvent, SessionSummary } from "@nexum/rpc-types";
-import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetPromptSettingsForTests, setPromptSendKeybind } from "../composer/promptSettingsStore";
-import { AgentSessionPanel } from "./AgentSessionPanel";
+import { applyAgentEvent, emptyTimeline, latestContextUsage, type SessionTimeline } from "../core-store";
+import i18n from "../i18n";
+import type { PaneActions } from "../views/dockTypes";
+import { AgentSessionPanel, groupTurnParts, WorkProgressGroup } from "./AgentSessionPanel";
 import { mountPanel } from "./remoteTestSupport";
 
 function session(id: string, driverId: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
@@ -48,10 +51,12 @@ async function mount(
     overrides = {},
     events = [] as PersistedSessionEvent[],
     handlers = {} as Record<string, (params: unknown) => unknown>,
+    paneActions,
   }: {
     overrides?: Partial<SessionSummary>;
     events?: PersistedSessionEvent[];
     handlers?: Record<string, (params: unknown) => unknown>;
+    paneActions?: PaneActions;
   } = {},
 ) {
   let current = session("s1", driverId, overrides);
@@ -77,7 +82,7 @@ async function mount(
       "glossary.list": () => ({ entries: [] }),
       ...handlers,
     },
-    <AgentSessionPanel sessionId="s1" onTitle={() => {}} />,
+    <AgentSessionPanel sessionId="s1" onTitle={() => {}} paneActions={paneActions} />,
   );
   const prompt = screen.getByRole("textbox", { name: "プロンプト" }) as HTMLTextAreaElement;
   return { ...mounted, prompt };
@@ -459,5 +464,211 @@ describe("AgentSessionPanel", () => {
     await waitFor(() =>
       expect(callsOf("session.update")[0]).toMatchObject({ session_id: "s1", update_model: true, model_override: "claude-opus-5-5" }),
     );
+  });
+
+  const WORK_HISTORY = [
+    persisted(1, { kind: "user_message", turn_id: "t1", content: "調べて" }),
+    persisted(2, { kind: "turn_started", turn_id: "t1" }),
+    persisted(3, { kind: "thought_delta", turn_id: "t1", delta: "まず構成を確認する" }),
+    persisted(4, { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "Bash", arguments_json: '{"cmd":"ls"}' }),
+    persisted(5, { kind: "tool_call_completed", turn_id: "t1", call_id: "c1", is_error: true }),
+    persisted(6, { kind: "tool_call_requested", turn_id: "t1", call_id: "c2", tool_name: "Read", arguments_json: "{}" }),
+    persisted(7, { kind: "tool_call_output_delta", turn_id: "t1", call_id: "c2", delta: "README の内容" }),
+    persisted(8, { kind: "tool_call_completed", turn_id: "t1", call_id: "c2", is_error: false }),
+    persisted(9, { kind: "text_delta", turn_id: "t1", delta: "結果です" }),
+    persisted(10, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+  ];
+
+  it("連続する思考・ツールを既定で折りたたみ、件数とエラー件数を示し、展開すると全カードを時系列で表示する", async () => {
+    await mount("claude-cli", { events: WORK_HISTORY });
+    const toggle = await screen.findByRole("button", { name: /思考 1 · ツール 2/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toContain("エラー 1");
+    expect(toggle.textContent).toContain("▸");
+    expect(document.querySelector(".thought-body")).toBeNull();
+    expect(screen.getByText("結果です")).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.textContent).toContain("▾");
+    const body = document.querySelector<HTMLElement>(".work-group-body")!;
+    expect(body.querySelector(".thought-body")!.textContent).toBe("まず構成を確認する");
+    expect([...body.querySelectorAll(".tool-name")].map((el) => el.textContent)).toEqual(["Bash", "Read"]);
+    expect(body.textContent).toContain("README の内容");
+  });
+
+  it("実行中の末尾作業区間はパルスと経過秒数・ツール件数・最新ツール名を表示する", async () => {
+    await mount("claude-cli", {
+      overrides: { status: "running", last_turn_started_at_ms: Date.now() - 14_000 },
+      events: WORK_HISTORY.slice(0, 4),
+    });
+    const toggle = await screen.findByRole("button", { name: /^作業中 1\d秒（ツール 1 件・Bash）/ });
+    expect(toggle.querySelector(".work-pulse")).toBeTruthy();
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("イベント時刻があれば完了後の作業時間を表示し、英語 UI では Worked for 表記にする", async () => {
+    let timeline: SessionTimeline = emptyTimeline();
+    const events = WORK_HISTORY.map((e) => e.event);
+    const times = [0, 1_000, 2_000, 3_000, 30_000, 40_000, 100_000, 137_000, 140_000, 141_000];
+    events.forEach((event, i) => (timeline = applyAgentEvent(timeline, i + 1, event, times[i])));
+    const turn = timeline.turns.t1;
+    expect(turn).toMatchObject({ startedAtMs: 1_000, finishedAtMs: 141_000 });
+    const [work, text] = groupTurnParts(turn.parts);
+    expect(text).toMatchObject({ kind: "text", text: "結果です" });
+    if (work.kind !== "work") throw new Error("work segment expected");
+    expect(work.parts.map((part) => part.kind)).toEqual(["thought", "tool", "tool"]);
+
+    const view = render(<WorkProgressGroup parts={work.parts} toolCalls={turn.toolCalls} live={false} />);
+    expect(view.container.textContent).toContain("2分15秒作業しました");
+    await act(() => i18n.changeLanguage("en"));
+    try {
+      expect(view.container.textContent).toContain("Worked for 2m 15s");
+    } finally {
+      await act(() => i18n.changeLanguage("ja"));
+    }
+    view.rerender(<WorkProgressGroup parts={work.parts.slice(0, 1)} toolCalls={turn.toolCalls} live={false} />);
+    expect(view.container.textContent).toContain("0秒作業しました");
+  });
+
+  it("並列ツールの作業時間は最も遅く完了した断片の時刻で数える", () => {
+    const parts = [
+      { kind: "tool" as const, callId: "a", startedAtMs: 0, updatedAtMs: 90_000 },
+      { kind: "tool" as const, callId: "b", startedAtMs: 1_000, updatedAtMs: 5_000 },
+      { kind: "thought" as const, text: "考える" },
+    ];
+    const call = (callId: string) => ({ callId, toolName: callId, argumentsJson: "{}", output: "", status: "ok" as const });
+    const view = render(
+      <WorkProgressGroup parts={parts} toolCalls={{ a: call("a"), b: call("b") }} live={false} fallbackFinishedAtMs={10_000} />,
+    );
+    expect(view.container.textContent).toContain("1分30秒作業しました");
+    view.rerender(<WorkProgressGroup parts={parts.slice(2)} toolCalls={{}} live={false} fallbackStartedAtMs={0} fallbackFinishedAtMs={10_000} />);
+    expect(view.container.textContent).toContain("10秒作業しました");
+  });
+
+  it("思考とツールの React キーを名前空間で分け、callId が数値文字列でも衝突警告を出さない", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const parts = [
+      { kind: "thought" as const, text: "一つ目" },
+      { kind: "tool" as const, callId: "0" },
+    ];
+    render(
+      <WorkProgressGroup
+        parts={parts}
+        toolCalls={{ "0": { callId: "0", toolName: "Bash", argumentsJson: "{}", output: "", status: "ok" } }}
+        live={false}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button"));
+    expect(document.querySelectorAll(".work-group-body > *")).toHaveLength(2);
+    expect(errors.mock.calls.some((args) => String(args[0]).includes("same key"))).toBe(false);
+  });
+
+  it("turn_id 付き・なしの使用量報告が混在しても最後に報告された値をコンテキスト占有量にする", () => {
+    let timeline = emptyTimeline();
+    timeline = applyAgentEvent(timeline, 1, { kind: "turn_started", turn_id: "t1" });
+    timeline = applyAgentEvent(timeline, 2, { kind: "usage_reported", input_tokens: 1_000, output_tokens: 1 });
+    timeline = applyAgentEvent(timeline, 3, { kind: "usage_reported", turn_id: "t1", input_tokens: 2_000, output_tokens: 2 });
+    expect(latestContextUsage(timeline)?.usedTokens).toBe(2_000);
+    timeline = applyAgentEvent(timeline, 4, { kind: "usage_reported", input_tokens: 3_000, output_tokens: 3 });
+    expect(latestContextUsage(timeline)?.usedTokens).toBe(3_000);
+  });
+
+  it("最新ターンのキャッシュ込み入力をコンテキスト占有量とし、累計では数えない", () => {
+    let timeline = emptyTimeline();
+    timeline = applyAgentEvent(timeline, 1, { kind: "usage_reported", turn_id: "t1", input_tokens: 5_000, output_tokens: 10 });
+    timeline = applyAgentEvent(timeline, 2, {
+      kind: "usage_reported",
+      turn_id: "t2",
+      input_tokens: 1_000,
+      output_tokens: 20,
+      cached_input_tokens: 80_000,
+      cache_creation_input_tokens: 3_200,
+    });
+    expect(latestContextUsage(timeline)).toEqual({
+      usedTokens: 84_200,
+      inputTokens: 1_000,
+      cachedInputTokens: 80_000,
+      cacheCreationInputTokens: 3_200,
+      outputTokens: 20,
+    });
+    expect(latestContextUsage(emptyTimeline())).toBeNull();
+  });
+
+  it.each([
+    [84_200, "42%", "normal"],
+    [160_000, "80%", "attention"],
+    [179_000, "90%", "error"],
+    [185_000, "93%", "error"],
+  ])("コンテキスト %i トークンをヘッダとコンポーザに %s のリングゲージで表示する", async (cached, percent, level) => {
+    await mount("claude-cli", {
+      overrides: { model_override: "claude-opus-4-6" },
+      events: [
+        ...HISTORY,
+        persisted(5, { kind: "usage_reported", turn_id: "t1", input_tokens: 0, output_tokens: 9, cached_input_tokens: cached }),
+      ],
+    });
+    await waitFor(() => expect(document.querySelectorAll(".context-usage")).toHaveLength(2));
+    const header = document.querySelector<HTMLElement>(".agent-header .context-usage")!;
+    expect(header.dataset.level).toBe(level);
+    expect(header.textContent).toContain(percent);
+    expect(header.querySelector("svg.context-ring")).toBeTruthy();
+    expect(header.title).toContain("入力 0 / 出力 9 トークン");
+    expect(document.querySelector(".composer-actions .context-usage")).toBeTruthy();
+  });
+
+  it("上限不明のモデルでは % を出さずトークン数だけ表示し、未報告なら表示しない", async () => {
+    await mount("claude-cli", {
+      overrides: { model_override: "my-model" },
+      events: [...HISTORY, persisted(5, { kind: "usage_reported", turn_id: "t1", input_tokens: 84_200, output_tokens: 9 })],
+    });
+    const indicator = await waitFor(() => document.querySelector<HTMLElement>(".agent-header .context-usage")!);
+    expect(indicator.textContent).toBe("コンテキスト 84.2k tok");
+    expect(indicator.querySelector("svg")).toBeNull();
+    cleanup();
+
+    await mount("claude-cli", { overrides: { model_override: "claude-opus-4-6" }, events: HISTORY });
+    await screen.findByText("要約");
+    expect(document.querySelector(".context-usage")).toBeNull();
+  });
+
+  it("ヘッダにモデル表示名と推論レベルを表示する", async () => {
+    await mount("claude-cli", { overrides: { model_override: "claude-opus-4-6", reasoning_effort: "high" } });
+    expect(document.querySelector(".agent-sub")!.textContent).toContain("Claude Code · Claude Opus 4.6 · High");
+  });
+
+  it("分割ペインで削除済み・不在のセッションでもペインを閉じられる", async () => {
+    const actions = { canSplit: true, canClose: true, onSplitRight: vi.fn(), onSplitDown: vi.fn(), onClosePane: vi.fn() };
+    await mountPanel(
+      { "harness.list": () => ({ harnesses: [], providers: [] }), "glossary.settings.get": () => ({ annotations_enabled: false }) },
+      <AgentSessionPanel sessionId="gone" onTitle={() => {}} paneActions={actions} />,
+    );
+    const frame = document.querySelector<HTMLElement>(".nx-pane-frame")!;
+    expect(frame.querySelector(".panel-placeholder")!.textContent).toBe("このセッションは存在しません。");
+    fireEvent.click(within(frame.querySelector<HTMLElement>(".nx-pane-header")!).getByRole("button", { name: "ペインを閉じる" }));
+    expect(actions.onClosePane).toHaveBeenCalledTimes(1);
+    cleanup();
+
+    await mountPanel(
+      { "harness.list": () => ({ harnesses: [], providers: [] }), "glossary.settings.get": () => ({ annotations_enabled: false }) },
+      <AgentSessionPanel sessionId="gone" onTitle={() => {}} />,
+    );
+    expect(document.querySelector(".nx-pane-frame")).toBeNull();
+    expect(document.querySelector(".panel-placeholder")).toBeTruthy();
+  });
+
+  it("paneActions を渡した場合だけヘッダ右端に分割操作を出し、閉じるは canClose の時だけ出す", async () => {
+    const actions = { canSplit: true, canClose: false, onSplitRight: vi.fn(), onSplitDown: vi.fn(), onClosePane: vi.fn() };
+    await mount("claude-cli", { paneActions: actions });
+    const header = document.querySelector<HTMLElement>(".agent-header")!;
+    fireEvent.click(within(header).getByRole("button", { name: "右に分割" }));
+    fireEvent.click(within(header).getByRole("button", { name: "下に分割" }));
+    expect(actions.onSplitRight).toHaveBeenCalledTimes(1);
+    expect(actions.onSplitDown).toHaveBeenCalledTimes(1);
+    expect(within(header).queryByRole("button", { name: "ペインを閉じる" })).toBeNull();
+    cleanup();
+
+    await mount("claude-cli");
+    expect(within(document.querySelector<HTMLElement>(".agent-header")!).queryByRole("button", { name: "右に分割" })).toBeNull();
   });
 });

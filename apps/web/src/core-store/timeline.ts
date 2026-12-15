@@ -11,8 +11,17 @@ export interface ToolCallView {
   summary?: string;
 }
 
+/** 断片の開始・最終更新時刻。イベント時刻が渡された場合だけ記録する。 */
+interface PartTiming {
+  startedAtMs?: number;
+  updatedAtMs?: number;
+}
+
 /** ターン内の表示順を保つ断片。連続する同種の差分は 1 断片へ連結する。 */
-export type TurnPart = { kind: "text"; text: string } | { kind: "thought"; text: string } | { kind: "tool"; callId: string };
+export type TurnPart =
+  | ({ kind: "text"; text: string } & PartTiming)
+  | ({ kind: "thought"; text: string } & PartTiming)
+  | ({ kind: "tool"; callId: string } & PartTiming);
 
 /** ターン内の要対応通知。旧イベントには `kind` / `title` / `description` がない。 */
 export interface AttentionNotice {
@@ -26,6 +35,17 @@ export interface AttentionNotice {
 export interface UsageView {
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+}
+
+/** 最新ターンのコンテキスト占有量。`usedTokens` は入力・キャッシュ読取・キャッシュ書込の合計。 */
+export interface ContextUsage {
+  usedTokens: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheCreationInputTokens: number;
+  outputTokens: number;
 }
 
 export interface TurnView {
@@ -38,6 +58,8 @@ export interface TurnView {
   usage?: UsageView;
   running: boolean;
   stopReason?: TurnStopReason;
+  startedAtMs?: number;
+  finishedAtMs?: number;
 }
 
 export type SessionNotice =
@@ -57,6 +79,8 @@ export interface SessionTimeline {
   externalSessionId?: string;
   /** ターンに紐づかない使用量の最新値。 */
   sessionUsage?: UsageView;
+  /** 最後に報告された使用量（ターン単位・セッション単位を問わない）。 */
+  latestUsage?: UsageView;
 }
 
 export function emptyTimeline(): SessionTimeline {
@@ -67,10 +91,25 @@ function newTurn(turnId: string): TurnView {
   return { turnId, parts: [], toolCalls: {}, attention: [], leases: [], running: false };
 }
 
-function appendPart(parts: TurnPart[], kind: "text" | "thought", delta: string): TurnPart[] {
+function timing(startedAtMs: number | undefined): PartTiming {
+  return startedAtMs === undefined ? {} : { startedAtMs, updatedAtMs: startedAtMs };
+}
+
+function appendPart(parts: TurnPart[], kind: "text" | "thought", delta: string, at: number | undefined): TurnPart[] {
   const last = parts[parts.length - 1];
-  if (last?.kind === kind) return [...parts.slice(0, -1), { kind, text: last.text + delta }];
-  return [...parts, { kind, text: delta }];
+  if (last?.kind === kind) {
+    return [...parts.slice(0, -1), { ...last, text: last.text + delta, ...(at === undefined ? {} : { updatedAtMs: at }) }];
+  }
+  return [...parts, { kind, text: delta, ...timing(at) }];
+}
+
+/** ツール断片の最終更新時刻を進める。 */
+function touchToolPart(turn: TurnView, callId: string, at: number | undefined): TurnView {
+  if (at === undefined) return turn;
+  return {
+    ...turn,
+    parts: turn.parts.map((part) => (part.kind === "tool" && part.callId === callId ? { ...part, updatedAtMs: at } : part)),
+  };
 }
 
 function updateTurn(
@@ -93,34 +132,46 @@ function addNotice(timeline: SessionTimeline, seqId: number, notice: SessionNoti
   return { ...timeline, items: [...timeline.items, { type: "notice", seqId, notice }] };
 }
 
-/** 正規化エージェントイベントをセッションタイムラインへ投影する（`seq_id` の重複判定は呼び出し側で行う）。 */
-export function applyAgentEvent(timeline: SessionTimeline, seqId: number, event: NormalizedAgentEvent): SessionTimeline {
-  const next = projectEvent(timeline, seqId, event);
+/**
+ * 正規化エージェントイベントをセッションタイムラインへ投影する（`seq_id` の重複判定は呼び出し側で行う）。
+ * `timestampMs` を渡すとターン・断片の開始/終了時刻を記録する。
+ */
+export function applyAgentEvent(
+  timeline: SessionTimeline,
+  seqId: number,
+  event: NormalizedAgentEvent,
+  timestampMs?: number,
+): SessionTimeline {
+  const next = projectEvent(timeline, seqId, event, timestampMs);
   return { ...next, lastSeqId: Math.max(next.lastSeqId, seqId) };
 }
 
-function projectEvent(timeline: SessionTimeline, seqId: number, event: NormalizedAgentEvent): SessionTimeline {
+function projectEvent(timeline: SessionTimeline, seqId: number, event: NormalizedAgentEvent, at: number | undefined): SessionTimeline {
   switch (event.kind) {
     case "external_session_bound":
       return { ...timeline, externalSessionId: event.external_session_id };
     case "user_message":
       return updateTurn(timeline, event.turn_id, (turn) => ({ ...turn, userMessage: event.content }));
     case "turn_started":
-      return updateTurn(timeline, event.turn_id, (turn) => ({ ...turn, running: true }));
+      return updateTurn(timeline, event.turn_id, (turn) => ({
+        ...turn,
+        running: true,
+        ...(at === undefined ? {} : { startedAtMs: at }),
+      }));
     case "text_delta":
       return updateTurn(timeline, event.turn_id, (turn) => ({
         ...turn,
-        parts: appendPart(turn.parts, "text", event.delta),
+        parts: appendPart(turn.parts, "text", event.delta, at),
       }));
     case "thought_delta":
       return updateTurn(timeline, event.turn_id, (turn) => ({
         ...turn,
-        parts: appendPart(turn.parts, "thought", event.delta),
+        parts: appendPart(turn.parts, "thought", event.delta, at),
       }));
     case "tool_call_requested":
       return updateTurn(timeline, event.turn_id, (turn) => ({
         ...turn,
-        parts: turn.toolCalls[event.call_id] ? turn.parts : [...turn.parts, { kind: "tool", callId: event.call_id }],
+        parts: turn.toolCalls[event.call_id] ? turn.parts : [...turn.parts, { kind: "tool", callId: event.call_id, ...timing(at) }],
         toolCalls: {
           ...turn.toolCalls,
           [event.call_id]: {
@@ -134,15 +185,23 @@ function projectEvent(timeline: SessionTimeline, seqId: number, event: Normalize
       }));
     case "tool_call_output_delta":
       return updateTurn(timeline, event.turn_id, (turn) =>
-        updateToolCall(turn, event.call_id, (call) => ({ ...call, output: call.output + event.delta })),
+        touchToolPart(
+          updateToolCall(turn, event.call_id, (call) => ({ ...call, output: call.output + event.delta })),
+          event.call_id,
+          at,
+        ),
       );
     case "tool_call_completed":
       return updateTurn(timeline, event.turn_id, (turn) =>
-        updateToolCall(turn, event.call_id, (call) => ({
-          ...call,
-          status: event.is_error ? "error" : "ok",
-          summary: event.summary,
-        })),
+        touchToolPart(
+          updateToolCall(turn, event.call_id, (call) => ({
+            ...call,
+            status: event.is_error ? "error" : "ok",
+            summary: event.summary,
+          })),
+          event.call_id,
+          at,
+        ),
       );
     case "attention_required":
       return updateTurn(timeline, event.turn_id, (turn) => ({
@@ -172,15 +231,23 @@ function projectEvent(timeline: SessionTimeline, seqId: number, event: Normalize
         role: event.role,
       });
     case "usage_reported": {
-      const usage = { inputTokens: event.input_tokens, outputTokens: event.output_tokens };
-      if (event.turn_id === undefined) return { ...timeline, sessionUsage: usage };
-      return updateTurn(timeline, event.turn_id, (turn) => ({ ...turn, usage }));
+      const usage: UsageView = {
+        inputTokens: event.input_tokens,
+        outputTokens: event.output_tokens,
+        ...(event.cached_input_tokens === undefined ? {} : { cachedInputTokens: event.cached_input_tokens }),
+        ...(event.cache_creation_input_tokens === undefined
+          ? {}
+          : { cacheCreationInputTokens: event.cache_creation_input_tokens }),
+      };
+      if (event.turn_id === undefined) return { ...timeline, sessionUsage: usage, latestUsage: usage };
+      return { ...updateTurn(timeline, event.turn_id, (turn) => ({ ...turn, usage })), latestUsage: usage };
     }
     case "turn_finished":
       return updateTurn(timeline, event.turn_id, (turn) => ({
         ...turn,
         running: false,
         stopReason: event.stop_reason,
+        ...(at === undefined ? {} : { finishedAtMs: at }),
       }));
     case "session_error":
       return addNotice(timeline, seqId, { kind: "session_error", code: event.code, message: event.message });
@@ -196,4 +263,22 @@ export function totalUsage(timeline: SessionTimeline): UsageView {
     total.outputTokens += usage.outputTokens;
   }
   return total;
+}
+
+/**
+ * 最後に報告された使用量からコンテキスト占有量を返す（累計ではない）。
+ * `turn_id` 付き・なしの報告が混在しても最新の報告を使い、未報告なら `null`。
+ */
+export function latestContextUsage(timeline: SessionTimeline): ContextUsage | null {
+  const usage = timeline.latestUsage;
+  if (!usage) return null;
+  const cachedInputTokens = usage.cachedInputTokens ?? 0;
+  const cacheCreationInputTokens = usage.cacheCreationInputTokens ?? 0;
+  return {
+    usedTokens: usage.inputTokens + cachedInputTokens + cacheCreationInputTokens,
+    inputTokens: usage.inputTokens,
+    cachedInputTokens,
+    cacheCreationInputTokens,
+    outputTokens: usage.outputTokens,
+  };
 }
