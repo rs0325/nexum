@@ -129,7 +129,7 @@ nexum/
 ├── crates/
 │   ├── nexum-contracts/         # 共有 RPC 型・AgentEvent・Lease・Harness・PWA 型 (TS 生成正本)
 │   ├── nexum-core/              # セッション・Attention Inbox・Brand/Presets・SecretStore・トレイト
-│   ├── nexum-storage/           # sqlx 永続化 (SQLite 0001-0009 / PostgreSQL migrations_pg/0001)
+│   ├── nexum-storage/           # sqlx 永続化 (SQLite 0001-0010 / PostgreSQL migrations_pg/0001)
 │   ├── nexum-harness/           # 内蔵 7 軸カスタム可能ハーネス (genai + rmcp + 6 hooks + DAG)
 │   ├── nexum-drivers/           # 外部エージェント接続 (AcpDriver / ClaudeCliDriver / Mock / PTY / worktree)
 │   ├── nexum-lease/             # 排他貸出ステートマシン・フェンシング・待機キュー・秘密マスク監査ログ
@@ -170,6 +170,7 @@ nexum/
      - `0007_glossary_assistant.sql`（`v1.2`: 略語・専門用語アシスト辞書）
      - `0008_direct_session_handover.sql`（`v1.3`: ダイレクトセッション引継ぎ）
      - `0009_v1_5_projects_sidebar_glossary_and_usage.sql`（`v1.5`: `projects` テーブル、ワークスペース / セッション表示順・折り畳み・手動完了・思考レベル・稼働時刻、`glossary_entries` 4 スコープ拡張、使用量・ターン集計部分インデックス）
+     - `0010_v1_5_rc4_permissions_and_scratch_workspace.sql`（`v1.5`: セッション権限モード `permission_mode`、隔離スクラッチワークスペース `is_scratch`）
    - PostgreSQL 共有台帳（`crates/nexum-storage/migrations_pg/`）:
      - `0001_shared_leases_and_remotes.sql`（M4: 複数 PC 共有 Lease 台帳）
 
@@ -233,17 +234,19 @@ nexum/
 - **UI アーキテクチャ刷新（`apps/web`）**:
   - **40px 単一行カスタムタイトルバー**: 非最大化時の折返し・縦伸びを解消し、空白領域の標準右クリックメニューを抑止。
   - **タブレス最大 4 分割 Workspace Dock**: フラット座標投影型のリサイズ分割で、分割・閉鎖時に既存ペインをアンマウントせずに状態を保持。
-  - **独立モーダル群 & 左縦タブ 10 カテゴリ統合設定モーダル**: SVG グラフ版「使用量・上限」、GitHub、「ハーネス設定」、縦タブ「リモートツール」を独立モーダル化し、一般・外観・プロンプト・送信キー `composer.submit` を含む全 23 操作キーボード録音キーバインド・通知音・辞書（700 語内蔵・ドラッグ選択登録）・遠隔アクセス・会話の引き継ぎ・閉じ方・アプリ情報を左縦タブ 10 カテゴリ統合設定モーダルへ集約。
-  - **共通エラーサニタイザ（RC3）**: UI へ渡るエラー文字列を `apps/web/src/errors/formatUserError.ts` 経由に統一し、RPC エラーは `ErrorCode` 対応の翻訳文言のみ、内部パス・serde / SQLite 診断・JSON 断片は汎用文言へ置換。端末失効（WS Close 4401）は `ConnectionSnapshot.deviceRevoked` で判定し、`lastError` には翻訳済み文言のみを格納。
-  - **Open Views（RC3）**: `apps/web/src/open-views/openViewsStore.ts`（`useSyncExternalStore` 対応・最大 24 ビュー）がファイルビューアと統合ブラウザーを一元管理。シェルは前面表示中のビューだけをモーダルとしてマウントし、最小化中・非表示時はアンマウントしてネイティブ子 WebView を隠す。最小化時は右ペインを開き、トップバーの右ペインボタンへ最小化件数バッジを表示。再認証画面へ遷移すると全ビューを閉じる。
-  - **Dock ⇔ サイドバー同期（RC3）**: `WorkspaceDockView` の `onLayoutSessionsChange` でアクティブペインのセッションと全ペインの表示中セッションをシェルへ通知し、左サイドバーの選択中 / 分割表示中の強調へ反映。
-  - **送信キーバインド（RC3）**: 送信判定は `matchesKeybind(event, "composer.submit")` に一本化し、送信コンボ以外の `Enter` 系は改行（ライブ Markdown のリスト自動継続を含む）、IME 変換中・補完ポップオーバー表示中は送信しない。
+  - **標準権限モード & スクラッチワークスペース**: 5 種類の標準権限モード（`approval_required` / `auto_edit` / `auto` / `full_access` / `plan`）を UI・RPC・Claude CLI・ACP ドライバー・内蔵ハーネスで一貫処理。「ワークスペースなし（Scratch）」セッションは隔離スクラッチワークスペースへ自動格納し、ワークスペース 0 件時や Scratch 表示時でも `session.new` / サイドバー / 空状態ボタンから開始可能。
+  - **独立モーダル群 & 左縦タブ 10 カテゴリ統合設定モーダル**: 消費率 `%` ドーナツゲージ（公式 CLI ローカルテレメトリ優先＋編集可能 5 時間 / 週間参考上限フォールバック、コンテキスト枠非混在）を備えた「使用量・上限」、GitHub、グループ見出しと選択中タブを明確化した縦ナビ「ハーネス設定」、縦タブ「リモートツール」を独立モーダル化。一般・外観（背景画像・Canvas ドット・文字視認性を保つカード不透明度 `0%`〜`100%`）・プロンプト・送信キー `composer.submit` や Canvas 連結ドラッグ `canvas.dragConnected` を含む全 24 操作キーボード録音キーバインド・通知音・辞書（700 語内蔵・ドラッグ選択登録）・遠隔アクセス・会話の引き継ぎ・閉じ方・アプリ情報を左縦タブ 10 カテゴリ統合設定モーダルへ集約。
+  - **右ペイン 2 ゾーン分離・Diff 視認性・開閉アニメーション・Canvas / Inbox 強化**: 右インスペクタペインを「共通（開いているビュー）」と「このセッション（Worktree・セッション単位のターミナル・サブエージェント / タスク）」へ分離。Diff ビューアの `+/-` マーカー・アクセントバー・変更バッジを高コントラスト化し、サイドバー・右ペイン・チャットカード・Inbox 一覧へ滑らかな開閉アニメーションを適用。Workflow Canvas の連結コンポーネント一括ドラッグと、Triage Inbox の折り畳み一覧ペイン（未処理件数付き復帰ボタン）を追加。
+  - **共通エラーサニタイザ**: UI へ渡るエラー文字列を `apps/web/src/errors/formatUserError.ts` 経由に統一し、RPC エラーは `ErrorCode` 対応の翻訳文言のみ、内部パス・serde / SQLite 診断・JSON 断片は汎用文言へ置換。端末失効（WS Close 4401）は `ConnectionSnapshot.deviceRevoked` で判定し、`lastError` には翻訳済み文言のみを格納。
+  - **Open Views**: `apps/web/src/open-views/openViewsStore.ts`（`useSyncExternalStore` 対応・最大 24 ビュー）がファイルビューアと統合ブラウザーを一元管理。シェルは前面表示中のビューだけをモーダルとしてマウントし、最小化中・非表示時はアンマウントしてネイティブ子 WebView を隠す。最小化時は右ペインを開き、トップバーの右ペインボタンへ最小化件数バッジを表示。再認証画面へ遷移すると全ビューを閉じる。
+  - **Dock ⇔ サイドバー同期**: `WorkspaceDockView` の `onLayoutSessionsChange` でアクティブペインのセッションと全ペインの表示中セッションをシェルへ通知し、左サイドバーの選択中 / 分割表示中の強調へ反映。
+  - **送信キーバインド**: 送信判定は `matchesKeybind(event, "composer.submit")` に一本化し、送信コンボ以外の `Enter` 系は改行（ライブ Markdown のリスト自動継続を含む）、IME 変換中・補完ポップオーバー表示中は送信しない。
 - **Desktop カスタム統合タイトルバー・ネイティブ DragDrop・終了選択・隔離 `--data-dir` 起動（`crates/nexum-desktop`）**:
   - **カスタム統合タイトルバー & 外部起動 IPC**: 許可オリジンのメインウィンドウ（`ensure_authorized_main_window`）からのみ最小化・最大化トグル・閉鎖・ドラッグ開始・外部エディタ / URL 起動 IPC を受理し、ウィンドウ状態変化を `maximize_changed` イベントで同期。
   - **ネイティブ `DragDrop` 連携**: OS エクスプローラーからのファイル / フォルダドロップを WebView へ橋渡しし、ワークスペース境界外ファイルも一時許可証付きで安全に添付ステージング。
   - **終了選択永続化（`close_behavior.rs`）**: `<data_dir>/desktop-settings.json`（最大 16 KiB、スキーマ版管理）に `ask`（既定）/ `tray` / `quit_app` / `quit_all` を原子的書込で保存。`ask` 時は WebView 側の確認モーダルへ委譲し、UI 未準備時でも安全なフォールバック動作を維持。
   - **隔離 `--data-dir` / `NEXUM_DATA_DIR` 起動**: 既定データディレクトリ以外が指定された場合は単一インスタンスロックを通常起動と分離し、子 `nexumd` のデータ保存先および OS WebView のユーザーデータプロファイルを当該 `--data-dir` 配下へ隔離して、本番環境へ影響せず検証・複数環境並走が可能。
-  - **ネイティブ子 WebView 統合ブラウザー（RC3）**: デスクトップ版の統合ブラウザーは Tauri v2 の子 WebView をモーダルの描画領域へ矩形追従させて表示し、`iframe` 埋め込みを拒否するサイトも表示可能。Windows では OS ネイティブ音声認識を音声入力へ連携。
+  - **ネイティブ子 WebView 統合ブラウザー**: デスクトップ版の統合ブラウザーは Tauri v2 の子 WebView をモーダルの描画領域へ矩形追従させて表示し、`iframe` 埋め込みを拒否するサイトも表示可能。Windows では OS ネイティブ音声認識を音声入力へ連携。
 - **多層防御セキュリティ**:
   - `fs.preview_image` および 5 層防御 `fs.read_file` / `fs.list_dir` は、パス正規化・シンボリックリンク / リパースポイント逸脱遮断・ワークスペース境界制限・秘密ファイル拒否・MIME / サイズ / バイナリ制御を適用。Web UI の HTML+CSS プレビューはサンドボックス化 `iframe` で隔離描画。
 

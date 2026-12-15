@@ -43,7 +43,7 @@ flowchart LR
 | :--- | :--- |
 | `crates/nexum-contracts` | Single source of truth for RPC, event, lease, harness, and PWA contract types (TS codegen source) |
 | `crates/nexum-core` | Session orchestration core, Attention Inbox, config/brand loader, `AgentDriver` / `SessionImporter` traits |
-| `crates/nexum-storage` | `sqlx` persistence (SQLite WAL + FTS5 default / PostgreSQL shared ledger mode), migrations `0001`–`0009` and PG `0001` |
+| `crates/nexum-storage` | `sqlx` persistence (SQLite WAL + FTS5 default / PostgreSQL shared ledger mode), migrations `0001`–`0010` and PG `0001` |
 | `crates/nexum-drivers` | External agent drivers (4 ACP drivers + Claude Code CLI + Mock), `portable-pty` manager, Git worktree manager |
 | `crates/nexum-harness` | Built-in 7-axis customizable harness (`genai` SSE, `rmcp` MCP client, 6 hooks, stage DAG runner) |
 | `crates/nexum-lease` | `host + os_user + scope` exclusive lease engine, `lease_epoch` fencing, wait queue, secret-masked audit logs |
@@ -62,7 +62,8 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
 
 1. **External Agent Integration, PTY & Git Worktrees**
    - Connects external agents (`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`) behind the unified `AgentDriver` contract ([presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)).
-   - Includes `portable-pty` + `@xterm/xterm` terminals and Git worktree isolation for parallel agent work.
+   - Enforces 5 standard session permission modes (`approval_required`, `auto_edit`, `auto`, `full_access`, `plan`) consistently across UI, RPC, Claude CLI, ACP drivers, and the built-in harness.
+   - Includes session-scoped `portable-pty` + `@xterm/xterm` terminals, Git worktree isolation for parallel agent work, and a high-contrast Diff viewer with `+/-` markers, accent bars, and file change badges.
 2. **Built-in 7-Axis Customizable Harness (`nexum-harness`)**
    - In-process Rust harness built on `genai` SSE normalization and `rmcp` MCP client.
    - 7 axes: `[prompt]` composition & Prompt Inspector / `[context]` compaction & scratch offload / `[tools]` native tools & MCP allow/deny / `[policy]` approval rules & budget circuit breaker / `[hooks]` 6 `stdio JSON` lifecycle hooks / `[models]` role-based routing / `[workflow]` stage DAG execution.
@@ -74,7 +75,7 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
    - Uses `sqlparser` fail-closed static classification to route mutating, DDL, and multi-statement queries through a SHA-256 approval gate in the Attention Inbox.
 5. **Attention Inbox & 3 Instant Views**
    - Centralizes tool approvals, clarification questions, lease conflicts, secret inputs, and stage/budget gates in the **Attention Inbox**, prioritized by downstream block count and wait time.
-   - Instantly switches between **Workspace Dock** (tabless flat-projection resizable split view up to 4 panes with zero unmounting), **Workflow Canvas** (`@xyflow/react` 4-scope DAG with node open actions, model/uptime badges, and lease state), and **Triage Inbox** (one-key responses) over a single normalized state store.
+   - Instantly switches between **Workspace Dock** (tabless flat-projection resizable split view up to 4 panes with zero unmounting), **Workflow Canvas** (`@xyflow/react` 4-scope DAG with node open actions, connected-component `Ctrl+drag`, model/uptime badges, and lease state), and **Triage Inbox** (collapsible list pane with pending-count restore button and one-key responses) over a single normalized state store.
 6. **Mobile Remote PWA & Self-Contained Web Push**
    - Responsive PWA (`/manifest.webmanifest`, `/sw.js`), recommended over **Tailscale HTTPS (`tailscale serve`)**.
    - Protected by 60-second single-use QR pairing, pure-Rust WebAuthn Passkeys, `__Host-` HttpOnly cookies, and instant device revocation (WS `4401` disconnect).
@@ -96,14 +97,15 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
 11. **Acronym & Term Assist (700-Term Built-in Glossary, 4-Scope Hierarchy & Zero-Token Resolution)**
     - Resolves acronyms in agent output at zero token cost from the 700-term built-in (Japanese/English) glossary, 4-scope (`global` / `project` / `workspace` / `session`) custom glossaries with drag-selection registration and cross-scope import, and in-conversation definitions, displayed in a viewport-clamped popover that avoids clipping at screen edges.
     - Unknown meanings are researched by an optional dedicated agent only on explicit click, sending a minimal excerpt and caching the result (only the selected auth layer is used; no automatic fallback to metered APIs).
-12. **T3-Style Left Sidebar, Logical Projects, Right Inspector & In-App File Viewer / Integrated Browser**
-    - Features a single-row 40px custom titlebar, a redesigned left sidebar with top session search, cross-workspace logical projects, and active/completed tabs, plus a collapsible right inspector pane for Worktree/Terminal management, subagents/tasks, GitHub summary, and token usage/cost metrics.
+12. **T3-Style Left Sidebar, Logical Projects, Scratch Sessions, Right Inspector & In-App File Viewer / Integrated Browser**
+    - Features a single-row 40px custom titlebar and a redesigned left sidebar with top session search, cross-workspace logical projects, workspace-free (Scratch) session creation backed by an isolated scratch workspace, and active/completed tabs.
+    - Splits the collapsible right inspector pane into **Shared** (Open Views) and **This Session** (Worktrees, session-scoped Terminals, session-scoped Subagents/Tasks), with smooth collapsible animations across the Sidebar, Right Pane, Chat thought/tool/work-progress cards, and Inbox list pane.
     - Adds an in-app file viewer (breadcrumbs, external editor split dropdown `Ctrl+O`, line numbers/preview toggle, lazy-loaded Prism syntax highlighting, right file tree), integrated browser (rendered in a native child WebView on desktop), URL/file context menus, and desktop native `DragDrop` attachment staging.
     - File viewers and browsers are kept as multiple "open views" that can be minimized, restored in one click from the right pane, and switched from an in-view sidebar. The left sidebar highlights the active and split-open sessions in sync with the Dock pane layout.
 13. **GitHub-Style Rich Previews, Enhanced Prompt Composer & Unified Settings Modal**
     - On-screen errors pass through a shared sanitizer and show only translated messages, never internal codes, paths, or diagnostics.
     - Renders GFM Markdown, lazy-loaded Mermaid diagrams, CSV tables, and sandboxed HTML+CSS previews, alongside default-collapsed work-progress summaries, context usage `%` + SVG mini-gauge, and model + reasoning level badges across 5 UI surfaces.
-    - Supports live Markdown auto-formatting ⇔ Raw prompt switching, attachment staging, `@` file search, `$` skill completion, `/` slash commands, standalone modals (SVG-chart Usage/Limits, GitHub, Harness Settings, vertical-tab Remote Tools), and a 10-category vertical-tab unified settings modal (including a 23-action keyboard shortcut recorder with a configurable `composer.submit` send key, background/Canvas dot options, Web Audio sounds, close behavior, and App Info).
+    - Supports live Markdown auto-formatting ⇔ Raw prompt switching, attachment staging, `@` file search, `$` skill completion, `/` slash commands, standalone modals (Usage/Limits with used `%` donut gauges prioritizing official CLI local telemetry and falling back to editable per-provider 5h/weekly reference limits without mixing context window usage, GitHub, Harness Settings with refined vertical navigation separating group headings from active tabs, and vertical-tab Remote Tools), and a 10-category vertical-tab unified settings modal (including a 24-action keyboard shortcut recorder with configurable `composer.submit` and `canvas.dragConnected`, background/Canvas dot options, crisp-text prompt & agent card opacity sliders `0%–100%`, Web Audio sounds, close behavior, and App Info).
 
 ## Two-Layer Authentication Policy
 

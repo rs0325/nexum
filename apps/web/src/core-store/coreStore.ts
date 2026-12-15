@@ -783,7 +783,7 @@ export class CoreStore implements SyncHandler {
       }
       const activeId = this.state.activeWorkspaceId;
       if (activeId) {
-        void this.refreshWorktrees(activeId).catch(() => {});
+        if (!this.state.workspaces[activeId]?.is_scratch) void this.refreshWorktrees(activeId).catch(() => {});
         void this.refreshWorkflowRuns(activeId).catch(() => {});
       }
     } catch (err) {
@@ -1000,9 +1000,10 @@ export class CoreStore implements SyncHandler {
   }
 
   setActiveWorkspace(workspaceId: string): void {
-    if (!this.state.workspaces[workspaceId]) return;
+    const workspace = this.state.workspaces[workspaceId];
+    if (!workspace) return;
     this.patch({ activeWorkspaceId: workspaceId });
-    void this.refreshWorktrees(workspaceId).catch(() => {});
+    if (!workspace.is_scratch) void this.refreshWorktrees(workspaceId).catch(() => {});
     void this.refreshWorkflowRuns(workspaceId).catch(() => {});
   }
 
@@ -1076,7 +1077,7 @@ export class CoreStore implements SyncHandler {
 
   async refreshWorktrees(workspaceId: string): Promise<void> {
     const workspace = this.state.workspaces[workspaceId];
-    if (!workspace?.is_git_repo) return;
+    if (!workspace?.is_git_repo || workspace.is_scratch) return;
     const { worktrees } = await this.rpc("worktree.list", { workspace_id: workspaceId });
     if (!this.state.workspaces[workspaceId]) return;
     this.patch({ worktreesByWorkspace: { ...this.state.worktreesByWorkspace, [workspaceId]: worktrees } });
@@ -1093,7 +1094,38 @@ export class CoreStore implements SyncHandler {
   }
 
   async createSession(params: SessionCreateParams): Promise<SessionSummary> {
+    const generation = this.syncGeneration;
     const session = await this.rpc("session.create", params);
+    if (generation !== this.syncGeneration) return session;
+    if (!this.state.workspaces[session.workspace_id]) {
+      const list = await this.rpc("workspace.list").catch(() => undefined);
+      if (generation !== this.syncGeneration) return session;
+      if (!this.state.workspaces[session.workspace_id]) {
+        const created = list?.workspaces.find((w) => w.workspace_id === session.workspace_id);
+        // ワークスペースなしの初回作成で `workspace.list` だけ一時失敗した場合も、
+        // 直後の `setActiveWorkspace` や `updateSession` が無言破棄されないよう最小限の暫定レコードを補う。
+        const ensured: WorkspaceRecord | undefined =
+          created ??
+          (!params.workspace_id
+            ? {
+                workspace_id: session.workspace_id,
+                name: "Scratch",
+                root_path: session.target.kind === "local" ? session.target.working_dir : "",
+                is_git_repo: false,
+                is_scratch: true,
+                sort_order: this.state.workspaceOrder.length,
+                is_collapsed: false,
+                created_at_ms: session.created_at_ms,
+                updated_at_ms: session.updated_at_ms,
+              }
+            : undefined);
+        if (ensured) {
+          const next = upsertWorkspace(this.state, ensured);
+          this.set({ ...next, sessions: { ...next.sessions, [session.session_id]: session } });
+          return session;
+        }
+      }
+    }
     this.patch({ sessions: { ...this.state.sessions, [session.session_id]: session } });
     return session;
   }
@@ -1114,7 +1146,7 @@ export class CoreStore implements SyncHandler {
     await this.rpc("session.stop", { session_id: sessionId });
   }
 
-  /** タイトル・プロジェクト・モデル・推論レベルを更新する。 */
+  /** タイトル・プロジェクト・モデル・推論レベル・権限モードを更新する。 */
   async updateSession(params: SessionUpdateParams): Promise<SessionSummary> {
     const session = await this.rpc("session.update", params);
     this.set(upsertSession(this.state, session));

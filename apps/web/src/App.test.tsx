@@ -4,7 +4,13 @@ import { useEffect, useImperativeHandle, type ReactNode, type Ref } from "react"
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { resetAppearanceSettingsForTests, saveBackgroundImage, setBackgroundMode } from "./appearance/appearanceStore";
+import {
+  resetAppearanceSettingsForTests,
+  saveBackgroundImage,
+  setAssistantCardOpacity,
+  setBackgroundMode,
+  setPromptCardOpacity,
+} from "./appearance/appearanceStore";
 import { DaemonConnection } from "./daemon-client";
 import { AUTO_UPDATE_INTERVAL_MS, AUTO_UPDATE_STARTUP_DELAY_MS, resetDesktopUpdaterForTest } from "./desktop-updater";
 import i18n, { LANGUAGE_STORAGE_KEY } from "./i18n";
@@ -510,7 +516,10 @@ describe("App", () => {
       });
     });
 
-    await screen.findByText("session.list" in overrides ? "ワークスペースを追加してください" : "Fix login");
+    const workspacesOverride = overrides["workspace.list"] as { workspaces: unknown[] } | undefined;
+    await screen.findByText(
+      workspacesOverride && workspacesOverride.workspaces.length === 0 ? "ワークスペースを追加してください" : "Fix login",
+    );
     return connection;
   }
 
@@ -1289,15 +1298,17 @@ describe("App", () => {
 
     it("使用量・GitHub・Canvas・セッション本文の参照をセッション遷移・統合ブラウザー・ファイルビューアへ結線する", async () => {
       const connection = await renderHydrated();
+      fireEvent.click(screen.getByText("Fix login"));
       fireEvent.click(screen.getByRole("button", { name: "使用量" }));
       await screen.findByTestId("usage-modal");
-      const usage = modalProps["usage-modal"] as { contextUsedTokens: number | null; sessions: SessionSummary[]; onOpenSession: (s: string, w: string) => void };
-      expect(usage.contextUsedTokens).toBeNull();
-      expect(usage.sessions.map((session) => session.session_id)).toEqual(["s1"]);
-      act(() => usage.onOpenSession("s1", "w1"));
-      await vi.waitFor(() =>
-        expect(dockProps[dockProps.length - 1].openRequest?.ref).toEqual({ kind: "session", sessionId: "s1" }),
-      );
+      const usage = modalProps["usage-modal"] as {
+        workspace: { workspace_id: string } | null;
+        activeSessionId: string | null;
+        contextUsedTokens?: unknown;
+      };
+      expect(usage.workspace?.workspace_id).toBe("w1");
+      expect(usage.activeSessionId).toBe("s1");
+      expect(usage.contextUsedTokens).toBeUndefined();
       fireEvent.click(screen.getByTestId("usage-modal"));
 
       fireEvent.click(screen.getByRole("button", { name: "GitHub" }));
@@ -1436,6 +1447,136 @@ describe("App", () => {
       } finally {
         delete window.__NEXUM_CLOSE__;
       }
+    });
+
+    it("サイドバーの Scratch 作成ボタンからワークスペースなしで SessionCreateModal を開き、作成後に Dock で開く", async () => {
+      const scratchWorkspace = {
+        workspace_id: "ws_scratch",
+        name: "Scratch",
+        root_path: "/tmp/nexum-scratch",
+        is_git_repo: false,
+        is_scratch: true,
+        sort_order: 1,
+        is_collapsed: false,
+        created_at_ms: 2,
+        updated_at_ms: 2,
+      };
+      const scratchSession: SessionSummary = {
+        session_id: "s_scratch",
+        workspace_id: "ws_scratch",
+        driver_id: "mock",
+        title: "Scratch note",
+        status: "idle",
+        target: { kind: "local", working_dir: "/tmp/nexum-scratch" },
+        sort_order: 0,
+        project_sort_order: 0,
+        created_at_ms: 2,
+        updated_at_ms: 2,
+      };
+      const connection = await renderHydrated();
+      const sidebar = screen.getByRole("complementary");
+      fireEvent.click(within(sidebar).getByRole("button", { name: "ワークスペースなしで新規セッション" }));
+      await screen.findByTestId("session-create");
+      const modal = sessionCreateProps[sessionCreateProps.length - 1] as {
+        initialWorkspaceId: string | null;
+        onCreated: (session: SessionSummary) => void;
+      };
+      expect(modal.initialWorkspaceId).toBeNull();
+
+      act(() => {
+        FakeWebSocket.latest.emit({
+          seq_id: 4,
+          timestamp_ms: 2,
+          event: { type: "workspace_updated", workspace: scratchWorkspace },
+        });
+        FakeWebSocket.latest.emit({
+          seq_id: 5,
+          timestamp_ms: 3,
+          event: { type: "session_updated", session: scratchSession },
+        });
+        modal.onCreated(scratchSession);
+      });
+      await vi.waitFor(() => {
+        const latestDock = dockProps[dockProps.length - 1];
+        expect(latestDock.workspaceId).toBe("ws_scratch");
+        expect(latestDock.openRequest?.ref).toEqual({ kind: "session", sessionId: "s_scratch" });
+      });
+      expect(screen.queryByTestId("session-create")).toBeNull();
+      connection.stop();
+    });
+
+    it("ワークスペース 0 件時および Scratch ワークスペース表示時でも session.new キーバインドで Scratch 作成モーダルを開ける", async () => {
+      // 1) ワークスペース 0 件時: 空状態ボタンと Ctrl+N の両方で initialWorkspaceId: null を渡す。
+      const emptyConnection = await renderHydrated("t", {}, { "workspace.list": { workspaces: [] }, "session.list": { sessions: [] } });
+      const placeholder = screen.getByText("ワークスペースを追加してください").closest(".panel-placeholder") as HTMLElement;
+      fireEvent.click(within(placeholder).getByRole("button", { name: "ワークスペースなしで新規セッション" }));
+      await screen.findByTestId("session-create");
+      expect(sessionCreateProps[sessionCreateProps.length - 1]).toMatchObject({ initialWorkspaceId: null });
+      act(() => (sessionCreateProps[sessionCreateProps.length - 1].onClose as () => void)());
+      expect(screen.queryByTestId("session-create")).toBeNull();
+
+      keyDown(window, { key: "n", code: "KeyN", ctrlKey: true });
+      await screen.findByTestId("session-create");
+      expect(sessionCreateProps[sessionCreateProps.length - 1]).toMatchObject({ initialWorkspaceId: null });
+      emptyConnection.stop();
+      cleanup();
+
+      // 2) Scratch ワークスペースがアクティブのときも Ctrl+N で initialWorkspaceId: null を渡す。
+      const scratchConnection = await renderHydrated(
+        "t",
+        {},
+        {
+          "workspace.list": {
+            workspaces: [
+              {
+                workspace_id: "ws_scratch",
+                name: "Scratch",
+                root_path: "/tmp/nexum-scratch",
+                is_git_repo: false,
+                is_scratch: true,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+              },
+            ],
+          },
+          "session.list": {
+            sessions: [
+              {
+                session_id: "s_scratch",
+                workspace_id: "ws_scratch",
+                driver_id: "mock",
+                title: "Fix login",
+                status: "idle",
+                target: { kind: "local", working_dir: "/tmp/nexum-scratch" },
+                created_at_ms: 1,
+                updated_at_ms: 1,
+              },
+            ],
+          },
+        },
+      );
+      keyDown(window, { key: "n", code: "KeyN", ctrlKey: true });
+      await screen.findByTestId("session-create");
+      expect(sessionCreateProps[sessionCreateProps.length - 1]).toMatchObject({ initialWorkspaceId: null });
+      scratchConnection.stop();
+    });
+
+    it("App マウント時と appearanceStore 更新時にカード不透明度 CSS 変数を documentElement へ同期する", async () => {
+      document.documentElement.style.removeProperty("--nx-prompt-card-opacity");
+      document.documentElement.style.removeProperty("--nx-assistant-card-opacity");
+      const connection = await renderHydrated();
+      expect(document.documentElement.style.getPropertyValue("--nx-prompt-card-opacity")).toBe("1");
+      expect(document.documentElement.style.getPropertyValue("--nx-assistant-card-opacity")).toBe("1");
+
+      act(() => {
+        setPromptCardOpacity(0.65);
+        setAssistantCardOpacity(0.8);
+      });
+      await vi.waitFor(() => {
+        expect(document.documentElement.style.getPropertyValue("--nx-prompt-card-opacity")).toBe("0.65");
+        expect(document.documentElement.style.getPropertyValue("--nx-assistant-card-opacity")).toBe("0.8");
+      });
+      connection.stop();
     });
   });
 });
