@@ -23,7 +23,8 @@ import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import { DaemonRpcError } from "../daemon-client/http";
 import { registerCanvasNodeExtension, unregisterCanvasNodeExtension } from "../extensions";
 import "../i18n";
-import WorkflowCanvasView from "./WorkflowCanvasView";
+import { resetAllKeybinds, setKeybind } from "../keybindings/keybindStore";
+import WorkflowCanvasView, { collectConnectedNodeIds } from "./WorkflowCanvasView";
 
 interface FlowNode {
   id: string;
@@ -40,7 +41,8 @@ interface FlowProps {
   nodeTypes: Record<string, ComponentType<{ id: string; data: unknown; selected: boolean; type: string }>>;
   proOptions?: unknown;
   onNodesChange: (changes: { applyTo: (nodes: FlowNode[]) => FlowNode[] }) => void;
-  onNodeDragStart: (event: unknown, node: { id: string }) => void;
+  onNodeDragStart: (event: unknown, node: { id: string; position?: { x: number; y: number } }, nodes?: FlowNode[]) => void;
+  onNodeDrag: (event: unknown, node: { id: string; position: { x: number; y: number } }, nodes: FlowNode[]) => void;
   onNodeDragStop: (event: unknown, node: { id: string }) => void;
   onMoveEnd: (event: unknown, viewport: { x: number; y: number; zoom: number }) => void;
 }
@@ -251,6 +253,7 @@ describe("WorkflowCanvasView", () => {
     unregisterCanvasNodeExtension("gate");
     localStorage.clear();
     resetAppearanceSettingsForTests();
+    resetAllKeybinds();
   });
 
   it("ツールバーのドット背景トグルで Background の描画を切り替え、設定を永続化する", async () => {
@@ -683,5 +686,119 @@ describe("WorkflowCanvasView", () => {
     expect(canvasCss).toContain("--xy-edge-stroke-width-selected: 3.25px;");
     expect(canvasCss).toMatch(/\.nx-canvas-flow \.react-flow__edge-path \{\s*stroke-width: 2\.25px;/);
     expect(canvasCss).toMatch(/\.react-flow__edge\.selected \.react-flow__edge-path[^{]*\{\s*stroke-width: 3\.25px;/);
+  });
+
+  describe("連結カードの一括ドラッグ", () => {
+    const pointer = (init: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) => ({
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      ...init,
+    });
+    const groupGraph = (): CanvasGetGraphResult => ({
+      workspace_id: "w1",
+      nodes: [node("a"), node("b"), node("c"), node("solo")],
+      edges: [edge("e1", "a", "b"), edge("e2", "c", "b")],
+      layout: {
+        workspace_id: "w1",
+        positions: { a: { x: 0, y: 0 }, b: { x: 100, y: 0 }, c: { x: 200, y: 50 }, solo: { x: 500, y: 500 } },
+        updated_at_ms: 1,
+      },
+    });
+    const position = (id: string) => flow.props.nodes.find((n) => n.id === id)!.position;
+    /** React Flow と同じく、ドラッグ中ノードの位置を onNodesChange で更新してから onNodeDrag を呼ぶ。 */
+    const dragTo = (id: string, to: { x: number; y: number }, event = pointer()) => {
+      act(() => flow.props.onNodesChange({ applyTo: (nodes) => nodes.map((n) => (n.id === id ? { ...n, position: to } : n)) }));
+      act(() => flow.props.onNodeDrag(event, { id, position: to }, [flow.props.nodes.find((n) => n.id === id)!]));
+    };
+    const grouped = () =>
+      [...document.querySelectorAll(".wf-node.is-group-dragging")].map((el) => el.getAttribute("data-node-id")).sort();
+
+    it("collectConnectedNodeIds はエッジを無向として直接・間接の連結ノードを集め、循環でも停止する", () => {
+      expect(collectConnectedNodeIds("x", [])).toEqual(new Set(["x"]));
+      expect(collectConnectedNodeIds("c", [{ source: "a", target: "b" }, { source: "b", target: "c" }])).toEqual(
+        new Set(["a", "b", "c"]),
+      );
+      expect(
+        collectConnectedNodeIds("leaf", [
+          { source: "root", target: "leaf" },
+          { source: "root", target: "other" },
+          { source: "other", target: "deep" },
+          { source: "x", target: "y" },
+        ]),
+      ).toEqual(new Set(["root", "leaf", "other", "deep"]));
+      expect(
+        collectConnectedNodeIds("a", [
+          { source: "a", target: "b" },
+          { source: "b", target: "c" },
+          { source: "c", target: "a" },
+        ]),
+      ).toEqual(new Set(["a", "b", "c"]));
+    });
+
+    it("Ctrl を押しながらのドラッグで連結カードを同じ差分だけ動かし、ドロップ後に全座標を保存する", async () => {
+      const { saves } = await setup(groupGraph());
+      expect(document.querySelector("[data-connected-drag-hint] kbd")!.textContent).toBe("Ctrl");
+      vi.useFakeTimers();
+
+      act(() => flow.props.onNodeDragStart(pointer({ ctrlKey: true }), { id: "a", position: { x: 0, y: 0 } }, []));
+      dragTo("a", { x: 30, y: 40 }, pointer({ ctrlKey: true }));
+      expect(position("b")).toEqual({ x: 130, y: 40 });
+      expect(position("c")).toEqual({ x: 230, y: 90 });
+      expect(position("solo")).toEqual({ x: 500, y: 500 });
+      expect(grouped()).toEqual(["a", "b", "c"]);
+      expect(screen.getByRole("status").textContent).toContain("連結カードを一括移動中");
+
+      act(() => flow.props.onNodeDragStop(pointer({ ctrlKey: true }), { id: "a" }));
+      expect(grouped()).toEqual([]);
+      expect(screen.queryByRole("status")).toBeNull();
+      act(() => vi.advanceTimersByTime(400));
+      expect(saves()).toEqual([
+        {
+          workspace_id: "w1",
+          positions: { a: { x: 30, y: 40 }, b: { x: 130, y: 40 }, c: { x: 230, y: 90 }, solo: { x: 500, y: 500 } },
+        },
+      ]);
+    });
+
+    it("修飾キーなしは単体移動、途中で押した時点から追従し、離すとその位置に残す", async () => {
+      await setup(groupGraph());
+      act(() => flow.props.onNodeDragStart(pointer(), { id: "b", position: { x: 100, y: 0 } }, []));
+      dragTo("b", { x: 110, y: 0 });
+      expect(position("a")).toEqual({ x: 0, y: 0 });
+      expect(grouped()).toEqual([]);
+
+      dragTo("b", { x: 120, y: 10 }, pointer({ ctrlKey: true }));
+      expect(position("a")).toEqual({ x: 0, y: 0 });
+      dragTo("b", { x: 125, y: 30 }, pointer({ ctrlKey: true }));
+      expect(position("a")).toEqual({ x: 5, y: 20 });
+      expect(position("c")).toEqual({ x: 205, y: 70 });
+
+      dragTo("b", { x: 200, y: 200 });
+      expect(position("a")).toEqual({ x: 5, y: 20 });
+      expect(grouped()).toEqual([]);
+      act(() => flow.props.onNodeDragStop(pointer(), { id: "b" }));
+    });
+
+    it("キーバインド変更に追従し、物理キーを含む割り当ては押下中のキーも要求する", async () => {
+      act(() => setKeybind("canvas.dragConnected", "Alt+KeyG"));
+      await setup(groupGraph());
+      expect(document.querySelector("[data-connected-drag-hint] kbd")!.textContent).toBe("Alt+G");
+
+      act(() => flow.props.onNodeDragStart(pointer({ altKey: true }), { id: "a", position: { x: 0, y: 0 } }, []));
+      dragTo("a", { x: 10, y: 0 }, pointer({ altKey: true }));
+      expect(position("b")).toEqual({ x: 100, y: 0 });
+
+      fireEvent.keyDown(window, { code: "KeyG", key: "g", altKey: true });
+      dragTo("a", { x: 20, y: 0 }, pointer({ altKey: true }));
+      dragTo("a", { x: 25, y: 5 }, pointer({ altKey: true }));
+      expect(position("b")).toEqual({ x: 105, y: 5 });
+
+      fireEvent.keyUp(window, { code: "KeyG", key: "g" });
+      dragTo("a", { x: 60, y: 5 }, pointer({ altKey: true }));
+      expect(position("b")).toEqual({ x: 105, y: 5 });
+      act(() => flow.props.onNodeDragStop(pointer(), { id: "a" }));
+    });
   });
 });

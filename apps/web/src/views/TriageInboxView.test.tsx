@@ -1,6 +1,7 @@
 import type { AttentionItem } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import brand from "virtual:nexum-brand";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import "../i18n";
 import { resetAllKeybinds, setKeybind } from "../keybindings/keybindStore";
@@ -69,12 +70,12 @@ async function setup(
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
-  render(
+  const view = render(
     <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
       <TriageInboxView />
     </CoreProvider>,
   );
-  return { store, resolved };
+  return { store, resolved, view };
 }
 
 const titles = () => screen.getAllByRole("button", { name: /^item / }).map((b) => b.querySelector(".inbox-item-title")!.textContent);
@@ -87,10 +88,16 @@ async function press(key: string, target: Element | Window = window, init: Keybo
   });
 }
 
+const LIST_COLLAPSED_KEY = `${brand.cliName}.inboxListCollapsed.v1`;
+const inbox = () => document.querySelector(".inbox")!;
+const listPane = () => document.querySelector(".inbox-list-pane")!;
+const expandButton = () => document.querySelector<HTMLButtonElement>(".inbox-detail-pane > .inbox-expand-list-btn");
+
 describe("TriageInboxView", () => {
   afterEach(() => {
     cleanup();
     resetAllKeybinds();
+    localStorage.removeItem(LIST_COLLAPSED_KEY);
   });
 
   it("優先度順に並べ、解決後は次の最優先 Pending へ自動で移る", async () => {
@@ -275,5 +282,80 @@ describe("TriageInboxView", () => {
     expect(resolved).toEqual([{ attention_id: "secret", decision: { kind: "secret_response", value: "s3cr3t" } }]);
     expect(input.value).toBe("");
     expect(JSON.stringify(store.getState())).not.toContain("s3cr3t");
+  });
+
+  it("一覧ペインを折りたたむと操作不能にして詳細ペイン左上へ件数付きの再表示ボタンを出し、1 クリックで戻す", async () => {
+    await setup([attention("a"), attention("b"), attention("done", { status: "resolved" })]);
+    expect(inbox().getAttribute("data-list-collapsed")).toBe("false");
+    expect(expandButton()).toBeNull();
+
+    const collapse = within(document.querySelector<HTMLElement>(".inbox-toolbar")!).getByRole("button", {
+      name: "一覧を折りたたむ",
+    });
+    expect(collapse.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(collapse);
+
+    expect(inbox().getAttribute("data-list-collapsed")).toBe("true");
+    expect(listPane().getAttribute("aria-hidden")).toBe("true");
+    expect(listPane().hasAttribute("inert")).toBe(true);
+    const expand = expandButton()!;
+    expect(expand.getAttribute("aria-label")).toBe("受信箱一覧を表示");
+    expect(expand.textContent).toContain("受信箱一覧を表示");
+    expect(expand.querySelector(".inbox-expand-count")!.textContent).toBe("2");
+    expect(localStorage.getItem(LIST_COLLAPSED_KEY)).toBe("true");
+
+    fireEvent.click(expand);
+    expect(inbox().getAttribute("data-list-collapsed")).toBe("false");
+    expect(listPane().hasAttribute("inert")).toBe(false);
+    expect(listPane().hasAttribute("aria-hidden")).toBe(false);
+    expect(expandButton()).toBeNull();
+    expect(localStorage.getItem(LIST_COLLAPSED_KEY)).toBeNull();
+  });
+
+  it("未対応がない空状態でも再表示ボタンを出して一覧を再展開でき、件数バッジは出さない", async () => {
+    await setup([]);
+    fireEvent.click(screen.getByRole("button", { name: "一覧を折りたたむ" }));
+    expect(screen.getByText("項目を選択してください。")).toBeTruthy();
+    const expand = expandButton()!;
+    expect(expand.querySelector(".inbox-expand-count")).toBeNull();
+    fireEvent.click(expand);
+    expect(inbox().getAttribute("data-list-collapsed")).toBe("false");
+  });
+
+  it("折りたたみ状態を再読み込み後も復元する", async () => {
+    const first = await setup([attention("a")]);
+    fireEvent.click(screen.getByRole("button", { name: "一覧を折りたたむ" }));
+    first.view.unmount();
+
+    await setup([attention("a")]);
+    expect(inbox().getAttribute("data-list-collapsed")).toBe("true");
+    expect(expandButton()).not.toBeNull();
+  });
+
+  it("モバイル 1 ペイン幅へ切り替わると折りたたみボタンを隠し inert と aria-hidden を解除する", async () => {
+    let matches = false;
+    const listeners: Array<() => void> = [];
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation(() => ({
+      get matches() {
+        return matches;
+      },
+      addEventListener: (_: string, fn: () => void) => listeners.push(fn),
+      removeEventListener: vi.fn(),
+    }));
+    try {
+      await setup([attention("a")]);
+      fireEvent.click(screen.getByRole("button", { name: "一覧を折りたたむ" }));
+      expect(listPane().hasAttribute("inert")).toBe(true);
+      act(() => {
+        matches = true;
+        for (const fn of listeners) fn();
+      });
+      expect(screen.queryByRole("button", { name: "一覧を折りたたむ" })).toBeNull();
+      expect(listPane().hasAttribute("inert")).toBe(false);
+      expect(listPane().getAttribute("aria-hidden")).not.toBe("true");
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

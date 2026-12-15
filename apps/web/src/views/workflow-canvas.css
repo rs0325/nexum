@@ -69,6 +69,53 @@
   gap: var(--nx-space-1);
 }
 
+.canvas-drag-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nx-space-1);
+  max-width: min(36ch, 100%);
+  min-width: 0;
+  font-size: 0.75rem;
+}
+
+.canvas-drag-hint kbd {
+  flex: none;
+}
+
+.canvas-drag-hint-text {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.canvas-group-drag-status {
+  position: absolute;
+  bottom: var(--nx-space-3);
+  left: 50%;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+  margin: 0;
+  padding: var(--nx-space-1) var(--nx-space-3);
+  border: 1px solid var(--nx-accent);
+  border-radius: 999px;
+  background: var(--nx-surface);
+  color: var(--nx-accent);
+  font-size: 0.8125rem;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.canvas-group-drag-count {
+  min-width: 1.5em;
+  padding: 0 var(--nx-space-1);
+  border-radius: 999px;
+  background: var(--nx-accent-soft);
+  text-align: center;
+}
+
 .canvas-toolbar-actions .icon-button[aria-pressed="true"] {
   background: var(--nx-accent-soft);
   color: var(--nx-accent);
@@ -146,6 +193,10 @@
 
 .react-flow__node.selected .wf-node {
   box-shadow: 0 0 0 2px var(--nx-accent);
+}
+
+.wf-node.is-group-dragging {
+  box-shadow: 0 0 0 2px var(--nx-accent), 0 6px 18px color-mix(in srgb, var(--nx-accent) 22%, transparent);
 }
 
 .wf-node[data-tone="attention"] {
