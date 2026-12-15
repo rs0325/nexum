@@ -564,7 +564,7 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
         style={block.indent ? { marginLeft: `${block.indent.replace(/\t/g, "  ").length}ch` } : undefined}
       >
         <BlockGutter block={block} disabled={disabled} onToggleTask={() => toggleTask(index)} />
-        <div className="nx-live-field" data-value={`${block.content} `}>
+        <div className="nx-live-field" data-value={`${block.content}\u200b`}>
           <textarea
             ref={(el) => {
               if (el) textareas.current.set(block.id, el);
@@ -603,7 +603,6 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
         {live ? (
           <div
             className="nx-md-live-blocks"
-            style={{ minHeight: `${rows * 1.5}em` }}
             onMouseDown={handleSurfaceMouseDown}
           >
             {blocks.map(renderBlock)}

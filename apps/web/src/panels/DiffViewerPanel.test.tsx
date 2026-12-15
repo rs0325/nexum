@@ -124,8 +124,8 @@ describe("DiffViewerPanel", () => {
   it("ファイル統計と 2 列行番号付きの追加/削除行を表示し、Staged 切替と再読込で取り直す", async () => {
     const requests = await setup((params) => result(params.staged));
     expect(requests).toEqual([{ workspace_id: "w1", worktree_path: "/work/feature", staged: false }]);
-    expect(screen.getByText("+2")).toBeTruthy();
-    expect(screen.getByText("-1")).toBeTruthy();
+    expect(screen.getAllByText("+2")).toHaveLength(2);
+    expect(screen.getAllByText("-1")).toHaveLength(2);
     expect(screen.getByText("バイナリ")).toBeTruthy();
     const added = rowOf("const c = 4;");
     expect(added.dataset.kind).toBe("add");
@@ -159,6 +159,23 @@ describe("DiffViewerPanel", () => {
     }
     const hunk = document.querySelector<HTMLTableRowElement>('tr.diff-row[data-kind="hunk"]')!;
     expect(hunk.querySelector("[class^='nx-tok-']")).toBeNull();
+  });
+
+  it("追加・削除行は太字の +/- 記号で示し、ファイルヘッダに追加・削除件数のバッジを出す", async () => {
+    await setup((params) => result(params.staged));
+    const sign = (text: string) => rowOf(text).querySelector<HTMLElement>(".diff-sign")!;
+    expect(sign("const c = 4;").textContent).toBe("+");
+    expect(sign("const b = 3;").textContent).toBe("+");
+    expect(sign("const b = 2;").textContent).toBe("-");
+    expect(sign("const a = 1;").textContent).toBe(" ");
+    expect(sign("const c = 4;").getAttribute("aria-hidden")).toBe("true");
+
+    const headers = [...document.querySelectorAll<HTMLElement>(".diff-file-header")];
+    const app = headers.find((header) => header.textContent?.startsWith("src/app.ts"))!;
+    expect(app.querySelector('.diff-count[data-kind="add"]')!.textContent).toBe("+2");
+    expect(app.querySelector('.diff-count[data-kind="del"]')!.textContent).toBe("-1");
+    const binary = headers.find((header) => header.textContent?.startsWith("logo.png"))!;
+    expect(binary.querySelector(".diff-count")).toBeNull();
   });
 
   it("ハンクのない 100% rename をメタ行として表示する", async () => {

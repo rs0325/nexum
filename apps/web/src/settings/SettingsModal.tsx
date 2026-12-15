@@ -5,10 +5,13 @@ import {
   BACKGROUND_IMAGE_MIME_TYPES,
   BackgroundImageError,
   removeBackgroundImage,
+  resetCardOpacities,
   saveBackgroundImage,
+  setAssistantCardOpacity,
   setBackgroundMode,
   setBackgroundOpacity,
   setCanvasDotGrid,
+  setPromptCardOpacity,
   useAppearanceSettings,
   type BackgroundMode,
   type BackgroundSlot,
@@ -220,7 +223,46 @@ function AppearanceTab() {
         <input type="checkbox" checked={settings.canvasDotGrid} onChange={(e) => setCanvasDotGrid(e.target.checked)} />
         {t("settings.canvasDots")}
       </label>
+      <fieldset className="settings-group">
+        <CardOpacityRange label={t("settings.promptCardOpacity")} value={settings.promptCardOpacity} onChange={setPromptCardOpacity} />
+        <CardOpacityRange
+          label={t("settings.assistantCardOpacity")}
+          value={settings.assistantCardOpacity}
+          onChange={setAssistantCardOpacity}
+        />
+        <p className="muted">{t("settings.cardOpacityHint")}</p>
+        <div className="settings-row">
+          <button
+            type="button"
+            className="button"
+            disabled={settings.promptCardOpacity === 1 && settings.assistantCardOpacity === 1}
+            onClick={resetCardOpacities}
+          >
+            {t("settings.cardOpacityReset")}
+          </button>
+        </div>
+      </fieldset>
     </>
+  );
+}
+
+function CardOpacityRange({ label, value, onChange }: { label: string; value: number; onChange: (opacity: number) => void }) {
+  const percent = Math.round(value * 100);
+  return (
+    <label className="settings-range">
+      <span>
+        {label} <span className="mono">{percent}%</span>
+      </span>
+      <input
+        type="range"
+        min={0}
+        max={100}
+        step={1}
+        aria-label={label}
+        value={percent}
+        onChange={(e) => onChange(Number(e.target.value) / 100)}
+      />
+    </label>
   );
 }
 

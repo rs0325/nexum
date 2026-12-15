@@ -10,10 +10,13 @@ import {
   loadBackgroundBlob,
   removeBackgroundImage,
   resetAppearanceSettingsForTests,
+  resetCardOpacities,
+  setAssistantCardOpacity,
   saveBackgroundImage,
   setBackgroundMode,
   setBackgroundOpacity,
   setCanvasDotGrid,
+  setPromptCardOpacity,
   useViewBackgroundUrl,
 } from "./appearanceStore";
 import { ViewBackgroundLayer } from "./ViewBackgroundLayer";
@@ -126,6 +129,35 @@ describe("appearanceStore", () => {
     expect(stored.slots.dock.opacity).toBe(0.6);
     expect(stored.backgroundMode).toBe("unified");
     expect(stored.canvasDotGrid).toBe(false);
+  });
+
+  it("カード不透明度は既定 1 で、0〜1 に丸めて保存し CSS 変数へ即時反映する", () => {
+    const root = document.documentElement.style;
+    expect(getAppearanceSettings()).toMatchObject({ promptCardOpacity: 1, assistantCardOpacity: 1 });
+    expect(root.getPropertyValue("--nx-prompt-card-opacity")).toBe("1");
+
+    setPromptCardOpacity(0.35);
+    setAssistantCardOpacity(7);
+    expect(root.getPropertyValue("--nx-prompt-card-opacity")).toBe("0.35");
+    expect(root.getPropertyValue("--nx-assistant-card-opacity")).toBe("1");
+    setAssistantCardOpacity(-1);
+    expect(root.getPropertyValue("--nx-assistant-card-opacity")).toBe("0");
+    const stored = JSON.parse(localStorage.getItem(STORAGE_KEY)!);
+    expect(stored).toMatchObject({ promptCardOpacity: 0.35, assistantCardOpacity: 0 });
+
+    resetCardOpacities();
+    expect(getAppearanceSettings()).toMatchObject({ promptCardOpacity: 1, assistantCardOpacity: 1 });
+    expect(root.getPropertyValue("--nx-assistant-card-opacity")).toBe("1");
+  });
+
+  it("カード不透明度のない旧保存データ・不正値は既定 1 で読み込む", () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ backgroundMode: "unified", assistantCardOpacity: "x" }));
+    resetAppearanceSettingsForTests();
+    expect(getAppearanceSettings()).toMatchObject({ backgroundMode: "unified", promptCardOpacity: 1, assistantCardOpacity: 1 });
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ promptCardOpacity: 0.5 }));
+    resetAppearanceSettingsForTests();
+    expect(getAppearanceSettings().promptCardOpacity).toBe(0.5);
+    expect(document.documentElement.style.getPropertyValue("--nx-prompt-card-opacity")).toBe("0.5");
   });
 
   it("許可外の MIME と 15 MiB 超の画像を拒否する", async () => {

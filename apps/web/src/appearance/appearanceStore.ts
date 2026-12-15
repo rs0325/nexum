@@ -16,6 +16,10 @@ export interface AppearanceSettings {
   backgroundMode: BackgroundMode;
   slots: Record<BackgroundSlot, BackgroundSlotSettings>;
   canvasDotGrid: boolean;
+  /** 入力欄・送信済みプロンプトのカード背景の不透明度（`0.0`〜`1.0`）。 */
+  promptCardOpacity: number;
+  /** エージェント出力カード背景の不透明度（`0.0`〜`1.0`）。 */
+  assistantCardOpacity: number;
 }
 
 export const BACKGROUND_SLOTS: readonly BackgroundSlot[] = ["unified", "dock", "canvas", "inbox"];
@@ -45,8 +49,8 @@ function defaultSlots(): Record<BackgroundSlot, BackgroundSlotSettings> {
   };
 }
 
-function clampOpacity(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : DEFAULT_BACKGROUND_OPACITY;
+function clampOpacity(value: unknown, fallback = DEFAULT_BACKGROUND_OPACITY): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : fallback;
 }
 
 function getSafeStorage(): Storage | null {
@@ -59,7 +63,13 @@ function getSafeStorage(): Storage | null {
 }
 
 function loadFromStorage(): AppearanceSettings {
-  const settings: AppearanceSettings = { backgroundMode: "none", slots: defaultSlots(), canvasDotGrid: true };
+  const settings: AppearanceSettings = {
+    backgroundMode: "none",
+    slots: defaultSlots(),
+    canvasDotGrid: true,
+    promptCardOpacity: 1,
+    assistantCardOpacity: 1,
+  };
   try {
     const raw = getSafeStorage()?.getItem(STORAGE_KEY);
     const parsed = raw ? (JSON.parse(raw) as Partial<AppearanceSettings> | null) : null;
@@ -68,6 +78,8 @@ function loadFromStorage(): AppearanceSettings {
       settings.backgroundMode = parsed.backgroundMode as BackgroundMode;
     }
     if (typeof parsed.canvasDotGrid === "boolean") settings.canvasDotGrid = parsed.canvasDotGrid;
+    settings.promptCardOpacity = clampOpacity(parsed.promptCardOpacity, 1);
+    settings.assistantCardOpacity = clampOpacity(parsed.assistantCardOpacity, 1);
     for (const slot of BACKGROUND_SLOTS) {
       const stored = parsed.slots?.[slot];
       if (!stored || typeof stored !== "object") continue;
@@ -95,6 +107,16 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
+/** カード不透明度を CSS 変数 `--nx-prompt-card-opacity` / `--nx-assistant-card-opacity` としてルート要素へ反映する。 */
+export function applyCardOpacityVars(settings: AppearanceSettings = cachedSettings): void {
+  if (typeof document === "undefined") return;
+  const { style } = document.documentElement;
+  style.setProperty("--nx-prompt-card-opacity", String(settings.promptCardOpacity));
+  style.setProperty("--nx-assistant-card-opacity", String(settings.assistantCardOpacity));
+}
+
+applyCardOpacityVars();
+
 function persist(next: AppearanceSettings): void {
   cachedSettings = next;
   try {
@@ -102,6 +124,7 @@ function persist(next: AppearanceSettings): void {
   } catch {
     // 容量超過やプライベートモードではメモリ上の設定だけを保つ。
   }
+  applyCardOpacityVars(next);
   notify();
 }
 
@@ -183,6 +206,23 @@ export function setCanvasDotGrid(canvasDotGrid: boolean): void {
   persist({ ...cachedSettings, canvasDotGrid });
 }
 
+export function setPromptCardOpacity(opacity: number): void {
+  const promptCardOpacity = clampOpacity(opacity, 1);
+  if (cachedSettings.promptCardOpacity === promptCardOpacity) return;
+  persist({ ...cachedSettings, promptCardOpacity });
+}
+
+export function setAssistantCardOpacity(opacity: number): void {
+  const assistantCardOpacity = clampOpacity(opacity, 1);
+  if (cachedSettings.assistantCardOpacity === assistantCardOpacity) return;
+  persist({ ...cachedSettings, assistantCardOpacity });
+}
+
+export function resetCardOpacities(): void {
+  if (cachedSettings.promptCardOpacity === 1 && cachedSettings.assistantCardOpacity === 1) return;
+  persist({ ...cachedSettings, promptCardOpacity: 1, assistantCardOpacity: 1 });
+}
+
 /** 画像を検証してスロットへ保存する。IndexedDB へ書けないときはこのページの間だけメモリに保持する。 */
 export async function saveBackgroundImage(slot: BackgroundSlot, file: File): Promise<void> {
   if (!(BACKGROUND_IMAGE_MIME_TYPES as readonly string[]).includes(file.type)) {
@@ -252,5 +292,6 @@ export function resetAppearanceSettingsForTests(): void {
   dbPromise = null;
   revisions = { unified: 0, dock: 0, canvas: 0, inbox: 0 };
   cachedSettings = loadFromStorage();
+  applyCardOpacityVars();
   notify();
 }

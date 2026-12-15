@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createRef, useState, type Ref } from "react";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +15,7 @@ import {
 import { ComposerMarkdownEditor, type ComposerMarkdownEditorHandle } from "./ComposerMarkdownEditor";
 import type { ComposerInputMode } from "./promptSettingsStore";
 import { ModelPickerPopover, type ModelPickerOption } from "./ModelPickerPopover";
+import { PermissionModePicker } from "./PermissionModePicker";
 import {
   applyAutocompleteSelection,
   detectAutocompleteTrigger,
@@ -1258,5 +1260,74 @@ describe("useDesktopComposerFileDrop", () => {
       "ブラウザではフォルダの直接ドロップに対応していません。「フォルダを添付」ボタンを使用してください。",
     );
     expect(onAddFiles).toHaveBeenCalledWith([file]);
+  });
+});
+
+describe("ComposerMarkdownEditor の行間", () => {
+  it("高さ追従用の複製はゼロ幅スペースで終端し、空行も 1 行高を保つ", () => {
+    render(<EditorHost initial={"abc\n\n- item"} />);
+    const fields = [...document.querySelectorAll<HTMLElement>(".nx-live-field")].map((el) => el.dataset.value);
+    expect(fields).toEqual(["abc​", "​", "item​"]);
+    expect(fields.every((v) => !v!.endsWith(" "))).toBe(true);
+    expect(document.querySelector<HTMLElement>(".nx-md-live-blocks")!.style.minHeight).toBe("");
+  });
+
+  it("入力欄全体の textarea 寸法がライブ編集の行ごとの textarea へ当たらない", () => {
+    const dockCss = readFileSync("src/views/workspace-dock.css", "utf8");
+    expect(dockCss).not.toMatch(/\.composer textarea\s*\{/);
+    expect(dockCss).toMatch(/\.composer textarea:not\(\.nx-live-input\)\s*\{[^}]*min-height: 56px/);
+    const liveRule = dockCss.match(/\.composer \.nx-md-live-blocks \.nx-live-input\s*\{([^}]*)\}/)?.[1] ?? "";
+    for (const decl of ["min-height: 0", "padding: 0", "border: 0", "resize: none", "line-height: inherit"]) {
+      expect(liveRule).toContain(decl);
+    }
+  });
+
+  it("複製と textarea の折り返し規則を一致させ、ブロック種別ごとの間隔を持つ", () => {
+    const css = readFileSync("src/composer/composer.css", "utf8");
+    const shared = css.match(/\.nx-live-field::after,\s*\.nx-live-input\s*\{([^}]*)\}/)?.[1] ?? "";
+    for (const decl of ["box-sizing: border-box", "padding: 0", "line-height: inherit", "white-space: pre-wrap", "overflow-wrap: anywhere"]) {
+      expect(shared).toContain(decl);
+    }
+    const blocks = css.match(/\.nx-md-live-blocks\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(blocks).toContain("gap: 2px");
+    expect(blocks).toContain("min-height: 56px");
+    expect(blocks).toContain("max-height: 40vh");
+    expect(blocks).toContain("overflow-y: auto");
+    expect(css).toMatch(/data-kind="heading"\]:not\(:first-child\)\s*\{\s*margin-top: 4px;/);
+    expect(css).toMatch(/data-kind="code_fence"\]\s*\{\s*margin: 3px 0;\s*padding: 6px 8px;/);
+  });
+});
+
+describe("PermissionModePicker", () => {
+  it("Escape・Enter 選択後にトリガーへフォーカスを戻し、外部フォーカス移動で閉じる", () => {
+    const onChange = vi.fn();
+    render(
+      <div>
+        <PermissionModePicker value="approval_required" onChange={onChange} />
+        <button type="button">outside</button>
+      </div>,
+    );
+    const trigger = screen.getByRole("button", { name: /アクセス権/ });
+    fireEvent.click(trigger);
+    const listbox = screen.getByRole("listbox");
+    expect(listbox).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    const options = screen.getAllByRole("option");
+    fireEvent.keyDown(options[0], { key: "ArrowDown" });
+    expect(document.activeElement).toBe(options[1]);
+    fireEvent.keyDown(options[1], { key: "Enter" });
+    expect(onChange).toHaveBeenCalledWith("auto_edit");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    const outside = screen.getByRole("button", { name: "outside" });
+    fireEvent.blur(trigger.parentElement!, { relatedTarget: outside });
+    expect(screen.queryByRole("listbox")).toBeNull();
   });
 });

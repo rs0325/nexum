@@ -1,4 +1,4 @@
-import type { PromptAttachmentInput, SessionSendTurnParams } from "@nexum/rpc-types";
+import type { PermissionMode, PromptAttachmentInput, SessionSendTurnParams } from "@nexum/rpc-types";
 import {
   lazy,
   memo,
@@ -28,10 +28,12 @@ import {
   type ComposerMarkdownEditorHandle,
 } from "../composer/ComposerMarkdownEditor";
 import { ModelPickerPopover, type ModelPickerOption, type ReasoningLevel } from "../composer/ModelPickerPopover";
+import { PermissionModePicker } from "../composer/PermissionModePicker";
 import { PromptAutocompletePopover, type PromptAutocompleteHandle } from "../composer/PromptAutocompletePopover";
 import { PromptQueueBar } from "../composer/PromptQueueBar";
 import { setComposerInputMode, usePromptSettings } from "../composer/promptSettingsStore";
 import { useVoiceInput } from "../composer/useVoiceInput";
+import { Collapsible } from "../components/Collapsible";
 import { Icon, ModelIcon } from "../components/icons";
 import { sessionTone } from "../components/sessionTone";
 import { formatDuration, useNow } from "../components/Sidebar";
@@ -125,29 +127,71 @@ function waitUntilIdle(store: CoreStore, sessionId: string, timeoutMs: number): 
   });
 }
 
+function CollapseChevron({ open }: { open: boolean }) {
+  return (
+    <span className="nx-collapsible-chevron" data-open={open} aria-hidden="true">
+      <Icon name="chevronRight" />
+    </span>
+  );
+}
+
 function ToolCallCard({ call }: { call: ToolCallView }) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(true);
+  const bodyId = useId();
   const label = { running: "agent.toolRunning", ok: "agent.toolOk", error: "agent.toolError" }[call.status];
   return (
-    <details className="tool-card" data-status={call.status} open>
-      <summary>
+    <div className="tool-card" data-status={call.status}>
+      <button
+        type="button"
+        className="card-toggle"
+        aria-expanded={open}
+        aria-controls={bodyId}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <CollapseChevron open={open} />
         <span className="tool-name mono">{call.toolName}</span>
         {call.summary && <span className="tool-summary">{call.summary}</span>}
         <span className="tool-badge" data-status={call.status}>
           {t(label)}
         </span>
-      </summary>
-      <div className="tool-body">
-        <span className="tool-label">{t("agent.toolArguments")}</span>
-        <pre className="code">{call.argumentsJson}</pre>
-        {call.output && (
-          <>
-            <span className="tool-label">{t("agent.toolOutput")}</span>
-            <pre className="code">{call.output}</pre>
-          </>
-        )}
-      </div>
-    </details>
+      </button>
+      <Collapsible open={open} id={bodyId}>
+        <div className="tool-body">
+          <span className="tool-label">{t("agent.toolArguments")}</span>
+          <pre className="code">{call.argumentsJson}</pre>
+          {call.output && (
+            <>
+              <span className="tool-label">{t("agent.toolOutput")}</span>
+              <pre className="code">{call.output}</pre>
+            </>
+          )}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+function ThoughtCard({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(true);
+  const bodyId = useId();
+  return (
+    <div className="thought">
+      <button
+        type="button"
+        className="card-toggle"
+        aria-expanded={open}
+        aria-controls={bodyId}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <CollapseChevron open={open} />
+        <span className="thought-label">{t("agent.thinking")}</span>
+      </button>
+      <Collapsible open={open} id={bodyId}>
+        <div className="thought-body">{text}</div>
+      </Collapsible>
+    </div>
   );
 }
 
@@ -245,6 +289,7 @@ export function WorkProgressGroup({
 }) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
+  const bodyId = useId();
   const startedAtMs = parts[0].startedAtMs ?? fallbackStartedAtMs;
   const finishTimes = parts.flatMap((part) => (part.updatedAtMs === undefined ? [] : [part.updatedAtMs]));
   const finishedAtMs = finishTimes.length > 0 ? Math.max(...finishTimes) : fallbackFinishedAtMs;
@@ -276,7 +321,14 @@ export function WorkProgressGroup({
 
   return (
     <div className="work-group" data-live={live}>
-      <button type="button" className="work-group-toggle" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+      <button
+        type="button"
+        className="work-group-toggle"
+        aria-expanded={open}
+        aria-controls={bodyId}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <CollapseChevron open={open} />
         {live && <span className="work-pulse" aria-hidden="true" />}
         <span className="work-group-label">{label}</span>
         {errors > 0 && (
@@ -284,26 +336,16 @@ export function WorkProgressGroup({
             {t("agent.workSummaryErrors", { count: errors })}
           </span>
         )}
-        <span className="work-group-chevron" aria-hidden="true">
-          {open ? "▾" : "▸"}
-        </span>
       </button>
-      {open && (
+      <Collapsible open={open} id={bodyId}>
         <div className="work-group-body">
           {parts.map((part, index) => {
-            if (part.kind === "thought") {
-              return (
-                <div key={`thought:${index}`} className="thought">
-                  <div className="thought-label">{t("agent.thinking")}</div>
-                  <div className="thought-body">{part.text}</div>
-                </div>
-              );
-            }
+            if (part.kind === "thought") return <ThoughtCard key={`thought:${index}`} text={part.text} />;
             const call = toolCalls[part.callId];
             return call ? <ToolCallCard key={`tool:${part.callId}`} call={call} /> : null;
           })}
         </div>
-      )}
+      </Collapsible>
     </div>
   );
 }
@@ -936,6 +978,18 @@ export function AgentSessionPanel({
       }),
     );
 
+  const selectPermissionMode = (mode: PermissionMode) =>
+    void settingAction.run(() =>
+      store.updateSession({
+        session_id: sessionId,
+        update_project: false,
+        update_model: false,
+        update_reasoning_effort: false,
+        update_permission_mode: true,
+        permission_mode: mode,
+      }),
+    );
+
   const actionFailure = action.failure ?? settingAction.failure;
   const error =
     attachError ??
@@ -952,7 +1006,10 @@ export function AgentSessionPanel({
           <h2>{session.title}</h2>
           <span className="agent-sub mono">
             {driverName}
-            {modelEffort && ` · ${modelEffort}`} · {session.worktree_path ?? session.target.working_dir}
+            {modelEffort && ` · ${modelEffort}`} ·{" "}
+            {workspaces[session.workspace_id]?.is_scratch
+              ? t("sidebar.noWorkspace")
+              : (session.worktree_path ?? session.target.working_dir)}
             {timeline?.externalSessionId && ` · ${t("agent.externalSession", { id: timeline.externalSessionId })}`}
           </span>
         </div>
@@ -1119,6 +1176,11 @@ export function AgentSessionPanel({
             selectedReasoning={(session.reasoning_effort as ReasoningLevel | undefined) ?? "default"}
             onSelectModel={selectModel}
             onSelectReasoning={selectReasoning}
+            disabled={composerDisabled || settingAction.pending}
+          />
+          <PermissionModePicker
+            value={session.permission_mode ?? "approval_required"}
+            onChange={selectPermissionMode}
             disabled={composerDisabled || settingAction.pending}
           />
           {contextIndicator}

@@ -92,10 +92,40 @@
 }
 
 .diff-file-header {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
   padding: var(--nx-space-1) var(--nx-space-3);
   border-bottom: 1px solid var(--nx-border);
   background: var(--nx-surface);
   font-size: 12px;
+}
+
+.diff-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-count {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--nx-radius-full);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+}
+
+.diff-count[data-kind="add"] {
+  background: var(--nx-diff-add-bg, rgba(34, 197, 94, 0.16));
+  color: var(--nx-diff-add-sign, #4ade80);
+}
+
+.diff-count[data-kind="del"] {
+  background: var(--nx-diff-del-bg, rgba(239, 68, 68, 0.16));
+  color: var(--nx-diff-del-sign, #f87171);
 }
 
 .diff-table {
@@ -123,17 +153,49 @@
 
 .diff-sign {
   display: inline-block;
-  width: 1ch;
+  width: 1.6ch;
   margin-right: var(--nx-space-1);
+  border-radius: 2px;
   color: var(--nx-text-muted);
+  text-align: center;
+  user-select: none;
 }
 
+/* 追加・削除は背景・左端バー・行番号の色・太字記号の 4 点で判別できるようにする。 */
 .diff-row[data-kind="add"] {
-  background: color-mix(in srgb, var(--nx-status-done) 14%, transparent);
+  background: var(--nx-diff-add-bg, rgba(34, 197, 94, 0.16));
+}
+
+.diff-row[data-kind="add"] > td:first-child {
+  box-shadow: inset 3px 0 0 var(--nx-diff-add-border, rgba(34, 197, 94, 0.45));
+}
+
+.diff-row[data-kind="add"] > .diff-line-no {
+  background: var(--nx-diff-add-gutter-bg, rgba(34, 197, 94, 0.24));
+}
+
+.diff-row[data-kind="add"] .diff-sign {
+  background: var(--nx-diff-add-gutter-bg, rgba(34, 197, 94, 0.24));
+  color: var(--nx-diff-add-sign, #4ade80);
+  font-weight: 700;
 }
 
 .diff-row[data-kind="del"] {
-  background: color-mix(in srgb, var(--nx-status-error) 14%, transparent);
+  background: var(--nx-diff-del-bg, rgba(239, 68, 68, 0.16));
+}
+
+.diff-row[data-kind="del"] > td:first-child {
+  box-shadow: inset 3px 0 0 var(--nx-diff-del-border, rgba(239, 68, 68, 0.45));
+}
+
+.diff-row[data-kind="del"] > .diff-line-no {
+  background: var(--nx-diff-del-gutter-bg, rgba(239, 68, 68, 0.24));
+}
+
+.diff-row[data-kind="del"] .diff-sign {
+  background: var(--nx-diff-del-gutter-bg, rgba(239, 68, 68, 0.24));
+  color: var(--nx-diff-del-sign, #f87171);
+  font-weight: 700;
 }
 
 .diff-row[data-kind="hunk"],
