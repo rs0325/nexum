@@ -35,6 +35,9 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// 明示終了 RPC 送信時のタイムアウト。
 const SHUTDOWN_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// 一般デーモン RPC 呼び出し時のタイムアウト。
+const DAEMON_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// ループバック HTTP レスポンスの最大許容サイズ（256 KiB）。
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
@@ -524,6 +527,77 @@ pub async fn shutdown_daemon(
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid rpc response: {err}"),
+        )
+    })
+}
+
+/// `POST /api/rpc` で認証付き JSON-RPC リクエストを送信し、`result` を指定型へデシリアライズする。
+pub async fn call_daemon_rpc<P, R>(
+    bootstrap: &NexumBootstrapConfig,
+    method: &str,
+    params: Option<&P>,
+) -> io::Result<R>
+where
+    P: serde::Serialize,
+    R: serde::de::DeserializeOwned,
+{
+    let params_val = match params {
+        Some(p) => Some(
+            serde_json::to_value(p)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?,
+        ),
+        None => None,
+    };
+    let req = JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: Value::from(1),
+        method: method.to_owned(),
+        params: params_val,
+    };
+    let payload = serde_json::to_vec(&req)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+
+    let (status, body) = loopback_http_request(
+        &bootstrap.daemon_http_url,
+        "POST",
+        "/api/rpc",
+        Some(&bootstrap.auth_token),
+        Some(&payload),
+        DAEMON_RPC_TIMEOUT,
+    )
+    .await?;
+
+    if status != 200 {
+        return Err(io::Error::other(format!(
+            "daemon RPC '{method}' returned HTTP {status}"
+        )));
+    }
+
+    let resp: JsonRpcResponse = serde_json::from_slice(&body).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid rpc response for '{method}': {err}"),
+        )
+    })?;
+
+    if let Some(err) = resp.error {
+        return Err(io::Error::other(format!(
+            "daemon RPC '{method}' failed: {}",
+            err.message
+        )));
+    }
+
+    let result = resp.result.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("daemon RPC '{method}' returned empty result"),
+        )
+    })?;
+
+    serde_json::from_value(result).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to decode rpc result for '{method}': {err}"),
         )
     })
 }

@@ -4,11 +4,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nexum_contracts::NexumBootstrapConfig;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, DragDropEvent, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 
 use crate::brand::BrandConfig;
 use crate::close_behavior::{CloseAction, CloseRequestDecision, decide_close_request};
 use crate::daemon;
+use crate::drag_drop::{
+    DesktopFileDropPayload, DesktopFileDropPhase, RecentDroppedPaths, inspect_drag_enter_entries,
+    physical_to_logical,
+};
 use crate::state::{AppRuntimeState, MainWindowPhase, ShowAction, is_isolated_data_dir};
 use crate::updater::UpdaterStateSnapshot;
 
@@ -110,6 +116,7 @@ var warmListeners = [];\n\
 var updaterListeners = [];\n\
 var closeListeners = [];\n\
 var maximizeListeners = [];\n\
+var fileDropListeners = [];\n\
 window.__NEXUM_GET_BOOTSTRAP__ = function(opts) {{ \
 if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
 return window.__TAURI_INTERNALS__.invoke(\"get_bootstrap_config\", {{ refresh: !!(opts && opts.refresh) }}).then(function(cfg) {{ window.__NEXUM_BOOTSTRAP__ = cfg; return cfg; }}); \
@@ -244,6 +251,71 @@ maximizeListeners.push(cb); \
 return function() {{ var idx = maximizeListeners.indexOf(cb); if (idx >= 0) {{ maximizeListeners.splice(idx, 1); }} }}; \
 }} \
 }};\n\
+window.__NEXUM_TRIGGER_FILE_DROP__ = function(payload) {{ \
+var list = fileDropListeners.slice(); \
+for (var i = 0; i < list.length; i++) {{ try {{ list[i](payload); }} catch (_) {{}} }} \
+}};\n\
+window.__NEXUM_FILE_DROP__ = {{ \
+onDropEvent: function(cb) {{ \
+if (typeof cb !== \"function\") {{ return function(){{}}; }} \
+fileDropListeners.push(cb); \
+return function() {{ var idx = fileDropListeners.indexOf(cb); if (idx >= 0) {{ fileDropListeners.splice(idx, 1); }} }}; \
+}} \
+}};\n\
+window.__NEXUM_DESKTOP_SHELL__ = {{ \
+platform: \"{platform}\", \
+detectEditors: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_detect_editors\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+openFileWith: function(opts) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_open_file_with\", {{ \
+workspaceId: opts && opts.workspaceId, \
+sessionId: opts && opts.sessionId, \
+path: opts && opts.path, \
+editor: opts && opts.editor, \
+line: opts && opts.line, \
+column: opts && opts.column \
+}}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+revealInExplorer: function(opts) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_reveal_in_explorer\", {{ \
+workspaceId: opts && opts.workspaceId, \
+sessionId: opts && opts.sessionId, \
+path: opts && opts.path \
+}}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+openExternalUrl: function(url) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_open_external_url\", {{ url: url }}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+openLocalHtmlInBrowser: function(opts) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_open_local_html_in_browser\", {{ \
+workspaceId: opts && opts.workspaceId, \
+sessionId: opts && opts.sessionId, \
+path: opts && opts.path \
+}}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+readDroppedFile: function(path) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_read_dropped_file\", {{ path: path }}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}} \
+}};\n\
 }})();"
     )
 }
@@ -314,6 +386,33 @@ pub fn emit_maximize_changed(app: &AppHandle, maximized: bool) {
         return;
     }
     let _ = window.eval(build_maximize_changed_push_script(maximized));
+}
+
+/// ファイル D&D ペイロードを WebView へ安全にプッシュする JS 文を生成する。
+pub fn build_file_drop_push_script(payload: &DesktopFileDropPayload) -> Option<String> {
+    let raw_json = serde_json::to_string(payload).ok()?;
+    let safe_json = escape_json_for_js(&raw_json);
+    Some(format!(
+        "window.__NEXUM_TRIGGER_FILE_DROP__ && window.__NEXUM_TRIGGER_FILE_DROP__({safe_json});"
+    ))
+}
+
+/// メインウィンドウが存在し許可オリジンにいる場合のみ、ファイル D&D イベントを WebView へ通知する。
+pub fn emit_file_drop(app: &AppHandle, payload: &DesktopFileDropPayload) -> bool {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return false;
+    };
+    if !window
+        .url()
+        .ok()
+        .is_some_and(|u| is_allowed_webview_url(&u))
+    {
+        return false;
+    }
+    if let Some(script) = build_file_drop_push_script(payload) {
+        return window.eval(script).is_ok();
+    }
+    false
 }
 
 /// 選択された閉鎖アクション（トレイ常駐 / アプリのみ終了 / デーモン含め完全終了）を実行する。
@@ -482,6 +581,57 @@ pub fn show_or_create_main_window(
                     emit_maximize_changed(&app_for_event, maximized);
                 }
             }
+        }
+        WindowEvent::DragDrop(drag_event) => {
+            let Some(win) = app_for_event.get_webview_window(MAIN_WINDOW_LABEL) else {
+                return;
+            };
+            if !win.url().ok().is_some_and(|u| is_allowed_webview_url(&u)) {
+                return;
+            }
+            let scale_factor = win.scale_factor().unwrap_or(1.0);
+            let runtime_state = app_for_event.state::<AppRuntimeState>();
+            let payload = match drag_event {
+                DragDropEvent::Enter { paths, position } => {
+                    let (x, y) = physical_to_logical(position.x, position.y, scale_factor);
+                    let items = inspect_drag_enter_entries(paths, runtime_state.data_dir());
+                    DesktopFileDropPayload {
+                        phase: DesktopFileDropPhase::Enter,
+                        x: Some(x),
+                        y: Some(y),
+                        items: Some(items),
+                    }
+                }
+                DragDropEvent::Over { position } => {
+                    let (x, y) = physical_to_logical(position.x, position.y, scale_factor);
+                    DesktopFileDropPayload {
+                        phase: DesktopFileDropPhase::Over,
+                        x: Some(x),
+                        y: Some(y),
+                        items: None,
+                    }
+                }
+                DragDropEvent::Drop { paths, position } => {
+                    let (x, y) = physical_to_logical(position.x, position.y, scale_factor);
+                    let dropped_registry = app_for_event.state::<RecentDroppedPaths>();
+                    let items =
+                        dropped_registry.record_dropped_paths(paths, runtime_state.data_dir());
+                    DesktopFileDropPayload {
+                        phase: DesktopFileDropPhase::Drop,
+                        x: Some(x),
+                        y: Some(y),
+                        items: Some(items),
+                    }
+                }
+                DragDropEvent::Leave => DesktopFileDropPayload {
+                    phase: DesktopFileDropPhase::Leave,
+                    x: None,
+                    y: None,
+                    items: None,
+                },
+                _ => return,
+            };
+            let _ = emit_file_drop(&app_for_event, &payload);
         }
         WindowEvent::Destroyed => {
             let st = app_for_event.state::<AppRuntimeState>();

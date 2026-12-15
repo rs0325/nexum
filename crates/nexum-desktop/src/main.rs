@@ -11,6 +11,7 @@ use nexum_desktop::brand::BrandConfig;
 use nexum_desktop::close_behavior::{CloseAction, CloseBehavior, DesktopCloseBehaviorSnapshot};
 use nexum_desktop::daemon;
 use nexum_desktop::dialog::DialogState;
+use nexum_desktop::drag_drop::RecentDroppedPaths;
 use nexum_desktop::state::{
     AppRuntimeState, DATA_DIR_ENV_VAR, DEFAULT_IDLE_RELEASE_SECS, ExitDisposition, MainWindowPhase,
     parse_cli_args, resolve_data_dir,
@@ -399,6 +400,7 @@ fn main() -> ExitCode {
 
     let mut builder = tauri::Builder::default()
         .manage(DialogState::default())
+        .manage(RecentDroppedPaths::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
@@ -418,7 +420,13 @@ fn main() -> ExitCode {
             desktop_window_start_dragging,
             desktop_window_request_close,
             nexum_desktop::dialog::desktop_pick_directory,
-            nexum_desktop::dialog::desktop_pick_file
+            nexum_desktop::dialog::desktop_pick_file,
+            nexum_desktop::external_open::desktop_detect_editors,
+            nexum_desktop::external_open::desktop_open_file_with,
+            nexum_desktop::external_open::desktop_reveal_in_explorer,
+            nexum_desktop::external_open::desktop_open_external_url,
+            nexum_desktop::external_open::desktop_open_local_html_in_browser,
+            nexum_desktop::drag_drop::desktop_read_dropped_file
         ]);
 
     // 隔離データ起動時は稼働中の通常インスタンスへ干渉しないよう単一インスタンス抑止をバイパスする。
