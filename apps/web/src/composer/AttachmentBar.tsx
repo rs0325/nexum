@@ -8,7 +8,7 @@ import {
   type DragEvent,
 } from "react";
 import { useTranslation } from "react-i18next";
-import type { PromptAttachmentKind } from "@nexum/rpc-types";
+import type { PromptAttachmentInput, PromptAttachmentKind } from "@nexum/rpc-types";
 import { Icon } from "../components/icons";
 import {
   isDesktopDialogAvailable,
@@ -89,6 +89,28 @@ export function extractDroppedFiles(dataTransfer: DataTransfer | null | undefine
   return Array.from(dataTransfer.files);
 }
 
+/** HTML5 ドロップ項目を通常ファイルとフォルダに分ける。フォルダ判定できない環境では `files` をそのまま使う。 */
+function partitionDroppedItems(dataTransfer: DataTransfer | null | undefined): {
+  files: File[];
+  hasDirectory: boolean;
+} {
+  const items = dataTransfer?.items;
+  if (!items || items.length === 0) return { files: extractDroppedFiles(dataTransfer), hasDirectory: false };
+  const files: File[] = [];
+  let hasDirectory = false;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item.kind !== "file") continue;
+    if (item.webkitGetAsEntry?.()?.isDirectory) {
+      hasDirectory = true;
+      continue;
+    }
+    const file = item.getAsFile();
+    if (file) files.push(file);
+  }
+  return hasDirectory ? { files, hasDirectory } : { files: extractDroppedFiles(dataTransfer), hasDirectory };
+}
+
 function hasDraggedFiles(dataTransfer: DataTransfer | null | undefined): boolean {
   if (!dataTransfer?.types) return false;
   return Array.from(dataTransfer.types).includes("Files");
@@ -119,12 +141,16 @@ export function useComposerDropAndPaste({
   disabled = false,
   maxFileBytes,
   onFileSizeExceeded,
+  onDropError,
 }: {
   onAddFiles: (files: File[]) => void;
   disabled?: boolean;
   maxFileBytes?: number;
   onFileSizeExceeded?: (rejectedFiles: File[], maxFileBytes: number) => void;
+  /** フォルダの直接ドロップなど、添付できないドロップの案内文言を受け取る。 */
+  onDropError?: (message: string) => void;
 }) {
+  const { t } = useTranslation();
   const [dragActive, setDragActive] = useState(false);
   const dragDepthRef = useRef(0);
 
@@ -184,15 +210,18 @@ export function useComposerDropAndPaste({
       if (disabled) return;
       dragDepthRef.current = 0;
       setDragActive(false);
-      const files = extractDroppedFiles(event.dataTransfer);
-      if (files.length > 0 || hasDraggedFiles(event.dataTransfer)) {
+      const { files, hasDirectory } = partitionDroppedItems(event.dataTransfer);
+      if (files.length > 0 || hasDirectory || hasDraggedFiles(event.dataTransfer)) {
         event.preventDefault();
+      }
+      if (hasDirectory) {
+        onDropError?.(t("composer.dropFolderBrowserUnsupported"));
       }
       if (files.length > 0) {
         emitFiles(files);
       }
     },
-    [disabled, emitFiles],
+    [disabled, emitFiles, onDropError, t],
   );
 
   const onPaste = useCallback(
@@ -217,6 +246,148 @@ export function useComposerDropAndPaste({
     },
     onPaste,
   };
+}
+
+export type HostPathAttachmentInput = Extract<PromptAttachmentInput, { source: "host_path" }>;
+
+function normalizeHostPath(path: string): string {
+  const slashed = path.replace(/\\/g, "/").replace(/\/+/g, "/");
+  const trimmed = slashed.length > 1 ? slashed.replace(/\/+$/, "") : slashed;
+  return /^[a-zA-Z]:(\/|$)/.test(trimmed) ? trimmed[0].toLowerCase() + trimmed.slice(1) : trimmed;
+}
+
+/**
+ * `targetPath` がいずれかの許可ルートと同一またはその配下かを判定する。
+ * 区切り文字を `/` へ揃え、Windows ドライブレターの大小文字を区別せず、区切り境界で比較する（`/repo` は `/repo-evil` を含まない）。
+ */
+export function isPathWithinAllowedRoots(targetPath: string, allowedRoots: readonly string[]): boolean {
+  const target = normalizeHostPath(targetPath);
+  return allowedRoots.some((root) => {
+    const base = normalizeHostPath(root);
+    if (base === "") return false;
+    return target === base || target.startsWith(base.endsWith("/") ? base : `${base}/`);
+  });
+}
+
+const IMAGE_EXTENSION = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+const TEXT_EXTENSION =
+  /\.(txt|md|markdown|json|jsonc|ya?ml|toml|csv|tsv|log|xml|html?|css|scss|[cm]?[jt]sx?|rs|py|go|java|kt|swift|rb|php|cs|c|h|cc|cpp|hpp|sh|ps1|sql|ini|cfg|conf)$/i;
+
+function hostPathKind(entry: DesktopDroppedEntry): PromptAttachmentKind {
+  if (entry.isDirectory) return "directory";
+  if (IMAGE_EXTENSION.test(entry.name)) return "image";
+  return TEXT_EXTENSION.test(entry.name) ? "text_file" : "binary_file";
+}
+
+function decodeDroppedFile(content: DesktopDroppedFileContent): File {
+  const binary = atob(content.dataBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new File([bytes], content.fileName, content.mimeType ? { type: content.mimeType } : undefined);
+}
+
+/** 座標位置のコンポーザ所属セッション。該当なしでコンポーザが 1 つだけならそのセッションとする。 */
+function resolveDropSessionId(x?: number, y?: number): string | null {
+  if (typeof x === "number" && typeof y === "number") {
+    const hit = document.elementFromPoint?.(x, y)?.closest("[data-composer-session-id]");
+    if (hit) return hit.getAttribute("data-composer-session-id");
+  }
+  const all = document.querySelectorAll("[data-composer-session-id]");
+  return all.length === 1 ? all[0].getAttribute("data-composer-session-id") : null;
+}
+
+export interface DesktopComposerFileDropOptions {
+  /** 対象コンポーザのセッション ID（コンポーザ要素の `data-composer-session-id` と一致させる）。 */
+  sessionId: string;
+  /** ゼロコピー参照を許可するルート（登録済みワークスペースルート・管理 worktree）。 */
+  allowedRoots: readonly string[];
+  /** 許可ルート配下のファイル・フォルダを `host_path` 添付として受け取る。 */
+  onAddHostPaths: (inputs: HostPathAttachmentInput[]) => void;
+  /** 許可ルート外のファイルを読み取った内容を `File` として受け取る（既存のステージング経路へ渡す）。 */
+  onAddFiles: (files: File[]) => void;
+  /** 添付できない項目の案内・読み取り失敗の文言を受け取る。 */
+  onError: (message: string) => void;
+  disabled?: boolean;
+  maxFileBytes?: number;
+  onFileSizeExceeded?: (rejectedFiles: File[], maxFileBytes: number) => void;
+}
+
+/**
+ * デスクトップシェルのネイティブ D&D（`window.__NEXUM_FILE_DROP__`）を購読し、座標が自セッションの
+ * コンポーザ上にあるときだけハイライト・添付を行う。ブラウザ版ではブリッジが無いため何もしない。
+ */
+export function useDesktopComposerFileDrop(options: DesktopComposerFileDropOptions): { desktopDragActive: boolean } {
+  const { t } = useTranslation();
+  const [desktopDragActive, setDesktopDragActive] = useState(false);
+  const latest = useRef({ options, t });
+  latest.current = { options, t };
+  const generation = useRef(0);
+
+  useEffect(() => {
+    generation.current += 1;
+    setDesktopDragActive(false);
+  }, [options.sessionId, options.disabled]);
+
+  useEffect(() => {
+    const bridge = window.__NEXUM_FILE_DROP__;
+    if (!bridge) return;
+
+    const handleDrop = (items: DesktopDroppedEntry[]) => {
+      const { options: current, t: translate } = latest.current;
+      const hostPaths: HostPathAttachmentInput[] = [];
+      for (const entry of items) {
+        if (isPathWithinAllowedRoots(entry.path, current.allowedRoots)) {
+          hostPaths.push({ source: "host_path", path: entry.path, kind: hostPathKind(entry) });
+        } else if (entry.isDirectory) {
+          current.onError(`${translate("composer.dropFolderOutsideRoot")} (${entry.name})`);
+        } else {
+          const token = generation.current;
+          const fail = (message: string) =>
+            latest.current.options.onError(translate("agent.attachmentFailed", { name: entry.name, message }));
+          const shell = window.__NEXUM_DESKTOP_SHELL__;
+          if (!shell) {
+            fail("desktop shell unavailable");
+            continue;
+          }
+          shell.readDroppedFile(entry.path).then(
+            (content) => {
+              if (token !== generation.current) return;
+              const { maxFileBytes, onFileSizeExceeded, onAddFiles } = latest.current.options;
+              const { accepted, rejected } = partitionFilesBySize([decodeDroppedFile(content)], maxFileBytes);
+              if (rejected.length > 0 && typeof maxFileBytes === "number") onFileSizeExceeded?.(rejected, maxFileBytes);
+              if (accepted.length > 0) onAddFiles(accepted);
+            },
+            (err: unknown) => {
+              if (token !== generation.current) return;
+              fail(err instanceof Error ? err.message : String(err));
+            },
+          );
+        }
+      }
+      if (hostPaths.length > 0) current.onAddHostPaths(hostPaths);
+    };
+
+    const unsubscribe = bridge.onDropEvent((payload) => {
+      const { options: current } = latest.current;
+      if (payload.phase === "leave") {
+        setDesktopDragActive(false);
+        return;
+      }
+      const own = !current.disabled && resolveDropSessionId(payload.x, payload.y) === current.sessionId;
+      if (payload.phase === "drop") {
+        setDesktopDragActive(false);
+        if (own && payload.items) handleDrop(payload.items);
+        return;
+      }
+      setDesktopDragActive(own);
+    });
+    return () => {
+      generation.current += 1;
+      unsubscribe();
+    };
+  }, []);
+
+  return { desktopDragActive };
 }
 
 /** ファイル添付・フォルダ参照・添付チップ一覧を提供するコンポーザバー。 */

@@ -519,3 +519,113 @@
   padding: 8px;
   font-size: 12px;
 }
+
+/* Markdown live editor */
+.nx-md-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nx-md-mode-toggle {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 2px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-full, 999px);
+  background: color-mix(in srgb, var(--nx-bg) 60%, var(--nx-surface));
+}
+
+.nx-md-mode-btn {
+  padding: 2px 10px;
+  border: 0;
+  border-radius: var(--nx-radius-full, 999px);
+  background: transparent;
+  color: var(--nx-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.nx-md-mode-btn:hover:not(:disabled) {
+  color: var(--nx-text);
+}
+
+.nx-md-mode-btn.is-active {
+  background: color-mix(in srgb, var(--nx-accent) 18%, transparent);
+  color: var(--nx-accent);
+}
+
+.nx-md-live-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md, 6px);
+  background: var(--nx-surface);
+}
+
+.nx-md-editor[data-editing="true"] .nx-md-live-blocks {
+  border-color: var(--nx-accent);
+}
+
+.nx-md-live-group {
+  display: contents;
+}
+
+.nx-md-live-block {
+  padding: 2px 6px;
+  border-radius: var(--nx-radius-sm, 4px);
+  border-left: 2px solid transparent;
+  cursor: text;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.nx-md-live-block:hover,
+.nx-md-live-block:focus-visible {
+  outline: none;
+  border-left-color: color-mix(in srgb, var(--nx-accent) 55%, transparent);
+  background: color-mix(in srgb, var(--nx-accent) 6%, transparent);
+}
+
+.nx-md-live-rendered.rm-root > .rm-toolbar {
+  display: none;
+}
+
+.nx-md-live-input,
+.nx-md-raw-input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  resize: vertical;
+  color: var(--nx-text);
+  font: inherit;
+  font-family: var(--nx-font-mono);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.nx-md-live-input {
+  padding: 3px 6px;
+  border: 0;
+  border-left: 2px solid var(--nx-accent);
+  border-radius: var(--nx-radius-sm, 4px);
+  background: color-mix(in srgb, var(--nx-accent) 8%, transparent);
+  outline: none;
+  resize: none;
+}
+
+.nx-md-raw-input {
+  padding: 6px 8px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md, 6px);
+  background: var(--nx-surface);
+}
+
+.nx-md-raw-input:focus {
+  outline: none;
+  border-color: var(--nx-accent);
+}
