@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import brand from "virtual:nexum-brand";
 
 export type RightPaneSection =
+  | "openViews"
   | "worktrees"
   | "terminals"
   | "subagents"

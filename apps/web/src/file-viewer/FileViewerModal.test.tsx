@@ -15,6 +15,13 @@ import {
 } from "./fileLinkParser";
 import FileViewerModal from "./FileViewerModal";
 
+const tokenize = vi.hoisted(() =>
+  vi.fn(async (code: string, _lang?: string | null) =>
+    code.split("\n").map((line) => (line ? [{ text: line, tokenType: null as string | null }] : [])),
+  ),
+);
+vi.mock("../syntax/highlightBridge", () => ({ tokenizeCodeLinesAsync: tokenize }));
+
 const ROOT = "/repo";
 
 function file(path: string, overrides: Partial<FsReadFileResult> = {}): FsReadFileResult {
@@ -510,5 +517,128 @@ describe("FileViewerModal", () => {
     );
     await screen.findByText("line4");
     expect(rpc.mock.calls.filter(([method]) => method === "fs.read_file")).toHaveLength(1);
+  });
+});
+
+describe("FileViewerModal（シンタックスハイライト・最小化・ビュー一覧）", () => {
+  afterEach(() => {
+    tokenize.mockReset();
+  });
+
+  it("行番号ガターと行範囲ハイライトを保ったまま .nx-tok-* の span でトークン着色する", async () => {
+    tokenize.mockImplementation(async (code: string) =>
+      code.split("\n").map((line) => [
+        { text: line.slice(0, 4), tokenType: "keyword" },
+        { text: line.slice(4), tokenType: null },
+      ]),
+    );
+    renderViewer("/repo/docs/review/answers.txt", { initialTarget: { path: "/repo/docs/review/answers.txt", startLine: 2, endLine: 3 } });
+    await waitFor(() => expect(document.querySelectorAll(".fv-text .nx-tok.nx-tok-keyword")).toHaveLength(4));
+    expect(tokenize).toHaveBeenLastCalledWith("line1\nline2\nline3\nline4", "answers.txt");
+    expect(document.querySelector(".fv-line[data-line='2'] .fv-text")?.textContent).toBe("line2");
+    expect(document.querySelector(".fv-line[data-line='2'] .nx-tok-keyword")?.textContent).toBe("line");
+    expect(Array.from(document.querySelectorAll(".fv-line[data-highlighted='true']")).map((el) => el.getAttribute("data-line"))).toEqual([
+      "2",
+      "3",
+    ]);
+    expect(document.querySelector(".fv-gutter")?.textContent).toBe("1");
+  });
+
+  it("別ファイルへ切り替えた後に届いた古いトークンを適用しない", async () => {
+    let resolveOld!: (tokens: { text: string; tokenType: string | null }[][]) => void;
+    tokenize.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOld = resolve;
+        }),
+    );
+    tokenize.mockImplementationOnce(async (code: string) => code.split("\n").map((line) => [{ text: line, tokenType: "string" }]));
+    renderViewer("/repo/docs/review/answers.txt");
+    await waitFor(() => expect(tokenize).toHaveBeenCalledTimes(1));
+    const tree = await findTree();
+    await waitFor(() => expect(tree.querySelector("[data-tree-path='/repo/docs/review/keys.json']")).toBeTruthy());
+    fireEvent.click(tree.querySelector("[data-tree-path='/repo/docs/review/keys.json']") as HTMLElement);
+    await waitFor(() => expect(document.querySelector(".fv-text .nx-tok-string")?.textContent).toBe('{"a":1}'));
+    await act(async () => resolveOld([[{ text: "OLD", tokenType: "keyword" }]]));
+    expect(document.querySelector(".nx-tok-keyword")).toBeNull();
+  });
+
+  it("最小化ボタンと開いているビュー一覧サイドバーは props 指定時だけ表示する", async () => {
+    const onMinimize = vi.fn();
+    const onActivate = vi.fn();
+    const { rerender, rpc } = renderViewer("/repo/docs/review/answers.txt");
+    expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
+    expect(screen.queryByRole("navigation", { name: "開いているビュー" })).toBeNull();
+    rerender(
+      <FileViewerModal
+        rpc={rpc as unknown as RpcCaller}
+        workspaceId="ws-1"
+        sessionId="sess-1"
+        workspaceRoot={ROOT}
+        initialTarget={{ path: "/repo/docs/review/answers.txt" }}
+        onClose={vi.fn()}
+        onMinimize={onMinimize}
+        openViews={{
+          views: [
+            {
+              id: "browser:1",
+              kind: "browser",
+              title: "github.com",
+              subtitle: "https://github.com/a",
+              source: { kind: "url", url: "https://github.com/a" },
+              openedAtMs: 1,
+            },
+          ],
+          activeViewId: null,
+          onActivate,
+          onClose: vi.fn(),
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "最小化" }));
+    expect(onMinimize).toHaveBeenCalledTimes(1);
+    const sidebar = screen.getByRole("navigation", { name: "開いているビュー" });
+    expect(within(sidebar).queryByRole("button", { name: "新規ブラウザー" })).toBeNull();
+    fireEvent.click(within(sidebar).getByRole("button", { name: "github.com" }));
+    expect(onActivate).toHaveBeenCalledWith("browser:1");
+    expect(document.querySelector("[data-file-viewer-modal-root='true']")).toBeTruthy();
+  });
+
+  it("読み込み失敗の内部診断文言を露出しない", async () => {
+    const rpc = vi.fn(async () => {
+      throw new Error("SQLITE_BUSY: database is locked");
+    });
+    renderViewer("/repo/a.txt", { workspaceRoot: ROOT }, rpc as unknown as ReturnType<typeof makeRpc>);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("ファイルを読み込めませんでした: 処理に失敗しました。しばらく待ってから再度お試しください。");
+    expect(document.body.textContent).not.toContain("SQLITE_BUSY");
+  });
+
+  it("key を変えずに initialTarget が別ファイル・同一ファイルの別行範囲へ変わったら該当タブ・行へ同期する", async () => {
+    const { rerender, rpc, onClose } = renderViewer("/repo/docs/review/answers.txt");
+    await screen.findByText("line4");
+    const view = (target: { path: string; startLine?: number; endLine?: number }) => (
+      <FileViewerModal
+        rpc={rpc as unknown as RpcCaller}
+        workspaceId="ws-1"
+        sessionId="sess-1"
+        workspaceRoot={ROOT}
+        initialTarget={target}
+        onClose={onClose}
+      />
+    );
+    rerender(view({ path: "docs/review/keys.json" }));
+    await screen.findByText('{"a":1}');
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(screen.getAllByRole("tab")[1].getAttribute("aria-selected")).toBe("true");
+
+    rerender(view({ path: "/repo/docs/review/answers.txt", startLine: 2, endLine: 3 }));
+    await screen.findByText("line4");
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(screen.getAllByRole("tab")[0].getAttribute("aria-selected")).toBe("true");
+    const highlighted = Array.from(document.querySelectorAll(".fv-line[data-highlighted='true']")).map((line) =>
+      line.getAttribute("data-line"),
+    );
+    expect(highlighted).toEqual(["2", "3"]);
   });
 });

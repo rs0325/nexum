@@ -1,14 +1,76 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import type { RpcCaller } from "../daemon-client";
+import { closeView, getOpenViewsState, openBrowserView, resetOpenViews } from "../open-views/openViewsStore";
 import IntegratedBrowserModal, { EXTERNAL_FRAME_SANDBOX, normalizeAddressInput } from "./IntegratedBrowserModal";
 
 afterEach(() => {
   cleanup();
   delete window.__NEXUM_DESKTOP_SHELL__;
+  delete window.__NEXUM_BROWSER__;
+  resetOpenViews();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+
+function installNativeBrowser() {
+  let emit: (event: NexumBrowserEvent) => void = () => {};
+  const unsubscribe = vi.fn();
+  const bridge = {
+    open: vi.fn(async () => undefined),
+    navigate: vi.fn(async () => undefined),
+    setBounds: vi.fn(async () => undefined),
+    setVisible: vi.fn(async () => undefined),
+    goBack: vi.fn(async () => undefined),
+    goForward: vi.fn(async () => undefined),
+    reload: vi.fn(async () => undefined),
+    close: vi.fn(async () => undefined),
+    onEvent: vi.fn((cb: (event: NexumBrowserEvent) => void) => {
+      emit = cb;
+      return unsubscribe;
+    }),
+  };
+  const observed: Element[] = [];
+  let resize: () => void = () => {};
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(cb: () => void) {
+        resize = cb;
+      }
+      observe(element: Element) {
+        observed.push(element);
+      }
+      disconnect() {}
+    },
+  );
+  window.__NEXUM_BROWSER__ = bridge;
+  return { bridge, unsubscribe, observed, emit: (event: NexumBrowserEvent) => act(() => emit(event)), resize: () => resize() };
+}
+
+function stubSlotRect(width: number, height: number) {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+    x: 10,
+    y: 20,
+    left: 10,
+    top: 20,
+    width,
+    height,
+    right: 10 + width,
+    bottom: 20 + height,
+    toJSON: () => ({}),
+  } as DOMRect);
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<undefined>((r) => {
+    resolve = () => r(undefined);
+  });
+  return { promise, resolve };
+}
 
 function frame(): HTMLIFrameElement {
   return document.querySelector(".ib-frame") as HTMLIFrameElement;
@@ -209,5 +271,252 @@ describe("IntegratedBrowserModal", () => {
     expect(frame().getAttribute("src")).toBe("https://example.net/c");
     expect((screen.getByRole("textbox", { name: "統合ブラウザー" }) as HTMLInputElement).value).toBe("https://example.net/c");
     expect((screen.getByRole("button", { name: "戻る" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("IntegratedBrowserModal（ネイティブ子 WebView）", () => {
+  it("外部 URL はネイティブ子 WebView を矩形付きで開き、iframe と埋め込み案内を出さない", async () => {
+    const { bridge, observed, resize } = installNativeBrowser();
+    stubSlotRect(640, 480);
+    render(<IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} />);
+    const slot = document.querySelector(".nx-ib-native-slot") as HTMLElement;
+    expect(slot).toBeTruthy();
+    expect(frame()).toBeNull();
+    expect(screen.queryByRole("note")).toBeNull();
+    await waitFor(() =>
+      expect(bridge.open).toHaveBeenCalledWith("https://github.com/a", { x: 10, y: 20, width: 640, height: 480 }),
+    );
+    expect(observed).toEqual([slot]);
+    resize();
+    fireEvent(window, new Event("resize"));
+    expect(bridge.setBounds).toHaveBeenCalledTimes(2);
+  });
+
+  it("0x0 矩形（非表示・未レイアウト）は setBounds を送らない", () => {
+    const { bridge, resize } = installNativeBrowser();
+    render(<IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} />);
+    resize();
+    fireEvent(window, new Event("resize"));
+    expect(bridge.setBounds).not.toHaveBeenCalled();
+  });
+
+  it("ネイティブ操作の失敗は内部コード・生の英語を出さず翻訳文言へ正規化し、遷移成功で消す", async () => {
+    const { bridge, emit } = installNativeBrowser();
+    bridge.open.mockRejectedValueOnce("daemon_port_blocked");
+    render(<IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} />);
+    expect((await screen.findByRole("alert")).textContent).toBe("許可されていない宛先 URL です");
+
+    emit({ kind: "navigated", url: "https://github.com/b", canGoBack: true, canGoForward: false });
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    bridge.goBack.mockRejectedValueOnce(new Error("credentials_not_allowed"));
+    fireEvent.click(screen.getByRole("button", { name: "戻る" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("開けない URL 形式です（http / https のみ対応）。");
+
+    bridge.reload.mockRejectedValueOnce("failed to reload webview");
+    fireEvent.click(screen.getByRole("button", { name: "再読込" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toBe("処理に失敗しました。しばらく待ってから再度お試しください。"),
+    );
+    expect(document.body.textContent).not.toMatch(/daemon_port_blocked|credentials_not_allowed|failed to/);
+  });
+
+  it("子 WebView 内の遷移を親が source.url へ反映しても再 open せず戻る状態を保ち、別 URL では開き直す", async () => {
+    const { bridge, emit } = installNativeBrowser();
+    let switchTo: (url: string) => void = () => {};
+    function Host() {
+      const [url, setUrl] = useState("https://github.com/a");
+      switchTo = setUrl;
+      return <IntegratedBrowserModal source={{ kind: "url", url }} onClose={vi.fn()} onUrlChange={setUrl} />;
+    }
+    render(<Host />);
+    await waitFor(() => expect(bridge.open).toHaveBeenCalledTimes(1));
+
+    emit({ kind: "navigated", url: "https://github.com/b", canGoBack: true, canGoForward: false });
+    expect(bridge.open).toHaveBeenCalledTimes(1);
+    expect((screen.getByRole("button", { name: "戻る" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole("textbox", { name: "統合ブラウザー" }) as HTMLInputElement).value).toBe("https://github.com/b");
+
+    act(() => switchTo("https://docs.rs/"));
+    await waitFor(() => expect(bridge.open).toHaveBeenCalledTimes(2));
+    expect(bridge.open).toHaveBeenLastCalledWith("https://docs.rs/", expect.anything());
+    expect((screen.getByRole("button", { name: "戻る" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("不正 URL へ切り替えると前ページを隠し、アドレスバー移動で開き直す", () => {
+    const { bridge } = installNativeBrowser();
+    const { rerender } = render(
+      <IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} />,
+    );
+    rerender(<IntegratedBrowserModal source={{ kind: "url", url: "javascript:alert(1)" }} onClose={vi.fn()} />);
+    expect(bridge.setVisible).toHaveBeenCalledWith(false);
+
+    submitAddress("docs.rs");
+    expect(bridge.navigate).not.toHaveBeenCalled();
+    expect(bridge.open).toHaveBeenLastCalledWith("https://docs.rs/", expect.anything());
+  });
+
+  it("open() 解決前にアンマウントされたら解決後に追撃解放する", async () => {
+    const { bridge } = installNativeBrowser();
+    const pending = deferred();
+    bridge.open.mockReturnValueOnce(pending.promise);
+    const { unmount } = render(
+      <IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} />,
+    );
+    unmount();
+    expect(bridge.close).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve());
+    expect(bridge.close).toHaveBeenCalledTimes(2);
+  });
+
+  it("ネイティブ側のナビゲーション・読込イベントでアドレスバーと戻る/進むを同期し、操作をブリッジへ委譲する", () => {
+    const { bridge, emit } = installNativeBrowser();
+    const onUrlChange = vi.fn();
+    render(
+      <IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} onUrlChange={onUrlChange} />,
+    );
+    const back = screen.getByRole("button", { name: "戻る" }) as HTMLButtonElement;
+    const forward = screen.getByRole("button", { name: "進む" }) as HTMLButtonElement;
+    expect(back.disabled).toBe(true);
+
+    emit({ kind: "navigated", url: "https://github.com/b", canGoBack: true, canGoForward: false });
+    expect((screen.getByRole("textbox", { name: "統合ブラウザー" }) as HTMLInputElement).value).toBe("https://github.com/b");
+    expect(onUrlChange).toHaveBeenCalledWith("https://github.com/b");
+    expect(back.disabled).toBe(false);
+    expect(forward.disabled).toBe(true);
+
+    emit({ kind: "loading", loading: true });
+    expect(screen.getByRole("button", { name: "再読込" }).getAttribute("aria-busy")).toBe("true");
+
+    fireEvent.click(back);
+    expect(bridge.goBack).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "再読込" }));
+    expect(bridge.reload).toHaveBeenCalledTimes(1);
+    submitAddress("docs.rs");
+    expect(bridge.navigate).toHaveBeenCalledWith("https://docs.rs/");
+  });
+
+  it("ネイティブ側の遮断イベントを内部値なしで表示する", () => {
+    const { emit } = installNativeBrowser();
+    render(<IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} />);
+    emit({ kind: "blocked", reason: "daemon_port_blocked" });
+    expect(screen.getByRole("alert").textContent).toBe("許可されていない宛先 URL です");
+  });
+
+  it("最小化ボタンは子 WebView を先に隠し、onMinimize 未指定時は表示しない", () => {
+    const { bridge } = installNativeBrowser();
+    const onMinimize = vi.fn();
+    const { rerender } = render(
+      <IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} />,
+    );
+    expect(screen.queryByRole("button", { name: "最小化" })).toBeNull();
+    rerender(
+      <IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} onMinimize={onMinimize} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "最小化" }));
+    expect(bridge.setVisible).toHaveBeenCalledWith(false);
+    expect(onMinimize).toHaveBeenCalledTimes(1);
+  });
+
+  it("アンマウント時は外部 URL ビューが残れば隠し、残らなければ破棄する", () => {
+    const { bridge, unsubscribe } = installNativeBrowser();
+    const id = openBrowserView({ kind: "url", url: "https://github.com/a" });
+    const first = render(<IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} />);
+    first.unmount();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(bridge.setVisible).toHaveBeenCalledWith(false);
+    expect(bridge.close).not.toHaveBeenCalled();
+
+    // モーダル非マウント中に最後の外部 URL ビューを閉じた時点で破棄する。
+    closeView(id);
+    expect(getOpenViewsState().views).toHaveLength(0);
+    expect(bridge.close).toHaveBeenCalledTimes(1);
+    const second = render(<IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} onClose={vi.fn()} />);
+    second.unmount();
+    expect(bridge.close).toHaveBeenCalledTimes(2);
+  });
+
+  it("ローカル HTML へ切り替えると子 WebView を外して sandbox iframe で表示する", async () => {
+    const { bridge } = installNativeBrowser();
+    const rpc = vi.fn(async () => ({ content: "<p>LOCAL</p>" }));
+    const { rerender } = render(
+      <IntegratedBrowserModal source={{ kind: "url", url: "https://github.com/a" }} rpc={rpc as unknown as RpcCaller} onClose={vi.fn()} />,
+    );
+    rerender(
+      <IntegratedBrowserModal
+        source={{ kind: "local_html", workspaceId: "ws-1", path: "/repo/a.html" }}
+        rpc={rpc as unknown as RpcCaller}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(bridge.close).toHaveBeenCalledTimes(1);
+    expect(document.querySelector(".nx-ib-native-slot")).toBeNull();
+    await waitFor(() => expect(frame().getAttribute("srcdoc")).toContain("LOCAL"));
+    expect(frame().getAttribute("sandbox")).toBe("");
+  });
+});
+
+describe("IntegratedBrowserModal（開いているビュー・エラー整形）", () => {
+  it("開いているビュー一覧サイドバーで切替・個別閉鎖・新規ブラウザー・すべて閉じるを委譲する", () => {
+    const handlers = { onActivate: vi.fn(), onClose: vi.fn(), onNewBrowser: vi.fn(), onCloseAll: vi.fn() };
+    const fileId = "file:sess-1:/repo/App.tsx";
+    render(
+      <IntegratedBrowserModal
+        source={{ kind: "url", url: "https://github.com/a" }}
+        onClose={vi.fn()}
+        openViews={{
+          views: [
+            {
+              id: fileId,
+              kind: "file",
+              title: "App.tsx",
+              subtitle: "/repo/App.tsx",
+              target: { path: "/repo/App.tsx" },
+              scope: { workspaceId: "ws-1", sessionId: "sess-1" },
+              openedAtMs: 1,
+            },
+            {
+              id: "browser:1",
+              kind: "browser",
+              title: "github.com",
+              subtitle: "https://github.com/a",
+              source: { kind: "url", url: "https://github.com/a" },
+              openedAtMs: 2,
+            },
+          ],
+          activeViewId: "browser:1",
+          ...handlers,
+        }}
+      />,
+    );
+    const sidebar = screen.getByRole("navigation", { name: "開いているビュー" });
+    expect(sidebar.querySelector("[aria-current='true']")?.textContent).toBe("github.com");
+    fireEvent.click(screen.getByRole("button", { name: "App.tsx" }));
+    expect(handlers.onActivate).toHaveBeenCalledWith(fileId);
+    fireEvent.click(screen.getByRole("button", { name: "ビューを閉じる: github.com" }));
+    expect(handlers.onClose).toHaveBeenCalledWith("browser:1");
+    fireEvent.click(screen.getByRole("button", { name: "新規ブラウザー" }));
+    expect(handlers.onNewBrowser).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "すべて閉じる" }));
+    expect(handlers.onCloseAll).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "ビュー一覧の表示切替" }));
+    expect(sidebar.getAttribute("data-collapsed")).toBe("true");
+    expect(screen.queryByRole("button", { name: "App.tsx" })).toBeNull();
+  });
+
+  it("ローカル HTML 読込失敗の内部診断文言を露出しない", async () => {
+    const rpc = vi.fn(async () => {
+      throw new Error("missing field `content` at line 1 column 2");
+    });
+    render(
+      <IntegratedBrowserModal
+        source={{ kind: "local_html", workspaceId: "ws-1", path: "/repo/a.html" }}
+        rpc={rpc as unknown as RpcCaller}
+        onClose={vi.fn()}
+      />,
+    );
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("ファイルを読み込めませんでした: 処理に失敗しました。しばらく待ってから再度お試しください。");
   });
 });
