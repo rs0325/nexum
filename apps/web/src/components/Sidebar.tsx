@@ -34,7 +34,6 @@ type OpenPanel = (workspaceId: string, ref: DockPanelRef) => void;
 
 export interface SidebarProps {
   onOpen: OpenPanel;
-  onImport: () => void;
   /** 指定スコープの辞書を開く。未指定ならメニューに辞書項目を出さない。 */
   onOpenGlossary?: (target: GlossaryScopeTarget) => void;
   /** セッションを分割ペインで開く。未指定ならメニューに分割項目を出さない。 */
@@ -252,7 +251,7 @@ interface SidebarGroup {
 }
 
 /** ワークスペース／プロジェクト別のグループ、横断検索、状態タブ、並べ替え、コンテキストメニューを備えた左サイドバー。 */
-export function Sidebar({ onOpen, onImport, onOpenGlossary, onOpenSplit, onOpenRemoteTool }: SidebarProps) {
+export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool }: SidebarProps) {
   const { t } = useTranslation();
   const { store } = useCore();
   const workspaces = useCoreState((s) => s.workspaces);
@@ -948,9 +947,6 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary, onOpenSplit, onOpenR
             onClick={() => (projectMode ? setEditingProject("new") : setAddingWorkspace(!addingWorkspace))}
           >
             <Icon name={!projectMode && addingWorkspace ? "x" : "plus"} />
-          </button>
-          <button type="button" className="icon-button ghost" aria-label={t("sessionImport.open")} title={t("sessionImport.open")} onClick={onImport}>
-            <Icon name="import" />
           </button>
         </div>
         <div className="nx-sb-tabs" role="tablist" aria-label={t("sidebar.statusTabs", { defaultValue: "セッションの状態" })}>

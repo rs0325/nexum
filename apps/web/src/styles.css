@@ -77,27 +77,48 @@ svg {
 
 /* Top bar */
 
+/* 高さ 40px の単一行。どの幅でも折り返さず、狭い幅では各ゾーンの表示を縮める。 */
 .topbar {
   position: sticky;
   top: 0;
   z-index: 1;
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
+  flex-wrap: nowrap;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--nx-space-2) var(--nx-space-4);
-  min-height: 48px;
-  padding: var(--nx-space-2) var(--nx-space-4);
+  gap: var(--nx-space-2);
+  box-sizing: border-box;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 var(--nx-space-3);
   background: var(--nx-surface);
   border-bottom: 1px solid var(--nx-border);
 }
 
-.brand {
+.topbar-left {
   display: flex;
-  flex-wrap: wrap;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
   align-items: center;
   gap: var(--nx-space-2);
   min-width: 0;
+  white-space: nowrap;
+}
+
+/* 非最大化時でもウィンドウのドラッグとダブルクリック最大化を受ける余白。 */
+.topbar-drag-spacer {
+  flex: 1 1 24px;
+  min-width: 24px;
+  height: 100%;
+}
+
+.topbar-actions > *,
+.topbar-left > * {
+  flex: none;
+}
+
+.topbar-harness {
+  white-space: nowrap;
 }
 
 .logo {
@@ -123,12 +144,34 @@ svg {
 
 .topbar-actions {
   display: flex;
-  flex: 1;
-  flex-wrap: wrap;
+  flex: 0 1 auto;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: flex-end;
-  gap: var(--nx-space-2);
+  gap: var(--nx-space-1);
   min-width: 0;
+}
+
+@media (max-width: 1039px) {
+  .topbar .badge,
+  .topbar .status-daemon,
+  .topbar .status-label {
+    display: none;
+  }
+
+  .topbar .status-pill {
+    padding: 0 var(--nx-space-2);
+  }
+}
+
+@media (max-width: 979px) {
+  .topbar-harness-label {
+    display: none;
+  }
+
+  .topbar-harness {
+    padding: 0 var(--nx-space-2);
+  }
 }
 
 /* カスタム統合タイトルバー: 空き領域はドラッグ、文字選択はさせない。 */
@@ -144,23 +187,25 @@ svg {
 
 .topbar[data-titlebar="windows"],
 .topbar[data-titlebar="linux"] {
-  padding-top: 0;
   padding-right: 0;
-  padding-bottom: 0;
 }
 
+/* 非最大化幅（800px〜1180px）でもボタンを縦に伸ばさず、段落ちさせない固定寸法。 */
 .window-controls {
-  display: flex;
+  display: inline-flex;
   flex: none;
-  align-self: stretch;
+  align-self: center;
+  height: 40px;
 }
 
 .window-controls button {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
-  width: 44px;
-  min-height: 36px;
+  width: 46px;
+  height: 40px;
+  padding: 0;
   border: 0;
   background: transparent;
   color: var(--nx-text-muted);
@@ -270,8 +315,31 @@ svg {
 }
 
 .update-pill svg {
+  flex: none;
   width: 14px;
   height: 14px;
+}
+
+/* 狭い幅でもウィンドウ操作ボタンを押し出さないよう、ラベルを省略して縮める。 */
+.topbar-actions > .update-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.update-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 1120px) {
+  .topbar .update-pill {
+    padding: 0 var(--nx-space-2);
+  }
+
+  .topbar .update-pill-label {
+    display: none;
+  }
 }
 
 .update-pill[data-status="available"] {
@@ -428,12 +496,6 @@ textarea:focus-visible {
   border-color: var(--nx-accent);
 }
 
-.workspace-picker {
-  max-width: 220px;
-  margin-left: var(--nx-space-2);
-  background: var(--nx-surface-elevated);
-}
-
 /* Session / PTY tone (5 canonical states + stopped) */
 
 [data-tone] {
@@ -565,13 +627,7 @@ textarea:focus-visible {
   z-index: 1;
 }
 
-.studio-button[aria-pressed="true"] {
-  border-color: color-mix(in srgb, var(--nx-accent) 45%, transparent);
-  background: var(--nx-accent-soft);
-  color: var(--nx-accent);
-}
-
-.studio-button .count-badge {
+.topbar-harness .count-badge {
   background: var(--nx-status-running);
 }
 
@@ -856,10 +912,6 @@ textarea:focus-visible {
 }
 
 @media (max-width: 560px) {
-  .topbar {
-    padding: var(--nx-space-2) var(--nx-space-3);
-  }
-
   .content {
     padding: var(--nx-space-4) var(--nx-space-3);
   }
@@ -878,32 +930,28 @@ textarea:focus-visible {
 }
 
 @media (max-width: 767px) {
+  /* Safe Area の分だけ高さを足し、操作行そのものは 40px に保つ。 */
   .topbar {
-    padding-top: max(var(--nx-space-2), env(safe-area-inset-top));
+    height: calc(40px + env(safe-area-inset-top));
+    min-height: calc(40px + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
     padding-left: max(var(--nx-space-3), env(safe-area-inset-left));
     padding-right: max(var(--nx-space-3), env(safe-area-inset-right));
   }
 
+  /* ツール群は下部ナビの「その他」メニューから開く。 */
   .topbar .view-switcher,
-  .topbar .studio-button,
-  .topbar .badge,
+  .topbar .topbar-tool,
   .status-daemon {
     display: none;
   }
 
-  .workspace-picker {
-    max-width: 40vw;
-  }
-
-  .topbar .resource-monitor-button,
-  .topbar .topbar-import-label {
-    display: none;
-  }
-
-  .topbar .topbar-import,
   .topbar .icon-button,
-  .topbar .update-pill,
-  .topbar .segmented button,
+  .topbar .update-pill {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
   .side-item-main,
   .side-section-header .icon-button {
     min-width: 44px;

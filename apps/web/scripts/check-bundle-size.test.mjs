@@ -288,7 +288,39 @@ describe("check-bundle-size", () => {
       { label: "project-manage-modal", fileName: "ProjectManageModal-a1b2c3.js", signature: "data-project-manage-modal-root" },
       { label: "session-create-modal", fileName: "SessionCreateModal-a1b2c3.js", signature: "data-session-create-modal-root" },
     ];
-    assert.equal(LAZY_LIBRARIES.length, 24);
+    assert.ok(LAZY_LIBRARIES.length >= 24);
+    assertRegisteredLazyChunks(samples);
+
+    for (const sample of samples) {
+      const dir = createMockDist({ initialJs: `const x = "${sample.signature}";` });
+      try {
+        const result = checkBundleSize({ distDir: dir });
+        assert.equal(result.ok, false);
+        assert.ok(
+          result.leaks.includes(`${sample.label} → assets/index-abc123.js`),
+          `署名による ${sample.label} の初期チャンク混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("RC2 アプリシェル統合: サイドバー・キーバインド・使用量・GitHub・リモートツール・ファイルビューア・統合ブラウザーを登録し、計 31 項目で混入と欠落を検出する", () => {
+    const samples = [
+      { label: "sidebar", fileName: "Sidebar-a1b2c3.js", signature: "data-sidebar-root" },
+      { label: "keybindings-panel", fileName: "KeybindingsSettingsPanel-a1b2c3.js", signature: "data-keybindings-panel-root" },
+      { label: "usage-modal", fileName: "UsageModal-a1b2c3.js", signature: "data-usage-modal-root" },
+      { label: "github-modal", fileName: "GithubModal-a1b2c3.js", signature: "data-github-modal-root" },
+      { label: "remote-tools-modal", fileName: "RemoteToolsModal-a1b2c3.js", signature: "data-remote-tools-modal-root" },
+      { label: "file-viewer-modal", fileName: "FileViewerModal-a1b2c3.js", signature: "data-file-viewer-modal-root" },
+      {
+        label: "integrated-browser-modal",
+        fileName: "IntegratedBrowserModal-a1b2c3.js",
+        signature: "data-integrated-browser-modal-root",
+      },
+    ];
+    assert.equal(LAZY_LIBRARIES.length, 31);
     assertRegisteredLazyChunks(samples);
 
     for (const sample of samples) {

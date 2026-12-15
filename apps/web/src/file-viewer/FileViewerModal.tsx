@@ -14,6 +14,7 @@ import {
   openLocalHtmlInBrowser,
   revealInExplorer,
 } from "../desktop-shell";
+import { formatCombo, matchesKeybind, useKeybindStore } from "../keybindings/keybindStore";
 import { copyToClipboard } from "../rich-message/clipboardFormatters";
 import { buildSandboxedSrcDoc } from "../rich-message/HtmlSandboxBlock";
 import { buildFileMenuItems, LinkActionContext, RichMessageView } from "../rich-message/RichMessageView";
@@ -220,7 +221,8 @@ export function FileViewerModal({
     primaryEditor?.displayName ??
     listedEditors.find((editor) => editor.kind === preferredEditor)?.displayName ??
     t("fileViewer.editorVsCode");
-  const shortcut = desktopPlatform() === "macos" ? "⌘+O" : "Ctrl+O";
+  const openExternalCombo = useKeybindStore()["fileViewer.openExternal"];
+  const shortcut = openExternalCombo && formatCombo(openExternalCombo);
   const revealLabel =
     desktopPlatform() === "macos"
       ? t("fileViewer.revealMac")
@@ -299,6 +301,8 @@ export function FileViewerModal({
       if (event.key === "Escape") {
         // 子のコンテキストメニュー（ツリー・プレビュー内リンク）は自身の Escape 処理で閉じる。
         if (menu || document.querySelector(".nx-context-menu")) return;
+        // ファイルビューアから開いた統合ブラウザーは自身の Escape 処理で閉じる。
+        if (document.querySelector("[data-integrated-browser-modal-root]")) return;
         event.preventDefault();
         event.stopPropagation();
         if (editorMenuOpen) {
@@ -308,7 +312,7 @@ export function FileViewerModal({
         onClose();
         return;
       }
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "o") {
+      if (matchesKeybind(event, "fileViewer.openExternal")) {
         if (!primaryEditor || isEditableTarget(event.target)) return;
         event.preventDefault();
         openWith(primaryEditor.kind);
@@ -568,7 +572,7 @@ export function FileViewerModal({
                 disabled={!primaryEditor}
                 title={
                   primaryEditor
-                    ? `${t("fileViewer.openWithEditor", { editor: primaryEditor.displayName })} (${shortcut})`
+                    ? `${t("fileViewer.openWithEditor", { editor: primaryEditor.displayName })}${shortcut ? ` (${shortcut})` : ""}`
                     : t("fileViewer.desktopOnlyHint")
                 }
                 aria-label={t("fileViewer.openWithEditor", { editor: primaryLabel })}
@@ -601,7 +605,7 @@ export function FileViewerModal({
                     >
                       <EditorIcon kind={editor.kind} />
                       <span className="fv-editor-name">{editor.displayName}</span>
-                      {editor.kind === (primaryEditor?.kind ?? preferredEditor) && (
+                      {editor.kind === (primaryEditor?.kind ?? preferredEditor) && (editor.shortcutHint ?? shortcut) && (
                         <kbd className="fv-editor-shortcut">{editor.shortcutHint ?? shortcut}</kbd>
                       )}
                     </button>

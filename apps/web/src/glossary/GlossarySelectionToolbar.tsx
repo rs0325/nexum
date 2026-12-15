@@ -38,6 +38,9 @@ export interface SelectionContextMenuAction {
   term: string;
 }
 
+/** 抽出に使う `Selection` の部分集合。右クリック時点の範囲を複製した固定値も渡せる。 */
+export type SelectionSnapshot = Pick<Selection, "isCollapsed" | "rangeCount" | "getRangeAt" | "toString">;
+
 export interface ExtractSelectionOptions {
   /** 指定時は選択範囲の始端・終端がこのコンテナ内に収まる場合のみ抽出する。 */
   container?: HTMLElement | null;
@@ -113,7 +116,7 @@ function readRangeRect(range: Range): DOMRect | null {
  * フローティング選択ツールバーおよびグローバル右クリックメニューの両方から再利用できる。
  */
 export function extractRegistrableSelection(
-  selection: Selection | null | undefined,
+  selection: SelectionSnapshot | null | undefined,
   options?: ExtractSelectionOptions,
 ): RegistrableSelection | null {
   if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null;
@@ -185,7 +188,7 @@ export interface SelectionTranslateFn {
  * グローバル右クリックメニューから再利用する、選択テキスト向けメニュー項目生成ヘルパー。
  */
 export function buildSelectionContextMenuActions(
-  selection: Selection | null | undefined,
+  selection: SelectionSnapshot | null | undefined,
   t: SelectionTranslateFn,
   options?: ExtractSelectionOptions,
 ): SelectionContextMenuAction[] {

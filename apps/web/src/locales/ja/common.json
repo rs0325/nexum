@@ -1427,7 +1427,8 @@
     "newInput": "新規入力",
     "cachedRead": "キャッシュ読取",
     "cacheWrite": "キャッシュ書込",
-    "output": "出力"
+    "output": "出力",
+    "contextUnavailable": "コンテキスト使用量はまだ取得できません。"
   },
   "githubModal": {
     "title": "GitHub",

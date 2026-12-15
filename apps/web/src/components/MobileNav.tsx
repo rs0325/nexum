@@ -3,13 +3,13 @@ import { useTranslation } from "react-i18next";
 import type { AppModal } from "../App";
 import { selectPendingAttentionCount, useCore, useCoreState } from "../core-store";
 import { shouldShowUpdatePill, updatePillLabel, useUpdater } from "../desktop-updater";
-import { useGlossaryStore } from "../glossary/glossaryStore";
 import { toggleRightPane } from "../right-pane/rightPanePrefs";
 import { Icon } from "./icons";
 
 /**
  * 768px 未満で表示する下部ナビゲーション。Triage Inbox（未解決件数バッジ付き）・会話ストリーム（Dock）・
- * ワークスペース切替ドロワー・右インスペクター・統合設定・遠隔設定・会話の引継ぎ・リソースモニター・略語辞書のメニューを切り替える。
+ * ワークスペース切替ドロワーと、右インスペクター・統合設定・ハーネス設定・GitHub・使用量・リソースモニター・
+ * 設定モーダルの遠隔アクセス／引継ぎ／辞書タブを開くメニューを切り替える（トップバーのツール群はこの幅では隠す）。
  * 表示幅の判定は CSS が行う。
  * デスクトップ版で更新あり・適用中のときは「その他」へ通知ドットを付け、メニュー先頭にアップデート項目を出す。
  */
@@ -26,7 +26,6 @@ export function MobileNav({
 }) {
   const { t } = useTranslation();
   const { store } = useCore();
-  const glossary = useGlossaryStore();
   const activeView = useCoreState((s) => s.activeView);
   const pendingCount = useCoreState(selectPendingAttentionCount);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -63,29 +62,35 @@ export function MobileNav({
             <Icon name="sidebarRight" />
             {t("mobileNav.inspector")}
           </button>
-          <button type="button" onClick={() => choose("settings")}>
+          <button type="button" onClick={() => choose({ kind: "settings" })}>
             <Icon name="settings" />
             {t("settings.openSettings")}
           </button>
-          <button type="button" onClick={() => choose("remote")}>
-            <Icon name="remote" />
-            {t("remoteSettings.open")}
+          <button type="button" onClick={() => choose({ kind: "harness" })}>
+            <Icon name="sliders" />
+            {t("harnessModal.open")}
           </button>
-          <button type="button" onClick={() => choose("import")}>
-            <Icon name="import" />
-            {t("sessionImport.open")}
+          <button type="button" onClick={() => choose({ kind: "github" })}>
+            <Icon name="github" />
+            {t("githubModal.open")}
           </button>
-          <button type="button" onClick={() => choose("resources")}>
+          <button type="button" onClick={() => choose({ kind: "usage" })}>
+            <Icon name="barChart" />
+            {t("usageModal.open")}
+          </button>
+          <button type="button" onClick={() => choose({ kind: "resources" })}>
             <Icon name="activity" />
             {t("resourceMonitor.open")}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMenuOpen(false);
-              glossary.openModal("settings");
-            }}
-          >
+          <button type="button" onClick={() => choose({ kind: "settings", tab: "remoteAccess" })}>
+            <Icon name="remote" />
+            {t("remoteSettings.open")}
+          </button>
+          <button type="button" onClick={() => choose({ kind: "settings", tab: "import" })}>
+            <Icon name="import" />
+            {t("sessionImport.open")}
+          </button>
+          <button type="button" onClick={() => choose({ kind: "settings", tab: "glossary" })}>
             <Icon name="book" />
             {t("glossary.mobileMenu")}
           </button>

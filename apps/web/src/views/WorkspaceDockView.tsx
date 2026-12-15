@@ -28,6 +28,7 @@ import {
   type DockPanelDescriptor,
   type DockPanelRef,
   type PaneActions,
+  type SessionShellActions,
 } from "./dockTypes";
 import {
   closePane,
@@ -312,6 +313,8 @@ interface WorkspaceDockProps {
   onOpenInbox: (attentionId: string) => void;
   /** 空ペインの「新規セッション」。未指定ならボタンを出さない。 */
   onRequestNewSession?: (workspaceId: string) => void;
+  /** セッションパネルのファイル・URL 参照と辞書登録の委譲先。 */
+  sessionShellActions?: SessionShellActions;
   ref?: Ref<WorkspaceDockHandle>;
 }
 
@@ -327,7 +330,15 @@ export default function WorkspaceDockView(props: WorkspaceDockProps) {
   return <WorkspaceDockInner key={props.workspaceId} {...props} />;
 }
 
-function WorkspaceDockInner({ workspaceId, openRequest, onOpenHandled, onOpenInbox, onRequestNewSession, ref }: WorkspaceDockProps) {
+function WorkspaceDockInner({
+  workspaceId,
+  openRequest,
+  onOpenHandled,
+  onOpenInbox,
+  onRequestNewSession,
+  sessionShellActions,
+  ref,
+}: WorkspaceDockProps) {
   const { t } = useTranslation();
   const { store } = useCore();
   const [restored] = useState(() => parseWorkspaceLayout(store.getState().workspaces[workspaceId]?.dock_layout_json));
@@ -442,7 +453,13 @@ function WorkspaceDockInner({ workspaceId, openRequest, onOpenHandled, onOpenInb
                   onRequestNewSession={onRequestNewSession}
                 />
               ) : pane.panel.ref.kind === "session" ? (
-                <AgentSessionPanel key={pane.panel.id} sessionId={pane.panel.ref.sessionId} onTitle={noop} paneActions={actions} />
+                <AgentSessionPanel
+                  key={pane.panel.id}
+                  sessionId={pane.panel.ref.sessionId}
+                  onTitle={noop}
+                  paneActions={actions}
+                  shellActions={sessionShellActions}
+                />
               ) : (
                 <div key={pane.panel.id} className="nx-pane-frame" data-panel-id={pane.panel.id}>
                   <PaneHeader panel={pane.panel} actions={actions} />

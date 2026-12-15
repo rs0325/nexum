@@ -133,16 +133,15 @@ async function renderSidebar(overrides: Handlers = {}, props: Partial<SidebarPro
   store.onEnvelope(connected(1));
   await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
   const onOpen = vi.fn();
-  const onImport = vi.fn();
   const onOpenGlossary = vi.fn();
   render(
     <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
-      <Sidebar onOpen={onOpen} onImport={onImport} onOpenGlossary={onOpenGlossary} {...props} />
+      <Sidebar onOpen={onOpen} onOpenGlossary={onOpenGlossary} {...props} />
     </CoreProvider>,
   );
   await screen.findByText("develop");
   const sent = (method: string) => fake.calls.filter((c) => c.method === method).map((c) => c.params);
-  return { store, onOpen, onImport, onOpenGlossary, sent };
+  return { store, onOpen, onOpenGlossary, sent };
 }
 
 const titles = () => [...document.querySelectorAll(".nx-sb-session-title-text")].map((el) => el.textContent);
@@ -510,13 +509,11 @@ describe("Sidebar v1.5", () => {
     expect(sent("session.reorder")).toEqual([]);
   });
 
-  it("プロジェクト未対応のデーモンでもワークスペース別に表示し、取込ボタンは 1 つだけ置く", async () => {
-    const { onImport } = await renderSidebar({ "project.list": () => Promise.reject(new Error("method not found")) });
+  it("プロジェクト未対応のデーモンでもワークスペース別に表示し、引継ぎボタンは設定モーダルへ移したため置かない", async () => {
+    await renderSidebar({ "project.list": () => Promise.reject(new Error("method not found")) });
     expect(titles()).toHaveLength(3);
-    const importButtons = screen.getAllByRole("button", { name: "会話を引き継ぐ" });
-    expect(importButtons).toHaveLength(1);
-    fireEvent.click(importButtons[0]);
-    expect(onImport).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "会話を引き継ぐ" })).toBeNull();
+    expect(document.querySelectorAll(".nx-sb-toolbar > button")).toHaveLength(2);
   });
 
   it("ルートに遅延分離用の属性を持ち、default export でも同じコンポーネントを公開する", async () => {

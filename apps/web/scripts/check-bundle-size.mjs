@@ -33,6 +33,13 @@ export const LAZY_LIBRARIES = [
   { name: "close-confirm-modal", fileName: /CloseConfirmModal/i, signature: "data-close-confirm-modal-root" },
   { name: "project-manage-modal", fileName: /ProjectManageModal/i, signature: "data-project-manage-modal-root" },
   { name: "session-create-modal", fileName: /SessionCreateModal/i, signature: "data-session-create-modal-root" },
+  { name: "sidebar", fileName: /Sidebar/i, signature: "data-sidebar-root" },
+  { name: "keybindings-panel", fileName: /KeybindingsSettingsPanel/i, signature: "data-keybindings-panel-root" },
+  { name: "usage-modal", fileName: /UsageModal/i, signature: "data-usage-modal-root" },
+  { name: "github-modal", fileName: /GithubModal/i, signature: "data-github-modal-root" },
+  { name: "remote-tools-modal", fileName: /RemoteToolsModal/i, signature: "data-remote-tools-modal-root" },
+  { name: "file-viewer-modal", fileName: /FileViewerModal/i, signature: "data-file-viewer-modal-root" },
+  { name: "integrated-browser-modal", fileName: /IntegratedBrowserModal/i, signature: "data-integrated-browser-modal-root" },
 ];
 
 const DEFAULT_DIST_DIR = fileURLToPath(new URL("../dist", import.meta.url));

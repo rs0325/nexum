@@ -2,6 +2,7 @@ import type { FsListDirEntry, FsReadFileResult } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import IntegratedBrowserModal from "../browser/IntegratedBrowserModal";
 import "../i18n";
 import type { RpcCaller } from "../daemon-client";
 import {
@@ -266,7 +267,7 @@ describe("FileViewerModal", () => {
     expect(bridge.openFileWith).toHaveBeenLastCalledWith(expect.objectContaining({ editor: "intellij" }));
     expect(localStorage.getItem("nexum.fileViewer.editor")).toBe("intellij");
 
-    fireEvent.keyDown(window, { key: "o", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "o", code: "KeyO", ctrlKey: true });
     expect(bridge.openFileWith).toHaveBeenCalledTimes(3);
     expect(bridge.openFileWith).toHaveBeenLastCalledWith(expect.objectContaining({ editor: "intellij" }));
 
@@ -414,7 +415,7 @@ describe("FileViewerModal", () => {
     await waitFor(() => expect((document.querySelector(".fv-split-main") as HTMLButtonElement).disabled).toBe(false));
     const search = within(await findTree()).getByRole("searchbox");
     search.focus();
-    expect(fireEvent.keyDown(search, { key: "o", ctrlKey: true })).toBe(true);
+    expect(fireEvent.keyDown(search, { key: "o", code: "KeyO", ctrlKey: true })).toBe(true);
     expect(bridge.openFileWith).not.toHaveBeenCalled();
 
     fireEvent.keyDown(search, { key: "Escape", isComposing: true });
@@ -424,10 +425,24 @@ describe("FileViewerModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("重ねて開いた統合ブラウザー上の Escape は統合ブラウザーだけを閉じる", async () => {
+    const { onClose } = renderViewer("/repo/docs/review/answers.txt");
+    await screen.findByText("line4");
+    const browserClose = vi.fn();
+    const browser = render(<IntegratedBrowserModal source={{ kind: "url", url: "https://example.com/a" }} onClose={browserClose} />);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(browserClose).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    browser.unmount();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("エディタ未検出時の Ctrl+O はブラウザ既定動作を妨げない", async () => {
     renderViewer("/repo/docs/review/answers.txt");
     await screen.findByText("line4");
-    expect(fireEvent.keyDown(window, { key: "o", ctrlKey: true })).toBe(true);
+    expect(fireEvent.keyDown(window, { key: "o", code: "KeyO", ctrlKey: true })).toBe(true);
   });
 
   it("循環するディレクトリ（自己・親参照）でも無限再帰せず描画・フィルタできる", async () => {

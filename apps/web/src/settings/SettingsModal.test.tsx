@@ -110,6 +110,15 @@ describe("SettingsModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("IME 変換中の Escape ではモーダルを閉じない", () => {
+    const { onClose } = renderModal();
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("一般タブで表示言語を即時に切り替え、コールバックへ通知する", async () => {
     const onLanguageChange = vi.fn();
     renderModal({ onLanguageChange });

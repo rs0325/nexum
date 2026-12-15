@@ -1,5 +1,5 @@
 import "./settings-modal.css";
-import { lazy, Suspense, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   BACKGROUND_IMAGE_MIME_TYPES,
@@ -17,6 +17,7 @@ import { setDefaultMessageViewMode, setPromptSendKeybind, usePromptSettings } fr
 import { Icon, type IconName } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { getCloseBehavior, isDesktopCloseSupported, setCloseBehavior } from "../desktop-close/desktopCloseBridge";
+import type { GlossaryModalRequest } from "../glossary/glossaryStore";
 import { LANGUAGES, type Language } from "../i18n";
 import { updateSoundSettings, useSoundSettings } from "../sound/soundSettingsStore";
 import { testPlaySound, type SoundKind } from "../sound/soundSynth";
@@ -485,9 +486,17 @@ export function SettingsModal({
     initialTab && tabs.some((item) => item.id === initialTab) ? initialTab : "general",
   );
   const tabRefs = useRef(new Map<SettingsTab, HTMLButtonElement>());
+  const glossaryRequest = useMemo<GlossaryModalRequest | null>(
+    () =>
+      initialGlossaryRequest
+        ? { tab: "custom", term: initialGlossaryRequest.term, contextExcerpt: initialGlossaryRequest.contextExcerpt }
+        : null,
+    [initialGlossaryRequest],
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape" && !event.defaultPrevented) onClose();
     };
     window.addEventListener("keydown", onKeyDown);
@@ -571,9 +580,9 @@ export function SettingsModal({
             {tab === "glossary" &&
               (renderGlossaryTab ? (
                 renderGlossaryTab()
-              ) : initialGlossaryRequest ? (
+              ) : glossaryRequest ? (
                 <EmbeddedHost>
-                  <GlossaryModal request={{ tab: "custom", term: initialGlossaryRequest.term }} onClose={noop} />
+                  <GlossaryModal request={glossaryRequest} onClose={noop} />
                 </EmbeddedHost>
               ) : (
                 <OpenFromGuide entry="glossary.open" />

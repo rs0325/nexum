@@ -84,7 +84,7 @@ import { applyAgentEvent, emptyTimeline, type SessionTimeline } from "./timeline
 export type SyncStatus = "offline" | "hydrating" | "replaying" | "live" | "error";
 
 /** トップバーで即時切替する 3 ビューと、ヘッダーの起動ボタンから開く Harness Studio。 */
-export type ActiveView = "dock" | "canvas" | "inbox" | "studio";
+export type ActiveView = "dock" | "canvas" | "inbox";
 
 /** 左サイドバーのグループ単位。 */
 export type SidebarGroupMode = "workspace" | "project";
@@ -573,7 +573,7 @@ export class CoreStore implements SyncHandler {
   /** 接続ごとの世代番号。切断後に完了した古いハイドレーション結果を破棄する。 */
   private syncGeneration = 0;
   /** `session.events` 取得中のセッションへ届いたイベント。 */
-  private readonly pendingAgentEvents = new Map<string, { seqId: number; event: NormalizedAgentEvent }[]>();
+  private readonly pendingAgentEvents = new Map<string, { seqId: number; event: NormalizedAgentEvent; timestampMs: number }[]>();
   private readonly loadTokens = new Map<string, object>();
   /** ワークスペースごとの最新の `canvas.save_layout` 要求。先行保存の遅延応答で後続保存を上書きしない。 */
   private readonly layoutSaveTokens = new Map<string, object>();
@@ -808,7 +808,7 @@ export class CoreStore implements SyncHandler {
     if (envelope.seq_id <= this.state.highestSeenSeqId) return false;
     const { event } = envelope;
     const before = this.state;
-    const next = this.reduce(before, envelope.seq_id, event);
+    const next = this.reduce(before, envelope.seq_id, event, envelope.timestamp_ms);
     this.set({
       ...next,
       highestSeenSeqId: envelope.seq_id,
@@ -825,7 +825,7 @@ export class CoreStore implements SyncHandler {
     return true;
   }
 
-  private reduce(state: CoreState, seqId: number, event: DaemonEvent): CoreState {
+  private reduce(state: CoreState, seqId: number, event: DaemonEvent, timestampMs: number): CoreState {
     switch (event.type) {
       case "workspace_updated":
         return upsertWorkspace(state, event.workspace);
@@ -921,13 +921,13 @@ export class CoreStore implements SyncHandler {
         const timeline = state.sessionTurns[event.session_id];
         if (!timeline) return state;
         if (!timeline.loaded) {
-          this.pendingAgentEvents.get(event.session_id)?.push({ seqId, event: event.event });
+          this.pendingAgentEvents.get(event.session_id)?.push({ seqId, event: event.event, timestampMs });
           return state;
         }
         if (seqId <= timeline.lastSeqId) return state;
         return {
           ...state,
-          sessionTurns: { ...state.sessionTurns, [event.session_id]: applyAgentEvent(timeline, seqId, event.event) },
+          sessionTurns: { ...state.sessionTurns, [event.session_id]: applyAgentEvent(timeline, seqId, event.event, timestampMs) },
         };
       }
       default:
@@ -963,13 +963,15 @@ export class CoreStore implements SyncHandler {
         if (this.loadTokens.get(sessionId) !== token) return;
         for (const persisted of page.events) {
           if (persisted.seq_id > timeline.lastSeqId) {
-            timeline = applyAgentEvent(timeline, persisted.seq_id, persisted.event);
+            timeline = applyAgentEvent(timeline, persisted.seq_id, persisted.event, persisted.created_at_ms);
           }
         }
         if (!page.has_more || page.events.length === 0) break;
       }
       for (const pending of this.pendingAgentEvents.get(sessionId) ?? []) {
-        if (pending.seqId > timeline.lastSeqId) timeline = applyAgentEvent(timeline, pending.seqId, pending.event);
+        if (pending.seqId > timeline.lastSeqId) {
+          timeline = applyAgentEvent(timeline, pending.seqId, pending.event, pending.timestampMs);
+        }
       }
       this.patch({ sessionTurns: { ...this.state.sessionTurns, [sessionId]: { ...timeline, loaded: true } } });
     } catch (err) {

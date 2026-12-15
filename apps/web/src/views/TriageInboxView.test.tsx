@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import "../i18n";
+import { resetAllKeybinds, setKeybind } from "../keybindings/keybindStore";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import TriageInboxView from "./TriageInboxView";
 
@@ -87,7 +88,10 @@ async function press(key: string, target: Element | Window = window, init: Keybo
 }
 
 describe("TriageInboxView", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    resetAllKeybinds();
+  });
 
   it("優先度順に並べ、解決後は次の最優先 Pending へ自動で移る", async () => {
     const { resolved } = await setup([
@@ -168,6 +172,37 @@ describe("TriageInboxView", () => {
 
     await press("1");
     expect(resolved).toEqual([{ attention_id: "q", decision: { kind: "select_option", option_id: "o1" } }]);
+  });
+
+  it("修飾キー付きに割り当て直した承認・拒否で回答し、元の単キーは無効になる", async () => {
+    setKeybind("attention.approve", "Mod+KeyY");
+    setKeybind("attention.deny", "Alt+KeyY");
+    const { resolved } = await setup([attention("t1", { blocked_downstream_count: 1 }), attention("t2")]);
+    expect(within(detail()).getByRole("button", { name: /^承認/ }).querySelector("kbd")!.textContent).toBe("Ctrl+Y");
+    await press("y", window, { code: "KeyY" });
+    await press("n", window, { code: "KeyN" });
+    expect(resolved).toEqual([]);
+
+    await press("y", window, { code: "KeyY", ctrlKey: true });
+    await press("y", window, { code: "KeyY", altKey: true });
+    expect(resolved).toEqual([
+      { attention_id: "t1", decision: { kind: "approve" } },
+      { attention_id: "t2", decision: { kind: "deny" } },
+    ]);
+  });
+
+  it("モーダル表示中はワンキー回答を発火しない", async () => {
+    const { resolved } = await setup([attention("t1")]);
+    const modal = document.createElement("div");
+    modal.setAttribute("aria-modal", "true");
+    document.body.append(modal);
+    await press("y", window, { code: "KeyY" });
+    await press("n", window, { code: "KeyN" });
+    expect(resolved).toEqual([]);
+
+    modal.remove();
+    await press("y", window, { code: "KeyY" });
+    expect(resolved).toEqual([{ attention_id: "t1", decision: { kind: "approve" } }]);
   });
 
   it("キー長押しの自動リピートでは次の項目へ連続回答しない", async () => {

@@ -13,11 +13,23 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { AttachmentBar, formatByteSize, useComposerDropAndPaste, type ComposerAttachmentItem } from "../composer/AttachmentBar";
+import {
+  AttachmentBar,
+  formatByteSize,
+  useComposerDropAndPaste,
+  useDesktopComposerFileDrop,
+  type ComposerAttachmentItem,
+  type HostPathAttachmentInput,
+} from "../composer/AttachmentBar";
+import {
+  ComposerInputModeToggle,
+  ComposerMarkdownEditor,
+  type ComposerMarkdownEditorHandle,
+} from "../composer/ComposerMarkdownEditor";
 import { ModelPickerPopover, type ModelPickerOption, type ReasoningLevel } from "../composer/ModelPickerPopover";
 import { PromptAutocompletePopover, type PromptAutocompleteHandle } from "../composer/PromptAutocompletePopover";
 import { PromptQueueBar } from "../composer/PromptQueueBar";
-import { usePromptSettings } from "../composer/promptSettingsStore";
+import { setComposerInputMode, usePromptSettings } from "../composer/promptSettingsStore";
 import { useVoiceInput } from "../composer/useVoiceInput";
 import { Icon, ModelIcon } from "../components/icons";
 import { sessionTone } from "../components/sessionTone";
@@ -44,6 +56,7 @@ import {
   type GlossaryAnnotation,
 } from "../glossary/AnnotatedMessageText";
 import { useGlossaryStore, type GlossaryModalTab } from "../glossary/glossaryStore";
+import { GlossarySelectionToolbar } from "../glossary/GlossarySelectionToolbar";
 import {
   computeContextUsagePercent,
   formatCompactTokenCount,
@@ -52,7 +65,8 @@ import {
 } from "../model-meta/modelMeta";
 import { RichMessageView } from "../rich-message";
 import { copyToClipboard } from "../rich-message/clipboardFormatters";
-import type { PaneActions } from "../views/dockTypes";
+import { LinkActionContext, type LinkActionContextValue } from "../rich-message/RichMessageView";
+import type { PaneActions, SessionShellActions } from "../views/dockTypes";
 
 const GlossaryPopover = lazy(() => import("../glossary/GlossaryPopover"));
 const LocalPathBrowserModal = lazy(() => import("../components/LocalPathBrowserModal"));
@@ -520,15 +534,20 @@ function ContextUsageIndicator({ usage, limit, total }: { usage: ContextUsage | 
   );
 }
 
-/** エージェントセッションの会話タイムラインと入力コンポーザ。`paneActions` を渡すとヘッダへ分割操作を出す。 */
+/**
+ * エージェントセッションの会話タイムラインと入力コンポーザ。`paneActions` を渡すとヘッダへ分割操作を出す。
+ * `shellActions` を渡すと、本文のファイル・URL 参照と選択語の辞書登録をアプリシェルのビューア・設定モーダルへ委譲する。
+ */
 export function AgentSessionPanel({
   sessionId,
   onTitle,
   paneActions,
+  shellActions,
 }: {
   sessionId: string;
   onTitle: (title: string) => void;
   paneActions?: PaneActions;
+  shellActions?: SessionShellActions;
 }) {
   const { t, i18n } = useTranslation();
   const { store, connection } = useCore();
@@ -541,7 +560,9 @@ export function AgentSessionPanel({
   const queue = useCoreState((s) => s.queuedPrompts[sessionId] ?? NO_QUEUE);
   const prompt = useCoreState((s) => s.sessionDrafts[sessionId] ?? "");
   const setPrompt = useCallback((draft: string) => store.setSessionDraft(sessionId, draft), [store, sessionId]);
-  const { sendKeybind } = usePromptSettings();
+  const { sendKeybind, composerInputMode } = usePromptSettings();
+  const workspaces = useCoreState((s) => s.workspaces);
+  const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
   const action = useAction();
   const settingAction = useAction();
   const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
@@ -552,10 +573,9 @@ export function AgentSessionPanel({
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const busyRef = useRef<string | null>(null);
   const interrupting = useRef(false);
-  const pendingCursor = useRef<number | null>(null);
   /** 追加した添付（キューへ移した分を含む）。キュー表示・編集時の表示名解決とプレビュー URL の解放に使う。 */
   const attachmentRegistry = useRef(new Map<string, ComposerAttachmentItem>());
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<ComposerMarkdownEditorHandle>(null);
   const autocompleteRef = useRef<PromptAutocompleteHandle>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -593,15 +613,6 @@ export function AgentSessionPanel({
     const el = scrollRef.current;
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
   }, [timeline]);
-
-  // 補完の挿入後に、差し込んだ位置へカーソルを戻す。
-  useLayoutEffect(() => {
-    const el = textareaRef.current;
-    if (el && pendingCursor.current !== null) {
-      el.setSelectionRange(pendingCursor.current, pendingCursor.current);
-      pendingCursor.current = null;
-    }
-  }, [prompt]);
 
   // 添付のプレビュー用 ObjectURL はアンマウント時にまとめて解放する。
   useEffect(() => {
@@ -747,6 +758,38 @@ export function AgentSessionPanel({
     disabled: composerDisabled,
     maxFileBytes: MAX_ATTACHMENT_BYTES,
     onFileSizeExceeded: reportTooLarge,
+    onDropError: setAttachError,
+  });
+  // デスクトップのネイティブ D&D でゼロコピー参照を許すのは、登録済みワークスペース・管理 worktree と
+  // ローカルセッション自身の作業ディレクトリの配下だけ。SSH リース先のリモートパスは含めない。
+  const localWorkingDir = session?.target.kind === "local" ? session.target.working_dir : undefined;
+  const localWorktreePath = session?.target.kind === "local" ? session.worktree_path : undefined;
+  const allowedRoots = useMemo(
+    () => [
+      ...new Set(
+        [
+          ...Object.values(workspaces).map((workspace) => workspace.root_path),
+          ...Object.values(worktreesByWorkspace).flatMap((worktrees) => worktrees.map((worktree) => worktree.path)),
+          localWorkingDir,
+          localWorktreePath,
+        ].filter((root): root is string => Boolean(root)),
+      ),
+    ],
+    [workspaces, worktreesByWorkspace, localWorkingDir, localWorktreePath],
+  );
+  const { desktopDragActive } = useDesktopComposerFileDrop({
+    sessionId,
+    allowedRoots,
+    onAddHostPaths: (inputs: HostPathAttachmentInput[]) => {
+      for (const input of inputs) {
+        addAttachment({ id: newId(), kind: input.kind, displayName: lastSegment(input.path), hostPath: input.path });
+      }
+    },
+    onAddFiles: addFiles,
+    onError: setAttachError,
+    disabled: composerDisabled,
+    maxFileBytes: MAX_ATTACHMENT_BYTES,
+    onFileSizeExceeded: reportTooLarge,
   });
 
   const renderText = useCallback<RenderText>(
@@ -760,8 +803,7 @@ export function AgentSessionPanel({
   const editPrompt = useCallback(
     (text: string) => {
       setPrompt(text);
-      pendingCursor.current = text.length;
-      textareaRef.current?.focus();
+      editorRef.current?.setSelection(text.length);
     },
     [setPrompt],
   );
@@ -792,6 +834,30 @@ export function AgentSessionPanel({
     }
     return options;
   }, [providerPresets, session?.model_override, session?.driver_id]);
+
+  const workspaceRoot = session?.worktree_path ?? session?.target.working_dir;
+  const linkActions = useMemo<LinkActionContextValue | null>(() => {
+    if (!shellActions || !workspaceId) return null;
+    const scope = { workspaceId, sessionId, workspaceRoot };
+    return {
+      rpc: connection.callRpc,
+      ...scope,
+      onOpenFile: (target) => shellActions.openFile(target, scope),
+      onOpenUrl: shellActions.openUrl,
+      onOpenHtmlInBrowser: (target) => shellActions.openLocalHtml(target, scope),
+    };
+  }, [shellActions, connection, workspaceId, sessionId, workspaceRoot]);
+  const registerGlossaryTerm = useCallback(
+    (term: string, contextExcerpt: string) =>
+      shellActions?.registerGlossaryTerm({
+        term,
+        contextExcerpt,
+        ...(workspaceId ? { workspaceId } : {}),
+        ...(projectId ? { projectId } : {}),
+        sessionId,
+      }),
+    [shellActions, workspaceId, projectId, sessionId],
+  );
 
   if (!session) {
     const placeholder = <div className="panel-placeholder">{hydrated ? t("agent.notFound") : t("agent.loading")}</div>;
@@ -900,7 +966,7 @@ export function AgentSessionPanel({
   const voiceLabel = !voice.supported ? t("composer.voiceUnsupported") : t(voice.listening ? "composer.voiceStop" : "composer.voiceStart");
 
   return (
-    <div className="agent-panel" onFocusCapture={() => void glossary.setContext({ workspaceId: session.workspace_id, projectId, sessionId })}>
+    <div className="agent-panel" data-session-id={sessionId} onFocusCapture={() => void glossary.setContext({ workspaceId: session.workspace_id, projectId, sessionId })}>
       <header className="agent-header">
         <span className="tone-dot" data-tone={tone} />
         <ModelIcon model={session.model_override} driverId={session.driver_id} size={18} />
@@ -929,47 +995,56 @@ export function AgentSessionPanel({
         {paneActions && <PaneActionButtons actions={paneActions} />}
       </header>
 
-      <div
-        ref={scrollRef}
-        className="timeline"
-        aria-live="polite"
-        {...glossaryAnchor.handlers}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
-        }}
-      >
-        {loadError && !timeline ? (
-          <div className="panel-placeholder" role="alert">
-            <p className="mono">{t("agent.loadFailed", { message: loadError })}</p>
-            <button type="button" className="button" onClick={() => void store.ensureSessionEvents(sessionId)}>
-              <Icon name="refresh" />
-              {t("agent.retry")}
-            </button>
-          </div>
-        ) : !timeline?.loaded ? (
-          <p className="panel-placeholder">{t("agent.loading")}</p>
-        ) : timeline.items.length === 0 ? (
-          <p className="panel-placeholder">{t("agent.emptyTimeline")}</p>
-        ) : (
-          timeline.items.map((item) =>
-            item.type === "turn" ? (
-              <Turn
-                key={item.turnId}
-                turn={timeline.turns[item.turnId]}
-                runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
-                annotation={annotation}
-                renderText={renderText}
-                previewImage={previewImage}
-                editDisabled={composerDisabled}
-                onEditPrompt={editPrompt}
-              />
-            ) : (
-              <Notice key={`notice:${item.seqId}`} notice={item.notice} />
-            ),
-          )
-        )}
-      </div>
+      <LinkActionContext.Provider value={linkActions}>
+        <div
+          ref={scrollRef}
+          className="timeline"
+          aria-live="polite"
+          {...glossaryAnchor.handlers}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+          }}
+        >
+          {loadError && !timeline ? (
+            <div className="panel-placeholder" role="alert">
+              <p className="mono">{t("agent.loadFailed", { message: loadError })}</p>
+              <button type="button" className="button" onClick={() => void store.ensureSessionEvents(sessionId)}>
+                <Icon name="refresh" />
+                {t("agent.retry")}
+              </button>
+            </div>
+          ) : !timeline?.loaded ? (
+            <p className="panel-placeholder">{t("agent.loading")}</p>
+          ) : timeline.items.length === 0 ? (
+            <p className="panel-placeholder">{t("agent.emptyTimeline")}</p>
+          ) : (
+            timeline.items.map((item) =>
+              item.type === "turn" ? (
+                <Turn
+                  key={item.turnId}
+                  turn={timeline.turns[item.turnId]}
+                  runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
+                  annotation={annotation}
+                  renderText={renderText}
+                  previewImage={previewImage}
+                  editDisabled={composerDisabled}
+                  onEditPrompt={editPrompt}
+                />
+              ) : (
+                <Notice key={`notice:${item.seqId}`} notice={item.notice} />
+              ),
+            )
+          )}
+        </div>
+      </LinkActionContext.Provider>
+      <GlossarySelectionToolbar
+        containerRef={scrollRef}
+        workspaceId={session.workspace_id}
+        projectId={projectId}
+        sessionId={sessionId}
+        onRegisterRequest={shellActions ? registerGlossaryTerm : undefined}
+      />
       {glossaryAnchor.active && annotation && (
         <Suspense fallback={null}>
           <GlossaryPopover
@@ -989,7 +1064,7 @@ export function AgentSessionPanel({
         </Suspense>
       )}
 
-      <div className="composer" {...dropHandlers}>
+      <div className="composer" data-composer-session-id={sessionId} {...dropHandlers}>
         {readOnly && (
           <p className="inline-notice" role="note">
             {t("agent.readOnlyImport")}
@@ -1022,7 +1097,7 @@ export function AgentSessionPanel({
           onFileSizeExceeded={reportTooLarge}
           onRemove={removeAttachment}
           disabled={composerDisabled}
-          dragActive={dragActive}
+          dragActive={dragActive || desktopDragActive}
         />
         <div className="composer-input">
           <PromptAutocompletePopover
@@ -1032,25 +1107,26 @@ export function AgentSessionPanel({
             onSearchFiles={searchFiles}
             onListSkills={listSkills}
             onInsertText={(next, cursor) => {
-              pendingCursor.current = cursor;
               setCursorPos(cursor);
               setPrompt(next);
+              editorRef.current?.setSelection(cursor);
             }}
           />
-          <textarea
-            ref={textareaRef}
+          <ComposerMarkdownEditor
+            ref={editorRef}
             value={prompt}
             rows={3}
             aria-label={t("agent.promptLabel")}
             placeholder={t("composer.placeholder")}
             disabled={composerDisabled}
-            onChange={(e) => {
-              setPrompt(e.target.value);
-              setCursorPos(e.target.selectionStart);
+            onChange={(next, cursor) => {
+              setPrompt(next);
+              setCursorPos(cursor);
             }}
-            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart)}
+            onSelect={(start) => setCursorPos(start)}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
+            previewImage={previewImage}
           />
           {voice.listening && voice.interimTranscript && <p className="composer-interim muted">{voice.interimTranscript}</p>}
         </div>
@@ -1064,6 +1140,7 @@ export function AgentSessionPanel({
             disabled={composerDisabled || settingAction.pending}
           />
           {contextIndicator}
+          <ComposerInputModeToggle mode={composerInputMode} onModeChange={setComposerInputMode} disabled={composerDisabled} />
           <button
             type="button"
             className="nx-composer-icon-btn composer-voice"

@@ -153,11 +153,12 @@ describe("CoreStore", () => {
     const timeline = store.getState().sessionTurns.s1;
     const turn = timeline.turns.t1;
     expect(turn.userMessage).toBe("hello");
+    // ライブイベントはエンベロープの `timestamp_ms`（このテストでは seq_id と同値）で断片の開始・更新時刻を記録する。
     expect(turn.parts).toEqual([
-      { kind: "thought", text: "think more" },
-      { kind: "text", text: "Hi there" },
-      { kind: "tool", callId: "c1" },
-      { kind: "text", text: "Done." },
+      { kind: "thought", text: "think more", startedAtMs: 3, updatedAtMs: 4 },
+      { kind: "text", text: "Hi there", startedAtMs: 5, updatedAtMs: 6 },
+      { kind: "tool", callId: "c1", startedAtMs: 7, updatedAtMs: 10 },
+      { kind: "text", text: "Done.", startedAtMs: 11, updatedAtMs: 11 },
     ]);
     expect(turn.toolCalls.c1).toEqual({
       callId: "c1",
@@ -293,6 +294,35 @@ describe("CoreStore", () => {
 
     expect(textOf(store)).toBe("xy");
     expect(store.getState().sessionTurns.s1.loaded).toBe(true);
+  });
+
+  it("履歴の created_at_ms と取得中に届いたライブイベントの timestamp_ms を作業経過の時刻へ伝える", async () => {
+    let resolveEvents!: (value: unknown) => void;
+    const fake = fakeRpc({ "session.events": () => new Promise((resolve) => (resolveEvents = resolve)) });
+    const store = new CoreStore(fake.rpc);
+    store.onEnvelope(connected(0));
+    await flush();
+    const loading = store.ensureSessionEvents("s1");
+
+    store.onEnvelope({
+      seq_id: 2,
+      timestamp_ms: 95_000,
+      event: { type: "agent_event", session_id: "s1", event: { kind: "tool_call_completed", turn_id: "t1", call_id: "c1", is_error: false } },
+    });
+    resolveEvents({
+      events: [
+        {
+          ...persisted(1, { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "read", arguments_json: "{}" }),
+          created_at_ms: 5_000,
+        },
+      ],
+      has_more: false,
+    });
+    await loading;
+
+    expect(store.getState().sessionTurns.s1.turns.t1.parts).toEqual([
+      { kind: "tool", callId: "c1", startedAtMs: 5_000, updatedAtMs: 95_000 },
+    ]);
   });
 
   it("ハイドレーション中に届いた封筒は完了後に適用する", async () => {

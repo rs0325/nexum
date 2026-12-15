@@ -30,7 +30,7 @@
 | **クラウド接続（GCP / AWS / Colab）** | 薄アダプター | 公式 CLI: **`gcloud`** (IAP) / **`aws` + `session-manager-plugin`** (SSM) | IAP や SSM のプロトコル・IAM 認証は再実装せず、公式 CLI の標準入出力トンネル上に `russh` を通す薄いコネクタのみ実装。 |
 | **OS ユーザー排他貸出（Lease）** | **自作（中核差別化）** | **`nexum-lease`**（自作）+ `sqlx` | `host + os_user + scope` の排他ロック、フェンシングトークン（`lease_epoch`）、待機キュー、TTL / 切断自動解放、強制回収、監査ログを実装。 |
 | **DB 永続化 & 対象 DB 管理** | 再利用 + 薄アダプター | **`sqlx`** (`MIT OR Apache-2.0`), **`sqlparser`** (`Apache-2.0`) | Nexum 状態 DB（SQLite 既定 / PostgreSQL 共有）は `sqlx`。対象 DB 閲覧・承認付き MCP は `sqlparser` で Fail-Closed 読取/更新判定。 |
-| **画面分割 / 視覚 Canvas / 多言語** | 再利用 | **`dockview-react`** (`MIT` core), **`@xyflow/react`** (`MIT` core), **`i18next`** (`MIT`) | 有償版パッケージは使用禁止。3 ビューを同一正規化ストアから投影する統合層のみ自作。 |
+| **画面分割 / 視覚 Canvas / 多言語** | 自作 + 再利用 | フラット座標投影型最大 4 ペイン分割（自作）、**`@xyflow/react`** (`MIT` core)、**`i18next`** (`MIT`) | 有償版パッケージは使用禁止。上部タブレスのフラット座標投影型分割および 3 ビューを同一正規化ストアから投影する統合層を自作。 |
 | **スマホ遠隔 / 認証 / Web Push** | 再利用 + 薄アダプター | **Tailscale** + **`p256` / `aes-gcm` / `ciborium` / `hkdf` / `hmac` / `qrcode`** (`MIT OR Apache-2.0`) | 到達と TLS 証明書は `tailscale serve` / HTTPS リバースプロキシに委譲。純 Rust WebAuthn Passkey、`__Host-` Cookie、自己完結 ECDSA P-256 VAPID Web Push（RFC 8291/8292）を統合。 |
 
 ### 1.3 ライセンス方針（純 MIT 維持とサードパーティ通知）
@@ -41,7 +41,7 @@
 3. **配布バイナリでの通知同梱と閲覧経路**: 純 Node.js スクリプト **`scripts/generate-third-party-notices.mjs`**（CI では `--check` モードで差分ゼロを検証）から **`THIRD_PARTY_NOTICES.html`**（各依存ライセンス全文・`NOTICE` を統合）を自動生成します。
    - Tauri `bundle.resources` 経由でデスクトップ配布物へ同梱
    - `nexumd` の `GET /notices` および `GET /third-party-notices.html` で配信
-   - Web UI トップバーの **About / サードパーティライセンス** モーダルから閲覧可能
+   - Web UI の設定モーダル内 **アプリ情報 / サードパーティライセンス** から閲覧可能
 
 ---
 
@@ -97,7 +97,7 @@ flowchart LR
 
 1. **2 段階トレイ常駐**: ウィンドウ閉鎖直後は Stage 1 として非表示化（`hide`）し、短時間内の再表示を即座に復帰（実測中央値 `7 ms`）。アイドルタイムアウト到達時またはトレイメニュー操作時に Stage 2 として WebView を破棄して OS へメモリを返却し、`nexumd`（実測アイドル RSS 中央値 `10.89 MB`）とトレイのみ常駐。
 2. **コールドスタート並列化**: `nexum-desktop` が `nexumd` を非表示（Windows は `CREATE_NO_WINDOW`、Unix 系は独立セッション）で並列起動しつつ WebView を初期化（実測中央値 `788 ms`、基準 `< 800 ms`）。
-3. **遅延ロード徹底**: `@xyflow/react`、`@xterm/xterm`、`mermaid`、差分ビューア、SFTP / DB Inspector、7 軸ハーネスエディタ、右インスペクタペイン、各種モーダル（設定・終了確認・プロジェクト管理・セッション作成・辞書・更新・リソースモニター・遠隔設定・インポート等）の **24 遅延チャンク** を初期バンドルから分離し、`apps/web/scripts/check-bundle-size.mjs` で初期バンドル `< 150 KB gzip` および各遅延チャンクの非混入・存在を CI で継続監視。
+3. **遅延ロード徹底**: `@xyflow/react`、`@xterm/xterm`、`mermaid`、差分ビューア、SFTP / DB Inspector、7 軸ハーネスエディタ、右インスペクタペイン、左サイドバー、インアプリファイルビューア、統合ブラウザー、各種独立モーダル（使用量・GitHub・リモートツール・設定・キーバインド・終了確認・プロジェクト管理・セッション作成・辞書・更新・リソースモニター・遠隔設定・インポート等）の **31 遅延チャンク** を初期バンドルから分離し、`apps/web/scripts/check-bundle-size.mjs` で初期バンドル `< 150 KB gzip` および各遅延チャンクの非混入・存在を CI で継続監視。
 
 ---
 
@@ -107,7 +107,7 @@ flowchart LR
 
 ```text
 nexum/
-├── VERSION                      # SimVer 正本 ("1.0")
+├── VERSION                      # SimVer 正本 ("1.5")
 ├── LICENSE                      # MIT (リポジトリ自身のソースコード)
 ├── THIRD_PARTY_NOTICES.html     # 自動生成サードパーティライセンス通知
 ├── deny.toml                    # cargo-deny ライセンス・脆弱性・ソース制限
@@ -129,13 +129,13 @@ nexum/
 ├── crates/
 │   ├── nexum-contracts/         # 共有 RPC 型・AgentEvent・Lease・Harness・PWA 型 (TS 生成正本)
 │   ├── nexum-core/              # セッション・Attention Inbox・Brand/Presets・SecretStore・トレイト
-│   ├── nexum-storage/           # sqlx 永続化 (SQLite 0001-0005 / PostgreSQL migrations_pg/0001)
+│   ├── nexum-storage/           # sqlx 永続化 (SQLite 0001-0009 / PostgreSQL migrations_pg/0001)
 │   ├── nexum-harness/           # 内蔵 7 軸カスタム可能ハーネス (genai + rmcp + 6 hooks + DAG)
 │   ├── nexum-drivers/           # 外部エージェント接続 (AcpDriver / ClaudeCliDriver / Mock / PTY / worktree)
 │   ├── nexum-lease/             # 排他貸出ステートマシン・フェンシング・待機キュー・秘密マスク監査ログ
 │   ├── nexum-remote/            # russh + russh-sftp + ProxyCommand/IAP/SSM ストリーム接続
 │   ├── nexum-db-inspector/      # 対象ワークスペース DB 接続・sqlparser Fail-Closed 分類・承認 MCP
-│   ├── nexum-importer/          # 他アプリ読み取り専用インポータ (Codex/Gemini/OpenCode/Claude/T3)
+│   ├── nexum-importer/          # 他アプリ読み取り専用インポータ (12 ツール対応・大容量 SQLite WAL MVCC 読取)
 │   ├── nexum-extensions/        # [フォーク境界3] 追加 Driver/Cloud/Importer 登録点 (registry.rs)
 │   ├── nexumd/                  # 常駐デーモン + HTTP/WS/PWA 配信 + QR/Passkey + VAPID Web Push
 │   └── nexum-desktop/           # Tauri v2 デスクトップシェル・2 段階トレイ常駐
@@ -202,7 +202,7 @@ nexum/
 
 ### 5.4 Attention Inbox & 3 ビュー即時切替
 
-- WebSocket（`seq_id` 連番保証）同期の単一正規化ストアから **Workspace Dock**（`dockview-react`）、**Workflow Canvas**（`@xyflow/react`）、**Triage Inbox**（ワンキー回答）を即時切替。
+- WebSocket（`seq_id` 連番保証）同期の単一正規化ストアから **Workspace Dock**（上部タブレス・最大 4 ペインのフラット座標投影型リサイズ分割、分割/閉鎖時アンマウントゼロ）、**Workflow Canvas**（`@xyflow/react` 4 スコープ表示・ノード「開く」・モデル/稼働時間表示）、**Triage Inbox**（ワンキー回答）を即時切替。
 - 5 状態カラー（実行中 = 青、回答待ち = 琥珀色、リース待機 = 紫、完了 = 緑、異常 = 赤）を `branding/theme.css` で統一管理。
 
 ### 5.5 スマホ遠隔操作（App Store 不要）
@@ -213,29 +213,34 @@ nexum/
 
 ### 5.6 セッション移植・多言語（i18n）・SimVer・Post-v1.0 境界
 
-- **セッション移植 (`crates/nexum-importer`)**: Codex / Gemini CLI / OpenCode / Claude Code / T3 Code の会話ログを読み取り専用インポート（非公開内部 DB 書き換えなし）。
+- **セッション移植 (`crates/nexum-importer`)**: 12 ツールの会話ログを読み取り専用インポート（大容量 SQLite のゼロコピー WAL MVCC 読取対応、非公開内部 DB 書き換えなし）。
 - **多言語（i18n）**: `ja`（第一基準）と `en` を同梱。
-- **SimVer (`MAJOR.MINOR`)**: `VERSION` = `1.0`、3 桁マニフェスト = `1.0.0`。`scripts/check-simver.mjs` で一致検証。
+- **SimVer (`MAJOR.MINOR`)**: `VERSION` = `1.5`、3 桁マニフェスト = `1.5.0`。`scripts/check-simver.mjs` で一致検証。
 - **汎用仮想画面確認システム（Post-v1.0 / `1.1+` 境界）**: `v1.0` 時点では VNC / WebRTC クレートや未使用の空抽象を導入していません。既存機構（Dock パネル URI、WS バイナリストリーム路、Lease サブスコープ）の延長上で、`1.1+` にて `crates/nexum-display` として非破壊追加できる境界のみ維持します。
 
 ### 5.7 `v1.5` 拡張契約・Desktop 統合・セキュリティ設計
 
-- **新規 RPC（19 メソッド）**:
+- **新規 RPC（21 メソッド）**:
   - 論理プロジェクト: `project.list`, `project.create`, `project.update`, `project.delete`, `project.reorder`
   - ワークスペース拡張: `workspace.update`, `workspace.reorder`, `workspace.search_files`, `workspace.list_skills`
   - セッション / PTY 拡張: `session.update`, `session.delete`, `session.set_completed`, `session.reorder`, `session.stage_attachment`, `pty.delete`
-  - 4 スコープ辞書 & ローカル画像プレビュー: `glossary.import_scope`, `fs.preview_image`
+  - 4 スコープ辞書 & ファイル閲覧 / 画像プレビュー: `glossary.import_scope`, `fs.preview_image`, `fs.read_file`, `fs.list_dir`
   - 右インスペクタ集計: `github.summary`, `usage.summary`
 - **新規 `DaemonEvent`（8 種）**:
   - `ProjectUpdated`, `ProjectDeleted`, `ProjectsReordered`, `WorkspacesReordered`, `SessionsReordered`, `SessionDeleted`, `PtyDeleted`, `GlossaryUpdated`
 - **初期バンドル予算 & 遅延チャンク監視**:
-  - `apps/web/scripts/check-bundle-size.mjs` により初期ロード JS/CSS 合計を **`< 150 KB gzip`** に制限し、`LAZY_LIBRARIES` に登録した **24 遅延チャンク**（`mermaid`・`RightInspectorPane`・`SettingsModal`・`CloseConfirmModal`・`ProjectManageModal`・`SessionCreateModal` 等を含む）の初期混入およびチャンク欠落を自動検証。
-- **Desktop カスタム統合タイトルバー・終了選択・隔離 `--data-dir` 起動（`crates/nexum-desktop`）**:
-  - **カスタム統合タイトルバー IPC**: 許可オリジンのメインウィンドウ（`ensure_authorized_main_window`）からのみ最小化・最大化トグル・閉鎖・ドラッグ開始 IPC を受理し、ウィンドウ状態変化を `maximize_changed` イベントで同期。
+  - `apps/web/scripts/check-bundle-size.mjs` により初期ロード JS/CSS 合計を **`< 150 KB gzip`** に制限し、`LAZY_LIBRARIES` に登録した **31 遅延チャンク**（`WorkspaceDockView`・`Sidebar`・`mermaid`・`RightInspectorPane`・`SettingsModal`・`KeybindingsSettingsPanel`・`UsageModal`・`GithubModal`・`RemoteToolsModal`・`FileViewerModal`・`IntegratedBrowserModal`・`CloseConfirmModal`・`ProjectManageModal`・`SessionCreateModal` 等を含む）の初期混入およびチャンク欠落を自動検証。
+- **UI アーキテクチャ刷新（`apps/web`）**:
+  - **40px 単一行カスタムタイトルバー**: 非最大化時の折返し・縦伸びを解消し、空白領域の標準右クリックメニューを抑止。
+  - **タブレス最大 4 分割 Workspace Dock**: フラット座標投影型のリサイズ分割で、分割・閉鎖時に既存ペインをアンマウントせずに状態を保持。
+  - **独立モーダル群 & 左縦タブ 10 カテゴリ統合設定モーダル**: SVG グラフ版「使用量・上限」、GitHub、「ハーネス設定」、縦タブ「リモートツール」を独立モーダル化し、一般・外観・プロンプト・全 22 操作キーボード録音キーバインド・通知音・辞書（700 語内蔵・ドラッグ選択登録）・遠隔アクセス・会話の引き継ぎ・閉じ方・アプリ情報を左縦タブ 10 カテゴリ統合設定モーダルへ集約。
+- **Desktop カスタム統合タイトルバー・ネイティブ DragDrop・終了選択・隔離 `--data-dir` 起動（`crates/nexum-desktop`）**:
+  - **カスタム統合タイトルバー & 外部起動 IPC**: 許可オリジンのメインウィンドウ（`ensure_authorized_main_window`）からのみ最小化・最大化トグル・閉鎖・ドラッグ開始・外部エディタ / URL 起動 IPC を受理し、ウィンドウ状態変化を `maximize_changed` イベントで同期。
+  - **ネイティブ `DragDrop` 連携**: OS エクスプローラーからのファイル / フォルダドロップを WebView へ橋渡しし、ワークスペース境界外ファイルも一時許可証付きで安全に添付ステージング。
   - **終了選択永続化（`close_behavior.rs`）**: `<data_dir>/desktop-settings.json`（最大 16 KiB、スキーマ版管理）に `ask`（既定）/ `tray` / `quit_app` / `quit_all` を原子的書込で保存。`ask` 時は WebView 側の確認モーダルへ委譲し、UI 未準備時でも安全なフォールバック動作を維持。
   - **隔離 `--data-dir` / `NEXUM_DATA_DIR` 起動**: 既定データディレクトリ以外が指定された場合は単一インスタンスロックを通常起動と分離し、子 `nexumd` のデータ保存先および OS WebView のユーザーデータプロファイルを当該 `--data-dir` 配下へ隔離して、本番環境へ影響せず検証・複数環境並走が可能。
 - **多層防御セキュリティ**:
-  - `fs.preview_image` はワークスペース境界外の参照・シンボリックリンク逸脱・未許可 MIME・サイズ上限超過を拒否。Web UI の HTML+CSS プレビューはサンドボックス化 `iframe` で隔離描画。
+  - `fs.preview_image` および 5 層防御 `fs.read_file` / `fs.list_dir` は、パス正規化・シンボリックリンク / リパースポイント逸脱遮断・ワークスペース境界制限・秘密ファイル拒否・MIME / サイズ / バイナリ制御を適用。Web UI の HTML+CSS プレビューはサンドボックス化 `iframe` で隔離描画。
 
 ---
 
