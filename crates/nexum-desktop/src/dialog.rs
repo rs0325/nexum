@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nexum_core::security::strip_windows_verbatim_prefix;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, State, Webview};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tokio::sync::oneshot;
 
-use crate::window::{MAIN_WINDOW_LABEL, is_allowed_webview_url};
+use crate::window::ensure_authorized_main_webview;
 
 /// ファイル選択ダイアログへ登録できるフィルタの最大件数。
 pub const MAX_DIALOG_FILTERS: usize = 8;
@@ -102,19 +102,6 @@ impl Drop for DialogBusyGuard<'_> {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::Release);
     }
-}
-
-/// 許可オリジンのメインウィンドウからの呼び出しのみを通過させる検証ヘルパー。
-fn ensure_authorized_main_window(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() != MAIN_WINDOW_LABEL
-        || !window
-            .url()
-            .ok()
-            .is_some_and(|u| is_allowed_webview_url(&u))
-    {
-        return Err("unauthorized webview origin".to_owned());
-    }
-    Ok(())
 }
 
 /// Windows verbatim プレフィックスを除去し、OS 正規区切り文字へ統一したディレクトリパスを返す。
@@ -381,18 +368,19 @@ pub fn normalize_picked_file_path(picked: FilePath) -> Result<String, String> {
 /// OS ネイティブのフォルダ選択ダイアログを非ブロッキングで起動する Tauri コマンド。
 #[tauri::command]
 pub async fn desktop_pick_directory(
-    window: WebviewWindow,
+    webview: Webview,
     app: AppHandle,
     state: State<'_, DialogState>,
     default_path: Option<String>,
     title: Option<String>,
 ) -> Result<PickPathResult, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     let Ok(_guard) = DialogBusyGuard::try_acquire(&state) else {
         return Ok(PickPathResult::canceled());
     };
 
-    let mut builder = app.dialog().file().set_parent(&window);
+    let parent_window = webview.window();
+    let mut builder = app.dialog().file().set_parent(&parent_window);
     if let Some(sanitized_title) = sanitize_dialog_title(title) {
         builder = builder.set_title(sanitized_title);
     }
@@ -416,19 +404,20 @@ pub async fn desktop_pick_directory(
 /// OS ネイティブのファイル選択ダイアログを非ブロッキングで起動する Tauri コマンド。
 #[tauri::command]
 pub async fn desktop_pick_file(
-    window: WebviewWindow,
+    webview: Webview,
     app: AppHandle,
     state: State<'_, DialogState>,
     default_path: Option<String>,
     title: Option<String>,
     filters: Option<Vec<DialogFileFilterInput>>,
 ) -> Result<PickPathResult, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     let Ok(_guard) = DialogBusyGuard::try_acquire(&state) else {
         return Ok(PickPathResult::canceled());
     };
 
-    let mut builder = app.dialog().file().set_parent(&window);
+    let parent_window = webview.window();
+    let mut builder = app.dialog().file().set_parent(&parent_window);
     if let Some(sanitized_title) = sanitize_dialog_title(title) {
         builder = builder.set_title(sanitized_title);
     }

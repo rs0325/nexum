@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use nexum_contracts::NexumBootstrapConfig;
 use tauri::{
-    AppHandle, DragDropEvent, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, DragDropEvent, Manager, Webview, WebviewUrl, WebviewWindowBuilder, Window,
+    WindowEvent,
 };
 
 use crate::brand::BrandConfig;
@@ -85,8 +86,25 @@ pub fn is_allowed_webview_url(url: &tauri::Url) -> bool {
     )
 }
 
+/// 許可オリジンのメイン WebView からの呼び出しのみを通過させる共通検証ヘルパー。
+///
+/// 子 WebView（統合ブラウザー等）共存中は親ウィンドウに対して `is_webview_window()` が `false` に
+/// 変化するため、全コマンドで `tauri::Webview` を受け取り本関数でラベル・親ウィンドウ・オリジンを検証する。
+pub fn ensure_authorized_main_webview(webview: &Webview) -> Result<(), String> {
+    if webview.label() != MAIN_WINDOW_LABEL
+        || webview.window().label() != MAIN_WINDOW_LABEL
+        || !webview
+            .url()
+            .ok()
+            .is_some_and(|u| is_allowed_webview_url(&u))
+    {
+        return Err("unauthorized webview origin".to_owned());
+    }
+    Ok(())
+}
+
 /// JS 文字列内へ安全に埋め込むため `<`, `>`, `\u{2028}`, `\u{2029}` をエスケープする。
-fn escape_json_for_js(raw_json: &str) -> String {
+pub(crate) fn escape_json_for_js(raw_json: &str) -> String {
     raw_json
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
@@ -117,6 +135,8 @@ var updaterListeners = [];\n\
 var closeListeners = [];\n\
 var maximizeListeners = [];\n\
 var fileDropListeners = [];\n\
+var browserListeners = [];\n\
+var speechListeners = [];\n\
 window.__NEXUM_GET_BOOTSTRAP__ = function(opts) {{ \
 if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
 return window.__TAURI_INTERNALS__.invoke(\"get_bootstrap_config\", {{ refresh: !!(opts && opts.refresh) }}).then(function(cfg) {{ window.__NEXUM_BOOTSTRAP__ = cfg; return cfg; }}); \
@@ -316,6 +336,94 @@ return window.__TAURI_INTERNALS__.invoke(\"desktop_read_dropped_file\", {{ path:
 return Promise.reject(new Error(\"tauri invoke unavailable\")); \
 }} \
 }};\n\
+window.__NEXUM_TRIGGER_BROWSER_EVENT__ = function(event) {{ \
+var list = browserListeners.slice(); \
+for (var i = 0; i < list.length; i++) {{ try {{ list[i](event); }} catch (_) {{}} }} \
+}};\n\
+window.__NEXUM_BROWSER__ = {{ \
+open: function(url, bounds) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_browser_open\", {{ url: url, bounds: bounds }}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+navigate: function(url) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_browser_navigate\", {{ url: url }}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+setBounds: function(bounds) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_browser_set_bounds\", {{ bounds: bounds }}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+setVisible: function(visible) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_browser_set_visible\", {{ visible: !!visible }}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+goBack: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_browser_go_back\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+goForward: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_browser_go_forward\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+reload: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_browser_reload\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+close: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_browser_close\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+onEvent: function(cb) {{ \
+if (typeof cb !== \"function\") {{ return function(){{}}; }} \
+browserListeners.push(cb); \
+return function() {{ var idx = browserListeners.indexOf(cb); if (idx >= 0) {{ browserListeners.splice(idx, 1); }} }}; \
+}} \
+}};\n\
+window.__NEXUM_TRIGGER_SPEECH_EVENT__ = function(event) {{ \
+var list = speechListeners.slice(); \
+for (var i = 0; i < list.length; i++) {{ try {{ list[i](event); }} catch (_) {{}} }} \
+}};\n\
+window.__NEXUM_SPEECH__ = {{ \
+status: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_speech_status\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+start: function(lang) {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_speech_start\", {{ lang: lang === undefined ? null : lang }}); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+stop: function() {{ \
+if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_speech_stop\"); \
+}} \
+return Promise.reject(new Error(\"tauri invoke unavailable\")); \
+}}, \
+onEvent: function(cb) {{ \
+if (typeof cb !== \"function\") {{ return function(){{}}; }} \
+speechListeners.push(cb); \
+return function() {{ var idx = speechListeners.indexOf(cb); if (idx >= 0) {{ speechListeners.splice(idx, 1); }} }}; \
+}} \
+}};\n\
 }})();"
     )
 }
@@ -329,12 +437,12 @@ pub fn build_updater_state_push_script(snapshot: &UpdaterStateSnapshot) -> Optio
     ))
 }
 
-/// メインウィンドウが存在し許可オリジンにいる場合のみ、アップデータ状態スナップショットを WebView へ通知する。
+/// メイン WebView が存在し許可オリジンにいる場合のみ、アップデータ状態スナップショットを WebView へ通知する。
 pub fn emit_updater_state(app: &AppHandle, snapshot: &UpdaterStateSnapshot) {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+    let Some(webview) = app.get_webview(MAIN_WINDOW_LABEL) else {
         return;
     };
-    if !window
+    if !webview
         .url()
         .ok()
         .is_some_and(|u| is_allowed_webview_url(&u))
@@ -342,7 +450,7 @@ pub fn emit_updater_state(app: &AppHandle, snapshot: &UpdaterStateSnapshot) {
         return;
     }
     if let Some(script) = build_updater_state_push_script(snapshot) {
-        let _ = window.eval(script);
+        let _ = webview.eval(script);
     }
 }
 
@@ -351,19 +459,19 @@ pub fn build_close_requested_push_script() -> &'static str {
     "window.__NEXUM_TRIGGER_CLOSE_REQUESTED__ && window.__NEXUM_TRIGGER_CLOSE_REQUESTED__();"
 }
 
-/// メインウィンドウが存在し許可オリジンにいる場合のみ、閉鎖確認イベントを WebView へ通知する。
+/// メイン WebView が存在し許可オリジンにいる場合のみ、閉鎖確認イベントを WebView へ通知する。
 pub fn emit_close_requested(app: &AppHandle) -> bool {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+    let Some(webview) = app.get_webview(MAIN_WINDOW_LABEL) else {
         return false;
     };
-    if !window
+    if !webview
         .url()
         .ok()
         .is_some_and(|u| is_allowed_webview_url(&u))
     {
         return false;
     }
-    window.eval(build_close_requested_push_script()).is_ok()
+    webview.eval(build_close_requested_push_script()).is_ok()
 }
 
 /// 最大化状態の変化を WebView へ安全にプッシュする JS 文を生成する。
@@ -373,19 +481,19 @@ pub fn build_maximize_changed_push_script(maximized: bool) -> String {
     )
 }
 
-/// メインウィンドウが存在し許可オリジンにいる場合のみ、最大化状態変化を WebView へ通知する。
+/// メイン WebView が存在し許可オリジンにいる場合のみ、最大化状態変化を WebView へ通知する。
 pub fn emit_maximize_changed(app: &AppHandle, maximized: bool) {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+    let Some(webview) = app.get_webview(MAIN_WINDOW_LABEL) else {
         return;
     };
-    if !window
+    if !webview
         .url()
         .ok()
         .is_some_and(|u| is_allowed_webview_url(&u))
     {
         return;
     }
-    let _ = window.eval(build_maximize_changed_push_script(maximized));
+    let _ = webview.eval(build_maximize_changed_push_script(maximized));
 }
 
 /// ファイル D&D ペイロードを WebView へ安全にプッシュする JS 文を生成する。
@@ -397,12 +505,12 @@ pub fn build_file_drop_push_script(payload: &DesktopFileDropPayload) -> Option<S
     ))
 }
 
-/// メインウィンドウが存在し許可オリジンにいる場合のみ、ファイル D&D イベントを WebView へ通知する。
+/// メイン WebView が存在し許可オリジンにいる場合のみ、ファイル D&D イベントを WebView へ通知する。
 pub fn emit_file_drop(app: &AppHandle, payload: &DesktopFileDropPayload) -> bool {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+    let Some(webview) = app.get_webview(MAIN_WINDOW_LABEL) else {
         return false;
     };
-    if !window
+    if !webview
         .url()
         .ok()
         .is_some_and(|u| is_allowed_webview_url(&u))
@@ -410,7 +518,7 @@ pub fn emit_file_drop(app: &AppHandle, payload: &DesktopFileDropPayload) -> bool
         return false;
     }
     if let Some(script) = build_file_drop_push_script(payload) {
-        return window.eval(script).is_ok();
+        return webview.eval(script).is_ok();
     }
     false
 }
@@ -429,6 +537,8 @@ pub fn execute_close_action(app: &AppHandle, action: CloseAction) {
             if !state.try_begin_shutdown() {
                 return;
             }
+            crate::speech::stop_active_recognition(app);
+            crate::browser::close_integrated_browser(app);
             state.request_explicit_exit();
             app.exit(0);
         }
@@ -437,9 +547,11 @@ pub fn execute_close_action(app: &AppHandle, action: CloseAction) {
             if !state.try_begin_shutdown() {
                 return;
             }
+            crate::speech::stop_active_recognition(app);
+            crate::browser::close_integrated_browser(app);
             // 体感応答としてメインウィンドウを即座に非表示化するが、
             // explicit_exit はデーモン停止完了後の app_handle.exit(0) 直前まで立てない。
-            if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            if let Some(window) = app.get_window(MAIN_WINDOW_LABEL) {
                 let _ = window.hide();
             }
             let app_handle = app.clone();
@@ -465,7 +577,7 @@ pub fn execute_close_action(app: &AppHandle, action: CloseAction) {
 pub fn handle_main_window_close_request(app: &AppHandle) -> bool {
     let state = app.state::<AppRuntimeState>();
     let allowed_origin = app
-        .get_webview_window(MAIN_WINDOW_LABEL)
+        .get_webview(MAIN_WINDOW_LABEL)
         .and_then(|w| w.url().ok())
         .is_some_and(|u| is_allowed_webview_url(&u));
 
@@ -508,7 +620,7 @@ pub fn show_or_create_main_window(
     app: &AppHandle,
     brand: &BrandConfig,
     visible: bool,
-) -> tauri::Result<Option<WebviewWindow>> {
+) -> tauri::Result<Option<Window>> {
     let state = app.state::<AppRuntimeState>();
     match state.residency.begin_show_or_reopen(visible) {
         ShowAction::QueuedAfterRelease | ShowAction::AlreadyCreating => {
@@ -518,15 +630,18 @@ pub fn show_or_create_main_window(
             was_hidden,
             reopen_seq,
         } => {
-            if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+            if let Some(window) = app.get_window(MAIN_WINDOW_LABEL) {
                 if visible {
                     let _ = window.show();
                     let _ = window.unminimize();
                     let _ = window.set_focus();
+                    crate::browser::restore_integrated_browser_after_tray(app);
                 }
-                if was_hidden || state.bench.is_enabled() {
+                if (was_hidden || state.bench.is_enabled())
+                    && let Some(webview) = app.get_webview(MAIN_WINDOW_LABEL)
+                {
                     let hidden_bench = !visible;
-                    let _ = window.eval(format!(
+                    let _ = webview.eval(format!(
                         "window.__NEXUM_TRIGGER_WARM_SHOWN__ && window.__NEXUM_TRIGGER_WARM_SHOWN__({reopen_seq}, {hidden_bench});"
                     ));
                 }
@@ -573,7 +688,7 @@ pub fn show_or_create_main_window(
             }
         }
         WindowEvent::Resized(_) => {
-            if let Some(win) = app_for_event.get_webview_window(MAIN_WINDOW_LABEL)
+            if let Some(win) = app_for_event.get_window(MAIN_WINDOW_LABEL)
                 && let Ok(maximized) = win.is_maximized()
             {
                 let st = app_for_event.state::<AppRuntimeState>();
@@ -583,13 +698,20 @@ pub fn show_or_create_main_window(
             }
         }
         WindowEvent::DragDrop(drag_event) => {
-            let Some(win) = app_for_event.get_webview_window(MAIN_WINDOW_LABEL) else {
+            let Some(webview) = app_for_event.get_webview(MAIN_WINDOW_LABEL) else {
                 return;
             };
-            if !win.url().ok().is_some_and(|u| is_allowed_webview_url(&u)) {
+            if !webview
+                .url()
+                .ok()
+                .is_some_and(|u| is_allowed_webview_url(&u))
+            {
                 return;
             }
-            let scale_factor = win.scale_factor().unwrap_or(1.0);
+            let scale_factor = app_for_event
+                .get_window(MAIN_WINDOW_LABEL)
+                .and_then(|win| win.scale_factor().ok())
+                .unwrap_or(1.0);
             let runtime_state = app_for_event.state::<AppRuntimeState>();
             let payload = match drag_event {
                 DragDropEvent::Enter { paths, position } => {
@@ -634,6 +756,8 @@ pub fn show_or_create_main_window(
             let _ = emit_file_drop(&app_for_event, &payload);
         }
         WindowEvent::Destroyed => {
+            crate::speech::stop_active_recognition(&app_for_event);
+            crate::browser::close_integrated_browser(&app_for_event);
             let st = app_for_event.state::<AppRuntimeState>();
             st.set_close_dialog_ready(false);
             let pending = st.residency.complete_release();
@@ -661,18 +785,21 @@ pub fn show_or_create_main_window(
         }
         let _ = window.set_focus();
     }
-    Ok(Some(window))
+    Ok(app.get_window(MAIN_WINDOW_LABEL))
 }
 
 /// Stage 1: メインウィンドウを即座に非表示化し、アイドル解放タイマーを開始する（`0` 秒時は即 Stage 2）。
 pub fn hide_main_window_to_tray(app: &AppHandle) -> bool {
+    crate::speech::stop_active_recognition(app);
+    crate::browser::hide_integrated_browser(app);
+
     let state = app.state::<AppRuntimeState>();
     let idle_secs = state.residency.idle_release_secs();
     if idle_secs == 0 {
         return release_main_window_webview(app);
     }
 
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+    if let Some(window) = app.get_window(MAIN_WINDOW_LABEL) {
         let Some(expected_gen) = state.residency.enter_hidden_warm() else {
             return false;
         };
@@ -697,7 +824,10 @@ pub fn hide_main_window_to_tray(app: &AppHandle) -> bool {
 
 /// Stage 2: メインウィンドウの WebView を明示的に完全破棄し、OS へメモリを返却する。
 pub fn release_main_window_webview(app: &AppHandle) -> bool {
-    if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
+    crate::speech::stop_active_recognition(app);
+    crate::browser::close_integrated_browser(app);
+
+    if app.get_window(MAIN_WINDOW_LABEL).is_none() {
         return false;
     }
     let state = app.state::<AppRuntimeState>();
@@ -717,6 +847,9 @@ fn destroy_main_window_on_main_thread(
     let app_destroy = app.clone();
     let brand_destroy = brand.clone();
     let _ = app.run_on_main_thread(move || {
+        crate::speech::stop_active_recognition(&app_destroy);
+        crate::browser::close_integrated_browser(&app_destroy);
+
         let state = app_destroy.state::<AppRuntimeState>();
         if !state
             .residency
@@ -724,7 +857,7 @@ fn destroy_main_window_on_main_thread(
         {
             return;
         }
-        let destroy_fallback = match app_destroy.get_webview_window(MAIN_WINDOW_LABEL) {
+        let destroy_fallback = match app_destroy.get_window(MAIN_WINDOW_LABEL) {
             Some(win) => win.destroy().is_err(),
             None => true,
         };

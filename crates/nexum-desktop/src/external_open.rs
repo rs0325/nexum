@@ -11,11 +11,11 @@ use std::process::{Command, Stdio};
 use nexum_contracts::{ExecutionTarget, SessionListParams, SessionListResult, WorkspaceListResult};
 use nexum_core::security::strip_windows_verbatim_prefix;
 use serde::{Deserialize, Serialize};
-use tauri::{State, WebviewWindow};
+use tauri::{State, Webview};
 
 use crate::daemon;
 use crate::state::AppRuntimeState;
-use crate::window::{MAIN_WINDOW_LABEL, is_allowed_webview_url};
+use crate::window::ensure_authorized_main_webview;
 
 /// Windows で外部プロセス起動時にコンソールウィンドウを抑止するフラグ。
 #[cfg(target_os = "windows")]
@@ -72,19 +72,6 @@ pub struct DetectedEditorInfo {
     pub available: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcut_hint: Option<String>,
-}
-
-/// 許可オリジンのメインウィンドウからの呼び出しのみを通過させる共通検証ヘルパー。
-pub(crate) fn ensure_authorized_main_window(window: &WebviewWindow) -> Result<(), String> {
-    if window.label() != MAIN_WINDOW_LABEL
-        || !window
-            .url()
-            .ok()
-            .is_some_and(|u| is_allowed_webview_url(&u))
-    {
-        return Err("unauthorized webview origin".to_owned());
-    }
-    Ok(())
 }
 
 /// Windows 予約デバイス名（`CON`, `NUL`, `COM1..9`, `LPT1..9` 等）かどうかを判定する。
@@ -992,10 +979,8 @@ async fn resolve_workspace_scope(
 
 /// ホスト OS 上で利用可能な許可リスト外部エディタ一覧を返す Tauri コマンド。
 #[tauri::command]
-pub async fn desktop_detect_editors(
-    window: WebviewWindow,
-) -> Result<Vec<DetectedEditorInfo>, String> {
-    ensure_authorized_main_window(&window)?;
+pub async fn desktop_detect_editors(webview: Webview) -> Result<Vec<DetectedEditorInfo>, String> {
+    ensure_authorized_main_webview(&webview)?;
     tokio::task::spawn_blocking(detect_editors)
         .await
         .map_err(|err| format!("editor detection task failed: {err}"))
@@ -1005,7 +990,7 @@ pub async fn desktop_detect_editors(
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn desktop_open_file_with(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
     workspace_id: String,
     session_id: Option<String>,
@@ -1014,7 +999,7 @@ pub async fn desktop_open_file_with(
     line: Option<u32>,
     column: Option<u32>,
 ) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     validate_scope_id(&workspace_id, "workspaceId")?;
     if let Some(ref sid) = session_id {
         validate_scope_id(sid, "sessionId")?;
@@ -1057,13 +1042,13 @@ pub async fn desktop_open_file_with(
 /// 境界検証通過後のファイル／ディレクトリを OS のファイルマネージャーで表示する Tauri コマンド。
 #[tauri::command]
 pub async fn desktop_reveal_in_explorer(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
     workspace_id: String,
     session_id: Option<String>,
     path: String,
 ) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     validate_scope_id(&workspace_id, "workspaceId")?;
     if let Some(ref sid) = session_id {
         validate_scope_id(sid, "sessionId")?;
@@ -1090,8 +1075,8 @@ pub async fn desktop_reveal_in_explorer(
 
 /// 厳格検証済み `http:` / `https:` URL を OS 既定ブラウザでシェル非経由起動する Tauri コマンド。
 #[tauri::command]
-pub async fn desktop_open_external_url(window: WebviewWindow, url: String) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
+pub async fn desktop_open_external_url(webview: Webview, url: String) -> Result<(), String> {
+    ensure_authorized_main_webview(&webview)?;
     let validated = validate_external_url(&url)?;
     tokio::task::spawn_blocking(move || launch_default_browser(&validated))
         .await
@@ -1101,13 +1086,13 @@ pub async fn desktop_open_external_url(window: WebviewWindow, url: String) -> Re
 /// 境界内の `.html` / `.htm` 通常ファイルのみを OS 既定ブラウザで起動する Tauri コマンド。
 #[tauri::command]
 pub async fn desktop_open_local_html_in_browser(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
     workspace_id: String,
     session_id: Option<String>,
     path: String,
 ) -> Result<(), String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     validate_scope_id(&workspace_id, "workspaceId")?;
     if let Some(ref sid) = session_id {
         validate_scope_id(sid, "sessionId")?;

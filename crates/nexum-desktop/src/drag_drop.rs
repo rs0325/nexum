@@ -13,12 +13,11 @@ use std::time::{Duration, Instant};
 
 use nexum_core::security::strip_windows_verbatim_prefix;
 use serde::{Deserialize, Serialize};
-use tauri::{State, WebviewWindow};
+use tauri::{State, Webview};
 
-use crate::external_open::{
-    ensure_authorized_main_window, is_within_data_dir, validate_raw_path, validate_resolved_path,
-};
+use crate::external_open::{is_within_data_dir, validate_raw_path, validate_resolved_path};
 use crate::state::AppRuntimeState;
+use crate::window::ensure_authorized_main_webview;
 
 /// ドロップ許可証の有効期限（60 秒）。
 pub const DROPPED_PATH_TTL: Duration = Duration::from_secs(60);
@@ -436,12 +435,12 @@ pub fn read_dropped_file_at(
 /// ドロップ許可証付きでワークスペース外の通常ファイルを読み取る Tauri コマンド。
 #[tauri::command]
 pub async fn desktop_read_dropped_file(
-    window: WebviewWindow,
+    webview: Webview,
     state: State<'_, AppRuntimeState>,
     dropped_paths: State<'_, RecentDroppedPaths>,
     path: String,
 ) -> Result<DesktopDroppedFileContent, String> {
-    ensure_authorized_main_window(&window)?;
+    ensure_authorized_main_webview(&webview)?;
     let permit = dropped_paths.acquire_read_permit().await?;
     let data_dir = state.data_dir().to_path_buf();
     let registry = dropped_paths.inner().clone();
