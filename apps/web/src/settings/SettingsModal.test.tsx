@@ -188,6 +188,24 @@ describe("SettingsModal", () => {
     expect(getAppearanceSettings().canvasDotGrid).toBe(false);
   });
 
+  it("外観タブでカード不透明度を即時反映し、リセットで既定へ戻す", () => {
+    renderModal({ initialTab: "appearance" });
+    const reset = screen.getByRole("button", { name: "不透明度を既定に戻す" }) as HTMLButtonElement;
+    expect(reset.disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText("プロンプトカードの不透明度"), { target: { value: "40" } });
+    fireEvent.change(screen.getByLabelText("応答カードの不透明度"), { target: { value: "72" } });
+    expect(getAppearanceSettings()).toMatchObject({ promptCardOpacity: 0.4, assistantCardOpacity: 0.72 });
+    expect(document.documentElement.style.getPropertyValue("--nx-prompt-card-opacity")).toBe("0.4");
+    expect(screen.getByText("40%")).toBeTruthy();
+    expect(screen.getByText("72%")).toBeTruthy();
+
+    expect(reset.disabled).toBe(false);
+    fireEvent.click(reset);
+    expect(getAppearanceSettings()).toMatchObject({ promptCardOpacity: 1, assistantCardOpacity: 1 });
+    expect(screen.getAllByText("100%")).toHaveLength(2);
+  });
+
   it("許可外の画像形式はエラーを表示して保存しない", async () => {
     renderModal({ initialTab: "appearance" });
     fireEvent.click(screen.getByLabelText("ビュー別"));

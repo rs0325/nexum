@@ -217,9 +217,18 @@
   background: var(--nx-surface);
 }
 
+/* カード背景だけを利用者設定の不透明度で透過し、文字は不透明のまま保つ。 */
 .message[data-role="user"] {
   border-color: color-mix(in srgb, var(--nx-accent) 35%, var(--nx-border));
-  background: var(--nx-accent-soft);
+  background: color-mix(
+    in srgb,
+    color-mix(in srgb, var(--nx-accent) 8%, var(--nx-surface)) calc(var(--nx-prompt-card-opacity, 1) * 100%),
+    transparent
+  );
+}
+
+.message[data-role="assistant"] {
+  background: color-mix(in srgb, var(--nx-surface) calc(var(--nx-assistant-card-opacity, 1) * 100%), transparent);
 }
 
 .message-role {
@@ -245,25 +254,46 @@
 .tool-card {
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-sm);
-  background: var(--nx-bg);
+  background: color-mix(in srgb, var(--nx-bg) calc(var(--nx-assistant-card-opacity, 1) * 100%), transparent);
 }
 
-.thought > summary,
-.tool-card > summary {
+.card-toggle {
   display: flex;
   align-items: center;
   gap: var(--nx-space-2);
+  width: 100%;
+  min-width: 0;
   padding: 2px var(--nx-space-2);
+  border: 0;
+  background: transparent;
   color: var(--nx-text-muted);
+  font: inherit;
   font-size: 12px;
+  text-align: left;
   cursor: pointer;
+}
+
+.card-toggle:hover {
+  color: var(--nx-text);
+}
+
+.card-toggle .thought-label {
+  padding: 0;
+}
+
+.nx-collapsible-chevron {
+  flex: none;
+}
+
+.nx-collapsible-chevron svg {
+  width: 12px;
+  height: 12px;
 }
 
 /* 作業経過（思考・ツール実行）の折りたたみ */
 .work-group {
   display: flex;
   flex-direction: column;
-  gap: var(--nx-space-1);
 }
 
 .work-group-toggle {
@@ -275,7 +305,7 @@
   padding: 2px var(--nx-space-2);
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-full);
-  background: var(--nx-bg);
+  background: color-mix(in srgb, var(--nx-bg) calc(var(--nx-assistant-card-opacity, 1) * 100%), transparent);
   color: var(--nx-text-muted);
   font-size: 12px;
   cursor: pointer;
@@ -321,6 +351,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--nx-space-1);
+  margin-top: var(--nx-space-1);
   padding-left: var(--nx-space-2);
   border-left: 2px solid var(--nx-border);
 }
@@ -461,19 +492,33 @@
   gap: var(--nx-space-2);
   padding: var(--nx-space-2) var(--nx-space-3);
   border-top: 1px solid var(--nx-border);
-  background: var(--nx-surface);
+  background: color-mix(in srgb, var(--nx-surface) calc(var(--nx-prompt-card-opacity, 1) * 100%), transparent);
 }
 
 .composer .form-error {
   margin: 0;
 }
 
-.composer textarea {
+/* ライブ Markdown の行ごとの textarea には入力欄全体の寸法を当てない。 */
+.composer textarea:not(.nx-live-input) {
   resize: vertical;
   min-height: 56px;
   max-height: 40vh;
   padding: var(--nx-space-2);
   line-height: 1.5;
+}
+
+.composer .nx-md-live-blocks .nx-live-input {
+  min-height: 0;
+  max-height: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  resize: none;
+  line-height: inherit;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
 }
 
 .composer-actions {
@@ -490,17 +535,15 @@
   background: transparent;
 }
 
-.workbench-layer[data-has-custom-bg="true"] .agent-header,
-.workbench-layer[data-has-custom-bg="true"] .message,
-.workbench-layer[data-has-custom-bg="true"] .composer {
+.workbench-layer[data-has-custom-bg="true"] .agent-header {
   background: color-mix(in srgb, var(--nx-surface) 88%, transparent);
   backdrop-filter: blur(6px);
 }
 
-.workbench-layer[data-has-custom-bg="true"] .thought,
-.workbench-layer[data-has-custom-bg="true"] .tool-card,
-.workbench-layer[data-has-custom-bg="true"] .work-group {
-  background: color-mix(in srgb, var(--nx-bg) 90%, transparent);
+/* カード類は利用者設定の不透明度をそのまま使い、背景画像の上ではぼかしを重ねる。 */
+.workbench-layer[data-has-custom-bg="true"] .message,
+.workbench-layer[data-has-custom-bg="true"] .composer {
+  backdrop-filter: blur(6px);
 }
 
 /* 送信済みプロンプトの操作・セッションの稼働時間・コンポーザ補助 */

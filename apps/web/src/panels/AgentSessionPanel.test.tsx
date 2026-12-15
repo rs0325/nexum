@@ -531,17 +531,50 @@ describe("AgentSessionPanel", () => {
     const toggle = await screen.findByRole("button", { name: /2分15秒作業しました/ });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(toggle.textContent).toContain("エラー 1");
-    expect(toggle.textContent).toContain("▸");
-    expect(document.querySelector(".thought-body")).toBeNull();
+    expect(toggle.querySelector(".nx-collapsible-chevron")!.getAttribute("data-open")).toBe("false");
+    const region = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(region.getAttribute("data-open")).toBe("false");
+    expect(region.getAttribute("aria-hidden")).toBe("true");
+    expect(region.hasAttribute("inert")).toBe(true);
     expect(screen.getByText("結果です")).toBeTruthy();
 
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(toggle.textContent).toContain("▾");
+    expect(toggle.querySelector(".nx-collapsible-chevron")!.getAttribute("data-open")).toBe("true");
+    expect(region.getAttribute("data-open")).toBe("true");
+    expect(region.hasAttribute("inert")).toBe(false);
     const body = document.querySelector<HTMLElement>(".work-group-body")!;
     expect(body.querySelector(".thought-body")!.textContent).toBe("まず構成を確認する");
     expect([...body.querySelectorAll(".tool-name")].map((el) => el.textContent)).toEqual(["Bash", "Read"]);
     expect(body.textContent).toContain("README の内容");
+  });
+
+  it("思考・ツールカードは details を使わずボタンと Collapsible で開閉し、閉じても DOM を保つ", () => {
+    const parts = [
+      { kind: "thought" as const, text: "方針を考える" },
+      { kind: "tool" as const, callId: "c1" },
+    ];
+    render(
+      <WorkProgressGroup
+        parts={parts}
+        toolCalls={{ c1: { callId: "c1", toolName: "Bash", argumentsJson: '{"cmd":"ls"}', output: "out", status: "ok" } }}
+        live={false}
+      />,
+    );
+    expect(document.querySelector("details, summary")).toBeNull();
+    fireEvent.click(screen.getByRole("button"));
+    const thoughtToggle = screen.getByRole("button", { name: "思考プロセス" });
+    const toolToggle = screen.getByRole("button", { name: /Bash/ });
+    for (const toggle of [thoughtToggle, toolToggle]) {
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      const region = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+      expect(region.classList.contains("nx-collapsible")).toBe(true);
+      expect(region.getAttribute("data-open")).toBe("false");
+    }
+    expect(document.querySelector(".thought-body")!.textContent).toBe("方針を考える");
+    expect(document.querySelector(".tool-body")!.textContent).toContain("out");
   });
 
   it("実行中の末尾作業区間はパルスと経過秒数・ツール件数・最新ツール名を表示する", async () => {
@@ -682,6 +715,77 @@ describe("AgentSessionPanel", () => {
   it("ヘッダにモデル表示名と推論レベルを表示する", async () => {
     await mount("claude-cli", { overrides: { model_override: "claude-opus-4-6", reasoning_effort: "high" } });
     expect(document.querySelector(".agent-sub")!.textContent).toContain("Claude Code · Claude Opus 4.6 · High");
+  });
+
+  it("アクセス権ピッカーで 5 段階を表示し、選択すると session.update で即時保存する", async () => {
+    let current = session("s1", "claude-cli");
+    const { callsOf } = await mount("claude-cli", {
+      handlers: {
+        "session.update": (params) => {
+          current = { ...current, permission_mode: (params as { permission_mode: SessionSummary["permission_mode"] }).permission_mode };
+          return current;
+        },
+      },
+    });
+    const trigger = screen.getByRole("button", { name: "アクセス権: 承認必須" });
+    expect(trigger.getAttribute("aria-haspopup")).toBe("listbox");
+    fireEvent.click(trigger);
+    const options = within(screen.getByRole("listbox", { name: "アクセス権" })).getAllByRole("option");
+    expect(options.map((el) => el.getAttribute("data-mode"))).toEqual(["approval_required", "auto_edit", "auto", "full_access", "plan"]);
+    expect(options[0].getAttribute("aria-selected")).toBe("true");
+    expect(options[3].textContent).toContain("信頼できる環境でのみ使用してください");
+
+    fireEvent.click(options[3]);
+    expect(screen.queryByRole("listbox")).toBeNull();
+    await waitFor(() =>
+      expect(callsOf("session.update")[0]).toEqual({
+        session_id: "s1",
+        update_project: false,
+        update_model: false,
+        update_reasoning_effort: false,
+        update_permission_mode: true,
+        permission_mode: "full_access",
+      }),
+    );
+    const updated = await screen.findByRole("button", { name: "アクセス権: 完全アクセス" });
+    expect(updated.closest(".nx-permission-picker")!.getAttribute("data-mode")).toBe("full_access");
+
+    fireEvent.click(updated);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("アクセス権の保存に失敗したときは安全化したエラーを表示する", async () => {
+    await mount("claude-cli", {
+      handlers: {
+        "session.update": () => {
+          throw Object.assign(new Error("secret /home/user/path"), { code: "internal" });
+        },
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "アクセス権: 承認必須" }));
+    fireEvent.click(screen.getByRole("option", { name: /計画のみ/ }));
+    await waitFor(() => expect(document.querySelector(".composer .form-error")).toBeTruthy());
+    expect(document.querySelector(".composer .form-error")!.textContent).not.toContain("/home/user/path");
+  });
+
+  it("ワークスペースなし（Scratch）のセッションはヘッダに一時パスではなく「ワークスペースなし」を表示する", async () => {
+    await mount("claude-cli", {
+      overrides: { target: { kind: "local", working_dir: "/tmp/nexum-scratch-123" } },
+      handlers: {
+        "workspace.list": () => ({
+          workspaces: [
+            { workspace_id: "w1", name: "scratch", root_path: "/tmp/nexum-scratch-123", is_git_repo: false, is_scratch: true, created_at_ms: 1, updated_at_ms: 1 },
+          ],
+        }),
+      },
+    });
+    const sub = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(".agent-sub")!;
+      expect(el.textContent).toContain("ワークスペースなし");
+      return el;
+    });
+    expect(sub.textContent).not.toContain("/tmp/nexum-scratch-123");
   });
 
   it("分割ペインで削除済み・不在のセッションでもペインを閉じられる", async () => {

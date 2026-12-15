@@ -39,10 +39,24 @@ function DiffFileView({ file, anchorId }: { file: DiffFile; anchorId: string }) 
   }, [file]);
   const oldLines = useHighlightedLines(oldCode, file.path);
   const newLines = useHighlightedLines(newCode, file.path);
+  const additions = file.rows.filter((row) => row.kind === "add").length;
+  const deletions = file.rows.filter((row) => row.kind === "del").length;
 
   return (
     <section className="diff-file" id={anchorId}>
-      <header className="diff-file-header mono">{file.path}</header>
+      <header className="diff-file-header mono">
+        <span className="diff-file-path">{file.path}</span>
+        {additions + deletions > 0 && (
+          <>
+            <span className="diff-count" data-kind="add">
+              +{additions}
+            </span>
+            <span className="diff-count" data-kind="del">
+              -{deletions}
+            </span>
+          </>
+        )}
+      </header>
       <table className="diff-table mono">
         <tbody>
           {file.rows.map((row, rowIndex) => {
