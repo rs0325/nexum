@@ -562,40 +562,149 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  box-sizing: content-box;
   padding: 6px 8px;
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-md, 6px);
   background: var(--nx-surface);
+  font-size: 13px;
+  line-height: 1.5;
+  cursor: text;
 }
 
-.nx-md-editor[data-editing="true"] .nx-md-live-blocks {
+.nx-md-live-blocks:focus-within {
   border-color: var(--nx-accent);
 }
 
-.nx-md-live-group {
-  display: contents;
+.nx-live-block {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
 }
 
-.nx-md-live-block {
-  padding: 2px 6px;
-  border-radius: var(--nx-radius-sm, 4px);
-  border-left: 2px solid transparent;
-  cursor: text;
-  transition: background 0.12s ease, border-color 0.12s ease;
+/* textarea と同じ文字列を不可視の複製へ流し込み、折り返しを含めた高さへ CSS だけで追従させる。 */
+.nx-live-field {
+  display: grid;
+  flex: 1;
+  min-width: 0;
 }
 
-.nx-md-live-block:hover,
-.nx-md-live-block:focus-visible {
+.nx-live-field::after {
+  content: attr(data-value);
+  visibility: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.nx-live-field::after,
+.nx-live-input {
+  grid-area: 1 / 1;
+  margin: 0;
+  padding: 1px 2px;
+  border: 0;
+  font: inherit;
+  letter-spacing: inherit;
+}
+
+.nx-live-input {
+  overflow: hidden;
+  min-width: 0;
+  background: transparent;
+  color: var(--nx-text);
   outline: none;
-  border-left-color: color-mix(in srgb, var(--nx-accent) 55%, transparent);
-  background: color-mix(in srgb, var(--nx-accent) 6%, transparent);
+  resize: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
-.nx-md-live-rendered.rm-root > .rm-toolbar {
-  display: none;
+.nx-live-block[data-kind="heading"][data-level="1"] {
+  font-size: 20px;
+  font-weight: 700;
 }
 
-.nx-md-live-input,
+.nx-live-block[data-kind="heading"][data-level="2"] {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.nx-live-block[data-kind="heading"][data-level="3"] {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.nx-live-block[data-kind="heading"] {
+  line-height: 1.35;
+}
+
+.nx-live-block[data-kind="blockquote"] {
+  padding-left: 10px;
+  border-left: 3px solid var(--nx-border-strong, var(--nx-border));
+  color: var(--nx-text-muted);
+}
+
+.nx-live-block[data-kind="blockquote"] .nx-live-input {
+  color: inherit;
+}
+
+.nx-live-gutter {
+  flex: none;
+  min-width: 1.4em;
+  padding-top: 1px;
+  color: var(--nx-text-muted);
+  text-align: right;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.nx-live-check {
+  flex: none;
+  margin: 0.3em 0 0;
+  cursor: pointer;
+  accent-color: var(--nx-accent);
+}
+
+.nx-live-block[data-kind="task_item"][data-checked="true"] .nx-live-input {
+  color: var(--nx-text-muted);
+  text-decoration: line-through;
+}
+
+.nx-live-block[data-kind="code_fence"] {
+  margin: 2px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm, 4px);
+  background: color-mix(in srgb, var(--nx-bg) 70%, var(--nx-surface));
+  font-family: var(--nx-font-mono);
+  font-size: 12px;
+}
+
+.nx-live-block[data-kind="code_fence"] .nx-live-field::after,
+.nx-live-block[data-kind="code_fence"] .nx-live-input {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.nx-live-block[data-kind="code_fence"] .nx-live-field {
+  overflow-x: auto;
+}
+
+.nx-live-lang {
+  position: absolute;
+  pointer-events: none;
+  top: 4px;
+  right: 6px;
+  padding: 0 6px;
+  border-radius: var(--nx-radius-full, 999px);
+  background: color-mix(in srgb, var(--nx-accent) 14%, transparent);
+  color: var(--nx-accent);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.6;
+  user-select: none;
+}
+
 .nx-md-raw-input {
   width: 100%;
   min-width: 0;
@@ -606,19 +715,6 @@
   font-family: var(--nx-font-mono);
   font-size: 13px;
   line-height: 1.5;
-}
-
-.nx-md-live-input {
-  padding: 3px 6px;
-  border: 0;
-  border-left: 2px solid var(--nx-accent);
-  border-radius: var(--nx-radius-sm, 4px);
-  background: color-mix(in srgb, var(--nx-accent) 8%, transparent);
-  outline: none;
-  resize: none;
-}
-
-.nx-md-raw-input {
   padding: 6px 8px;
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-md, 6px);

@@ -1,4 +1,4 @@
-import { createRef, useState } from "react";
+import { createRef, useState, type Ref } from "react";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
@@ -11,7 +11,7 @@ import {
   type ComposerAttachmentItem,
   type DesktopComposerFileDropOptions,
 } from "./AttachmentBar";
-import { ComposerMarkdownEditor, splitEditableMarkdownBlocks } from "./ComposerMarkdownEditor";
+import { ComposerMarkdownEditor, type ComposerMarkdownEditorHandle } from "./ComposerMarkdownEditor";
 import type { ComposerInputMode } from "./promptSettingsStore";
 import { ModelPickerPopover, type ModelPickerOption } from "./ModelPickerPopover";
 import {
@@ -654,52 +654,21 @@ describe("PromptQueueBar", () => {
   });
 });
 
-describe("splitEditableMarkdownBlocks", () => {
-  const roundTrip = (text: string) => splitEditableMarkdownBlocks(text).map((b) => b.raw).join("");
-
-  it("見出し・段落・リスト・コード・引用を空行区切りで分割し、オフセットが連続する", () => {
-    const text = "# Title\n\nPara line1\nline2\n\n- a\n- b\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\n> quote\n";
-    const blocks = splitEditableMarkdownBlocks(text);
-    expect(blocks.map((b) => b.raw)).toEqual([
-      "# Title\n\n",
-      "Para line1\nline2\n\n",
-      "- a\n- b\n\n",
-      "```js\nconst a = 1;\n\nconst b = 2;\n```\n\n",
-      "> quote\n",
-    ]);
-    let offset = 0;
-    for (const block of blocks) {
-      expect(block.startOffset).toBe(offset);
-      expect(block.endOffset).toBe(offset + block.raw.length);
-      expect(text.slice(block.startOffset, block.endOffset)).toBe(block.raw);
-      offset = block.endOffset;
-    }
-    expect(new Set(blocks.map((b) => b.id)).size).toBe(blocks.length);
-  });
-
-  it("フェンス内の空行・短い閉じフェンス・未閉鎖フェンスでは分割しない", () => {
-    expect(splitEditableMarkdownBlocks("~~~~\n```\n\nx\n~~~\n\ny\n~~~~\n\nafter").map((b) => b.raw)).toEqual([
-      "~~~~\n```\n\nx\n~~~\n\ny\n~~~~\n\n",
-      "after",
-    ]);
-    expect(splitEditableMarkdownBlocks("```\na\n\n\nb").map((b) => b.raw)).toEqual(["```\na\n\n\nb"]);
-  });
-
-  it("空文字・空白のみ・先頭空行・CRLF・末尾空白でもラウンドトリップが厳密に一致する", () => {
-    expect(splitEditableMarkdownBlocks("")).toEqual([]);
-    for (const text of ["", "   ", "\n\n\nabc", "a\r\n\r\nb\r\n", "a\n\n\n\n", "  \n\t\nx\n \ny  ", "x"]) {
-      expect(roundTrip(text)).toBe(text);
-    }
-    expect(splitEditableMarkdownBlocks("\n\nabc")).toHaveLength(1);
-  });
-});
-
-function EditorHost({ initial, mode = "markdown_live" }: { initial: string; mode?: ComposerInputMode }) {
+function EditorHost({
+  initial,
+  mode = "markdown_live",
+  editorRef,
+}: {
+  initial: string;
+  mode?: ComposerInputMode;
+  editorRef?: Ref<ComposerMarkdownEditorHandle>;
+}) {
   const [value, setValue] = useState(initial);
   const [current, setCurrent] = useState<ComposerInputMode>(mode);
   return (
     <div>
       <ComposerMarkdownEditor
+        ref={editorRef}
         value={value}
         onChange={(next) => setValue(next)}
         mode={current}
@@ -718,73 +687,292 @@ function EditorHost({ initial, mode = "markdown_live" }: { initial: string; mode
 
 const currentValue = () => screen.getByTestId("value").textContent;
 const editorInput = () => screen.getByLabelText("prompt") as HTMLTextAreaElement;
+const liveInputs = () => [...document.querySelectorAll<HTMLTextAreaElement>(".nx-live-input")];
+const liveKinds = () => [...document.querySelectorAll<HTMLElement>(".nx-live-block")].map((el) => el.dataset.kind);
+const typeInto = (input: HTMLTextAreaElement, value: string, caret = value.length) =>
+  fireEvent.change(input, { target: { value, selectionStart: caret, selectionEnd: caret } });
+const pressAt = (input: HTMLTextAreaElement, caret: number, init: Parameters<typeof fireEvent.keyDown>[1]) => {
+  input.setSelectionRange(caret, caret);
+  fireEvent.keyDown(input, init);
+};
 
 describe("ComposerMarkdownEditor", () => {
-  it("markdown_live ⇔ raw の切替で内容が欠損せず、確定ブロックを整形表示する", () => {
-    const initial = "# Title\n\nbody  text\n\n\n";
-    const { container } = render(<EditorHost initial={initial} />);
-
-    expect(container.querySelectorAll(".nx-md-live-block")).toHaveLength(2);
-    expect(container.querySelector("h1")?.textContent).toBe("Title");
-    expect(screen.queryByLabelText("prompt")).toBeNull();
+  it("markdown_live ⇔ raw の切替で 1 文字も欠損せず、構文記号を隠して行ごとに装飾する", () => {
+    const initial = "# Title\n\n- a\n1. b\n> q\n```ts\nx\n```\nbody  text\n\n";
+    render(<EditorHost initial={initial} />);
+    expect(liveKinds()).toEqual([
+      "heading",
+      "paragraph",
+      "bullet_item",
+      "ordered_item",
+      "blockquote",
+      "code_fence",
+      "paragraph",
+      "paragraph",
+      "paragraph",
+    ]);
+    expect(liveInputs().map((el) => el.value)).toEqual(["Title", "", "a", "b", "q", "x", "body  text", "", ""]);
+    expect(document.querySelector(".nx-live-block[data-kind='heading']")!.getAttribute("data-level")).toBe("1");
+    expect([...document.querySelectorAll(".nx-live-gutter")].map((el) => el.textContent)).toEqual(["•", "1."]);
+    expect(document.querySelector(".nx-live-lang")!.textContent).toBe("ts");
+    expect(document.querySelector("[contenteditable]")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Raw" }));
     expect(editorInput().value).toBe(initial);
-    fireEvent.change(editorInput(), { target: { value: `${initial}tail`, selectionStart: initial.length + 4 } });
-    expect(currentValue()).toBe(`${initial}tail`);
-
+    typeInto(editorInput(), `${initial}tail`);
     fireEvent.click(screen.getByRole("button", { name: "Markdown" }));
     expect(currentValue()).toBe(`${initial}tail`);
-    expect(container.querySelectorAll(".nx-md-live-block")).toHaveLength(3);
+    expect(liveInputs().at(-1)!.value).toBe("tail");
   });
 
-  it("空の入力では textarea とプレースホルダを表示する", () => {
+  it("空の入力では 1 つの textarea とプレースホルダを表示する", () => {
     render(<EditorHost initial="" />);
+    expect(liveInputs()).toHaveLength(1);
     expect(editorInput().placeholder).toBe("入力");
   });
 
-  it("ブロックのクリックで編集へ遷移し、編集結果を全文へ反映、エディタ外 blur で確定表示へ戻る", () => {
-    const { container } = render(<EditorHost initial={"# Title\n\nbody text"} />);
-    fireEvent.click(container.querySelector('[data-block-index="1"]')!);
+  it("「# 」入力の瞬間に同じ textarea のまま見出しへ変換し、Ctrl+Z で記号付きの段落へ戻す", () => {
+    render(<EditorHost initial="" />);
     const input = editorInput();
-    expect(input.value).toBe("body text");
-    expect(container.querySelectorAll(".nx-md-live-block")).toHaveLength(1);
+    typeInto(input, "#");
+    expect(liveKinds()).toEqual(["paragraph"]);
+    typeInto(input, "# ");
+    expect(liveKinds()).toEqual(["heading"]);
+    expect(editorInput()).toBe(input);
+    expect(input.value).toBe("");
+    expect(document.activeElement).toBe(input);
+    typeInto(input, "あ");
+    expect(currentValue()).toBe("# あ");
 
-    fireEvent.change(input, { target: { value: "body text!", selectionStart: 10 } });
-    expect(currentValue()).toBe("# Title\n\nbody text!");
+    for (const [typed, level] of [
+      ["## ", "2"],
+      ["### ", "3"],
+    ] as const) {
+      pressAt(input, 0, { key: "Backspace" });
+      typeInto(input, "");
+      typeInto(input, typed);
+      expect(document.querySelector(".nx-live-block")!.getAttribute("data-level")).toBe(level);
+    }
 
-    // エディタ内の別ブロックへのフォーカス移動では確定しない
-    fireEvent.blur(input, { relatedTarget: container.querySelector('[data-block-index="0"]') });
-    expect(screen.queryByLabelText("prompt")).not.toBeNull();
-
-    fireEvent.blur(input, { relatedTarget: screen.getByTestId("outside") });
-    expect(screen.queryByLabelText("prompt")).toBeNull();
-    expect(container.querySelectorAll(".nx-md-live-block")).toHaveLength(2);
+    cleanup();
+    render(<EditorHost initial="" />);
+    typeInto(editorInput(), "# ");
+    fireEvent.keyDown(editorInput(), { key: "z", ctrlKey: true });
+    expect(liveKinds()).toEqual(["paragraph"]);
+    expect(editorInput().value).toBe("# ");
+    expect(currentValue()).toBe("# ");
+    // 戻した記号は続けて打鍵しても再変換しない
+    typeInto(editorInput(), "# a");
+    expect(liveKinds()).toEqual(["paragraph"]);
+    fireEvent.keyDown(editorInput(), { key: "z", ctrlKey: true, shiftKey: true });
+    expect(liveKinds()).toEqual(["paragraph"]);
   });
 
-  it("先頭行の ArrowUp / 末尾行の ArrowDown で隣接ブロックへ移動する", () => {
-    const { container } = render(<EditorHost initial={"# Title\n\nbody text"} />);
-    fireEvent.click(container.querySelector('[data-block-index="1"]')!);
-    fireEvent.keyDown(editorInput(), { key: "ArrowUp" });
-    expect(editorInput().value).toBe("# Title\n\n");
-    editorInput().setSelectionRange(2, 2);
-    fireEvent.keyDown(editorInput(), { key: "ArrowDown" });
-    expect(editorInput().value).toBe("body text");
-    expect(currentValue()).toBe("# Title\n\nbody text");
+  it("引用・箇条書き・番号付き・タスク・コードフェンスも入力即時にライブ表示へ変換する", () => {
+    render(<EditorHost initial="" />);
+    const input = editorInput();
+    const cases = [
+      ["> ", "blockquote"],
+      ["- ", "bullet_item"],
+      ["* ", "bullet_item"],
+      ["7. ", "ordered_item"],
+    ] as const;
+    for (const [typed, kind] of cases) {
+      typeInto(input, typed);
+      expect(liveKinds()).toEqual([kind]);
+      fireEvent.keyDown(input, { key: "Backspace" });
+      expect(liveKinds()).toEqual(["paragraph"]);
+      typeInto(input, "");
+    }
+
+    typeInto(input, "- ");
+    typeInto(input, "[ ] ");
+    expect(liveKinds()).toEqual(["task_item"]);
+    expect(currentValue()).toBe("- [ ] ");
+    const checkbox = document.querySelector<HTMLInputElement>(".nx-live-check")!;
+    fireEvent.click(checkbox);
+    expect(currentValue()).toBe("- [x] ");
+    expect(document.querySelector<HTMLInputElement>(".nx-live-check")!.checked).toBe(true);
+
+    fireEvent.keyDown(input, { key: "Backspace" });
+    typeInto(input, "```py ");
+    expect(liveKinds()).toEqual(["code_fence"]);
+    expect(document.querySelector(".nx-live-lang")!.textContent).toBe("py");
+    expect(currentValue()).toBe("```py\n\n```");
   });
 
-  it("IME 変換中はショートカットへ介入せず、Ctrl+B 太字囲みと Undo / Redo が動作する", () => {
-    const { container } = render(<EditorHost initial="body text" />);
-    fireEvent.click(container.querySelector('[data-block-index="0"]')!);
+  it("IME 変換中は入力ルール・改行・ショートカットへ介入せず、確定時に評価する", () => {
+    render(<EditorHost initial="" />);
+    const input = editorInput();
+    fireEvent.compositionStart(input);
+    typeInto(input, "# あ");
+    expect(liveKinds()).toEqual(["paragraph"]);
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "b", ctrlKey: true, keyCode: 229 });
+    expect(currentValue()).toBe("# あ");
+    fireEvent.compositionEnd(input);
+    expect(liveKinds()).toEqual(["heading"]);
+    expect(editorInput()).toBe(input);
+    expect(input.value).toBe("あ");
+    expect(currentValue()).toBe("# あ");
+  });
+
+  it("IME 確定で構造変換した直後に旧値のままの遅延 input が届いても記号を二重化しない", () => {
+    render(<EditorHost initial="" />);
+    for (const [raw, kind, content] of [
+      ["# 見出し", "heading", "見出し"],
+      ["- 項目", "bullet_item", "項目"],
+    ] as const) {
+      const input = editorInput();
+      fireEvent.compositionStart(input);
+      typeInto(input, raw);
+      fireEvent.compositionEnd(input);
+      expect(liveKinds()).toEqual([kind]);
+      // macOS WKWebView: compositionend の後に変換前の DOM 値で input が届く
+      typeInto(input, raw);
+      expect(liveKinds()).toEqual([kind]);
+      expect(input.value).toBe(content);
+      expect(currentValue()).toBe(raw);
+      // 通常の編集は妨げない
+      typeInto(input, `${content}を`);
+      expect(currentValue()).toBe(`${raw}を`);
+      pressAt(input, 0, { key: "Backspace" });
+      typeInto(input, "");
+    }
+  });
+
+  it("IME 変換中の改行では分割せず、確定時に複数行を行ブロックへ分割する", () => {
+    render(<EditorHost initial="" />);
+    const input = editorInput();
+    fireEvent.compositionStart(input);
+    typeInto(input, "あ\n- い");
+    expect(liveKinds()).toEqual(["paragraph"]);
+    fireEvent.compositionEnd(input);
+    expect(liveKinds()).toEqual(["paragraph", "bullet_item"]);
+    expect(currentValue()).toBe("あ\n- い");
+    typeInto(input, "あ\n- い");
+    expect(liveKinds()).toEqual(["paragraph", "bullet_item"]);
+    expect(currentValue()).toBe("あ\n- い");
+  });
+
+  it("入力ルール変換と改行分割を Ctrl+Z で直前の状態・カーソル位置へ戻す", () => {
+    render(<EditorHost initial="" />);
+    typeInto(editorInput(), "# ");
+    fireEvent.keyDown(editorInput(), { key: "z", ctrlKey: true });
+    expect(editorInput().value).toBe("# ");
+    expect(editorInput().selectionStart).toBe(2);
+
+    cleanup();
+    render(<EditorHost initial="ab" />);
+    typeInto(editorInput(), "a\nb", 2);
+    expect(liveKinds()).toEqual(["paragraph", "paragraph"]);
+    fireEvent.keyDown(liveInputs()[1], { key: "z", ctrlKey: true });
+    expect(liveKinds()).toEqual(["paragraph"]);
+    expect(currentValue()).toBe("ab");
+  });
+
+  it("改行でリストを自動継続し、空項目ではリストを終了して段落へ戻す", () => {
+    render(<EditorHost initial="- item" />);
+    let [input] = liveInputs();
+
+    pressAt(input, 4, { key: "Enter", keyCode: 229 });
+    expect(currentValue()).toBe("- item");
+
+    pressAt(input, 4, { key: "Enter" });
+    expect(currentValue()).toBe("- item\n- ");
+    expect(liveKinds()).toEqual(["bullet_item", "bullet_item"]);
+    expect(document.activeElement).toBe(liveInputs()[1]);
+
+    pressAt(liveInputs()[1], 0, { key: "Enter" });
+    expect(currentValue()).toBe("- item\n");
+    expect(liveKinds()).toEqual(["bullet_item", "paragraph"]);
+
+    cleanup();
+    render(<EditorHost initial={"1. a\n2. b\n3. c"} />);
+    [input] = liveInputs();
+    pressAt(input, 1, { key: "Enter" });
+    expect(currentValue()).toBe("1. a\n2. \n3. b\n4. c");
+    expect(document.activeElement).toBe(liveInputs()[1]);
+
+    cleanup();
+    render(<EditorHost initial={"- [x] done\n> quote"} />);
+    pressAt(liveInputs()[0], 2, { key: "Enter" });
+    expect(currentValue()).toBe("- [x] do\n- [ ] ne\n> quote");
+    pressAt(liveInputs()[2], 5, { key: "Enter" });
+    expect(currentValue()).toBe("- [x] do\n- [ ] ne\n> quote\n> ");
+    pressAt(liveInputs()[3], 0, { key: "Enter" });
+    expect(currentValue()).toBe("- [x] do\n- [ ] ne\n> quote\n");
+  });
+
+  it("段落・見出しの改行は textarea 標準の改行を再分解して次行を段落にし、複数行ペーストも再分解する", () => {
+    render(<EditorHost initial="# Title" />);
+    const [input] = liveInputs();
+    pressAt(input, 5, { key: "Enter" });
+    expect(currentValue()).toBe("# Title");
+    typeInto(input, "Title\n", 6);
+    expect(liveKinds()).toEqual(["heading", "paragraph"]);
+    expect(document.activeElement).toBe(liveInputs()[1]);
+
+    typeInto(liveInputs()[1], "x\n- a\n```\ncode", 15);
+    expect(currentValue()).toBe("# Title\nx\n- a\n```\ncode");
+    expect(liveKinds()).toEqual(["heading", "paragraph", "bullet_item", "code_fence"]);
+    expect(document.activeElement).toBe(liveInputs()[3]);
+    expect(liveInputs()[3].selectionStart).toBe(4);
+  });
+
+  it("「```言語」+ Enter でコードブロックへ変換し、ブロック内の改行は保持、末尾の ArrowDown で抜ける", () => {
+    render(<EditorHost initial="" />);
+    typeInto(editorInput(), "```js");
+    expect(liveKinds()).toEqual(["paragraph"]);
+    pressAt(liveInputs()[0], 5, { key: "Enter" });
+    expect(currentValue()).toBe("```js\n\n```");
+    expect(liveKinds()).toEqual(["code_fence"]);
+    const code = liveInputs()[0];
+    expect(document.activeElement).toBe(code);
+
+    typeInto(code, "a\nb");
+    expect(liveKinds()).toEqual(["code_fence"]);
+    expect(currentValue()).toBe("```js\na\nb\n```");
+    pressAt(code, 3, { key: "ArrowDown" });
+    expect(liveKinds()).toEqual(["code_fence", "paragraph"]);
+    expect(currentValue()).toBe("```js\na\nb\n```\n");
+    expect(document.activeElement).toBe(liveInputs()[1]);
+
+    pressAt(liveInputs()[1], 0, { key: "Backspace" });
+    expect(currentValue()).toBe("```js\na\nb\n```");
+    pressAt(liveInputs()[0], 0, { key: "Backspace" });
+    expect(liveKinds()).toEqual(["paragraph", "paragraph"]);
+    expect(currentValue()).toBe("a\nb");
+  });
+
+  it("行頭 Backspace は装飾解除・段落の結合を行い、ArrowUp / ArrowDown で行間を移動する", () => {
+    render(<EditorHost initial={"- a\nb"} />);
+    pressAt(liveInputs()[1], 0, { key: "Backspace" });
+    expect(currentValue()).toBe("- ab");
+    expect(document.activeElement).toBe(liveInputs()[0]);
+    expect(liveInputs()[0].selectionStart).toBe(1);
+    pressAt(liveInputs()[0], 0, { key: "Backspace" });
+    expect(currentValue()).toBe("ab");
+    typeInto(liveInputs()[0], "a\n> b", 1);
+    pressAt(liveInputs()[0], 1, { key: "Delete" });
+    expect(currentValue()).toBe("ab");
+    expect(liveInputs()[0].selectionStart).toBe(1);
+
+    cleanup();
+    render(<EditorHost initial={"# T\nbody"} />);
+    pressAt(liveInputs()[1], 2, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(liveInputs()[0]);
+    expect(liveInputs()[0].selectionStart).toBe(1);
+    pressAt(liveInputs()[0], 0, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(liveInputs()[1]);
+    expect(liveInputs()[1].selectionStart).toBe(0);
+    expect(currentValue()).toBe("# T\nbody");
+  });
+
+  it("Ctrl+B / Ctrl+` で選択範囲を囲み、Undo / Redo できる", () => {
+    render(<EditorHost initial="body text" />);
     const input = editorInput();
     input.setSelectionRange(0, 4);
-
-    fireEvent.compositionStart(input);
-    fireEvent.keyDown(input, { key: "b", ctrlKey: true });
-    fireEvent.compositionEnd(input);
-    fireEvent.keyDown(input, { key: "b", ctrlKey: true, keyCode: 229 });
-    expect(currentValue()).toBe("body text");
-
     fireEvent.keyDown(input, { key: "b", ctrlKey: true });
     expect(currentValue()).toBe("**body** text");
     expect([input.selectionStart, input.selectionEnd]).toEqual([2, 6]);
@@ -797,29 +985,6 @@ describe("ComposerMarkdownEditor", () => {
     input.setSelectionRange(9, 13);
     fireEvent.keyDown(input, { key: "`", ctrlKey: true });
     expect(currentValue()).toBe("**body** `text`");
-  });
-
-  it("改行時にリストを自動継続し、空のマーカー行ではマーカーを解除する", () => {
-    const { container } = render(<EditorHost initial="- item" />);
-    fireEvent.click(container.querySelector('[data-block-index="0"]')!);
-    const input = editorInput();
-
-    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
-    expect(currentValue()).toBe("- item");
-
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(currentValue()).toBe("- item\n- ");
-    expect(input.selectionStart).toBe(9);
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(currentValue()).toBe("- item\n");
-
-    fireEvent.change(input, { target: { value: "1. a", selectionStart: 4 } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(currentValue()).toBe("1. a\n2. ");
-
-    fireEvent.change(input, { target: { value: "- [x] done", selectionStart: 10 } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(currentValue()).toBe("- [x] done\n- [ ] ");
   });
 
   it("親の onKeyDown が preventDefault した送信キーには編集補助を適用しない", () => {
@@ -837,12 +1002,77 @@ describe("ComposerMarkdownEditor", () => {
         />
       );
     }
-    const { container } = render(<SubmitHost />);
-    fireEvent.click(container.querySelector('[data-block-index="0"]')!);
+    render(<SubmitHost />);
+    pressAt(editorInput(), 4, { key: "Enter" });
+    expect(liveInputs()).toHaveLength(1);
+    pressAt(editorInput(), 4, { key: "Enter", shiftKey: true });
+    expect(liveInputs().map((el) => el.value)).toEqual(["item", ""]);
+  });
+
+  it("ハンドルの focus / setSelection / getSelection と onChange / onSelect が全文基準のオフセットで動作する", () => {
+    const handle = createRef<ComposerMarkdownEditorHandle>();
+    const onChange = vi.fn();
+    const onSelect = vi.fn();
+    const onFocus = vi.fn();
+    const onBlur = vi.fn();
+    const textareaRef = createRef<HTMLTextAreaElement>();
+    const { rerender } = render(
+      <ComposerMarkdownEditor
+        ref={handle}
+        value={"# Title\n- item"}
+        onChange={onChange}
+        onSelect={onSelect}
+        onFocus={onFocus}
+        onBlur={onBlur}
+        textareaRef={textareaRef}
+        mode="markdown_live"
+        aria-label="prompt"
+      />,
+    );
+    act(() => handle.current!.setSelection(12, 14));
+    const second = liveInputs()[1];
+    expect(document.activeElement).toBe(second);
+    expect([second.selectionStart, second.selectionEnd]).toEqual([2, 4]);
+    expect(handle.current!.getSelection()).toEqual({ start: 12, end: 14 });
+    expect(textareaRef.current).toBe(second);
+    expect(onFocus).toHaveBeenCalledTimes(1);
+
+    typeInto(second, "items", 5);
+    expect(onChange).toHaveBeenLastCalledWith("# Title\n- items", 15);
+    second.setSelectionRange(1, 1);
+    fireEvent.select(second);
+    expect(onSelect).toHaveBeenLastCalledWith(11, 11);
+
+    // 親が値を差し替えても編集中の行の textarea は維持する（@ 補完の差し込みなど）
+    rerender(
+      <ComposerMarkdownEditor
+        ref={handle}
+        value={"# Title\n- item @src/main.rs "}
+        onChange={onChange}
+        mode="markdown_live"
+        aria-label="prompt"
+      />,
+    );
+    expect(liveInputs()[1]).toBe(second);
+    act(() => handle.current!.setSelection("# Title\n- item @src/main.rs ".length));
+    expect(second.selectionStart).toBe("item @src/main.rs ".length);
+
+    fireEvent.blur(second, { relatedTarget: liveInputs()[0] });
+    expect(onBlur).not.toHaveBeenCalled();
+    act(() => handle.current!.focus());
+    expect(document.activeElement).toBe(second);
+  });
+
+  it("Raw モードでは単一 textarea で選択範囲の設定とキー入力の委譲を行う", () => {
+    const handle = createRef<ComposerMarkdownEditorHandle>();
+    const onKeyDown = vi.fn();
+    render(
+      <ComposerMarkdownEditor ref={handle} value={"# a\nb"} onChange={() => {}} onKeyDown={onKeyDown} mode="raw" aria-label="prompt" />,
+    );
+    act(() => handle.current!.setSelection(4));
+    expect(editorInput().selectionStart).toBe(4);
     fireEvent.keyDown(editorInput(), { key: "Enter" });
-    expect(editorInput().value).toBe("- item");
-    fireEvent.keyDown(editorInput(), { key: "Enter", shiftKey: true });
-    expect(editorInput().value).toBe("- item\n- ");
+    expect(onKeyDown).toHaveBeenCalledTimes(1);
   });
 });
 
