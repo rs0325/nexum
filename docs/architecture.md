@@ -97,7 +97,7 @@ flowchart LR
 
 1. **2 段階トレイ常駐**: ウィンドウ閉鎖直後は Stage 1 として非表示化（`hide`）し、短時間内の再表示を即座に復帰（実測中央値 `7 ms`）。アイドルタイムアウト到達時またはトレイメニュー操作時に Stage 2 として WebView を破棄して OS へメモリを返却し、`nexumd`（実測アイドル RSS 中央値 `10.89 MB`）とトレイのみ常駐。
 2. **コールドスタート並列化**: `nexum-desktop` が `nexumd` を非表示（Windows は `CREATE_NO_WINDOW`、Unix 系は独立セッション）で並列起動しつつ WebView を初期化（実測中央値 `788 ms`、基準 `< 800 ms`）。
-3. **遅延ロード徹底**: `@xyflow/react`、`@xterm/xterm`、`mermaid`、差分ビューア、SFTP / DB Inspector、7 軸ハーネスエディタ、右インスペクタペイン、左サイドバー、インアプリファイルビューア、統合ブラウザー、各種独立モーダル（使用量・GitHub・リモートツール・設定・キーバインド・終了確認・プロジェクト管理・セッション作成・辞書・更新・リソースモニター・遠隔設定・インポート等）の **31 遅延チャンク** を初期バンドルから分離し、`apps/web/scripts/check-bundle-size.mjs` で初期バンドル `< 150 KB gzip` および各遅延チャンクの非混入・存在を CI で継続監視。
+3. **遅延ロード徹底**: `@xyflow/react`、`@xterm/xterm`、`mermaid`、差分ビューア、SFTP / DB Inspector、7 軸ハーネスエディタ、右インスペクタペイン、左サイドバー、インアプリファイルビューア、統合ブラウザー、各種独立モーダル（使用量・GitHub・リモートツール・設定・キーバインド・終了確認・プロジェクト管理・セッション作成・辞書・更新・リソースモニター・遠隔設定・インポート等）および Prism シンタックスハイライトエンジンの **32 遅延チャンク** を初期バンドルから分離し、`apps/web/scripts/check-bundle-size.mjs` で初期バンドル `< 150 KB gzip` および各遅延チャンクの非混入・存在を CI で継続監視。
 
 ---
 
@@ -229,16 +229,21 @@ nexum/
 - **新規 `DaemonEvent`（8 種）**:
   - `ProjectUpdated`, `ProjectDeleted`, `ProjectsReordered`, `WorkspacesReordered`, `SessionsReordered`, `SessionDeleted`, `PtyDeleted`, `GlossaryUpdated`
 - **初期バンドル予算 & 遅延チャンク監視**:
-  - `apps/web/scripts/check-bundle-size.mjs` により初期ロード JS/CSS 合計を **`< 150 KB gzip`** に制限し、`LAZY_LIBRARIES` に登録した **31 遅延チャンク**（`WorkspaceDockView`・`Sidebar`・`mermaid`・`RightInspectorPane`・`SettingsModal`・`KeybindingsSettingsPanel`・`UsageModal`・`GithubModal`・`RemoteToolsModal`・`FileViewerModal`・`IntegratedBrowserModal`・`CloseConfirmModal`・`ProjectManageModal`・`SessionCreateModal` 等を含む）の初期混入およびチャンク欠落を自動検証。
+  - `apps/web/scripts/check-bundle-size.mjs` により初期ロード JS/CSS 合計を **`< 150 KB gzip`** に制限し、`LAZY_LIBRARIES` に登録した **32 遅延チャンク**（`WorkspaceDockView`・`Sidebar`・`mermaid`・`RightInspectorPane`・`SettingsModal`・`KeybindingsSettingsPanel`・`UsageModal`・`GithubModal`・`RemoteToolsModal`・`FileViewerModal`・`IntegratedBrowserModal`・`CloseConfirmModal`・`ProjectManageModal`・`SessionCreateModal`・`prismEngine` 等を含む）の初期混入およびチャンク欠落を自動検証。
 - **UI アーキテクチャ刷新（`apps/web`）**:
   - **40px 単一行カスタムタイトルバー**: 非最大化時の折返し・縦伸びを解消し、空白領域の標準右クリックメニューを抑止。
   - **タブレス最大 4 分割 Workspace Dock**: フラット座標投影型のリサイズ分割で、分割・閉鎖時に既存ペインをアンマウントせずに状態を保持。
-  - **独立モーダル群 & 左縦タブ 10 カテゴリ統合設定モーダル**: SVG グラフ版「使用量・上限」、GitHub、「ハーネス設定」、縦タブ「リモートツール」を独立モーダル化し、一般・外観・プロンプト・全 22 操作キーボード録音キーバインド・通知音・辞書（700 語内蔵・ドラッグ選択登録）・遠隔アクセス・会話の引き継ぎ・閉じ方・アプリ情報を左縦タブ 10 カテゴリ統合設定モーダルへ集約。
+  - **独立モーダル群 & 左縦タブ 10 カテゴリ統合設定モーダル**: SVG グラフ版「使用量・上限」、GitHub、「ハーネス設定」、縦タブ「リモートツール」を独立モーダル化し、一般・外観・プロンプト・送信キー `composer.submit` を含む全 23 操作キーボード録音キーバインド・通知音・辞書（700 語内蔵・ドラッグ選択登録）・遠隔アクセス・会話の引き継ぎ・閉じ方・アプリ情報を左縦タブ 10 カテゴリ統合設定モーダルへ集約。
+  - **共通エラーサニタイザ（RC3）**: UI へ渡るエラー文字列を `apps/web/src/errors/formatUserError.ts` 経由に統一し、RPC エラーは `ErrorCode` 対応の翻訳文言のみ、内部パス・serde / SQLite 診断・JSON 断片は汎用文言へ置換。端末失効（WS Close 4401）は `ConnectionSnapshot.deviceRevoked` で判定し、`lastError` には翻訳済み文言のみを格納。
+  - **Open Views（RC3）**: `apps/web/src/open-views/openViewsStore.ts`（`useSyncExternalStore` 対応・最大 24 ビュー）がファイルビューアと統合ブラウザーを一元管理。シェルは前面表示中のビューだけをモーダルとしてマウントし、最小化中・非表示時はアンマウントしてネイティブ子 WebView を隠す。最小化時は右ペインを開き、トップバーの右ペインボタンへ最小化件数バッジを表示。再認証画面へ遷移すると全ビューを閉じる。
+  - **Dock ⇔ サイドバー同期（RC3）**: `WorkspaceDockView` の `onLayoutSessionsChange` でアクティブペインのセッションと全ペインの表示中セッションをシェルへ通知し、左サイドバーの選択中 / 分割表示中の強調へ反映。
+  - **送信キーバインド（RC3）**: 送信判定は `matchesKeybind(event, "composer.submit")` に一本化し、送信コンボ以外の `Enter` 系は改行（ライブ Markdown のリスト自動継続を含む）、IME 変換中・補完ポップオーバー表示中は送信しない。
 - **Desktop カスタム統合タイトルバー・ネイティブ DragDrop・終了選択・隔離 `--data-dir` 起動（`crates/nexum-desktop`）**:
   - **カスタム統合タイトルバー & 外部起動 IPC**: 許可オリジンのメインウィンドウ（`ensure_authorized_main_window`）からのみ最小化・最大化トグル・閉鎖・ドラッグ開始・外部エディタ / URL 起動 IPC を受理し、ウィンドウ状態変化を `maximize_changed` イベントで同期。
   - **ネイティブ `DragDrop` 連携**: OS エクスプローラーからのファイル / フォルダドロップを WebView へ橋渡しし、ワークスペース境界外ファイルも一時許可証付きで安全に添付ステージング。
   - **終了選択永続化（`close_behavior.rs`）**: `<data_dir>/desktop-settings.json`（最大 16 KiB、スキーマ版管理）に `ask`（既定）/ `tray` / `quit_app` / `quit_all` を原子的書込で保存。`ask` 時は WebView 側の確認モーダルへ委譲し、UI 未準備時でも安全なフォールバック動作を維持。
   - **隔離 `--data-dir` / `NEXUM_DATA_DIR` 起動**: 既定データディレクトリ以外が指定された場合は単一インスタンスロックを通常起動と分離し、子 `nexumd` のデータ保存先および OS WebView のユーザーデータプロファイルを当該 `--data-dir` 配下へ隔離して、本番環境へ影響せず検証・複数環境並走が可能。
+  - **ネイティブ子 WebView 統合ブラウザー（RC3）**: デスクトップ版の統合ブラウザーは Tauri v2 の子 WebView をモーダルの描画領域へ矩形追従させて表示し、`iframe` 埋め込みを拒否するサイトも表示可能。Windows では OS ネイティブ音声認識を音声入力へ連携。
 - **多層防御セキュリティ**:
   - `fs.preview_image` および 5 層防御 `fs.read_file` / `fs.list_dir` は、パス正規化・シンボリックリンク / リパースポイント逸脱遮断・ワークスペース境界制限・秘密ファイル拒否・MIME / サイズ / バイナリ制御を適用。Web UI の HTML+CSS プレビューはサンドボックス化 `iframe` で隔離描画。
 

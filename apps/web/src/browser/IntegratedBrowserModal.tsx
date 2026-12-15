@@ -17,6 +17,7 @@ import { OpenViewsSidebar, type OpenViewsSidebarProps } from "../open-views/Open
 import { copyToClipboard } from "../rich-message/clipboardFormatters";
 import { buildSandboxedSrcDoc } from "../rich-message/HtmlSandboxBlock";
 import {
+  claimNativeBrowserSlot,
   elementBounds,
   isNativeBrowserAvailable,
   nativeBrowser,
@@ -116,6 +117,7 @@ export function IntegratedBrowserModal({
   const lastNativeUrlRef = useRef<string | null>(null);
   /** ネイティブ表示のマウント中か。アンマウント後に解決した `open()` を追撃解放する判定に使う。 */
   const nativeActiveRef = useRef(false);
+  const nativeSlotRef = useRef<symbol | null>(null);
   const desktop = isDesktopShellAvailable();
   const native = source.kind === "url" && isNativeBrowserAvailable();
 
@@ -172,6 +174,8 @@ export function IntegratedBrowserModal({
   useEffect(() => {
     const slot = viewportRef.current;
     if (!native || !slot) return;
+    const slotToken = claimNativeBrowserSlot();
+    nativeSlotRef.current = slotToken;
     nativeActiveRef.current = true;
     const syncBounds = () => {
       void nativeBrowser.setBounds(elementBounds(slot)).catch(() => {});
@@ -199,16 +203,18 @@ export function IntegratedBrowserModal({
       unsubscribe();
       nativeActiveRef.current = false;
       lastNativeUrlRef.current = null;
-      void releaseNativeBrowser().catch(() => {});
+      nativeSlotRef.current = null;
+      void releaseNativeBrowser(slotToken).catch(() => {});
     };
   }, [native]);
 
   const openNative = (url: string, slot: Element) => {
+    const slotToken = nativeSlotRef.current ?? undefined;
     lastNativeUrlRef.current = url;
     let cancelled = false;
     nativeBrowser.open(url, elementBounds(slot)).then(
       () => {
-        if (!nativeActiveRef.current) void releaseNativeBrowser().catch(() => {});
+        if (!nativeActiveRef.current) void releaseNativeBrowser(slotToken).catch(() => {});
       },
       (error: unknown) => {
         if (!cancelled && nativeActiveRef.current) setActionError(formatNativeError(error));
@@ -272,6 +278,7 @@ export function IntegratedBrowserModal({
       const entries = [...prev.entries.slice(0, prev.index + 1), next];
       return { entries, index: entries.length - 1 };
     });
+    onUrlChangeRef.current?.(next);
   };
 
   const go = (delta: number) => {
@@ -285,6 +292,7 @@ export function IntegratedBrowserModal({
     setHistory({ ...history, index });
     setAddress(next);
     setInvalid(false);
+    onUrlChangeRef.current?.(next);
   };
 
   const openDefault = () => {

@@ -12,18 +12,20 @@ import { glossaryStoreFor } from "./glossary/glossaryStore";
 import { FakeWebSocket, jsonResponse } from "./test-support";
 import { THEME_STORAGE_KEY } from "./theme";
 import { getPromptSettings, resetPromptSettingsForTests } from "./composer/promptSettingsStore";
+import { activateView, getOpenViewsState, resetOpenViews, type OpenViewsState } from "./open-views/openViewsStore";
+import type { OpenViewsSidebarProps } from "./open-views/OpenViewsSidebar";
 import { resetRightPanePrefsForTests } from "./right-pane/rightPanePrefs";
 import type { SettingsModalProps, SettingsTab } from "./settings/SettingsModal";
 import type { NewSessionRequest, RightInspectorPaneProps } from "./right-pane/types";
 import { resetUiReadyForTest } from "./ui-ready";
 import type { DockOpenRequest, SessionShellActions } from "./views/dockTypes";
-import type { WorkspaceDockHandle } from "./views/WorkspaceDockView";
+import type { DockLayoutSessions, WorkspaceDockHandle } from "./views/WorkspaceDockView";
 
 interface DockMockProps {
   workspaceId: string;
   openRequest: DockOpenRequest | null;
-  onRequestNewSession?: (workspaceId: string) => void;
   sessionShellActions?: SessionShellActions;
+  onLayoutSessionsChange?: (snapshot: DockLayoutSessions) => void;
   ref?: Ref<WorkspaceDockHandle>;
 }
 const dockProps = vi.hoisted(() => [] as DockMockProps[]);
@@ -300,6 +302,7 @@ describe("App", () => {
     resetRightPanePrefsForTests();
     resetAppearanceSettingsForTests();
     resetPromptSettingsForTests();
+    resetOpenViews();
     settingsProps.length = 0;
     canvasProps.length = 0;
     dockHandle.multi = false;
@@ -1303,9 +1306,9 @@ describe("App", () => {
       expect(github.initialWorkspaceId).toBe("w1");
       act(() => github.onOpenUrl("https://example.com/issues/1"));
       await screen.findByTestId("integrated-browser");
+      expect(screen.queryByTestId("github-modal")).toBeNull();
       expect(modalProps["integrated-browser"].source).toEqual({ kind: "url", url: "https://example.com/issues/1" });
       fireEvent.click(screen.getByTestId("integrated-browser"));
-      fireEvent.click(screen.getByTestId("github-modal"));
 
       const shell = dockProps[dockProps.length - 1].sessionShellActions!;
       const scope = { workspaceId: "w1", sessionId: "s1", workspaceRoot: "/work/alpha" };
@@ -1326,9 +1329,6 @@ describe("App", () => {
         path: "/work/alpha/index.html",
       });
 
-      dockProps[dockProps.length - 1].onRequestNewSession?.("w1");
-      await screen.findByTestId("session-create");
-
       fireEvent.click(within(screen.getByRole("group", { name: "表示ビュー" })).getByRole("button", { name: /Canvas/ }));
       await screen.findByTestId("canvas");
       const canvas = canvasProps[canvasProps.length - 1];
@@ -1336,6 +1336,106 @@ describe("App", () => {
       act(() => canvas.onOpenSession?.("w1", "s1"));
       expect(screen.queryByTestId("canvas")).toBeNull();
       connection.stop();
+    });
+
+    it("ファイルビューア・統合ブラウザーを openViewsStore で最小化・右ペイン復帰・横断切替し、遠隔認証画面では全ビューを閉じる", async () => {
+      const connection = await renderHydrated("");
+      expect(screen.queryByTestId("right-pane")).toBeNull();
+      const shell = dockProps[dockProps.length - 1].sessionShellActions!;
+      const scope = { workspaceId: "w1", sessionId: "s1", workspaceRoot: "/work/alpha" };
+      act(() => shell.openFile({ path: "src/main.rs", startLine: 3 }, scope));
+      await screen.findByTestId("file-viewer");
+      const fileViewId = getOpenViewsState().activeViewId!;
+      const fileProps = () => modalProps["file-viewer"] as { onMinimize: () => void; openViews: OpenViewsSidebarProps };
+      expect(fileProps().openViews.views.map((view) => view.id)).toEqual([fileViewId]);
+
+      act(() => fileProps().onMinimize());
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+      expect(await screen.findByTestId("right-pane")).toBeTruthy();
+      expect(screen.getByRole("status", { name: "最小化中のビュー (1)" }).textContent).toBe("1");
+
+      act(() => activateView(fileViewId));
+      await screen.findByTestId("file-viewer");
+      expect(screen.queryByRole("status", { name: /最小化中のビュー/ })).toBeNull();
+
+      act(() => fileProps().openViews.onNewBrowser!());
+      await screen.findByTestId("integrated-browser");
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+      const browserProps = () =>
+        modalProps["integrated-browser"] as {
+          source: unknown;
+          onUrlChange: (url: string) => void;
+          openViews: OpenViewsSidebarProps;
+        };
+      expect(browserProps().source).toEqual({ kind: "url", url: "https://github.com" });
+      act(() => browserProps().onUrlChange("https://github.com/nexum/issues"));
+      expect(browserProps().source).toEqual({ kind: "url", url: "https://github.com/nexum/issues" });
+      expect(browserProps().openViews.views.map((view) => view.kind)).toEqual(["file", "browser"]);
+
+      act(() => browserProps().openViews.onActivate(fileViewId));
+      await screen.findByTestId("file-viewer");
+      expect(screen.queryByTestId("integrated-browser")).toBeNull();
+
+      act(() => FakeWebSocket.latest.serverClose(4401));
+      const gate = await screen.findByTestId("remote-auth-gate");
+      expect(gate.dataset.revoked).toBe("true");
+      expect(getOpenViewsState()).toEqual<OpenViewsState>({ views: [], activeViewId: null, minimized: false });
+      expect(screen.queryByTestId("file-viewer")).toBeNull();
+      expect(document.body.textContent).not.toContain("device_revoked");
+      connection.stop();
+    });
+
+    it("Dock のペイン配置の変化をサイドバーの選択中・分割表示中セッションへ同期する", async () => {
+      const second = { ...(rpcResults["session.list"] as { sessions: SessionSummary[] }).sessions[0], session_id: "s2", title: "Add tests" };
+      const connection = await renderHydrated();
+      act(() => FakeWebSocket.latest.emit({ seq_id: 4, timestamp_ms: 2, event: { type: "session_updated", session: second } }));
+      const row = async (title: string) => (await screen.findByText(title)).closest<HTMLElement>(".nx-sb-session")!;
+      act(() => dockProps[dockProps.length - 1].onLayoutSessionsChange!({ activeSessionId: "s2", openSessionIds: ["s1", "s2"] }));
+      await vi.waitFor(async () => expect((await row("Add tests")).getAttribute("aria-current")).toBe("true"));
+      expect((await row("Fix login")).dataset.splitOpen).toBe("true");
+      expect((await row("Fix login")).getAttribute("aria-current")).toBeNull();
+
+      act(() => dockProps[dockProps.length - 1].onLayoutSessionsChange!({ activeSessionId: "s1", openSessionIds: ["s1"] }));
+      await vi.waitFor(async () => expect((await row("Fix login")).getAttribute("aria-current")).toBe("true"));
+      expect((await row("Add tests")).dataset.splitOpen).toBeUndefined();
+      connection.stop();
+    });
+
+    it("終了確認・設定モーダルが開くと前面の統合ブラウザーを一時アンマウントし、閉じると元URLで復帰する", async () => {
+      let requestClose = () => {};
+      window.__NEXUM_CLOSE__ = {
+        getBehavior: vi.fn(async () => ({ behavior: "ask" as DesktopCloseBehavior })),
+        setBehavior: vi.fn(async (behavior: DesktopCloseBehavior) => ({ behavior })),
+        executeAction: vi.fn(async () => {}),
+        onCloseRequested: vi.fn((cb: () => void) => {
+          requestClose = cb;
+          return () => {};
+        }),
+      };
+      try {
+        const connection = await renderHydrated();
+        const shell = dockProps[dockProps.length - 1].sessionShellActions!;
+        act(() => shell.openUrl("https://example.com/docs"));
+        await screen.findByTestId("integrated-browser");
+
+        // 設定モーダル表示中は統合ブラウザーがアンマウントされ Z オーダー衝突を防ぎ、閉じると復帰する。
+        fireEvent.click(screen.getByRole("button", { name: "設定を開く" }));
+        await screen.findByTestId("settings-modal");
+        expect(screen.queryByTestId("integrated-browser")).toBeNull();
+        fireEvent.click(screen.getByText("settings-close"));
+        await screen.findByTestId("integrated-browser");
+
+        // OS の終了確認要求でも統合ブラウザーが退避し、キャンセルで復帰する。
+        act(() => requestClose());
+        const closeBtn = await screen.findByTestId("close-confirm");
+        expect(screen.queryByTestId("integrated-browser")).toBeNull();
+        fireEvent.click(closeBtn);
+        await screen.findByTestId("integrated-browser");
+
+        connection.stop();
+      } finally {
+        delete window.__NEXUM_CLOSE__;
+      }
     });
   });
 });

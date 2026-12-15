@@ -5,6 +5,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -58,6 +59,7 @@ import {
 } from "../glossary/AnnotatedMessageText";
 import { useGlossaryStore, type GlossaryModalTab } from "../glossary/glossaryStore";
 import { GlossarySelectionToolbar } from "../glossary/GlossarySelectionToolbar";
+import { formatCombo, matchesKeybind, useKeybindStore } from "../keybindings/keybindStore";
 import {
   computeContextUsagePercent,
   formatCompactTokenCount,
@@ -531,7 +533,9 @@ export function AgentSessionPanel({
   const queue = useCoreState((s) => s.queuedPrompts[sessionId] ?? NO_QUEUE);
   const prompt = useCoreState((s) => s.sessionDrafts[sessionId] ?? "");
   const setPrompt = useCallback((draft: string) => store.setSessionDraft(sessionId, draft), [store, sessionId]);
-  const { sendKeybind, composerInputMode } = usePromptSettings();
+  const { composerInputMode } = usePromptSettings();
+  const submitCombo = useKeybindStore()["composer.submit"];
+  const sendHintId = useId();
   const workspaces = useCoreState((s) => s.workspaces);
   const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
   const action = useAction();
@@ -877,9 +881,8 @@ export function AgentSessionPanel({
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (autocompleteRef.current?.handleKeyDown(event)) return;
-    if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return;
-    const mod = event.ctrlKey || event.metaKey;
-    if (sendKeybind === "enter" ? event.shiftKey : !mod) return;
+    // IME 変換中の Enter は `comboFromEvent` が null を返すため送信しない。
+    if (!matchesKeybind(event.nativeEvent, "composer.submit")) return;
     event.preventDefault();
     void submit();
   };
@@ -1131,8 +1134,13 @@ export function AgentSessionPanel({
           >
             <Icon name={voice.listening ? "micOff" : "mic"} />
           </button>
-          <span className="composer-hint muted">
-            {t(sendKeybind === "enter" ? "composer.sendEnterHint" : "composer.sendModEnterHint")}
+          <span id={sendHintId} className="composer-hint muted">
+            {submitCombo
+              ? t("composer.sendHint", {
+                  combo: formatCombo(submitCombo),
+                  newline: formatCombo(submitCombo === "Enter" ? "Shift+Enter" : "Enter"),
+                })
+              : t("composer.sendUnassignedHint", { newline: formatCombo("Enter") })}
           </span>
           {running && (
             <button type="button" className="button" onClick={() => void action.run(() => store.cancelTurn(sessionId))}>
@@ -1143,7 +1151,10 @@ export function AgentSessionPanel({
           <button
             type="button"
             className="button primary"
-            title={staging ? t("agent.attachmentStaging") : undefined}
+            title={
+              staging ? t("agent.attachmentStaging") : submitCombo ? `${t("agent.send")} (${formatCombo(submitCombo)})` : undefined
+            }
+            aria-describedby={sendHintId}
             onClick={() => void submit()}
             disabled={!prompt.trim() || action.pending || composerDisabled || staging}
           >

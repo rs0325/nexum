@@ -15,7 +15,6 @@ import {
 import { useTranslation } from "react-i18next";
 import { ViewBackgroundLayer } from "./appearance/ViewBackgroundLayer";
 import { activeBackgroundSlot, useAppearanceSettings, type BackgroundView } from "./appearance/appearanceStore";
-import type { IntegratedBrowserSource } from "./browser/IntegratedBrowserModal";
 import { setComposerInputMode, usePromptSettings } from "./composer/promptSettingsStore";
 import { Icon, type IconName } from "./components/icons";
 import { MobileNav } from "./components/MobileNav";
@@ -33,8 +32,8 @@ import {
 import { isCookieMode, type ConnectionSnapshot, type ConnectionStatus, type DaemonConnection } from "./daemon-client";
 import { subscribeOpenAttention } from "./deep-link";
 import { subscribeCloseRequested } from "./desktop-close/desktopCloseBridge";
+import { formatUserErrorMessage } from "./errors/formatUserError";
 import { getUpdaterSnapshot, shouldShowUpdatePill, updatePillLabel, useAutoUpdateCheck, useUpdater } from "./desktop-updater";
-import type { FileLinkTarget } from "./file-viewer/fileLinkParser";
 import { glossaryStoreFor, useGlossaryState, useGlossaryStore, type GlossaryModalRequest } from "./glossary/glossaryStore";
 import {
   comboFromEvent,
@@ -46,6 +45,16 @@ import {
   type KeybindScope,
 } from "./keybindings/keybindStore";
 import type { RemoteToolTab } from "./modals/RemoteToolsModal";
+import {
+  activateView,
+  closeAllViews,
+  closeView,
+  minimizeViews,
+  openBrowserView,
+  openFileView,
+  updateBrowserViewMeta,
+  useOpenViewsStore,
+} from "./open-views/openViewsStore";
 import {
   getRightPanePrefs,
   setLeftPaneOpen,
@@ -59,8 +68,8 @@ import type { SettingsGlossaryRequest, SettingsTab } from "./settings/SettingsMo
 import type { SoundKind } from "./sound/soundSynth";
 import { applyTheme, storedTheme, type Theme } from "./theme";
 import { notifyUiReady, notifyWarmReady } from "./ui-ready";
-import type { DockOpenMode, DockOpenRequest, DockPanelRef, SessionLinkScope, SessionShellActions } from "./views/dockTypes";
-import type { WorkspaceDockHandle } from "./views/WorkspaceDockView";
+import type { DockOpenMode, DockOpenRequest, DockPanelRef, SessionShellActions } from "./views/dockTypes";
+import type { DockLayoutSessions, WorkspaceDockHandle } from "./views/WorkspaceDockView";
 
 const Sidebar = lazy(() => import("./components/Sidebar"));
 const WorkspaceDockView = lazy(() => import("./views/WorkspaceDockView"));
@@ -328,7 +337,7 @@ function Notice({ snapshot }: { snapshot: ConnectionSnapshot }) {
       return (
         <section className="notice" data-tone="error">
           <h2>{t("notice.errorTitle", { daemon })}</h2>
-          <p className="mono">{snapshot.lastError}</p>
+          <p className="mono">{formatUserErrorMessage(snapshot.lastError)}</p>
         </section>
       );
     default:
@@ -345,7 +354,7 @@ function HydrationErrorNotice({ connection }: { connection: DaemonConnection }) 
   return (
     <section className="notice" data-tone="error" role="alert">
       <h2>{t("notice.hydrationFailedTitle", { daemon: brand.daemonName })}</h2>
-      <p className="mono">{error}</p>
+      <p className="mono">{formatUserErrorMessage(error)}</p>
       <div>
         <button type="button" className="button" onClick={() => connection.reconnect()}>
           {t("notice.hydrationRetry")}
@@ -428,7 +437,7 @@ function StatusPage({ connection, snapshot }: { connection: DaemonConnection; sn
                     })}
               </Field>
               <Field label={t("connection.lastError")} mono>
-                {snapshot.lastError ?? unknown}
+                {snapshot.lastError ? formatUserErrorMessage(snapshot.lastError) : unknown}
               </Field>
             </dl>
           </section>
@@ -584,11 +593,6 @@ function EmbeddedTab({ children }: { children: ReactNode }) {
 
 const noop = () => {};
 
-interface FileViewerState {
-  target: FileLinkTarget;
-  scope: SessionLinkScope;
-}
-
 interface WorkbenchProps {
   snapshot: ConnectionSnapshot;
   sidebarOpen: boolean;
@@ -603,6 +607,8 @@ interface WorkbenchProps {
   /** 起動 URL の `?view=triage&attention=<id>` で指定された要対応。開いた後に `onInitialAttentionConsumed` を呼ぶ。 */
   initialAttentionId: string | null;
   onInitialAttentionConsumed: () => void;
+  /** アプリ最上位のオーバーレイ（終了確認・更新モーダル等）が表示中なら OpenViews を一時退避する。 */
+  overlayOpen?: boolean;
 }
 
 /**
@@ -625,6 +631,7 @@ function Workbench({
   onRegisterGlossaryTerm,
   initialAttentionId,
   onInitialAttentionConsumed,
+  overlayOpen = false,
 }: WorkbenchProps) {
   const { t } = useTranslation();
   const { store, connection } = useCore();
@@ -640,9 +647,12 @@ function Workbench({
   const [openRequest, setOpenRequest] = useState<DockOpenRequest | null>(null);
   const [inboxFocus, setInboxFocus] = useState<string | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [openSessionIds, setOpenSessionIds] = useState<string[]>([]);
   const [newSession, setNewSession] = useState<NewSessionRequest | null>(null);
-  const [fileViewer, setFileViewer] = useState<FileViewerState | null>(null);
-  const [browser, setBrowser] = useState<IntegratedBrowserSource | null>(null);
+  const { views, activeViewId, minimized } = useOpenViewsStore();
+  // 終了確認・更新・設定等の別モーダル表示中はネイティブ子 WebView 含む OpenViews を一時非マウントし Z オーダー衝突を防ぐ。
+  const openViewSuppressed = overlayOpen || modal !== null || newSession !== null;
+  const openView = minimized || openViewSuppressed ? null : (views.find((view) => view.id === activeViewId) ?? null);
   const open = useCallback(
     (workspaceId: string, ref: DockPanelRef, mode?: DockOpenMode) => {
       // 引継ぎで別ワークスペースのセッションを開く場合も、その Dock をマウントしてからタブを開く。
@@ -664,6 +674,9 @@ function Workbench({
   useEffect(() => {
     if (activeSessionId && !activeSession) setActiveSessionId(null);
   }, [activeSessionId, activeSession]);
+  useEffect(() => {
+    if (!activeId) setOpenSessionIds((prev) => (prev.length === 0 ? prev : []));
+  }, [activeId]);
   const activeProjectId = activeSession?.project_id ?? null;
   const activeSessionKey = activeSession?.session_id ?? null;
   const activeTimeline = useCoreState((s) => (activeSessionKey ? s.sessionTurns[activeSessionKey] : undefined));
@@ -704,12 +717,31 @@ function Workbench({
   }, [initialAttentionId, openInbox, onInitialAttentionConsumed]);
   useEffect(() => subscribeOpenAttention(openInbox), [openInbox]);
   const requestNewSession = useCallback((workspaceId: string) => setNewSession({ workspaceId }), []);
+  const syncLayoutSessions = useCallback(({ activeSessionId: nextActive, openSessionIds: nextOpen }: DockLayoutSessions) => {
+    setActiveSessionId(nextActive);
+    setOpenSessionIds(nextOpen);
+  }, []);
+  const minimizeOpenViews = useCallback(() => {
+    minimizeViews();
+    setRightPaneOpen(true);
+  }, []);
+  const openViewsSidebar = useMemo(
+    () => ({
+      views,
+      activeViewId,
+      onActivate: activateView,
+      onClose: closeView,
+      onNewBrowser: () => openBrowserView({ kind: "url", url: "https://github.com" }, { newTab: true }),
+      onCloseAll: closeAllViews,
+    }),
+    [views, activeViewId],
+  );
   const sessionShellActions = useMemo<SessionShellActions>(
     () => ({
-      openFile: (target, scope) => setFileViewer({ target, scope }),
-      openUrl: (url) => setBrowser({ kind: "url", url }),
+      openFile: (target, scope) => openFileView(target, scope),
+      openUrl: (url) => openBrowserView({ kind: "url", url }),
       openLocalHtml: (target, scope) =>
-        setBrowser({ kind: "local_html", workspaceId: scope.workspaceId, sessionId: scope.sessionId, path: target.path }),
+        openBrowserView({ kind: "local_html", workspaceId: scope.workspaceId, sessionId: scope.sessionId, path: target.path }),
       registerGlossaryTerm: onRegisterGlossaryTerm,
     }),
     [onRegisterGlossaryTerm],
@@ -865,7 +897,10 @@ function Workbench({
             initialWorkspaceId={activeId}
             rpc={connection.callRpc}
             onRequestNewSession={setNewSession}
-            onOpenUrl={(url) => setBrowser({ kind: "url", url })}
+            onOpenUrl={(url) => {
+              closeModal();
+              openBrowserView({ kind: "url", url });
+            }}
             onClose={closeModal}
           />
         );
@@ -898,6 +933,8 @@ function Workbench({
                 open(workspaceId, { kind: "session", sessionId }, direction === "right" ? "split-right" : "split-down")
               }
               onOpenRemoteTool={(tab) => onModal({ kind: "remoteTools", tab })}
+              activeSessionId={activeSessionKey}
+              openSessionIds={openSessionIds}
             />
           </Suspense>
           <button
@@ -920,8 +957,8 @@ function Workbench({
                 openRequest={openRequest}
                 onOpenHandled={handled}
                 onOpenInbox={openInbox}
-                onRequestNewSession={requestNewSession}
                 sessionShellActions={sessionShellActions}
+                onLayoutSessionsChange={syncLayoutSessions}
               />
             </Suspense>
           ) : (
@@ -980,34 +1017,40 @@ function Workbench({
         </Suspense>
       )}
       <Suspense fallback={null}>{renderModal()}</Suspense>
-      {fileViewer && (
+      {openView?.kind === "file" && (
         <Suspense fallback={null}>
           <FileViewerModal
-            key={`${fileViewer.scope.sessionId}:${fileViewer.target.path}`}
+            key={openView.id}
             rpc={connection.callRpc}
-            workspaceId={fileViewer.scope.workspaceId}
-            sessionId={fileViewer.scope.sessionId}
-            workspaceRoot={fileViewer.scope.workspaceRoot}
-            initialTarget={fileViewer.target}
-            onClose={() => setFileViewer(null)}
+            workspaceId={openView.scope.workspaceId}
+            sessionId={openView.scope.sessionId}
+            workspaceRoot={openView.scope.workspaceRoot}
+            initialTarget={openView.target}
+            onClose={() => closeView(openView.id)}
+            onMinimize={minimizeOpenViews}
+            openViews={openViewsSidebar}
             onOpenHtmlInBrowser={(target) =>
-              setBrowser({
+              openBrowserView({
                 kind: "local_html",
-                workspaceId: fileViewer.scope.workspaceId,
-                sessionId: fileViewer.scope.sessionId,
+                workspaceId: openView.scope.workspaceId,
+                sessionId: openView.scope.sessionId,
                 path: target.path,
               })
             }
           />
         </Suspense>
       )}
-      {browser && (
+      {openView?.kind === "browser" && (
         <Suspense fallback={null}>
           <IntegratedBrowserModal
-            key={browser.kind === "url" ? browser.url : browser.path}
-            source={browser}
+            source={
+              openView.source.kind === "url" ? { kind: "url", url: openView.currentUrl ?? openView.source.url } : openView.source
+            }
             rpc={connection.callRpc}
-            onClose={() => setBrowser(null)}
+            onClose={() => closeView(openView.id)}
+            onMinimize={minimizeOpenViews}
+            openViews={openViewsSidebar}
+            onUrlChange={(url) => updateBrowserViewMeta(openView.id, { currentUrl: url })}
           />
         </Suspense>
       )}
@@ -1061,6 +1104,8 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   const [updateOpen, setUpdateOpen] = useState(false);
   const [selectionMenu, setSelectionMenu] = useState<SelectionMenuState | null>(null);
   const keybinds = useKeybindStore();
+  const openViewsState = useOpenViewsStore();
+  const minimizedViewCount = openViewsState.minimized ? openViewsState.views.length : 0;
   // 設定モーダルのアプリ情報タブも更新確認を行うため、開いている間は自動確認を止める。
   useAutoUpdateCheck({ paused: updateOpen || modal?.kind === "settings" });
   const [attentionId, setAttentionId] = useState(initialAttentionId);
@@ -1074,6 +1119,8 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
     setModal(null);
     setSelectionMenu(null);
     glossary.closeModal();
+    // ネイティブ子 WebView が認証画面の上に残らないよう、開いているビューもすべて閉じる。
+    closeAllViews();
   }, [remoteGate, glossary]);
   const { bootstrapReady } = snapshot;
   const coreValue = useMemo(() => ({ store, connection }), [store, connection]);
@@ -1279,6 +1326,11 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
                 onClick={toggleRightPane}
               >
                 <Icon name="sidebarRight" />
+                {minimizedViewCount > 0 && (
+                  <span className="nx-top-badge" role="status" aria-label={t("openViews.minimizedCountBadge", { count: minimizedViewCount })}>
+                    {minimizedViewCount}
+                  </span>
+                )}
               </button>
             )}
           </div>
@@ -1288,7 +1340,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
           <Suspense fallback={<div className="panel-placeholder">{t("dock.loading")}</div>}>
             <RemoteAuthGate
               pairingToken={pendingPairing}
-              revoked={snapshot.lastError === "device_revoked"}
+              revoked={Boolean(snapshot.deviceRevoked)}
               onAuthenticated={authenticated}
             />
           </Suspense>
@@ -1305,6 +1357,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
             onRegisterGlossaryTerm={registerGlossaryTerm}
             initialAttentionId={attentionId}
             onInitialAttentionConsumed={consumeAttention}
+            overlayOpen={closeConfirmOpen || updateOpen}
           />
         ) : (
           <StatusPage connection={connection} snapshot={snapshot} />
