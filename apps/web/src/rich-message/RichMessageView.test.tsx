@@ -337,6 +337,22 @@ describe("RichMessageView", () => {
     expect(container.querySelector(".rm-csv-block mark")).toBeNull();
   });
 
+  it("コードブロックを言語指定でシンタックスハイライトし、コピーは元のコード文字列を使う", async () => {
+    const code = "fn main() {\n    let s = \"x\"; // c\n}";
+    const { container } = render(<RichMessageView text={["```rust", code, "```"].join("\n")} />);
+    const el = container.querySelector<HTMLElement>(".rm-code-block code")!;
+    expect(el.textContent).toBe(code);
+
+    await waitFor(() => expect(el.dataset.highlighted).toBe("true"));
+    expect(el.textContent).toBe(code);
+    expect([...el.querySelectorAll(".nx-tok-keyword")].map((node) => node.textContent)).toEqual(["fn", "let"]);
+    expect(el.querySelector(".nx-tok-string")?.textContent).toBe('"x"');
+    expect(el.querySelector(".nx-tok-comment")?.textContent).toBe("// c");
+
+    fireEvent.click(within(container.querySelector<HTMLElement>(".rm-code-block")!).getByRole("button", { name: /コピー/ }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith(code));
+  });
+
   it("Mermaid SVG ホワイトリスト: SMIL・x:href・外部 use・@import/CSS エスケープを遮断し camelCase タグと連番 renderId を保持する", async () => {
     const rawSvg = [
       '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink" viewBox="0 0 120 60">',

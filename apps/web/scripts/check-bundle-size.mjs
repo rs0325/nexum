@@ -40,6 +40,7 @@ export const LAZY_LIBRARIES = [
   { name: "remote-tools-modal", fileName: /RemoteToolsModal/i, signature: "data-remote-tools-modal-root" },
   { name: "file-viewer-modal", fileName: /FileViewerModal/i, signature: "data-file-viewer-modal-root" },
   { name: "integrated-browser-modal", fileName: /IntegratedBrowserModal/i, signature: "data-integrated-browser-modal-root" },
+  { name: "prism-syntax", fileName: /prismEngine/i, signature: "nx-prism-syntax-engine" },
 ];
 
 const DEFAULT_DIST_DIR = fileURLToPath(new URL("../dist", import.meta.url));

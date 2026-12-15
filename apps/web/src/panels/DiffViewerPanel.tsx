@@ -4,6 +4,8 @@ import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
 import { useCore } from "../core-store";
+import { formatUserErrorMessage } from "../errors/formatUserError";
+import { HighlightedLine, useHighlightedLines } from "../syntax/syntaxHighlighter";
 import { parseUnifiedDiff, type DiffFile } from "./diffParser";
 
 /** デーモンが返す差分本文の上限（512 KiB）。 */
@@ -16,23 +18,49 @@ function formatBytes(bytes: number): string {
 }
 
 function DiffFileView({ file, anchorId }: { file: DiffFile; anchorId: string }) {
+  // 旧側（文脈＋削除）と新側（文脈＋追加）を別々にトークン化し、複数行リテラルやコメントの置換で後続行の配色が崩れるのを防ぐ。
+  const { oldCode, newCode, rowMap } = useMemo(() => {
+    const oldTexts: string[] = [];
+    const newTexts: string[] = [];
+    const map = file.rows.map((row): { side: "old" | "new"; index: number } | null => {
+      if (row.kind === "del") {
+        return { side: "old", index: oldTexts.push(row.text) - 1 };
+      }
+      if (row.kind === "add") {
+        return { side: "new", index: newTexts.push(row.text) - 1 };
+      }
+      if (row.kind === "context") {
+        oldTexts.push(row.text);
+        return { side: "new", index: newTexts.push(row.text) - 1 };
+      }
+      return null;
+    });
+    return { oldCode: oldTexts.join("\n"), newCode: newTexts.join("\n"), rowMap: map };
+  }, [file]);
+  const oldLines = useHighlightedLines(oldCode, file.path);
+  const newLines = useHighlightedLines(newCode, file.path);
+
   return (
     <section className="diff-file" id={anchorId}>
       <header className="diff-file-header mono">{file.path}</header>
       <table className="diff-table mono">
         <tbody>
-          {file.rows.map((row, rowIndex) => (
-            <tr key={rowIndex} className="diff-row" data-kind={row.kind}>
-              <td className="diff-line-no">{row.oldLine}</td>
-              <td className="diff-line-no">{row.newLine}</td>
-              <td className="diff-code">
-                <span className="diff-sign" aria-hidden="true">
-                  {row.kind === "add" ? "+" : row.kind === "del" ? "-" : " "}
-                </span>
-                {row.text}
-              </td>
-            </tr>
-          ))}
+          {file.rows.map((row, rowIndex) => {
+            const entry = rowMap[rowIndex];
+            const rowTokens = entry ? (entry.side === "old" ? oldLines : newLines)?.[entry.index] : undefined;
+            return (
+              <tr key={rowIndex} className="diff-row" data-kind={row.kind}>
+                <td className="diff-line-no">{row.oldLine}</td>
+                <td className="diff-line-no">{row.newLine}</td>
+                <td className="diff-code">
+                  <span className="diff-sign" aria-hidden="true">
+                    {row.kind === "add" ? "+" : row.kind === "del" ? "-" : " "}
+                  </span>
+                  {rowTokens ? <HighlightedLine tokens={rowTokens} /> : row.text}
+                </td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
     </section>
@@ -58,7 +86,7 @@ export default function DiffViewerPanel({ workspaceId, worktreePath }: { workspa
       .loadWorktreeDiff({ workspace_id: workspaceId, staged, ...(worktreePath ? { worktree_path: worktreePath } : {}) })
       .then(
         (diff) => active && setResult(diff),
-        (err: unknown) => active && setError(err instanceof Error ? err.message : String(err)),
+        (err: unknown) => active && setError(formatUserErrorMessage(err)),
       )
       .finally(() => active && setLoading(false));
     return () => {

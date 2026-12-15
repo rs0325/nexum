@@ -218,7 +218,7 @@ svg {
 
 .window-controls .window-close:hover {
   background: var(--nx-status-error);
-  color: var(--nx-text-inverse);
+  color: var(--nx-text-inverse, #09090b);
 }
 
 .window-controls svg {
@@ -345,14 +345,14 @@ svg {
 .update-pill[data-status="available"] {
   border-color: var(--nx-accent);
   background: var(--nx-accent);
-  color: var(--nx-text-inverse);
+  color: var(--nx-text-inverse, #09090b);
   transition: transform 0.15s ease;
 }
 
 .update-pill[data-status="available"]:hover {
   border-color: var(--nx-accent-hover);
   background: var(--nx-accent-hover);
-  color: var(--nx-text-inverse);
+  color: var(--nx-text-inverse, #09090b);
   transform: translateY(-1px);
 }
 
@@ -404,7 +404,7 @@ svg {
 }
 
 .segmented button[aria-pressed="true"] {
-  background: var(--nx-surface-elevated);
+  background: var(--nx-surface-selected, var(--nx-surface-elevated));
   color: var(--nx-text);
   box-shadow: inset 0 0 0 1px var(--nx-border-strong);
 }
@@ -457,7 +457,7 @@ svg {
 .button.primary {
   border-color: var(--nx-accent);
   background: var(--nx-accent);
-  color: var(--nx-text-inverse);
+  color: var(--nx-text-inverse, #09090b);
 }
 
 .button.primary:hover:not(:disabled) {
@@ -643,7 +643,7 @@ textarea:focus-visible {
   padding: 0 4px;
   border-radius: var(--nx-radius-full);
   background: var(--nx-status-attention);
-  color: var(--nx-text-inverse);
+  color: var(--nx-text-inverse, #09090b);
   font-size: 10px;
   font-weight: 700;
   line-height: 16px;
@@ -750,7 +750,7 @@ textarea:focus-visible {
 
 .side-item[aria-current="true"] {
   border-left-color: var(--nx-accent);
-  background: var(--nx-accent-soft);
+  background: var(--nx-surface-selected, var(--nx-accent-soft));
 }
 
 .side-item-icon {

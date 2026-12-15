@@ -3,25 +3,26 @@
 :root {
   color-scheme: dark;
 
-  /* Background & surfaces */
-  --nx-bg: #0f1117;
-  --nx-surface: #161922;
-  --nx-surface-elevated: #1e2230;
-  --nx-surface-hover: #262b3d;
+  /* Background & surfaces（ニュートラル黒〜灰） */
+  --nx-bg: #09090b;
+  --nx-surface: #111113;
+  --nx-surface-elevated: #18181b;
+  --nx-surface-hover: #222226;
+  --nx-surface-selected: #27272a;
 
   /* Text */
-  --nx-text: #e6e9f2;
-  --nx-text-muted: #98a1b8;
-  --nx-text-inverse: #0f1117;
+  --nx-text: #fafafa;
+  --nx-text-muted: #a1a1aa;
+  --nx-text-inverse: #09090b;
 
   /* Borders */
-  --nx-border: #2a3042;
-  --nx-border-strong: #3b435c;
+  --nx-border: #27272a;
+  --nx-border-strong: #3f3f46;
 
-  /* Accent */
-  --nx-accent: #5b8cff;
-  --nx-accent-hover: #749fff;
-  --nx-accent-soft: rgba(91, 140, 255, 0.16);
+  /* Accent（モノクローム。彩色はステータス色だけに限定する） */
+  --nx-accent: #fafafa;
+  --nx-accent-hover: #e4e4e7;
+  --nx-accent-soft: rgba(250, 250, 250, 0.08);
 
   /* Agent status colors (5 canonical states) */
   --nx-status-running: #3b82f6;
@@ -52,25 +53,26 @@
 [data-theme="light"] {
   color-scheme: light;
 
-  /* Background & surfaces */
-  --nx-bg: #f6f7fb;
+  /* Background & surfaces（ニュートラル白〜灰） */
+  --nx-bg: #f4f4f5;
   --nx-surface: #ffffff;
-  --nx-surface-elevated: #f0f2f7;
-  --nx-surface-hover: #e5e8f0;
+  --nx-surface-elevated: #fafafa;
+  --nx-surface-hover: #e4e4e7;
+  --nx-surface-selected: #e4e4e7;
 
   /* Text */
-  --nx-text: #141824;
-  --nx-text-muted: #5a637a;
-  --nx-text-inverse: #ffffff;
+  --nx-text: #09090b;
+  --nx-text-muted: #71717a;
+  --nx-text-inverse: #fafafa;
 
   /* Borders */
-  --nx-border: #d8dde8;
-  --nx-border-strong: #b8c1d4;
+  --nx-border: #e4e4e7;
+  --nx-border-strong: #d4d4d8;
 
-  /* Accent */
-  --nx-accent: #2563eb;
-  --nx-accent-hover: #1d4ed8;
-  --nx-accent-soft: rgba(37, 99, 235, 0.12);
+  /* Accent（モノクローム。彩色はステータス色だけに限定する） */
+  --nx-accent: #18181b;
+  --nx-accent-hover: #27272a;
+  --nx-accent-soft: rgba(24, 24, 27, 0.08);
 
   /* Agent status colors (5 canonical states) */
   --nx-status-running: #2563eb;
