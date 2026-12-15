@@ -1,0 +1,499 @@
+import type { FsListDirEntry, FsReadFileResult } from "@nexum/rpc-types";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../i18n";
+import type { RpcCaller } from "../daemon-client";
+import {
+  ancestorDirs,
+  detectFilePathText,
+  parseLinkTarget,
+  resolveWorkspacePath,
+  samePath,
+  toRelativePath,
+} from "./fileLinkParser";
+import FileViewerModal from "./FileViewerModal";
+
+const ROOT = "/repo";
+
+function file(path: string, overrides: Partial<FsReadFileResult> = {}): FsReadFileResult {
+  const relative = path.slice(ROOT.length + 1);
+  return {
+    resolved_path: path,
+    relative_path: relative,
+    root_path: ROOT,
+    file_name: relative.split("/").pop() ?? relative,
+    byte_length: 64,
+    is_binary: false,
+    truncated: false,
+    content_kind: "utf8_text",
+    content: "line1\nline2\nline3\nline4",
+    ...overrides,
+  };
+}
+
+function entry(path: string, kind: "file" | "directory"): FsListDirEntry {
+  const relative = path.slice(ROOT.length + 1);
+  return { name: relative.split("/").pop() ?? relative, path, relative_path: relative, kind, byte_length: 0, is_hidden: false };
+}
+
+const FILES: Record<string, FsReadFileResult> = {
+  "/repo/docs/review/answers.txt": file("/repo/docs/review/answers.txt"),
+  "/repo/docs/review/keys.json": file("/repo/docs/review/keys.json", { content: '{"a":1}' }),
+  "/repo/docs/review/readme.md": file("/repo/docs/review/readme.md", { content: "# Title\n\n[鍵](./keys.json#L1)" }),
+  "/repo/docs/review/page.html": file("/repo/docs/review/page.html", { content: "<h1>Hi</h1><script>alert(1)</script>" }),
+};
+
+const DIRS: Record<string, FsListDirEntry[]> = {
+  "/repo": [entry("/repo/src", "directory"), entry("/repo/docs", "directory"), entry("/repo/package.json", "file")],
+  "/repo/docs": [entry("/repo/docs/review", "directory")],
+  "/repo/docs/review": Object.keys(FILES).map((path) => entry(path, "file")),
+  "/repo/src": [entry("/repo/src/main.ts", "file")],
+};
+
+function makeRpc(overrides: Record<string, FsReadFileResult> = {}, dirOverrides: Record<string, FsListDirEntry[]> = {}) {
+  const files = { ...FILES, ...overrides };
+  const dirs = { ...DIRS, ...dirOverrides };
+  const rpc = vi.fn(async (method: string, params: { path: string }) => {
+    if (method === "fs.read_file") {
+      const result = files[params.path];
+      if (!result) throw new Error(`not found: ${params.path}`);
+      return result;
+    }
+    if (method === "fs.list_dir") {
+      return { root_path: ROOT, current_path: params.path, relative_path: "", entries: dirs[params.path] ?? [], truncated: false };
+    }
+    throw new Error(`unexpected ${method}`);
+  });
+  return rpc;
+}
+
+function renderViewer(path: string, extra: Partial<Parameters<typeof FileViewerModal>[0]> = {}, rpc = makeRpc()) {
+  const onClose = vi.fn();
+  const utils = render(
+    <FileViewerModal
+      rpc={rpc as unknown as RpcCaller}
+      workspaceId="ws-1"
+      sessionId="sess-1"
+      workspaceRoot={ROOT}
+      initialTarget={{ path }}
+      onClose={onClose}
+      {...extra}
+    />,
+  );
+  return { ...utils, rpc, onClose };
+}
+
+function installDesktop() {
+  const bridge = {
+    platform: "windows" as const,
+    detectEditors: vi.fn(async () => [
+      { kind: "vscode" as const, displayName: "VS Code", available: true },
+      { kind: "intellij" as const, displayName: "IntelliJ IDEA", available: true },
+      { kind: "zed" as const, displayName: "Zed", available: false },
+    ]),
+    openFileWith: vi.fn(async () => undefined),
+    revealInExplorer: vi.fn(async () => undefined),
+    openExternalUrl: vi.fn(async () => undefined),
+    openLocalHtmlInBrowser: vi.fn(async () => undefined),
+    readDroppedFile: vi.fn(),
+  };
+  window.__NEXUM_DESKTOP_SHELL__ = bridge as unknown as NexumDesktopShellBridge;
+  return bridge;
+}
+
+async function findTree(): Promise<HTMLElement> {
+  await waitFor(() => expect(document.querySelector("[data-file-tree-pane='true']")).toBeTruthy());
+  return document.querySelector("[data-file-tree-pane='true']") as HTMLElement;
+}
+
+beforeEach(() => {
+  localStorage.clear();
+});
+
+afterEach(() => {
+  cleanup();
+  delete window.__NEXUM_DESKTOP_SHELL__;
+  vi.restoreAllMocks();
+});
+
+describe("fileLinkParser", () => {
+  it("URL・file://・行番号付きパスを判別し、危険スキームを遮断する", () => {
+    expect(parseLinkTarget("https://example.com/a")).toEqual({ kind: "url", href: "https://example.com/a" });
+    expect(parseLinkTarget("src/app.ts:42:7")).toEqual({ kind: "file", target: { path: "src/app.ts", startLine: 42, column: 7 } });
+    expect(parseLinkTarget("src/app.ts#L10-L20")).toEqual({
+      kind: "file",
+      target: { path: "src/app.ts", startLine: 10, endLine: 20 },
+    });
+    expect(parseLinkTarget("file:///C:/repo/a.rs#L3")).toEqual({ kind: "file", target: { path: "C:/repo/a.rs", startLine: 3 } });
+    expect(parseLinkTarget("C:\\repo\\a.ts:5")).toEqual({ kind: "file", target: { path: "C:\\repo\\a.ts", startLine: 5 } });
+    expect(parseLinkTarget("javascript:1")).toEqual({ kind: "blocked" });
+    expect(parseLinkTarget("vscode://file/a.ts:1")).toEqual({ kind: "blocked" });
+    expect(parseLinkTarget("file://server/share/a.txt")).toEqual({ kind: "blocked" });
+    expect(parseLinkTarget("//evil.example/a")).toEqual({ kind: "blocked" });
+  });
+
+  it("インラインテキストはパス形状のものだけファイル参照とみなす", () => {
+    expect(detectFilePathText("apps/web/src/App.tsx:12")).toEqual({ path: "apps/web/src/App.tsx", startLine: 12 });
+    expect(detectFilePathText("./README.md")).toEqual({ path: "./README.md" });
+    expect(detectFilePathText("npm run build")).toBeNull();
+    expect(detectFilePathText("foo.bar")).toBeNull();
+    expect(detectFilePathText("a/b")).toBeNull();
+  });
+
+  it("ルート基準の相対・フルパス変換と祖先ディレクトリを求める", () => {
+    expect(resolveWorkspacePath("./src/../docs/a.md", "/repo")).toBe("/repo/docs/a.md");
+    expect(resolveWorkspacePath("src\\a.ts", "C:\\repo")).toBe("C:\\repo\\src\\a.ts");
+    expect(toRelativePath("C:\\Repo\\src\\a.ts", "c:\\repo")).toBe("src/a.ts");
+    expect(toRelativePath("./src/a.ts", "/repo")).toBe("src/a.ts");
+    expect(toRelativePath("/other/a.ts", "/repo")).toBe("/other/a.ts");
+    expect(ancestorDirs("/repo/docs/review/a.txt", "/repo")).toEqual(["/repo", "/repo/docs", "/repo/docs/review"]);
+    expect(samePath("C:\\Repo\\a", "c:/repo/a/")).toBe(true);
+  });
+
+  it("ページ内見出しアンカーはファイル扱いせず、外部 URL は validateExternalUrl と同じ基準で判定する", () => {
+    expect(parseLinkTarget("#details")).toEqual({ kind: "blocked" });
+    expect(parseLinkTarget(" #L10 ")).toEqual({ kind: "blocked" });
+    expect(parseLinkTarget("http:example.com")).toEqual({ kind: "blocked" });
+    expect(parseLinkTarget("https://user:pass@example.com/")).toEqual({ kind: "blocked" });
+    expect(parseLinkTarget("HTTPS://Example.com")).toEqual({ kind: "url", href: "https://example.com/" });
+    expect(parseLinkTarget("mailto:a@example.com")).toEqual({ kind: "mailto", href: "mailto:a@example.com" });
+  });
+
+  it("ドライブ直下まで遡ってもドライブ単独にならず、#L10C5-L20C8 形式を解釈する", () => {
+    expect(resolveWorkspacePath("..", "C:\\repo")).toBe("C:\\");
+    expect(resolveWorkspacePath("../..", "C:/repo")).toBe("C:/");
+    expect(resolveWorkspacePath("..", "/repo")).toBe("/");
+    expect(parseLinkTarget("src/app.ts#L10C5-L20C8")).toEqual({
+      kind: "file",
+      target: { path: "src/app.ts", startLine: 10, column: 5, endLine: 20 },
+    });
+  });
+});
+
+describe("FileViewerModal", () => {
+  it("ルート属性付きで行番号付きコードを表示し、指定行をハイライトする", async () => {
+    const { rpc } = renderViewer("docs/review/answers.txt", { initialTarget: { path: "docs/review/answers.txt", startLine: 2, endLine: 3 } });
+    const root = document.querySelector("[data-file-viewer-modal-root='true']");
+    expect(root).toBeTruthy();
+    await screen.findByText("line4");
+    expect(rpc).toHaveBeenCalledWith("fs.read_file", {
+      workspace_id: "ws-1",
+      session_id: "sess-1",
+      path: "/repo/docs/review/answers.txt",
+      include_binary_base64: false,
+    });
+    const highlighted = Array.from(document.querySelectorAll(".fv-line[data-highlighted='true']")).map(
+      (line) => line.getAttribute("data-line"),
+    );
+    expect(highlighted).toEqual(["2", "3"]);
+    expect(document.querySelector(".fv-gutter")?.textContent).toBe("1");
+    const crumbs = document.querySelector(".fv-breadcrumbs");
+    expect(crumbs?.textContent).toContain("review");
+    expect(crumbs?.textContent).toContain("answers.txt");
+  });
+
+  it("右ツリーで祖先を自動展開して表示中ファイルを強調し、別ファイルをタブで開く", async () => {
+    const { rpc } = renderViewer("/repo/docs/review/answers.txt");
+    const tree = await findTree();
+    await waitFor(() =>
+      expect(tree.querySelector("[data-tree-path='/repo/docs/review/answers.txt']")?.getAttribute("data-active")).toBe("true"),
+    );
+    expect(rpc).toHaveBeenCalledWith("fs.list_dir", expect.objectContaining({ path: "/repo/docs/review", include_hidden: false }));
+    // ディレクトリが先、名前順に並ぶ。
+    const top = Array.from(tree.querySelectorAll(".fv-tree-list > div > .fv-tree-row .fv-tree-name")).map((row) => row.textContent);
+    expect(top).toEqual(["docs", "src", "package.json"]);
+
+    fireEvent.click(within(tree).getByText("keys.json"));
+    await screen.findByText('{"a":1}');
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(screen.getAllByRole("tab")[1].getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "タブを閉じる" })[1]);
+    await screen.findByText("line4");
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+  });
+
+  it("ファイル検索でツリーを名前フィルタし、パンくずのフォルダをツリーで強調する", async () => {
+    renderViewer("/repo/docs/review/answers.txt");
+    const tree = await findTree();
+    await within(tree).findByText("keys.json");
+    fireEvent.change(within(tree).getByRole("searchbox"), { target: { value: "KEYS" } });
+    expect(within(tree).queryByText("answers.txt")).toBeNull();
+    expect(within(tree).getByText("keys.json")).toBeTruthy();
+    expect(within(tree).queryByText("package.json")).toBeNull();
+    fireEvent.change(within(tree).getByRole("searchbox"), { target: { value: "" } });
+
+    fireEvent.click(within(document.querySelector(".fv-breadcrumbs") as HTMLElement).getByRole("button", { name: "docs" }));
+    await waitFor(() =>
+      expect(tree.querySelector("[data-tree-path='/repo/docs']")?.getAttribute("data-revealed")).toBe("true"),
+    );
+  });
+
+  it("ブラウザでは外部エディタを無効表示し、デスクトップ専用の理由を示す", async () => {
+    renderViewer("/repo/docs/review/answers.txt");
+    await screen.findByText("line4");
+    const main = document.querySelector(".fv-split-main") as HTMLButtonElement;
+    expect(main.disabled).toBe(true);
+    expect(main.title).toBe("デスクトップアプリでのみ利用できます");
+    fireEvent.click(screen.getByRole("button", { name: "外部アプリで開く" }));
+    const menu = screen.getByRole("menu", { name: "外部アプリで開く" });
+    const items = within(menu).getAllByRole("menuitem") as HTMLButtonElement[];
+    expect(items.map((item) => item.textContent)).toEqual(["VS CodeCtrl+O", "IntelliJ IDEA", "エクスプローラー"]);
+    expect(items.every((item) => item.disabled)).toBe(true);
+  });
+
+  it("デスクトップでは検出エディタで行番号付き起動し、Ctrl+O・選択保存・エクスプローラー表示に対応する", async () => {
+    const bridge = installDesktop();
+    renderViewer("/repo/docs/review/answers.txt", { initialTarget: { path: "/repo/docs/review/answers.txt", startLine: 3, column: 2 } });
+    await screen.findByText("line4");
+    await waitFor(() => expect((document.querySelector(".fv-split-main") as HTMLButtonElement).disabled).toBe(false));
+
+    fireEvent.click(document.querySelector(".fv-split-main") as HTMLButtonElement);
+    expect(bridge.openFileWith).toHaveBeenLastCalledWith({
+      workspaceId: "ws-1",
+      sessionId: "sess-1",
+      path: "/repo/docs/review/answers.txt",
+      editor: "vscode",
+      line: 3,
+      column: 2,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "外部アプリで開く" }));
+    const menu = screen.getByRole("menu", { name: "外部アプリで開く" });
+    expect(within(menu).queryByText("Zed")).toBeNull();
+    fireEvent.click(within(menu).getByText("IntelliJ IDEA"));
+    expect(bridge.openFileWith).toHaveBeenLastCalledWith(expect.objectContaining({ editor: "intellij" }));
+    expect(localStorage.getItem("nexum.fileViewer.editor")).toBe("intellij");
+
+    fireEvent.keyDown(window, { key: "o", ctrlKey: true });
+    expect(bridge.openFileWith).toHaveBeenCalledTimes(3);
+    expect(bridge.openFileWith).toHaveBeenLastCalledWith(expect.objectContaining({ editor: "intellij" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "外部アプリで開く" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "外部アプリで開く" })).getByText("エクスプローラー"));
+    expect(bridge.revealInExplorer).toHaveBeenCalledWith({
+      workspaceId: "ws-1",
+      sessionId: "sess-1",
+      path: "/repo/docs/review/answers.txt",
+    });
+  });
+
+  it("切り詰め警告・バイナリ案内・画像表示を出し分ける", async () => {
+    const rpc = makeRpc({
+      "/repo/big.log": file("/repo/big.log", { truncated: true, byte_length: 3 * 1024 * 1024 }),
+      "/repo/a.zip": file("/repo/a.zip", { is_binary: true, content_kind: "metadata_only", content: undefined, byte_length: 2048 }),
+      "/repo/logo.png": file("/repo/logo.png", {
+        is_binary: true,
+        content_kind: "base64_binary",
+        content: undefined,
+        data_base64: "iVBORw0KGgo=",
+        mime_type: "image/png",
+      }),
+    });
+    renderViewer("/repo/big.log", {}, rpc);
+    expect(await screen.findByText("ファイルが大きいため先頭部分のみ表示しています（全体 3.0 MB）。")).toBeTruthy();
+    cleanup();
+
+    renderViewer("/repo/a.zip", {}, rpc);
+    expect(await screen.findByText("バイナリファイル（2.0 KB）のためテキスト表示できません。")).toBeTruthy();
+    cleanup();
+
+    renderViewer("/repo/logo.png", {}, rpc);
+    const img = (await screen.findByAltText("logo.png")) as HTMLImageElement;
+    expect(img.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+    expect(rpc).toHaveBeenCalledWith("fs.read_file", expect.objectContaining({ path: "/repo/logo.png", include_binary_base64: true }));
+  });
+
+  it("Markdown をプレビューに切り替え、HTML はスクリプト除去済みの sandbox iframe と統合ブラウザー起動を提供する", async () => {
+    renderViewer("/repo/docs/review/readme.md");
+    await screen.findByText("# Title");
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
+    expect(await screen.findByRole("heading", { name: "Title" })).toBeTruthy();
+    // プレビュー内の相対リンクは Markdown ファイルのフォルダ基準で解決してタブで開く。
+    fireEvent.click(screen.getByRole("button", { name: "鍵" }));
+    await screen.findByText('{"a":1}');
+    expect(screen.getAllByRole("tab")[1].getAttribute("title")).toBe("/repo/docs/review/keys.json");
+    cleanup();
+
+    const onOpenHtmlInBrowser = vi.fn();
+    renderViewer("/repo/docs/review/page.html", { onOpenHtmlInBrowser });
+    await screen.findByText("<h1>Hi</h1><script>alert(1)</script>");
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
+    const frame = document.querySelector(".fv-html-preview") as HTMLIFrameElement;
+    expect(frame.getAttribute("sandbox")).toBe("");
+    expect(frame.getAttribute("srcdoc")).toContain("Content-Security-Policy");
+    expect(frame.getAttribute("srcdoc")).not.toContain("<script>");
+    fireEvent.click(screen.getByRole("button", { name: "統合ブラウザーで開く" }));
+    expect(onOpenHtmlInBrowser).toHaveBeenCalledWith({ path: "/repo/docs/review/page.html" });
+    expect((screen.getByRole("button", { name: "デフォルトブラウザーで開く" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("全文コピーとダウンロードを実行する", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    Object.defineProperty(URL, "createObjectURL", { value: vi.fn(() => "blob:x"), configurable: true });
+    Object.defineProperty(URL, "revokeObjectURL", { value: vi.fn(), configurable: true });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    const { rpc } = renderViewer("/repo/docs/review/answers.txt");
+    await screen.findByText("line4");
+
+    fireEvent.click(screen.getByRole("button", { name: "全文コピー" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("line1\nline2\nline3\nline4"));
+
+    fireEvent.click(screen.getByRole("button", { name: "ダウンロード" }));
+    await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+    expect(rpc).toHaveBeenCalledWith("fs.read_file", expect.objectContaining({ include_binary_base64: true }));
+  });
+
+  it("ツリーの右クリックでファイルメニューを開き、Escape はドロップダウン→モーダルの順に閉じる", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const { onClose } = renderViewer("/repo/docs/review/answers.txt");
+    const tree = await findTree();
+    fireEvent.contextMenu(await within(tree).findByText("page.html"));
+    const menu = screen.getByRole("menu", { name: "Context menu" });
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "VS Code で開く",
+      "エクスプローラーで表示",
+      "ダウンロード",
+      "相対パスをコピー",
+      "フルパスをコピー",
+      "統合ブラウザーで開く",
+      "デフォルトブラウザーで開く",
+    ]);
+    fireEvent.click(within(menu).getByText("相対パスをコピー"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("docs/review/page.html"));
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "外部アプリで開く" }));
+    act(() => {
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(screen.queryByRole("menu", { name: "外部アプリで開く" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("読み込み失敗を表示する", async () => {
+    renderViewer("/repo/missing.txt");
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "ファイルを読み込めませんでした: not found: /repo/missing.txt");
+  });
+
+  it("SVG やパラメータ付き MIME を data: URL へそのまま埋め込まない", async () => {
+    const rpc = makeRpc({
+      "/repo/icon.svg": file("/repo/icon.svg", {
+        is_binary: true,
+        content_kind: "base64_binary",
+        content: undefined,
+        data_base64: "PHN2Zz48L3N2Zz4=",
+        mime_type: "image/svg+xml",
+      }),
+      "/repo/logo.png": file("/repo/logo.png", {
+        is_binary: true,
+        content_kind: "base64_binary",
+        content: undefined,
+        data_base64: "iVBORw0KGgo=",
+        mime_type: "IMAGE/PNG;evil=1",
+      }),
+    });
+    renderViewer("/repo/icon.svg", {}, rpc);
+    await screen.findByText(/バイナリファイル/);
+    expect(document.querySelector("img")).toBeNull();
+    cleanup();
+
+    renderViewer("/repo/logo.png", {}, rpc);
+    const img = (await screen.findByAltText("logo.png")) as HTMLImageElement;
+    expect(img.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+  });
+
+  it("入力欄フォーカス中の Ctrl+O は横取りせず、IME 変換中の Escape では閉じない", async () => {
+    const bridge = installDesktop();
+    const { onClose } = renderViewer("/repo/docs/review/answers.txt");
+    await waitFor(() => expect((document.querySelector(".fv-split-main") as HTMLButtonElement).disabled).toBe(false));
+    const search = within(await findTree()).getByRole("searchbox");
+    search.focus();
+    expect(fireEvent.keyDown(search, { key: "o", ctrlKey: true })).toBe(true);
+    expect(bridge.openFileWith).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 229 });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("エディタ未検出時の Ctrl+O はブラウザ既定動作を妨げない", async () => {
+    renderViewer("/repo/docs/review/answers.txt");
+    await screen.findByText("line4");
+    expect(fireEvent.keyDown(window, { key: "o", ctrlKey: true })).toBe(true);
+  });
+
+  it("循環するディレクトリ（自己・親参照）でも無限再帰せず描画・フィルタできる", async () => {
+    const rpc = makeRpc(
+      {},
+      {
+        "/repo": [entry("/repo/loop", "directory"), entry("/repo/package.json", "file")],
+        "/repo/loop": [
+          { ...entry("/repo/loop", "directory"), name: "self" },
+          { name: "up", path: "/repo", relative_path: "..", kind: "directory", byte_length: 0, is_hidden: false },
+          { ...entry("/repo/LOOP", "directory"), name: "self-upper" },
+        ],
+      },
+    );
+    renderViewer("/repo/docs/review/answers.txt", {}, rpc);
+    const tree = await findTree();
+    fireEvent.click(await within(tree).findByText("loop"));
+    expect(await within(tree).findByText("self")).toBeTruthy();
+    expect(within(tree).getByText("up").closest("button")?.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.change(within(tree).getByRole("searchbox"), { target: { value: "zzz-no-match" } });
+    expect(within(tree).queryByText("loop")).toBeNull();
+    fireEvent.change(within(tree).getByRole("searchbox"), { target: { value: "" } });
+    expect(rpc.mock.calls.filter(([method, params]) => method === "fs.list_dir" && params.path === "/repo/loop")).toHaveLength(1);
+  });
+
+  it("読み込み失敗したタブは再選択で再読込し、同じパンくずの再クリックでも再展開する", async () => {
+    let failOnce = true;
+    const base = makeRpc();
+    const rpc = vi.fn(async (method: string, params: { path: string }) => {
+      if (method === "fs.read_file" && params.path === "/repo/docs/review/keys.json" && failOnce) {
+        failOnce = false;
+        throw new Error("busy");
+      }
+      return base(method, params);
+    });
+    renderViewer("/repo/docs/review/answers.txt", {}, rpc);
+    const tree = await findTree();
+    fireEvent.click(await within(tree).findByText("keys.json"));
+    expect((await screen.findByRole("alert")).textContent).toContain("busy");
+    fireEvent.click(screen.getAllByRole("tab")[0]);
+    fireEvent.click(screen.getAllByRole("tab")[1]);
+    await screen.findByText('{"a":1}');
+
+    const docs = within(document.querySelector(".fv-breadcrumbs") as HTMLElement).getByRole("button", { name: "docs" });
+    fireEvent.click(docs);
+    await waitFor(() => expect(tree.querySelector("[data-tree-path='/repo/docs']")?.getAttribute("aria-expanded")).toBe("true"));
+    fireEvent.click(tree.querySelector("[data-tree-path='/repo/docs']") as HTMLElement);
+    expect(tree.querySelector("[data-tree-path='/repo/docs']")?.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(docs);
+    await waitFor(() => expect(tree.querySelector("[data-tree-path='/repo/docs']")?.getAttribute("aria-expanded")).toBe("true"));
+  });
+
+  it("StrictMode でも同じファイルを二重要求しない", async () => {
+    const rpc = makeRpc();
+    render(
+      <StrictMode>
+        <FileViewerModal
+          rpc={rpc as unknown as RpcCaller}
+          workspaceId="ws-1"
+          workspaceRoot={ROOT}
+          initialTarget={{ path: "/repo/docs/review/answers.txt" }}
+          onClose={vi.fn()}
+        />
+      </StrictMode>,
+    );
+    await screen.findByText("line4");
+    expect(rpc.mock.calls.filter(([method]) => method === "fs.read_file")).toHaveLength(1);
+  });
+});

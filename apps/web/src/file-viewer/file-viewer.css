@@ -1,0 +1,576 @@
+/* インアプリファイルビューア（遅延ロード）。下層モーダル（z-index: 20）より前面に置く。 */
+
+.fv-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--nx-space-4, 16px);
+  background: color-mix(in srgb, var(--nx-bg) 70%, transparent);
+}
+
+.fv-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(1180px, 100%);
+  height: min(820px, 100%);
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg, 12px);
+  background: var(--nx-surface);
+  color: var(--nx-text);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+}
+
+.fv-modal[data-maximized="true"] {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--nx-radius-md, 8px);
+}
+
+.fv-header,
+.fv-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2, 8px);
+  min-width: 0;
+  padding: 4px var(--nx-space-2, 8px);
+  border-bottom: 1px solid var(--nx-border);
+}
+
+.fv-tabs {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+  overflow-x: auto;
+}
+
+.fv-tab {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  max-width: 220px;
+  border-radius: var(--nx-radius-sm, 4px);
+  color: var(--nx-text-muted);
+}
+
+.fv-tab[data-active="true"] {
+  background: var(--nx-surface-elevated, var(--nx-surface-hover));
+  color: var(--nx-text);
+}
+
+.fv-tab-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 4px 5px 8px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.fv-tab-label span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fv-tab-close,
+.fv-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--nx-radius-sm, 4px);
+  background: transparent;
+  color: var(--nx-text-muted);
+  cursor: pointer;
+}
+
+.fv-tab-close {
+  width: 22px;
+  height: 22px;
+}
+
+.fv-tab-close:hover,
+.fv-icon-btn:hover:not(:disabled),
+.fv-icon-btn[aria-pressed="true"] {
+  background: var(--nx-surface-hover);
+  color: var(--nx-text);
+}
+
+.fv-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.fv-icon-btn svg,
+.fv-tab-close svg,
+.fv-text-btn svg,
+.fv-split svg {
+  width: 15px;
+  height: 15px;
+}
+
+.fv-header-actions,
+.fv-toolbar-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 2px;
+}
+
+.fv-breadcrumbs {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--nx-text-muted);
+  white-space: nowrap;
+  /* 長い階層では末尾（ファイル名側）を優先して見せる。 */
+  direction: rtl;
+  justify-content: flex-end;
+}
+
+.fv-breadcrumbs > * {
+  direction: ltr;
+}
+
+.fv-crumb-item {
+  display: inline-flex;
+  align-items: center;
+}
+
+.fv-crumb-item svg {
+  width: 12px;
+  height: 12px;
+  margin: 0 2px;
+}
+
+.fv-crumb {
+  padding: 2px 4px;
+  border: none;
+  border-radius: var(--nx-radius-sm, 4px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+button.fv-crumb:hover {
+  background: var(--nx-surface-hover);
+  color: var(--nx-text);
+}
+
+.fv-crumb-current {
+  color: var(--nx-text);
+  font-weight: 600;
+  cursor: default;
+}
+
+.fv-segmented {
+  display: inline-flex;
+  margin-right: 4px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm, 4px);
+  overflow: hidden;
+}
+
+.fv-segmented button {
+  padding: 3px 8px;
+  border: none;
+  background: transparent;
+  color: var(--nx-text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.fv-segmented button[aria-pressed="true"] {
+  background: var(--nx-accent-soft);
+  color: var(--nx-text);
+}
+
+/* `[VS Code | ⌄]` 分割ボタン。 */
+.fv-split {
+  position: relative;
+  display: inline-flex;
+  margin: 0 4px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm, 4px);
+}
+
+.fv-split-main,
+.fv-split-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 6px;
+  border: none;
+  background: transparent;
+  color: var(--nx-text-muted);
+  cursor: pointer;
+}
+
+.fv-split-main {
+  border-right: 1px solid var(--nx-border);
+}
+
+.fv-split-main svg {
+  width: 17px;
+  height: 17px;
+}
+
+.fv-split-main:hover:not(:disabled),
+.fv-split-toggle:hover,
+.fv-split[data-open="true"] .fv-split-toggle {
+  background: var(--nx-surface-hover);
+  color: var(--nx-text);
+}
+
+.fv-split-main:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.fv-editor-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-width: 220px;
+  padding: 4px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md, 8px);
+  background: var(--nx-surface-elevated, var(--nx-surface));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+.fv-editor-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--nx-radius-sm, 4px);
+  background: transparent;
+  color: var(--nx-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fv-editor-item:hover:not(:disabled) {
+  background: var(--nx-surface-hover);
+}
+
+.fv-editor-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.fv-editor-item svg {
+  width: 18px;
+  height: 18px;
+}
+
+.fv-editor-name {
+  flex: 1;
+  font-weight: 600;
+}
+
+.fv-editor-shortcut {
+  font-family: var(--nx-font-mono);
+  font-size: 11px;
+  color: var(--nx-text-muted);
+}
+
+.fv-banner {
+  padding: 6px var(--nx-space-3, 12px);
+  border-bottom: 1px solid var(--nx-border);
+  background: color-mix(in srgb, var(--nx-status-attention) 14%, transparent);
+  font-size: 12px;
+}
+
+.fv-banner-error {
+  background: color-mix(in srgb, var(--nx-status-error) 14%, transparent);
+}
+
+.fv-main {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.fv-content {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.fv-state {
+  margin: auto;
+  color: var(--nx-text-muted);
+  font-size: 13px;
+}
+
+.fv-state-error {
+  color: var(--nx-status-error);
+}
+
+.fv-code {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 0;
+  font-family: var(--nx-font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.fv-line {
+  display: flex;
+  min-width: max-content;
+}
+
+.fv-code[data-wrap="true"] .fv-line {
+  min-width: 0;
+}
+
+.fv-line[data-highlighted="true"] {
+  background: var(--nx-accent-soft);
+}
+
+.fv-gutter {
+  flex-shrink: 0;
+  width: 4.5em;
+  padding-right: 1.25em;
+  color: var(--nx-text-muted);
+  text-align: right;
+  user-select: none;
+}
+
+.fv-text {
+  white-space: pre;
+}
+
+.fv-code[data-wrap="true"] .fv-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.fv-image {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: var(--nx-space-3, 12px);
+  background: repeating-conic-gradient(var(--nx-surface-hover) 0% 25%, transparent 0% 50%) 50% / 16px 16px;
+}
+
+.fv-image img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.fv-binary {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--nx-space-2, 8px);
+  margin: auto;
+  color: var(--nx-text-muted);
+  font-size: 13px;
+}
+
+.fv-binary .fv-file-icon {
+  width: 40px;
+  height: 40px;
+}
+
+.fv-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm, 4px);
+  background: var(--nx-surface);
+  color: var(--nx-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.fv-markdown {
+  flex: 1;
+  min-width: 0;
+  padding: var(--nx-space-3, 12px) var(--nx-space-4, 16px);
+}
+
+.fv-html-preview {
+  flex: 1;
+  border: none;
+  background: #fff;
+}
+
+/* 右側ファイルツリー。 */
+.fv-tree {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: min(320px, 40%);
+  min-height: 0;
+  border-left: 1px solid var(--nx-border);
+}
+
+.fv-tree-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  color: var(--nx-text-muted);
+}
+
+.fv-tree-search > svg {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+}
+
+.fv-tree-search input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--nx-radius-sm, 4px);
+  background: transparent;
+  color: var(--nx-text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.fv-tree-search input:focus {
+  border-color: var(--nx-accent);
+  outline: none;
+}
+
+.fv-tree-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 8px;
+}
+
+.fv-tree-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  padding-right: 8px;
+  border: none;
+  background: transparent;
+  color: var(--nx-text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fv-tree-row:hover {
+  background: var(--nx-surface-hover);
+}
+
+.fv-tree-row[data-active="true"],
+.fv-tree-row[data-revealed="true"] {
+  background: var(--nx-surface-elevated, var(--nx-surface-hover));
+  box-shadow: inset 2px 0 0 var(--nx-accent);
+}
+
+.fv-tree-row[data-hidden-entry="true"] {
+  color: var(--nx-text-muted);
+}
+
+.fv-tree-chevron {
+  display: inline-flex;
+  flex-shrink: 0;
+  width: 14px;
+  color: var(--nx-text-muted);
+}
+
+.fv-tree-chevron svg {
+  width: 12px;
+  height: 12px;
+}
+
+.fv-tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fv-tree-note {
+  padding: 4px 8px;
+  color: var(--nx-text-muted);
+  font-size: 12px;
+}
+
+.fv-tree-error {
+  color: var(--nx-status-error);
+}
+
+.fv-file-icon {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  color: var(--nx-text-muted);
+}
+
+.fv-file-badge {
+  display: inline-flex;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  font-family: var(--nx-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+}
+
+@media (max-width: 720px) {
+  .fv-backdrop {
+    padding: 0;
+  }
+
+  .fv-modal {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+  }
+
+  .fv-tree {
+    width: 45%;
+  }
+}

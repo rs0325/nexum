@@ -185,6 +185,31 @@
   color: var(--nx-text);
 }
 
+.rm-file-chip-open {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--nx-accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.rm-file-chip-open:hover,
+.rm-inline-file-link:hover {
+  text-decoration: underline;
+}
+
+.rm-inline-file-link {
+  color: var(--nx-accent);
+  cursor: pointer;
+}
+
+.rm-link-action-error {
+  margin: 0;
+  color: var(--nx-status-error);
+  font-size: 12px;
+}
+
 .rm-block {
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-md, 6px);

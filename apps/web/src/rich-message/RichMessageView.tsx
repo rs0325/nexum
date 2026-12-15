@@ -1,18 +1,41 @@
 import {
+  createContext,
   createElement,
   lazy,
   Suspense,
+  useCallback,
+  useContext,
   useMemo,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { marked, type Token, type Tokens } from "marked";
 import type { FsPreviewImageResult } from "@nexum/rpc-types";
+import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { Icon } from "../components/icons";
 import { usePromptSettings, type MessageViewMode } from "../composer/promptSettingsStore";
+import type { RpcCaller } from "../daemon-client";
 import {
-  classifyLinkUrl,
+  desktopPlatform,
+  downloadWorkspaceFile,
+  isDesktopShellAvailable,
+  openExternalUrl,
+  openFileWith,
+  openLocalHtmlInBrowser,
+  revealInExplorer,
+} from "../desktop-shell";
+import {
+  detectFilePathText,
+  isHtmlPath,
+  parseLinkTarget,
+  resolveWorkspacePath,
+  toRelativePath,
+  type FileLinkTarget,
+} from "../file-viewer/fileLinkParser";
+import {
   copyToClipboard,
   extractTableData,
   markdownToPlainText,
@@ -38,7 +61,167 @@ export interface RichMessageViewProps {
   className?: string;
 }
 
-function FileChipLink({ label, path }: { label: ReactNode; path: string }) {
+/** メッセージ内の URL・ファイル参照をアプリ内ビューアや外部アプリへ振り分けるための接続情報。 */
+export interface LinkActionContextValue {
+  rpc?: RpcCaller;
+  workspaceId?: string;
+  /** 相対パス解決・相対パスコピーの基準となるワークスペース / Worktree ルート。 */
+  workspaceRoot?: string;
+  sessionId?: string;
+  /** ファイル参照の左クリック（インアプリファイルビューア起動）。 */
+  onOpenFile?: (target: FileLinkTarget) => void;
+  /** URL の左クリック（統合ブラウザー起動）。未指定時は従来どおり新規タブで開く。 */
+  onOpenUrl?: (url: string) => void;
+  /** ローカル `.html` / `.htm` を統合ブラウザーで開く。 */
+  onOpenHtmlInBrowser?: (target: FileLinkTarget) => void;
+}
+
+/** 未提供時、リンクは従来どおり新規タブ・コピー専用チップとして動作する。 */
+export const LinkActionContext = createContext<LinkActionContextValue | null>(null);
+
+type ReportError = (error: unknown) => void;
+
+function revealLabel(t: TFunction): string {
+  const platform = desktopPlatform();
+  if (platform === "macos") return t("linkMenu.revealInFinder");
+  if (platform === "linux") return t("linkMenu.revealInFileManager");
+  return t("linkMenu.revealInExplorer");
+}
+
+/** URL 右クリックメニュー（統合ブラウザー / デフォルトブラウザー / リンクコピー）。 */
+export function buildUrlMenuItems(
+  url: string,
+  ctx: LinkActionContextValue,
+  t: TFunction,
+  report: ReportError,
+): ContextMenuItem[] {
+  return [
+    {
+      id: "open-integrated",
+      label: t("linkMenu.openInIntegratedBrowser"),
+      icon: "eye",
+      disabled: !ctx.onOpenUrl,
+      onSelect: () => ctx.onOpenUrl?.(url),
+    },
+    {
+      id: "open-default",
+      label: t("linkMenu.openInDefaultBrowser"),
+      icon: "send",
+      onSelect: () => void openExternalUrl(url).catch(report),
+    },
+    {
+      id: "copy-link",
+      label: t("linkMenu.copyLink"),
+      icon: "copy",
+      onSelect: () => void copyToClipboard(url),
+    },
+  ];
+}
+
+/** ファイル右クリックメニュー（外部エディタ / 表示 / DL / パスコピー、HTML のみブラウザー表示を追加）。 */
+export function buildFileMenuItems(
+  target: FileLinkTarget,
+  ctx: LinkActionContextValue,
+  t: TFunction,
+  report: ReportError,
+): ContextMenuItem[] {
+  const fullPath = resolveWorkspacePath(target.path, ctx.workspaceRoot);
+  const workspaceId = ctx.workspaceId;
+  const desktopReady = isDesktopShellAvailable() && Boolean(workspaceId);
+  const scope = workspaceId ? { workspaceId, ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}), path: fullPath } : null;
+  const items: ContextMenuItem[] = [
+    {
+      id: "open-vscode",
+      label: t("linkMenu.openInVsCode"),
+      icon: "code",
+      disabled: !desktopReady,
+      onSelect: () => {
+        if (!scope) return;
+        void openFileWith({
+          ...scope,
+          editor: "vscode",
+          ...(target.startLine ? { line: target.startLine } : {}),
+          ...(target.column ? { column: target.column } : {}),
+        }).catch(report);
+      },
+    },
+    {
+      id: "reveal",
+      label: revealLabel(t),
+      icon: "folder",
+      disabled: !desktopReady,
+      onSelect: () => {
+        if (scope) void revealInExplorer(scope).catch(report);
+      },
+    },
+    {
+      id: "download",
+      label: t("linkMenu.download"),
+      icon: "import",
+      disabled: !ctx.rpc || !workspaceId,
+      onSelect: () => {
+        if (!ctx.rpc || !workspaceId) return;
+        void downloadWorkspaceFile(ctx.rpc, {
+          workspace_id: workspaceId,
+          ...(ctx.sessionId ? { session_id: ctx.sessionId } : {}),
+          path: fullPath,
+        }).catch(report);
+      },
+    },
+    {
+      id: "copy-relative",
+      label: t("linkMenu.copyRelativePath"),
+      icon: "copy",
+      onSelect: () => void copyToClipboard(toRelativePath(target.path, ctx.workspaceRoot)),
+    },
+    {
+      id: "copy-full",
+      label: t("linkMenu.copyFullPath"),
+      icon: "copy",
+      onSelect: () => void copyToClipboard(fullPath),
+    },
+  ];
+  if (isHtmlPath(target.path)) {
+    items.push(
+      { type: "separator", id: "html-sep" },
+      {
+        id: "html-integrated",
+        label: t("linkMenu.openInIntegratedBrowser"),
+        icon: "eye",
+        disabled: !ctx.onOpenHtmlInBrowser,
+        onSelect: () => ctx.onOpenHtmlInBrowser?.({ ...target, path: fullPath }),
+      },
+      {
+        id: "html-default",
+        label: t("linkMenu.openInDefaultBrowser"),
+        icon: "send",
+        disabled: !desktopReady,
+        onSelect: () => {
+          if (scope) void openLocalHtmlInBrowser(scope).catch(report);
+        },
+      },
+    );
+  }
+  return items;
+}
+
+interface MenuState {
+  x: number;
+  y: number;
+  items: ContextMenuItem[];
+}
+
+function FileChipLink({
+  label,
+  path,
+  onOpen,
+  onContextMenu,
+}: {
+  label: ReactNode;
+  path: string;
+  onOpen?: () => void;
+  onContextMenu?: (event: ReactMouseEvent) => void;
+}) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -50,9 +233,15 @@ function FileChipLink({ label, path }: { label: ReactNode; path: string }) {
   };
 
   return (
-    <span className="rm-file-chip" data-local-file-path={path}>
+    <span className="rm-file-chip" data-local-file-path={path} onContextMenu={onContextMenu}>
       <Icon name="file" />
-      <span className="rm-file-chip-label">{label}</span>
+      {onOpen ? (
+        <button type="button" className="rm-file-chip-label rm-file-chip-open" onClick={onOpen} title={path}>
+          {label}
+        </button>
+      ) : (
+        <span className="rm-file-chip-label">{label}</span>
+      )}
       <button
         type="button"
         className="rm-file-chip-copy"
@@ -188,6 +377,30 @@ export function RichMessageView({
   const promptSettings = usePromptSettings();
   const [modeOverride, setModeOverride] = useState<MessageViewMode | null>(null);
   const [copiedKind, setCopiedKind] = useState<"md" | "text" | null>(null);
+  const linkActions = useContext(LinkActionContext);
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+
+  const reportError = (error: unknown) => {
+    setActionError(error instanceof Error ? error.message : String(error));
+  };
+
+  const openMenu = (event: ReactMouseEvent, items: ContextMenuItem[]) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setActionError(null);
+    setMenu({ x: event.clientX, y: event.clientY, items });
+  };
+
+  const fileHandlers = (target: FileLinkTarget) => {
+    if (!linkActions) return {};
+    return {
+      onOpen: linkActions.onOpenFile ? () => linkActions.onOpenFile?.(target) : undefined,
+      onContextMenu: (event: ReactMouseEvent) =>
+        openMenu(event, buildFileMenuItems(target, linkActions, t, reportError)),
+    };
+  };
 
   const activeMode: MessageViewMode =
     modeOverride ?? defaultMode ?? promptSettings.defaultMessageViewMode;
@@ -239,32 +452,70 @@ export function RichMessageView({
               {renderInlineTokens((token as Tokens.Del).tokens, key)}
             </del>
           );
-        case "codespan":
+        case "codespan": {
           // インラインコードには辞書ハイライトを一切適用しない。
+          const codeText = (token as Tokens.Codespan).text;
+          const fileTarget = linkActions?.onOpenFile ? detectFilePathText(codeText) : null;
+          if (fileTarget) {
+            const handlers = fileHandlers(fileTarget);
+            return (
+              <code
+                key={key}
+                className="rm-inline-code rm-inline-file-link"
+                role="link"
+                tabIndex={0}
+                data-local-file-path={fileTarget.path}
+                onClick={handlers.onOpen}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter") return;
+                  event.preventDefault();
+                  handlers.onOpen?.();
+                }}
+                onContextMenu={handlers.onContextMenu}
+              >
+                {codeText}
+              </code>
+            );
+          }
           return (
             <code key={key} className="rm-inline-code">
-              {(token as Tokens.Codespan).text}
+              {codeText}
             </code>
           );
+        }
         case "br":
           return <br key={key} />;
         case "link": {
           const link = token as Tokens.Link;
-          const classified = classifyLinkUrl(link.href);
+          const classified = parseLinkTarget(link.href);
           const children =
             link.tokens && link.tokens.length > 0
               ? renderInlineTokens(link.tokens, key)
               : link.text;
 
-          if (classified.kind === "external") {
+          if (classified.kind === "url") {
+            const href = classified.href;
             return (
               <a
                 key={key}
-                href={classified.href}
+                href={href}
                 title={link.title ?? undefined}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="rm-link"
+                onClick={
+                  linkActions?.onOpenUrl
+                    ? (event) => {
+                        event.preventDefault();
+                        linkActions.onOpenUrl?.(href);
+                      }
+                    : undefined
+                }
+                onContextMenu={
+                  linkActions
+                    ? (event) => openMenu(event, buildUrlMenuItems(href, linkActions, t, reportError))
+                    : undefined
+                }
               >
                 {children}
               </a>
@@ -277,8 +528,15 @@ export function RichMessageView({
               </a>
             );
           }
-          if (classified.kind === "local_file") {
-            return <FileChipLink key={key} label={children} path={classified.path} />;
+          if (classified.kind === "file") {
+            return (
+              <FileChipLink
+                key={key}
+                label={children}
+                path={classified.target.path}
+                {...fileHandlers(classified.target)}
+              />
+            );
           }
           return (
             <span key={key} className="rm-blocked-link" data-blocked-link="true">
@@ -496,6 +754,15 @@ export function RichMessageView({
         <pre className="rm-raw-pre">{text}</pre>
       ) : (
         <div className="rm-body">{renderBlockTokens(tokens, "blk")}</div>
+      )}
+
+      {actionError && (
+        <p className="rm-link-action-error" role="alert">
+          {actionError}
+        </p>
+      )}
+      {menu && (
+        <ContextMenu open x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />
       )}
     </div>
   );

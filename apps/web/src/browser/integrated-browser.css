@@ -1,0 +1,196 @@
+/* アプリ内統合ブラウザー（遅延ロード）。下層モーダル（z-index: 20）より前面に置く。 */
+
+.ib-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--nx-space-4, 16px);
+  background: color-mix(in srgb, var(--nx-bg) 70%, transparent);
+}
+
+.ib-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(1180px, 100%);
+  height: min(860px, 100%);
+  overflow: hidden;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg, 12px);
+  background: var(--nx-surface);
+  color: var(--nx-text);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+}
+
+.ib-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px var(--nx-space-2, 8px);
+  border-bottom: 1px solid var(--nx-border);
+}
+
+.ib-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--nx-radius-sm, 4px);
+  background: transparent;
+  color: var(--nx-text-muted);
+  cursor: pointer;
+}
+
+.ib-icon-btn:hover:not(:disabled) {
+  background: var(--nx-surface-hover);
+  color: var(--nx-text);
+}
+
+.ib-icon-btn:disabled,
+.ib-open-external:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ib-icon-btn svg,
+.ib-open-external svg {
+  width: 15px;
+  height: 15px;
+}
+
+.ib-address {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 6px;
+  padding: 0 8px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-full, 9999px);
+  background: var(--nx-bg);
+}
+
+.ib-address:focus-within {
+  border-color: var(--nx-accent);
+}
+
+.ib-address input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  border: none;
+  background: transparent;
+  color: var(--nx-text);
+  font-family: var(--nx-font-mono);
+  font-size: 12px;
+  outline: none;
+}
+
+.ib-address input[aria-invalid="true"] {
+  color: var(--nx-status-error);
+}
+
+.ib-badge {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: var(--nx-radius-full, 9999px);
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
+  font-size: 11px;
+}
+
+.ib-open-external {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm, 4px);
+  background: var(--nx-surface);
+  color: var(--nx-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ib-open-external:hover:not(:disabled) {
+  border-color: var(--nx-accent);
+}
+
+.ib-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2, 8px);
+  padding: 5px var(--nx-space-3, 12px);
+  border-bottom: 1px solid var(--nx-border);
+  background: var(--nx-surface-elevated, var(--nx-surface));
+  color: var(--nx-text-muted);
+  font-size: 12px;
+}
+
+.ib-banner span {
+  flex: 1;
+  min-width: 0;
+}
+
+.ib-banner-error {
+  background: color-mix(in srgb, var(--nx-status-error) 14%, transparent);
+  color: var(--nx-text);
+}
+
+.ib-banner-action {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm, 4px);
+  background: transparent;
+  color: var(--nx-accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.ib-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.ib-frame {
+  flex: 1;
+  border: none;
+  background: #fff;
+}
+
+.ib-state {
+  margin: auto;
+  color: var(--nx-text-muted);
+  font-size: 13px;
+}
+
+.ib-state-error {
+  color: var(--nx-status-error);
+}
+
+@media (max-width: 720px) {
+  .ib-backdrop {
+    padding: 0;
+  }
+
+  .ib-modal {
+    width: 100%;
+    height: 100%;
+    border-radius: 0;
+  }
+
+  .ib-open-external span {
+    display: none;
+  }
+}
