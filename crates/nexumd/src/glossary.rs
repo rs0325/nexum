@@ -715,6 +715,7 @@ impl GlossaryExplainer {
             model_override: model_override.map(ToOwned::to_owned),
             harness_name: None,
             harness_role: None,
+            permission_mode: nexum_contracts::PermissionMode::default(),
         };
 
         let live = tokio::time::timeout_at(deadline, driver.start_session(spec, event_tx))
@@ -744,6 +745,7 @@ impl GlossaryExplainer {
                 live.send_turn(DriverTurnInput {
                     turn_id,
                     prompt: combined_prompt,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
                 }),
             )
             .await

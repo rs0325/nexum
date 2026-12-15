@@ -2343,6 +2343,7 @@ mcp_allow = []
                         model_override: None,
                         harness_name: Some(harness_name.to_owned()),
                         harness_role: role,
+                        permission_mode: nexum_contracts::PermissionMode::default(),
                     },
                     tx,
                 )
@@ -2352,6 +2353,7 @@ mcp_allow = []
             live.send_turn(DriverTurnInput {
                 turn_id: format!("turn_{harness_name}"),
                 prompt: "run db tool".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
             })
             .await
             .expect("send_turn");

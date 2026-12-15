@@ -1504,6 +1504,7 @@ mod tests {
                     model_override: None,
                     harness_name: None,
                     harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
                 },
                 tx,
             )

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{SessionSummary, WorkspaceRecord};
+use crate::{PermissionMode, SessionSummary, WorkspaceRecord};
 
 /// プロジェクト・サイドバー・セッション/PTY 拡張・添付関連の JSON-RPC 2.0 メソッド名定数。
 pub mod rpc_methods {
@@ -208,6 +208,12 @@ pub struct SessionUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_permission_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_mode: Option<PermissionMode>,
 }
 
 /// `session.delete` RPC パラメータ型。

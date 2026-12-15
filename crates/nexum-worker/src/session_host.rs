@@ -756,6 +756,7 @@ pub async fn run_session_host(
                                             model_override,
                                             harness_name,
                                             harness_role,
+                                            permission_mode: nexum_contracts::PermissionMode::default(),
                                         };
                                         let (tx, rx) = mpsc::channel(DRIVER_EVENT_CHANNEL_CAPACITY);
 

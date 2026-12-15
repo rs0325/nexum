@@ -143,6 +143,7 @@ async fn session_hostはデタッチ不在中のイベントを欠損ゼロで�
         .send_turn(DriverTurnInput {
             turn_id: "turn_detach_1".to_owned(),
             prompt: "hello zero downtime".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
         })
         .await
         .expect("send turn");
@@ -292,6 +293,7 @@ async fn session_hostは承認待ちをデタッチ跨ぎで保持し再アタ�
         .send_turn(DriverTurnInput {
             turn_id: "turn_approval_1".to_owned(),
             prompt: "run tool needing approval".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
         })
         .await
         .expect("send turn");
@@ -652,6 +654,7 @@ async fn session_hostはlingering_unacked中に終了しても再アタッチと
         .send_turn(DriverTurnInput {
             turn_id: "turn_linger".to_owned(),
             prompt: "finish while detached".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
         })
         .await
         .expect("send turn");
@@ -875,6 +878,7 @@ async fn session_hostは600件超の未ackリプレイ中にsync_secretsを先�
         .send_turn(DriverTurnInput {
             turn_id: "turn_burst".to_owned(),
             prompt: "emit 650 chunks while detached".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
         })
         .await
         .expect("send turn");

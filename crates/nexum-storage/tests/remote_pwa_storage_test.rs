@@ -668,6 +668,7 @@ async fn セッション原子的インポートがfts5検索と重複拒否と�
             dock_layout_json: None,
             sort_order: 0,
             is_collapsed: false,
+            is_scratch: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         })
@@ -692,6 +693,7 @@ async fn セッション原子的インポートがfts5検索と重複拒否と�
         worktree_path: None,
         model_override: None,
         reasoning_effort: None,
+        permission_mode: None,
         project_id: None,
         sort_order: 0,
         project_sort_order: 0,
@@ -955,6 +957,7 @@ async fn migration_0008_自己引継ぎ水位カーソルとseq上限付き末�
             dock_layout_json: None,
             sort_order: 0,
             is_collapsed: false,
+            is_scratch: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         })
@@ -979,6 +982,7 @@ async fn migration_0008_自己引継ぎ水位カーソルとseq上限付き末�
         worktree_path: None,
         model_override: None,
         reasoning_effort: None,
+        permission_mode: None,
         project_id: None,
         sort_order: 0,
         project_sort_order: 0,

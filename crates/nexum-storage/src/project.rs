@@ -411,6 +411,7 @@ impl SqliteStorage {
             dock_layout_json: existing.dock_layout_json,
             sort_order: existing.sort_order,
             is_collapsed: next_collapsed,
+            is_scratch: existing.is_scratch,
             created_at_ms: existing.created_at_ms,
             updated_at_ms,
         }))
@@ -444,7 +445,7 @@ impl SqliteStorage {
 
         let rows: Vec<WorkspaceRow> = sqlx::query_as(
             "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, \
-                    sort_order, is_collapsed, created_at_ms, updated_at_ms \
+                    sort_order, is_collapsed, is_scratch, created_at_ms, updated_at_ms \
              FROM workspaces \
              ORDER BY sort_order ASC, updated_at_ms DESC, workspace_id ASC",
         )
@@ -469,7 +470,7 @@ impl SqliteStorage {
         let mut qb = QueryBuilder::<Sqlite>::new(
             "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
                     title, status, target_json, worktree_path, model_override, reasoning_effort, \
-                    project_id, sort_order, project_sort_order, completed_at_ms, \
+                    permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
                     last_turn_started_at_ms, last_output_at_ms, harness_name, \
                     harness_role, workflow_run_id, workflow_stage_id, last_error, \
                     created_at_ms, updated_at_ms \
@@ -554,19 +555,27 @@ impl SqliteStorage {
             existing.reasoning_effort.clone()
         };
 
+        let next_permission_mode = if params.update_permission_mode.unwrap_or(false) {
+            params.permission_mode.unwrap_or_default()
+        } else {
+            existing.effective_permission_mode()
+        };
+
         let updated_at_i64 = u64_to_i64(updated_at_ms, "updated_at_ms")?;
 
         sqlx::query(
             "UPDATE sessions \
              SET title = ?1, project_id = ?2, project_sort_order = ?3, \
-                 model_override = ?4, reasoning_effort = ?5, updated_at_ms = ?6 \
-             WHERE session_id = ?7",
+                 model_override = ?4, reasoning_effort = ?5, permission_mode = ?6, \
+                 updated_at_ms = ?7 \
+             WHERE session_id = ?8",
         )
         .bind(&next_title)
         .bind(&next_project_id)
         .bind(next_project_sort_order)
         .bind(&next_model_override)
         .bind(&next_reasoning_effort)
+        .bind(next_permission_mode.as_str())
         .bind(updated_at_i64)
         .bind(&params.session_id)
         .execute(&self.pool)

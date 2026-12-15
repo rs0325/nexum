@@ -1311,6 +1311,7 @@ mod tests {
                     model_override: None,
                     harness_name: None,
                     harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
                 },
                 tx,
             )
@@ -1325,6 +1326,7 @@ mod tests {
             .send_turn(DriverTurnInput {
                 turn_id: "turn_slow".to_owned(),
                 prompt: "SLOW_CANCEL".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
             })
             .await
             .expect("send slow turn");
@@ -1342,6 +1344,7 @@ mod tests {
             .send_turn(DriverTurnInput {
                 turn_id: "turn_normal".to_owned(),
                 prompt: "hello".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
             })
             .await
             .expect("send normal turn");

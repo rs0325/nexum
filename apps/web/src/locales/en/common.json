@@ -253,7 +253,9 @@
     "elapsedJustNow": "just now",
     "elapsedMinutes": "{{count}} min ago",
     "elapsedHours": "{{count}} h ago",
-    "elapsedDays": "{{count}} d ago"
+    "elapsedDays": "{{count}} d ago",
+    "collapseList": "Collapse list",
+    "expandList": "Show inbox list"
   },
   "canvas": {
     "legend": "Status legend",
@@ -273,6 +275,8 @@
     "projectFilter": "Project",
     "openSession": "Open",
     "openSplitRight": "Open in right split",
+    "connectedDragHint": "Hold the modifier key while dragging to move connected cards together",
+    "connectedDragActive": "Moving connected cards together",
     "tone": {
       "running": "Running",
       "attention": "Attention",
@@ -1114,7 +1118,9 @@
     "openSplitDown": "Open in bottom split",
     "dragHandle": "Drag to reorder",
     "remoteTools": "Remote Tools",
-    "splitBadge": "Open in split pane"
+    "splitBadge": "Open in split pane",
+    "noWorkspace": "No workspace",
+    "newScratchSession": "New session without workspace"
   },
   "projects": {
     "title": "Projects",
@@ -1191,7 +1197,11 @@
     "worktreeNewSession": "New session in this worktree",
     "worktreeNewTerminal": "New terminal in this worktree",
     "terminalDelete": "Delete {{name}}",
-    "terminalDeleteConfirm": "Stop and delete the running terminal \"{{name}}\"?"
+    "terminalDeleteConfirm": "Stop and delete the running terminal \"{{name}}\"?",
+    "scopeShared": "Shared",
+    "scopeSession": "This session",
+    "selectSessionHint": "Select a session to view items scoped to this session.",
+    "noWorkspaceHint": "Workspace-specific items are unavailable for sessions without a workspace."
   },
   "composer": {
     "placeholder": "Ask anything. @ for files, $ for skills, / for commands",
@@ -1296,7 +1306,11 @@
       "unsupported_type": "Choose a PNG / JPEG / WebP / GIF / AVIF image"
     },
     "promptSubmitHint": "Customize the prompt submit shortcut in Keybindings settings (current: {{combo}}).",
-    "openKeybindingsButton": "Change in Keybindings…"
+    "openKeybindingsButton": "Change in Keybindings…",
+    "promptCardOpacity": "Prompt card opacity",
+    "assistantCardOpacity": "Assistant card opacity",
+    "cardOpacityHint": "Adjust message card opacity when a background image is enabled.",
+    "cardOpacityReset": "Reset card opacity"
   },
   "closeConfirm": {
     "title": "Close window?",
@@ -1350,7 +1364,9 @@
     "guideMove": "Move",
     "guideSelect": "Select",
     "guideBack": "Back",
-    "guideClose": "Close"
+    "guideClose": "Close",
+    "noWorkspaceOption": "No workspace (Scratch)",
+    "permissionModeLabel": "Access permission"
   },
   "keybindings": {
     "title": "Keybindings",
@@ -1424,6 +1440,9 @@
       "attention": {
         "approve": "Approve selected attention item",
         "deny": "Deny selected attention item"
+      },
+      "canvas": {
+        "dragConnected": "Drag connected cards together"
       }
     },
     "enterAllowedHint": "You can bind Enter alone or any modifier + Enter."
@@ -1493,7 +1512,16 @@
     "resetsAt": "Resets: {{time}}",
     "observedWindowNote": "CLI plan window (limit not exposed) · observed usage",
     "noQuotaWindows": "No limit window data available yet.",
-    "noBreakdownData": "No usage data for this period."
+    "noBreakdownData": "No usage data for this period.",
+    "usedLabel": "used",
+    "officialTelemetryNote": "From official CLI telemetry",
+    "estimatedLimitNote": "Estimated from configured limits",
+    "editLimits": "Edit limits",
+    "limitTokens5h": "5-hour window token limit",
+    "limitTokensWeekly": "Weekly window token limit",
+    "saveLimits": "Save limits",
+    "resetLimits": "Reset to defaults",
+    "limitsEditorTitle": "Quota limit settings"
   },
   "githubModal": {
     "title": "GitHub",
@@ -1601,5 +1629,19 @@
     "blockedDaemonPort": "Access to the Nexum daemon management port is blocked for security.",
     "blockedCredentials": "URLs containing embedded credentials are not allowed.",
     "loadFailed": "Failed to load the page."
+  },
+  "permissionMode": {
+    "label": "Access permission",
+    "approval_required": "Approval required",
+    "approval_required_desc": "Ask for approval before edits or commands (safe default).",
+    "auto_edit": "Auto-approve edits",
+    "auto_edit_desc": "Auto-approve file edits while asking before running commands.",
+    "auto": "Auto",
+    "auto_desc": "Auto-approve standard file edits and commands inside the workspace.",
+    "full_access": "Full access",
+    "full_access_desc": "Allow all actions without approval, including outside sandbox limits.",
+    "full_access_warn": "Full access executes file changes and commands without confirmation. Use only in trusted environments.",
+    "plan": "Plan only (read-only)",
+    "plan_desc": "Investigate and plan only without writing files or running destructive actions."
   }
 }

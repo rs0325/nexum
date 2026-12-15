@@ -232,6 +232,7 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
         Some(WorkspaceCreateParams {
             name: Some("E2E Repo".to_owned()),
             root_path: repo_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -246,6 +247,7 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
         Some(WorkspaceCreateParams {
             name: None,
             root_path: repo_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -304,7 +306,7 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Denied Session".to_owned()),
             working_dir: Some(outside_dir.to_string_lossy().into_owned()),
@@ -319,6 +321,7 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -330,6 +333,7 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
         "pty.create",
         Some(PtyCreateParams {
             workspace_id: ws.workspace_id.clone(),
+            session_id: None,
             cwd: Some(outside_dir.to_string_lossy().into_owned()),
             cols: 80,
             rows: 24,
@@ -345,7 +349,7 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Worktree Session".to_owned()),
             working_dir: None,
@@ -360,6 +364,7 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -421,6 +426,7 @@ async fn ワークスペースとworktreeとパス境界閉じ込めおよび稼
         "pty.create",
         Some(PtyCreateParams {
             workspace_id: ws.workspace_id.clone(),
+            session_id: None,
             cwd: Some(wt.path.clone()),
             cols: 80,
             rows: 24,
@@ -530,6 +536,7 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
         Some(WorkspaceCreateParams {
             name: Some("Parallel Workspace".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -539,7 +546,7 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Alpha Session".to_owned()),
             working_dir: None,
@@ -554,6 +561,7 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -563,7 +571,7 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Beta Session".to_owned()),
             working_dir: None,
@@ -578,6 +586,7 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -903,6 +912,7 @@ async fn バイナリpty_wsのセキュリティ検証とスクロールバッ�
         Some(WorkspaceCreateParams {
             name: Some("PTY Workspace".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -913,6 +923,7 @@ async fn バイナリpty_wsのセキュリティ検証とスクロールバッ�
         "pty.create",
         Some(PtyCreateParams {
             workspace_id: ws.workspace_id.clone(),
+            session_id: None,
             cwd: None,
             cols: 80,
             rows: 24,
@@ -1118,6 +1129,7 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
         Some(WorkspaceCreateParams {
             name: Some("Recovery Workspace".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1127,7 +1139,7 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
         &daemon1.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Recovery Session".to_owned()),
             working_dir: None,
@@ -1142,6 +1154,7 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1271,6 +1284,7 @@ async fn デーモン再起動時のrunningセッションリカバリとseq_id�
         "pty.create",
         Some(PtyCreateParams {
             workspace_id: ws.workspace_id.clone(),
+            session_id: None,
             cwd: None,
             cols: 80,
             rows: 24,
@@ -1431,6 +1445,7 @@ async fn live_session異常終了時にrunning永久スタックせずerror遷�
         Some(WorkspaceCreateParams {
             name: Some("Crash Recovery WS".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1440,7 +1455,7 @@ async fn live_session異常終了時にrunning永久スタックせずerror遷�
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "crash-once".to_owned(),
             title: Some("Crash Session".to_owned()),
             working_dir: None,
@@ -1455,6 +1470,7 @@ async fn live_session異常終了時にrunning永久スタックせずerror遷�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1668,6 +1684,7 @@ async fn session_stop実行時にコンシューマ競合でidle上書きされ�
         Some(WorkspaceCreateParams {
             name: Some("Stop Race WS".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1677,7 +1694,7 @@ async fn session_stop実行時にコンシューマ競合でidle上書きされ�
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "stop-race".to_owned(),
             title: Some("Stop Race Session".to_owned()),
             working_dir: None,
@@ -1692,6 +1709,7 @@ async fn session_stop実行時にコンシューマ競合でidle上書きされ�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1847,6 +1865,7 @@ async fn 同一セッションへの同時send_turnが直列化され二重起�
         Some(WorkspaceCreateParams {
             name: Some("Concurrent Turn WS".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1856,7 +1875,7 @@ async fn 同一セッションへの同時send_turnが直列化され二重起�
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "slow-start".to_owned(),
             title: Some("Serialized Session".to_owned()),
             working_dir: None,
@@ -1871,6 +1890,7 @@ async fn 同一セッションへの同時send_turnが直列化され二重起�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1956,6 +1976,7 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
         Some(WorkspaceCreateParams {
             name: Some("WT Validation WS".to_owned()),
             root_path: repo_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1979,7 +2000,7 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Fake WT".to_owned()),
             working_dir: None,
@@ -1994,6 +2015,7 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -2005,7 +2027,7 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Mismatched WD".to_owned()),
             working_dir: Some(repo_dir.to_string_lossy().into_owned()),
@@ -2020,6 +2042,7 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -2033,7 +2056,7 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
         &daemon.token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Valid WT Subdir".to_owned()),
             working_dir: Some(wt_subdir.to_string_lossy().into_owned()),
@@ -2048,6 +2071,7 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;

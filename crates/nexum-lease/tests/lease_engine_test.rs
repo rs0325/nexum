@@ -937,6 +937,7 @@ async fn list_leases_preserves_true_queue_position_when_filtered() {
                 dock_layout_json: None,
                 sort_order: 0,
                 is_collapsed: false,
+                is_scratch: None,
                 created_at_ms: 1_000,
                 updated_at_ms: 1_000,
             })

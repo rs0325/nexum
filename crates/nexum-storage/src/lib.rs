@@ -20,10 +20,10 @@ use std::time::Duration;
 use nexum_contracts::{
     AttentionItem, AttentionKind, AttentionOption, AttentionStatus, CanvasLayout, CanvasPosition,
     CanvasViewport, CompactionStrategy, CompactionTriggerKind, ExecutionTarget,
-    NormalizedAgentEvent, PersistedSessionEvent, ScratchFileRef, SessionCompactionRecord,
-    SessionSearchHit, SessionStatus, SessionSummary, WorkflowEdge, WorkflowEdgeKind,
-    WorkflowRunDetail, WorkflowRunStatus, WorkflowStageKind, WorkflowStageRunStatus,
-    WorkflowStageRunSummary, WorkspaceRecord, WsServerEnvelope,
+    NormalizedAgentEvent, PermissionMode, PersistedSessionEvent, ScratchFileRef,
+    SessionCompactionRecord, SessionSearchHit, SessionStatus, SessionSummary, WorkflowEdge,
+    WorkflowEdgeKind, WorkflowRunDetail, WorkflowRunStatus, WorkflowStageKind,
+    WorkflowStageRunStatus, WorkflowStageRunSummary, WorkspaceRecord, WsServerEnvelope,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
@@ -532,11 +532,13 @@ impl SqliteStorage {
         let updated_at_ms = u64_to_i64(record.updated_at_ms, "workspace.updated_at_ms")?;
         let is_git_repo = i64::from(record.is_git_repo);
         let is_collapsed = i64::from(record.is_collapsed);
+        let is_scratch_bool = record.is_scratch_workspace();
+        let is_scratch = i64::from(is_scratch_bool);
 
         sqlx::query(
             "INSERT INTO workspaces \
-             (workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, created_at_ms, updated_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, is_scratch, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&record.workspace_id)
         .bind(&record.name)
@@ -545,12 +547,15 @@ impl SqliteStorage {
         .bind(&record.dock_layout_json)
         .bind(record.sort_order)
         .bind(is_collapsed)
+        .bind(is_scratch)
         .bind(created_at_ms)
         .bind(updated_at_ms)
         .execute(&self.pool)
         .await?;
 
-        Ok(record.clone())
+        let mut persisted = record.clone();
+        persisted.is_scratch = Some(is_scratch_bool);
+        Ok(persisted)
     }
 
     /// `workspace_id` でワークスペースを取得する。
@@ -559,7 +564,7 @@ impl SqliteStorage {
         workspace_id: &str,
     ) -> Result<Option<WorkspaceRecord>, StorageError> {
         let row: Option<WorkspaceRow> = sqlx::query_as(
-            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, created_at_ms, updated_at_ms \
+            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, is_scratch, created_at_ms, updated_at_ms \
              FROM workspaces WHERE workspace_id = ?1",
         )
         .bind(workspace_id)
@@ -575,7 +580,7 @@ impl SqliteStorage {
         root_path: &str,
     ) -> Result<Option<WorkspaceRecord>, StorageError> {
         let row: Option<WorkspaceRow> = sqlx::query_as(
-            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, created_at_ms, updated_at_ms \
+            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, is_scratch, created_at_ms, updated_at_ms \
              FROM workspaces WHERE root_path = ?1",
         )
         .bind(root_path)
@@ -585,10 +590,22 @@ impl SqliteStorage {
         row.map(TryInto::try_into).transpose()
     }
 
+    /// Scratch（ワークスペースなし）用の一時ワークスペースを取得する（作成日時昇順の先頭 1 件）。
+    pub async fn get_scratch_workspace(&self) -> Result<Option<WorkspaceRecord>, StorageError> {
+        let row: Option<WorkspaceRow> = sqlx::query_as(
+            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, is_scratch, created_at_ms, updated_at_ms \
+             FROM workspaces WHERE is_scratch = 1 ORDER BY created_at_ms ASC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(TryInto::try_into).transpose()
+    }
+
     /// 登録済みワークスペース一覧を表示順・更新日時降順で返す。
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StorageError> {
         let rows: Vec<WorkspaceRow> = sqlx::query_as(
-            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, created_at_ms, updated_at_ms \
+            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, is_scratch, created_at_ms, updated_at_ms \
              FROM workspaces ORDER BY sort_order ASC, updated_at_ms DESC, workspace_id ASC",
         )
         .fetch_all(&self.pool)
@@ -661,16 +678,17 @@ impl SqliteStorage {
         let effective_model_override = model_override.or(summary.model_override.as_deref());
         let validated_reasoning_effort =
             validate_reasoning_effort(summary.reasoning_effort.as_deref())?;
+        let effective_permission_mode = summary.effective_permission_mode();
 
         sqlx::query(
             "INSERT INTO sessions \
              (session_id, workspace_id, driver_id, external_session_id, parent_session_id, title, \
-              status, target_json, worktree_path, model_override, reasoning_effort, project_id, \
-              sort_order, project_sort_order, completed_at_ms, last_turn_started_at_ms, \
+              status, target_json, worktree_path, model_override, reasoning_effort, permission_mode, \
+              project_id, sort_order, project_sort_order, completed_at_ms, last_turn_started_at_ms, \
               last_output_at_ms, harness_name, harness_role, workflow_run_id, workflow_stage_id, \
               last_error, created_at_ms, updated_at_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-                     ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                     ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         )
         .bind(&summary.session_id)
         .bind(&summary.workspace_id)
@@ -683,6 +701,7 @@ impl SqliteStorage {
         .bind(&summary.worktree_path)
         .bind(effective_model_override)
         .bind(&validated_reasoning_effort)
+        .bind(effective_permission_mode.as_str())
         .bind(&summary.project_id)
         .bind(summary.sort_order)
         .bind(summary.project_sort_order)
@@ -703,6 +722,7 @@ impl SqliteStorage {
         persisted.target = target.clone();
         persisted.parent_session_id = effective_parent_session_id.map(str::to_owned);
         persisted.model_override = effective_model_override.map(str::to_owned);
+        persisted.permission_mode = Some(effective_permission_mode);
         Ok(persisted)
     }
 
@@ -744,7 +764,7 @@ impl SqliteStorage {
         let row: Option<SessionRow> = sqlx::query_as(
             "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
                     title, status, target_json, worktree_path, model_override, reasoning_effort, \
-                    project_id, sort_order, project_sort_order, completed_at_ms, \
+                    permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
                     last_turn_started_at_ms, last_output_at_ms, harness_name, \
                     harness_role, workflow_run_id, workflow_stage_id, last_error, \
                     created_at_ms, updated_at_ms \
@@ -780,7 +800,7 @@ impl SqliteStorage {
                 sqlx::query_as(
                     "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
                             title, status, target_json, worktree_path, model_override, reasoning_effort, \
-                            project_id, sort_order, project_sort_order, completed_at_ms, \
+                            permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
                             last_turn_started_at_ms, last_output_at_ms, harness_name, \
                             harness_role, workflow_run_id, workflow_stage_id, last_error, \
                             created_at_ms, updated_at_ms \
@@ -795,7 +815,7 @@ impl SqliteStorage {
                 sqlx::query_as(
                     "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
                             title, status, target_json, worktree_path, model_override, reasoning_effort, \
-                            project_id, sort_order, project_sort_order, completed_at_ms, \
+                            permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
                             last_turn_started_at_ms, last_output_at_ms, harness_name, \
                             harness_role, workflow_run_id, workflow_stage_id, last_error, \
                             created_at_ms, updated_at_ms \
@@ -975,7 +995,7 @@ impl SqliteStorage {
                AND session_id NOT IN (SELECT value FROM json_each(?3)) \
              RETURNING session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
                        title, status, target_json, worktree_path, model_override, reasoning_effort, \
-                       project_id, sort_order, project_sort_order, completed_at_ms, \
+                       permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
                        last_turn_started_at_ms, last_output_at_ms, harness_name, \
                        harness_role, workflow_run_id, workflow_stage_id, last_error, \
                        created_at_ms, updated_at_ms",
@@ -2238,6 +2258,7 @@ pub(crate) struct WorkspaceRow {
     dock_layout_json: Option<String>,
     sort_order: i64,
     is_collapsed: i64,
+    is_scratch: i64,
     created_at_ms: i64,
     updated_at_ms: i64,
 }
@@ -2254,6 +2275,7 @@ impl TryFrom<WorkspaceRow> for WorkspaceRecord {
             dock_layout_json: row.dock_layout_json,
             sort_order: row.sort_order,
             is_collapsed: row.is_collapsed != 0,
+            is_scratch: Some(row.is_scratch != 0),
             created_at_ms: i64_to_u64(row.created_at_ms, "workspaces.created_at_ms")?,
             updated_at_ms: i64_to_u64(row.updated_at_ms, "workspaces.updated_at_ms")?,
         })
@@ -2273,6 +2295,7 @@ pub(crate) struct SessionRow {
     worktree_path: Option<String>,
     model_override: Option<String>,
     reasoning_effort: Option<String>,
+    permission_mode: String,
     project_id: Option<String>,
     sort_order: i64,
     project_sort_order: i64,
@@ -2294,6 +2317,7 @@ impl TryFrom<SessionRow> for SessionSummary {
     fn try_from(row: SessionRow) -> Result<Self, Self::Error> {
         let status = parse_session_status(&row.status)?;
         let target: ExecutionTarget = serde_json::from_str(&row.target_json)?;
+        let permission_mode = PermissionMode::from_db_str(&row.permission_mode);
         let completed_at_ms = row
             .completed_at_ms
             .map(|ts| i64_to_u64(ts, "sessions.completed_at_ms"))
@@ -2318,6 +2342,7 @@ impl TryFrom<SessionRow> for SessionSummary {
             worktree_path: row.worktree_path,
             model_override: row.model_override,
             reasoning_effort: row.reasoning_effort,
+            permission_mode: Some(permission_mode),
             project_id: row.project_id,
             sort_order: row.sort_order,
             project_sort_order: row.project_sort_order,
@@ -3122,6 +3147,7 @@ mod tests {
             dock_layout_json: None,
             sort_order: 0,
             is_collapsed: false,
+            is_scratch: None,
             created_at_ms: 100,
             updated_at_ms: 100,
         };
@@ -3142,6 +3168,7 @@ mod tests {
             worktree_path: None,
             model_override: None,
             reasoning_effort: None,
+            permission_mode: None,
             project_id: None,
             sort_order: 0,
             project_sort_order: 0,
@@ -3208,6 +3235,165 @@ mod tests {
         .execute(&storage.pool)
         .await
         .expect("fts integrity-check");
+
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn rc4マイグレーション0010のpermission_modeとscratchワークスペース永続化が動作する() {
+        let storage = SqliteStorage::open_in_memory().await.expect("open memory");
+
+        assert!(
+            storage
+                .get_scratch_workspace()
+                .await
+                .expect("empty scratch")
+                .is_none()
+        );
+
+        let normal_ws = WorkspaceRecord {
+            workspace_id: "ws_normal".to_owned(),
+            name: "Normal".to_owned(),
+            root_path: "/repos/normal".to_owned(),
+            is_git_repo: true,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: Some(false),
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        storage
+            .create_workspace(&normal_ws)
+            .await
+            .expect("create normal ws");
+        assert!(
+            storage
+                .get_scratch_workspace()
+                .await
+                .expect("still no scratch")
+                .is_none()
+        );
+
+        let scratch_ws = WorkspaceRecord {
+            workspace_id: "ws_scratch_1".to_owned(),
+            name: "Scratch".to_owned(),
+            root_path: "/tmp/nexum-scratch".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: Some(true),
+            created_at_ms: 200,
+            updated_at_ms: 200,
+        };
+        let created_scratch = storage
+            .create_workspace(&scratch_ws)
+            .await
+            .expect("create scratch ws");
+        assert_eq!(created_scratch.is_scratch, Some(true));
+        assert!(created_scratch.is_scratch_workspace());
+
+        let fetched_scratch = storage
+            .get_scratch_workspace()
+            .await
+            .expect("get scratch ws")
+            .expect("scratch ws exists");
+        assert_eq!(fetched_scratch, created_scratch);
+
+        let target = ExecutionTarget::Local {
+            working_dir: "/tmp/nexum-scratch".to_owned(),
+        };
+        let session = SessionSummary {
+            session_id: "ses_perm".to_owned(),
+            workspace_id: "ws_scratch_1".to_owned(),
+            driver_id: "mock".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "Permission Test".to_owned(),
+            status: SessionStatus::Idle,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: Some(PermissionMode::AutoEdit),
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 300,
+            updated_at_ms: 300,
+        };
+        let created_session = storage
+            .create_session(&session, &target, None, None)
+            .await
+            .expect("create session");
+        assert_eq!(
+            created_session.effective_permission_mode(),
+            PermissionMode::AutoEdit
+        );
+
+        let fetched_session = storage
+            .get_session("ses_perm")
+            .await
+            .expect("get session")
+            .expect("session exists");
+        assert_eq!(
+            fetched_session.permission_mode,
+            Some(PermissionMode::AutoEdit)
+        );
+
+        let updated = storage
+            .update_session(
+                &nexum_contracts::SessionUpdateParams {
+                    session_id: "ses_perm".to_owned(),
+                    title: None,
+                    update_project: false,
+                    project_id: None,
+                    update_model: false,
+                    model_override: None,
+                    update_reasoning_effort: false,
+                    reasoning_effort: None,
+                    update_permission_mode: Some(true),
+                    permission_mode: Some(PermissionMode::Plan),
+                },
+                400,
+            )
+            .await
+            .expect("update session")
+            .expect("updated session");
+        assert_eq!(updated.permission_mode, Some(PermissionMode::Plan));
+        assert_eq!(updated.effective_permission_mode(), PermissionMode::Plan);
+
+        // update_permission_mode 未指定時は既存値を保持する
+        let kept = storage
+            .update_session(
+                &nexum_contracts::SessionUpdateParams {
+                    session_id: "ses_perm".to_owned(),
+                    title: Some("Renamed".to_owned()),
+                    update_project: false,
+                    project_id: None,
+                    update_model: false,
+                    model_override: None,
+                    update_reasoning_effort: false,
+                    reasoning_effort: None,
+                    update_permission_mode: None,
+                    permission_mode: None,
+                },
+                500,
+            )
+            .await
+            .expect("keep permission_mode")
+            .expect("session exists");
+        assert_eq!(kept.title, "Renamed");
+        assert_eq!(kept.permission_mode, Some(PermissionMode::Plan));
 
         storage.close().await;
     }

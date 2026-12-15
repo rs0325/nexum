@@ -656,6 +656,7 @@ async fn 決定論的3osホットスワップ無停止アップデート7ステ�
         Some(WorkspaceCreateParams {
             name: Some("ZeroDowntimeWS".to_owned()),
             root_path: workspace_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -726,7 +727,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
         &token1,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws_rec.workspace_id.clone(),
+            workspace_id: Some(ws_rec.workspace_id.clone()),
             driver_id: "nexum-harness".to_owned(),
             title: Some("Workload A Stream".to_owned()),
             worktree_path: None,
@@ -741,6 +742,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -845,6 +847,7 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
         "pty.create",
         Some(PtyCreateParams {
             workspace_id: ws_rec.workspace_id.clone(),
+            session_id: None,
             cwd: Some(workspace_dir.to_string_lossy().into_owned()),
             cols: 100,
             rows: 30,
@@ -1618,6 +1621,7 @@ async fn tracked_pids_updated発生セッションのpreserve_workers再起動�
         Some(WorkspaceCreateParams {
             name: Some("TrackedPidsWS".to_owned()),
             root_path: workspace_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1664,7 +1668,7 @@ default_decision = "allow"
         &token1,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws_rec.workspace_id.clone(),
+            workspace_id: Some(ws_rec.workspace_id.clone()),
             driver_id: "nexum-harness".to_owned(),
             title: Some("TrackedPids Session".to_owned()),
             worktree_path: None,
@@ -1679,6 +1683,7 @@ default_decision = "allow"
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;

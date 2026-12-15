@@ -300,6 +300,7 @@ pub async fn ensure_attention_session_id(
         worktree_path: None,
         model_override: None,
         reasoning_effort: None,
+        permission_mode: None,
         project_id: None,
         sort_order: 0,
         project_sort_order: 0,

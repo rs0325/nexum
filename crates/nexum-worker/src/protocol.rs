@@ -224,6 +224,7 @@ impl Default for PtyAttachSnapshot {
             info: PtyInfo {
                 pty_id: String::new(),
                 workspace_id: String::new(),
+                session_id: None,
                 shell: String::new(),
                 cwd: String::new(),
                 cols: 80,

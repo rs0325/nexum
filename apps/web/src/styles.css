@@ -1,3 +1,31 @@
+:root,
+[data-theme="dark"] {
+  --nx-prompt-card-opacity: 1;
+  --nx-assistant-card-opacity: 1;
+
+  /* Diff colors (high contrast on dark background) */
+  --nx-diff-add-bg: rgba(34, 197, 94, 0.16);
+  --nx-diff-add-border: rgba(34, 197, 94, 0.45);
+  --nx-diff-add-sign: #4ade80;
+  --nx-diff-add-gutter-bg: rgba(34, 197, 94, 0.24);
+  --nx-diff-del-bg: rgba(239, 68, 68, 0.16);
+  --nx-diff-del-border: rgba(239, 68, 68, 0.45);
+  --nx-diff-del-sign: #f87171;
+  --nx-diff-del-gutter-bg: rgba(239, 68, 68, 0.24);
+}
+
+[data-theme="light"] {
+  /* Diff colors (high contrast on light background) */
+  --nx-diff-add-bg: rgba(22, 163, 74, 0.14);
+  --nx-diff-add-border: rgba(22, 163, 74, 0.42);
+  --nx-diff-add-sign: #15803d;
+  --nx-diff-add-gutter-bg: rgba(22, 163, 74, 0.22);
+  --nx-diff-del-bg: rgba(220, 38, 38, 0.13);
+  --nx-diff-del-border: rgba(220, 38, 38, 0.42);
+  --nx-diff-del-sign: #b91c1c;
+  --nx-diff-del-gutter-bg: rgba(220, 38, 38, 0.2);
+}
+
 *,
 *::before,
 *::after {

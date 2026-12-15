@@ -355,6 +355,18 @@ pub enum QuotaWindowMeasureKind {
     ObservedWindowOnly,
 }
 
+/// 上限（クォータ）ウィンドウのデータソース種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindowSourceKind {
+    /// 公式 CLI テレメトリ由来の実測値。
+    OfficialTelemetry,
+    /// 内蔵ハーネス予算・ユーザー設定上限由来。
+    HarnessBudget,
+    /// 上限情報がない場合の観測フォールバック。
+    ObservedFallback,
+}
+
 /// 「上限」タブの円グラフ 1 枠分データ。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 pub struct UsageQuotaWindow {
@@ -367,6 +379,13 @@ pub struct UsageQuotaWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub remaining_percent: Option<f64>,
+    // `0.0..=100.0` の使用割合（%）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_kind: Option<QuotaWindowSourceKind>,
     #[ts(type = "number")]
     pub used_value: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
