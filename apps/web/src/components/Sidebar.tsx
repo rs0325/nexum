@@ -15,6 +15,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useCore, useCoreState } from "../core-store";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import type { RemoteToolTab } from "../modals/RemoteToolsModal";
 import { formatSessionModelEffort } from "../model-meta/modelMeta";
 import type { DockPanelRef } from "../views/dockTypes";
@@ -38,8 +39,12 @@ export interface SidebarProps {
   onOpenGlossary?: (target: GlossaryScopeTarget) => void;
   /** セッションを分割ペインで開く。未指定ならメニューに分割項目を出さない。 */
   onOpenSplit?: (workspaceId: string, sessionId: string, direction: "right" | "down") => void;
-  /** リモートツールモーダルを指定タブで開く。未指定なら各パネルを `onOpen` で Dock に開く。 */
+  /** リモートツールモーダルを指定タブで開く。未指定ならリース監視パネルを `onOpen` で Dock に開く。 */
   onOpenRemoteTool?: (tab: RemoteToolTab) => void;
+  /** Dock のアクティブペインに表示中のセッション。 */
+  activeSessionId?: string | null;
+  /** Dock のいずれかのペインに表示中のセッション。 */
+  openSessionIds?: readonly string[];
 }
 
 export type DropPosition = "before" | "after" | "inside";
@@ -167,7 +172,7 @@ function WorkspaceAddForm({ onDone }: { onDone: () => void }) {
       <button type="submit" className="button primary" disabled={action.pending || !path.trim()}>
         {t("common.create")}
       </button>
-      <FormError error={action.error} />
+      <FormError error={action.failure === null ? null : formatUserErrorMessage(action.failure)} />
     </form>
   );
 }
@@ -251,7 +256,7 @@ interface SidebarGroup {
 }
 
 /** ワークスペース／プロジェクト別のグループ、横断検索、状態タブ、並べ替え、コンテキストメニューを備えた左サイドバー。 */
-export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool }: SidebarProps) {
+export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool, activeSessionId, openSessionIds }: SidebarProps) {
   const { t } = useTranslation();
   const { store } = useCore();
   const workspaces = useCoreState((s) => s.workspaces);
@@ -405,7 +410,7 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool 
   /** 連続操作を取りこぼさないよう、操作ごとに独立して実行し直近の失敗だけを表示する。 */
   const run = (task: () => Promise<unknown>) => {
     setError(null);
-    task().catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
+    task().catch((err: unknown) => setError(formatUserErrorMessage(err)));
   };
 
   const reorderGroupSessions = (group: SidebarGroup, sessionIds: string[]) =>
@@ -546,22 +551,29 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool 
         onSelect: () => run(() => moveSessionToProject(session, null)),
       },
     ];
-    const split: ContextMenuItem[] = onOpenSplit
-      ? [
-          {
-            id: "split-right",
-            label: t("sidebar.openSplitRight"),
-            icon: "sidebarRight",
-            onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "right"),
-          },
-          {
-            id: "split-down",
-            label: t("sidebar.openSplitDown"),
-            icon: "chevronDown",
-            onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "down"),
-          },
-        ]
-      : [];
+    // 選択中セッションが現在のワークスペースに実在し、別セッションを右クリックしたときだけ分割を出す。
+    const activeInCurrentWorkspace =
+      Boolean(activeSessionId) &&
+      sessions.some((item) => item.session_id === activeSessionId && item.workspace_id === activeId);
+    const canSplitThisSession =
+      activeInCurrentWorkspace && session.workspace_id === activeId && session.session_id !== activeSessionId;
+    const split: ContextMenuItem[] =
+      onOpenSplit && canSplitThisSession
+        ? [
+            {
+              id: "split-right",
+              label: t("sidebar.openSplitRight"),
+              icon: "sidebarRight",
+              onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "right"),
+            },
+            {
+              id: "split-down",
+              label: t("sidebar.openSplitDown"),
+              icon: "chevronDown",
+              onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "down"),
+            },
+          ]
+        : [];
     return [
       { id: "open", label: t("sidebar.open", { defaultValue: "開く" }), icon: "chat", onSelect: () => openSession(session) },
       ...split,
@@ -729,10 +741,15 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool 
     const items = () => sessionMenu(group, session);
     const renamingSession = renaming?.kind === "session" && renaming.id === session.session_id;
     const sessionDraggable = !renamingSession;
+    const isSelected = activeSessionId !== null && activeSessionId !== undefined && session.session_id === activeSessionId;
+    const isSplitOpen = !isSelected && Boolean(openSessionIds?.includes(session.session_id));
     return (
       <li
         key={session.session_id}
         className="nx-sb-session"
+        data-selected={isSelected || undefined}
+        aria-current={isSelected || undefined}
+        data-split-open={isSplitOpen || undefined}
         data-drop={drop?.key === key ? drop.position : undefined}
         draggable={sessionDraggable}
         onDragStart={sessionDraggable ? (e) => startDrag(e, { kind: "session", id: session.session_id, groupKey: group.key }) : undefined}
@@ -784,6 +801,11 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool 
               </span>
             </span>
           </button>
+        )}
+        {isSplitOpen && (
+          <span className="nx-sb-split-badge" title={t("sidebar.splitBadge")} aria-label={t("sidebar.splitBadge")} role="img">
+            <Icon name="splitVertical" />
+          </span>
         )}
         {pending > 0 && (
           <span className="count-badge" title={t("sessions.pendingAttention", { count: pending })}>
@@ -957,17 +979,29 @@ export function Sidebar({ onOpen, onOpenGlossary, onOpenSplit, onOpenRemoteTool 
           ))}
         </div>
       </div>
-      {addingWorkspace && !projectMode && <WorkspaceAddForm onDone={() => setAddingWorkspace(false)} />}
-      <FormError error={error} />
-      {workspaceOrder.length === 0 ? (
-        <p className="side-empty">{t("workspaces.empty")}</p>
-      ) : shownGroups.length === 0 ? (
-        <p className="side-empty">{t("sidebar.noMatches")}</p>
-      ) : (
-        <ul className="nx-sb-groups">{shownGroups.map(renderGroup)}</ul>
-      )}
-      {activeId && <RemoteSection workspaceId={activeId} onOpen={onOpen} onOpenTool={onOpenRemoteTool} />}
-      <SearchSection onOpen={onOpen} />
+      <div className="nx-sb-scroll">
+        {addingWorkspace && !projectMode && <WorkspaceAddForm onDone={() => setAddingWorkspace(false)} />}
+        <FormError error={error} />
+        {workspaceOrder.length === 0 ? (
+          <p className="side-empty">{t("workspaces.empty")}</p>
+        ) : shownGroups.length === 0 ? (
+          <p className="side-empty">{t("sidebar.noMatches")}</p>
+        ) : (
+          <ul className="nx-sb-groups">{shownGroups.map(renderGroup)}</ul>
+        )}
+      </div>
+      <footer className="nx-sb-footer">
+        <button
+          type="button"
+          className="nx-sb-remote-btn"
+          disabled={!activeId}
+          onClick={() => (onOpenRemoteTool ? onOpenRemoteTool("leases") : activeId && onOpen(activeId, { kind: "lease-monitor" }))}
+        >
+          <Icon name="server" />
+          <span>{t("sidebar.remoteTools")}</span>
+        </button>
+        <SearchSection onOpen={onOpen} />
+      </footer>
       {menu && (
         <Suspense fallback={null}>
           <ContextMenu
@@ -1073,10 +1107,10 @@ function SearchSection({ onOpen }: { onOpen: OpenPanel }) {
           <Icon name="search" />
         </button>
       </form>
-      <FormError error={action.error} />
+      <FormError error={action.failure === null ? null : formatUserErrorMessage(action.failure)} />
       {searchedQuery && results.length === 0 && <p className="side-empty">{t("search.empty")}</p>}
       {results.length > 0 && (
-        <ul className="side-list">
+        <ul className="side-list nx-sb-search-results">
           {results.map((hit) => (
             <li key={`${hit.session_id}:${hit.seq_id}`} className="side-item">
               <button
@@ -1094,44 +1128,6 @@ function SearchSection({ onOpen }: { onOpen: OpenPanel }) {
           ))}
         </ul>
       )}
-    </Section>
-  );
-}
-
-/** リース監視・SFTP・対象 DB を開く。`onOpenTool` があればリモートツールモーダル、無ければ Dock のパネルで開く。 */
-function RemoteSection({
-  workspaceId,
-  onOpen,
-  onOpenTool,
-}: {
-  workspaceId: string;
-  onOpen: OpenPanel;
-  onOpenTool?: (tab: RemoteToolTab) => void;
-}) {
-  const { t } = useTranslation();
-  const entries = [
-    { tab: "leases", icon: "server", label: t("leases.title"), ref: { kind: "lease-monitor" } },
-    { tab: "sftp", icon: "folder", label: t("sftp.title"), ref: { kind: "sftp" } },
-    { tab: "db", icon: "database", label: t("dbInspector.title"), ref: { kind: "db-inspector" } },
-  ] as const;
-  return (
-    <Section title={t("remotes.title")}>
-      <ul className="side-list">
-        {entries.map((entry) => (
-          <li key={entry.tab} className="side-item">
-            <span className="side-item-icon">
-              <Icon name={entry.icon} />
-            </span>
-            <button
-              type="button"
-              className="side-item-main"
-              onClick={() => (onOpenTool ? onOpenTool(entry.tab) : onOpen(workspaceId, entry.ref))}
-            >
-              <span className="side-item-title">{entry.label}</span>
-            </button>
-          </li>
-        ))}
-      </ul>
     </Section>
   );
 }

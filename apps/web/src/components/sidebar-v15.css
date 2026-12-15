@@ -1,10 +1,68 @@
 /* v1.5 左サイドバー（横断検索・グループ切替・状態タブ・グループ / セッションカード）とセッション作成・プロジェクト管理モーダル */
 
-.nx-sb-header {
-  position: sticky;
-  top: 0;
-  z-index: 2;
+/* ヘッダとフッタを固定し、ワークスペース / セッション一覧だけをスクロールさせる 3 層構成。 */
+.sidebar.nx-sb {
   display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+.nx-sb-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.nx-sb-footer {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  border-top: 1px solid var(--nx-border);
+  background: var(--nx-surface);
+}
+
+.nx-sb-remote-btn {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+  margin: var(--nx-space-2) var(--nx-space-2) 0;
+  padding: 0 var(--nx-space-2);
+  height: 30px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-bg);
+  color: var(--nx-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.nx-sb-remote-btn:hover:not(:disabled) {
+  background: var(--nx-surface-hover);
+}
+
+.nx-sb-remote-btn:disabled {
+  color: var(--nx-text-muted);
+  cursor: not-allowed;
+}
+
+.nx-sb-remote-btn svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.nx-sb-search-results {
+  max-height: min(220px, 30vh);
+  overflow-y: auto;
+}
+
+.nx-sb-header {
+  display: flex;
+  flex: none;
   flex-direction: column;
   gap: var(--nx-space-2);
   padding: var(--nx-space-2);
@@ -269,6 +327,51 @@
   background: var(--nx-surface-hover);
 }
 
+.nx-sb-session[data-selected="true"] {
+  position: relative;
+  outline: 1px solid var(--nx-border-strong, #3f3f46);
+  outline-offset: -1px;
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-surface-selected, var(--nx-surface-hover));
+}
+
+.nx-sb-session[data-selected="true"]::before {
+  position: absolute;
+  top: 16%;
+  left: 2px;
+  width: 3px;
+  height: 68%;
+  border-radius: 2px;
+  background: var(--nx-accent, #fafafa);
+  content: "";
+}
+
+.nx-sb-session[data-selected="true"] .nx-sb-session-title-text {
+  color: var(--nx-text, #fafafa);
+  font-weight: 700;
+}
+
+.nx-sb-session[data-split-open="true"] {
+  outline: 1px dashed var(--nx-border);
+  outline-offset: -1px;
+  border-radius: var(--nx-radius-sm);
+  background: color-mix(in srgb, var(--nx-text) 5%, transparent);
+}
+
+.nx-sb-split-badge {
+  display: inline-flex;
+  flex: none;
+  color: var(--nx-text-muted);
+}
+
+.nx-sb-split-badge svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
 .nx-sb-session-main {
   display: flex;
   flex: 1;
@@ -296,7 +399,7 @@
   gap: var(--nx-space-2);
   min-width: 0;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .nx-sb-session-title-text,

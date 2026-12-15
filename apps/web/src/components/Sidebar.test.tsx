@@ -601,36 +601,111 @@ describe("Sidebar v1.5", () => {
     expect(sent("session.reorder")[1]).not.toHaveProperty("project_id");
   });
 
-  it("onOpenSplit があればセッションメニューから右・下に分割して開き、無ければ分割項目を出さない", async () => {
+  it("分割項目は選択中セッションがある時に同じ WS の別セッションを右クリックした場合だけ出す", async () => {
     const onOpenSplit = vi.fn();
-    await renderSidebar({}, { onOpenSplit });
-    fireEvent.contextMenu(card("Fix login"), { clientX: 10, clientY: 20 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "右に分割して開く" }));
-    expect(onOpenSplit).toHaveBeenCalledWith("w1", "s1", "right");
+    const menuOf = async (title: string) => {
+      fireEvent.contextMenu(card(title), { clientX: 10, clientY: 20 });
+      await screen.findByRole("menuitem", { name: "名前を変更" });
+    };
+    const closeMenu = () => fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    await renderSidebar({}, { onOpenSplit, activeSessionId: "s1" });
+    await menuOf("Refactor api");
+    fireEvent.click(screen.getByRole("menuitem", { name: "右に分割して開く" }));
+    expect(onOpenSplit).toHaveBeenCalledWith("w1", "s2", "right");
     fireEvent.click(within(card("Refactor api")).getByRole("button", { name: "Refactor api の操作" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "下に分割して開く" }));
     expect(onOpenSplit).toHaveBeenLastCalledWith("w1", "s2", "down");
+
+    await menuOf("Fix login");
+    expect(screen.queryByRole("menuitem", { name: "右に分割して開く" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "下に分割して開く" })).toBeNull();
+    closeMenu();
+    await menuOf("Write docs");
+    expect(screen.queryByRole("menuitem", { name: "右に分割して開く" })).toBeNull();
     cleanup();
 
-    await renderSidebar();
-    fireEvent.contextMenu(card("Fix login"), { clientX: 10, clientY: 20 });
-    await screen.findByRole("menuitem", { name: "名前を変更" });
+    await renderSidebar({}, { onOpenSplit });
+    await menuOf("Refactor api");
+    expect(screen.queryByRole("menuitem", { name: "右に分割して開く" })).toBeNull();
+    cleanup();
+
+    await renderSidebar({}, { activeSessionId: "s1" });
+    await menuOf("Refactor api");
     expect(screen.queryByRole("menuitem", { name: "右に分割して開く" })).toBeNull();
   });
 
-  it("リモートの 3 ボタンは onOpenRemoteTool があれば該当タブで開き、無ければ Dock のパネルを開く", async () => {
+  it("選択中セッション行と別ペイン表示中の行を属性で区別し、未指定なら何も付けない", async () => {
+    await renderSidebar({}, { activeSessionId: "s1", openSessionIds: ["s1", "s2"] });
+    const selected = card("Fix login");
+    expect(selected.dataset.selected).toBe("true");
+    expect(selected.getAttribute("aria-current")).toBe("true");
+    expect(selected.hasAttribute("data-split-open")).toBe(false);
+    const split = card("Refactor api");
+    expect(split.dataset.splitOpen).toBe("true");
+    expect(split.hasAttribute("data-selected")).toBe(false);
+    expect(within(split).getByRole("img", { name: "分割表示中" })).toBeTruthy();
+    expect(card("Write docs").hasAttribute("data-split-open")).toBe(false);
+    cleanup();
+
+    await renderSidebar();
+    expect(document.querySelector(".nx-sb-session[data-selected], .nx-sb-session[data-split-open], .nx-sb-session[aria-current]")).toBeNull();
+  });
+
+  it("ヘッダ・一覧スクロール・下部固定フッタの 3 層で、フッタにリモートツール単一ボタンとメッセージ検索を置く", async () => {
     const onOpenRemoteTool = vi.fn();
     const first = await renderSidebar({}, { onOpenRemoteTool });
-    fireEvent.click(screen.getByRole("button", { name: "リース監視" }));
-    fireEvent.click(screen.getByRole("button", { name: "SFTP" }));
-    fireEvent.click(screen.getByRole("button", { name: "DB Inspector" }));
-    expect(onOpenRemoteTool.mock.calls).toEqual([["leases"], ["sftp"], ["db"]]);
+    const root = document.querySelector<HTMLElement>(".sidebar.nx-sb")!;
+    expect([...root.children].slice(0, 3).map((el) => el.className)).toEqual(["nx-sb-header", "nx-sb-scroll", "nx-sb-footer"]);
+    const scroll = root.querySelector<HTMLElement>(".nx-sb-scroll")!;
+    const footer = root.querySelector<HTMLElement>(".nx-sb-footer")!;
+    expect(scroll.querySelector(".nx-sb-groups")).toBeTruthy();
+    expect(within(footer).getByRole("searchbox", { name: "全セッションのメッセージを検索" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "SFTP" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "DB Inspector" })).toBeNull();
+
+    fireEvent.click(within(footer).getByRole("button", { name: "リモートツール" }));
+    expect(onOpenRemoteTool).toHaveBeenCalledWith("leases");
     expect(first.onOpen).not.toHaveBeenCalled();
     cleanup();
 
     const { onOpen } = await renderSidebar();
-    fireEvent.click(screen.getByRole("button", { name: "SFTP" }));
-    expect(onOpen).toHaveBeenCalledWith("w1", { kind: "sftp" });
+    fireEvent.click(screen.getByRole("button", { name: "リモートツール" }));
+    expect(onOpen).toHaveBeenCalledWith("w1", { kind: "lease-monitor" });
+    cleanup();
+
+    const fake = fakeRpc({ "workspace.list": () => ({ workspaces: [] }), "session.list": () => ({ sessions: [] }) });
+    const store = new CoreStore(fake.rpc);
+    store.onEnvelope(connected(1));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    render(
+      <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
+        <Sidebar onOpen={vi.fn()} onOpenRemoteTool={onOpenRemoteTool} />
+      </CoreProvider>,
+    );
+    await screen.findByText("ワークスペースが登録されていません。");
+    expect((screen.getByRole("button", { name: "リモートツール" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("メッセージ検索と一覧操作の失敗は内部値を出さずに表示する", async () => {
+    await renderSidebar({
+      "session.search": () => {
+        throw new Error("internal_error: SQLITE_BUSY at /home/dev/nexum.db");
+      },
+      "session.set_completed": () => {
+        throw new Error("unknown variant `done`, expected one of `a`");
+      },
+    });
+    const box = screen.getByRole("searchbox", { name: "全セッションのメッセージを検索" });
+    fireEvent.change(box, { target: { value: "token" } });
+    fireEvent.submit(box.closest("form")!);
+    const generic = "処理に失敗しました。しばらく待ってから再度お試しください。";
+    expect((await screen.findByRole("alert")).textContent).toBe(generic);
+
+    fireEvent.contextMenu(card("Refactor api"), { clientX: 10, clientY: 20 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "完了済みに移動" }));
+    await vi.waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+    expect(screen.getAllByRole("alert").map((el) => el.textContent)).toEqual([generic, generic]);
   });
 
   it("メッセージ検索は入力を空にした瞬間・× ボタン・Escape で結果を即時に消す", async () => {
