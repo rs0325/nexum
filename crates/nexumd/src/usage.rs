@@ -7,7 +7,7 @@ use std::sync::Arc;
 use nexum_contracts::{
     AuthLayer, BudgetGaugeItem, HarnessConfig, ProviderAuthScheme, ProviderQuotaNote,
     QuotaNoteKind, SessionBudgetGauge, SessionUsageBreakdown, UsagePeriodSummary,
-    UsageSummaryParams, UsageSummaryResult,
+    UsageSummaryParams, UsageSummaryResult, UsageWindowTotals,
 };
 use nexum_core::id::unix_time_ms;
 use nexum_harness::config::HarnessRepository;
@@ -199,6 +199,13 @@ pub(crate) async fn build_usage_summary(
         active_session,
         top_sessions: candidate_sessions,
         quota_notes,
+        selected_period: params.period.unwrap_or_default(),
+        window_totals: UsageWindowTotals::default(),
+        cache_savings_microdollars: 0,
+        by_provider: Vec::new(),
+        by_model: Vec::new(),
+        daily_series: Vec::new(),
+        quota_windows: Vec::new(),
     })
 }
 

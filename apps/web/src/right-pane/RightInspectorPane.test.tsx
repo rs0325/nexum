@@ -168,6 +168,28 @@ function usageResult(): UsageSummaryResult {
         quota_note_kind: "plan_cli_managed",
       },
     ],
+    selected_period: "30d",
+    window_totals: {
+      session_count: 0,
+      turn_count: 0,
+      processed_tokens: 0,
+      cached_input_tokens: 0,
+      uncached_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      output_tokens: 0,
+      unpriced_tokens: 0,
+      total_cost_microdollars: 0,
+      input_cost_microdollars: 0,
+      cache_read_cost_microdollars: 0,
+      cache_write_cost_microdollars: 0,
+      output_cost_microdollars: 0,
+      cache_savings_microdollars: 0,
+    },
+    cache_savings_microdollars: 0,
+    by_provider: [],
+    by_model: [],
+    daily_series: [],
+    quota_windows: [],
   };
 }
 

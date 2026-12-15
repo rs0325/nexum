@@ -531,7 +531,10 @@
     "forbidden_origin": "この接続元からは実行できません",
     "ssrf_blocked": "許可されていない宛先 URL です",
     "import_parse_failed": "取り込むファイルを解析できません",
-    "permission_denied": "操作の権限がありません"
+    "permission_denied": "操作の権限がありません",
+    "generic": "処理に失敗しました。しばらく待ってから再度お試しください。",
+    "networkDisconnected": "通信に接続できませんでした。接続状態を確認してください。",
+    "operationCancelled": "操作がキャンセルされました。"
   },
   "remotes": {
     "title": "リモート",
@@ -1109,7 +1112,9 @@
     "groupByProjectShort": "プロジェクト",
     "openSplitRight": "右に分割して開く",
     "openSplitDown": "下に分割して開く",
-    "dragHandle": "ドラッグして並び替え"
+    "dragHandle": "ドラッグして並び替え",
+    "remoteTools": "リモートツール",
+    "splitBadge": "分割表示中"
   },
   "projects": {
     "title": "プロジェクト",
@@ -1213,7 +1218,17 @@
     "modeToggleLabel": "入力モード切替",
     "dropOverlay": "ファイルをドロップして添付",
     "dropFolderOutsideRoot": "ワークスペース外のフォルダは直接添付できません。",
-    "dropFolderBrowserUnsupported": "ブラウザではフォルダの直接ドロップに対応していません。「フォルダを添付」ボタンを使用してください。"
+    "dropFolderBrowserUnsupported": "ブラウザではフォルダの直接ドロップに対応していません。「フォルダを添付」ボタンを使用してください。",
+    "voiceListening": "音声入力中…",
+    "voiceErrorPrivacyDisabled": "Windows 設定で音声認識を有効にするか、Win + H キーの音声入力をご利用ください。",
+    "voiceErrorNoMicrophone": "マイクが検出されないか、アクセスが許可されていません。",
+    "voiceErrorNoLanguagePack": "選択した言語の音声認識パックがインストールされていません。",
+    "voiceErrorRecognizerUnavailable": "音声認識を開始できませんでした。OS の音声入力機能をお試しください。",
+    "voiceErrorCancelled": "音声入力がキャンセルされました。",
+    "voiceErrorNetwork": "音声認識サービスに接続できませんでした。",
+    "voiceUnsupportedDesktop": "この OS のデスクトップアプリでは音声入力に未対応です。OS 標準の音声入力（macOS は Fn キー 2 回押し等）をご利用ください。",
+    "voiceUnsupportedMacos": "macOS デスクトップ版では OS 標準の音声入力（Fn キー 2 回押し）をご利用ください。",
+    "voiceUnsupportedLinux": "Linux デスクトップ版では音声入力に対応していません。OS の音声入力ツールをご利用ください。"
   },
   "richMessage": {
     "previewMode": "プレビュー",
@@ -1279,7 +1294,9 @@
     "bgError": {
       "too_large": "画像が大きすぎます（上限 15 MiB）",
       "unsupported_type": "PNG / JPEG / WebP / GIF / AVIF の画像を選択してください"
-    }
+    },
+    "promptSubmitHint": "送信キーバインドは「キーバインド」設定で自由にカスタマイズできます（現在の設定: {{combo}}）。",
+    "openKeybindingsButton": "キーバインド設定で変更…"
   },
   "closeConfirm": {
     "title": "ウィンドウを閉じますか？",
@@ -1401,13 +1418,15 @@
         "openExternal": "外部エディタ（VS Code 等）で開く"
       },
       "composer": {
-        "toggleMarkdown": "プロンプト Markdown / Raw 切替"
+        "toggleMarkdown": "プロンプト Markdown / Raw 切替",
+        "submit": "プロンプトを送信"
       },
       "attention": {
         "approve": "選択中の要対応を承認",
         "deny": "選択中の要対応を拒否"
       }
-    }
+    },
+    "enterAllowedHint": "Enter 単体または修飾キー＋Enter を設定できます。"
   },
   "glossarySelection": {
     "registerPill": "「{{term}}」を辞書に登録",
@@ -1428,7 +1447,53 @@
     "cachedRead": "キャッシュ読取",
     "cacheWrite": "キャッシュ書込",
     "output": "出力",
-    "contextUnavailable": "コンテキスト使用量はまだ取得できません。"
+    "contextUnavailable": "コンテキスト使用量はまだ取得できません。",
+    "heading": "使用量",
+    "period24h": "過去 24 時間",
+    "period7d": "7 日間",
+    "period30d": "30 日間",
+    "period90d": "90 日間",
+    "tabCost": "コスト",
+    "tabTokens": "トークン",
+    "tabLimits": "上限",
+    "sessionsCount": "{{count}} セッション",
+    "estimatedApiCost": "API の推定額",
+    "estimatedApiCostTooltip": "従量 API 参考単価に基づく推定額です（定額 CLI プランの実請求額とは異なります）。",
+    "providerCostShare": "コストの {{percent}}%",
+    "providerTokenShare": "トークンの {{percent}}%",
+    "tokensUnit": "トークン",
+    "dailyCostTitle": "1 日ごとのコスト",
+    "dailyTokensTitle": "1 日ごとの処理トークン",
+    "totalsHeading": "合計",
+    "kpiProcessedTokens": "処理トークン",
+    "kpiCachedInput": "キャッシュされた入力",
+    "kpiUncachedInput": "キャッシュされていない入力",
+    "kpiOutput": "出力",
+    "kpiCacheSavings": "キャッシュによる節約",
+    "costByTypeTitle": "種類別のコスト",
+    "tokensByTypeTitle": "種類別のトークン",
+    "typeInput": "入力",
+    "typeCacheRead": "キャッシュの読み取り",
+    "typeCacheWrite": "キャッシュの書き込み",
+    "typeOutput": "出力",
+    "breakdownHeading": "内訳",
+    "breakdownByModel": "モデル",
+    "breakdownByDay": "日",
+    "colRank": "#",
+    "colModel": "モデル",
+    "colCost": "コスト",
+    "colShare": "割合",
+    "colTokens": "トークン",
+    "colDay": "日",
+    "colTotal": "合計",
+    "pricingUnknown": "価格不明",
+    "remainingLabel": "残り",
+    "remainingPercent": "{{percent}}% 残り",
+    "resetsIn": "リセットまで {{time}}",
+    "resetsAt": "リセット: {{time}}",
+    "observedWindowNote": "CLI 定額枠（残枠非公開）· 実測集計",
+    "noQuotaWindows": "表示できる上限枠データはまだありません。",
+    "noBreakdownData": "この期間の使用量データはありません。"
   },
   "githubModal": {
     "title": "GitHub",
@@ -1509,5 +1574,32 @@
     "emptyBody": "以下のセッションから選ぶか、新規セッションを作成してください。",
     "newSession": "新規セッション",
     "resizeHandle": "ペイン境界のサイズを変更"
+  },
+  "openViews": {
+    "title": "開いているビュー",
+    "minimize": "最小化",
+    "restore": "開く",
+    "newBrowser": "新規ブラウザー",
+    "closeView": "ビューを閉じる",
+    "closeAll": "すべて閉じる",
+    "statusMinimized": "最小化中",
+    "statusVisible": "表示中",
+    "empty": "開いているビューはありません。",
+    "toggleSidebar": "ビュー一覧の表示切替",
+    "minimizedCountBadge": "最小化中のビュー ({{count}})"
+  },
+  "browser": {
+    "title": "統合ブラウザー",
+    "addressPlaceholder": "URL を入力 (https://...)",
+    "back": "戻る",
+    "forward": "進む",
+    "reload": "再読込",
+    "openExternal": "外部ブラウザーで開く",
+    "nativeBadge": "ネイティブ表示",
+    "fallbackBadge": "埋め込みプレビュー",
+    "blockedInvalidScheme": "http:// または https:// 以外の URL は開けません。",
+    "blockedDaemonPort": "セキュリティ保護のため、Nexum デーモンの管理ポートにはアクセスできません。",
+    "blockedCredentials": "認証情報を含む URL は開けません。",
+    "loadFailed": "ページの読み込みに失敗しました。"
   }
 }

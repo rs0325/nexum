@@ -927,7 +927,9 @@ export type GithubMilestoneItem = { number: number, title: string, state: string
 
 export type GithubSummaryResult = { status: GithubAvailabilityStatus, repo_slug?: string, remote_host?: string, guidance_message?: string, issues: Array<GithubIssueItem>, milestones: Array<GithubMilestoneItem>, available_labels: Array<string>, cached: boolean, fetched_at_ms: number, };
 
-export type UsageSummaryParams = { workspace_id?: string, session_id?: string, today_start_ms?: number, month_start_ms?: number, };
+export type UsagePeriod = "24h" | "7d" | "30d" | "90d" | "today" | "this_month" | "all_time";
+
+export type UsageSummaryParams = { workspace_id?: string, session_id?: string, today_start_ms?: number, month_start_ms?: number, period?: UsagePeriod, tz_offset_minutes?: number, };
 
 export type UsageMetricsBucket = { turn_count: number, input_tokens: number, output_tokens: number, cached_input_tokens: number, cache_creation_input_tokens: number, estimated_cost_usd: number, unpriced_tokens: number, };
 
@@ -943,4 +945,18 @@ export type QuotaNoteKind = "harness_budgeted" | "api_pay_as_you_go" | "plan_cli
 
 export type ProviderQuotaNote = { driver_or_provider_id: string, display_name: string, auth_layer: AuthLayer, configured: boolean, pricing_available: boolean, quota_note_kind: QuotaNoteKind, };
 
-export type UsageSummaryResult = { captured_at_ms: number, global: UsagePeriodSummary, workspace?: UsagePeriodSummary, active_session?: SessionUsageBreakdown, top_sessions: Array<SessionUsageBreakdown>, quota_notes: Array<ProviderQuotaNote>, };
+export type UsageWindowTotals = { session_count: number, turn_count: number, processed_tokens: number, cached_input_tokens: number, uncached_input_tokens: number, cache_creation_input_tokens: number, output_tokens: number, unpriced_tokens: number, total_cost_microdollars: number, input_cost_microdollars: number, cache_read_cost_microdollars: number, cache_write_cost_microdollars: number, output_cost_microdollars: number, cache_savings_microdollars: number, };
+
+export type UsageProviderBreakdown = { provider_id: string, display_name: string, session_count: number, processed_tokens: number, cost_microdollars: number, pricing_known: boolean, cost_share_ratio: number, token_share_ratio: number, };
+
+export type UsageModelBreakdown = { provider_id: string, provider_display_name: string, model_id: string, model_display_name: string, session_count: number, processed_tokens: number, cost_microdollars: number, pricing_known: boolean, cost_share_ratio: number, token_share_ratio: number, };
+
+export type UsageDailyProviderCell = { provider_id: string, cost_microdollars: number, processed_tokens: number, };
+
+export type UsageDailyPoint = { date_key: string, bucket_start_ms: number, total_cost_microdollars: number, total_processed_tokens: number, providers: Array<UsageDailyProviderCell>, };
+
+export type QuotaWindowMeasureKind = "exact_limit" | "observed_window_only";
+
+export type UsageQuotaWindow = { provider_id: string, provider_display_name: string, window_id: string, window_label: string, measure_kind: QuotaWindowMeasureKind, remaining_percent?: number, used_value: number, limit_value?: number, value_unit: string, resets_at_ms?: number, };
+
+export type UsageSummaryResult = { captured_at_ms: number, global: UsagePeriodSummary, workspace?: UsagePeriodSummary, active_session?: SessionUsageBreakdown, top_sessions: Array<SessionUsageBreakdown>, quota_notes: Array<ProviderQuotaNote>, selected_period: UsagePeriod, window_totals: UsageWindowTotals, cache_savings_microdollars: number, by_provider: Array<UsageProviderBreakdown>, by_model: Array<UsageModelBreakdown>, daily_series: Array<UsageDailyPoint>, quota_windows: Array<UsageQuotaWindow>, };
