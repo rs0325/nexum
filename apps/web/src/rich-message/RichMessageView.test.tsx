@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import {
@@ -15,7 +15,8 @@ import {
 import { buildSandboxedSrcDoc, SANDBOX_CSP_CONTENT } from "./HtmlSandboxBlock";
 import { LocalImagePreview } from "./LocalImagePreview";
 import { sanitizeMermaidSvg } from "./MermaidBlock";
-import { RichMessageView } from "./RichMessageView";
+import { LinkActionContext, RichMessageView, type LinkActionContextValue } from "./RichMessageView";
+import type { RpcCaller } from "../daemon-client";
 
 const mermaidInitializeMock = vi.fn();
 const mermaidRenderMock = vi.fn();
@@ -483,5 +484,164 @@ describe("RichMessageView", () => {
     expect(sanitized).not.toContain("filter=");
     expect(sanitized).toContain('id="nx-mermaid-scoped"');
     expect(sanitized).toContain('marker-end="url(#arrow-1)"');
+  });
+});
+
+describe("RichMessageView リンク操作（LinkActionContext）", () => {
+  const md = [
+    "[docs](https://example.com/docs)",
+    "",
+    "[設定](src/app.ts:42) と [レポート](out/report.html#L3)",
+    "",
+    "参照: `apps/web/src/main.tsx:7` と `npm run build`",
+  ].join("\n");
+
+  function renderWithContext(overrides: Partial<LinkActionContextValue> = {}) {
+    const ctx: LinkActionContextValue = {
+      workspaceId: "ws-1",
+      workspaceRoot: "/repo",
+      sessionId: "s-1",
+      onOpenFile: vi.fn(),
+      onOpenUrl: vi.fn(),
+      onOpenHtmlInBrowser: vi.fn(),
+      ...overrides,
+    };
+    const utils = render(
+      <LinkActionContext.Provider value={ctx}>
+        <RichMessageView text={md} />
+      </LinkActionContext.Provider>,
+    );
+    return { ...utils, ctx };
+  }
+
+  function menuLabels(): string[] {
+    const menu = screen.getByRole("menu");
+    return within(menu)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent ?? "");
+  }
+
+  afterEach(() => {
+    delete window.__NEXUM_DESKTOP_SHELL__;
+  });
+
+  it("Context 未提供時は従来どおり新規タブリンクとコピー専用チップで、行番号付きパスもチップ化する", () => {
+    const { container } = render(<RichMessageView text={md} />);
+    const anchor = container.querySelector("a.rm-link") as HTMLAnchorElement;
+    expect(anchor.getAttribute("target")).toBe("_blank");
+    expect(fireEvent.click(anchor)).toBe(true);
+    expect(container.querySelector("[data-local-file-path='src/app.ts']")).toBeTruthy();
+    expect(container.querySelector(".rm-file-chip-open")).toBeNull();
+    expect(container.querySelector(".rm-inline-file-link")).toBeNull();
+    fireEvent.contextMenu(anchor);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("左クリックで URL は統合ブラウザー、ファイルは行番号付きでビューアへ振り分ける", () => {
+    const { container, ctx } = renderWithContext();
+    const anchor = container.querySelector("a.rm-link") as HTMLAnchorElement;
+    expect(fireEvent.click(anchor)).toBe(false);
+    expect(ctx.onOpenUrl).toHaveBeenCalledWith("https://example.com/docs");
+
+    fireEvent.click(screen.getByRole("button", { name: "設定" }));
+    expect(ctx.onOpenFile).toHaveBeenCalledWith({ path: "src/app.ts", startLine: 42 });
+
+    const inline = container.querySelector(".rm-inline-file-link") as HTMLElement;
+    expect(inline.textContent).toBe("apps/web/src/main.tsx:7");
+    fireEvent.click(inline);
+    expect(ctx.onOpenFile).toHaveBeenLastCalledWith({ path: "apps/web/src/main.tsx", startLine: 7 });
+    fireEvent.keyDown(inline, { key: "Enter" });
+    expect(ctx.onOpenFile).toHaveBeenCalledTimes(3);
+    expect(container.querySelectorAll(".rm-inline-file-link")).toHaveLength(1);
+  });
+
+  it("URL の右クリックで 3 項目メニューを出し、リンクコピー・デフォルトブラウザー起動を実行する", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const { container, ctx } = renderWithContext();
+    const anchor = container.querySelector("a.rm-link") as HTMLAnchorElement;
+
+    fireEvent.contextMenu(anchor);
+    expect(menuLabels()).toEqual(["統合ブラウザーで開く", "デフォルトブラウザーで開く", "リンクをコピー"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "リンクをコピー" }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith("https://example.com/docs"));
+
+    fireEvent.contextMenu(anchor);
+    fireEvent.click(screen.getByRole("menuitem", { name: "デフォルトブラウザーで開く" }));
+    await waitFor(() => expect(open).toHaveBeenCalledWith("https://example.com/docs", "_blank", "noopener,noreferrer"));
+
+    fireEvent.contextMenu(anchor);
+    fireEvent.click(screen.getByRole("menuitem", { name: "統合ブラウザーで開く" }));
+    expect(ctx.onOpenUrl).toHaveBeenCalledWith("https://example.com/docs");
+  });
+
+  it("ファイルの右クリックで 5 項目、HTML は 7 項目を出し、Web では外部アプリ操作を無効化する", async () => {
+    const { ctx } = renderWithContext();
+    fireEvent.contextMenu(screen.getByRole("button", { name: "設定" }));
+    expect(menuLabels()).toEqual([
+      "VS Code で開く",
+      "エクスプローラーで表示",
+      "ダウンロード",
+      "相対パスをコピー",
+      "フルパスをコピー",
+    ]);
+    expect((screen.getByRole("menuitem", { name: "VS Code で開く" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("menuitem", { name: "ダウンロード" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("menuitem", { name: "フルパスをコピー" }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith("/repo/src/app.ts"));
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "レポート" }));
+    expect(menuLabels()).toEqual([
+      "VS Code で開く",
+      "エクスプローラーで表示",
+      "ダウンロード",
+      "相対パスをコピー",
+      "フルパスをコピー",
+      "統合ブラウザーで開く",
+      "デフォルトブラウザーで開く",
+    ]);
+    expect(screen.getAllByRole("separator")).toHaveLength(1);
+    expect((screen.getByRole("menuitem", { name: "デフォルトブラウザーで開く" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("menuitem", { name: "統合ブラウザーで開く" }));
+    expect(ctx.onOpenHtmlInBrowser).toHaveBeenCalledWith({ path: "/repo/out/report.html", startLine: 3 });
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "レポート" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "相対パスをコピー" }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith("out/report.html"));
+  });
+
+  it("デスクトップでは VS Code・Finder 表示・ダウンロードを境界解決済みパスで実行し、失敗を表示する", async () => {
+    const openFileWith = vi.fn(async () => undefined);
+    const revealInExplorer = vi.fn(async () => {
+      throw new Error("permission denied");
+    });
+    window.__NEXUM_DESKTOP_SHELL__ = {
+      platform: "macos",
+      openFileWith,
+      revealInExplorer,
+    } as unknown as NexumDesktopShellBridge;
+    const rpc = vi.fn(async () => ({ file_name: "app.ts", content: "x", truncated: false }));
+    Object.defineProperty(URL, "createObjectURL", { value: vi.fn(() => "blob:x"), configurable: true });
+    Object.defineProperty(URL, "revokeObjectURL", { value: vi.fn(), configurable: true });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    renderWithContext({ rpc: rpc as unknown as RpcCaller });
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "設定" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "VS Code で開く" }));
+    expect(openFileWith).toHaveBeenCalledWith({
+      workspaceId: "ws-1",
+      sessionId: "s-1",
+      path: "/repo/src/app.ts",
+      editor: "vscode",
+      line: 42,
+    });
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "設定" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "ダウンロード" }));
+    await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+    expect(rpc).toHaveBeenCalledWith("fs.read_file", expect.objectContaining({ workspace_id: "ws-1", session_id: "s-1", path: "/repo/src/app.ts" }));
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "設定" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Finder で表示" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("permission denied");
   });
 });
