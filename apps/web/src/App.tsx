@@ -14,14 +14,18 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { ViewBackgroundLayer } from "./appearance/ViewBackgroundLayer";
-import { activeBackgroundSlot, useAppearanceSettings, type BackgroundView } from "./appearance/appearanceStore";
+import {
+  activeBackgroundSlot,
+  applyCardOpacityVars,
+  useAppearanceSettings,
+  type BackgroundView,
+} from "./appearance/appearanceStore";
 import { setComposerInputMode, usePromptSettings } from "./composer/promptSettingsStore";
 import { Icon, type IconName } from "./components/icons";
 import { MobileNav } from "./components/MobileNav";
 import {
   CoreProvider,
   CoreStore,
-  latestContextUsage,
   selectActiveWorkflowRunCount,
   selectPendingAttentionCount,
   useCore,
@@ -546,11 +550,13 @@ function InspectorPane({ workspaceId, activeSessionId, onOpen, onNewSession }: I
     () => Object.values(sessionMap).filter((session) => session.workspace_id === workspaceId),
     [sessionMap, workspaceId],
   );
+  const activeWorkspace = workspaceId ? (workspaces[workspaceId] ?? null) : null;
+  const isScratchWorkspace = activeWorkspace?.is_scratch === true;
   useEffect(() => {
     if (!workspaceId) return;
-    void store.refreshWorktrees(workspaceId).catch(() => {});
+    if (!isScratchWorkspace) void store.refreshWorktrees(workspaceId).catch(() => {});
     void store.refreshWorkflowRuns(workspaceId).catch(() => {});
-  }, [store, workspaceId]);
+  }, [store, workspaceId, isScratchWorkspace]);
   const actions = useMemo<RightPaneActions>(
     () => ({
       openPanel: onOpen,
@@ -568,7 +574,7 @@ function InspectorPane({ workspaceId, activeSessionId, onOpen, onNewSession }: I
   return (
     <Suspense fallback={null}>
       <RightInspectorPane
-        workspace={workspaceId ? (workspaces[workspaceId] ?? null) : null}
+        workspace={activeWorkspace}
         activeSessionId={activeSessionId}
         worktrees={workspaceId ? (worktreesByWorkspace[workspaceId] ?? []) : []}
         terminals={terminals}
@@ -655,6 +661,7 @@ function Workbench({
   const openView = minimized || openViewSuppressed ? null : (views.find((view) => view.id === activeViewId) ?? null);
   const open = useCallback(
     (workspaceId: string, ref: DockPanelRef, mode?: DockOpenMode) => {
+      if (!store.getState().workspaces[workspaceId]) return;
       // 引継ぎで別ワークスペースのセッションを開く場合も、その Dock をマウントしてからタブを開く。
       if (store.getState().activeWorkspaceId !== workspaceId) store.setActiveWorkspace(workspaceId);
       store.setActiveView("dock");
@@ -679,7 +686,6 @@ function Workbench({
   }, [activeId]);
   const activeProjectId = activeSession?.project_id ?? null;
   const activeSessionKey = activeSession?.session_id ?? null;
-  const activeTimeline = useCoreState((s) => (activeSessionKey ? s.sessionTurns[activeSessionKey] : undefined));
   useEffect(() => {
     void glossary.setContext({ workspaceId: activeId, projectId: activeProjectId, sessionId: activeSessionKey });
   }, [glossary, activeId, activeProjectId, activeSessionKey]);
@@ -716,7 +722,7 @@ function Workbench({
     onInitialAttentionConsumed();
   }, [initialAttentionId, openInbox, onInitialAttentionConsumed]);
   useEffect(() => subscribeOpenAttention(openInbox), [openInbox]);
-  const requestNewSession = useCallback((workspaceId: string) => setNewSession({ workspaceId }), []);
+  const requestNewSession = useCallback((workspaceId: string | null) => setNewSession({ workspaceId }), []);
   const syncLayoutSessions = useCallback(({ activeSessionId: nextActive, openSessionIds: nextOpen }: DockLayoutSessions) => {
     setActiveSessionId(nextActive);
     setOpenSessionIds(nextOpen);
@@ -757,7 +763,8 @@ function Workbench({
     "pane.toggleRight": toggleRightPane,
     // 再接続後のハイドレーションは既存セッションの未送信ドラフトを保持する。
     "app.reload": () => connection.reconnect(),
-    ...(activeId ? { "session.new": () => requestNewSession(activeId) } : {}),
+    "session.new": () =>
+      requestNewSession(activeId && workspaces[activeId] && !workspaces[activeId].is_scratch ? activeId : null),
     "search.focusSidebar": () => {
       if (!sidebarOpen) onSidebarOpenChange(true);
       focusWhenReady(".sidebar .nx-sb-header input[type='search']");
@@ -814,10 +821,6 @@ function Workbench({
     [onModal, openSession],
   );
   const workspaceList = useMemo(() => workspaceOrder.map((id) => workspaces[id]).filter(Boolean), [workspaceOrder, workspaces]);
-  const workspaceSessions = useMemo(
-    () => Object.values(sessions).filter((session) => session.workspace_id === activeId),
-    [sessions, activeId],
-  );
 
   const settingsModal = modal?.kind === "settings" ? modal : null;
   const glossaryTab = useMemo<GlossaryModalRequest>(() => {
@@ -883,11 +886,8 @@ function Workbench({
           <UsageModal
             workspace={activeId ? (workspaces[activeId] ?? null) : null}
             activeSessionId={activeSessionKey}
-            sessions={workspaceSessions}
-            contextUsedTokens={activeTimeline ? (latestContextUsage(activeTimeline)?.usedTokens ?? null) : null}
             rpc={connection.callRpc}
             onClose={closeModal}
-            onOpenSession={(sessionId, workspaceId) => openSession(workspaceId, sessionId)}
           />
         );
       case "github":
@@ -933,6 +933,7 @@ function Workbench({
                 open(workspaceId, { kind: "session", sessionId }, direction === "right" ? "split-right" : "split-down")
               }
               onOpenRemoteTool={(tab) => onModal({ kind: "remoteTools", tab })}
+              onNewScratchSession={() => requestNewSession(null)}
               activeSessionId={activeSessionKey}
               openSessionIds={openSessionIds}
             />
@@ -965,10 +966,16 @@ function Workbench({
             <div className="panel-placeholder">
               <h2>{t("dock.noWorkspaceTitle")}</h2>
               <p className="muted">{t("dock.noWorkspaceBody")}</p>
-              <button type="button" className="button primary" onClick={() => onModal({ kind: "settings", tab: "import" })}>
-                <Icon name="import" />
-                {t("dock.importCta")}
-              </button>
+              <div className="panel-placeholder-actions" style={{ display: "flex", gap: "8px", flexWrap: "wrap", justifyContent: "center" }}>
+                <button type="button" className="button primary" onClick={() => requestNewSession(null)}>
+                  <Icon name="plus" />
+                  {t("sidebar.newScratchSession")}
+                </button>
+                <button type="button" className="button" onClick={() => onModal({ kind: "settings", tab: "import" })}>
+                  <Icon name="import" />
+                  {t("dock.importCta")}
+                </button>
+              </div>
             </div>
           )}
         </BackgroundViewLayer>
@@ -1077,6 +1084,18 @@ interface AppProps {
   /** 起動 URL の `#pair=<token>` から回収したペアリングトークン。 */
   pairingToken?: string | null;
   initialAttentionId?: string | null;
+}
+
+/**
+ * カード不透明度 CSS 変数の同期だけを購読する極小コンポーネント。
+ * 背景画像スライダー等の無関係な外観更新で `App` ツリー全体が再描画されないよう分離する。
+ */
+function CardOpacitySync() {
+  const appearance = useAppearanceSettings();
+  useEffect(() => {
+    applyCardOpacityVars(appearance);
+  }, [appearance]);
+  return null;
 }
 
 /**
@@ -1264,6 +1283,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
 
   return (
     <CoreProvider value={coreValue}>
+      <CardOpacitySync />
       <div className="shell" onContextMenu={onContextMenu}>
         <header className="topbar" data-titlebar={windowBridge?.platform} onMouseDown={onTitlebarMouseDown}>
           <div className="topbar-left">

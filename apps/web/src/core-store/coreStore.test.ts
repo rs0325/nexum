@@ -1368,4 +1368,246 @@ describe("CoreStore v1.5: プロジェクト・並べ替え・待機キュー・
     expect(store.getState().sessions.s2.project_id).toBeUndefined();
     expect(store.getState().sessions.s3.project_id).toBe("p2");
   });
+
+  it("createSession で未登録の Scratch ワークスペースが自動作成された場合、workspace.list を同期し権限モード更新と worktree 省略が機能する", async () => {
+    const scratchWorkspace: WorkspaceRecord = {
+      workspace_id: "ws_scratch",
+      name: "Scratch",
+      root_path: "/tmp/nexum-scratch",
+      is_git_repo: false,
+      is_scratch: true,
+      sort_order: 1,
+      is_collapsed: false,
+      created_at_ms: 10,
+      updated_at_ms: 10,
+    };
+    const scratchSession: SessionSummary = {
+      ...session,
+      session_id: "s_scratch",
+      workspace_id: "ws_scratch",
+      title: "Quick note",
+      permission_mode: "approval_required",
+    };
+    let workspaceListCalls = 0;
+    const { store, calls } = await liveStore(0, {
+      "workspace.list": () => {
+        workspaceListCalls++;
+        return { workspaces: workspaceListCalls === 1 ? [workspace] : [workspace, scratchWorkspace] };
+      },
+      "session.create": () => scratchSession,
+      "session.update": (params) => ({
+        ...scratchSession,
+        permission_mode: (params as { permission_mode?: SessionSummary["permission_mode"] }).permission_mode,
+      }),
+      "workflow.list": () => ({ runs: [] }),
+    });
+
+    const created = await store.createSession({ driver_id: "mock", title: "Quick note" });
+    expect(created.session_id).toBe("s_scratch");
+    expect(workspaceListCalls).toBe(2);
+    expect(store.getState().workspaces.ws_scratch).toEqual(scratchWorkspace);
+    expect(store.getState().workspaceOrder).toEqual(["w1", "ws_scratch"]);
+    expect(store.getState().sessions.s_scratch).toEqual(scratchSession);
+
+    const worktreeCallsBefore = calls.filter((c) => c.method === "worktree.list").length;
+    store.setActiveWorkspace("ws_scratch");
+    await flush();
+    expect(store.getState().activeWorkspaceId).toBe("ws_scratch");
+    expect(calls.filter((c) => c.method === "worktree.list").length).toBe(worktreeCallsBefore);
+
+    const updated = await store.updateSession({
+      session_id: "s_scratch",
+      update_project: false,
+      update_model: false,
+      update_reasoning_effort: false,
+      update_permission_mode: true,
+      permission_mode: "auto_edit",
+    });
+    expect(updated.permission_mode).toBe("auto_edit");
+    expect(store.getState().sessions.s_scratch.permission_mode).toBe("auto_edit");
+  });
+
+  it("createSession 後の workspace.list が一時失敗しても Scratch 暫定レコードを補い setActiveWorkspace と updateSession を維持する", async () => {
+    const scratchSession: SessionSummary = {
+      ...session,
+      session_id: "s_scratch_fallback",
+      workspace_id: "ws_scratch",
+      title: "Fallback note",
+    };
+    let workspaceListCalls = 0;
+    const { store } = await liveStore(0, {
+      "workspace.list": () => {
+        workspaceListCalls++;
+        if (workspaceListCalls > 1) throw new Error("temporary failure");
+        return { workspaces: [workspace] };
+      },
+      "session.create": () => scratchSession,
+      "session.update": (params) => ({
+        ...scratchSession,
+        permission_mode: (params as { permission_mode?: SessionSummary["permission_mode"] }).permission_mode,
+      }),
+      "workflow.list": () => ({ runs: [] }),
+    });
+
+    const created = await store.createSession({ driver_id: "mock", title: "Fallback note" });
+    expect(created).toEqual(scratchSession);
+    expect(store.getState().sessions.s_scratch_fallback).toEqual(scratchSession);
+    expect(store.getState().workspaces.ws_scratch?.is_scratch).toBe(true);
+
+    store.setActiveWorkspace("ws_scratch");
+    expect(store.getState().activeWorkspaceId).toBe("ws_scratch");
+
+    await store.updateSession({
+      session_id: "s_scratch_fallback",
+      update_project: false,
+      update_model: false,
+      update_reasoning_effort: false,
+      update_permission_mode: true,
+      permission_mode: "plan",
+    });
+    expect(store.getState().sessions.s_scratch_fallback.permission_mode).toBe("plan");
+  });
+
+  it("既登録ワークスペースへの createSession は追加の workspace.list を発行しない", async () => {
+    const nextSession: SessionSummary = { ...session, session_id: "s_existing_ws", title: "Existing WS" };
+    let workspaceListCalls = 0;
+    const { store } = await liveStore(0, {
+      "workspace.list": () => {
+        workspaceListCalls++;
+        return { workspaces: [workspace] };
+      },
+      "session.create": () => nextSession,
+    });
+
+    await store.createSession({ workspace_id: "w1", driver_id: "mock", title: "Existing WS" });
+    expect(workspaceListCalls).toBe(1);
+    expect(store.getState().sessions.s_existing_ws).toEqual(nextSession);
+  });
+
+  it("createSession の workspace.list 待機中に切断された場合は旧世代の孤立セッションをストアへ書き込まない", async () => {
+    const scratchSession: SessionSummary = {
+      ...session,
+      session_id: "s_stale_gen",
+      workspace_id: "ws_scratch",
+      title: "Stale generation",
+    };
+    let resolveList: ((value: { workspaces: WorkspaceRecord[] }) => void) | undefined;
+    let workspaceListCalls = 0;
+    const { store } = await liveStore(0, {
+      "workspace.list": () => {
+        workspaceListCalls++;
+        if (workspaceListCalls === 1) return { workspaces: [workspace] };
+        return new Promise<{ workspaces: WorkspaceRecord[] }>((resolve) => {
+          resolveList = resolve;
+        });
+      },
+      "session.create": () => scratchSession,
+    });
+
+    const pending = store.createSession({ driver_id: "mock", title: "Stale generation" });
+    await flush();
+    store.onDisconnected();
+    resolveList?.({
+      workspaces: [
+        workspace,
+        {
+          workspace_id: "ws_scratch",
+          name: "Scratch",
+          root_path: "/tmp/nexum-scratch",
+          is_git_repo: false,
+          is_scratch: true,
+          sort_order: 1,
+          is_collapsed: false,
+          created_at_ms: 10,
+          updated_at_ms: 10,
+        },
+      ],
+    });
+    const returned = await pending;
+    expect(returned.session_id).toBe("s_stale_gen");
+    expect(store.getState().sessions.s_stale_gen).toBeUndefined();
+    expect(store.getState().workspaces.ws_scratch).toBeUndefined();
+  });
+
+  it("createSession の workspace.list 同期は新規ワークスペースのみ upsert し既存ワークスペースの削除・レイアウト更新を巻き戻さない", async () => {
+    const deletedWorkspace: WorkspaceRecord = {
+      ...workspace,
+      workspace_id: "w_deleted",
+      name: "Deleted",
+      root_path: "/work/deleted",
+      sort_order: 1,
+    };
+    const scratchWorkspace: WorkspaceRecord = {
+      workspace_id: "ws_scratch",
+      name: "Scratch",
+      root_path: "/tmp/nexum-scratch",
+      is_git_repo: false,
+      is_scratch: true,
+      sort_order: 2,
+      is_collapsed: false,
+      created_at_ms: 10,
+      updated_at_ms: 10,
+    };
+    const scratchSession: SessionSummary = {
+      ...session,
+      session_id: "s_scratch_safe",
+      workspace_id: "ws_scratch",
+      title: "Safe upsert",
+    };
+    let resolveList: ((value: { workspaces: WorkspaceRecord[] }) => void) | undefined;
+    let workspaceListCalls = 0;
+    const { store } = await liveStore(0, {
+      "workspace.list": () => {
+        workspaceListCalls++;
+        if (workspaceListCalls === 1) return { workspaces: [workspace, deletedWorkspace] };
+        return new Promise<{ workspaces: WorkspaceRecord[] }>((resolve) => {
+          resolveList = resolve;
+        });
+      },
+      "workspace.update_layout": () => ({ updated: true }),
+      "session.create": () => scratchSession,
+    });
+
+    const pending = store.createSession({ driver_id: "mock", title: "Safe upsert" });
+    await flush();
+    // 待機中に別ワークスペース削除と楽観的レイアウト更新が起きた状況を再現する。
+    store.onEnvelope({ seq_id: 1, timestamp_ms: 20, event: { type: "workspace_deleted", workspace_id: "w_deleted" } });
+    await store.saveLayout("w1", '{"optimistic":true}');
+    resolveList?.({
+      workspaces: [{ ...workspace, dock_layout_json: '{"stale":true}' }, deletedWorkspace, scratchWorkspace],
+    });
+    await pending;
+
+    expect(store.getState().workspaces.w_deleted).toBeUndefined();
+    expect(store.getState().workspaces.w1.dock_layout_json).toBe('{"optimistic":true}');
+    expect(store.getState().workspaces.ws_scratch).toEqual(scratchWorkspace);
+    expect(store.getState().workspaceOrder).toEqual(["w1", "ws_scratch"]);
+  });
+
+  it("createPty は session_id を含めて RPC へ渡し state.ptys へ保持する", async () => {
+    const { store, calls } = await liveStore(0, {
+      "pty.create": (params) => {
+        const p = params as { workspace_id: string; session_id?: string; working_dir?: string };
+        return {
+          pty_id: "pty_s1",
+          workspace_id: p.workspace_id,
+          session_id: p.session_id,
+          working_dir: p.working_dir ?? "/work/repo",
+          shell: "sh",
+          cols: 80,
+          rows: 24,
+          alive: true,
+          created_at_ms: 100,
+        };
+      },
+    });
+
+    const created = await store.createPty({ workspace_id: "w1", session_id: "s1", cols: 80, rows: 24 });
+    expect(created.session_id).toBe("s1");
+    expect(calls.find((c) => c.method === "pty.create")?.params).toMatchObject({
+      workspace_id: "w1",
+      session_id: "s1",
+    });
+    expect(store.getState().ptys.pty_s1.info.session_id).toBe("s1");
+  });
 });

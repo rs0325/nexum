@@ -16,9 +16,9 @@ export interface RightPaneTerminal {
   exited: boolean;
 }
 
-/** 右ペインから新規セッション作成 UI を開く要求。`worktreePath` と `title` は作成フォームの初期値。 */
+/** 右ペイン等から新規セッション作成 UI を開く要求。`workspaceId` の `null` は「ワークスペースなし（Scratch）」を表す。`worktreePath` と `title` は作成フォームの初期値。 */
 export interface NewSessionRequest {
-  workspaceId: string;
+  workspaceId: string | null;
   worktreePath?: string;
   title?: string;
 }

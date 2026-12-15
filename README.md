@@ -43,7 +43,7 @@ flowchart LR
 | :--- | :--- |
 | `crates/nexum-contracts` | 共有 RPC / イベント / Lease / Harness / PWA 契約型（TS 型自動生成の単一正本） |
 | `crates/nexum-core` | セッション管理、Attention Inbox、設定・ブランドローダ、`AgentDriver` / `SessionImporter` トレイト |
-| `crates/nexum-storage` | `sqlx` 永続化層（SQLite WAL + FTS5 既定 / PostgreSQL 共有台帳モード）、マイグレーション `0001`〜`0009`・PG `0001` |
+| `crates/nexum-storage` | `sqlx` 永続化層（SQLite WAL + FTS5 既定 / PostgreSQL 共有台帳モード）、マイグレーション `0001`〜`0010`・PG `0001` |
 | `crates/nexum-drivers` | 外部エージェント接続（ACP 4 種 + Claude Code CLI + Mock）、`portable-pty` 端末管理、Git worktree 管理 |
 | `crates/nexum-harness` | 7 軸カスタマイズ対応の内蔵ハーネス（`genai` SSE、`rmcp` MCP、6 フック、ステージ DAG 実行） |
 | `crates/nexum-lease` | `host + os_user + scope` 排他 Lease エンジン、`lease_epoch` フェンシング、待機キュー、秘密マスク監査ログ |
@@ -62,7 +62,8 @@ flowchart LR
 
 1. **外部エージェント統合 & PTY / Worktree 管理**
    - 統一 `AgentDriver` 契約で外部エージェント（`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`）を接続（[presets/drivers/external-agents.toml](presets/drivers/external-agents.toml)）。
-   - `portable-pty` + `@xterm/xterm` によるローカル端末、および Git worktree による並列作業ブランチ分離に対応。
+   - 5 種類の標準セッション権限モード（`approval_required` / `auto_edit` / `auto` / `full_access` / `plan`）を UI・RPC・Claude CLI・ACP ドライバー・内蔵ハーネスで一貫制御。
+   - `portable-pty` + `@xterm/xterm` によるセッション紐付けローカル端末、Git worktree による並列作業ブランチ分離、および高コントラスト `+/-` マーカー・アクセントバー・変更バッジを備えた Diff ビューアに対応。
 2. **7 軸カスタマイズ内蔵ハーネス（`nexum-harness`）**
    - Rust プロセス内完結の内蔵ハーネス（`genai` SSE + `rmcp` MCP クライアント）。
    - 7 軸: `[prompt]` プロンプト合成 & Prompt Inspector / `[context]` 圧縮 & 退避 / `[tools]` ネイティブツール & MCP 選択 / `[policy]` 承認ルール & 予算サーキットブレーカー / `[hooks]` 6 箇所の `stdio JSON` フック / `[models]` 役割別ルーティング / `[workflow]` ステージ DAG 実行。
@@ -74,7 +75,7 @@ flowchart LR
    - `sqlparser` による Fail-Closed 静的分類で更新・DDL・複文クエリを検出し、SHA-256 承認ゲート経由で Attention Inbox へ起票。
 5. **Attention Inbox & 3 ビュー即時切替**
    - 承認要求・質問・リース競合・秘密情報入力・ステージ/予算ゲートを **Attention Inbox** で一元管理し、後続ブロック数と経過時間で優先度ソート。
-   - **Workspace Dock**（上部タブレス・最大 4 ペインのフラット座標投影型リサイズ分割、分割/閉鎖時アンマウントゼロ）、**Workflow Canvas**（`@xyflow/react` 4 スコープ表示・ノード「開く」・モデル/稼働時間・リース状態可視化）、**Triage Inbox**（ワンキー回答）を単一正規化ストアから即時切替。
+   - **Workspace Dock**（上部タブレス・最大 4 ペインのフラット座標投影型リサイズ分割、分割/閉鎖時アンマウントゼロ）、**Workflow Canvas**（`@xyflow/react` 4 スコープ表示・ノード「開く」・連結コンポーネント一括ドラッグ `Ctrl`+ドラッグ・モデル/稼働時間・リース状態可視化）、**Triage Inbox**（折り畳み可能な一覧ペイン＋未処理件数復帰ボタン・ワンキー回答）を単一正規化ストアから即時切替。
 6. **スマホ遠隔 PWA & 自己完結 Web Push**
    - **Tailscale HTTPS（`tailscale serve`）推奨**のレスポンシブ PWA（`/manifest.webmanifest`, `/sw.js`）。
    - 60 秒単回 QR ペアリング、純 Rust WebAuthn Passkey、`__Host-` HttpOnly Cookie セッション、端末即時失効（WS `4401` 切断）。
@@ -96,14 +97,15 @@ flowchart LR
 11. **略語・専門用語アシスト（700 語内蔵辞書・4 スコープ階層・0 トークン解決）**
     - エージェント出力中の略語を 700 語の内蔵辞書（日英）・4 スコープ（`global` / `project` / `workspace` / `session`）のカスタム辞書・会話内の定義表現から 0 トークンで解決し、画面端でも見切れない自動配置ポップオーバーで解説を表示（ドラッグ選択範囲からの辞書登録・スコープ間インポート対応）。
     - 辞書に無い意味は明示クリック時だけ専用エージェントへ最小抜粋を送って調査し、結果をキャッシュ（選択した認証層のみを使用し、従量課金 API への自動フォールバックなし）。
-12. **T3 風左サイドバー・論理プロジェクト・右インスペクタ & インアプリファイルビューア / 統合ブラウザー**
-    - 40px 単一行カスタム統合タイトルバー、最上部セッション検索・ワークスペース横断の論理プロジェクト管理・アクティブ / 完了タブを備えた左サイドバー、Worktree / Terminal・サブエージェント / タスク・GitHub サマリー・トークン使用量を集約した右インスペクタペインを搭載。
+12. **T3 風左サイドバー・論理プロジェクト・Scratch セッション・右インスペクタ & インアプリファイルビューア / 統合ブラウザー**
+    - 40px 単一行カスタム統合タイトルバー、最上部セッション検索・ワークスペース横断の論理プロジェクト管理・隔離されたスクラッチワークスペースへ保存する「ワークスペースなし」セッション作成・アクティブ / 完了タブを備えた左サイドバーを搭載。
+    - 右インスペクタペインを「共通（開いているビュー）」と「このセッション（Worktree・セッション単位のターミナル・サブエージェント / タスク）」へ明確に分離し、サイドバー・右ペイン・チャットカード・Inbox 一覧に滑らかな開閉アニメーションを適用。
     - インアプリファイルビューア（パンくず・外部エディタ分割ドロップダウン `Ctrl+O`・行番号 / プレビュー・Prism 遅延シンタックスハイライト・右ファイルツリー）、統合ブラウザー（デスクトップ版はネイティブ子 WebView で表示）、URL / ファイル右クリックメニュー、およびデスクトップネイティブ `DragDrop` 添付連携に対応。
     - ファイルビューアと統合ブラウザーは「開いているビュー」として複数保持でき、最小化・右ペインからの 1 クリック復帰・ビュー内左サイドバーでの横断切替に対応。左サイドバーの選択中 / 分割表示中セッションは Dock のペイン配置と同期。
 13. **GitHub 風リッチプレビュー・プロンプト入力刷新 & 統合設定モーダル**
     - 画面上のエラーは共通サニタイザで翻訳済み文言のみに統一し、内部コード・パス・診断文言を表示しない。
     - GFM Markdown / 遅延ロード Mermaid 図 / CSV テーブル / サンドボックス化 HTML+CSS プレビューに加え、作業経過の既定折りたたみ表示・コンテキスト使用率 `%`＋SVG ミニゲージ・全 5 箇所のモデル＋推論レベル表示を搭載。
-    - プロンプト Markdown ライブ自動整形 ⇔ Raw 切替入力・添付ステージング・`@` ファイル検索・`$` スキル補完・`/` コマンド補完に加え、独立モーダル群（SVG グラフ版「使用量・上限」、GitHub、「ハーネス設定」、縦タブ「リモートツール」）と左縦タブ 10 カテゴリ統合設定モーダル（送信キー `composer.submit` を含む全 23 操作キーボード録音キーバインド・背景画像 / Canvas ドット・Web Audio 通知音・終了選択・アプリ情報等）を提供。
+    - プロンプト Markdown ライブ自動整形 ⇔ Raw 切替入力・添付ステージング・`@` ファイル検索・`$` スキル補完・`/` コマンド補完に加え、独立モーダル群（消費率 `%` ドーナツゲージで公式 CLI ローカルテレメトリ優先＋編集可能 5 時間 / 週間参考上限フォールバックを備えた「使用量・上限」、GitHub、グループ見出しと選択中タブを整理した縦ナビ「ハーネス設定」、縦タブ「リモートツール」）と左縦タブ 10 カテゴリ統合設定モーダル（送信キー `composer.submit` や Canvas 連結ドラッグ `canvas.dragConnected` を含む全 24 操作キーボード録音キーバインド・背景画像 / Canvas ドット / プロンプト＆出力カード不透明度 `0%`〜`100%`・Web Audio 通知音・終了選択・アプリ情報等）を提供。
 
 ## 認証の二層分離ポリシー
 
