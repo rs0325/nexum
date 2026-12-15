@@ -517,7 +517,7 @@
 }
 
 .nx-usage-donut-track {
-  stroke: var(--nx-surface-elevated);
+  stroke: var(--nx-border);
 }
 
 .nx-usage-donut-value {
@@ -525,11 +525,11 @@
   stroke-linecap: round;
 }
 
-.nx-usage-donut[data-level="low"] .nx-usage-donut-value {
+.nx-usage-donut[data-level="warn"] .nx-usage-donut-value {
   stroke: var(--nx-status-attention);
 }
 
-.nx-usage-donut[data-level="critical"] .nx-usage-donut-value {
+.nx-usage-donut[data-level="danger"] .nx-usage-donut-value {
   stroke: var(--nx-status-error);
 }
 
@@ -566,4 +566,58 @@
     display: block;
     overflow-x: auto;
   }
+}
+
+/* 上限: 目安上限の編集 */
+
+.nx-usage-limits-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.nx-usage-limits-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-3);
+  padding: var(--nx-space-3);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-surface);
+}
+
+.nx-usage-limits-form fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  align-items: end;
+  gap: var(--nx-space-2) var(--nx-space-3);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.nx-usage-limits-form legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: var(--nx-space-2);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.nx-usage-limits-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--nx-text-muted);
+  font-size: 12px;
+}
+
+.nx-usage-limits-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--nx-space-2);
+}
+
+.nx-usage-limit-note {
+  font-size: 11px;
 }

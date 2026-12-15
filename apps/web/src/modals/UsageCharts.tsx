@@ -16,7 +16,7 @@ export interface TypeSegment {
   value: number;
 }
 
-export type RemainingLevel = "ok" | "low" | "critical";
+export type UsageLevel = "ok" | "warn" | "danger";
 
 const CHART_WIDTH = 560;
 const CHART_HEIGHT = 220;
@@ -48,9 +48,9 @@ export function niceTicks(max: number, count = 4): number[] {
   return ticks.length > 0 ? ticks : [0, max];
 }
 
-/** 上限枠の残り % の段階。15% 未満で `low`（琥珀）、5% 未満で `critical`（赤）。 */
-export function remainingLevel(percent: number): RemainingLevel {
-  return percent < 5 ? "critical" : percent < 15 ? "low" : "ok";
+/** 上限枠の使用率 % の段階。75% 以上で `warn`（琥珀）、90% 以上で `danger`（赤）。 */
+export function usageLevel(usedPercent: number): UsageLevel {
+  return usedPercent >= 90 ? "danger" : usedPercent >= 75 ? "warn" : "ok";
 }
 
 /** プロバイダー・モデルの系列色を決めるブランド識別子（CSS の `data-brand`）。 */
@@ -213,8 +213,8 @@ export function TypeStackBar({
 }
 
 /**
- * 上限枠の純 SVG ドーナツ円グラフ。`ratio`（0..1、残り割合）を渡すと残り分の円弧を描き、
- * `null` なら残枠非公開の枠としてニュートラルな全周リングだけを描く。
+ * 上限枠の純 SVG ドーナツ円グラフ。`ratio`（0..1、使用割合）を渡すと使用分の円弧を描き、
+ * `null` なら使用率を算出できない枠としてニュートラルな全周リングだけを描く。
  */
 export function QuotaDonut({
   label,
@@ -225,7 +225,7 @@ export function QuotaDonut({
 }: {
   label: string;
   ratio: number | null;
-  level?: RemainingLevel;
+  level?: UsageLevel;
   center: string;
   sub: string;
 }) {

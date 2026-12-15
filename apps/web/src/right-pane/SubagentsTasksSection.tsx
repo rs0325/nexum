@@ -75,17 +75,21 @@ function sessionRow(session: SessionSummary): AgentRow {
   };
 }
 
-function splitRows(sessions: SessionSummary[], workflowRuns: WorkflowRunDetail[]) {
+function splitRows(
+  childSessions: SessionSummary[],
+  workflowRuns: WorkflowRunDetail[],
+  allSessions: SessionSummary[] = childSessions,
+) {
   const active: AgentRow[] = [];
   const past: AgentRow[] = [];
-  for (const session of sessions) {
+  for (const session of childSessions) {
     if (!session.parent_session_id) continue;
     (session.status === "running" ? active : past).push(sessionRow(session));
   }
   const runningChildIds = new Set(
-    sessions.filter((s) => s.parent_session_id && s.status === "running").map((s) => s.session_id),
+    childSessions.filter((s) => s.parent_session_id && s.status === "running").map((s) => s.session_id),
   );
-  const sessionsById = new Map(sessions.map((s) => [s.session_id, s]));
+  const sessionsById = new Map(allSessions.map((s) => [s.session_id, s]));
   for (const run of workflowRuns) {
     const runActive = run.status === "running" || run.status === "waiting_gate";
     if (!runActive) {
@@ -121,14 +125,44 @@ function splitRows(sessions: SessionSummary[], workflowRuns: WorkflowRunDetail[]
   return { active, past };
 }
 
-/** 稼働中の子セッション・ワークフローステージと、直下に折りたたみの「以前のエージェント / 完了タスク」一覧。 */
+/** `rootId` 自身と、`parent_session_id` をたどってその子孫になるセッション ID の集合。親子の循環があっても停止する。 */
+export function sessionFamilyIds(sessions: SessionSummary[], rootId: string): Set<string> {
+  const children = new Map<string, string[]>();
+  for (const session of sessions) {
+    const parentId = session.parent_session_id;
+    if (!parentId) continue;
+    let list = children.get(parentId);
+    if (!list) {
+      list = [];
+      children.set(parentId, list);
+    }
+    list.push(session.session_id);
+  }
+  const family = new Set([rootId]);
+  const queue = [rootId];
+  for (let i = 0; i < queue.length; i++) {
+    for (const child of children.get(queue[i]) ?? []) {
+      if (family.has(child)) continue;
+      family.add(child);
+      queue.push(child);
+    }
+  }
+  return family;
+}
+
+/**
+ * アクティブセッション配下の稼働中の子孫セッション・ワークフローステージと、直下に折りたたみの「以前のエージェント / 完了タスク」一覧。
+ * ワークフローは、ステージがこのセッションまたは子孫に紐づくランと、このセッション自身が属するランだけを表示する。
+ */
 export function SubagentsTasksSection({
   workspaceId,
+  activeSessionId,
   sessions,
   workflowRuns,
   actions,
 }: {
   workspaceId: string;
+  activeSessionId: string;
   sessions: SessionSummary[];
   workflowRuns: WorkflowRunDetail[];
   actions: RightPaneActions;
@@ -136,7 +170,17 @@ export function SubagentsTasksSection({
   const { t } = useTranslation();
   const action = useAction();
   const menu = useRowMenu();
-  const { active, past } = splitRows(sessions, workflowRuns);
+  const familyIds = sessionFamilyIds(sessions, activeSessionId);
+  const runId = sessions.find((session) => session.session_id === activeSessionId)?.workflow_run_id;
+  const { active, past } = splitRows(
+    sessions.filter((session) => session.session_id !== activeSessionId && familyIds.has(session.session_id)),
+    workflowRuns.filter(
+      (run) =>
+        run.workflow_run_id === runId ||
+        run.stages.some((stage) => stage.session_id !== undefined && familyIds.has(stage.session_id)),
+    ),
+    sessions,
+  );
   const collapsed = isSectionCollapsed(useRightPanePrefs(), "subagents");
   const now = useNow(active.length > 0 && !collapsed);
 

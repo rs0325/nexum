@@ -5,8 +5,9 @@ import { DaemonRpcError } from "../daemon-client/http";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
 import "../i18n";
 import { cacheHitRate, safeRatio, totalTokens } from "../right-pane/UsageQuotaTab";
-import { niceTicks, remainingLevel } from "./UsageCharts";
-import UsageModalDefault, { formatCompact, formatMicroUsd, formatRemaining, UsageModal, type UsageModalProps } from "./UsageModal";
+import { niceTicks, usageLevel } from "./UsageCharts";
+import UsageModalDefault, { formatCompact, formatMicroUsd, formatRemaining, quotaUsedPercent, UsageModal, type UsageModalProps } from "./UsageModal";
+import { getLimitTokens, resetUsageLimitsForTests, setLimitTokens, USAGE_LIMITS_KEY } from "./usageLimitsStore";
 
 const NOW = 1_800_000_000_000;
 
@@ -167,6 +168,8 @@ function dashboard(): UsageSummaryResult {
         window_label: "Session",
         measure_kind: "exact_limit",
         remaining_percent: 94,
+        used_percent: 6,
+        source_kind: "official_telemetry",
         used_value: 6,
         limit_value: 100,
         value_unit: "percent",
@@ -178,8 +181,8 @@ function dashboard(): UsageSummaryResult {
         window_id: "weekly",
         window_label: "Weekly",
         measure_kind: "exact_limit",
-        remaining_percent: 12,
-        used_value: 88,
+        remaining_percent: 64,
+        used_value: 30,
         limit_value: 100,
         value_unit: "percent",
       },
@@ -189,9 +192,20 @@ function dashboard(): UsageSummaryResult {
         window_id: "5h",
         window_label: "Session (5h)",
         measure_kind: "observed_window_only",
-        used_value: 150_000,
+        used_value: 2_500_000,
         value_unit: "tokens",
         resets_at_ms: NOW + (3 * 24 + 21) * 3_600_000,
+      },
+      {
+        provider_id: "claude",
+        provider_display_name: "Claude",
+        window_id: "context_window",
+        window_label: "Context",
+        measure_kind: "exact_limit",
+        remaining_percent: 40,
+        used_value: 120_000,
+        limit_value: 200_000,
+        value_unit: "tokens",
       },
       {
         provider_id: "nexum-harness",
@@ -255,6 +269,8 @@ const pressed = (name: string) => screen.getByRole("button", { name }).getAttrib
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  localStorage.clear();
+  resetUsageLimitsForTests();
 });
 
 describe("UsageModal", () => {
@@ -400,7 +416,7 @@ describe("UsageModal", () => {
     expect(cellTexts(rows[0])).toEqual(["1", "codex-auto-review", "価格不明", "60.0%", "13.3B"]);
   });
 
-  it("上限モード: プロバイダー別にドーナツ円グラフで残り % とリセット残時間を示し、定額 CLI 枠は % を捏造しない", async () => {
+  it("上限モード: すべての枠を使用率 % のドーナツ円グラフで示し、データ源をキャプションで明示する", async () => {
     renderModal();
     await screen.findByText("$2,608.34");
     fireEvent.click(screen.getByRole("button", { name: "上限" }));
@@ -412,41 +428,140 @@ describe("UsageModal", () => {
     ]);
 
     const session = screen.getByRole("meter", { name: "Session" });
-    expect(session.getAttribute("aria-valuenow")).toBe("94");
+    expect(session.getAttribute("aria-valuenow")).toBe("6");
     expect(session.getAttribute("data-level")).toBe("ok");
-    expect(within(session).getByText("94%")).toBeTruthy();
-    expect(within(session).getByText("残り")).toBeTruthy();
+    expect(within(session).getByText("6%")).toBeTruthy();
+    expect(within(session).getByText("使用")).toBeTruthy();
     const sessionCard = root().querySelector('[data-usage-window="session"]') as HTMLElement;
+    expect(within(sessionCard).getByText("公式 CLI テレメトリより取得")).toBeTruthy();
     expect(within(sessionCard).getByText("↻ リセットまで 1時間11分")).toBeTruthy();
-    expect(screen.getByRole("meter", { name: "Weekly" }).getAttribute("data-level")).toBe("low");
+
+    const weekly = screen.getByRole("meter", { name: "Weekly" });
+    expect(within(weekly).getByText("36%")).toBeTruthy();
+    expect(weekly.getAttribute("data-level")).toBe("ok");
 
     const harness = screen.getByRole("meter", { name: "Harness Budget" });
-    expect(harness.getAttribute("data-level")).toBe("critical");
-    expect(within(harness).getByText("3%")).toBeTruthy();
+    expect(harness.getAttribute("data-level")).toBe("danger");
+    expect(within(harness).getByText("97%")).toBeTruthy();
     expect(within(root().querySelector('[data-usage-window="harness_cost"]') as HTMLElement).getByText("$0.97 / $1.00")).toBeTruthy();
 
     const observedCard = root().querySelector('[data-usage-window="5h"]') as HTMLElement;
-    const observed = within(observedCard).getByRole("img", { name: "Session (5h)" });
-    expect(observed.getAttribute("data-level")).toBe("observed");
-    expect(observed.hasAttribute("aria-valuenow")).toBe(false);
-    expect(observed.querySelector(".nx-usage-donut-value")).toBeNull();
-    expect(within(observed).getByText("150K")).toBeTruthy();
-    expect(observedCard.textContent).not.toContain("%");
-    expect(within(observedCard).getByText("CLI 定額枠（残枠非公開）· 実測集計")).toBeTruthy();
+    expect(observedCard.getAttribute("data-estimated")).toBe("true");
+    const observed = within(observedCard).getByRole("meter", { name: "Session (5h)" });
+    expect(observed.getAttribute("aria-valuenow")).toBe("25");
+    expect(within(observed).getByText("25%")).toBeTruthy();
+    expect(within(observedCard).getByText("2.5M / 10M")).toBeTruthy();
+    expect(within(observedCard).getByText("設定された上限値に基づく推定")).toBeTruthy();
     expect(within(observedCard).getByText("↻ リセットまで 3日21時間")).toBeTruthy();
+
+    expect(root().querySelectorAll(".nx-usage-donut[data-level='observed']")).toHaveLength(0);
   });
 
-  it("daemon が context_window 枠を返さないとき、アクティブセッションのコンテキスト占有量から枠を補う", async () => {
-    const first = renderModal({ contextUsedTokens: 84_200 }, usage());
+  it("上限モード: context_window 枠は daemon が返しても一切描画しない", async () => {
+    renderModal({ contextUsedTokens: 84_200 });
+    await screen.findByText("$2,608.34");
     fireEvent.click(screen.getByRole("button", { name: "上限" }));
-    const gauge = await screen.findByRole("meter", { name: "コンテキスト使用率" });
-    expect(within(gauge).getByText("58%")).toBeTruthy();
-    expect(screen.getByText("84.2K / 200K")).toBeTruthy();
-    first.unmount();
+    expect(root().querySelector('[data-usage-window="context_window"]')).toBeNull();
+    expect(screen.queryByRole("meter", { name: "Context" })).toBeNull();
+    expect(screen.queryByText("コンテキスト使用率")).toBeNull();
+    expect(screen.queryByText("120K / 200K")).toBeNull();
+  });
 
-    renderModal({}, usage());
+  it("上限モード: 枠が無いとき（コンテキスト枠を補わない）は空の案内を表示する", async () => {
+    renderModal({ contextUsedTokens: 84_200 }, usage());
     fireEvent.click(screen.getByRole("button", { name: "上限" }));
     expect(await screen.findByText("表示できる上限枠データはまだありません。")).toBeTruthy();
+    expect(screen.queryByRole("meter")).toBeNull();
+  });
+
+  it("目安上限を編集・保存すると即座に使用率 % を再計算し、既定に戻せる", async () => {
+    renderModal();
+    await screen.findByText("$2,608.34");
+    fireEvent.click(screen.getByRole("button", { name: "上限" }));
+    const toggle = screen.getByRole("button", { name: "上限を編集" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    const editor = screen.getByRole("region", { name: "利用枠の上限設定" });
+    const form = editor.querySelector('[data-usage-limits-provider="claude"]') as HTMLElement;
+    expect(editor.querySelector('[data-usage-limits-provider="codex"]')).toBeNull();
+    const fiveHour = within(form).getByLabelText("5 時間枠の上限トークン数") as HTMLInputElement;
+    expect(fiveHour.value).toBe("10000000");
+    expect((within(form).getByLabelText("週間枠の上限トークン数") as HTMLInputElement).value).toBe("100000000");
+
+    fireEvent.change(fiveHour, { target: { value: "5000000" } });
+    fireEvent.click(within(form).getByRole("button", { name: "上限を保存" }));
+    const observed = screen.getByRole("meter", { name: "Session (5h)" });
+    expect(within(observed).getByText("50%")).toBeTruthy();
+    expect(screen.getByText("2.5M / 5M")).toBeTruthy();
+    expect(JSON.parse(localStorage.getItem(USAGE_LIMITS_KEY) ?? "null")).toEqual({ claude: { "5h": 5_000_000, weekly: 100_000_000 } });
+
+    fireEvent.click(within(form).getByRole("button", { name: "既定に戻す" }));
+    expect(within(screen.getByRole("meter", { name: "Session (5h)" })).getByText("25%")).toBeTruthy();
+    expect(fiveHour.value).toBe("10000000");
+    expect(localStorage.getItem(USAGE_LIMITS_KEY)).toBeNull();
+  });
+
+  it("使用率の算出は used_percent → remaining_percent → used/limit → 目安上限の順に優先し、0..100 に収める", () => {
+    const base = { provider_id: "p", provider_display_name: "P", window_label: "W", used_value: 50, value_unit: "tokens" } as const;
+    expect(quotaUsedPercent({ ...base, window_id: "x", measure_kind: "exact_limit", used_percent: 6, remaining_percent: 10, limit_value: 100 }, {})).toBe(6);
+    expect(quotaUsedPercent({ ...base, window_id: "x", measure_kind: "exact_limit", used_percent: 140 }, {})).toBe(100);
+    expect(quotaUsedPercent({ ...base, window_id: "x", measure_kind: "exact_limit", remaining_percent: 64, limit_value: 100 }, {})).toBe(36);
+    expect(quotaUsedPercent({ ...base, window_id: "x", measure_kind: "exact_limit", limit_value: 200 }, {})).toBe(25);
+    expect(quotaUsedPercent({ ...base, window_id: "x", measure_kind: "exact_limit" }, {})).toBeNull();
+    expect(quotaUsedPercent({ ...base, window_id: "weekly", measure_kind: "observed_window_only", used_value: 25_000_000 }, {})).toBe(25);
+    expect(quotaUsedPercent({ ...base, window_id: "5h", measure_kind: "observed_window_only" }, { p: { "5h": 200 } })).toBe(25);
+    expect(quotaUsedPercent({ ...base, window_id: "other", measure_kind: "observed_window_only" }, {})).toBeNull();
+  });
+
+  it("目安上限ストアは不正値を無視し、破損した保存値から既定値へ戻る", () => {
+    setLimitTokens("p", "5h", Number.NaN);
+    setLimitTokens("p", "5h", -1);
+    setLimitTokens("p", "5h", 0.4);
+    setLimitTokens("__proto__", "5h", 999);
+    setLimitTokens("constructor", "5h", 999);
+    expect(getLimitTokens("p", "5h")).toBe(10_000_000);
+    expect(getLimitTokens("constructor", "5h")).toBe(10_000_000);
+    setLimitTokens("p", "weekly", 1234.4);
+    expect(getLimitTokens("p", "weekly")).toBe(1234);
+    localStorage.setItem(USAGE_LIMITS_KEY, '{"__proto__":{"5h":999},"p":{"5h":0.4,"weekly":5000}}');
+    resetUsageLimitsForTests();
+    expect(getLimitTokens("p", "5h")).toBe(10_000_000);
+    expect(getLimitTokens("p", "weekly")).toBe(5000);
+    localStorage.setItem(USAGE_LIMITS_KEY, "{broken");
+    resetUsageLimitsForTests();
+    expect(getLimitTokens("p", "weekly")).toBe(100_000_000);
+    expect(
+      quotaUsedPercent(
+        {
+          provider_id: "codex",
+          provider_display_name: "Codex",
+          window_id: "5h",
+          window_label: "5h",
+          measure_kind: "observed_window_only",
+          used_percent: Number.NaN,
+          used_value: 2_500_000,
+          value_unit: "tokens",
+        },
+        {},
+      ),
+    ).toBeCloseTo(25, 5);
+    expect(
+      quotaUsedPercent(
+        {
+          provider_id: "codex",
+          provider_display_name: "Codex",
+          window_id: "h",
+          window_label: "H",
+          measure_kind: "exact_limit",
+          used_value: 50,
+          limit_value: Number.POSITIVE_INFINITY,
+          value_unit: "tokens",
+        },
+        {},
+      ),
+    ).toBeNull();
   });
 
   it("データが 0・空配列でもクラッシュや NaN を出さず、空の内訳案内を表示する", async () => {
@@ -481,7 +596,7 @@ describe("UsageModal", () => {
     expect(niceTicks(Number.NaN)).toEqual([0]);
     expect(niceTicks(1.6e308).every(Number.isFinite)).toBe(true);
     expect(niceTicks(1e-323).every(Number.isFinite)).toBe(true);
-    expect([4.9, 5, 14.9, 15].map(remainingLevel)).toEqual(["critical", "low", "low", "ok"]);
+    expect([0, 74.9, 75, 89.9, 90, 100].map(usageLevel)).toEqual(["ok", "ok", "warn", "warn", "danger", "danger"]);
     expect([0, 0.5, 999, 4_500, 251_000_000, 1_980_000_000, 89_200_000_000, 999_600].map(formatCompact)).toEqual([
       "0",
       "1",

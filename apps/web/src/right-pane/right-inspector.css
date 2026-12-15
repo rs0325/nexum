@@ -40,6 +40,54 @@
   gap: var(--nx-space-2);
 }
 
+.nx-ri-scope-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+}
+
+.nx-ri-scope-label {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0 2px;
+  color: var(--nx-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.nx-ri-scope-title {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.nx-ri-scope-name {
+  overflow: hidden;
+  color: var(--nx-text);
+  font-weight: 500;
+  letter-spacing: normal;
+  text-overflow: ellipsis;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+.nx-ri-scope-divider {
+  flex-shrink: 0;
+  width: 100%;
+  margin: var(--nx-space-1) 0;
+  border: 0;
+  border-top: 1px solid var(--nx-border);
+}
+
+.nx-ri-row[data-session-worktree="true"] {
+  box-shadow: inset 2px 0 0 var(--nx-accent);
+  background: var(--nx-accent-soft);
+}
+
 .nx-ri-section {
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-md);
