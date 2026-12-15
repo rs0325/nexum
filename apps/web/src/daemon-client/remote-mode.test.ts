@@ -145,9 +145,10 @@ describe("Cookie モード接続", () => {
     expect(connection.getSnapshot()).toMatchObject({
       status: "unauthorized",
       deviceRevoked: true,
-      lastError: "device_revoked",
+      lastError: "この端末は失効されました。再度ペアリングしてください。",
       nextRetryAt: null,
     });
+    expect(JSON.stringify(connection.getSnapshot())).not.toContain("device_revoked");
     await vi.advanceTimersByTimeAsync(60_000);
     expect(FakeWebSocket.instances).toHaveLength(1);
 

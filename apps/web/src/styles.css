@@ -426,6 +426,27 @@ svg {
   padding: 0;
 }
 
+.icon-button:has(> .nx-top-badge) {
+  position: relative;
+}
+
+.nx-top-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--nx-accent);
+  color: var(--nx-bg);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+
 .button {
   padding: 0 var(--nx-space-3);
   font-size: 12px;

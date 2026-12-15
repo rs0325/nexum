@@ -5,10 +5,19 @@ export function isNativeBrowserAvailable(): boolean {
   return typeof window !== "undefined" && window.__NEXUM_BROWSER__ !== undefined;
 }
 
+let activeMountSlot: symbol | null = null;
+
 /** ブリッジ不在時（アンマウント中にシェルが解放された等）は何もせず解決する。 */
 function withBridge(run: (bridge: NexumBrowserBridge) => Promise<void>): Promise<void> {
   const bridge = window.__NEXUM_BROWSER__;
   return bridge ? run(bridge) : Promise.resolve();
+}
+
+/** 現在前面でネイティブ子 WebView を占有するモーダルインスタンスの世代トークンを発行する。 */
+export function claimNativeBrowserSlot(): symbol {
+  const token = Symbol("native-browser-slot");
+  activeMountSlot = token;
+  return token;
 }
 
 /** ネイティブ子 WebView 操作の非同期ラッパー。`open` は生成済みなら再利用して URL・矩形を差し替え表示する前提。 */
@@ -46,9 +55,11 @@ export function elementBounds(element: Element): NexumBrowserBounds {
 
 /**
  * ネイティブ子 WebView を表示から外す。外部 URL のブラウザービューがまだ開いていれば状態を保ったまま隠し、
- * 残っていなければ破棄する。
+ * 残っていなければ破棄する。新しいモーダル世代へ引き継がれた後の旧世代呼び出しは無視する。
  */
-export function releaseNativeBrowser(): Promise<void> {
+export function releaseNativeBrowser(slot?: symbol): Promise<void> {
+  if (slot !== undefined && activeMountSlot !== null && activeMountSlot !== slot) return Promise.resolve();
+  if (slot !== undefined && activeMountSlot === slot) activeMountSlot = null;
   return hasUrlBrowserViews(getOpenViewsState()) ? nativeBrowser.setVisible(false) : nativeBrowser.close();
 }
 

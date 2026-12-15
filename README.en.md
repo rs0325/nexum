@@ -98,10 +98,12 @@ See [docs/architecture.md](docs/architecture.md) for full architectural details 
     - Unknown meanings are researched by an optional dedicated agent only on explicit click, sending a minimal excerpt and caching the result (only the selected auth layer is used; no automatic fallback to metered APIs).
 12. **T3-Style Left Sidebar, Logical Projects, Right Inspector & In-App File Viewer / Integrated Browser**
     - Features a single-row 40px custom titlebar, a redesigned left sidebar with top session search, cross-workspace logical projects, and active/completed tabs, plus a collapsible right inspector pane for Worktree/Terminal management, subagents/tasks, GitHub summary, and token usage/cost metrics.
-    - Adds an in-app file viewer (breadcrumbs, external editor split dropdown `Ctrl+O`, line numbers/preview toggle, right file tree), integrated browser, URL/file context menus, and desktop native `DragDrop` attachment staging.
+    - Adds an in-app file viewer (breadcrumbs, external editor split dropdown `Ctrl+O`, line numbers/preview toggle, lazy-loaded Prism syntax highlighting, right file tree), integrated browser (rendered in a native child WebView on desktop), URL/file context menus, and desktop native `DragDrop` attachment staging.
+    - File viewers and browsers are kept as multiple "open views" that can be minimized, restored in one click from the right pane, and switched from an in-view sidebar. The left sidebar highlights the active and split-open sessions in sync with the Dock pane layout.
 13. **GitHub-Style Rich Previews, Enhanced Prompt Composer & Unified Settings Modal**
+    - On-screen errors pass through a shared sanitizer and show only translated messages, never internal codes, paths, or diagnostics.
     - Renders GFM Markdown, lazy-loaded Mermaid diagrams, CSV tables, and sandboxed HTML+CSS previews, alongside default-collapsed work-progress summaries, context usage `%` + SVG mini-gauge, and model + reasoning level badges across 5 UI surfaces.
-    - Supports live Markdown auto-formatting ⇔ Raw prompt switching, attachment staging, `@` file search, `$` skill completion, `/` slash commands, standalone modals (SVG-chart Usage/Limits, GitHub, Harness Settings, vertical-tab Remote Tools), and a 10-category vertical-tab unified settings modal (including a 22-action keyboard shortcut recorder, background/Canvas dot options, Web Audio sounds, close behavior, and App Info).
+    - Supports live Markdown auto-formatting ⇔ Raw prompt switching, attachment staging, `@` file search, `$` skill completion, `/` slash commands, standalone modals (SVG-chart Usage/Limits, GitHub, Harness Settings, vertical-tab Remote Tools), and a 10-category vertical-tab unified settings modal (including a 23-action keyboard shortcut recorder with a configurable `composer.submit` send key, background/Canvas dot options, Web Audio sounds, close behavior, and App Info).
 
 ## Two-Layer Authentication Policy
 

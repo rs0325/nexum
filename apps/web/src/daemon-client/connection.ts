@@ -357,8 +357,7 @@ export class DaemonConnection {
           status: "unauthorized",
           retryAttempt: 0,
           nextRetryAt: null,
-          // App.tsx が deviceRevoked 判定へ移行するまで、既存の文字列比較との互換のため識別子を残す。
-          lastError: "device_revoked",
+          lastError: i18n.t("remoteAuth.revoked"),
           deviceRevoked: true,
         });
       } else {

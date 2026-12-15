@@ -1,9 +1,10 @@
 import type { NormalizedAgentEvent, PersistedSessionEvent, SessionSummary } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getPromptSettings, resetPromptSettingsForTests, setPromptSendKeybind } from "../composer/promptSettingsStore";
+import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
 import { applyAgentEvent, emptyTimeline, latestContextUsage, type SessionTimeline } from "../core-store";
 import i18n from "../i18n";
+import { reloadKeybindsForTests, setKeybind, type KeyCombo } from "../keybindings/keybindStore";
 import type { PaneActions, SessionShellActions } from "../views/dockTypes";
 import { AgentSessionPanel, groupTurnParts, WorkProgressGroup } from "./AgentSessionPanel";
 import { mountPanel } from "./remoteTestSupport";
@@ -98,6 +99,7 @@ describe("AgentSessionPanel", () => {
     cleanup();
     localStorage.clear();
     resetPromptSettingsForTests();
+    reloadKeybindsForTests();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -154,8 +156,9 @@ describe("AgentSessionPanel", () => {
     expect(document.activeElement).toBe(prompt);
   });
 
-  it("Enter 送信設定では Enter で送り、Shift+Enter・IME 変換中の Enter では送らない", async () => {
+  it("composer.submit が既定の Enter なら Enter で送り、Shift+Enter・IME 変換中の Enter では送らない", async () => {
     const { prompt, callsOf } = await mount("claude-cli");
+    expect(screen.getByText("Enter で送信 / Shift+Enter で改行")).toBeTruthy();
     fireEvent.change(prompt, { target: { value: "こんにちは" } });
     fireEvent.keyDown(prompt, { key: "Enter", shiftKey: true });
     fireEvent.keyDown(prompt, { key: "Enter", isComposing: true });
@@ -167,17 +170,53 @@ describe("AgentSessionPanel", () => {
     await waitFor(() => expect(prompt.value).toBe(""));
   });
 
-  it("Ctrl/Cmd+Enter 送信設定では Enter は改行のまま、修飾キー付きでだけ送る", async () => {
-    setPromptSendKeybind("mod_enter");
+  it.each<{ combo: KeyCombo; hint: string; send: Partial<KeyboardEventInit>; newline: Partial<KeyboardEventInit>[] }>([
+    {
+      combo: "Mod+Enter",
+      hint: "Ctrl+Enter で送信 / Enter で改行",
+      send: { ctrlKey: true },
+      newline: [{}, { shiftKey: true }, { altKey: true }],
+    },
+    {
+      combo: "Shift+Enter",
+      hint: "Shift+Enter で送信 / Enter で改行",
+      send: { shiftKey: true },
+      newline: [{}, { ctrlKey: true }, { altKey: true }],
+    },
+    {
+      combo: "Alt+Enter",
+      hint: "Alt+Enter で送信 / Enter で改行",
+      send: { altKey: true },
+      newline: [{}, { shiftKey: true }, { ctrlKey: true }],
+    },
+  ])("composer.submit が $combo のときはそのコンボでだけ送り、他の Enter は改行に任せる", async ({ combo, hint, send, newline }) => {
+    setKeybind("composer.submit", combo);
     const { prompt, callsOf } = await mount("claude-cli", { overrides: { reasoning_effort: "high" } });
-    expect(screen.getByText("Ctrl/Cmd+Enter で送信")).toBeTruthy();
+    expect(screen.getByText(hint)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "送信" }).getAttribute("title")).toBe(`送信 (${hint.split(" で送信")[0]})`);
     fireEvent.change(prompt, { target: { value: "続けて" } });
-    fireEvent.keyDown(prompt, { key: "Enter" });
+    for (const init of newline) {
+      expect(fireEvent.keyDown(prompt, { key: "Enter", ...init })).toBe(true);
+    }
+    expect(fireEvent.keyDown(prompt, { key: "Enter", ...send, isComposing: true })).toBe(true);
     expect(callsOf("session.send_turn")).toEqual([]);
-    fireEvent.keyDown(prompt, { key: "Enter", metaKey: true });
+    expect(fireEvent.keyDown(prompt, { key: "Enter", ...send })).toBe(false);
     await waitFor(() =>
       expect(callsOf("session.send_turn")).toEqual([{ session_id: "s1", prompt: "続けて", reasoning_effort: "high" }]),
     );
+  });
+
+  it("composer.submit が未割当なら Enter 系では送らず改行し、送信ボタンでだけ送る", async () => {
+    setKeybind("composer.submit", null);
+    const { prompt, callsOf } = await mount("claude-cli");
+    expect(screen.getByText("送信ボタンで送信 / Enter で改行")).toBeTruthy();
+    fireEvent.change(prompt, { target: { value: "ボタンで送る" } });
+    for (const init of [{}, { shiftKey: true }, { ctrlKey: true }, { altKey: true }]) {
+      expect(fireEvent.keyDown(prompt, { key: "Enter", ...init })).toBe(true);
+    }
+    expect(callsOf("session.send_turn")).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "送信" }));
+    await waitFor(() => expect(callsOf("session.send_turn")).toEqual([{ session_id: "s1", prompt: "ボタンで送る" }]));
   });
 
   it("推論中の送信は待機キューへ積み、正常完了で先頭を自動送信し、エラー後は再開を待つ", async () => {
