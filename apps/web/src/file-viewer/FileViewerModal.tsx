@@ -14,10 +14,13 @@ import {
   openLocalHtmlInBrowser,
   revealInExplorer,
 } from "../desktop-shell";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import { formatCombo, matchesKeybind, useKeybindStore } from "../keybindings/keybindStore";
+import { OpenViewsSidebar, type OpenViewsSidebarProps } from "../open-views/OpenViewsSidebar";
 import { copyToClipboard } from "../rich-message/clipboardFormatters";
 import { buildSandboxedSrcDoc } from "../rich-message/HtmlSandboxBlock";
 import { buildFileMenuItems, LinkActionContext, RichMessageView } from "../rich-message/RichMessageView";
+import { tokenizeCodeLinesAsync, type SyntaxLineTokens } from "../syntax/highlightBridge";
 import { FileTreePane, type RevealRequest } from "./FileTreePane";
 import {
   baseName,
@@ -40,6 +43,10 @@ export interface FileViewerModalProps {
   onClose: () => void;
   /** ローカル `.html` / `.htm` を統合ブラウザーで開く。 */
   onOpenHtmlInBrowser?: (target: FileLinkTarget) => void;
+  /** 指定時のみヘッダに最小化（`—`）ボタンを表示する。 */
+  onMinimize?: () => void;
+  /** 指定時のみモーダル左側に開いているビュー一覧サイドバーを表示する。 */
+  openViews?: OpenViewsSidebarProps;
 }
 
 type LoadState =
@@ -100,6 +107,20 @@ function dirName(path: string): string {
   return index > 0 ? path.slice(0, index) : path;
 }
 
+/** トークン済みの行は `.nx-tok-*` の `<span>` で着色し、未着色・空行は元の文字列で描画する。 */
+function renderLine(line: string, tokens: SyntaxLineTokens | undefined) {
+  if (!tokens || tokens.length === 0) return line || " ";
+  return tokens.map((token, index) =>
+    token.tokenType ? (
+      <span key={index} className={`nx-tok nx-tok-${token.tokenType}`}>
+        {token.text}
+      </span>
+    ) : (
+      token.text
+    ),
+  );
+}
+
 /**
  * 行番号付きコード表示・Markdown/HTML/画像プレビュー・外部エディタ起動・右側ファイルツリーを持つ
  * インアプリファイルビューア（遅延チャンク）。`document.body` へポータル描画する。
@@ -112,6 +133,8 @@ export function FileViewerModal({
   initialTarget,
   onClose,
   onOpenHtmlInBrowser,
+  onMinimize,
+  openViews,
 }: FileViewerModalProps) {
   const { t } = useTranslation();
   const [tabs, setTabs] = useState<FileLinkTarget[]>(() => [
@@ -131,6 +154,7 @@ export function FileViewerModal({
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [highlight, setHighlight] = useState<{ lines: string[]; tokens: SyntaxLineTokens[] } | null>(null);
   const codeRef = useRef<HTMLDivElement>(null);
   // `loads` のキーは `comparable` で正規化したパス。読み込み中キーと世代で二重要求・古い応答の上書きを防ぐ。
   const inFlightRef = useRef(new Set<string>());
@@ -148,7 +172,7 @@ export function FileViewerModal({
   const rpcScope = { workspace_id: workspaceId, ...(sessionId ? { session_id: sessionId } : {}) };
 
   const report = useCallback((error: unknown) => {
-    setActionError(error instanceof Error ? error.message : String(error));
+    setActionError(formatUserErrorMessage(error));
   }, []);
 
   useEffect(() => {
@@ -191,7 +215,7 @@ export function FileViewerModal({
       })
       .catch((error: unknown) => {
         if (!current()) return;
-        const message = error instanceof Error ? error.message : String(error);
+        const message = formatUserErrorMessage(error);
         setLoads((prev) => new Map(prev).set(key, { status: "error", message }));
       })
       .finally(() => {
@@ -203,6 +227,24 @@ export function FileViewerModal({
     () => (result?.content_kind === "utf8_text" && result.content != null ? result.content.split(/\r\n|\r|\n/) : null),
     [result],
   );
+
+  // 遅延チャンクで行単位トークンを得る。対象行が差し替わった後に届いた古い結果は `lines` の同一性で破棄する。
+  const fileName = result?.file_name;
+  useEffect(() => {
+    if (!lines || preview) return;
+    let cancelled = false;
+    tokenizeCodeLinesAsync(lines.join("\n"), fileName).then(
+      (tokens) => {
+        if (!cancelled && tokens.length === lines.length) setHighlight({ lines, tokens });
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [lines, fileName, preview]);
+  const lineTokens = highlight && highlight.lines === lines ? highlight.tokens : null;
+
   const startLine = active.startLine;
   const endLine = active.endLine ?? active.startLine;
 
@@ -279,6 +321,16 @@ export function FileViewerModal({
     });
     setActiveIndex(index >= 0 ? index : tabs.length);
   };
+
+  // 親が `key` を変えずに別ファイル・同一ファイルの別行範囲を指定したら、該当タブ・行へ同期する。
+  const { path: initialPath, startLine: initialStart, endLine: initialEnd, column: initialColumn } = initialTarget;
+  const targetKey = [scopeKey, initialPath, initialStart, initialEnd, initialColumn].join("\n");
+  const targetKeyRef = useRef(targetKey);
+  useEffect(() => {
+    if (targetKeyRef.current === targetKey) return;
+    targetKeyRef.current = targetKey;
+    openTab({ ...initialTarget, path: resolveWorkspacePath(initialPath, workspaceRoot) });
+  }, [targetKey]);
 
   const revealInTree = (path: string) => {
     setTreeOpen(true);
@@ -423,7 +475,7 @@ export function FileViewerModal({
               <span className="fv-gutter" aria-hidden="true">
                 {number}
               </span>
-              <span className="fv-text">{line || " "}</span>
+              <span className="fv-text">{renderLine(line, lineTokens?.[index])}</span>
             </div>
           );
         })}
@@ -442,247 +494,261 @@ export function FileViewerModal({
         data-maximized={maximized ? "true" : "false"}
         onClick={(event) => event.stopPropagation()}
       >
-        <header className="fv-header">
-          <div className="fv-tabs" role="tablist">
-            {tabs.map((tab, index) => (
-              <div key={tab.path} className="fv-tab" data-active={index === activeIndex ? "true" : undefined}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={index === activeIndex}
-                  className="fv-tab-label"
-                  title={tab.path}
-                  onClick={() => selectTab(index)}
-                >
-                  <FileTypeIcon name={baseName(tab.path)} />
-                  <span>{baseName(tab.path)}</span>
-                </button>
-                <button
-                  type="button"
-                  className="fv-tab-close"
-                  aria-label={t("fileViewer.closeTab")}
-                  title={t("fileViewer.closeTab")}
-                  onClick={() => closeTab(index)}
-                >
-                  <Icon name="x" />
-                </button>
-              </div>
-            ))}
-          </div>
-          <div className="fv-header-actions">
-            <button
-              type="button"
-              className="fv-icon-btn"
-              aria-label={maximized ? t("fileViewer.restoreSize") : t("fileViewer.maximize")}
-              title={maximized ? t("fileViewer.restoreSize") : t("fileViewer.maximize")}
-              onClick={() => setMaximized((prev) => !prev)}
-            >
-              <FileViewerIcon name={maximized ? "restore" : "maximize"} />
-            </button>
-            <button
-              type="button"
-              className="fv-icon-btn"
-              aria-pressed={treeOpen}
-              aria-label={t("fileViewer.toggleTree")}
-              title={t("fileViewer.toggleTree")}
-              onClick={() => setTreeOpen((prev) => !prev)}
-            >
-              <Icon name="sidebarRight" />
-            </button>
-            <button
-              type="button"
-              className="fv-icon-btn"
-              aria-label={t("common.close")}
-              title={t("common.close")}
-              onClick={onClose}
-            >
-              <Icon name="x" />
-            </button>
-          </div>
-        </header>
-
-        <div className="fv-toolbar">
-          <nav className="fv-breadcrumbs" aria-label={t("fileViewer.title")}>
-            {root && (
-              <button type="button" className="fv-crumb" onClick={() => revealInTree(root)}>
-                {baseName(root)}
-              </button>
-            )}
-            {crumbs.map((segment, index) => {
-              const last = index === crumbs.length - 1;
-              return (
-                <span key={`${index}-${segment}`} className="fv-crumb-item">
-                  <Icon name="chevronRight" />
-                  {last || !root ? (
-                    <span className="fv-crumb fv-crumb-current">{segment}</span>
-                  ) : (
-                    <button
-                      type="button"
-                      className="fv-crumb"
-                      onClick={() => revealInTree(resolveWorkspacePath(crumbs.slice(0, index + 1).join("/"), root))}
-                    >
-                      {segment}
-                    </button>
-                  )}
-                </span>
-              );
-            })}
-          </nav>
-
-          <div className="fv-toolbar-actions">
-            {html && (
-              <>
-                <button
-                  type="button"
-                  className="fv-icon-btn"
-                  disabled={!onOpenHtmlInBrowser}
-                  aria-label={t("linkMenu.openInIntegratedBrowser")}
-                  title={t("linkMenu.openInIntegratedBrowser")}
-                  onClick={() => onOpenHtmlInBrowser?.({ path: targetPath })}
-                >
-                  <FileViewerIcon name="globe" />
-                </button>
-                <button
-                  type="button"
-                  className="fv-icon-btn"
-                  disabled={!desktop}
-                  aria-label={t("linkMenu.openInDefaultBrowser")}
-                  title={desktop ? t("linkMenu.openInDefaultBrowser") : t("fileViewer.desktopOnlyHint")}
-                  onClick={() => void openLocalHtmlInBrowser({ ...scope, path: targetPath }).catch(report)}
-                >
-                  <FileViewerIcon name="externalLink" />
-                </button>
-              </>
-            )}
-            {previewable && (
-              <div className="fv-segmented" role="group" aria-label={t("fileViewer.viewPreview")}>
-                <button type="button" aria-pressed={!preview} onClick={() => setPreview(false)}>
-                  {t("fileViewer.viewCode")}
-                </button>
-                <button type="button" aria-pressed={preview} onClick={() => setPreview(true)}>
-                  {t("fileViewer.viewPreview")}
-                </button>
-              </div>
-            )}
-
-            <div className="fv-split" data-open={editorMenuOpen ? "true" : undefined}>
-              <button
-                type="button"
-                className="fv-split-main"
-                disabled={!primaryEditor}
-                title={
-                  primaryEditor
-                    ? `${t("fileViewer.openWithEditor", { editor: primaryEditor.displayName })}${shortcut ? ` (${shortcut})` : ""}`
-                    : t("fileViewer.desktopOnlyHint")
-                }
-                aria-label={t("fileViewer.openWithEditor", { editor: primaryLabel })}
-                onClick={() => primaryEditor && openWith(primaryEditor.kind)}
-              >
-                <EditorIcon kind={primaryEditor?.kind ?? preferredEditor} />
-              </button>
-              <button
-                type="button"
-                className="fv-split-toggle"
-                aria-haspopup="menu"
-                aria-expanded={editorMenuOpen}
-                aria-label={t("fileViewer.openWith")}
-                title={t("fileViewer.openWith")}
-                onClick={() => setEditorMenuOpen((prev) => !prev)}
-              >
-                <Icon name="chevronDown" />
-              </button>
-              {editorMenuOpen && (
-                <div className="fv-editor-menu" role="menu" aria-label={t("fileViewer.openWith")}>
-                  {listedEditors.map((editor) => (
-                    <button
-                      key={editor.kind}
-                      type="button"
-                      role="menuitem"
-                      className="fv-editor-item"
-                      disabled={!editor.available}
-                      title={editor.available ? undefined : t("fileViewer.desktopOnlyHint")}
-                      onClick={() => openWith(editor.kind)}
-                    >
-                      <EditorIcon kind={editor.kind} />
-                      <span className="fv-editor-name">{editor.displayName}</span>
-                      {editor.kind === (primaryEditor?.kind ?? preferredEditor) && (editor.shortcutHint ?? shortcut) && (
-                        <kbd className="fv-editor-shortcut">{editor.shortcutHint ?? shortcut}</kbd>
-                      )}
-                    </button>
-                  ))}
+        {openViews && <OpenViewsSidebar {...openViews} />}
+        <div className="fv-column">
+          <header className="fv-header">
+            <div className="fv-tabs" role="tablist">
+              {tabs.map((tab, index) => (
+                <div key={tab.path} className="fv-tab" data-active={index === activeIndex ? "true" : undefined}>
                   <button
                     type="button"
-                    role="menuitem"
-                    className="fv-editor-item"
-                    disabled={!desktop}
-                    title={desktop ? undefined : t("fileViewer.desktopOnlyHint")}
-                    onClick={reveal}
+                    role="tab"
+                    aria-selected={index === activeIndex}
+                    className="fv-tab-label"
+                    title={tab.path}
+                    onClick={() => selectTab(index)}
                   >
-                    <EditorIcon kind="explorer" />
-                    <span className="fv-editor-name">{revealLabel}</span>
+                    <FileTypeIcon name={baseName(tab.path)} />
+                    <span>{baseName(tab.path)}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="fv-tab-close"
+                    aria-label={t("fileViewer.closeTab")}
+                    title={t("fileViewer.closeTab")}
+                    onClick={() => closeTab(index)}
+                  >
+                    <Icon name="x" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="fv-header-actions">
+              {onMinimize && (
+                <button
+                  type="button"
+                  className="fv-icon-btn"
+                  aria-label={t("openViews.minimize")}
+                  title={t("openViews.minimize")}
+                  onClick={onMinimize}
+                >
+                  <Icon name="winMinimize" />
+                </button>
+              )}
+              <button
+                type="button"
+                className="fv-icon-btn"
+                aria-label={maximized ? t("fileViewer.restoreSize") : t("fileViewer.maximize")}
+                title={maximized ? t("fileViewer.restoreSize") : t("fileViewer.maximize")}
+                onClick={() => setMaximized((prev) => !prev)}
+              >
+                <FileViewerIcon name={maximized ? "restore" : "maximize"} />
+              </button>
+              <button
+                type="button"
+                className="fv-icon-btn"
+                aria-pressed={treeOpen}
+                aria-label={t("fileViewer.toggleTree")}
+                title={t("fileViewer.toggleTree")}
+                onClick={() => setTreeOpen((prev) => !prev)}
+              >
+                <Icon name="sidebarRight" />
+              </button>
+              <button
+                type="button"
+                className="fv-icon-btn"
+                aria-label={t("common.close")}
+                title={t("common.close")}
+                onClick={onClose}
+              >
+                <Icon name="x" />
+              </button>
+            </div>
+          </header>
+
+          <div className="fv-toolbar">
+            <nav className="fv-breadcrumbs" aria-label={t("fileViewer.title")}>
+              {root && (
+                <button type="button" className="fv-crumb" onClick={() => revealInTree(root)}>
+                  {baseName(root)}
+                </button>
+              )}
+              {crumbs.map((segment, index) => {
+                const last = index === crumbs.length - 1;
+                return (
+                  <span key={`${index}-${segment}`} className="fv-crumb-item">
+                    <Icon name="chevronRight" />
+                    {last || !root ? (
+                      <span className="fv-crumb fv-crumb-current">{segment}</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="fv-crumb"
+                        onClick={() => revealInTree(resolveWorkspacePath(crumbs.slice(0, index + 1).join("/"), root))}
+                      >
+                        {segment}
+                      </button>
+                    )}
+                  </span>
+                );
+              })}
+            </nav>
+
+            <div className="fv-toolbar-actions">
+              {html && (
+                <>
+                  <button
+                    type="button"
+                    className="fv-icon-btn"
+                    disabled={!onOpenHtmlInBrowser}
+                    aria-label={t("linkMenu.openInIntegratedBrowser")}
+                    title={t("linkMenu.openInIntegratedBrowser")}
+                    onClick={() => onOpenHtmlInBrowser?.({ path: targetPath })}
+                  >
+                    <FileViewerIcon name="globe" />
+                  </button>
+                  <button
+                    type="button"
+                    className="fv-icon-btn"
+                    disabled={!desktop}
+                    aria-label={t("linkMenu.openInDefaultBrowser")}
+                    title={desktop ? t("linkMenu.openInDefaultBrowser") : t("fileViewer.desktopOnlyHint")}
+                    onClick={() => void openLocalHtmlInBrowser({ ...scope, path: targetPath }).catch(report)}
+                  >
+                    <FileViewerIcon name="externalLink" />
+                  </button>
+                </>
+              )}
+              {previewable && (
+                <div className="fv-segmented" role="group" aria-label={t("fileViewer.viewPreview")}>
+                  <button type="button" aria-pressed={!preview} onClick={() => setPreview(false)}>
+                    {t("fileViewer.viewCode")}
+                  </button>
+                  <button type="button" aria-pressed={preview} onClick={() => setPreview(true)}>
+                    {t("fileViewer.viewPreview")}
                   </button>
                 </div>
               )}
+
+              <div className="fv-split" data-open={editorMenuOpen ? "true" : undefined}>
+                <button
+                  type="button"
+                  className="fv-split-main"
+                  disabled={!primaryEditor}
+                  title={
+                    primaryEditor
+                      ? `${t("fileViewer.openWithEditor", { editor: primaryEditor.displayName })}${shortcut ? ` (${shortcut})` : ""}`
+                      : t("fileViewer.desktopOnlyHint")
+                  }
+                  aria-label={t("fileViewer.openWithEditor", { editor: primaryLabel })}
+                  onClick={() => primaryEditor && openWith(primaryEditor.kind)}
+                >
+                  <EditorIcon kind={primaryEditor?.kind ?? preferredEditor} />
+                </button>
+                <button
+                  type="button"
+                  className="fv-split-toggle"
+                  aria-haspopup="menu"
+                  aria-expanded={editorMenuOpen}
+                  aria-label={t("fileViewer.openWith")}
+                  title={t("fileViewer.openWith")}
+                  onClick={() => setEditorMenuOpen((prev) => !prev)}
+                >
+                  <Icon name="chevronDown" />
+                </button>
+                {editorMenuOpen && (
+                  <div className="fv-editor-menu" role="menu" aria-label={t("fileViewer.openWith")}>
+                    {listedEditors.map((editor) => (
+                      <button
+                        key={editor.kind}
+                        type="button"
+                        role="menuitem"
+                        className="fv-editor-item"
+                        disabled={!editor.available}
+                        title={editor.available ? undefined : t("fileViewer.desktopOnlyHint")}
+                        onClick={() => openWith(editor.kind)}
+                      >
+                        <EditorIcon kind={editor.kind} />
+                        <span className="fv-editor-name">{editor.displayName}</span>
+                        {editor.kind === (primaryEditor?.kind ?? preferredEditor) && (editor.shortcutHint ?? shortcut) && (
+                          <kbd className="fv-editor-shortcut">{editor.shortcutHint ?? shortcut}</kbd>
+                        )}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="fv-editor-item"
+                      disabled={!desktop}
+                      title={desktop ? undefined : t("fileViewer.desktopOnlyHint")}
+                      onClick={reveal}
+                    >
+                      <EditorIcon kind="explorer" />
+                      <span className="fv-editor-name">{revealLabel}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="fv-icon-btn"
+                aria-pressed={wrap}
+                aria-label={t("fileViewer.wordWrap")}
+                title={t("fileViewer.wordWrap")}
+                onClick={() => setWrap((prev) => !prev)}
+              >
+                <FileViewerIcon name="wrap" />
+              </button>
+              <button
+                type="button"
+                className="fv-icon-btn"
+                disabled={result?.content == null}
+                aria-label={t("fileViewer.copyContent")}
+                title={t("fileViewer.copyContent")}
+                onClick={() => void copyAll()}
+              >
+                <Icon name={copied ? "check" : "copy"} />
+              </button>
+              <button
+                type="button"
+                className="fv-icon-btn"
+                disabled={!result}
+                aria-label={t("fileViewer.download")}
+                title={t("fileViewer.download")}
+                onClick={download}
+              >
+                <Icon name="import" />
+              </button>
             </div>
-
-            <button
-              type="button"
-              className="fv-icon-btn"
-              aria-pressed={wrap}
-              aria-label={t("fileViewer.wordWrap")}
-              title={t("fileViewer.wordWrap")}
-              onClick={() => setWrap((prev) => !prev)}
-            >
-              <FileViewerIcon name="wrap" />
-            </button>
-            <button
-              type="button"
-              className="fv-icon-btn"
-              disabled={result?.content == null}
-              aria-label={t("fileViewer.copyContent")}
-              title={t("fileViewer.copyContent")}
-              onClick={() => void copyAll()}
-            >
-              <Icon name={copied ? "check" : "copy"} />
-            </button>
-            <button
-              type="button"
-              className="fv-icon-btn"
-              disabled={!result}
-              aria-label={t("fileViewer.download")}
-              title={t("fileViewer.download")}
-              onClick={download}
-            >
-              <Icon name="import" />
-            </button>
           </div>
-        </div>
 
-        {result?.truncated && (
-          <div className="fv-banner" role="status">
-            {t("fileViewer.truncatedNotice", { size: formatBytes(result.byte_length) })}
-          </div>
-        )}
-        {actionError && (
-          <div className="fv-banner fv-banner-error" role="alert">
-            {actionError}
-          </div>
-        )}
-
-        <div className="fv-main">
-          <div className="fv-content">{renderBody()}</div>
-          {treeOpen && root && (
-            <FileTreePane
-              rpc={rpc}
-              workspaceId={workspaceId}
-              sessionId={sessionId}
-              rootPath={root}
-              activePath={targetPath}
-              revealRequest={revealRequest}
-              onOpenFile={(path) => openTab({ path })}
-              onEntryContextMenu={onTreeContextMenu}
-            />
+          {result?.truncated && (
+            <div className="fv-banner" role="status">
+              {t("fileViewer.truncatedNotice", { size: formatBytes(result.byte_length) })}
+            </div>
           )}
+          {actionError && (
+            <div className="fv-banner fv-banner-error" role="alert">
+              {actionError}
+            </div>
+          )}
+
+          <div className="fv-main">
+            <div className="fv-content">{renderBody()}</div>
+            {treeOpen && root && (
+              <FileTreePane
+                rpc={rpc}
+                workspaceId={workspaceId}
+                sessionId={sessionId}
+                rootPath={root}
+                activePath={targetPath}
+                revealRequest={revealRequest}
+                onOpenFile={(path) => openTab({ path })}
+                onEntryContextMenu={onTreeContextMenu}
+              />
+            )}
+          </div>
         </div>
         {menu && <ContextMenu open x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
       </section>

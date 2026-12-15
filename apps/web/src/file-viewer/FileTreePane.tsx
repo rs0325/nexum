@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type R
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
 import type { RpcCaller } from "../daemon-client";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import { ancestorDirs, comparable } from "./fileLinkParser";
 import { FileTypeIcon, FileViewerIcon } from "./fileViewerIcons";
 
@@ -74,7 +75,7 @@ export function FileTreePane({
       .catch((error: unknown) => {
         if (gen !== generation.current) return;
         requested.current.delete(key);
-        const message = error instanceof Error ? error.message : String(error);
+        const message = formatUserErrorMessage(error);
         setDirs((prev) => new Map(prev).set(key, { entries: [], loading: false, error: message }));
       });
   };

@@ -228,6 +228,21 @@ a.nx-ri-row-title:hover {
   opacity: 0.85;
 }
 
+.nx-ri-ov-status {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: var(--nx-radius-full);
+  background: var(--nx-surface-hover);
+  color: var(--nx-text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.nx-ri-ov-status[data-status="visible"] {
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
+}
+
 .nx-ri-empty {
   margin: 4px;
   color: var(--nx-text-muted);

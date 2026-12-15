@@ -8,10 +8,18 @@ import type {
 } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../browser/desktopBrowserBridge";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
+import {
+  getOpenViewsState,
+  minimizeViews,
+  openBrowserView,
+  openFileView,
+  resetOpenViews,
+} from "../open-views/openViewsStore";
 import "../i18n";
 import { GithubInspectorTab, safeExternalUrl } from "./GithubInspectorTab";
-import RightInspectorPane from "./RightInspectorPane";
+import RightInspectorPane, { type RightInspectorPaneProps } from "./RightInspectorPane";
 import {
   getRightPanePrefs,
   LEFT_PANE_OPEN_KEY,
@@ -24,7 +32,7 @@ import {
   toggleRightPane,
 } from "./rightPanePrefs";
 import { formatElapsed, SubagentsTasksSection } from "./SubagentsTasksSection";
-import type { RightInspectorPaneProps, RightPaneActions } from "./types";
+import type { RightPaneActions } from "./types";
 import { gaugeLevel, periodStarts, UsageQuotaTab } from "./UsageQuotaTab";
 
 const NOW = Date.UTC(2026, 11, 15, 3, 0, 0);
@@ -319,6 +327,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetOpenViews();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -774,5 +783,67 @@ describe("UsageQuotaTab", () => {
     const starts = periodStarts(new Date(2026, 11, 15, 13, 45));
     expect(starts.today_start_ms).toBe(new Date(2026, 11, 15).getTime());
     expect(starts.month_start_ms).toBe(new Date(2026, 11, 1).getTime());
+  });
+});
+
+describe("RightInspectorPane（開いているビュー）", () => {
+  const sections = (container: HTMLElement) =>
+    Array.from(container.querySelectorAll(".nx-ri-body > .nx-ri-section")).map((el) => el.getAttribute("data-section"));
+
+  it("ビューが無い間は描画せず、開くと Worktrees の上に件数・状態ピル付きで表示する", () => {
+    const { container } = renderPane();
+    expect(sections(container)[0]).toBe("worktrees");
+
+    const fileId = openFileView({ path: "/repo/src/App.tsx" }, { workspaceId: "ws1", sessionId: "s-active" });
+    act(() => {
+      openBrowserView({ kind: "url", url: "https://github.com/o/r" });
+    });
+    expect(sections(container)).toEqual(["openViews", "worktrees", "terminals", "subagents"]);
+    const section = container.querySelector("[data-section='openViews']") as HTMLElement;
+    expect(within(section).getByRole("button", { name: /開いているビュー/ }).textContent).toContain("2");
+    expect(within(section).getAllByText("表示中")).toHaveLength(1);
+    expect(within(section).queryByText("最小化中")).toBeNull();
+
+    act(() => minimizeViews());
+    expect(within(section).getAllByText("最小化中")).toHaveLength(2);
+
+    fireEvent.click(within(section).getByRole("button", { name: /^App\.tsx/ }));
+    expect(getOpenViewsState()).toMatchObject({ activeViewId: fileId, minimized: false });
+    expect(within(section).getAllByText("表示中")).toHaveLength(1);
+
+    fireEvent.click(within(section).getByRole("button", { name: "ビューを閉じる: github.com" }));
+    expect(getOpenViewsState().views.map((view) => view.id)).toEqual([fileId]);
+  });
+
+  it("最小化中に最後の外部 URL ビューを閉じると隠れた子 WebView を破棄する", () => {
+    const close = vi.fn(async () => undefined);
+    window.__NEXUM_BROWSER__ = { close } as unknown as NexumBrowserBridge;
+    try {
+      openFileView({ path: "/repo/src/App.tsx" }, { workspaceId: "ws1", sessionId: "s-active" });
+      openBrowserView({ kind: "url", url: "https://github.com/o/r" });
+      minimizeViews();
+      const { container } = renderPane();
+      const section = container.querySelector("[data-section='openViews']") as HTMLElement;
+      fireEvent.click(within(section).getByRole("button", { name: "ビューを閉じる: github.com" }));
+      expect(close).toHaveBeenCalledTimes(1);
+      fireEvent.click(within(section).getByRole("button", { name: "ビューを閉じる: App.tsx" }));
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      delete window.__NEXUM_BROWSER__;
+    }
+  });
+
+  it("onActivateOpenView / onCloseOpenView 指定時はストア操作の代わりに委譲する", () => {
+    const id = openBrowserView({ kind: "url", url: "https://github.com/o/r" });
+    minimizeViews();
+    const onActivateOpenView = vi.fn();
+    const onCloseOpenView = vi.fn();
+    const { container } = renderPane({ onActivateOpenView, onCloseOpenView });
+    const section = container.querySelector("[data-section='openViews']") as HTMLElement;
+    fireEvent.click(within(section).getByRole("button", { name: /^github\.com/ }));
+    expect(onActivateOpenView).toHaveBeenCalledWith(id);
+    fireEvent.click(within(section).getByRole("button", { name: "ビューを閉じる: github.com" }));
+    expect(onCloseOpenView).toHaveBeenCalledWith(id);
+    expect(getOpenViewsState().minimized).toBe(true);
   });
 });
