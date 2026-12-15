@@ -1,13 +1,18 @@
-import { createRef } from "react";
+import { createRef, useState } from "react";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import {
   AttachmentBar,
   formatByteSize,
+  isPathWithinAllowedRoots,
   useComposerDropAndPaste,
+  useDesktopComposerFileDrop,
   type ComposerAttachmentItem,
+  type DesktopComposerFileDropOptions,
 } from "./AttachmentBar";
+import { ComposerMarkdownEditor, splitEditableMarkdownBlocks } from "./ComposerMarkdownEditor";
+import type { ComposerInputMode } from "./promptSettingsStore";
 import { ModelPickerPopover, type ModelPickerOption } from "./ModelPickerPopover";
 import {
   applyAutocompleteSelection,
@@ -646,5 +651,382 @@ describe("PromptQueueBar", () => {
     const cancelButtons = screen.getAllByRole("button", { name: "取消" });
     fireEvent.click(cancelButtons[0]);
     expect(onCancel).toHaveBeenCalledWith("q-1");
+  });
+});
+
+describe("splitEditableMarkdownBlocks", () => {
+  const roundTrip = (text: string) => splitEditableMarkdownBlocks(text).map((b) => b.raw).join("");
+
+  it("見出し・段落・リスト・コード・引用を空行区切りで分割し、オフセットが連続する", () => {
+    const text = "# Title\n\nPara line1\nline2\n\n- a\n- b\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\n> quote\n";
+    const blocks = splitEditableMarkdownBlocks(text);
+    expect(blocks.map((b) => b.raw)).toEqual([
+      "# Title\n\n",
+      "Para line1\nline2\n\n",
+      "- a\n- b\n\n",
+      "```js\nconst a = 1;\n\nconst b = 2;\n```\n\n",
+      "> quote\n",
+    ]);
+    let offset = 0;
+    for (const block of blocks) {
+      expect(block.startOffset).toBe(offset);
+      expect(block.endOffset).toBe(offset + block.raw.length);
+      expect(text.slice(block.startOffset, block.endOffset)).toBe(block.raw);
+      offset = block.endOffset;
+    }
+    expect(new Set(blocks.map((b) => b.id)).size).toBe(blocks.length);
+  });
+
+  it("フェンス内の空行・短い閉じフェンス・未閉鎖フェンスでは分割しない", () => {
+    expect(splitEditableMarkdownBlocks("~~~~\n```\n\nx\n~~~\n\ny\n~~~~\n\nafter").map((b) => b.raw)).toEqual([
+      "~~~~\n```\n\nx\n~~~\n\ny\n~~~~\n\n",
+      "after",
+    ]);
+    expect(splitEditableMarkdownBlocks("```\na\n\n\nb").map((b) => b.raw)).toEqual(["```\na\n\n\nb"]);
+  });
+
+  it("空文字・空白のみ・先頭空行・CRLF・末尾空白でもラウンドトリップが厳密に一致する", () => {
+    expect(splitEditableMarkdownBlocks("")).toEqual([]);
+    for (const text of ["", "   ", "\n\n\nabc", "a\r\n\r\nb\r\n", "a\n\n\n\n", "  \n\t\nx\n \ny  ", "x"]) {
+      expect(roundTrip(text)).toBe(text);
+    }
+    expect(splitEditableMarkdownBlocks("\n\nabc")).toHaveLength(1);
+  });
+});
+
+function EditorHost({ initial, mode = "markdown_live" }: { initial: string; mode?: ComposerInputMode }) {
+  const [value, setValue] = useState(initial);
+  const [current, setCurrent] = useState<ComposerInputMode>(mode);
+  return (
+    <div>
+      <ComposerMarkdownEditor
+        value={value}
+        onChange={(next) => setValue(next)}
+        mode={current}
+        onModeChange={setCurrent}
+        showModeToggle
+        aria-label="prompt"
+        placeholder="入力"
+      />
+      <pre data-testid="value">{value}</pre>
+      <button type="button" data-testid="outside">
+        outside
+      </button>
+    </div>
+  );
+}
+
+const currentValue = () => screen.getByTestId("value").textContent;
+const editorInput = () => screen.getByLabelText("prompt") as HTMLTextAreaElement;
+
+describe("ComposerMarkdownEditor", () => {
+  it("markdown_live ⇔ raw の切替で内容が欠損せず、確定ブロックを整形表示する", () => {
+    const initial = "# Title\n\nbody  text\n\n\n";
+    const { container } = render(<EditorHost initial={initial} />);
+
+    expect(container.querySelectorAll(".nx-md-live-block")).toHaveLength(2);
+    expect(container.querySelector("h1")?.textContent).toBe("Title");
+    expect(screen.queryByLabelText("prompt")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+    expect(editorInput().value).toBe(initial);
+    fireEvent.change(editorInput(), { target: { value: `${initial}tail`, selectionStart: initial.length + 4 } });
+    expect(currentValue()).toBe(`${initial}tail`);
+
+    fireEvent.click(screen.getByRole("button", { name: "Markdown" }));
+    expect(currentValue()).toBe(`${initial}tail`);
+    expect(container.querySelectorAll(".nx-md-live-block")).toHaveLength(3);
+  });
+
+  it("空の入力では textarea とプレースホルダを表示する", () => {
+    render(<EditorHost initial="" />);
+    expect(editorInput().placeholder).toBe("入力");
+  });
+
+  it("ブロックのクリックで編集へ遷移し、編集結果を全文へ反映、エディタ外 blur で確定表示へ戻る", () => {
+    const { container } = render(<EditorHost initial={"# Title\n\nbody text"} />);
+    fireEvent.click(container.querySelector('[data-block-index="1"]')!);
+    const input = editorInput();
+    expect(input.value).toBe("body text");
+    expect(container.querySelectorAll(".nx-md-live-block")).toHaveLength(1);
+
+    fireEvent.change(input, { target: { value: "body text!", selectionStart: 10 } });
+    expect(currentValue()).toBe("# Title\n\nbody text!");
+
+    // エディタ内の別ブロックへのフォーカス移動では確定しない
+    fireEvent.blur(input, { relatedTarget: container.querySelector('[data-block-index="0"]') });
+    expect(screen.queryByLabelText("prompt")).not.toBeNull();
+
+    fireEvent.blur(input, { relatedTarget: screen.getByTestId("outside") });
+    expect(screen.queryByLabelText("prompt")).toBeNull();
+    expect(container.querySelectorAll(".nx-md-live-block")).toHaveLength(2);
+  });
+
+  it("先頭行の ArrowUp / 末尾行の ArrowDown で隣接ブロックへ移動する", () => {
+    const { container } = render(<EditorHost initial={"# Title\n\nbody text"} />);
+    fireEvent.click(container.querySelector('[data-block-index="1"]')!);
+    fireEvent.keyDown(editorInput(), { key: "ArrowUp" });
+    expect(editorInput().value).toBe("# Title\n\n");
+    editorInput().setSelectionRange(2, 2);
+    fireEvent.keyDown(editorInput(), { key: "ArrowDown" });
+    expect(editorInput().value).toBe("body text");
+    expect(currentValue()).toBe("# Title\n\nbody text");
+  });
+
+  it("IME 変換中はショートカットへ介入せず、Ctrl+B 太字囲みと Undo / Redo が動作する", () => {
+    const { container } = render(<EditorHost initial="body text" />);
+    fireEvent.click(container.querySelector('[data-block-index="0"]')!);
+    const input = editorInput();
+    input.setSelectionRange(0, 4);
+
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "b", ctrlKey: true });
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: "b", ctrlKey: true, keyCode: 229 });
+    expect(currentValue()).toBe("body text");
+
+    fireEvent.keyDown(input, { key: "b", ctrlKey: true });
+    expect(currentValue()).toBe("**body** text");
+    expect([input.selectionStart, input.selectionEnd]).toEqual([2, 6]);
+
+    fireEvent.keyDown(input, { key: "z", ctrlKey: true });
+    expect(currentValue()).toBe("body text");
+    fireEvent.keyDown(input, { key: "z", ctrlKey: true, shiftKey: true });
+    expect(currentValue()).toBe("**body** text");
+
+    input.setSelectionRange(9, 13);
+    fireEvent.keyDown(input, { key: "`", ctrlKey: true });
+    expect(currentValue()).toBe("**body** `text`");
+  });
+
+  it("改行時にリストを自動継続し、空のマーカー行ではマーカーを解除する", () => {
+    const { container } = render(<EditorHost initial="- item" />);
+    fireEvent.click(container.querySelector('[data-block-index="0"]')!);
+    const input = editorInput();
+
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(currentValue()).toBe("- item");
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(currentValue()).toBe("- item\n- ");
+    expect(input.selectionStart).toBe(9);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(currentValue()).toBe("- item\n");
+
+    fireEvent.change(input, { target: { value: "1. a", selectionStart: 4 } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(currentValue()).toBe("1. a\n2. ");
+
+    fireEvent.change(input, { target: { value: "- [x] done", selectionStart: 10 } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(currentValue()).toBe("- [x] done\n- [ ] ");
+  });
+
+  it("親の onKeyDown が preventDefault した送信キーには編集補助を適用しない", () => {
+    function SubmitHost() {
+      const [value, setValue] = useState("- item");
+      return (
+        <ComposerMarkdownEditor
+          value={value}
+          onChange={setValue}
+          mode="markdown_live"
+          aria-label="prompt"
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) e.preventDefault();
+          }}
+        />
+      );
+    }
+    const { container } = render(<SubmitHost />);
+    fireEvent.click(container.querySelector('[data-block-index="0"]')!);
+    fireEvent.keyDown(editorInput(), { key: "Enter" });
+    expect(editorInput().value).toBe("- item");
+    fireEvent.keyDown(editorInput(), { key: "Enter", shiftKey: true });
+    expect(editorInput().value).toBe("- item\n- ");
+  });
+});
+
+describe("isPathWithinAllowedRoots", () => {
+  it("区切り境界・スラッシュ正規化・ドライブレター大小文字無視で判定する", () => {
+    expect(isPathWithinAllowedRoots("/repo/src/a.ts", ["/repo"])).toBe(true);
+    expect(isPathWithinAllowedRoots("/repo", ["/repo/"])).toBe(true);
+    expect(isPathWithinAllowedRoots("/repo-evil/a.ts", ["/repo"])).toBe(false);
+    expect(isPathWithinAllowedRoots("/repository", ["/repo"])).toBe(false);
+    expect(isPathWithinAllowedRoots("C:\\work\\repo\\src\\a.ts", ["c:/work/repo"])).toBe(true);
+    expect(isPathWithinAllowedRoots("c:/work/repo2/a.ts", ["C:\\work\\repo"])).toBe(false);
+    expect(isPathWithinAllowedRoots("/repo/a.ts", [])).toBe(false);
+    expect(isPathWithinAllowedRoots("/repo/a.ts", [""])).toBe(false);
+  });
+});
+
+describe("useDesktopComposerFileDrop", () => {
+  let listeners: Set<(payload: DesktopFileDropPayload) => void>;
+  let unsubscribe: ReturnType<typeof vi.fn<() => void>>;
+  let readDroppedFile: ReturnType<typeof vi.fn<(path: string) => Promise<DesktopDroppedFileContent>>>;
+  let hitTarget: (x: number) => Element | null;
+
+  const emit = (payload: DesktopFileDropPayload) =>
+    act(() => {
+      for (const listener of listeners) listener(payload);
+    });
+
+  beforeEach(() => {
+    listeners = new Set();
+    unsubscribe = vi.fn<() => void>();
+    readDroppedFile = vi.fn<(path: string) => Promise<DesktopDroppedFileContent>>();
+    hitTarget = () => null;
+    window.__NEXUM_FILE_DROP__ = {
+      onDropEvent: (cb) => {
+        listeners.add(cb);
+        return () => {
+          listeners.delete(cb);
+          unsubscribe();
+        };
+      },
+    };
+    window.__NEXUM_DESKTOP_SHELL__ = { readDroppedFile } as unknown as NexumDesktopShellBridge;
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: (x: number) => hitTarget(x),
+    });
+  });
+
+  afterEach(() => {
+    delete window.__NEXUM_FILE_DROP__;
+    delete window.__NEXUM_DESKTOP_SHELL__;
+    delete (document as { elementFromPoint?: unknown }).elementFromPoint;
+  });
+
+  function Pane(props: Partial<DesktopComposerFileDropOptions> & { sessionId: string }) {
+    const { desktopDragActive } = useDesktopComposerFileDrop({
+      allowedRoots: ["C:\\work\\repo"],
+      onAddHostPaths: vi.fn(),
+      onAddFiles: vi.fn(),
+      onError: vi.fn(),
+      ...props,
+    });
+    return (
+      <div data-composer-session-id={props.sessionId} data-testid={`pane-${props.sessionId}`} data-active={String(desktopDragActive)}>
+        <span data-testid={`inner-${props.sessionId}`} />
+      </div>
+    );
+  }
+
+  const active = (id: string) => screen.getByTestId(`pane-${id}`).getAttribute("data-active");
+
+  it("2 分割表示では座標に該当するペインだけをハイライトし、leave で解除する", () => {
+    render(
+      <>
+        <Pane sessionId="s1" />
+        <Pane sessionId="s2" />
+      </>,
+    );
+    hitTarget = (x) => screen.getByTestId(x < 100 ? "inner-s1" : "inner-s2");
+
+    emit({ phase: "enter", x: 50, y: 10, items: [] });
+    expect([active("s1"), active("s2")]).toEqual(["true", "false"]);
+    emit({ phase: "over", x: 150, y: 10 });
+    expect([active("s1"), active("s2")]).toEqual(["false", "true"]);
+    emit({ phase: "leave" });
+    expect([active("s1"), active("s2")]).toEqual(["false", "false"]);
+  });
+
+  it("単一ペインでは座標がコンポーザ外でもそのセッションへフォールバックする", () => {
+    render(<Pane sessionId="s1" />);
+    emit({ phase: "over", x: 500, y: 500 });
+    expect(active("s1")).toBe("true");
+  });
+
+  it("ルート配下はゼロコピー HostPath、境界外ファイルは読み取りステージング、境界外フォルダはエラー案内する", async () => {
+    const onAddHostPaths = vi.fn();
+    const onAddFiles = vi.fn();
+    const onError = vi.fn();
+    const otherHostPaths = vi.fn();
+    readDroppedFile.mockResolvedValue({
+      fileName: "x.txt",
+      mimeType: "text/plain",
+      byteLength: 5,
+      dataBase64: "aGVsbG8=",
+    });
+    render(
+      <>
+        <Pane sessionId="s1" onAddHostPaths={onAddHostPaths} onAddFiles={onAddFiles} onError={onError} />
+        <Pane sessionId="s2" onAddHostPaths={otherHostPaths} />
+      </>,
+    );
+    hitTarget = (x) => screen.getByTestId(x < 100 ? "inner-s1" : "inner-s2");
+
+    emit({ phase: "enter", x: 50, y: 10 });
+    emit({
+      phase: "drop",
+      x: 50,
+      y: 10,
+      items: [
+        { path: "C:\\work\\repo\\src\\a.ts", name: "a.ts", isDirectory: false },
+        { path: "c:/work/repo/docs", name: "docs", isDirectory: true },
+        { path: "C:\\work\\repo-evil\\x.txt", name: "x.txt", isDirectory: false },
+        { path: "D:\\outside", name: "outside", isDirectory: true },
+      ],
+    });
+
+    expect(active("s1")).toBe("false");
+    expect(otherHostPaths).not.toHaveBeenCalled();
+    expect(onAddHostPaths).toHaveBeenCalledWith([
+      { source: "host_path", path: "C:\\work\\repo\\src\\a.ts", kind: "text_file" },
+      { source: "host_path", path: "c:/work/repo/docs", kind: "directory" },
+    ]);
+    expect(readDroppedFile).toHaveBeenCalledWith("C:\\work\\repo-evil\\x.txt");
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("ワークスペース外のフォルダは直接添付できません。"));
+
+    await waitFor(() => expect(onAddFiles).toHaveBeenCalledTimes(1));
+    const [file] = onAddFiles.mock.calls[0][0] as File[];
+    expect(file.name).toBe("x.txt");
+    expect(file.type).toBe("text/plain");
+    expect(file.size).toBe(5);
+  });
+
+  it("アンマウント後に遅延解決した読み取り結果は無視し、購読を解除する", async () => {
+    let resolveRead: (value: DesktopDroppedFileContent) => void = () => {};
+    readDroppedFile.mockReturnValue(new Promise((resolve) => (resolveRead = resolve)));
+    const onAddFiles = vi.fn();
+    const onError = vi.fn();
+    const { unmount } = render(<Pane sessionId="s1" onAddFiles={onAddFiles} onError={onError} />);
+
+    emit({ phase: "drop", x: 1, y: 1, items: [{ path: "/tmp/late.bin", name: "late.bin", isDirectory: false }] });
+    unmount();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveRead({ fileName: "late.bin", mimeType: "", byteLength: 1, dataBase64: "AA==" });
+      await Promise.resolve();
+    });
+    expect(onAddFiles).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("ブラウザの HTML5 ドロップでフォルダを検知した場合はエラー案内し、通常ファイルだけ添付する", () => {
+    const onAddFiles = vi.fn();
+    const onDropError = vi.fn();
+    function WebDropHost() {
+      const { dropHandlers } = useComposerDropAndPaste({ onAddFiles, onDropError });
+      return <div data-testid="web-drop" {...dropHandlers} />;
+    }
+    render(<WebDropHost />);
+    const folder = new File([], "folder");
+    const file = new File(["a"], "a.txt", { type: "text/plain" });
+    fireEvent.drop(screen.getByTestId("web-drop"), {
+      dataTransfer: {
+        types: ["Files"],
+        files: [folder, file],
+        items: [
+          { kind: "file", webkitGetAsEntry: () => ({ isDirectory: true }), getAsFile: () => folder },
+          { kind: "file", webkitGetAsEntry: () => ({ isDirectory: false }), getAsFile: () => file },
+        ],
+      },
+    });
+    expect(onDropError).toHaveBeenCalledWith(
+      "ブラウザではフォルダの直接ドロップに対応していません。「フォルダを添付」ボタンを使用してください。",
+    );
+    expect(onAddFiles).toHaveBeenCalledWith([file]);
   });
 });

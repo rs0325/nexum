@@ -3,10 +3,13 @@ import brand from "virtual:nexum-brand";
 
 export type PromptSendKeybind = "enter" | "mod_enter";
 export type MessageViewMode = "preview" | "raw";
+/** プロンプト入力欄の編集モード。`markdown_live` はブロック単位のライブ整形、`raw` は常時生テキスト。 */
+export type ComposerInputMode = "markdown_live" | "raw";
 
 export interface PromptSettings {
   sendKeybind: PromptSendKeybind;
   defaultMessageViewMode: MessageViewMode;
+  composerInputMode: ComposerInputMode;
 }
 
 const STORAGE_KEY = `${brand.cliName}.promptSettings.v1`;
@@ -14,6 +17,7 @@ const STORAGE_KEY = `${brand.cliName}.promptSettings.v1`;
 const DEFAULT_SETTINGS: PromptSettings = {
   sendKeybind: "enter",
   defaultMessageViewMode: "preview",
+  composerInputMode: "markdown_live",
 };
 
 const listeners = new Set<() => void>();
@@ -50,7 +54,11 @@ function loadFromStorage(): PromptSettings {
       parsed.defaultMessageViewMode === "preview" || parsed.defaultMessageViewMode === "raw"
         ? parsed.defaultMessageViewMode
         : DEFAULT_SETTINGS.defaultMessageViewMode;
-    return { sendKeybind, defaultMessageViewMode };
+    const composerInputMode: ComposerInputMode =
+      parsed.composerInputMode === "markdown_live" || parsed.composerInputMode === "raw"
+        ? parsed.composerInputMode
+        : DEFAULT_SETTINGS.composerInputMode;
+    return { sendKeybind, defaultMessageViewMode, composerInputMode };
   } catch {
     return DEFAULT_SETTINGS;
   }
@@ -83,6 +91,11 @@ export function setPromptSendKeybind(sendKeybind: PromptSendKeybind): void {
 export function setDefaultMessageViewMode(defaultMessageViewMode: MessageViewMode): void {
   if (cachedSettings.defaultMessageViewMode === defaultMessageViewMode) return;
   persist({ ...cachedSettings, defaultMessageViewMode });
+}
+
+export function setComposerInputMode(composerInputMode: ComposerInputMode): void {
+  if (cachedSettings.composerInputMode === composerInputMode) return;
+  persist({ ...cachedSettings, composerInputMode });
 }
 
 export function resetPromptSettingsForTests(): void {
