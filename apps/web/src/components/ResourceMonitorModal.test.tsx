@@ -261,7 +261,7 @@ describe("ResourceMonitorModal", () => {
     expect(callsOf("system.process.terminate")).toEqual([{ pid: 30000 }]);
     const alert = within(screen.getByRole("alertdialog")).getByRole("alert");
     expect(alert.textContent).toContain("操作の権限がありません");
-    expect(alert.textContent).toContain("pid 1 is not managed");
+    expect(alert.textContent).not.toContain("pid 1 is not managed");
   });
 
   it("取得完了から 2 秒後に次回を予約する直列ポーリングで、未完了の間は次を発行しない", async () => {
@@ -345,7 +345,7 @@ describe("ResourceMonitorModal", () => {
       },
     });
     await flush();
-    expect(screen.getByRole("alert").textContent).toContain("sysinfo failed");
+    expect(screen.getByRole("alert").textContent).toBe("内部エラー");
     expect(screen.queryByText("リソース情報を計測しています…")).toBeNull();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);

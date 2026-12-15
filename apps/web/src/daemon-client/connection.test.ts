@@ -243,6 +243,49 @@ describe("DaemonConnection", () => {
     connection.stop();
   });
 
+  it("RPC 失敗・ブートストラップ失敗・WS 切断の lastError に内部値を格納しない", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.endsWith("/health")
+          ? jsonResponse(health)
+          : jsonResponse({
+              jsonrpc: "2.0",
+              id: 1,
+              error: { code: "db_operation_failed", message: "SQLITE_BUSY at /home/dev/.nexum/state.db", data: { table: "x" } },
+            }),
+      ),
+    );
+    const connection = new DaemonConnection(config);
+    connection.start();
+    await vi.waitFor(() => expect(connection.getSnapshot().status).toBe("error"));
+    const rpcError = connection.getSnapshot().lastError ?? "";
+    expect(rpcError).not.toMatch(/db_operation_failed|SQLITE|home|table/);
+    expect(connection.getSnapshot().deviceRevoked).toBe(false);
+    connection.stop();
+
+    const loader = vi.fn(async () => {
+      throw new Error("failed to read C:\Users\dev\AppData\nexum\bootstrap.json: os error 2");
+    });
+    const bootstrapping = new DaemonConnection(null, loader);
+    bootstrapping.start();
+    await vi.waitFor(() => expect(bootstrapping.getSnapshot().status).toBe("error"));
+    expect(bootstrapping.getSnapshot().lastError).toBe("処理に失敗しました。しばらく待ってから再度お試しください。");
+    bootstrapping.stop();
+
+    stubDaemon();
+    const live = new DaemonConnection(config);
+    live.start();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    FakeWebSocket.latest.serverClose();
+    expect(live.getSnapshot()).toMatchObject({
+      status: "reconnecting",
+      lastError: "通信に接続できませんでした。接続状態を確認してください。",
+      deviceRevoked: false,
+    });
+    live.stop();
+  });
+
   it("デーモン停止中は再接続待機になり、手動再接続で即座にやり直す", async () => {
     const fetchMock = vi.fn(async () => {
       throw new TypeError("Failed to fetch");
@@ -251,7 +294,7 @@ describe("DaemonConnection", () => {
     const connection = new DaemonConnection(config);
     connection.start();
     await vi.waitFor(() => expect(connection.getSnapshot().status).toBe("reconnecting"));
-    expect(connection.getSnapshot().lastError).toBe("Failed to fetch");
+    expect(connection.getSnapshot().lastError).toBe("通信に接続できませんでした。接続状態を確認してください。");
 
     stubDaemon();
     connection.reconnect();

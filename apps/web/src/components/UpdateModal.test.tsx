@@ -220,6 +220,7 @@ describe("UpdateModal", () => {
     const alert = screen.getByRole("alert");
     expect(alert.textContent).toContain("アップデートに失敗しました");
     expect(alert.textContent).toContain("signature mismatch");
+    expect(alert.querySelector(".mono")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "再試行" }));
     await act(async () => {});
     expect(bridge.downloadAndInstall).toHaveBeenCalledTimes(1);
@@ -261,5 +262,25 @@ describe("UpdateModal", () => {
     fireEvent.click(screen.getByRole("button", { name: "再確認" }));
     await act(async () => {});
     expect(screen.getByRole("alert").textContent).toContain("window not authorized");
+  });
+
+  it("更新失敗・ブリッジ失敗の内部値（パス・OS 診断・RPC 接頭辞）を表示せず汎用文言に置き換える", async () => {
+    const { bridge, push } = await renderModal(
+      state({ status: "error", errorMessage: "failed to replace C:\Users\dev\nexum.exe: os error 5" }),
+    );
+    let alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("アップデートに失敗しました");
+    expect(alert.textContent).toContain("処理に失敗しました。");
+    expect(alert.textContent).not.toContain("os error");
+    expect(alert.textContent).not.toContain("Users");
+
+    push(state({ status: "up_to_date", availableVersion: null, releaseNotes: null }));
+    bridge.check.mockRejectedValueOnce(new Error("invalid_params: missing field `channel` at line 1 column 2"));
+    fireEvent.click(screen.getByRole("button", { name: "再確認" }));
+    await act(async () => {});
+    alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe("処理に失敗しました。しばらく待ってから再度お試しください。");
+    expect(alert.textContent).not.toContain("invalid_params");
+    expect(alert.textContent).not.toContain("missing field");
   });
 });

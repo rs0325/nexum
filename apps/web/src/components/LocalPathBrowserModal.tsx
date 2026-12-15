@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { FileDialogFilter } from "../desktop-dialog";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import { useLatestRequest } from "../panels/remoteShared";
 import { Icon } from "./icons";
 
@@ -241,7 +242,7 @@ export default function LocalPathBrowserModal({
         {request.failure !== null && (
           <p className="lpb-error" role="alert">
             <strong>{t("pathPicker.error")}</strong>
-            <span className="mono">{request.failure instanceof Error ? request.failure.message : String(request.failure)}</span>
+            <span>{formatUserErrorMessage(request.failure)}</span>
           </p>
         )}
 

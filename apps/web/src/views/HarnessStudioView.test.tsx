@@ -290,7 +290,7 @@ describe("HarnessStudioView", () => {
     const alert = screen.getByRole("alert");
     expect(alert.getAttribute("data-code")).toBe("invalid_harness_config");
     expect(within(alert).getByText("ハーネス設定が不正です")).toBeTruthy();
-    expect(within(alert).getByText("unknown field `bogus`")).toBeTruthy();
+    expect(alert.textContent).toBe("ハーネス設定が不正です");
     expect((screen.getByLabelText("TOML ソース") as HTMLTextAreaElement).value).toBe("bogus = true\n");
     expect(screen.getByRole("tab", { name: "TOML 編集" }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("tab", { name: "Prompt" }).getAttribute("aria-selected")).toBe("false");

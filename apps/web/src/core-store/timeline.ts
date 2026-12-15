@@ -1,4 +1,5 @@
 import type { AttentionKind, NormalizedAgentEvent, TurnStopReason } from "@nexum/rpc-types";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 
 export type ToolCallStatus = "running" | "ok" | "error";
 
@@ -250,7 +251,11 @@ function projectEvent(timeline: SessionTimeline, seqId: number, event: Normalize
         ...(at === undefined ? {} : { finishedAtMs: at }),
       }));
     case "session_error":
-      return addNotice(timeline, seqId, { kind: "session_error", code: event.code, message: event.message });
+      return addNotice(timeline, seqId, {
+        kind: "session_error",
+        code: event.code,
+        message: formatUserErrorMessage(Object.assign(new Error(event.message), { code: event.code })),
+      });
   }
 }
 

@@ -1,3 +1,5 @@
+import { formatUserErrorMessage } from "./errors/formatUserError";
+
 /** OS ネイティブダイアログの拡張子フィルタ（拡張子は先頭ドットなし）。 */
 export interface FileDialogFilter {
   name: string;
@@ -39,6 +41,10 @@ async function invokeDialog(command: string, args: Record<string, unknown>): Pro
   dialogInFlight = true;
   try {
     return await bridge.invoke<PickPathResult>(command, args);
+  } catch (err) {
+    // Web への切替判定に使う未登録エラー以外は、OS・Tauri の生文言を表示用文言へ置き換えて投げ直す。
+    if (isDesktopDialogUnavailableError(err)) throw err;
+    throw new Error(formatUserErrorMessage(err));
   } finally {
     dialogInFlight = false;
   }
@@ -56,6 +62,7 @@ export function isDesktopDialogUnavailableError(error: unknown): boolean {
 /**
  * OS ネイティブのフォルダ選択ダイアログを開く。別のダイアログが開いている間は即キャンセル扱いで返す。
  * ブリッジが無い環境、またはシェル側にコマンドが登録されていない場合は reject する。
+ * その他の失敗は内部値を除いた表示用文言の `Error` で reject する。
  */
 export function pickDesktopDirectory({ title, defaultPath }: PickDirectoryOptions = {}): Promise<PickPathResult> {
   return invokeDialog("desktop_pick_directory", { title, defaultPath });
@@ -64,6 +71,7 @@ export function pickDesktopDirectory({ title, defaultPath }: PickDirectoryOption
 /**
  * OS ネイティブのファイル選択ダイアログを開く。別のダイアログが開いている間は即キャンセル扱いで返す。
  * ブリッジが無い環境、またはシェル側にコマンドが登録されていない場合は reject する。
+ * その他の失敗は内部値を除いた表示用文言の `Error` で reject する。
  */
 export function pickDesktopFile({ title, defaultPath, filters = [] }: PickFileOptions = {}): Promise<PickPathResult> {
   return invokeDialog("desktop_pick_file", { title, defaultPath, filters });

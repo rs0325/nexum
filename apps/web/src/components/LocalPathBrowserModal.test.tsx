@@ -148,7 +148,10 @@ describe("LocalPathBrowserModal", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "再読込" }));
     await settle();
-    expect(screen.getByRole("alert").textContent).toContain("permission_denied: /root");
+    const alertText = screen.getByRole("alert").textContent ?? "";
+    expect(alertText).not.toContain("permission_denied");
+    expect(alertText).not.toContain("/root");
+    expect(alertText).toContain("フォルダを読み込めませんでした");
   });
 
   it("古い応答で一覧を巻き戻さない", async () => {
@@ -201,7 +204,10 @@ describe("LocalPathBrowserModal", () => {
     fireEvent.change(screen.getByLabelText("現在のパス"), { target: { value: "/missing" } });
     fireEvent.click(screen.getByRole("button", { name: "移動" }));
     await settle();
-    expect(screen.getByRole("alert").textContent).toContain("not_found: /missing");
+    const alertText = screen.getByRole("alert").textContent ?? "";
+    expect(alertText).not.toContain("not_found");
+    expect(alertText).not.toContain("/missing");
+    expect(alertText).toContain("フォルダを読み込めませんでした");
     fireEvent.click(screen.getByLabelText("隠しファイルを表示"));
     await settle();
     expect(browse).toHaveBeenLastCalledWith({ path: "/home/me", include_files: false, include_hidden: true });

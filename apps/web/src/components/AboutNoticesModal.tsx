@@ -3,6 +3,7 @@ import brand from "virtual:nexum-brand";
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { checkForUpdates, refreshUpdaterState, shouldShowUpdatePill, useUpdater } from "../desktop-updater";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import { FailureNotice, Modal, Section } from "../views/RemotePwaShared";
 import { useAction } from "./useAction";
 
@@ -90,7 +91,7 @@ function UpdateStatus({ onOpenUpdater }: { onOpenUpdater?: () => void }) {
         {state.status === "error" && (
           <span className="about-update-error" role="alert">
             {t("updater.errorTitle")}
-            {state.errorMessage && `: ${state.errorMessage}`}
+            {state.errorMessage && `: ${formatUserErrorMessage(state.errorMessage)}`}
           </span>
         )}
         {action.failure !== null && <FailureNotice failure={action.failure} />}
