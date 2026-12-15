@@ -20,7 +20,6 @@ import {
   resetRightPanePrefsForTests,
   setLeftPaneOpen,
   setRightPaneOpen,
-  setRightPaneTab,
   setSectionCollapsed,
   toggleRightPane,
 } from "./rightPanePrefs";
@@ -197,11 +196,7 @@ function makeActions(): { [K in keyof RightPaneActions]: ReturnType<typeof vi.fn
 
 function renderPane(overrides: Partial<RightInspectorPaneProps> = {}) {
   const actions = makeActions();
-  const rpc = vi.fn(async (method: string) => {
-    if (method === "github.summary") return githubReady();
-    if (method === "usage.summary") return usageResult();
-    throw new Error(`unexpected ${method}`);
-  });
+  const rpc = vi.fn();
   const props: RightInspectorPaneProps = {
     workspace,
     activeSessionId: "s-active",
@@ -228,6 +223,7 @@ function renderPane(overrides: Partial<RightInspectorPaneProps> = {}) {
         status: "running",
         driver_id: "codex",
         model_override: "gpt-5",
+        reasoning_effort: "high",
         last_turn_started_at_ms: NOW - 29_000,
       }),
       session({ session_id: "child-old", parent_session_id: "parent", title: "古い子", status: "stopped" }),
@@ -257,6 +253,22 @@ function renderPane(overrides: Partial<RightInspectorPaneProps> = {}) {
   };
   const view = render(<RightInspectorPane {...props} />);
   return { ...view, actions, rpc, props };
+}
+
+function renderGithub(rpc = vi.fn(async () => githubReady()), onOpenUrl?: (url: string) => void) {
+  const actions = makeActions();
+  const view = render(
+    <GithubInspectorTab workspace={workspace} rpc={rpc as unknown as RpcCaller} actions={actions} onOpenUrl={onOpenUrl} />,
+  );
+  return { ...view, actions, rpc };
+}
+
+function renderUsage(overrides: Partial<Parameters<typeof UsageQuotaTab>[0]> = {}) {
+  const rpc = vi.fn(async () => usageResult());
+  const view = render(
+    <UsageQuotaTab workspace={workspace} activeSessionId="s-active" rpc={rpc as unknown as RpcCaller} {...overrides} />,
+  );
+  return { ...view, rpc };
 }
 
 function deferred<T>() {
@@ -290,20 +302,18 @@ afterEach(() => {
 });
 
 describe("rightPanePrefs", () => {
-  it("左右ペイン開閉・タブ・折りたたみ状態を localStorage へ永続化して再読込で復元する", () => {
-    expect(getRightPanePrefs()).toMatchObject({ leftOpen: true, rightOpen: false, tab: "workspace" });
+  it("左右ペイン開閉・折りたたみ状態を localStorage へ永続化して再読込で復元する", () => {
+    expect(getRightPanePrefs()).toEqual({ leftOpen: true, rightOpen: false, collapsed: {} });
     const before = getRightPanePrefs();
     expect(getRightPanePrefs()).toBe(before);
 
     setLeftPaneOpen(false);
     toggleRightPane();
-    setRightPaneTab("usage");
     setSectionCollapsed("terminals", true);
 
     expect(localStorage.getItem(LEFT_PANE_OPEN_KEY)).toBe("false");
     expect(localStorage.getItem(RIGHT_PANE_OPEN_KEY)).toBe("true");
     expect(JSON.parse(localStorage.getItem(RIGHT_PANE_PREFS_KEY) ?? "{}")).toEqual({
-      tab: "usage",
       collapsed: { terminals: true },
     });
 
@@ -311,15 +321,26 @@ describe("rightPanePrefs", () => {
     expect(getRightPanePrefs()).toEqual({
       leftOpen: false,
       rightOpen: true,
-      tab: "usage",
       collapsed: { terminals: true },
+    });
+  });
+
+  it("旧版が保存した tab を含む設定 JSON から折りたたみ状態だけを引き継ぐ", () => {
+    localStorage.setItem(RIGHT_PANE_OPEN_KEY, "true");
+    localStorage.setItem(RIGHT_PANE_PREFS_KEY, JSON.stringify({ tab: "usage", collapsed: { worktrees: true, bogus: "x" } }));
+    resetRightPanePrefsForTests();
+    expect(getRightPanePrefs()).toEqual({ leftOpen: true, rightOpen: true, collapsed: { worktrees: true } });
+
+    setSectionCollapsed("terminals", true);
+    expect(JSON.parse(localStorage.getItem(RIGHT_PANE_PREFS_KEY) ?? "{}")).toEqual({
+      collapsed: { worktrees: true, terminals: true },
     });
   });
 
   it("localStorage の読み書き例外と破損 JSON でも既定値で動作する", () => {
     localStorage.setItem(RIGHT_PANE_PREFS_KEY, "{broken");
     resetRightPanePrefsForTests();
-    expect(getRightPanePrefs().tab).toBe("workspace");
+    expect(getRightPanePrefs()).toEqual({ leftOpen: true, rightOpen: false, collapsed: {} });
 
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("denied");
@@ -338,16 +359,24 @@ describe("rightPanePrefs", () => {
       throw new Error("SecurityError");
     });
     expect(() => resetRightPanePrefsForTests()).not.toThrow();
-    expect(getRightPanePrefs()).toMatchObject({ leftOpen: true, rightOpen: false, tab: "workspace" });
-    expect(() => setRightPaneTab("github")).not.toThrow();
-    expect(getRightPanePrefs().tab).toBe("github");
+    expect(getRightPanePrefs()).toMatchObject({ leftOpen: true, rightOpen: false });
+    expect(() => setSectionCollapsed("issues", true)).not.toThrow();
+    expect(getRightPanePrefs().collapsed).toEqual({ issues: true });
   });
 });
 
-describe("RightInspectorPane / ワークスペースタブ", () => {
-  it("遅延チャンク署名を持ち、閉じるボタンで onClose を呼ぶ", () => {
-    const { container, props } = renderPane();
+describe("RightInspectorPane", () => {
+  it("遅延チャンク署名を持ち、タブを持たず 3 セクションに専念し、閉じるボタンで onClose を呼ぶ", () => {
+    const { container, props, rpc } = renderPane();
     expect(container.querySelector("[data-right-inspector-root]")).not.toBeNull();
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(screen.getByRole("heading", { name: "インスペクター" })).toBeTruthy();
+    expect(Array.from(container.querySelectorAll(".nx-ri-body > .nx-ri-section")).map((el) => el.getAttribute("data-section"))).toEqual([
+      "worktrees",
+      "terminals",
+      "subagents",
+    ]);
+    expect(rpc).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "右ペインの表示を切り替え" }));
     expect(props.onClose).toHaveBeenCalledTimes(1);
   });
@@ -411,9 +440,11 @@ describe("RightInspectorPane / ワークスペースタブ", () => {
     const child = container.querySelector('[data-agent-row="session:child-run"]') as HTMLElement;
     expect(within(child).getByText("29秒")).toBeTruthy();
     expect(child.querySelector('[data-model-brand="openai"]')).not.toBeNull();
+    expect(within(child).getByText("GPT-5 · High")).toBeTruthy();
     const stage = container.querySelector('[data-agent-row="stage:run-1:build"]') as HTMLElement;
     expect(within(stage).getByText("02:14")).toBeTruthy();
     expect(stage.querySelector('[data-model-brand="anthropic"]')).not.toBeNull();
+    expect(within(stage).getByText("Claude Code CLI")).toBeTruthy();
 
     act(() => {
       vi.advanceTimersByTime(1000);
@@ -444,6 +475,15 @@ describe("RightInspectorPane / ワークスペースタブ", () => {
 
   it("非稼働の子セッションに紐づく waiting_gate ステージを重複排除で消さない", () => {
     const { container } = renderPane({
+      sessions: [
+        session({
+          session_id: "child-old",
+          parent_session_id: "parent",
+          status: "stopped",
+          model_override: "claude-opus-4-6",
+          reasoning_effort: "high",
+        }),
+      ],
       workflowRuns: [
         run({
           workflow_run_id: "run-g",
@@ -467,6 +507,7 @@ describe("RightInspectorPane / ワークスペースタブ", () => {
     const stage = container.querySelector('[data-agent-row="stage:run-g:gate"]') as HTMLElement;
     expect(stage).not.toBeNull();
     expect(within(stage).getByText("承認待ち")).toBeTruthy();
+    expect(within(stage).getByText("Claude Opus 4.6 · High")).toBeTruthy();
   });
 
   it("稼働 0 件・折りたたみ中はタイマーを起動せず、アンマウント時に clearInterval する", () => {
@@ -499,10 +540,9 @@ describe("RightInspectorPane / ワークスペースタブ", () => {
   });
 });
 
-describe("RightInspectorPane / GitHub タブ", () => {
+describe("GithubInspectorTab", () => {
   it("マイルストーン進捗と Issue を表示し、状態・ラベルで絞り込み、https 以外のリンクを無効化する", async () => {
-    setRightPaneTab("github");
-    const { rpc, actions, container } = renderPane();
+    const { rpc, actions, container } = renderGithub();
 
     await screen.findByText("右ペインを追加");
     expect(rpc).toHaveBeenCalledWith("github.summary", { workspace_id: "ws1", state_filter: "open", force_refresh: false });
@@ -541,13 +581,12 @@ describe("RightInspectorPane / GitHub タブ", () => {
   });
 
   it("gh 未認証や RPC 失敗でもクラッシュせず案内カードと再読み込みを表示する", async () => {
-    setRightPaneTab("github");
     const rpc = vi
       .fn()
       .mockResolvedValueOnce({ ...githubReady(), status: "gh_unauthenticated", issues: [], milestones: [] })
       .mockRejectedValueOnce(new Error("daemon offline"))
       .mockResolvedValue(githubReady());
-    renderPane({ rpc: rpc as unknown as RpcCaller });
+    renderGithub(rpc);
 
     const card = await screen.findByRole("status");
     expect(card.getAttribute("data-status")).toBe("gh_unauthenticated");
@@ -560,6 +599,32 @@ describe("RightInspectorPane / GitHub タブ", () => {
     fireEvent.click(screen.getByRole("button", { name: "再読み込み" }));
     expect(await screen.findByText("右ペインを追加")).toBeTruthy();
     expect(rpc).toHaveBeenLastCalledWith("github.summary", expect.objectContaining({ force_refresh: true }));
+  });
+
+  it("onOpenUrl 指定時は修飾キーなしの左クリックだけを委譲し、未指定時は外部リンクのまま開く", async () => {
+    const prevented: boolean[] = [];
+    const record = (event: Event) => {
+      prevented.push(event.defaultPrevented);
+      event.preventDefault();
+    };
+    window.addEventListener("click", record);
+    try {
+      const onOpenUrl = vi.fn();
+      const view = renderGithub(undefined, onOpenUrl);
+      const link = await screen.findByRole("link", { name: /右ペインを追加/ });
+      expect(link.getAttribute("target")).toBe("_blank");
+      fireEvent.click(link);
+      expect(onOpenUrl).toHaveBeenCalledWith("https://github.com/owner/repo/issues/12");
+      fireEvent.click(link, { ctrlKey: true });
+      expect(onOpenUrl).toHaveBeenCalledTimes(1);
+      view.unmount();
+
+      renderGithub();
+      fireEvent.click(await screen.findByRole("link", { name: /右ペインを追加/ }));
+      expect(prevented).toEqual([true, false, false]);
+    } finally {
+      window.removeEventListener("click", record);
+    }
   });
 
   it("safeExternalUrl は認証情報・制御文字を含まない https のみを正規化して許可する", () => {
@@ -612,10 +677,9 @@ describe("RightInspectorPane / GitHub タブ", () => {
   });
 });
 
-describe("RightInspectorPane / 使用量タブ", () => {
-  it("スコープ・期間を切り替えてトークンとコストを表示し、予算ゲージと ModelIcon を描画する", async () => {
-    setRightPaneTab("usage");
-    const { rpc, container } = renderPane();
+describe("UsageQuotaTab", () => {
+  it("スコープ・期間を切り替えてトークンとコストを表示し、予算リングゲージと ModelIcon を描画する", async () => {
+    const { rpc, container } = renderUsage();
 
     await waitFor(() => expect(container.querySelector('[data-scope="session"]')).not.toBeNull());
     const call = rpc.mock.calls[0] as unknown as [string, Record<string, unknown>];
@@ -636,10 +700,15 @@ describe("RightInspectorPane / 使用量タブ", () => {
     fireEvent.click(screen.getByRole("button", { name: "今月" }));
     expect(within(metrics()).getByText("2,000")).toBeTruthy();
 
-    const gauges = container.querySelectorAll(".nx-ri-gauge");
-    expect(Array.from(gauges).map((g) => g.getAttribute("data-level"))).toEqual(["warn", "ok", "over"]);
-    expect(screen.getByRole("progressbar", { name: "推定コスト" }).getAttribute("aria-valuenow")).toBe("125");
-    expect(screen.getByText("残り $0.00")).toBeTruthy();
+    const gauges = container.querySelectorAll('.nx-usage-gauges [role="progressbar"]');
+    expect(Array.from(gauges).map((g) => [g.getAttribute("aria-label"), g.getAttribute("data-level")])).toEqual([
+      ["ターン数", "warn"],
+      ["入力トークン", "ok"],
+      ["推定コスト", "over"],
+    ]);
+    const cost = screen.getByRole("progressbar", { name: "推定コスト" });
+    expect(cost.getAttribute("aria-valuenow")).toBe("125");
+    expect(within(cost).getByText("$2.50 / $2.00 · 残り $0.00")).toBeTruthy();
 
     const row = container.querySelector('[data-usage-session="s-active"]') as HTMLElement;
     expect(row.querySelector('[data-model-brand="openai"]')).not.toBeNull();
@@ -650,8 +719,7 @@ describe("RightInspectorPane / 使用量タブ", () => {
   });
 
   it("セッション未選択時はセッションスコープを無効化してワークスペース集計を表示する", async () => {
-    setRightPaneTab("usage");
-    const { container } = renderPane({ activeSessionId: null });
+    const { container } = renderUsage({ activeSessionId: null });
     await waitFor(() => expect(container.querySelector('[data-scope="workspace"]')).not.toBeNull());
     expect((screen.getByRole("button", { name: "現在のセッション" }) as HTMLButtonElement).disabled).toBe(true);
   });
