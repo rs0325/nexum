@@ -398,9 +398,17 @@ pub async fn run_pty_host(
                                                 cols,
                                                 rows,
                                             } => {
+                                                let session_id = raw
+                                                    .payload
+                                                    .get("session_id")
+                                                    .and_then(Value::as_str)
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_owned);
                                                 match spawn_local_pty(
                                                     pty_id,
                                                     workspace_id,
+                                                    session_id,
                                                     shell,
                                                     cwd,
                                                     cols,
@@ -618,10 +626,11 @@ pub async fn run_pty_host(
     Ok(())
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn spawn_local_pty(
     pty_id: String,
     workspace_id: String,
+    session_id: Option<String>,
     shell: Option<String>,
     cwd: String,
     cols: u16,
@@ -682,7 +691,7 @@ fn spawn_local_pty(
     let info = PtyInfo {
         pty_id: pty_id.clone(),
         workspace_id,
-        session_id: None,
+        session_id,
         cwd: canonical_cwd.to_string_lossy().into_owned(),
         shell: resolved_shell,
         cols: clamped_cols,

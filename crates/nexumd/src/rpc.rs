@@ -389,10 +389,97 @@ async fn handle_workspace_list(state: &Arc<AppState>) -> Result<Value, RpcError>
     to_json_value(WorkspaceListResult { workspaces })
 }
 
+/// Scratch（ワークスペースなし）用の一時ワークスペース ID 定数。
+pub const SCRATCH_WORKSPACE_ID: &str = "ws_scratch";
+const SCRATCH_WORKSPACE_ALIAS: &str = "__scratch__";
+const SCRATCH_WORKSPACE_DEFAULT_NAME: &str = "ワークスペースなし";
+
+/// Scratch（ワークスペースなし）用の一時ワークスペースを冪等に取得または作成する。
+pub async fn ensure_scratch_workspace(state: &AppState) -> Result<WorkspaceRecord, RpcError> {
+    if let Some(existing) = state.storage.get_scratch_workspace().await? {
+        let _ = tokio::fs::create_dir_all(&existing.root_path).await;
+        return Ok(existing);
+    }
+
+    let scratch_dir = state.data_dir.join("scratch-workspace");
+    tokio::fs::create_dir_all(&scratch_dir)
+        .await
+        .map_err(|err| {
+            RpcError::new(
+                ErrorCode::InternalError,
+                format!("failed to create scratch workspace directory: {err}"),
+            )
+        })?;
+
+    let canonical = validate_workspace_root(&scratch_dir)?;
+    let root_path_str = canonical.to_string_lossy().into_owned();
+
+    if let Some(existing_by_path) = state
+        .storage
+        .get_workspace_by_root_path(&root_path_str)
+        .await?
+        && existing_by_path.is_scratch_workspace()
+    {
+        return Ok(existing_by_path);
+    }
+
+    let workspace_id = match state.storage.get_workspace(SCRATCH_WORKSPACE_ID).await? {
+        Some(existing) if existing.is_scratch_workspace() => return Ok(existing),
+        Some(_) => new_id("ws"),
+        None => SCRATCH_WORKSPACE_ID.to_owned(),
+    };
+
+    let now = unix_time_ms();
+    let record = WorkspaceRecord {
+        workspace_id,
+        name: SCRATCH_WORKSPACE_DEFAULT_NAME.to_owned(),
+        root_path: root_path_str,
+        is_git_repo: false,
+        dock_layout_json: None,
+        sort_order: -1,
+        is_collapsed: false,
+        is_scratch: Some(true),
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+
+    let persisted = match state.storage.create_workspace(&record).await {
+        Ok(ws) => ws,
+        Err(err) => {
+            // 同時呼び出しのレース時は既存 Scratch ワークスペースを再取得して冪等に解決する。
+            if let Some(existing) = state.storage.get_scratch_workspace().await? {
+                return Ok(existing);
+            }
+            return Err(err.into());
+        }
+    };
+
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::WorkspaceUpdated {
+                workspace: persisted.clone(),
+            },
+        )
+        .await;
+    state
+        .orchestrator
+        .sync_workspace_roots_to_active_workers()
+        .await;
+
+    Ok(persisted)
+}
+
 async fn handle_workspace_create(
     state: &Arc<AppState>,
     params: WorkspaceCreateParams,
 ) -> Result<Value, RpcError> {
+    if params.is_scratch == Some(true) && params.root_path.trim().is_empty() {
+        let scratch = ensure_scratch_workspace(state).await?;
+        return to_json_value(scratch);
+    }
+
     let canonical = validate_workspace_root(Path::new(&params.root_path))?;
     let root_path_str = canonical.to_string_lossy().into_owned();
     let is_git_repo = state
@@ -965,18 +1052,15 @@ async fn handle_session_create(
     state: &Arc<AppState>,
     params: SessionCreateParams,
 ) -> Result<Value, RpcError> {
-    let workspace_id = params
+    let workspace = match params
         .workspace_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            RpcError::new(
-                ErrorCode::InvalidParams,
-                "workspace_id is required".to_owned(),
-            )
-        })?;
-    let workspace = get_workspace_or_not_found(state, workspace_id).await?;
+        .filter(|s| !s.is_empty() && *s != SCRATCH_WORKSPACE_ALIAS)
+    {
+        Some(workspace_id) => get_workspace_or_not_found(state, workspace_id).await?,
+        None => ensure_scratch_workspace(state).await?,
+    };
 
     // 認証二層分離: 外部 PlanCli / Mock ドライバーへ内蔵ハーネス設定・役割を混在指定することを禁止
     if params.driver_id != BUILTIN_HARNESS_DRIVER_ID
@@ -1287,10 +1371,42 @@ async fn handle_pty_create(
         None => PathBuf::from(&workspace.root_path),
     };
 
+    let validated_session_id = match params
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(session_id) => {
+            let session = state
+                .storage
+                .get_session(session_id)
+                .await?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::InvalidParams,
+                        format!("session not found for PTY: {session_id}"),
+                    )
+                })?;
+            if session.workspace_id != workspace.workspace_id {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "session '{session_id}' does not belong to workspace '{}'",
+                        workspace.workspace_id
+                    ),
+                ));
+            }
+            Some(session.session_id)
+        }
+        None => None,
+    };
+
     let info = state
         .pty_manager
-        .create_pty(
+        .create_pty_with_session(
             workspace.workspace_id,
+            validated_session_id,
             cwd,
             params.cols,
             params.rows,

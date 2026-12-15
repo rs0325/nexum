@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nexum_contracts::{DriverTurnInput, NormalizedAgentEvent, SessionCompactionRecord};
+use nexum_contracts::{
+    DriverTurnInput, NormalizedAgentEvent, PermissionMode, SessionCompactionRecord,
+};
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::new_id;
 use nexum_core::lease::{RemoteExecOutput, RemoteTargetExecPort};
@@ -747,6 +749,13 @@ pub async fn run_session_host(
                                             }
                                         }
 
+                                        let permission_mode = raw
+                                            .payload
+                                            .get("permission_mode")
+                                            .cloned()
+                                            .and_then(|v| serde_json::from_value::<PermissionMode>(v).ok())
+                                            .unwrap_or_default();
+
                                         let spec = SessionStartSpec {
                                             session_id: session_id.clone(),
                                             driver_id: driver_id.clone(),
@@ -756,7 +765,7 @@ pub async fn run_session_host(
                                             model_override,
                                             harness_name,
                                             harness_role,
-                                            permission_mode: nexum_contracts::PermissionMode::default(),
+                                            permission_mode,
                                         };
                                         let (tx, rx) = mpsc::channel(DRIVER_EVENT_CHANNEL_CAPACITY);
 

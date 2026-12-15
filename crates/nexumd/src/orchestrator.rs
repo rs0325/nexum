@@ -24,9 +24,8 @@ use nexum_harness::ports::BuiltinMcpToolBridge;
 use nexum_lease::LeaseEngine;
 use nexum_storage::{SessionMessageEntry, SqliteStorage, StorageError};
 use nexum_worker::{
-    SecretSyncEntry, ShadowRuntimeManager, StartSessionParams, WorkerClient, WorkerClientEvent,
-    WorkerError, WorkerMetadata, WorkerMode, WorkerSequencedEvent, WorkerSessionEvent,
-    remove_worker_dir_safely,
+    SecretSyncEntry, ShadowRuntimeManager, WorkerClient, WorkerClientEvent, WorkerError,
+    WorkerMetadata, WorkerMode, WorkerSequencedEvent, WorkerSessionEvent, remove_worker_dir_safely,
 };
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -674,7 +673,7 @@ impl SessionOrchestrator {
             .send_turn(DriverTurnInput {
                 turn_id: turn_id.clone(),
                 prompt: driver_prompt,
-                permission_mode: nexum_contracts::PermissionMode::default(),
+                permission_mode: session.effective_permission_mode(),
             })
             .await
         {
@@ -1734,23 +1733,40 @@ impl SessionOrchestrator {
 
             let workspace_roots = self.collect_workspace_roots_map().await;
             let builtin_mcp_tools = ctx.builtin_mcp_bridge.tool_definitions();
+            let start_payload = serde_json::json!({
+                "session_id": session.session_id,
+                "driver_id": session.driver_id,
+                "target": session.target,
+                "resume_external_id": session.external_session_id,
+                "fork_session": fork_session,
+                "model_override": session.model_override,
+                "harness_name": session.harness_name,
+                "harness_role": session.harness_role,
+                "permission_mode": session.effective_permission_mode(),
+                "provider_endpoint_overrides": ctx.provider_endpoint_overrides,
+                "workspace_roots": workspace_roots,
+                "builtin_mcp_tools": builtin_mcp_tools,
+            });
             let external_id = match client
-                .start_session(StartSessionParams {
-                    session_id: session.session_id.clone(),
-                    driver_id: session.driver_id.clone(),
-                    target: session.target.clone(),
-                    resume_external_id: session.external_session_id.clone(),
-                    fork_session,
-                    model_override: session.model_override.clone(),
-                    harness_name: session.harness_name.clone(),
-                    harness_role: session.harness_role.clone(),
-                    provider_endpoint_overrides: ctx.provider_endpoint_overrides.clone(),
-                    workspace_roots,
-                    builtin_mcp_tools,
-                })
+                .send_raw_command("start_session", start_payload)
                 .await
             {
-                Ok(ext) => ext,
+                Ok(resp) if resp.ok => resp
+                    .payload
+                    .as_ref()
+                    .and_then(|v| v.get("external_session_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                Ok(resp) => {
+                    let _ = client.shutdown().await;
+                    let msg = resp
+                        .message
+                        .unwrap_or_else(|| "worker start_session returned error".to_owned());
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InternalError,
+                        format!("worker start_session failed: {msg}"),
+                    ));
+                }
                 Err(err) => {
                     let _ = client.shutdown().await;
                     return Err(OrchestratorError::new(

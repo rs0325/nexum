@@ -25,10 +25,9 @@ use nexum_drivers::pty::{
 use nexum_harness::ports::{BuiltinMcpToolBridge, SubagentSpawnRequest, SubagentSpawner};
 use nexum_storage::SqliteStorage;
 use nexum_worker::{
-    PtyAttachSnapshot, SecretSyncEntry, ShadowRuntimeManager, StartPtyParams,
-    WorkerCallbackHandler, WorkerCallbackRequest, WorkerCallbackResponse, WorkerClient,
-    WorkerClientEvent, WorkerError, WorkerMetadata, WorkerMode, is_pid_alive,
-    remove_worker_dir_safely,
+    PtyAttachSnapshot, SecretSyncEntry, ShadowRuntimeManager, WorkerCallbackHandler,
+    WorkerCallbackRequest, WorkerCallbackResponse, WorkerClient, WorkerClientEvent, WorkerError,
+    WorkerMetadata, WorkerMode, is_pid_alive, remove_worker_dir_safely,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -552,15 +551,39 @@ impl DaemonPtyManager {
         rows: u16,
         shell: Option<String>,
     ) -> Result<PtyInfo, PtyError> {
+        self.create_pty_with_session(workspace_id, None, cwd, cols, rows, shell)
+            .await
+    }
+
+    /// 任意のセッション ID 紐づけ付きで新規 PTY を作成する（`Detached` 時は専用 PTY ワーカーを起動）。
+    pub async fn create_pty_with_session(
+        &self,
+        workspace_id: String,
+        session_id: Option<String>,
+        cwd: PathBuf,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+    ) -> Result<PtyInfo, PtyError> {
         let Some(runtime_manager) = self.runtime_manager.as_ref() else {
-            return self
-                .in_process
-                .create_pty(workspace_id, cwd, cols, rows, shell);
+            return self.in_process.create_pty_with_session(
+                workspace_id,
+                session_id,
+                cwd,
+                cols,
+                rows,
+                shell,
+            );
         };
         if !matches!(self.worker_mode, WorkerMode::Detached { .. }) {
-            return self
-                .in_process
-                .create_pty(workspace_id, cwd, cols, rows, shell);
+            return self.in_process.create_pty_with_session(
+                workspace_id,
+                session_id,
+                cwd,
+                cols,
+                rows,
+                shell,
+            );
         }
 
         // シェル指定と作業ディレクトリの事前検証
@@ -579,23 +602,42 @@ impl DaemonPtyManager {
                 .await
                 .map_err(|err| PtyError::SpawnFailed(err.to_string()))?;
 
-        let snapshot = match client
-            .start_pty(StartPtyParams {
-                pty_id: pty_id.clone(),
-                workspace_id,
-                shell,
-                cwd: cwd.to_string_lossy().into_owned(),
-                cols: clamped_cols,
-                rows: clamped_rows,
-            })
-            .await
-        {
-            Ok(snap) => snap,
-            Err(err) => {
-                let _ = client.shutdown().await;
-                return Err(PtyError::SpawnFailed(err.to_string()));
-            }
-        };
+        let start_payload = json!({
+            "pty_id": pty_id,
+            "workspace_id": workspace_id,
+            "session_id": session_id,
+            "shell": shell,
+            "cwd": cwd.to_string_lossy().into_owned(),
+            "cols": clamped_cols,
+            "rows": clamped_rows,
+        });
+        let snapshot: PtyAttachSnapshot =
+            match client.send_raw_command("start_pty", start_payload).await {
+                Ok(resp) if resp.ok => match resp
+                    .payload
+                    .ok_or_else(|| "start_pty response missing PtyAttachSnapshot".to_owned())
+                    .and_then(|val| {
+                        serde_json::from_value::<PtyAttachSnapshot>(val)
+                            .map_err(|err| format!("invalid PtyAttachSnapshot: {err}"))
+                    }) {
+                    Ok(snap) => snap,
+                    Err(msg) => {
+                        let _ = client.shutdown().await;
+                        return Err(PtyError::SpawnFailed(msg));
+                    }
+                },
+                Ok(resp) => {
+                    let _ = client.shutdown().await;
+                    let msg = resp
+                        .message
+                        .unwrap_or_else(|| "start_pty worker command failed".to_owned());
+                    return Err(PtyError::SpawnFailed(msg));
+                }
+                Err(err) => {
+                    let _ = client.shutdown().await;
+                    return Err(PtyError::SpawnFailed(err.to_string()));
+                }
+            };
 
         let info = snapshot.info.clone();
         self.register_detached_pty(client, attach_info.metadata.runtime_key, snapshot, event_rx);
@@ -832,11 +874,12 @@ impl DaemonPtyManager {
                 root_pids.push(shell_pid);
             }
             let primary_pid = root_pids.first().copied();
+            let session_id = info.session_id.clone();
             list.push(TrackedPtyEntry {
                 info,
                 root_pid: primary_pid,
                 root_pids,
-                session_id: None,
+                session_id,
             });
         }
         list

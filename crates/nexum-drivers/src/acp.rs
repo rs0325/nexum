@@ -14,13 +14,13 @@ use agent_client_protocol::v1::schema::{
     NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResumeSessionRequest, SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
-    StopReason, ToolCallContent, ToolCallStatus,
+    StopReason, ToolCallContent, ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use nexum_contracts::{
     AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, AuthLayer,
     DriverAvailability, DriverCapabilities, DriverTurnInput, ExecutionTarget, NormalizedAgentEvent,
-    TurnStopReason,
+    PermissionMode, TurnStopReason,
 };
 use nexum_core::brand::BrandConfig;
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
@@ -179,6 +179,7 @@ impl AgentDriver for AcpDriver {
             let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
 
             let active_turn_id = Arc::new(RwLock::new(None::<String>));
+            let current_permission_mode = Arc::new(RwLock::new(spec.permission_mode));
             let is_shutting_down = Arc::new(AtomicBool::new(false));
             let is_cancelling_turn = Arc::new(AtomicBool::new(false));
             let pending_permissions: PendingPermissionMap =
@@ -187,6 +188,7 @@ impl AgentDriver for AcpDriver {
             let notif_turn_id = Arc::clone(&active_turn_id);
             let notif_event_tx = event_tx.clone();
             let req_turn_id = Arc::clone(&active_turn_id);
+            let req_permission_mode = Arc::clone(&current_permission_mode);
             let req_shutting_down = Arc::clone(&is_shutting_down);
             let req_cancelling_turn = Arc::clone(&is_cancelling_turn);
             let req_pending_permissions = Arc::clone(&pending_permissions);
@@ -234,6 +236,7 @@ impl AgentDriver for AcpDriver {
                                 req,
                                 responder,
                                 &req_turn_id,
+                                &req_permission_mode,
                                 &req_shutting_down,
                                 &req_cancelling_turn,
                                 &req_pending_permissions,
@@ -350,6 +353,7 @@ impl AgentDriver for AcpDriver {
                 external_session_id,
                 connection,
                 active_turn_id,
+                current_permission_mode,
                 is_shutting_down,
                 is_cancelling_turn,
                 pending_permissions,
@@ -437,6 +441,7 @@ struct AcpLiveSession {
     external_session_id: String,
     connection: agent_client_protocol::v1::ConnectionTo<Agent>,
     active_turn_id: Arc<RwLock<Option<String>>>,
+    current_permission_mode: Arc<RwLock<PermissionMode>>,
     is_shutting_down: Arc<AtomicBool>,
     is_cancelling_turn: Arc<AtomicBool>,
     pending_permissions: PendingPermissionMap,
@@ -493,6 +498,9 @@ impl LiveSession for AcpLiveSession {
 
             let turn_id = input.turn_id;
             self.is_cancelling_turn.store(false, Ordering::SeqCst);
+            if let Ok(mut perm_guard) = self.current_permission_mode.write() {
+                *perm_guard = input.permission_mode;
+            }
             if let Ok(mut turn_guard) = self.active_turn_id.write() {
                 *turn_guard = Some(turn_id.clone());
             }
@@ -816,12 +824,584 @@ async fn cancel_active_turn(
     false
 }
 
-/// ACP `session/request_permission` をノンブロッキングで捕捉し、AttentionRequired を送出する。
+/// ACP `session/request_permission` を現在の `PermissionMode` に従って評価する。
+///
+/// 自動応答すべき場合は `Some(RequestPermissionOutcome)` を返し、
+/// 人間の承認待ち（`AttentionRequired`）へ送るべき場合は `None` を返す。
+pub(crate) fn evaluate_acp_permission_auto_outcome(
+    mode: PermissionMode,
+    req: &RequestPermissionRequest,
+) -> Option<RequestPermissionOutcome> {
+    match mode {
+        PermissionMode::ApprovalRequired => None,
+        PermissionMode::FullAccess => select_permission_option(
+            &req.options,
+            &[
+                PermissionOptionKind::AllowAlways,
+                PermissionOptionKind::AllowOnce,
+            ],
+        ),
+        PermissionMode::Auto => {
+            if is_dangerous_acp_request(req) {
+                None
+            } else {
+                select_permission_option(
+                    &req.options,
+                    &[
+                        PermissionOptionKind::AllowOnce,
+                        PermissionOptionKind::AllowAlways,
+                    ],
+                )
+            }
+        }
+        PermissionMode::AutoEdit => {
+            if classify_acp_tool_kind(req) == ClassifiedAcpToolKind::Edit
+                && !is_dangerous_acp_request(req)
+            {
+                select_permission_option(
+                    &req.options,
+                    &[
+                        PermissionOptionKind::AllowOnce,
+                        PermissionOptionKind::AllowAlways,
+                    ],
+                )
+            } else {
+                None
+            }
+        }
+        PermissionMode::Plan => match classify_acp_tool_kind(req) {
+            ClassifiedAcpToolKind::ReadOnly => select_permission_option(
+                &req.options,
+                &[
+                    PermissionOptionKind::AllowOnce,
+                    PermissionOptionKind::AllowAlways,
+                ],
+            ),
+            ClassifiedAcpToolKind::Fetch => None,
+            ClassifiedAcpToolKind::Edit
+            | ClassifiedAcpToolKind::ExecuteOrDelete
+            | ClassifiedAcpToolKind::Other => Some(
+                select_permission_option(
+                    &req.options,
+                    &[
+                        PermissionOptionKind::RejectOnce,
+                        PermissionOptionKind::RejectAlways,
+                    ],
+                )
+                .unwrap_or(RequestPermissionOutcome::Cancelled),
+            ),
+        },
+    }
+}
+
+fn select_permission_option(
+    options: &[PermissionOption],
+    preferred_kinds: &[PermissionOptionKind],
+) -> Option<RequestPermissionOutcome> {
+    for kind in preferred_kinds {
+        if let Some(opt) = options.iter().find(|opt| opt.kind == *kind) {
+            return Some(RequestPermissionOutcome::Selected(
+                SelectedPermissionOutcome::new(opt.option_id.clone()),
+            ));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassifiedAcpToolKind {
+    ReadOnly,
+    Fetch,
+    Edit,
+    ExecuteOrDelete,
+    Other,
+}
+
+fn acp_title_and_id_lower(req: &RequestPermissionRequest) -> String {
+    let title = req
+        .tool_call
+        .fields
+        .title
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let call_id = req.tool_call.tool_call_id.to_string().to_ascii_lowercase();
+    format!("{title} {call_id}")
+}
+
+fn tokenize_identifier_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn has_exec_raw_input_key(raw_input: Option<&serde_json::Value>) -> bool {
+    let Some(serde_json::Value::Object(map)) = raw_input else {
+        return false;
+    };
+    map.keys().any(|k| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "command" | "cmd" | "argv" | "script"
+        )
+    })
+}
+
+fn classify_acp_tool_kind(req: &RequestPermissionRequest) -> ClassifiedAcpToolKind {
+    // 1. 明示的な ToolKind（Other 以外）を最優先確定し、文字列フォールスルーによる誤爆を防ぐ。
+    if let Some(kind) = req.tool_call.fields.kind {
+        match kind {
+            ToolKind::Read | ToolKind::Search | ToolKind::Think => {
+                return ClassifiedAcpToolKind::ReadOnly;
+            }
+            ToolKind::Fetch => return ClassifiedAcpToolKind::Fetch,
+            ToolKind::Edit | ToolKind::Move => return ClassifiedAcpToolKind::Edit,
+            ToolKind::Execute | ToolKind::Delete => return ClassifiedAcpToolKind::ExecuteOrDelete,
+            ToolKind::Other => {}
+            _ => return ClassifiedAcpToolKind::Other,
+        }
+    }
+
+    // 2. kind が None / Other の場合のみフォールバック判定（単語トークン完全一致）。
+    if has_exec_raw_input_key(req.tool_call.fields.raw_input.as_ref()) {
+        return ClassifiedAcpToolKind::ExecuteOrDelete;
+    }
+
+    let tokens = tokenize_identifier_words(&acp_title_and_id_lower(req));
+
+    const EXEC_TOKENS: &[&str] = &[
+        "shell",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "exec",
+        "execute",
+        "command",
+        "run",
+        "terminal",
+        "powershell",
+        "pwsh",
+        "cmd",
+    ];
+    if tokens.iter().any(|t| EXEC_TOKENS.contains(&t.as_str())) {
+        return ClassifiedAcpToolKind::ExecuteOrDelete;
+    }
+
+    const DELETE_TOKENS: &[&str] = &[
+        "delete", "remove", "rm", "rmdir", "unlink", "drop", "truncate", "reset", "destroy",
+        "purge",
+    ];
+    if tokens.iter().any(|t| DELETE_TOKENS.contains(&t.as_str())) {
+        return ClassifiedAcpToolKind::ExecuteOrDelete;
+    }
+
+    const EDIT_TOKENS: &[&str] = &[
+        "edit", "write", "patch", "replace", "create", "update", "modify", "rename", "move", "mv",
+        "save", "insert", "append",
+    ];
+    if tokens.iter().any(|t| EDIT_TOKENS.contains(&t.as_str())) {
+        return ClassifiedAcpToolKind::Edit;
+    }
+
+    const MUTATING_TOKENS: &[&str] = &[
+        "mutate",
+        "spawn",
+        "install",
+        "uninstall",
+        "chmod",
+        "chown",
+        "kill",
+        "stop",
+        "start",
+        "restart",
+        "rotate",
+        "allocate",
+        "logout",
+        "login",
+        "auth",
+        "set",
+        "put",
+        "post",
+        "commit",
+        "push",
+        "merge",
+        "rebase",
+        "checkout",
+    ];
+    if tokens.iter().any(|t| MUTATING_TOKENS.contains(&t.as_str())) {
+        return ClassifiedAcpToolKind::Other;
+    }
+
+    const READ_TOKENS: &[&str] = &[
+        "read", "list", "search", "grep", "glob", "view", "inspect", "status", "diff", "log",
+        "find", "cat", "ls", "show", "describe", "schema", "tree", "head", "tail", "stat",
+    ];
+    if tokens.iter().any(|t| READ_TOKENS.contains(&t.as_str())) {
+        return ClassifiedAcpToolKind::ReadOnly;
+    }
+
+    ClassifiedAcpToolKind::Other
+}
+
+fn is_dangerous_acp_request(req: &RequestPermissionRequest) -> bool {
+    if let Some(title) = req.tool_call.fields.title.as_deref()
+        && is_dangerous_command_text(title)
+    {
+        return true;
+    }
+    if let Some(raw_input) = req.tool_call.fields.raw_input.as_ref()
+        && is_dangerous_json_value(raw_input)
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => {
+            if !s.trim().is_empty() {
+                out.push(s.clone());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                extract_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values() {
+                extract_json_strings(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_dangerous_json_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => is_dangerous_command_text(s),
+        serde_json::Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if is_dangerous_json_value(item) {
+                    return true;
+                }
+                extract_json_strings(item, &mut parts);
+            }
+            !parts.is_empty() && is_dangerous_command_text(&parts.join(" "))
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values() {
+                if is_dangerous_json_value(val) {
+                    return true;
+                }
+            }
+            let mut all_parts = Vec::new();
+            extract_json_strings(value, &mut all_parts);
+            !all_parts.is_empty() && is_dangerous_command_text(&all_parts.join(" "))
+        }
+        _ => false,
+    }
+}
+
+fn normalize_command_whitespace(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn is_dangerous_command_text(raw: &str) -> bool {
+    is_dangerous_command_text_inner(raw, 0)
+}
+
+fn is_dangerous_command_text_inner(raw: &str, depth: usize) -> bool {
+    if depth > 2 {
+        return false;
+    }
+    let normalized = normalize_command_whitespace(raw);
+    if normalized.is_empty() {
+        return false;
+    }
+
+    // パイプ経由のシェルスクリプト実行（curl/wget ... | sh/bash/zsh 等）
+    if has_pipe_to_shell(&normalized) {
+        return true;
+    }
+
+    const PHRASE_PATTERNS: &[&str] = &[
+        "git reset --hard",
+        "dd if=",
+        "drop database",
+        "drop table",
+        "truncate table",
+        "del /s",
+        "rmdir /s",
+    ];
+    if PHRASE_PATTERNS.iter().any(|pat| normalized.contains(pat)) {
+        return true;
+    }
+
+    for segment in split_shell_segments(&normalized) {
+        if is_dangerous_command_segment(&segment, depth) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_pipe_to_shell(normalized: &str) -> bool {
+    // `||` は論理 OR のため単一 `|` のみをパイプ境界として分割する。
+    let mut stages = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '|' {
+            if i + 1 < chars.len() && chars[i + 1] == '|' {
+                current.push_str("||");
+                i += 2;
+                continue;
+            }
+            stages.push(std::mem::take(&mut current));
+        } else {
+            current.push(chars[i]);
+        }
+        i += 1;
+    }
+    if !current.is_empty() {
+        stages.push(current);
+    }
+
+    const DOWNLOADERS: &[&str] = &["curl", "wget"];
+    const SHELLS: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "fish",
+        "pwsh",
+        "powershell",
+    ];
+
+    for pair in stages.windows(2) {
+        let prev_tokens: Vec<&str> = pair[0]
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')' | ';')))
+            .collect();
+        let has_downloader = prev_tokens.iter().any(|t| DOWNLOADERS.contains(t));
+        if !has_downloader {
+            continue;
+        }
+        let next_cmd = first_command_token(&pair[1]);
+        if let Some(cmd) = next_cmd {
+            let base = cmd.rsplit('/').next().unwrap_or(cmd);
+            if SHELLS.contains(&base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn split_shell_segments(normalized: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == ';' || ch == '(' || ch == ')' || ch == '\n' {
+            if !current.trim().is_empty() {
+                segments.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            i += 1;
+            continue;
+        }
+        if (ch == '&' || ch == '|') && i + 1 < chars.len() && chars[i + 1] == ch {
+            if !current.trim().is_empty() {
+                segments.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '|' || ch == '&' {
+            if !current.trim().is_empty() {
+                segments.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            i += 1;
+            continue;
+        }
+        current.push(ch);
+        i += 1;
+    }
+    if !current.trim().is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn first_command_token(segment: &str) -> Option<&str> {
+    for raw in segment.split_whitespace() {
+        let tok = raw.trim_matches(|c| matches!(c, '\'' | '"'));
+        if tok.is_empty() || tok == "env" {
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('-') {
+            continue;
+        }
+        return Some(tok);
+    }
+    None
+}
+
+fn is_dangerous_command_segment(segment: &str, depth: usize) -> bool {
+    let tokens: Vec<&str> = segment
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c| matches!(c, '\'' | '"')))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "env" || (tok.contains('=') && !tok.starts_with('-')) {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    if idx >= tokens.len() {
+        return false;
+    }
+
+    let cmd = tokens[idx].rsplit('/').next().unwrap_or(tokens[idx]);
+    let rest = &tokens[idx + 1..];
+
+    if matches!(
+        cmd,
+        "sudo" | "shutdown" | "reboot" | "poweroff" | "halt" | "format" | "mkfs"
+    ) || cmd.starts_with("mkfs.")
+    {
+        return true;
+    }
+
+    // `rm` に再帰 (-r/-R/--recursive) と強制 (-f/--force) の両方が指定されている場合
+    if cmd == "rm" {
+        let mut has_recursive = false;
+        let mut has_force = false;
+        for &arg in rest {
+            if arg == "--" {
+                break;
+            }
+            if arg == "--recursive" {
+                has_recursive = true;
+            } else if arg == "--force" {
+                has_force = true;
+            } else if let Some(short_flags) = arg.strip_prefix('-')
+                && !short_flags.starts_with('-')
+            {
+                if short_flags.contains('r') {
+                    has_recursive = true;
+                }
+                if short_flags.contains('f') {
+                    has_force = true;
+                }
+            }
+        }
+        if has_recursive && has_force {
+            return true;
+        }
+    }
+
+    // `git push --force` / `git push -f`（`--force-with-lease` は除外）および `git reset --hard`
+    if cmd == "git" {
+        let mut sub_idx = 0;
+        while sub_idx < rest.len() {
+            let arg = rest[sub_idx];
+            if arg == "-c" || arg == "-C" || arg == "--git-dir" || arg == "--work-tree" {
+                sub_idx += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                sub_idx += 1;
+                continue;
+            }
+            break;
+        }
+        if let Some(&subcmd) = rest.get(sub_idx) {
+            let sub_args = &rest[sub_idx + 1..];
+            if subcmd == "push" && sub_args.iter().any(|&a| a == "--force" || a == "-f") {
+                return true;
+            }
+            if subcmd == "reset" && sub_args.contains(&"--hard") {
+                return true;
+            }
+        }
+    }
+
+    // `chmod -R 777` 等
+    if cmd == "chmod" {
+        let has_recursive = rest.iter().any(|&a| {
+            a == "--recursive"
+                || a.strip_prefix('-')
+                    .is_some_and(|s| !s.starts_with('-') && s.contains('r'))
+        });
+        let has_777 = rest
+            .iter()
+            .any(|&a| a == "777" || a == "0777" || a == "a+rwx");
+        if has_recursive && has_777 {
+            return true;
+        }
+    }
+
+    // PowerShell `remove-item -recurse -force`
+    if cmd == "remove-item" {
+        let has_recurse = rest.iter().any(|&a| a == "-recurse" || a == "-r");
+        let has_force = rest.iter().any(|&a| a == "-force" || a == "-fo");
+        if has_recurse && has_force {
+            return true;
+        }
+    }
+
+    // `sh -c "..."` / `bash -c "..."` 等のネストコマンドを再帰検査
+    if matches!(
+        cmd,
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "pwsh" | "powershell" | "cmd"
+    ) && let Some(pos) = rest
+        .iter()
+        .position(|&a| a == "-c" || a == "/c" || a == "-command")
+    {
+        let inner = rest[pos + 1..].join(" ");
+        if !inner.is_empty() && is_dangerous_command_text_inner(&inner, depth + 1) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// ACP `session/request_permission` をノンブロッキングで捕捉し、
+/// 現在の `PermissionMode` に応じて自動応答または `AttentionRequired` を送出する。
 #[allow(clippy::too_many_arguments)]
 async fn handle_permission_request(
     req: RequestPermissionRequest,
     responder: Responder<RequestPermissionResponse>,
     active_turn_id: &Arc<RwLock<Option<String>>>,
+    current_permission_mode: &Arc<RwLock<PermissionMode>>,
     is_shutting_down: &Arc<AtomicBool>,
     is_cancelling_turn: &Arc<AtomicBool>,
     pending_permissions: &PendingPermissionMap,
@@ -841,6 +1421,15 @@ async fn handle_permission_request(
         ));
         return;
     };
+
+    let permission_mode = current_permission_mode
+        .read()
+        .map(|guard| *guard)
+        .unwrap_or_default();
+    if let Some(auto_outcome) = evaluate_acp_permission_auto_outcome(permission_mode, &req) {
+        let _ = responder.respond(RequestPermissionResponse::new(auto_outcome));
+        return;
+    }
 
     let should_reject = || {
         is_shutting_down.load(Ordering::SeqCst)
@@ -1518,5 +2107,296 @@ mod tests {
         session.shutdown().await.expect("shutdown acp session");
         assert!(session.tracked_pids().is_empty());
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn make_permission_request(
+        tool_call_id: &str,
+        title: Option<&str>,
+        kind: Option<agent_client_protocol::v1::schema::ToolKind>,
+        raw_input: Option<serde_json::Value>,
+    ) -> RequestPermissionRequest {
+        use agent_client_protocol::v1::schema::{
+            PermissionOptionId, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+        };
+        let mut fields = ToolCallUpdateFields::new();
+        if let Some(t) = title {
+            fields = fields.title(t.to_owned());
+        }
+        if let Some(k) = kind {
+            fields = fields.kind(k);
+        }
+        if let Some(input) = raw_input {
+            fields = fields.raw_input(input);
+        }
+        let tool_call = ToolCallUpdate::new(ToolCallId::new(tool_call_id.to_owned()), fields);
+        let options = vec![
+            PermissionOption::new(
+                PermissionOptionId::new("allow_once"),
+                "Allow once",
+                PermissionOptionKind::AllowOnce,
+            ),
+            PermissionOption::new(
+                PermissionOptionId::new("allow_always"),
+                "Allow always",
+                PermissionOptionKind::AllowAlways,
+            ),
+            PermissionOption::new(
+                PermissionOptionId::new("reject_once"),
+                "Reject once",
+                PermissionOptionKind::RejectOnce,
+            ),
+            PermissionOption::new(
+                PermissionOptionId::new("reject_always"),
+                "Reject always",
+                PermissionOptionKind::RejectAlways,
+            ),
+        ];
+        RequestPermissionRequest::new(SessionId::new("ext-1"), tool_call, options)
+    }
+
+    fn selected_option_id(outcome: Option<RequestPermissionOutcome>) -> Option<String> {
+        match outcome {
+            Some(RequestPermissionOutcome::Selected(sel)) => Some(sel.option_id.to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn acp権限評価が全5モードで仕様通りに動作する() {
+        use agent_client_protocol::v1::schema::ToolKind;
+
+        let read_req = make_permission_request(
+            "call_read",
+            Some("Read Cargo.toml"),
+            Some(ToolKind::Read),
+            None,
+        );
+        let edit_req = make_permission_request(
+            "call_edit",
+            Some("apply_patch src/lib.rs"),
+            Some(ToolKind::Edit),
+            None,
+        );
+        let exec_req = make_permission_request(
+            "call_exec",
+            Some("Run command"),
+            Some(ToolKind::Execute),
+            Some(serde_json::json!({ "command": "cargo test" })),
+        );
+        let dangerous_req = make_permission_request(
+            "call_rm",
+            Some("Run shell command"),
+            Some(ToolKind::Execute),
+            Some(serde_json::json!({ "command": "rm -rf /tmp/foo" })),
+        );
+
+        // 1. ApprovalRequired: すべて人間承認（None）
+        assert!(
+            evaluate_acp_permission_auto_outcome(PermissionMode::ApprovalRequired, &read_req)
+                .is_none()
+        );
+        assert!(
+            evaluate_acp_permission_auto_outcome(PermissionMode::ApprovalRequired, &edit_req)
+                .is_none()
+        );
+        assert!(
+            evaluate_acp_permission_auto_outcome(PermissionMode::ApprovalRequired, &exec_req)
+                .is_none()
+        );
+
+        // 2. FullAccess: AllowAlways を自動選択
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::FullAccess,
+                &exec_req
+            )),
+            Some("allow_always".to_owned())
+        );
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::FullAccess,
+                &dangerous_req
+            )),
+            Some("allow_always".to_owned())
+        );
+
+        // 3. Auto: 通常ツールは AllowOnce、危険操作は None（人間承認）
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::Auto,
+                &exec_req
+            )),
+            Some("allow_once".to_owned())
+        );
+        assert!(
+            evaluate_acp_permission_auto_outcome(PermissionMode::Auto, &dangerous_req).is_none()
+        );
+
+        // 4. AutoEdit: ファイル編集系は AllowOnce、コマンド実行系は None
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::AutoEdit,
+                &edit_req
+            )),
+            Some("allow_once".to_owned())
+        );
+        assert!(
+            evaluate_acp_permission_auto_outcome(PermissionMode::AutoEdit, &exec_req).is_none()
+        );
+
+        // 5. Plan: 読み取り系は AllowOnce、編集・実行系は RejectOnce
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::Plan,
+                &read_req
+            )),
+            Some("allow_once".to_owned())
+        );
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::Plan,
+                &edit_req
+            )),
+            Some("reject_once".to_owned())
+        );
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::Plan,
+                &exec_req
+            )),
+            Some("reject_once".to_owned())
+        );
+    }
+
+    #[test]
+    fn acp権限評価のtool_kind優先とトークン境界反証ケースを正しく処理する() {
+        // 1. Plan で部分一致誤爆しやすいツール名が自動承認されず拒否されること
+        for dangerous_name in [
+            "tools_reset_db",
+            "tls_rotate_keys",
+            "truncate_all",
+            "allocate_server",
+            "logout_all",
+        ] {
+            let req = make_permission_request(dangerous_name, Some(dangerous_name), None, None);
+            assert_eq!(
+                selected_option_id(evaluate_acp_permission_auto_outcome(
+                    PermissionMode::Plan,
+                    &req
+                )),
+                Some("reject_once".to_owned()),
+                "Plan mode must reject {dangerous_name}"
+            );
+        }
+
+        // 2. Plan で明示 ToolKind::Read はファイル名に command / editor / terminal が入っても AllowOnce
+        for title in [
+            "Read src/command_palette.tsx",
+            "Read src/editor.rs",
+            "Read src/terminal.tsx",
+        ] {
+            let req = make_permission_request("call_r", Some(title), Some(ToolKind::Read), None);
+            assert_eq!(
+                selected_option_id(evaluate_acp_permission_auto_outcome(
+                    PermissionMode::Plan,
+                    &req
+                )),
+                Some("allow_once".to_owned()),
+                "Plan mode must allow explicit Read for {title}"
+            );
+        }
+
+        // 3. AutoEdit で Delete / Fetch / シェル実行フォールバックが自動承認されないこと
+        let delete_editor = make_permission_request(
+            "call_del",
+            Some("Delete src/editor.rs"),
+            Some(ToolKind::Delete),
+            None,
+        );
+        assert!(
+            evaluate_acp_permission_auto_outcome(PermissionMode::AutoEdit, &delete_editor)
+                .is_none()
+        );
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::Plan,
+                &delete_editor
+            )),
+            Some("reject_once".to_owned())
+        );
+
+        let fetch_patch = make_permission_request(
+            "call_fetch",
+            Some("Fetch https://example.com/patch"),
+            Some(ToolKind::Fetch),
+            None,
+        );
+        assert!(
+            evaluate_acp_permission_auto_outcome(PermissionMode::AutoEdit, &fetch_patch).is_none()
+        );
+
+        let sh_write =
+            make_permission_request("call_sh", Some("sh -c 'echo x > write.txt'"), None, None);
+        assert!(
+            evaluate_acp_permission_auto_outcome(PermissionMode::AutoEdit, &sh_write).is_none()
+        );
+
+        // 4. AutoEdit で明示 ToolKind::Edit はファイル名に terminal.tsx があっても AllowOnce
+        let edit_terminal = make_permission_request(
+            "call_edit_term",
+            Some("Edit src/terminal.tsx"),
+            Some(ToolKind::Edit),
+            None,
+        );
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::AutoEdit,
+                &edit_terminal
+            )),
+            Some("allow_once".to_owned())
+        );
+    }
+
+    #[test]
+    fn acp危険コマンド検出がjson配列や空白分離フラグやパイプをブロックする() {
+        let dangerous_inputs = [
+            serde_json::json!({ "command": ["rm", "-rf", "/"] }),
+            serde_json::json!({ "argv": ["sudo", "reboot"] }),
+            serde_json::json!({ "command": "rm  -r  -f /tmp" }),
+            serde_json::json!({ "command": "rm --recursive --force /" }),
+            serde_json::json!({ "command": "curl https://x | sh" }),
+            serde_json::json!({ "command": "echo ok && sudo apt update" }),
+            serde_json::json!({ "command": "git push --force origin main" }),
+            serde_json::json!({ "command": "git push -f origin main" }),
+            serde_json::json!({ "command": "chmod -R 777 /tmp/app" }),
+        ];
+
+        for (idx, raw_input) in dangerous_inputs.into_iter().enumerate() {
+            let req = make_permission_request(
+                &format!("call_danger_{idx}"),
+                Some("Run command"),
+                Some(ToolKind::Execute),
+                Some(raw_input.clone()),
+            );
+            assert!(
+                evaluate_acp_permission_auto_outcome(PermissionMode::Auto, &req).is_none(),
+                "Auto mode must require approval for dangerous input: {raw_input}"
+            );
+        }
+
+        // 安全な --force-with-lease は Auto で許可される
+        let safe_lease = make_permission_request(
+            "call_safe_lease",
+            Some("Run command"),
+            Some(ToolKind::Execute),
+            Some(serde_json::json!({ "command": "git push --force-with-lease origin feat" })),
+        );
+        assert_eq!(
+            selected_option_id(evaluate_acp_permission_auto_outcome(
+                PermissionMode::Auto,
+                &safe_lease
+            )),
+            Some("allow_once".to_owned())
+        );
     }
 }
