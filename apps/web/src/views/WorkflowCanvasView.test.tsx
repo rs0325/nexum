@@ -1,4 +1,14 @@
-import type { AttentionItem, CanvasGetGraphResult, LeaseRecord, WorkflowLeaseBadge, WorkflowNode } from "@nexum/rpc-types";
+import type {
+  AttentionItem,
+  CanvasGetGraphResult,
+  LeaseRecord,
+  ProjectRecord,
+  SessionSummary,
+  WorkflowEdge,
+  WorkflowLeaseBadge,
+  WorkflowNode,
+} from "@nexum/rpc-types";
+import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ComponentType, ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +35,7 @@ interface FlowNode {
 interface FlowProps {
   children?: ReactNode;
   nodes: FlowNode[];
+  edges: { id: string; source: string; target: string; className: string }[];
   nodeTypes: Record<string, ComponentType<{ id: string; data: unknown; selected: boolean; type: string }>>;
   proOptions?: unknown;
   onNodesChange: (changes: { applyTo: (nodes: FlowNode[]) => FlowNode[] }) => void;
@@ -78,6 +89,39 @@ function node(id: string, overrides: Partial<WorkflowNode> = {}): WorkflowNode {
   };
 }
 
+function edge(id: string, source: string, target: string, workspaceId = "w1"): WorkflowEdge {
+  return { edge_id: id, workspace_id: workspaceId, source_node_id: source, target_node_id: target, kind: "parent_child", created_at_ms: 1 };
+}
+
+function session(id: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    session_id: id,
+    workspace_id: "w1",
+    driver_id: "claude-cli",
+    title: id,
+    status: "idle",
+    target: { kind: "local", working_dir: "/w" },
+    sort_order: 0,
+    project_sort_order: 0,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    ...overrides,
+  };
+}
+
+function project(id: string, name: string): ProjectRecord {
+  return { project_id: id, name, sort_order: 0, is_collapsed: false, created_at_ms: 1, updated_at_ms: 1 };
+}
+
+interface SetupOptions {
+  /** w1 以外のワークスペースのグラフ。ワークスペース一覧へも登録する。 */
+  extraGraphs?: CanvasGetGraphResult[];
+  sessions?: SessionSummary[];
+  projects?: ProjectRecord[];
+  activeSessionId?: string | null;
+  onOpenSession?: (workspaceId: string, sessionId: string) => void;
+}
+
 function attention(id: string, sessionId: string, overrides: Partial<AttentionItem> = {}): AttentionItem {
   return {
     attention_id: id,
@@ -122,25 +166,37 @@ function badge(overrides: Partial<WorkflowLeaseBadge> = {}): WorkflowLeaseBadge 
   };
 }
 
-async function setup(graph: CanvasGetGraphResult, items: AttentionItem[] = []) {
+async function setup(graph: CanvasGetGraphResult, items: AttentionItem[] = [], options: SetupOptions = {}) {
+  const graphs = [graph, ...(options.extraGraphs ?? [])];
   const calls: { method: string; params: unknown }[] = [];
   const rpc = (async (method: string, params?: unknown) => {
     calls.push({ method, params });
     switch (method) {
       case "workspace.list":
         return {
-          workspaces: [{ workspace_id: "w1", name: "repo", root_path: "/w", is_git_repo: false, created_at_ms: 1, updated_at_ms: 1 }],
+          workspaces: graphs.map((g, i) => ({
+            workspace_id: g.workspace_id,
+            name: i === 0 ? "repo" : `repo-${g.workspace_id}`,
+            root_path: `/${g.workspace_id}`,
+            is_git_repo: false,
+            sort_order: i,
+            is_collapsed: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+          })),
         };
       case "driver.list":
         return { drivers: [] };
       case "session.list":
-        return { sessions: [] };
+        return { sessions: options.sessions ?? [] };
+      case "project.list":
+        return { projects: options.projects ?? [] };
       case "pty.list":
         return { ptys: [] };
       case "attention.list":
         return { items };
       case "canvas.get_graph":
-        return graph;
+        return graphs.find((g) => g.workspace_id === (params as { workspace_id: string }).workspace_id)!;
       case "canvas.save_layout":
         return { layout: { workspace_id: "w1", ...(params as object), updated_at_ms: 2 } };
       case "lease.revoke":
@@ -168,7 +224,12 @@ async function setup(graph: CanvasGetGraphResult, items: AttentionItem[] = []) {
   const onOpenInbox = vi.fn();
   const view = render(
     <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
-      <WorkflowCanvasView workspaceId="w1" onOpenInbox={onOpenInbox} />
+      <WorkflowCanvasView
+        workspaceId="w1"
+        activeSessionId={options.activeSessionId}
+        onOpenInbox={onOpenInbox}
+        onOpenSession={options.onOpenSession}
+      />
     </CoreProvider>,
   );
   await settle();
@@ -405,5 +466,205 @@ describe("WorkflowCanvasView", () => {
     revokeGate = null;
     expect(calls.filter((c) => c.method === "lease.revoke")).toEqual([{ method: "lease.revoke", params: { lease_id: "l1" } }]);
     expect(calls.filter((c) => c.method === "canvas.get_graph")).toHaveLength(2);
+  });
+
+  it("4 スコープ切替を表示し、既定はワークスペース、セッション範囲は未選択時に案内を出す", async () => {
+    await setup({ workspace_id: "w1", nodes: [node("a")], edges: [] });
+    const group = screen.getByRole("group", { name: "表示範囲" });
+    const buttons = within(group).getAllByRole("button");
+    expect(buttons.map((b) => b.textContent)).toEqual([
+      "すべてのセッション",
+      "このセッション内のみ",
+      "このプロジェクト内のみ",
+      "このワークスペース内のみ",
+    ]);
+    expect(buttons.map((b) => b.getAttribute("aria-pressed"))).toEqual(["false", "false", "false", "true"]);
+    expect(screen.queryByRole("combobox", { name: "プロジェクト" })).toBeNull();
+
+    fireEvent.click(within(group).getByRole("button", { name: "このセッション内のみ" }));
+    expect(screen.getByText("表示するセッションを選択")).toBeTruthy();
+    expect(screen.queryByTestId("flow")).toBeNull();
+  });
+
+  it("セッション範囲は選択セッションの祖先・子孫と同じ workflow_run_id のノードだけを表示し、レイアウトを保存しない", async () => {
+    const { saves } = await setup(
+      {
+        workspace_id: "w1",
+        nodes: [
+          node("root", { session_id: "s-root" }),
+          node("me", { session_id: "s-me" }),
+          node("child", { session_id: "s-child" }),
+          node("sibling", { session_id: "s-sibling" }),
+          node("peer", { session_id: "s-peer" }),
+          node("other", { session_id: "s-other" }),
+        ],
+        edges: [edge("e1", "root", "me"), edge("e2", "me", "child"), edge("e3", "root", "sibling")],
+      },
+      [],
+      {
+        sessions: [
+          session("s-me", { workflow_run_id: "run-1" }),
+          session("s-peer", { workflow_run_id: "run-1" }),
+          session("s-root"),
+          session("s-child"),
+          session("s-sibling"),
+          session("s-other"),
+        ],
+        activeSessionId: "s-me",
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "このセッション内のみ" }));
+    expect(flow.props.nodes.map((n) => n.id).sort()).toEqual(["child", "me", "peer", "root"]);
+    expect(flow.props.edges.map((e) => e.id).sort()).toEqual(["e1", "e2"]);
+
+    vi.useFakeTimers();
+    act(() => flow.props.onNodeDragStop({}, { id: "me" }));
+    act(() => flow.props.onMoveEnd({}, { x: 1, y: 1, zoom: 1 }));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(saves()).toHaveLength(0);
+  });
+
+  it("すべての範囲は未取得のワークスペースを自動取得し、重ならないよう横へずらして結合表示する", async () => {
+    const { calls } = await setup(
+      {
+        workspace_id: "w1",
+        nodes: [node("a"), node("b")],
+        edges: [edge("e1", "a", "b")],
+        layout: { workspace_id: "w1", positions: { a: { x: 100, y: 50 }, b: { x: 400, y: 250 } }, updated_at_ms: 1 },
+      },
+      [],
+      {
+        extraGraphs: [
+          {
+            workspace_id: "w2",
+            nodes: [node("a", { title: "w2 a" })],
+            edges: [],
+            layout: { workspace_id: "w2", positions: { a: { x: 0, y: 0 } }, updated_at_ms: 1 },
+          },
+        ],
+      },
+    );
+    const graphCalls = () => calls.filter((c) => c.method === "canvas.get_graph").map((c) => c.params);
+    expect(graphCalls()).toEqual([{ workspace_id: "w1" }]);
+
+    fireEvent.click(screen.getByRole("button", { name: "すべてのセッション" }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(graphCalls()).toContainEqual({ workspace_id: "w2" });
+    const positions = Object.fromEntries(flow.props.nodes.map((n) => [n.id, n.position]));
+    expect(positions).toEqual({
+      "w1/a": { x: 0, y: 0 },
+      "w1/b": { x: 300, y: 200 },
+      // w1 の幅 300 + ノード幅 252 + 間隔 120
+      "w2/a": { x: 672, y: 0 },
+    });
+    expect(flow.props.edges).toMatchObject([{ id: "w1/e1", source: "w1/a", target: "w1/b" }]);
+    const badges = [...screen.getByTestId("flow").querySelectorAll(".wf-node-workspace")].map((el) => el.textContent);
+    expect(badges).toEqual(["repo", "repo", "repo-w2"]);
+  });
+
+  it("プロジェクト範囲は選択セッションのプロジェクトを既定にし、全ワークスペース横断で所属セッションと関連ステージを表示する", async () => {
+    await setup(
+      {
+        workspace_id: "w1",
+        nodes: [node("p1", { session_id: "s1" }), node("stage"), node("free", { session_id: "s2" })],
+        edges: [edge("e1", "p1", "stage")],
+      },
+      [],
+      {
+        extraGraphs: [{ workspace_id: "w2", nodes: [node("p2", { session_id: "s3" })], edges: [] }],
+        sessions: [session("s1", { project_id: "pa" }), session("s2"), session("s3", { workspace_id: "w2", project_id: "pa" })],
+        projects: [project("pa", "Alpha"), project("pb", "Beta")],
+        activeSessionId: "s1",
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "このプロジェクト内のみ" }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const select = screen.getByRole("combobox", { name: "プロジェクト" }) as HTMLSelectElement;
+    expect(select.value).toBe("pa");
+    expect([...select.options].map((o) => o.textContent)).toEqual(["プロジェクトなし", "Alpha", "Beta"]);
+    expect(flow.props.nodes.map((n) => n.id)).toEqual(["w1/p1", "w1/stage", "w2/p2"]);
+    expect(flow.props.edges.map((e) => e.id)).toEqual(["w1/e1"]);
+
+    fireEvent.change(select, { target: { value: "" } });
+    expect(flow.props.nodes.map((n) => n.id)).toEqual(["w1/free"]);
+    fireEvent.change(select, { target: { value: "pb" } });
+    expect(screen.getByText("ワークフローはまだありません")).toBeTruthy();
+  });
+
+  it("セッションノードの「開く」ボタンはドラッグへ伝播せず onOpenSession を呼び、未指定時とセッションなしノードには出さない", async () => {
+    const onOpenSession = vi.fn();
+    await setup({ workspace_id: "w1", nodes: [node("n1", { session_id: "s1" }), node("stage")], edges: [] }, [], {
+      onOpenSession,
+    });
+    const open = within(screen.getByTestId("node-n1")).getByRole("button", { name: "開く" });
+    expect(open.classList.contains("nodrag")).toBe(true);
+    expect(open.classList.contains("nopan")).toBe(true);
+    flow.nodeEvents = [];
+    fireEvent.pointerDown(open);
+    fireEvent.mouseDown(open);
+    fireEvent.click(open);
+    expect(flow.nodeEvents).toEqual([]);
+    expect(onOpenSession).toHaveBeenCalledWith("w1", "s1");
+    expect(within(screen.getByTestId("node-stage")).queryByRole("button", { name: "開く" })).toBeNull();
+
+    cleanup();
+    await setup({ workspace_id: "w1", nodes: [node("n1", { session_id: "s1" })], edges: [] });
+    expect(within(screen.getByTestId("node-n1")).queryByRole("button", { name: "開く" })).toBeNull();
+  });
+
+  it("ノードにモデルアイコンとモデル+Effort、稼働中は共有 1 秒タイマーの稼働時間、停止中は最終出力からの経過時間を出す", async () => {
+    const start = new Date(2026, 0, 1, 12, 0, 0).getTime();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    vi.setSystemTime(start);
+    await setup(
+      {
+        workspace_id: "w1",
+        nodes: [node("r1", { session_id: "s1" }), node("r2", { session_id: "s2" }), node("idle", { session_id: "s3" })],
+        edges: [],
+      },
+      [],
+      {
+        sessions: [
+          session("s1", { status: "running", model_override: "claude-opus-4-6", reasoning_effort: "high", last_turn_started_at_ms: start - 65_000 }),
+          session("s2", { status: "running", driver_id: "acp:codex", last_turn_started_at_ms: start - 1_000 }),
+          session("s3", { model_override: "gpt-5.4", last_output_at_ms: start - 125_000, updated_at_ms: start }),
+        ],
+      },
+    );
+    const card = (id: string) => screen.getByTestId(`node-${id}`);
+    expect(card("r1").querySelector(".wf-node-model-label")!.textContent).toBe("Claude Opus 4.6 · High");
+    expect(card("r1").querySelector("svg[data-model-brand]")!.getAttribute("data-model-brand")).toBe("anthropic");
+    expect(card("r2").querySelector(".wf-node-model-label")!.textContent).toBe("Codex (ACP)");
+    expect(card("idle").querySelector(".wf-node-model-label")!.textContent).toBe("GPT-5.4");
+
+    const timing = (id: string) => card(id).querySelector(".wf-node-timing")!;
+    expect(timing("r1").getAttribute("data-timing")).toBe("running");
+    expect(timing("r1").textContent).toBe("実行中 01:05");
+    expect(timing("idle").getAttribute("data-timing")).toBe("last-output");
+    expect(timing("idle").textContent).toBe("最終出力 02:05前");
+    expect(timing("idle").getAttribute("title")).toBe(
+      `最終出力: ${new Date(start - 125_000).toLocaleString("ja")}`,
+    );
+
+    // 複数の稼働中ノードがあってもインターバルは 1 本だけ
+    expect(vi.getTimerCount()).toBe(1);
+    act(() => vi.advanceTimersByTime(2000));
+    expect(timing("r1").textContent).toBe("実行中 01:07");
+    expect(timing("r2").textContent).toBe("実行中 00:03");
+  });
+
+  it("接続エッジを標準 2.25px・選択時 3.25px の太線で描画する", async () => {
+    await setup({ workspace_id: "w1", nodes: [node("a"), node("b")], edges: [edge("e1", "a", "b")] });
+    // Vitest は CSS を読み込まないため、スタイルシートの宣言を直接確認する（apps/web 基準）。
+    const canvasCss = readFileSync("src/views/workflow-canvas.css", "utf8");
+    expect(flow.props.edges).toMatchObject([{ id: "e1", className: "wf-edge wf-edge-parent_child" }]);
+    expect(canvasCss).toContain("--xy-edge-stroke-width: 2.25px;");
+    expect(canvasCss).toContain("--xy-edge-stroke-width-selected: 3.25px;");
+    expect(canvasCss).toMatch(/\.nx-canvas-flow \.react-flow__edge-path \{\s*stroke-width: 2\.25px;/);
+    expect(canvasCss).toMatch(/\.react-flow__edge\.selected \.react-flow__edge-path[^{]*\{\s*stroke-width: 3\.25px;/);
   });
 });
