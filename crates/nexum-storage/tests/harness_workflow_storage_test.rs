@@ -19,6 +19,7 @@ fn make_workspace(workspace_id: &str, root_path: &str) -> WorkspaceRecord {
         dock_layout_json: None,
         sort_order: 0,
         is_collapsed: false,
+        is_scratch: None,
         created_at_ms: 1_000,
         updated_at_ms: 1_000,
     }
@@ -39,6 +40,7 @@ fn make_session(workspace_id: &str, session_id: &str, status: SessionStatus) -> 
         worktree_path: None,
         model_override: None,
         reasoning_effort: None,
+        permission_mode: None,
         project_id: None,
         sort_order: 0,
         project_sort_order: 0,

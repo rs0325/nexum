@@ -425,6 +425,7 @@ async fn handle_workspace_create(
         dock_layout_json: None,
         sort_order: 0,
         is_collapsed: false,
+        is_scratch: params.is_scratch,
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -964,7 +965,18 @@ async fn handle_session_create(
     state: &Arc<AppState>,
     params: SessionCreateParams,
 ) -> Result<Value, RpcError> {
-    let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
+    let workspace_id = params
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::InvalidParams,
+                "workspace_id is required".to_owned(),
+            )
+        })?;
+    let workspace = get_workspace_or_not_found(state, workspace_id).await?;
 
     // 認証二層分離: 外部 PlanCli / Mock ドライバーへ内蔵ハーネス設定・役割を混在指定することを禁止
     if params.driver_id != BUILTIN_HARNESS_DRIVER_ID
@@ -1103,6 +1115,7 @@ async fn handle_session_create(
         worktree_path: validated_worktree,
         model_override: params.model_override.clone(),
         reasoning_effort: validated_reasoning_effort,
+        permission_mode: Some(params.permission_mode.unwrap_or_default()),
         project_id: validated_project_id,
         sort_order: 0,
         project_sort_order: 0,
@@ -1179,6 +1192,8 @@ async fn handle_session_send_turn(
             model_override: None,
             update_reasoning_effort: true,
             reasoning_effort: Some(effort),
+            update_permission_mode: None,
+            permission_mode: None,
         };
         if let Some(updated) = state
             .storage

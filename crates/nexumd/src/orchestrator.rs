@@ -674,6 +674,7 @@ impl SessionOrchestrator {
             .send_turn(DriverTurnInput {
                 turn_id: turn_id.clone(),
                 prompt: driver_prompt,
+                permission_mode: nexum_contracts::PermissionMode::default(),
             })
             .await
         {
@@ -1863,6 +1864,7 @@ impl SessionOrchestrator {
             model_override: session.model_override.clone(),
             harness_name: session.harness_name.clone(),
             harness_role: session.harness_role.clone(),
+            permission_mode: session.effective_permission_mode(),
         };
 
         let live = match driver.start_session(spec, event_tx).await {

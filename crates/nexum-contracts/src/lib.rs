@@ -277,10 +277,21 @@ pub struct WorkspaceRecord {
     pub sort_order: i64,
     #[serde(default)]
     pub is_collapsed: bool,
+    // ワークスペースなし（Scratch）用の一時ワークスペースかどうか。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub is_scratch: Option<bool>,
     #[ts(type = "number")]
     pub created_at_ms: u64,
     #[ts(type = "number")]
     pub updated_at_ms: u64,
+}
+
+impl WorkspaceRecord {
+    /// Scratch（ワークスペースなし）用の一時ワークスペースかどうかを返す（未指定時は `false`）。
+    pub fn is_scratch_workspace(&self) -> bool {
+        self.is_scratch.unwrap_or(false)
+    }
 }
 
 /// `workspace.list` RPC 結果型。
@@ -295,7 +306,11 @@ pub struct WorkspaceCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub name: Option<String>,
+    #[serde(default)]
     pub root_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub is_scratch: Option<bool>,
 }
 
 /// `workspace.delete` RPC パラメータ型。
@@ -757,11 +772,55 @@ pub enum TurnStopReason {
     Error,
 }
 
+/// エージェントセッションのアクセス権モード。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// すべての重要操作で承認を要求する（安全側既定値）。
+    #[default]
+    ApprovalRequired,
+    /// ファイル編集は自動承認し、コマンド実行等は承認を要求する。
+    AutoEdit,
+    /// ワークスペース内の標準的な編集・コマンド実行を自動承認する。
+    Auto,
+    /// サンドボックス制約を含め完全アクセスを許可する。
+    FullAccess,
+    /// 計画・調査のみを許可し、書き込みや破壊的操作を行わない。
+    Plan,
+}
+
+impl PermissionMode {
+    /// DB 永続化・シリアライズ用の安定文字列を返す。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ApprovalRequired => "approval_required",
+            Self::AutoEdit => "auto_edit",
+            Self::Auto => "auto",
+            Self::FullAccess => "full_access",
+            Self::Plan => "plan",
+        }
+    }
+
+    /// DB 保存値から `PermissionMode` へ復元する（未知値は安全側 `ApprovalRequired` へフォールバック）。
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim() {
+            "approval_required" => Self::ApprovalRequired,
+            "auto_edit" => Self::AutoEdit,
+            "auto" => Self::Auto,
+            "full_access" => Self::FullAccess,
+            "plan" => Self::Plan,
+            _ => Self::ApprovalRequired,
+        }
+    }
+}
+
 /// ドライバーへのターン入力契約。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DriverTurnInput {
     pub turn_id: String,
     pub prompt: String,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
 }
 
 /// エージェントセッション概要レコード。
@@ -788,6 +847,9 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub project_id: Option<String>,
@@ -827,6 +889,13 @@ pub struct SessionSummary {
     pub updated_at_ms: u64,
 }
 
+impl SessionSummary {
+    /// 有効なアクセス権モードを返す（未指定時は安全側 `PermissionMode::ApprovalRequired`）。
+    pub fn effective_permission_mode(&self) -> PermissionMode {
+        self.permission_mode.unwrap_or_default()
+    }
+}
+
 /// `session.list` RPC パラメータ型。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SessionListParams {
@@ -850,7 +919,9 @@ pub struct SessionListResult {
 /// `session.create` RPC パラメータ型。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SessionCreateParams {
-    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace_id: Option<String>,
     pub driver_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -873,6 +944,9 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub project_id: Option<String>,
@@ -1163,6 +1237,9 @@ pub struct SessionSearchResult {
 pub struct PtyInfo {
     pub pty_id: String,
     pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
     pub cwd: String,
     pub shell: String,
     pub cols: u16,
@@ -1176,6 +1253,9 @@ pub struct PtyInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct PtyCreateParams {
     pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cwd: Option<String>,
@@ -1477,6 +1557,7 @@ pub fn render_typescript_definitions() -> String {
         CanvasSaveLayoutResult::decl(&config),
         SessionStatus::decl(&config),
         TurnStopReason::decl(&config),
+        PermissionMode::decl(&config),
         DriverTurnInput::decl(&config),
         SessionSummary::decl(&config),
         SessionListParams::decl(&config),
@@ -1793,6 +1874,7 @@ pub fn render_typescript_definitions() -> String {
         UsageDailyProviderCell::decl(&config),
         UsageDailyPoint::decl(&config),
         QuotaWindowMeasureKind::decl(&config),
+        QuotaWindowSourceKind::decl(&config),
         UsageQuotaWindow::decl(&config),
         UsageSummaryResult::decl(&config),
     ];
@@ -2938,6 +3020,7 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             worktree_path: None,
             model_override: None,
             reasoning_effort: None,
+            permission_mode: None,
             project_id: None,
             sort_order: 0,
             project_sort_order: 0,
@@ -3961,6 +4044,8 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
                     window_label: "Harness Budget".to_owned(),
                     measure_kind: QuotaWindowMeasureKind::ExactLimit,
                     remaining_percent: Some(75.0),
+                    used_percent: Some(25.0),
+                    source_kind: Some(QuotaWindowSourceKind::HarnessBudget),
                     used_value: 250_000,
                     limit_value: Some(1_000_000),
                     value_unit: "microdollars".to_owned(),
@@ -3973,6 +4058,8 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
                     window_label: "Session (5h)".to_owned(),
                     measure_kind: QuotaWindowMeasureKind::ObservedWindowOnly,
                     remaining_percent: None,
+                    used_percent: None,
+                    source_kind: Some(QuotaWindowSourceKind::ObservedFallback),
                     used_value: 150_000,
                     limit_value: None,
                     value_unit: "tokens".to_owned(),
@@ -4003,6 +4090,8 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             "UsageDailyProviderCell",
             "UsageDailyPoint",
             "QuotaWindowMeasureKind",
+            "QuotaWindowSourceKind",
+            "PermissionMode",
             "UsageQuotaWindow",
         ] {
             assert!(
@@ -4010,5 +4099,191 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
                 "missing TS export for {type_name}"
             );
         }
+    }
+
+    #[test]
+    fn rc4共有契約の後方互換デシリアライズとラウンドトリップが成立する() {
+        // PermissionMode の変換・フォールバック検証
+        for (mode, expected_str) in [
+            (PermissionMode::ApprovalRequired, "approval_required"),
+            (PermissionMode::AutoEdit, "auto_edit"),
+            (PermissionMode::Auto, "auto"),
+            (PermissionMode::FullAccess, "full_access"),
+            (PermissionMode::Plan, "plan"),
+        ] {
+            assert_eq!(mode.as_str(), expected_str);
+            assert_eq!(PermissionMode::from_db_str(expected_str), mode);
+            let encoded = serde_json::to_string(&mode).expect("serialize PermissionMode");
+            assert_eq!(encoded, format!("\"{expected_str}\""));
+            let decoded: PermissionMode =
+                serde_json::from_str(&encoded).expect("deserialize PermissionMode");
+            assert_eq!(decoded, mode);
+        }
+        assert_eq!(
+            PermissionMode::from_db_str("unknown_mode"),
+            PermissionMode::ApprovalRequired
+        );
+        assert_eq!(PermissionMode::default(), PermissionMode::ApprovalRequired);
+
+        // QuotaWindowSourceKind のラウンドトリップ検証
+        for (kind, expected_json) in [
+            (
+                QuotaWindowSourceKind::OfficialTelemetry,
+                "\"official_telemetry\"",
+            ),
+            (QuotaWindowSourceKind::HarnessBudget, "\"harness_budget\""),
+            (
+                QuotaWindowSourceKind::ObservedFallback,
+                "\"observed_fallback\"",
+            ),
+        ] {
+            let encoded = serde_json::to_string(&kind).expect("serialize QuotaWindowSourceKind");
+            assert_eq!(encoded, expected_json);
+            let decoded: QuotaWindowSourceKind =
+                serde_json::from_str(&encoded).expect("deserialize QuotaWindowSourceKind");
+            assert_eq!(decoded, kind);
+        }
+
+        // 旧 v1.4/RC3 JSON からの後方互換デシリアライズ
+        let legacy_ws: WorkspaceRecord = serde_json::from_str(
+            r#"{
+                "workspace_id": "ws-1",
+                "name": "Demo",
+                "root_path": "/workspace/demo",
+                "is_git_repo": true,
+                "created_at_ms": 1000,
+                "updated_at_ms": 2000
+            }"#,
+        )
+        .expect("legacy WorkspaceRecord");
+        assert_eq!(legacy_ws.is_scratch, None);
+        assert!(!legacy_ws.is_scratch_workspace());
+
+        let legacy_ws_create: WorkspaceCreateParams =
+            serde_json::from_str(r#"{"name": "Scratch"}"#).expect("legacy WorkspaceCreateParams");
+        assert_eq!(legacy_ws_create.root_path, "");
+        assert_eq!(legacy_ws_create.is_scratch, None);
+
+        let legacy_session: SessionSummary = serde_json::from_str(
+            r#"{
+                "session_id": "s-1",
+                "workspace_id": "ws-1",
+                "driver_id": "mock",
+                "title": "Legacy",
+                "status": "idle",
+                "target": {"kind": "local", "working_dir": "/workspace/demo"},
+                "created_at_ms": 1000,
+                "updated_at_ms": 2000
+            }"#,
+        )
+        .expect("legacy SessionSummary");
+        assert_eq!(legacy_session.permission_mode, None);
+        assert_eq!(
+            legacy_session.effective_permission_mode(),
+            PermissionMode::ApprovalRequired
+        );
+
+        let legacy_create_with_ws: SessionCreateParams =
+            serde_json::from_str(r#"{"workspace_id": "ws-1", "driver_id": "mock"}"#)
+                .expect("legacy SessionCreateParams with workspace_id");
+        assert_eq!(legacy_create_with_ws.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(legacy_create_with_ws.permission_mode, None);
+
+        let scratch_create: SessionCreateParams =
+            serde_json::from_str(r#"{"driver_id": "mock", "permission_mode": "auto_edit"}"#)
+                .expect("scratch SessionCreateParams");
+        assert_eq!(scratch_create.workspace_id, None);
+        assert_eq!(
+            scratch_create.permission_mode,
+            Some(PermissionMode::AutoEdit)
+        );
+
+        let legacy_update: SessionUpdateParams =
+            serde_json::from_str(r#"{"session_id": "s-1", "title": "Renamed"}"#)
+                .expect("legacy SessionUpdateParams");
+        assert_eq!(legacy_update.update_permission_mode, None);
+        assert_eq!(legacy_update.permission_mode, None);
+
+        let perm_update: SessionUpdateParams = serde_json::from_str(
+            r#"{"session_id": "s-1", "update_permission_mode": true, "permission_mode": "plan"}"#,
+        )
+        .expect("permission_mode SessionUpdateParams");
+        assert_eq!(perm_update.update_permission_mode, Some(true));
+        assert_eq!(perm_update.permission_mode, Some(PermissionMode::Plan));
+
+        let legacy_turn: DriverTurnInput =
+            serde_json::from_str(r#"{"turn_id": "t-1", "prompt": "hello"}"#)
+                .expect("legacy DriverTurnInput");
+        assert_eq!(
+            legacy_turn.permission_mode,
+            PermissionMode::ApprovalRequired
+        );
+
+        let legacy_pty_create: PtyCreateParams =
+            serde_json::from_str(r#"{"workspace_id": "ws-1", "cols": 80, "rows": 24}"#)
+                .expect("legacy PtyCreateParams");
+        assert_eq!(legacy_pty_create.session_id, None);
+
+        let legacy_pty_info: PtyInfo = serde_json::from_str(
+            r#"{
+                "pty_id": "pty-1",
+                "workspace_id": "ws-1",
+                "cwd": "/workspace/demo",
+                "shell": "sh",
+                "cols": 80,
+                "rows": 24,
+                "alive": true,
+                "created_at_ms": 1000
+            }"#,
+        )
+        .expect("legacy PtyInfo");
+        assert_eq!(legacy_pty_info.session_id, None);
+
+        let legacy_quota: UsageQuotaWindow = serde_json::from_str(
+            r#"{
+                "provider_id": "claude",
+                "provider_display_name": "Claude",
+                "window_id": "5h",
+                "window_label": "5h",
+                "measure_kind": "observed_window_only",
+                "used_value": 100,
+                "value_unit": "tokens"
+            }"#,
+        )
+        .expect("legacy UsageQuotaWindow");
+        assert_eq!(legacy_quota.used_percent, None);
+        assert_eq!(legacy_quota.source_kind, None);
+
+        // 新フィールド指定時のラウンドトリップ
+        let new_ws = WorkspaceRecord {
+            is_scratch: Some(true),
+            ..legacy_ws
+        };
+        let rt_ws: WorkspaceRecord =
+            serde_json::from_str(&serde_json::to_string(&new_ws).expect("ser ws")).expect("de ws");
+        assert_eq!(rt_ws, new_ws);
+        assert!(rt_ws.is_scratch_workspace());
+
+        let new_session = SessionSummary {
+            permission_mode: Some(PermissionMode::FullAccess),
+            ..legacy_session
+        };
+        let rt_session: SessionSummary =
+            serde_json::from_str(&serde_json::to_string(&new_session).expect("ser session"))
+                .expect("de session");
+        assert_eq!(rt_session, new_session);
+        assert_eq!(
+            rt_session.effective_permission_mode(),
+            PermissionMode::FullAccess
+        );
+
+        let new_pty = PtyInfo {
+            session_id: Some("s-1".to_owned()),
+            ..legacy_pty_info
+        };
+        let rt_pty: PtyInfo =
+            serde_json::from_str(&serde_json::to_string(&new_pty).expect("ser pty"))
+                .expect("de pty");
+        assert_eq!(rt_pty, new_pty);
     }
 }

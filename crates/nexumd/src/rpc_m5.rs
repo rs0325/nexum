@@ -1046,6 +1046,7 @@ async fn resolve_or_create_import_workspace(
         dock_layout_json: None,
         sort_order: 0,
         is_collapsed: false,
+        is_scratch: None,
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -1421,6 +1422,7 @@ async fn handle_import_execute(
         worktree_path: resolved_ws.worktree_path,
         model_override: selection.model_override,
         reasoning_effort: None,
+        permission_mode: None,
         project_id: None,
         sort_order: 0,
         project_sort_order: 0,
@@ -1600,6 +1602,7 @@ async fn handle_session_fork(
         worktree_path: validated_worktree,
         model_override: params.model_override.clone(),
         reasoning_effort: None,
+        permission_mode: None,
         project_id: None,
         sort_order: 0,
         project_sort_order: 0,

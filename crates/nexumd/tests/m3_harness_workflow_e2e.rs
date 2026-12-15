@@ -417,6 +417,7 @@ async fn シナリオ1_スクラッチ退避と自動手動コンパクション
         Some(WorkspaceCreateParams {
             name: Some("scenario1-ws".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -565,7 +566,7 @@ compactor = { provider_id = "openai", model_id = "gpt-4.1-mini" }
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "nexum-harness".to_owned(),
             title: Some("Compact Session".to_owned()),
             working_dir: None,
@@ -580,6 +581,7 @@ compactor = { provider_id = "openai", model_id = "gpt-4.1-mini" }
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -850,6 +852,7 @@ async fn シナリオ2_ツール承認一時停止と再開および予算ゲー
         Some(WorkspaceCreateParams {
             name: Some("scenario2-ws".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -917,7 +920,7 @@ primary = { provider_id = "openai", model_id = "gpt-4.1" }
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "nexum-harness".to_owned(),
             title: Some("Policy Session".to_owned()),
             working_dir: None,
@@ -932,6 +935,7 @@ primary = { provider_id = "openai", model_id = "gpt-4.1" }
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1082,6 +1086,7 @@ async fn シナリオ3_全6フック実行順序とon_stop_check差し戻し再�
         Some(WorkspaceCreateParams {
             name: Some("scenario3-ws".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1161,7 +1166,7 @@ primary = {{ provider_id = "openai", model_id = "gpt-4.1" }}
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "nexum-harness".to_owned(),
             title: Some("Hooks Session".to_owned()),
             working_dir: None,
@@ -1176,6 +1181,7 @@ primary = {{ provider_id = "openai", model_id = "gpt-4.1" }}
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1306,6 +1312,7 @@ async fn シナリオ4_異種ドライバー混在dagと分離worktreeとhuman_g
         Some(WorkspaceCreateParams {
             name: Some("scenario4-ws".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1705,6 +1712,7 @@ async fn シナリオ5_秘密情報ゼロ漏洩バイナリスキャンと認証
         Some(WorkspaceCreateParams {
             name: Some("scenario5-ws".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1755,7 +1763,7 @@ async fn シナリオ5_秘密情報ゼロ漏洩バイナリスキャンと認証
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Boundary Test".to_owned()),
             working_dir: None,
@@ -1770,6 +1778,7 @@ async fn シナリオ5_秘密情報ゼロ漏洩バイナリスキャンと認証
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1819,7 +1828,7 @@ depends_on = []
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "nexum-harness".to_owned(),
             title: Some("Canary Session".to_owned()),
             working_dir: None,
@@ -1834,6 +1843,7 @@ depends_on = []
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1993,6 +2003,7 @@ async fn 回帰_apiキー未登録時のsession_send_turnがsecret_not_configure
         Some(WorkspaceCreateParams {
             name: Some("no-key-ws".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -2002,7 +2013,7 @@ async fn 回帰_apiキー未登録時のsession_send_turnがsecret_not_configure
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "nexum-harness".to_owned(),
             title: Some("No Key Session".to_owned()),
             working_dir: None,
@@ -2017,6 +2028,7 @@ async fn 回帰_apiキー未登録時のsession_send_turnがsecret_not_configure
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -2076,6 +2088,7 @@ async fn 回帰_fail_fast並列実行で片方失敗時に兄弟human_gateがハ
         Some(WorkspaceCreateParams {
             name: Some("fail-fast-ws".to_owned()),
             root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;

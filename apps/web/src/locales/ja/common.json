@@ -253,7 +253,9 @@
     "elapsedJustNow": "たった今",
     "elapsedMinutes": "{{count}} 分前",
     "elapsedHours": "{{count}} 時間前",
-    "elapsedDays": "{{count}} 日前"
+    "elapsedDays": "{{count}} 日前",
+    "collapseList": "一覧を折りたたむ",
+    "expandList": "受信箱一覧を表示"
   },
   "canvas": {
     "legend": "状態の凡例",
@@ -273,6 +275,8 @@
     "projectFilter": "プロジェクト",
     "openSession": "開く",
     "openSplitRight": "右に分割して開く",
+    "connectedDragHint": "連結カードを一括移動するには修飾キーを押しながらドラッグ",
+    "connectedDragActive": "連結カードを一括移動中",
     "tone": {
       "running": "実行中",
       "attention": "要対応",
@@ -1114,7 +1118,9 @@
     "openSplitDown": "下に分割して開く",
     "dragHandle": "ドラッグして並び替え",
     "remoteTools": "リモートツール",
-    "splitBadge": "分割表示中"
+    "splitBadge": "分割表示中",
+    "noWorkspace": "ワークスペースなし",
+    "newScratchSession": "ワークスペースなしで新規セッション"
   },
   "projects": {
     "title": "プロジェクト",
@@ -1191,7 +1197,11 @@
     "worktreeNewSession": "このワークツリーで新規セッション",
     "worktreeNewTerminal": "このワークツリーで新規ターミナル",
     "terminalDelete": "{{name}} を削除",
-    "terminalDeleteConfirm": "実行中のターミナル「{{name}}」を停止して削除しますか？"
+    "terminalDeleteConfirm": "実行中のターミナル「{{name}}」を停止して削除しますか？",
+    "scopeShared": "共通",
+    "scopeSession": "このセッション",
+    "selectSessionHint": "セッションを選択すると、このセッション専用の項目を表示します。",
+    "noWorkspaceHint": "ワークスペースなしのセッションでは、ワークスペース依存の項目は表示されません。"
   },
   "composer": {
     "placeholder": "何でも聞いてください。@ でファイル、$ でスキル、/ でコマンド",
@@ -1296,7 +1306,11 @@
       "unsupported_type": "PNG / JPEG / WebP / GIF / AVIF の画像を選択してください"
     },
     "promptSubmitHint": "送信キーバインドは「キーバインド」設定で自由にカスタマイズできます（現在の設定: {{combo}}）。",
-    "openKeybindingsButton": "キーバインド設定で変更…"
+    "openKeybindingsButton": "キーバインド設定で変更…",
+    "promptCardOpacity": "プロンプトカードの不透明度",
+    "assistantCardOpacity": "応答カードの不透明度",
+    "cardOpacityHint": "背景画像を設定しているとき、メッセージカードの透過度を調整できます。",
+    "cardOpacityReset": "不透明度を既定に戻す"
   },
   "closeConfirm": {
     "title": "ウィンドウを閉じますか？",
@@ -1350,7 +1364,9 @@
     "guideMove": "移動",
     "guideSelect": "選択",
     "guideBack": "戻る",
-    "guideClose": "閉じる"
+    "guideClose": "閉じる",
+    "noWorkspaceOption": "ワークスペースなし（Scratch）",
+    "permissionModeLabel": "アクセス権"
   },
   "keybindings": {
     "title": "キーバインド",
@@ -1424,6 +1440,9 @@
       "attention": {
         "approve": "選択中の要対応を承認",
         "deny": "選択中の要対応を拒否"
+      },
+      "canvas": {
+        "dragConnected": "連結カードを一括移動（ドラッグ時）"
       }
     },
     "enterAllowedHint": "Enter 単体または修飾キー＋Enter を設定できます。"
@@ -1493,7 +1512,16 @@
     "resetsAt": "リセット: {{time}}",
     "observedWindowNote": "CLI 定額枠（残枠非公開）· 実測集計",
     "noQuotaWindows": "表示できる上限枠データはまだありません。",
-    "noBreakdownData": "この期間の使用量データはありません。"
+    "noBreakdownData": "この期間の使用量データはありません。",
+    "usedLabel": "使用",
+    "officialTelemetryNote": "公式 CLI テレメトリより取得",
+    "estimatedLimitNote": "設定された上限値に基づく推定",
+    "editLimits": "上限を編集",
+    "limitTokens5h": "5 時間枠の上限トークン数",
+    "limitTokensWeekly": "週間枠の上限トークン数",
+    "saveLimits": "上限を保存",
+    "resetLimits": "既定に戻す",
+    "limitsEditorTitle": "利用枠の上限設定"
   },
   "githubModal": {
     "title": "GitHub",
@@ -1601,5 +1629,19 @@
     "blockedDaemonPort": "セキュリティ保護のため、Nexum デーモンの管理ポートにはアクセスできません。",
     "blockedCredentials": "認証情報を含む URL は開けません。",
     "loadFailed": "ページの読み込みに失敗しました。"
+  },
+  "permissionMode": {
+    "label": "アクセス権",
+    "approval_required": "承認必須",
+    "approval_required_desc": "編集やコマンド実行の前に毎回承認を求めます（安全側既定）。",
+    "auto_edit": "編集のみ自動承認",
+    "auto_edit_desc": "ファイル編集は自動承認し、コマンド実行は承認を求めます。",
+    "auto": "標準自動承認",
+    "auto_desc": "ワークスペース内の標準的な編集とコマンド実行を自動承認します。",
+    "full_access": "完全アクセス",
+    "full_access_desc": "サンドボックス制約を含め、すべての操作を承認なしで許可します。",
+    "full_access_warn": "完全アクセスでは確認なしでファイル変更やコマンド実行が行われます。信頼できる環境でのみ使用してください。",
+    "plan": "計画のみ（読み取り専用）",
+    "plan_desc": "調査と計画の立案のみを行い、ファイルの変更や破壊的操作を実行しません。"
   }
 }

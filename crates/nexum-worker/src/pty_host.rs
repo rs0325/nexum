@@ -682,6 +682,7 @@ fn spawn_local_pty(
     let info = PtyInfo {
         pty_id: pty_id.clone(),
         workspace_id,
+        session_id: None,
         cwd: canonical_cwd.to_string_lossy().into_owned(),
         shell: resolved_shell,
         cols: clamped_cols,

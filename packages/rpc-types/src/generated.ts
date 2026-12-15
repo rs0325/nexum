@@ -46,11 +46,11 @@ export type DriverDescriptor = { driver_id: string, display_name: string, capabi
 
 export type DriverListResult = { drivers: Array<DriverDescriptor>, };
 
-export type WorkspaceRecord = { workspace_id: string, name: string, root_path: string, is_git_repo: boolean, dock_layout_json?: string, sort_order: number, is_collapsed: boolean, created_at_ms: number, updated_at_ms: number, };
+export type WorkspaceRecord = { workspace_id: string, name: string, root_path: string, is_git_repo: boolean, dock_layout_json?: string, sort_order: number, is_collapsed: boolean, is_scratch?: boolean, created_at_ms: number, updated_at_ms: number, };
 
 export type WorkspaceListResult = { workspaces: Array<WorkspaceRecord>, };
 
-export type WorkspaceCreateParams = { name?: string, root_path: string, };
+export type WorkspaceCreateParams = { name?: string, root_path: string, is_scratch?: boolean, };
 
 export type WorkspaceDeleteParams = { workspace_id: string, };
 
@@ -128,15 +128,17 @@ export type SessionStatus = "idle" | "running" | "error" | "stopped";
 
 export type TurnStopReason = "completed" | "cancelled" | "error";
 
-export type DriverTurnInput = { turn_id: string, prompt: string, };
+export type PermissionMode = "approval_required" | "auto_edit" | "auto" | "full_access" | "plan";
 
-export type SessionSummary = { session_id: string, workspace_id: string, driver_id: string, external_session_id?: string, parent_session_id?: string, title: string, status: SessionStatus, target: ExecutionTarget, worktree_path?: string, model_override?: string, reasoning_effort?: string, project_id?: string, sort_order: number, project_sort_order: number, completed_at_ms?: number, last_turn_started_at_ms?: number, last_output_at_ms?: number, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, last_error?: string, created_at_ms: number, updated_at_ms: number, };
+export type DriverTurnInput = { turn_id: string, prompt: string, permission_mode: PermissionMode, };
+
+export type SessionSummary = { session_id: string, workspace_id: string, driver_id: string, external_session_id?: string, parent_session_id?: string, title: string, status: SessionStatus, target: ExecutionTarget, worktree_path?: string, model_override?: string, reasoning_effort?: string, permission_mode?: PermissionMode, project_id?: string, sort_order: number, project_sort_order: number, completed_at_ms?: number, last_turn_started_at_ms?: number, last_output_at_ms?: number, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, last_error?: string, created_at_ms: number, updated_at_ms: number, };
 
 export type SessionListParams = { workspace_id?: string, project_id?: string, include_completed?: boolean, };
 
 export type SessionListResult = { sessions: Array<SessionSummary>, };
 
-export type SessionCreateParams = { workspace_id: string, driver_id: string, title?: string, working_dir?: string, worktree_path?: string, resume_external_id?: string, fork_session?: boolean, model_override?: string, reasoning_effort?: string, project_id?: string, parent_session_id?: string, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, };
+export type SessionCreateParams = { workspace_id?: string, driver_id: string, title?: string, working_dir?: string, worktree_path?: string, resume_external_id?: string, fork_session?: boolean, model_override?: string, reasoning_effort?: string, permission_mode?: PermissionMode, project_id?: string, parent_session_id?: string, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, };
 
 export type SessionSendTurnParams = { session_id: string, prompt: string, attachments?: Array<PromptAttachmentInput>, reasoning_effort?: string, };
 
@@ -164,9 +166,9 @@ export type SessionSearchHit = { session_id: string, workspace_id: string, sessi
 
 export type SessionSearchResult = { hits: Array<SessionSearchHit>, };
 
-export type PtyInfo = { pty_id: string, workspace_id: string, cwd: string, shell: string, cols: number, rows: number, alive: boolean, created_at_ms: number, };
+export type PtyInfo = { pty_id: string, workspace_id: string, session_id?: string, cwd: string, shell: string, cols: number, rows: number, alive: boolean, created_at_ms: number, };
 
-export type PtyCreateParams = { workspace_id: string, cwd?: string, cols: number, rows: number, shell?: string, };
+export type PtyCreateParams = { workspace_id: string, session_id?: string, cwd?: string, cols: number, rows: number, shell?: string, };
 
 export type PtyListParams = { workspace_id?: string, };
 
@@ -883,7 +885,7 @@ export type WorkspaceSkillItem = { name: string, description: string, source: st
 
 export type WorkspaceListSkillsResult = { skills: Array<WorkspaceSkillItem>, };
 
-export type SessionUpdateParams = { session_id: string, title?: string, update_project: boolean, project_id?: string, update_model: boolean, model_override?: string, update_reasoning_effort: boolean, reasoning_effort?: string, };
+export type SessionUpdateParams = { session_id: string, title?: string, update_project: boolean, project_id?: string, update_model: boolean, model_override?: string, update_reasoning_effort: boolean, reasoning_effort?: string, update_permission_mode?: boolean, permission_mode?: PermissionMode, };
 
 export type SessionDeleteParams = { session_id: string, force_stop: boolean, };
 
@@ -957,6 +959,8 @@ export type UsageDailyPoint = { date_key: string, bucket_start_ms: number, total
 
 export type QuotaWindowMeasureKind = "exact_limit" | "observed_window_only";
 
-export type UsageQuotaWindow = { provider_id: string, provider_display_name: string, window_id: string, window_label: string, measure_kind: QuotaWindowMeasureKind, remaining_percent?: number, used_value: number, limit_value?: number, value_unit: string, resets_at_ms?: number, };
+export type QuotaWindowSourceKind = "official_telemetry" | "harness_budget" | "observed_fallback";
+
+export type UsageQuotaWindow = { provider_id: string, provider_display_name: string, window_id: string, window_label: string, measure_kind: QuotaWindowMeasureKind, remaining_percent?: number, used_percent?: number, source_kind?: QuotaWindowSourceKind, used_value: number, limit_value?: number, value_unit: string, resets_at_ms?: number, };
 
 export type UsageSummaryResult = { captured_at_ms: number, global: UsagePeriodSummary, workspace?: UsagePeriodSummary, active_session?: SessionUsageBreakdown, top_sessions: Array<SessionUsageBreakdown>, quota_notes: Array<ProviderQuotaNote>, selected_period: UsagePeriod, window_totals: UsageWindowTotals, cache_savings_microdollars: number, by_provider: Array<UsageProviderBreakdown>, by_model: Array<UsageModelBreakdown>, daily_series: Array<UsageDailyPoint>, quota_windows: Array<UsageQuotaWindow>, };

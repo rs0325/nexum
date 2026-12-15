@@ -2251,6 +2251,7 @@ async fn m4_unit_sql_approval_waiter_drop_cleans_up_automatically() {
         dock_layout_json: None,
         sort_order: 0,
         is_collapsed: false,
+        is_scratch: None,
         created_at_ms: 1,
         updated_at_ms: 1,
     };

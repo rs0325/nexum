@@ -22,6 +22,7 @@ fn make_workspace(id: &str, name: &str, root_path: &str, ts: u64) -> WorkspaceRe
         dock_layout_json: None,
         sort_order: 0,
         is_collapsed: false,
+        is_scratch: None,
         created_at_ms: ts,
         updated_at_ms: ts,
     }
@@ -48,6 +49,7 @@ fn make_session(
         worktree_path: None,
         model_override: None,
         reasoning_effort: None,
+        permission_mode: None,
         project_id: project_id.map(str::to_owned),
         sort_order: 0,
         project_sort_order: 0,
@@ -253,6 +255,8 @@ async fn workspace_and_session_extensions_persist_all_v15_fields() {
                 model_override: Some("openai::gpt-5".to_owned()),
                 update_reasoning_effort: true,
                 reasoning_effort: Some("high".to_owned()),
+                update_permission_mode: None,
+                permission_mode: None,
             },
             300,
         )

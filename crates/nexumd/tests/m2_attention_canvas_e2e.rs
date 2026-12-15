@@ -371,6 +371,7 @@ async fn 並列待機と優先度ソートと回答再開と二重解決競合�
         Some(WorkspaceCreateParams {
             name: Some("ws-main".to_owned()),
             root_path: repo_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -381,13 +382,14 @@ async fn 並列待機と優先度ソートと回答再開と二重解決競合�
         Some(WorkspaceCreateParams {
             name: Some("ws-other".to_owned()),
             root_path: other_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
 
     let make_session =
         |workspace_id: &str, title: &str, parent_session_id: Option<String>| SessionCreateParams {
-            workspace_id: workspace_id.to_owned(),
+            workspace_id: Some(workspace_id.to_owned()),
             driver_id: "mock".to_owned(),
             title: Some(title.to_owned()),
             working_dir: None,
@@ -402,6 +404,7 @@ async fn 並列待機と優先度ソートと回答再開と二重解決競合�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         };
 
     let sess_a: SessionSummary = rpc_ok(
@@ -789,6 +792,7 @@ async fn 実サブプロセスacpドライバーの承認ブリッジがe2eで�
         Some(WorkspaceCreateParams {
             name: Some("acp-ws".to_owned()),
             root_path: repo_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -798,7 +802,7 @@ async fn 実サブプロセスacpドライバーの承認ブリッジがe2eで�
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock-acp".to_owned(),
             title: Some("ACP Approval Session".to_owned()),
             working_dir: None,
@@ -813,6 +817,7 @@ async fn 実サブプロセスacpドライバーの承認ブリッジがe2eで�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -929,6 +934,7 @@ async fn secret_input解決後のsqlite全ファイルおよびrpcとwsに平文
         Some(WorkspaceCreateParams {
             name: Some("secret-ws".to_owned()),
             root_path: repo_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -938,7 +944,7 @@ async fn secret_input解決後のsqlite全ファイルおよびrpcとwsに平文
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Secret Session".to_owned()),
             working_dir: None,
@@ -953,6 +959,7 @@ async fn secret_input解決後のsqlite全ファイルおよびrpcとwsに平文
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1114,6 +1121,7 @@ async fn canvas_save_layoutとworktree_diffとattention_dismissおよび起動�
         Some(WorkspaceCreateParams {
             name: Some("git-ws".to_owned()),
             root_path: repo_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1123,7 +1131,7 @@ async fn canvas_save_layoutとworktree_diffとattention_dismissおよび起動�
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Layout & Dismiss Session".to_owned()),
             working_dir: None,
@@ -1138,6 +1146,7 @@ async fn canvas_save_layoutとworktree_diffとattention_dismissおよび起動�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1443,6 +1452,7 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
         Some(WorkspaceCreateParams {
             name: Some("race-ws".to_owned()),
             root_path: repo_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;
@@ -1453,7 +1463,7 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
             &token,
             "session.create",
             Some(SessionCreateParams {
-                workspace_id: ws.workspace_id.clone(),
+                workspace_id: Some(ws.workspace_id.clone()),
                 driver_id: "mock".to_owned(),
                 title: Some(format!("Race Session {idx}")),
                 working_dir: None,
@@ -1468,6 +1478,7 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
                 harness_role: None,
                 workflow_run_id: None,
                 workflow_stage_id: None,
+                permission_mode: None,
             }),
         )
         .await;
@@ -1566,7 +1577,7 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
         &token,
         "session.create",
         Some(SessionCreateParams {
-            workspace_id: ws.workspace_id.clone(),
+            workspace_id: Some(ws.workspace_id.clone()),
             driver_id: "mock".to_owned(),
             title: Some("Stopped Then Resolve".to_owned()),
             working_dir: None,
@@ -1581,6 +1592,7 @@ async fn session_stopとattention_resolveの並行実行で虚偽resolvedが起�
             harness_role: None,
             workflow_run_id: None,
             workflow_stage_id: None,
+            permission_mode: None,
         }),
     )
     .await;
@@ -1654,6 +1666,7 @@ async fn canvas_save_layoutの4096件超および1mib超がrpc経由でinvalid_p
         Some(WorkspaceCreateParams {
             name: Some("limit-ws".to_owned()),
             root_path: repo_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
         }),
     )
     .await;

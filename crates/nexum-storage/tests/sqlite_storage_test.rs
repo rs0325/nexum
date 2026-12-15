@@ -40,6 +40,7 @@ fn sample_workspace(id: &str, root_path: &str, ts: u64) -> WorkspaceRecord {
         dock_layout_json: None,
         sort_order: 0,
         is_collapsed: false,
+        is_scratch: Some(false),
         created_at_ms: ts,
         updated_at_ms: ts,
     }
@@ -64,6 +65,7 @@ fn sample_session(
         worktree_path: None,
         model_override: None,
         reasoning_effort: None,
+        permission_mode: Some(nexum_contracts::PermissionMode::ApprovalRequired),
         project_id: None,
         sort_order: 0,
         project_sort_order: 0,

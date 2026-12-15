@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 pub use nexum_contracts::{
     AttentionDecision, AuthLayer, DriverAvailability, DriverCapabilities, DriverTurnInput,
-    ErrorCode, ExecutionTarget, NormalizedAgentEvent,
+    ErrorCode, ExecutionTarget, NormalizedAgentEvent, PermissionMode,
 };
 pub use tokio::sync::mpsc;
 
@@ -35,6 +35,8 @@ pub struct SessionStartSpec {
     pub harness_name: Option<String>,
     /// 内蔵ハーネス利用時の役割名（外部 CLI ドライバーでは `None`）。
     pub harness_role: Option<String>,
+    /// セッションのアクセス権モード。
+    pub permission_mode: PermissionMode,
 }
 
 /// ドライバー実行エラー。
