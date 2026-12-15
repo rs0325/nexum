@@ -1,49 +1,109 @@
-.rpwa-modal:has(.settings-modal) {
-  width: min(820px, 100%);
+.rpwa-modal.nx-settings-modal {
+  width: min(980px, 94vw);
+  height: min(720px, 88vh);
+  max-height: none;
 }
 
-.settings-modal {
+.nx-settings-body {
   display: grid;
-  grid-template-columns: 184px minmax(0, 1fr);
-  min-height: 420px;
+  flex: 1 1 auto;
+  grid-template-columns: 220px minmax(0, 1fr);
+  min-height: 0;
 }
 
-.settings-nav {
+.nx-settings-nav {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
   padding: var(--nx-space-2);
   border-right: 1px solid var(--nx-border);
   background: var(--nx-bg);
 }
 
-.settings-nav button {
-  height: 32px;
+.nx-settings-nav button {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--nx-space-2);
+  height: 34px;
   padding: 0 var(--nx-space-3);
   border: 1px solid transparent;
   border-radius: var(--nx-radius-md);
   background: transparent;
   color: var(--nx-text-muted);
   text-align: left;
+  white-space: nowrap;
 }
 
-.settings-nav button:hover {
+.nx-settings-nav button svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.nx-settings-nav button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nx-settings-nav button:hover {
   background: var(--nx-surface-hover);
   color: var(--nx-text);
 }
 
-.settings-nav button[aria-selected="true"] {
+.nx-settings-nav button[aria-selected="true"] {
   border-color: color-mix(in srgb, var(--nx-accent) 45%, transparent);
   background: var(--nx-accent-soft);
   color: var(--nx-text);
 }
 
-.settings-pane {
+.nx-settings-pane {
   display: flex;
   flex-direction: column;
   gap: var(--nx-space-3);
   min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: var(--nx-space-3) var(--nx-space-4) var(--nx-space-4);
+}
+
+.nx-settings-guide {
+  margin: 0;
+  padding: var(--nx-space-3);
+  border: 1px dashed var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  font-size: 13px;
+}
+
+/* 埋め込んだ子モーダルの背景・固定配置・見出し・外枠を打ち消し、ペインの一部として表示する。 */
+.nx-settings-embedded-host {
+  margin: calc(-1 * var(--nx-space-3)) calc(-1 * var(--nx-space-4)) 0;
+}
+
+.nx-settings-embedded-host .rpwa-backdrop {
+  position: static;
+  display: block;
+  padding: 0;
+  background: none;
+}
+
+.nx-settings-embedded-host .rpwa-modal {
+  width: 100%;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.nx-settings-embedded-host .rpwa-modal-header {
+  display: none;
+}
+
+.nx-settings-embedded-host .rpwa-modal-body {
+  overflow: visible;
 }
 
 .settings-group {
@@ -137,18 +197,21 @@
 }
 
 @media (max-width: 720px) {
-  .settings-modal {
-    grid-template-columns: minmax(0, 1fr);
+  .rpwa-modal.nx-settings-modal {
+    width: 100%;
+    height: 100%;
   }
 
-  .settings-nav {
+  .nx-settings-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .nx-settings-nav {
     flex-direction: row;
     overflow-x: auto;
+    overflow-y: hidden;
     border-right: 0;
     border-bottom: 1px solid var(--nx-border);
-  }
-
-  .settings-nav button {
-    flex: none;
   }
 }

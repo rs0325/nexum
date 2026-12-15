@@ -1,5 +1,5 @@
 import "./settings-modal.css";
-import { useEffect, useState, type ChangeEvent } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   BACKGROUND_IMAGE_MIME_TYPES,
@@ -14,20 +14,54 @@ import {
   type BackgroundSlot,
 } from "../appearance/appearanceStore";
 import { setDefaultMessageViewMode, setPromptSendKeybind, usePromptSettings } from "../composer/promptSettingsStore";
+import { Icon, type IconName } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { getCloseBehavior, isDesktopCloseSupported, setCloseBehavior } from "../desktop-close/desktopCloseBridge";
+import { LANGUAGES, type Language } from "../i18n";
 import { updateSoundSettings, useSoundSettings } from "../sound/soundSettingsStore";
 import { testPlaySound, type SoundKind } from "../sound/soundSynth";
-import { FailureNotice, Modal } from "../views/RemotePwaShared";
+import { applyTheme, type Theme } from "../theme";
+import { FailureNotice } from "../views/RemotePwaShared";
 
-type SettingsTab = "appearance" | "sound" | "prompt" | "close";
+export type SettingsTab =
+  | "general"
+  | "appearance"
+  | "prompt"
+  | "keybindings"
+  | "sound"
+  | "glossary"
+  | "remoteAccess"
+  | "import"
+  | "close"
+  | "about";
 
-const TAB_LABELS: Record<SettingsTab, string> = {
-  appearance: "settings.tabAppearance",
-  sound: "settings.tabSound",
-  prompt: "settings.tabPrompt",
-  close: "settings.tabClose",
-};
+export type ComposerInputMode = "markdown_live" | "raw";
+
+/** 用語アシストからのディープリンク要求。`term` を辞書タブの追加フォームへ事前入力する。 */
+export interface SettingsGlossaryRequest {
+  term: string;
+  contextExcerpt?: string;
+  workspaceId?: string;
+  projectId?: string;
+  sessionId?: string;
+}
+
+const GlossaryModal = lazy(() => import("../glossary/GlossaryModal"));
+const SessionImportModal = lazy(() => import("../views/SessionImportModal"));
+const AboutNoticesModal = lazy(() => import("../components/AboutNoticesModal"));
+
+const TABS: { id: SettingsTab; label: string; icon: IconName }[] = [
+  { id: "general", label: "settings.tabGeneral", icon: "settings" },
+  { id: "appearance", label: "settings.tabAppearance", icon: "image" },
+  { id: "prompt", label: "settings.tabPrompt", icon: "chat" },
+  { id: "keybindings", label: "settings.tabKeybindings", icon: "code" },
+  { id: "sound", label: "settings.tabSound", icon: "volume" },
+  { id: "glossary", label: "settings.tabGlossary", icon: "book" },
+  { id: "remoteAccess", label: "settings.tabRemoteAccess", icon: "remote" },
+  { id: "import", label: "settings.tabImport", icon: "import" },
+  { id: "close", label: "settings.tabClose", icon: "winClose" },
+  { id: "about", label: "settings.tabAbout", icon: "info" },
+];
 
 const MODE_LABELS: Record<BackgroundMode, string> = {
   none: "settings.bgModeNone",
@@ -248,7 +282,13 @@ function SoundTab() {
   );
 }
 
-function PromptTab() {
+function PromptTab({
+  composerInputMode,
+  onComposerInputModeChange,
+}: {
+  composerInputMode?: ComposerInputMode;
+  onComposerInputModeChange?: (mode: ComposerInputMode) => void;
+}) {
   const { t } = useTranslation();
   const settings = usePromptSettings();
   return (
@@ -273,6 +313,18 @@ function PromptTab() {
         ]}
         onChange={setDefaultMessageViewMode}
       />
+      {composerInputMode !== undefined && onComposerInputModeChange && (
+        <RadioGroup
+          name="settings-composer-input-mode"
+          label={t("settings.composerInputMode")}
+          value={composerInputMode}
+          options={[
+            { value: "markdown_live", label: t("settings.composerInputMarkdown") },
+            { value: "raw", label: t("settings.composerInputRaw") },
+          ]}
+          onChange={onComposerInputModeChange}
+        />
+      )}
     </>
   );
 }
@@ -315,39 +367,243 @@ function CloseTab() {
   );
 }
 
-/**
- * 外観・通知音・プロンプト操作・閉じ方の設定をまとめたモーダル。設定は各ストアへ即時に反映する。
- * 閉じ方のタブはデスクトップシェルのブリッジがあるときだけ表示する。
- */
-export default function SettingsModal({ onClose }: { onClose: () => void }) {
-  const { t } = useTranslation();
-  const [tab, setTab] = useState<SettingsTab>("appearance");
-  const tabs: SettingsTab[] = isDesktopCloseSupported() ? ["appearance", "sound", "prompt", "close"] : ["appearance", "sound", "prompt"];
+function GeneralTab({
+  theme,
+  onThemeChange,
+  onLanguageChange,
+}: {
+  theme?: Theme;
+  onThemeChange?: (theme: Theme) => void;
+  onLanguageChange?: (language: Language) => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const [localTheme, setLocalTheme] = useState<Theme>(() =>
+    document.documentElement.dataset.theme === "light" ? "light" : "dark",
+  );
+  const changeTheme = (next: Theme) => {
+    setLocalTheme(next);
+    if (onThemeChange) onThemeChange(next);
+    else applyTheme(next);
+  };
+  const changeLanguage = (next: Language) => {
+    void i18n.changeLanguage(next);
+    onLanguageChange?.(next);
+  };
   return (
-    <Modal title={t("settings.title")} onClose={onClose}>
-      <div className="settings-modal" data-settings-modal-root="">
-        <nav className="settings-nav" role="tablist" aria-orientation="vertical" aria-label={t("settings.title")}>
-          {tabs.map((id) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              id={`settings-tab-${id}`}
-              aria-selected={tab === id}
-              aria-controls="settings-tabpanel"
-              onClick={() => setTab(id)}
-            >
-              {t(TAB_LABELS[id])}
-            </button>
-          ))}
-        </nav>
-        <div className="settings-pane" role="tabpanel" id="settings-tabpanel" aria-labelledby={`settings-tab-${tab}`}>
-          {tab === "appearance" && <AppearanceTab />}
-          {tab === "sound" && <SoundTab />}
-          {tab === "prompt" && <PromptTab />}
-          {tab === "close" && <CloseTab />}
-        </div>
-      </div>
-    </Modal>
+    <>
+      <RadioGroup
+        name="settings-language"
+        label={t("settings.language")}
+        value={LANGUAGES.find((lng) => lng === i18n.resolvedLanguage) ?? "ja"}
+        options={LANGUAGES.map((value) => ({ value, label: t(`language.${value}`) }))}
+        onChange={changeLanguage}
+      />
+      <RadioGroup
+        name="settings-theme"
+        label={t("settings.theme")}
+        value={theme ?? localTheme}
+        options={[
+          { value: "dark", label: t("settings.themeDark") },
+          { value: "light", label: t("settings.themeLight") },
+        ]}
+        onChange={changeTheme}
+      />
+    </>
   );
 }
+
+/** 子モーダルを設定ペインへ埋め込む。背景・見出し・枠はスコープ CSS で打ち消す。 */
+function EmbeddedHost({ children }: { children: ReactNode }) {
+  return (
+    <div className="nx-settings-embedded-host">
+      <Suspense fallback={null}>{children}</Suspense>
+    </div>
+  );
+}
+
+function Guide({ id, ja, en, values }: { id: string; ja: string; en: string; values?: Record<string, string> }) {
+  const { t, i18n } = useTranslation();
+  return (
+    <p className="nx-settings-guide muted">
+      {t(id, { defaultValue: i18n.resolvedLanguage?.startsWith("ja") ? ja : en, ...values })}
+    </p>
+  );
+}
+
+function OpenFromGuide({ entry }: { entry: string }) {
+  const { t } = useTranslation();
+  return <Guide id="settings.guideOpenFrom" ja="「{{entry}}」から開けます。" en={'Open it from "{{entry}}".'} values={{ entry: t(entry) }} />;
+}
+
+const noop = () => {};
+
+export interface SettingsModalProps {
+  onClose: () => void;
+  initialTab?: SettingsTab;
+  initialGlossaryRequest?: SettingsGlossaryRequest | null;
+  theme?: Theme;
+  onThemeChange?: (theme: Theme) => void;
+  onLanguageChange?: (language: Language) => void;
+  composerInputMode?: ComposerInputMode;
+  onComposerInputModeChange?: (mode: ComposerInputMode) => void;
+  renderKeybindingsTab?: () => ReactNode;
+  renderGlossaryTab?: () => ReactNode;
+  renderRemoteAccessTab?: () => ReactNode;
+  renderImportTab?: () => ReactNode;
+  renderAboutTab?: () => ReactNode;
+  onOpenImportedSession?: (workspaceId: string, sessionId: string) => void;
+  onOpenUpdater?: () => void;
+}
+
+/**
+ * 一般・外観・プロンプト・キーバインド・通知音・辞書・遠隔アクセス・引き継ぎ・閉じ方・アプリ情報を
+ * 左縦タブで切り替える設定モーダル。各設定は対応するストアまたはコールバックへ即時に反映する。
+ * 閉じ方のタブはデスクトップシェルのブリッジがあるときだけ表示し、無い環境で `initialTab="close"` は一般タブを開く。
+ * `render*Tab` を渡したタブはその描画を優先し、未指定時は既存モーダルの埋め込みまたは案内を表示する。
+ * Escape は子要素が `preventDefault()` していない場合だけモーダルを閉じる。
+ */
+export function SettingsModal({
+  onClose,
+  initialTab,
+  initialGlossaryRequest,
+  theme,
+  onThemeChange,
+  onLanguageChange,
+  composerInputMode,
+  onComposerInputModeChange,
+  renderKeybindingsTab,
+  renderGlossaryTab,
+  renderRemoteAccessTab,
+  renderImportTab,
+  renderAboutTab,
+  onOpenImportedSession,
+  onOpenUpdater,
+}: SettingsModalProps) {
+  const { t } = useTranslation();
+  const tabs = isDesktopCloseSupported() ? TABS : TABS.filter((item) => item.id !== "close");
+  const [tab, setTab] = useState<SettingsTab>(() =>
+    initialTab && tabs.some((item) => item.id === initialTab) ? initialTab : "general",
+  );
+  const tabRefs = useRef(new Map<SettingsTab, HTMLButtonElement>());
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  const moveFocus = (event: ReactKeyboardEvent<HTMLElement>) => {
+    const index = tabs.findIndex((item) => item.id === tab);
+    const next =
+      event.key === "ArrowDown" || event.key === "ArrowRight"
+        ? (index + 1) % tabs.length
+        : event.key === "ArrowUp" || event.key === "ArrowLeft"
+          ? (index - 1 + tabs.length) % tabs.length
+          : event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? tabs.length - 1
+              : null;
+    if (next === null) return;
+    event.preventDefault();
+    setTab(tabs[next].id);
+    tabRefs.current.get(tabs[next].id)?.focus();
+  };
+
+  return (
+    <div className="rpwa-backdrop" data-settings-modal-root="true" onClick={onClose}>
+      <section
+        className="rpwa-modal nx-settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("settings.title")}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="rpwa-modal-header">
+          <h2>{t("settings.title")}</h2>
+          <button type="button" className="icon-button ghost" aria-label={t("common.close")} onClick={onClose}>
+            <Icon name="x" />
+          </button>
+        </header>
+        <div className="nx-settings-body">
+          <nav
+            className="nx-settings-nav"
+            role="tablist"
+            aria-orientation="vertical"
+            aria-label={t("settings.navLabel")}
+            onKeyDown={moveFocus}
+          >
+            {tabs.map((item) => (
+              <button
+                key={item.id}
+                ref={(node) => {
+                  if (node) tabRefs.current.set(item.id, node);
+                  else tabRefs.current.delete(item.id);
+                }}
+                type="button"
+                role="tab"
+                id={`settings-tab-${item.id}`}
+                aria-selected={tab === item.id}
+                aria-controls="settings-tabpanel"
+                tabIndex={tab === item.id ? 0 : -1}
+                onClick={() => setTab(item.id)}
+              >
+                <Icon name={item.icon} />
+                <span>{t(item.label)}</span>
+              </button>
+            ))}
+          </nav>
+          <div className="nx-settings-pane" role="tabpanel" id="settings-tabpanel" aria-labelledby={`settings-tab-${tab}`}>
+            {tab === "general" && <GeneralTab theme={theme} onThemeChange={onThemeChange} onLanguageChange={onLanguageChange} />}
+            {tab === "appearance" && <AppearanceTab />}
+            {tab === "prompt" && (
+              <PromptTab composerInputMode={composerInputMode} onComposerInputModeChange={onComposerInputModeChange} />
+            )}
+            {tab === "keybindings" &&
+              (renderKeybindingsTab ? (
+                renderKeybindingsTab()
+              ) : (
+                <Guide id="settings.guideKeybindings" ja="キーバインドの設定パネルは準備中です。" en="The keybindings panel is coming soon." />
+              ))}
+            {tab === "sound" && <SoundTab />}
+            {tab === "glossary" &&
+              (renderGlossaryTab ? (
+                renderGlossaryTab()
+              ) : initialGlossaryRequest ? (
+                <EmbeddedHost>
+                  <GlossaryModal request={{ tab: "custom", term: initialGlossaryRequest.term }} onClose={noop} />
+                </EmbeddedHost>
+              ) : (
+                <OpenFromGuide entry="glossary.open" />
+              ))}
+            {tab === "remoteAccess" &&
+              (renderRemoteAccessTab ? renderRemoteAccessTab() : <OpenFromGuide entry="remoteSettings.open" />)}
+            {tab === "import" &&
+              (renderImportTab ? (
+                renderImportTab()
+              ) : onOpenImportedSession ? (
+                <EmbeddedHost>
+                  <SessionImportModal onClose={noop} onOpenSession={onOpenImportedSession} />
+                </EmbeddedHost>
+              ) : (
+                <OpenFromGuide entry="sessionImport.open" />
+              ))}
+            {tab === "close" && <CloseTab />}
+            {tab === "about" &&
+              (renderAboutTab ? (
+                renderAboutTab()
+              ) : (
+                <EmbeddedHost>
+                  <AboutNoticesModal onClose={noop} onOpenUpdater={onOpenUpdater} />
+                </EmbeddedHost>
+              ))}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+export default SettingsModal;
