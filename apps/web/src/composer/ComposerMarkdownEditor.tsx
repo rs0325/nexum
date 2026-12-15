@@ -1,74 +1,44 @@
 import {
   forwardRef,
-  useCallback,
   useImperativeHandle,
   useLayoutEffect,
-  useMemo,
+  useReducer,
   useRef,
-  useState,
+  type ChangeEvent,
   type ClipboardEvent,
+  type CompositionEvent,
   type FocusEvent,
   type KeyboardEvent,
+  type MouseEvent,
   type MutableRefObject,
   type Ref,
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { FsPreviewImageResult } from "@nexum/rpc-types";
-import { RichMessageView, type RichMessageViewProps } from "../rich-message/RichMessageView";
+import type { RichMessageViewProps } from "../rich-message/RichMessageView";
+import {
+  applyInputRule,
+  blockStarts,
+  codeFenceFromParagraph,
+  continuationBlock,
+  createLiveBlockId,
+  globalOffsetToLocal,
+  localOffsetToGlobal,
+  parseLiveBlocks,
+  reconcileLiveBlockIds,
+  renumberOrderedFrom,
+  serializeLiveBlocks,
+  setTaskChecked,
+  toParagraph,
+  withContent,
+  type LiveBlock,
+} from "./liveMarkdownModel";
 import {
   setComposerInputMode,
   usePromptSettings,
   type ComposerInputMode,
 } from "./promptSettingsStore";
 import "./composer.css";
-
-/** 編集単位となる Markdown ブロック。`raw` は区切りの空行まで含む元テキストの部分文字列。 */
-export interface EditableMarkdownBlock {
-  id: string;
-  raw: string;
-  startOffset: number;
-  endOffset: number;
-}
-
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
-
-/**
- * テキストを空行区切りの編集ブロックへ分割する。フェンスドコードブロック内の空行では分割しない。
- * 区切りの空行は直前ブロックの末尾に、先頭の空行は最初のブロックに含めるため、
- * `blocks.map((b) => b.raw).join("") === text` が常に成り立つ。
- */
-export function splitEditableMarkdownBlocks(text: string): EditableMarkdownBlock[] {
-  const blocks: EditableMarkdownBlock[] = [];
-  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  let start = 0;
-  let offset = 0;
-  let hasContent = false;
-  let sawBlank = false;
-  let fence: { char: string; length: number } | null = null;
-
-  for (const line of lines) {
-    const content = line.replace(/\r?\n$/, "");
-    const blank = fence === null && content.trim() === "";
-    if (fence === null && !blank && sawBlank && hasContent) {
-      blocks.push({ id: `b${blocks.length}`, raw: text.slice(start, offset), startOffset: start, endOffset: offset });
-      start = offset;
-    }
-    if (fence) {
-      const close = new RegExp(`^ {0,3}${fence.char === "`" ? "`" : "~"}{${fence.length},}\\s*$`);
-      if (close.test(content)) fence = null;
-    } else {
-      const open = FENCE_OPEN.exec(content);
-      if (open) fence = { char: open[1][0], length: open[1].length };
-    }
-    if (!blank) hasContent = true;
-    sawBlank = blank;
-    offset += line.length;
-  }
-  if (offset > start) {
-    blocks.push({ id: `b${blocks.length}`, raw: text.slice(start, offset), startOffset: start, endOffset: offset });
-  }
-  return blocks;
-}
 
 /** 入力モード切替ピル `[ Markdown | Raw ]`。ヘッダや操作バーへ単体で配置できる。 */
 export function ComposerInputModeToggle({
@@ -132,10 +102,12 @@ export interface ComposerMarkdownEditorProps {
   onModeChange?: (mode: ComposerInputMode) => void;
   /** エディタ上部へモード切替ピルを表示する（ヘッダへ外出しする場合は `ComposerInputModeToggle` を使う）。 */
   showModeToggle?: boolean;
+  /** 現在カーソルのある textarea を受け取る。 */
   textareaRef?: Ref<HTMLTextAreaElement>;
   onSelect?: (start: number, end: number) => void;
   onKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
   onPaste?: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
+  /** エディタ外からフォーカスが入ったときだけ呼ばれる。 */
   onFocus?: (event: FocusEvent<HTMLTextAreaElement>) => void;
   /** エディタ外へフォーカスが移ったときだけ呼ばれる。 */
   onBlur?: (event: FocusEvent<HTMLTextAreaElement>) => void;
@@ -144,56 +116,82 @@ export interface ComposerMarkdownEditorProps {
   "aria-label"?: string;
   rows?: number;
   className?: string;
+  /** 互換のため受け付ける（ライブ編集は textarea 上で装飾するため使用しない）。 */
   renderText?: RichMessageViewProps["renderText"];
+  /** 互換のため受け付ける（ライブ編集は textarea 上で装飾するため使用しない）。 */
   previewImage?: (path: string) => Promise<FsPreviewImageResult>;
 }
 
 interface UndoEntry {
-  before: string;
+  before: LiveBlock[];
   beforeCaret: number;
-  after: string;
+  after: LiveBlock[];
   afterCaret: number;
 }
 
-const LIST_MARKER = /^(\s*)([-*+]|(\d+)([.)]))(\s+)(\[[ xX]\]\s+)?/;
+const MAX_UNDO = 100;
+const LIST_KINDS = new Set<LiveBlock["kind"]>(["blockquote", "bullet_item", "ordered_item", "task_item"]);
 
 function assignRef<T>(ref: Ref<T> | undefined, value: T | null) {
   if (typeof ref === "function") ref(value);
   else if (ref) (ref as MutableRefObject<T | null>).current = value;
 }
 
-function contentEnd(block: EditableMarkdownBlock): number {
-  return block.startOffset + block.raw.replace(/\s+$/, "").length;
+function replaceAt(blocks: LiveBlock[], index: number, ...items: LiveBlock[]): LiveBlock[] {
+  return [...blocks.slice(0, index), ...items, ...blocks.slice(index + 1)];
 }
 
-function resolveActiveIndex(blocks: EditableMarkdownBlock[], anchor: number, caret: number): number {
-  const anchored = blocks.findIndex((b) => b.startOffset === anchor);
-  if (anchored >= 0 && caret >= blocks[anchored].startOffset && caret <= blocks[anchored].endOffset) {
-    return anchored;
-  }
-  const containing = blocks.findIndex((b) => caret >= b.startOffset && caret < b.endOffset);
-  return containing >= 0 ? containing : blocks.length - 1;
+function contentEnd(blocks: LiveBlock[], index: number): number {
+  return blockStarts(blocks)[index] + blocks[index].prefix.length + blocks[index].content.length;
 }
 
-/** 改行入力時のリスト継続。空のマーカー行ではマーカーを外す。対象外なら `null`。 */
-function continueList(value: string, caret: number): { value: string; caret: number } | null {
-  const lineStart = value.lastIndexOf("\n", caret - 1) + 1;
-  const lineEndIndex = value.indexOf("\n", caret);
-  const lineEnd = lineEndIndex < 0 ? value.length : lineEndIndex;
-  const match = LIST_MARKER.exec(value.slice(lineStart, lineEnd));
-  if (!match || caret < lineStart + match[0].length) return null;
-  if (value.slice(lineStart + match[0].length, lineEnd).trim() === "") {
-    return { value: value.slice(0, lineStart) + value.slice(lineEnd), caret: lineStart };
+function contentStart(blocks: LiveBlock[], index: number): number {
+  return blockStarts(blocks)[index] + blocks[index].prefix.length;
+}
+
+function BlockGutter({
+  block,
+  disabled,
+  onToggleTask,
+}: {
+  block: LiveBlock;
+  disabled: boolean;
+  onToggleTask: () => void;
+}) {
+  switch (block.kind) {
+    case "bullet_item":
+      return (
+        <span className="nx-live-gutter" aria-hidden="true">
+          •
+        </span>
+      );
+    case "ordered_item":
+      return (
+        <span className="nx-live-gutter" aria-hidden="true">
+          {`${block.ordinal}${block.marker}`}
+        </span>
+      );
+    case "task_item":
+      return (
+        <input
+          type="checkbox"
+          className="nx-live-check"
+          checked={block.checked ?? false}
+          disabled={disabled}
+          onMouseDown={(e) => e.preventDefault()}
+          onChange={onToggleTask}
+        />
+      );
+    case "code_fence":
+      return block.lang ? <span className="nx-live-lang">{block.lang}</span> : null;
+    default:
+      return null;
   }
-  const [, indent, bullet, num, delim, space, task] = match;
-  const marker = num ? `${Number(num) + 1}${delim}` : bullet;
-  const insert = `\n${indent}${marker}${space}${task ? "[ ] " : ""}`;
-  return { value: value.slice(0, caret) + insert + value.slice(caret), caret: caret + insert.length };
 }
 
 /**
- * プロンプト入力欄。`raw` は単一 textarea、`markdown_live` は編集中の 1 ブロックだけを textarea とし、
- * 他のブロックを `RichMessageView` で整形表示する。値は常に親が全文で保持するため、切替で内容は失われない。
+ * プロンプト入力欄。`raw` は単一 textarea、`markdown_live` は Markdown を行ブロックへ分解し、
+ * 構文記号を隠した textarea 群でその場編集する。値は常に親が全文で保持するため、切替で内容は失われない。
  */
 export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, ComposerMarkdownEditorProps>(
   function ComposerMarkdownEditor(
@@ -214,8 +212,6 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
       "aria-label": ariaLabel,
       rows = 3,
       className,
-      renderText,
-      previewImage,
     },
     ref,
   ) {
@@ -224,257 +220,410 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
     const changeMode = onModeChange ?? setComposerInputMode;
     const live = mode === "markdown_live";
 
+    const [, forceRender] = useReducer((n: number) => n + 1, 0);
     const containerRef = useRef<HTMLDivElement>(null);
-    const inputRef = useRef<HTMLTextAreaElement | null>(null);
-    const composingRef = useRef(false);
+    const rawRef = useRef<HTMLTextAreaElement | null>(null);
+    const textareas = useRef(new Map<string, HTMLTextAreaElement>());
+    const blocksRef = useRef<LiveBlock[] | null>(null);
+    const activeIdRef = useRef<string | null>(null);
+    const selectionRef = useRef({ start: value.length, end: value.length });
     const pendingSelection = useRef<{ start: number; end: number } | null>(null);
+    const composingRef = useRef(false);
+    const compositionBase = useRef("");
+    // IME 確定で構造変換した直後に届く、変換前の値のままの遅延 input（macOS WKWebView）を捨てるための記録。
+    const staleInput = useRef<{ blockId: string; rawValue: string } | null>(null);
     const undoStack = useRef<UndoEntry[]>([]);
     const redoStack = useRef<UndoEntry[]>([]);
-    const [editing, setEditing] = useState(false);
-    const [selection, setSelectionState] = useState({ start: value.length, end: value.length, anchor: 0 });
 
-    const blocks = useMemo(() => {
-      const split = live ? splitEditableMarkdownBlocks(value) : [];
-      return split.length > 0 ? split : [{ id: "b0", raw: value, startOffset: 0, endOffset: value.length }];
-    }, [live, value]);
+    // 親の値と行ブロックがずれたら（外部からの差し替え・モード切替）再分解し、一致する行の ID を引き継ぐ。
+    if (live && (!blocksRef.current || serializeLiveBlocks(blocksRef.current) !== value)) {
+      const parsed = parseLiveBlocks(value);
+      blocksRef.current = blocksRef.current ? reconcileLiveBlockIds(blocksRef.current, parsed) : parsed;
+    }
+    const blocks = live ? blocksRef.current! : [];
 
-    const showInput = !live || editing || value.trim() === "";
-    const caret = Math.min(selection.start, value.length);
-    const activeIndex = live ? resolveActiveIndex(blocks, selection.anchor, caret) : 0;
-    const active = blocks[activeIndex];
-
-    const bindInput = useCallback(
-      (node: HTMLTextAreaElement | null) => {
-        inputRef.current = node;
-        assignRef(textareaRef, node);
-      },
-      [textareaRef],
-    );
-
-    const select = useCallback((start: number, end = start, anchor?: number) => {
+    const requestSelection = (start: number, end = start) => {
+      selectionRef.current = { start, end };
       pendingSelection.current = { start, end };
-      setSelectionState((prev) => ({ start, end, anchor: anchor ?? prev.anchor }));
-    }, []);
+      forceRender();
+    };
 
     useImperativeHandle(
       ref,
       () => ({
         focus() {
-          setEditing(true);
-          select(selection.start, selection.end);
+          requestSelection(selectionRef.current.start, selectionRef.current.end);
         },
         setSelection(start, end = start) {
-          setEditing(true);
-          select(start, end);
+          requestSelection(start, end);
         },
         getSelection() {
-          return { start: selection.start, end: selection.end };
+          return { ...selectionRef.current };
         },
       }),
-      [select, selection.end, selection.start],
+      [],
     );
 
-    // 親の値更新・ブロック移動後に、全文基準の選択範囲を編集中 textarea のローカル位置へ反映する。
+    // 親の値更新・ブロック変換後に、全文基準の選択範囲を該当 textarea のローカル位置へ反映する。
     useLayoutEffect(() => {
-      const el = inputRef.current;
       const target = pendingSelection.current;
-      if (!el || !target || composingRef.current) return;
-      if (el.value !== active.raw) return;
+      if (!live) {
+        assignRef(textareaRef, rawRef.current);
+        const el = rawRef.current;
+        if (!el || !target || el.value !== value) return;
+        pendingSelection.current = null;
+        if (document.activeElement !== el) el.focus();
+        el.setSelectionRange(Math.min(target.start, value.length), Math.min(target.end, value.length));
+        return;
+      }
+      const current = blocksRef.current!;
+      const activeId = activeIdRef.current;
+      assignRef(textareaRef, (activeId && textareas.current.get(activeId)) || textareas.current.get(current[0].id) || null);
+      if (!target || composingRef.current || serializeLiveBlocks(current) !== value) return;
+      const from = globalOffsetToLocal(current, target.start);
+      const to = globalOffsetToLocal(current, target.end);
+      const el = textareas.current.get(from.id);
+      if (!el) return;
       pendingSelection.current = null;
+      activeIdRef.current = from.id;
+      assignRef(textareaRef, el);
       if (document.activeElement !== el) el.focus();
-      const clamp = (n: number) => Math.max(0, Math.min(active.raw.length, n - active.startOffset));
-      el.setSelectionRange(clamp(target.start), clamp(target.end));
+      el.setSelectionRange(from.offset, to.id === from.id ? to.offset : from.offset);
     });
 
-    const commit = (next: string, start: number, end = start) => {
-      select(start, end);
-      onChange(next, start);
+    /** ブロック列を確定して親へ全文を通知する。`undoFrom` を渡すと構造変換として Undo 履歴へ積む。 */
+    const commitBlocks = (
+      next: LiveBlock[],
+      caret: number,
+      {
+        undoFrom,
+        beforeCaret = selectionRef.current.start,
+        end = caret,
+        focus = true,
+      }: { undoFrom?: LiveBlock[]; beforeCaret?: number; end?: number; focus?: boolean } = {},
+    ) => {
+      if (undoFrom) {
+        undoStack.current.push({ before: undoFrom, beforeCaret, after: next, afterCaret: caret });
+        if (undoStack.current.length > MAX_UNDO) undoStack.current.shift();
+        redoStack.current = [];
+      }
+      blocksRef.current = next;
+      selectionRef.current = { start: caret, end };
+      if (focus) pendingSelection.current = { start: caret, end };
+      const text = serializeLiveBlocks(next);
+      if (text !== value) onChange(text, caret);
+      forceRender();
     };
 
-    const applyTransform = (next: string, nextCaret: number, nextEnd = nextCaret) => {
-      undoStack.current.push({ before: value, beforeCaret: caret, after: next, afterCaret: nextCaret });
-      redoStack.current = [];
-      commit(next, nextCaret, nextEnd);
+    const handleRawChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
+      const { value: next, selectionStart } = event.target;
+      selectionRef.current = { start: selectionStart, end: selectionStart };
+      onChange(next, selectionStart);
     };
 
-    const wrapSelection = (start: number, end: number, mark: string) => {
-      const inner = value.slice(start, end);
-      applyTransform(
-        value.slice(0, start) + mark + inner + mark + value.slice(end),
-        start + mark.length,
-        end + mark.length,
-      );
+    const handleRawSelect = (el: HTMLTextAreaElement) => {
+      selectionRef.current = { start: el.selectionStart, end: el.selectionEnd };
+      onSelect?.(el.selectionStart, el.selectionEnd);
     };
 
-    const activate = (index: number, at: number) => {
-      setEditing(true);
-      select(at, at, blocks[index].startOffset);
+    /** 複数行になった行だけを再分解する（全文は変わらないため位置も保たれる）。 */
+    const splitLines = (current: LiveBlock[], index: number, typed: LiveBlock, caret: number) => {
+      const parsed = parseLiveBlocks(typed.prefix + typed.content);
+      parsed[0] = { ...parsed[0], id: typed.id };
+      commitBlocks(replaceAt(current, index, ...parsed), caret, { undoFrom: current });
     };
 
-    const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    const handleBlockChange = (index: number, event: ChangeEvent<HTMLTextAreaElement>) => {
+      const current = blocksRef.current!;
+      const block = current[index];
+      const content = event.target.value;
+      const stale = staleInput.current;
+      staleInput.current = null;
+      if (stale?.blockId === block.id && stale.rawValue === content) return;
+      const caret = contentStart(current, index) + event.target.selectionStart;
+      const typed = withContent(block, content);
+      // 複数行の貼り付け・段落内の改行（IME 変換中は確定時に扱う）。
+      if (block.kind !== "code_fence" && !composingRef.current && content.includes("\n")) {
+        splitLines(current, index, typed, caret);
+        return;
+      }
+      const typedBlocks = replaceAt(current, index, typed);
+      const converted = composingRef.current ? null : applyInputRule(typed, block.content);
+      if (!converted) {
+        commitBlocks(typedBlocks, caret, { focus: false });
+        return;
+      }
+      const next = replaceAt(current, index, converted);
+      commitBlocks(next, converted.kind === "code_fence" ? contentStart(next, index) : caret, {
+        undoFrom: typedBlocks,
+        beforeCaret: caret,
+      });
+    };
+
+    const handleCompositionEnd = (index: number, event: CompositionEvent<HTMLTextAreaElement>) => {
+      composingRef.current = false;
+      const current = blocksRef.current!;
+      const block = current[index];
+      const rawValue = event.currentTarget.value;
+      const typed = withContent(block, rawValue);
+      const caret = contentStart(current, index) + event.currentTarget.selectionStart;
+      if (block.kind !== "code_fence" && rawValue.includes("\n")) {
+        staleInput.current = { blockId: block.id, rawValue };
+        splitLines(current, index, typed, caret);
+        return;
+      }
+      const converted = applyInputRule(typed, compositionBase.current);
+      if (!converted) return;
+      staleInput.current = { blockId: block.id, rawValue };
+      const typedBlocks = replaceAt(current, index, typed);
+      const next = replaceAt(current, index, converted);
+      commitBlocks(next, converted.kind === "code_fence" ? contentStart(next, index) : caret, {
+        undoFrom: typedBlocks,
+        beforeCaret: caret,
+      });
+    };
+
+    const handleUndo = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+      const redo = event.shiftKey;
+      const from = redo ? redoStack.current : undoStack.current;
+      const entry = from[from.length - 1];
+      if (!entry || (redo ? entry.before : entry.after) !== blocksRef.current) {
+        // 構造変換の後に通常入力があった場合は textarea 標準の Undo に任せる。
+        undoStack.current = [];
+        redoStack.current = [];
+        return;
+      }
+      event.preventDefault();
+      from.pop();
+      (redo ? undoStack : redoStack).current.push(entry);
+      if (redo) commitBlocks(entry.after, entry.afterCaret);
+      else commitBlocks(entry.before, entry.beforeCaret);
+    };
+
+    const handleEnter = (index: number, event: KeyboardEvent<HTMLTextAreaElement>, start: number, end: number) => {
+      const current = blocksRef.current!;
+      const block = current[index];
+      if (block.kind === "paragraph") {
+        const fence = start === end && end === block.content.length ? codeFenceFromParagraph(block, "enter") : null;
+        if (!fence) return;
+        event.preventDefault();
+        const next = replaceAt(current, index, fence);
+        commitBlocks(next, contentStart(next, index), { undoFrom: current });
+        return;
+      }
+      // 見出し・コードは textarea 標準の改行に任せ、変更時の再分解で次行を段落にする。
+      if (!LIST_KINDS.has(block.kind)) return;
+      event.preventDefault();
+      if (block.content === "") {
+        commitBlocks(replaceAt(current, index, toParagraph(block)), blockStarts(current)[index], { undoFrom: current });
+        return;
+      }
+      const follow = continuationBlock(block, block.content.slice(end))!;
+      let next = replaceAt(current, index, withContent(block, block.content.slice(0, start)), follow);
+      if (block.kind === "ordered_item") next = renumberOrderedFrom(next, index + 2);
+      commitBlocks(next, contentStart(next, index + 1), { undoFrom: current });
+    };
+
+    const handleBackspaceAtStart = (index: number, event: KeyboardEvent<HTMLTextAreaElement>) => {
+      const current = blocksRef.current!;
+      const block = current[index];
+      if (block.kind === "code_fence") {
+        event.preventDefault();
+        const parsed = parseLiveBlocks(block.content);
+        parsed[0] = { ...parsed[0], id: block.id };
+        commitBlocks(replaceAt(current, index, ...parsed), blockStarts(current)[index], { undoFrom: current });
+        return;
+      }
+      if (block.kind !== "paragraph") {
+        event.preventDefault();
+        commitBlocks(replaceAt(current, index, toParagraph(block)), blockStarts(current)[index], { undoFrom: current });
+        return;
+      }
+      if (index === 0) return;
+      event.preventDefault();
+      const prev = current[index - 1];
+      const caret = contentEnd(current, index - 1);
+      if (prev.kind === "code_fence") {
+        if (block.content === "") commitBlocks(current.filter((_, i) => i !== index), caret, { undoFrom: current });
+        else requestSelection(caret);
+        return;
+      }
+      const merged = withContent(prev, prev.content + block.content);
+      commitBlocks([...current.slice(0, index - 1), merged, ...current.slice(index + 1)], caret, { undoFrom: current });
+    };
+
+    const handleBlockKeyDown = (index: number, event: KeyboardEvent<HTMLTextAreaElement>) => {
       onKeyDown?.(event);
-      if (event.defaultPrevented || !live) return;
+      if (event.defaultPrevented) return;
       if (composingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+      const current = blocksRef.current!;
+      const block = current[index];
       const el = event.currentTarget;
-      const start = active.startOffset + el.selectionStart;
-      const end = active.startOffset + el.selectionEnd;
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
       const mod = event.ctrlKey || event.metaKey;
       const key = event.key.toLowerCase();
 
       if (mod && !event.altKey && key === "z") {
-        const from = event.shiftKey ? redoStack.current : undoStack.current;
-        const entry = from[from.length - 1];
-        const current = event.shiftKey ? entry?.before : entry?.after;
-        if (!entry || current !== value) {
-          undoStack.current = [];
-          redoStack.current = [];
-          return;
-        }
-        event.preventDefault();
-        from.pop();
-        (event.shiftKey ? undoStack : redoStack).current.push(entry);
-        if (event.shiftKey) commit(entry.after, entry.afterCaret);
-        else commit(entry.before, entry.beforeCaret);
+        handleUndo(event);
         return;
       }
       if (mod && !event.altKey && (key === "b" || event.key === "`")) {
         event.preventDefault();
-        wrapSelection(start, end, key === "b" ? "**" : "`");
+        const mark = key === "b" ? "**" : "`";
+        const content = block.content;
+        const wrapped = content.slice(0, start) + mark + content.slice(start, end) + mark + content.slice(end);
+        const base = contentStart(current, index);
+        commitBlocks(replaceAt(current, index, withContent(block, wrapped)), base + start + mark.length, {
+          undoFrom: current,
+          end: base + end + mark.length,
+        });
         return;
       }
-      if (event.key === "Enter" && !mod && !event.altKey && start === end) {
-        if (/^\s*(`{3,}|~{3,})/.test(active.raw)) return;
-        const next = continueList(value, start);
-        if (next) {
-          event.preventDefault();
-          applyTransform(next.value, next.caret);
-        }
+      if (event.key === "Enter" && !mod && !event.altKey) {
+        handleEnter(index, event, start, end);
         return;
       }
       if (start !== end || event.shiftKey || mod || event.altKey) return;
-      const local = el.selectionStart;
-      if (event.key === "ArrowUp" && activeIndex > 0 && !active.raw.slice(0, local).includes("\n")) {
-        event.preventDefault();
-        activate(activeIndex - 1, contentEnd(blocks[activeIndex - 1]));
+      if (event.key === "Backspace" && start === 0) {
+        handleBackspaceAtStart(index, event);
       } else if (
-        event.key === "ArrowDown" &&
-        activeIndex < blocks.length - 1 &&
-        !active.raw.slice(local).replace(/\s+$/, "").includes("\n")
+        event.key === "Delete" &&
+        start === block.content.length &&
+        index < current.length - 1 &&
+        block.kind !== "code_fence" &&
+        current[index + 1].kind !== "code_fence"
       ) {
         event.preventDefault();
-        activate(activeIndex + 1, blocks[activeIndex + 1].startOffset);
-      } else if (event.key === "Backspace" && local === 0 && activeIndex > 0) {
+        const merged = withContent(block, block.content + current[index + 1].content);
+        commitBlocks(replaceAt(current, index, merged).filter((_, i) => i !== index + 1), contentStart(current, index) + start, {
+          undoFrom: current,
+        });
+      } else if (event.key === "ArrowUp" && index > 0 && !block.content.slice(0, start).includes("\n")) {
         event.preventDefault();
-        commit(value.slice(0, start - 1) + value.slice(start), start - 1);
+        requestSelection(contentEnd(current, index - 1));
+      } else if (event.key === "ArrowDown" && !block.content.slice(start).includes("\n")) {
+        if (index < current.length - 1) {
+          event.preventDefault();
+          requestSelection(contentStart(current, index + 1));
+        } else if (block.kind === "code_fence") {
+          // 末尾のコードブロックから抜けるための空段落を追加する。
+          event.preventDefault();
+          const next = [...current, { id: createLiveBlockId(), kind: "paragraph" as const, prefix: "", content: "", suffix: "" }];
+          commitBlocks(next, serializeLiveBlocks(next).length);
+        }
       }
     };
 
-    const handleChange = (next: string, localStart: number) => {
-      const full = value.slice(0, active.startOffset) + next + value.slice(active.endOffset);
-      const cursor = active.startOffset + localStart;
-      if (live) {
-        // ブロックの分割・移動で textarea の内容が入力値と変わる場合だけ、描画後にカーソルを復元する。
-        const nextBlocks = splitEditableMarkdownBlocks(full);
-        const nextActive = nextBlocks[resolveActiveIndex(nextBlocks, active.startOffset, cursor)];
-        if (nextActive && nextActive.raw !== next) pendingSelection.current = { start: cursor, end: cursor };
-      }
-      setSelectionState({ start: cursor, end: cursor, anchor: active.startOffset });
-      onChange(full, cursor);
-    };
-
-    const handleSelect = (el: HTMLTextAreaElement) => {
+    const handleBlockSelect = (blockId: string, el: HTMLTextAreaElement) => {
       // React は keydown でも onSelect を発火するため、ブロック移動などの反映待ちの間は古い位置で上書きしない。
       if (pendingSelection.current) return;
-      const start = active.startOffset + el.selectionStart;
-      const end = active.startOffset + el.selectionEnd;
-      setSelectionState({ start, end, anchor: active.startOffset });
+      const current = blocksRef.current!;
+      const start = localOffsetToGlobal(current, blockId, el.selectionStart);
+      const end = localOffsetToGlobal(current, blockId, el.selectionEnd);
+      selectionRef.current = { start, end };
       onSelect?.(start, end);
     };
 
-    const handleBlur = (event: FocusEvent<HTMLTextAreaElement>) => {
-      const next = event.relatedTarget as Node | null;
-      if (next && containerRef.current?.contains(next)) return;
-      setEditing(false);
-      onBlur?.(event);
+    const toggleTask = (index: number) => {
+      const current = blocksRef.current!;
+      const block = current[index];
+      commitBlocks(replaceAt(current, index, setTaskChecked(block, !block.checked)), selectionRef.current.start, {
+        undoFrom: current,
+        end: selectionRef.current.end,
+        focus: false,
+      });
     };
 
-    const input = (
-      <textarea
-        ref={bindInput}
-        className={live ? "nx-md-live-input" : "nx-md-raw-input"}
-        value={active.raw}
-        rows={live && value.trim() !== "" ? Math.max(1, active.raw.replace(/\n+$/, "").split("\n").length) : rows}
-        placeholder={placeholder}
-        disabled={disabled}
-        aria-label={ariaLabel}
-        onChange={(e) => handleChange(e.target.value, e.target.selectionStart)}
-        onSelect={(e) => handleSelect(e.currentTarget)}
-        onKeyDown={handleKeyDown}
-        onPaste={onPaste}
-        onFocus={(e) => {
-          setEditing(true);
-          onFocus?.(e);
-        }}
-        onBlur={handleBlur}
-        onCompositionStart={() => {
-          composingRef.current = true;
-        }}
-        onCompositionEnd={() => {
-          composingRef.current = false;
-        }}
-      />
-    );
+    const isInside = (node: EventTarget | null) => node instanceof Node && !!containerRef.current?.contains(node);
 
-    const renderBlock = (block: EditableMarkdownBlock, index: number) => {
-      if (block.raw.trim() === "") return null;
-      return (
-        <div
-          key={block.id}
-          className="nx-md-live-block"
-          data-block-index={index}
-          tabIndex={disabled ? -1 : 0}
-          onClick={() => {
-            if (!disabled) activate(index, contentEnd(block));
-          }}
-          onKeyDown={(e) => {
-            if (!disabled && e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-              e.preventDefault();
-              activate(index, contentEnd(block));
-            }
-          }}
-        >
-          <RichMessageView
-            text={block.raw}
-            defaultMode="preview"
-            className="nx-md-live-rendered"
-            renderText={renderText}
-            previewImage={previewImage}
+    const handleBlockFocus = (blockId: string, event: FocusEvent<HTMLTextAreaElement>) => {
+      activeIdRef.current = blockId;
+      assignRef(textareaRef, event.currentTarget);
+      if (!isInside(event.relatedTarget)) onFocus?.(event);
+    };
+
+    const handleBlur = (event: FocusEvent<HTMLTextAreaElement>) => {
+      if (!isInside(event.relatedTarget)) onBlur?.(event);
+    };
+
+    // ブロック外の余白クリックは末尾へカーソルを置く。
+    const handleSurfaceMouseDown = (event: MouseEvent<HTMLDivElement>) => {
+      if (disabled || event.target !== event.currentTarget) return;
+      event.preventDefault();
+      requestSelection(value.length);
+    };
+
+    const renderBlock = (block: LiveBlock, index: number) => (
+      <div
+        key={block.id}
+        className="nx-live-block"
+        data-kind={block.kind}
+        data-level={block.level}
+        data-checked={block.kind === "task_item" ? String(block.checked) : undefined}
+        style={block.indent ? { marginLeft: `${block.indent.replace(/\t/g, "  ").length}ch` } : undefined}
+      >
+        <BlockGutter block={block} disabled={disabled} onToggleTask={() => toggleTask(index)} />
+        <div className="nx-live-field" data-value={`${block.content} `}>
+          <textarea
+            ref={(el) => {
+              if (el) textareas.current.set(block.id, el);
+              else textareas.current.delete(block.id);
+            }}
+            className="nx-live-input"
+            rows={1}
+            value={block.content}
+            placeholder={value === "" ? placeholder : undefined}
+            disabled={disabled}
+            aria-label={ariaLabel && index > 0 ? `${ariaLabel} ${index + 1}` : ariaLabel}
+            spellCheck={block.kind !== "code_fence"}
+            onChange={(e) => handleBlockChange(index, e)}
+            onSelect={(e) => handleBlockSelect(block.id, e.currentTarget)}
+            onKeyDown={(e) => handleBlockKeyDown(index, e)}
+            onPaste={onPaste}
+            onFocus={(e) => handleBlockFocus(block.id, e)}
+            onBlur={handleBlur}
+            onCompositionStart={(e) => {
+              composingRef.current = true;
+              compositionBase.current = e.currentTarget.value;
+            }}
+            onCompositionEnd={(e) => handleCompositionEnd(index, e)}
           />
         </div>
-      );
-    };
+      </div>
+    );
 
     return (
       <div
         ref={containerRef}
         className={className ? `nx-md-editor ${className}` : "nx-md-editor"}
         data-composer-input-mode={mode}
-        data-editing={showInput ? "true" : "false"}
       >
         {showModeToggle && <ComposerInputModeToggle mode={mode} onModeChange={changeMode} disabled={disabled} />}
-        {!live ? (
-          input
-        ) : (
-          <div className="nx-md-live-blocks">
-            {/* 編集中 textarea を常に同じ位置へ置き、ブロック移動で DOM が並べ替わってフォーカスを失わないようにする。 */}
-            <div className="nx-md-live-group">
-              {(showInput ? blocks.slice(0, activeIndex) : blocks).map((block, index) => renderBlock(block, index))}
-            </div>
-            {showInput && input}
-            <div className="nx-md-live-group">
-              {showInput && blocks.slice(activeIndex + 1).map((block, index) => renderBlock(block, activeIndex + 1 + index))}
-            </div>
+        {live ? (
+          <div
+            className="nx-md-live-blocks"
+            style={{ minHeight: `${rows * 1.5}em` }}
+            onMouseDown={handleSurfaceMouseDown}
+          >
+            {blocks.map(renderBlock)}
           </div>
+        ) : (
+          <textarea
+            ref={rawRef}
+            className="nx-md-raw-input"
+            value={value}
+            rows={rows}
+            placeholder={placeholder}
+            disabled={disabled}
+            aria-label={ariaLabel}
+            onChange={handleRawChange}
+            onSelect={(e) => handleRawSelect(e.currentTarget)}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+            onFocus={onFocus}
+            onBlur={onBlur}
+          />
         )}
       </div>
     );
