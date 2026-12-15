@@ -1,10 +1,10 @@
 import type { DriverDescriptor, ProjectRecord, SessionSummary, WorkspaceRecord, WsServerEnvelope } from "@nexum/rpc-types";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller, RpcMethod } from "../daemon-client";
 import "../i18n";
-import { formatDuration, monogram, moveId, Sidebar } from "./Sidebar";
+import SidebarDefault, { dropPosition, formatDuration, monogram, moveId, Sidebar, type SidebarProps } from "./Sidebar";
 
 const NOW = Date.UTC(2026, 11, 15, 3, 0, 0);
 const MIN = 60_000;
@@ -53,7 +53,8 @@ const projects = [project("p1", "Core Platform", 0, { color: "#EF4444" }), proje
 const sessions = [
   session("s1", "w1", "Fix login", {
     status: "running",
-    model_override: "claude-opus",
+    model_override: "claude-opus-4-6",
+    reasoning_effort: "high",
     project_id: "p1",
     worktree_path: "/work/alpha-wt",
     last_turn_started_at_ms: NOW - 83_000,
@@ -126,7 +127,7 @@ function connected(seqId: number): WsServerEnvelope {
   return { seq_id: seqId, timestamp_ms: seqId, event: { type: "connected", server_version: "1.5", current_seq_id: seqId } };
 }
 
-async function renderSidebar(overrides: Handlers = {}) {
+async function renderSidebar(overrides: Handlers = {}, props: Partial<SidebarProps> = {}) {
   const fake = fakeRpc(overrides);
   const store = new CoreStore(fake.rpc);
   store.onEnvelope(connected(1));
@@ -136,7 +137,7 @@ async function renderSidebar(overrides: Handlers = {}) {
   const onOpenGlossary = vi.fn();
   render(
     <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
-      <Sidebar onOpen={onOpen} onImport={onImport} onOpenGlossary={onOpenGlossary} />
+      <Sidebar onOpen={onOpen} onImport={onImport} onOpenGlossary={onOpenGlossary} {...props} />
     </CoreProvider>,
   );
   await screen.findByText("develop");
@@ -148,6 +149,16 @@ const titles = () => [...document.querySelectorAll(".nx-sb-session-title-text")]
 const card = (title: string) => screen.getByText(title).closest("li")!;
 const groupHeader = (name: string) => screen.getByText(name, { selector: ".nx-sb-group-name" }).closest(".nx-sb-group-header")! as HTMLElement;
 const search = () => screen.getByRole("searchbox", { name: "セッションを検索…" });
+const dataTransfer = () => ({ setData: vi.fn(), effectAllowed: "", dropEffect: "" });
+/** jsdom は寸法を持たないため、上下半分判定用に行の位置を与える。 */
+const placeRow = (el: Element, top: number) =>
+  vi.spyOn(el, "getBoundingClientRect").mockReturnValue({ top, height: 20, bottom: top + 20, left: 0, right: 200, width: 200, x: 0, y: top } as DOMRect);
+/** jsdom には DragEvent が無く clientY が落ちるため、座標を後付けしたイベントを送る。 */
+const dragAt = (type: "dragOver" | "drop", el: Element, dt: object, clientY: number) => {
+  const event = createEvent[type](el, { dataTransfer: dt });
+  Object.defineProperty(event, "clientY", { value: clientY });
+  fireEvent(el, event);
+};
 
 describe("Sidebar v1.5", () => {
   beforeEach(() => {
@@ -170,6 +181,9 @@ describe("Sidebar v1.5", () => {
     expect(formatDuration(3_723_000)).toBe("1:02:03");
     expect(moveId(["a", "b", "c"], "c", "a", false)).toEqual(["c", "a", "b"]);
     expect(moveId(["a", "b", "c"], "a", "b", true)).toEqual(["b", "a", "c"]);
+    expect(dropPosition(105, { top: 100, height: 20 })).toBe("before");
+    expect(dropPosition(115, { top: 100, height: 20 })).toBe("after");
+    expect(dropPosition(0, { top: 0, height: 0 })).toBe("after");
   });
 
   it("ワークスペース別に進行中セッションを並び順で表示し、ブランチ・モデルアイコン・稼働時間・経過時間を示す", async () => {
@@ -262,25 +276,35 @@ describe("Sidebar v1.5", () => {
     await vi.waitFor(() => expect(sent("session.reorder")).toEqual([{ scope: "workspace", workspace_id: "w1", session_ids: ["s2", "s1"] }]));
     await vi.waitFor(() => expect(titles().slice(0, 2)).toEqual(["Refactor api", "Fix login"]));
 
-    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
-    fireEvent.dragStart(groupHeader("alpha-repo"), { dataTransfer });
-    fireEvent.dragOver(groupHeader("beta-svc"), { dataTransfer });
-    expect(groupHeader("beta-svc").dataset.drop).toBe("true");
-    fireEvent.drop(groupHeader("beta-svc"), { dataTransfer });
+    const dt = dataTransfer();
+    placeRow(groupHeader("beta-svc"), 100);
+    fireEvent.dragStart(groupHeader("alpha-repo"), { dataTransfer: dt });
+    expect(dt.setData).toHaveBeenCalledWith("application/x-nexum-sidebar", JSON.stringify({ kind: "workspace", id: "w1", groupKey: "ws:w1" }));
+    dragAt("dragOver", groupHeader("beta-svc"), dt, 104);
+    expect(groupHeader("beta-svc").dataset.drop).toBe("before");
+    dragAt("dragOver", groupHeader("beta-svc"), dt, 116);
+    expect(groupHeader("beta-svc").dataset.drop).toBe("after");
+    dragAt("drop", groupHeader("beta-svc"), dt, 116);
+    expect(groupHeader("beta-svc").dataset.drop).toBeUndefined();
     await vi.waitFor(() => expect(store.getState().workspaceOrder).toEqual(["w2", "w1"]));
     expect(sent("workspace.reorder")).toEqual([{ workspace_ids: ["w2", "w1"] }]);
 
-    fireEvent.dragStart(card("Fix login"), { dataTransfer });
-    fireEvent.drop(card("Refactor api"), { dataTransfer });
+    placeRow(card("Refactor api"), 200);
+    fireEvent.dragStart(card("Fix login"), { dataTransfer: dt });
+    dragAt("dragOver", card("Refactor api"), dt, 202);
+    expect(card("Refactor api").dataset.drop).toBe("before");
+    dragAt("drop", card("Refactor api"), dt, 202);
     await vi.waitFor(() => expect(sent("session.reorder")[1]).toEqual({ scope: "workspace", workspace_id: "w1", session_ids: ["s1", "s2"] }));
   });
 
   it("プロジェクト別で別プロジェクトへドロップするとプロジェクトを移してから並べ替える", async () => {
     const { sent } = await renderSidebar();
     fireEvent.click(screen.getByRole("button", { name: "プロジェクト別" }));
-    const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
-    fireEvent.dragStart(card("Refactor api"), { dataTransfer });
-    fireEvent.drop(groupHeader("Docs"), { dataTransfer });
+    const dt = dataTransfer();
+    fireEvent.dragStart(card("Refactor api"), { dataTransfer: dt });
+    fireEvent.dragOver(groupHeader("Docs"), { dataTransfer: dt });
+    expect(groupHeader("Docs").dataset.drop).toBe("inside");
+    fireEvent.drop(groupHeader("Docs"), { dataTransfer: dt });
     await vi.waitFor(() => expect(sent("session.reorder")).toEqual([{ scope: "project", project_id: "p2", session_ids: ["s2"] }]));
     expect(sent("session.update")).toEqual([
       { session_id: "s2", update_project: true, project_id: "p2", update_model: false, update_reasoning_effort: false },
@@ -474,7 +498,7 @@ describe("Sidebar v1.5", () => {
     const dataTransfer = { setData: vi.fn(), effectAllowed: "" };
     fireEvent.dragStart(groupHeader("alpha-repo"), { dataTransfer });
     fireEvent.dragOver(groupHeader("beta-svc"), { dataTransfer });
-    expect(groupHeader("beta-svc").dataset.drop).toBe("true");
+    expect(groupHeader("beta-svc").dataset.drop).toBe("after");
     fireEvent.dragLeave(groupHeader("beta-svc"), { dataTransfer, relatedTarget: document.body });
     expect(groupHeader("beta-svc").dataset.drop).toBeUndefined();
     fireEvent.dragEnd(groupHeader("alpha-repo"), { dataTransfer });
@@ -493,5 +517,156 @@ describe("Sidebar v1.5", () => {
     expect(importButtons).toHaveLength(1);
     fireEvent.click(importButtons[0]);
     expect(onImport).toHaveBeenCalledTimes(1);
+  });
+
+  it("ルートに遅延分離用の属性を持ち、default export でも同じコンポーネントを公開する", async () => {
+    await renderSidebar();
+    expect(SidebarDefault).toBe(Sidebar);
+    expect(document.querySelector("aside.nx-sb")?.getAttribute("data-sidebar-root")).toBe("true");
+    const workspaceMode = screen.getByRole("button", { name: "ワークスペース別" });
+    expect(workspaceMode.textContent).toBe("ワークスペース");
+    expect(workspaceMode.getAttribute("title")).toBe("ワークスペース別");
+    expect(screen.getByRole("button", { name: "新規セッション" }).textContent).toBe("新規セッション");
+  });
+
+  it("セッション行にモデル表示名と Effort を示し、モデル未指定はドライバー名を示す", async () => {
+    await renderSidebar();
+    expect(card("Fix login").querySelector(".nx-sb-model")?.textContent).toBe("Claude Opus 4.6 · High");
+    expect(card("Refactor api").querySelector(".nx-sb-model")?.textContent).toBe("Codex");
+  });
+
+  it("行内のボタンやグリップからドラッグでき、他所の文字選択があっても並べ替える", async () => {
+    const { sent } = await renderSidebar();
+    vi.spyOn(window, "getSelection").mockReturnValue({ toString: () => "selected text" } as Selection);
+    const dt = dataTransfer();
+    const grip = groupHeader("beta-svc").querySelector(".nx-sb-drag-handle")!;
+    expect(grip.getAttribute("title")).toBe("ドラッグして並び替え");
+    placeRow(groupHeader("alpha-repo"), 0);
+    fireEvent.dragStart(grip, { dataTransfer: dt });
+    dragAt("drop", groupHeader("alpha-repo"), dt, 2);
+    await vi.waitFor(() => expect(sent("workspace.reorder")).toEqual([{ workspace_ids: ["w2", "w1"] }]));
+
+    placeRow(card("Fix login"), 300);
+    const main = card("Refactor api").querySelector(".nx-sb-session-main")!;
+    expect(main.getAttribute("draggable")).toBe("true");
+    fireEvent.dragStart(main, { dataTransfer: dt });
+    dragAt("drop", card("Fix login"), dt, 301);
+    await vi.waitFor(() => expect(sent("session.reorder")).toEqual([{ scope: "workspace", workspace_id: "w1", session_ids: ["s2", "s1"] }]));
+  });
+
+  it("別 WS のセッションはワークスペース別では受け付けず、プロジェクト見出しの並べ替えは上下半分で挿入位置を決める", async () => {
+    const { sent, store } = await renderSidebar({
+      "project.reorder": (p: { project_ids: string[] }) => ({
+        projects: p.project_ids.map((id, i) => ({ ...projects.find((x) => x.project_id === id)!, sort_order: i })),
+      }),
+    });
+    const dt = dataTransfer();
+    fireEvent.dragStart(card("Write docs"), { dataTransfer: dt });
+    fireEvent.dragOver(card("Fix login"), { dataTransfer: dt });
+    expect(card("Fix login").dataset.drop).toBeUndefined();
+    fireEvent.drop(card("Fix login"), { dataTransfer: dt });
+    expect(sent("session.reorder")).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "プロジェクト別" }));
+    expect(groupHeader("プロジェクトなし").querySelector(".nx-sb-drag-handle")).toBeNull();
+    placeRow(groupHeader("Core Platform"), 0);
+    fireEvent.dragStart(groupHeader("Docs"), { dataTransfer: dt });
+    fireEvent.dragOver(groupHeader("プロジェクトなし"), { dataTransfer: dt });
+    expect(groupHeader("プロジェクトなし").dataset.drop).toBeUndefined();
+    dragAt("drop", groupHeader("Core Platform"), dt, 3);
+    await vi.waitFor(() => expect(store.getState().projects.map((p) => p.project_id)).toEqual(["p2", "p1"]));
+    expect(sent("project.reorder")).toEqual([{ project_ids: ["p2", "p1"] }]);
+  });
+
+  it("別プロジェクトのセッション行の前後や「プロジェクトなし」へ移し、移動先の位置で並び順を保存する", async () => {
+    const { sent } = await renderSidebar();
+    fireEvent.click(screen.getByRole("button", { name: "プロジェクト別" }));
+    const dt = dataTransfer();
+    placeRow(card("Write docs"), 50);
+    fireEvent.dragStart(card("Refactor api"), { dataTransfer: dt });
+    dragAt("dragOver", card("Write docs"), dt, 52);
+    expect(card("Write docs").dataset.drop).toBe("before");
+    dragAt("drop", card("Write docs"), dt, 52);
+    await vi.waitFor(() => expect(sent("session.reorder")).toEqual([{ scope: "project", project_id: "p1", session_ids: ["s1", "s2", "s3"] }]));
+    expect(sent("session.update")[0]).toEqual({
+      session_id: "s2",
+      update_project: true,
+      project_id: "p1",
+      update_model: false,
+      update_reasoning_effort: false,
+    });
+
+    fireEvent.dragStart(card("Write docs"), { dataTransfer: dt });
+    fireEvent.drop(groupHeader("プロジェクトなし"), { dataTransfer: dt });
+    await vi.waitFor(() => expect(sent("session.reorder")).toHaveLength(2));
+    expect(sent("session.update")[1]).toEqual({ session_id: "s3", update_project: true, update_model: false, update_reasoning_effort: false });
+    expect(sent("session.reorder")[1]).toMatchObject({ scope: "project", session_ids: expect.arrayContaining(["s3"]) });
+    expect(sent("session.reorder")[1]).not.toHaveProperty("project_id");
+  });
+
+  it("onOpenSplit があればセッションメニューから右・下に分割して開き、無ければ分割項目を出さない", async () => {
+    const onOpenSplit = vi.fn();
+    await renderSidebar({}, { onOpenSplit });
+    fireEvent.contextMenu(card("Fix login"), { clientX: 10, clientY: 20 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "右に分割して開く" }));
+    expect(onOpenSplit).toHaveBeenCalledWith("w1", "s1", "right");
+    fireEvent.click(within(card("Refactor api")).getByRole("button", { name: "Refactor api の操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "下に分割して開く" }));
+    expect(onOpenSplit).toHaveBeenLastCalledWith("w1", "s2", "down");
+    cleanup();
+
+    await renderSidebar();
+    fireEvent.contextMenu(card("Fix login"), { clientX: 10, clientY: 20 });
+    await screen.findByRole("menuitem", { name: "名前を変更" });
+    expect(screen.queryByRole("menuitem", { name: "右に分割して開く" })).toBeNull();
+  });
+
+  it("リモートの 3 ボタンは onOpenRemoteTool があれば該当タブで開き、無ければ Dock のパネルを開く", async () => {
+    const onOpenRemoteTool = vi.fn();
+    const first = await renderSidebar({}, { onOpenRemoteTool });
+    fireEvent.click(screen.getByRole("button", { name: "リース監視" }));
+    fireEvent.click(screen.getByRole("button", { name: "SFTP" }));
+    fireEvent.click(screen.getByRole("button", { name: "DB Inspector" }));
+    expect(onOpenRemoteTool.mock.calls).toEqual([["leases"], ["sftp"], ["db"]]);
+    expect(first.onOpen).not.toHaveBeenCalled();
+    cleanup();
+
+    const { onOpen } = await renderSidebar();
+    fireEvent.click(screen.getByRole("button", { name: "SFTP" }));
+    expect(onOpen).toHaveBeenCalledWith("w1", { kind: "sftp" });
+  });
+
+  it("メッセージ検索は入力を空にした瞬間・× ボタン・Escape で結果を即時に消す", async () => {
+    const hit = { session_id: "s1", workspace_id: "w1", session_title: "Fix login", turn_id: "t1", role: "user", snippet: "token expired", seq_id: 3, created_at_ms: 1 };
+    const { sent } = await renderSidebar({ "session.search": () => ({ hits: [hit] }) });
+    const box = screen.getByRole("searchbox", { name: "全セッションのメッセージを検索" });
+    const runSearch = async () => {
+      fireEvent.change(box, { target: { value: "token" } });
+      fireEvent.submit(box.closest("form")!);
+      expect(await screen.findByText("token expired")).toBeTruthy();
+    };
+    expect(screen.queryByRole("button", { name: "検索をクリア" })).toBeNull();
+
+    await runSearch();
+    fireEvent.change(box, { target: { value: "" } });
+    expect(screen.queryByText("token expired")).toBeNull();
+    expect(screen.queryByText("一致するメッセージはありません。")).toBeNull();
+
+    await runSearch();
+    fireEvent.click(screen.getByRole("button", { name: "検索をクリア" }));
+    expect(screen.queryByText("token expired")).toBeNull();
+    expect((box as HTMLInputElement).value).toBe("");
+    expect(document.activeElement).toBe(box);
+
+    await runSearch();
+    fireEvent.keyDown(box, { key: "Escape", isComposing: true });
+    expect(screen.getByText("token expired")).toBeTruthy();
+    fireEvent.keyDown(box, { key: "Escape" });
+    expect(screen.queryByText("token expired")).toBeNull();
+    expect(sent("session.search")).toEqual([
+      { query: "token", limit: 50 },
+      { query: "token", limit: 50 },
+      { query: "token", limit: 50 },
+    ]);
   });
 });
