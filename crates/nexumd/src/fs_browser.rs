@@ -413,20 +413,17 @@ fn is_hidden_entry(name: &str, sym_meta: &fs::Metadata) -> bool {
 }
 
 fn is_symlink_or_reparse_point(sym_meta: &fs::Metadata) -> bool {
-    if sym_meta.file_type().is_symlink() {
-        return true;
-    }
-
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        sym_meta.file_type().is_symlink()
+            || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
 
     #[cfg(not(windows))]
     {
-        false
+        sym_meta.file_type().is_symlink()
     }
 }
 
