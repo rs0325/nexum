@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { ContextMenuItem } from "../components/ContextMenu";
 import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
+import { samePath } from "../file-viewer/fileLinkParser";
 import { InspectorError, InspectorSection, RowMenuButton, useRowMenu } from "./InspectorSection";
 import { setSectionCollapsed } from "./rightPanePrefs";
 import { SubagentsTasksSection } from "./SubagentsTasksSection";
@@ -13,13 +14,18 @@ function lastSegment(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
+/** ワークツリー一覧。アクティブセッションが使うワークツリー（`sessionWorktreePath`）を先頭に強調表示する。 */
 function WorktreeSection({
   workspace,
   worktrees,
+  sessionId,
+  sessionWorktreePath,
   actions,
 }: {
   workspace: WorkspaceRecord;
   worktrees: WorktreeInfo[];
+  sessionId: string;
+  sessionWorktreePath?: string;
   actions: RightPaneActions;
 }) {
   const { t } = useTranslation();
@@ -29,6 +35,8 @@ function WorktreeSection({
   const action = useAction();
   const menu = useRowMenu();
   const workspaceId = workspace.workspace_id;
+  const isCurrentWorktree = (path: string) => Boolean(sessionWorktreePath && samePath(path, sessionWorktreePath));
+  const sorted = [...worktrees].sort((a, b) => Number(isCurrentWorktree(b.path)) - Number(isCurrentWorktree(a.path)));
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -59,7 +67,13 @@ function WorktreeSection({
       icon: "terminal",
       onSelect: () =>
         void action.run(async () => {
-          const pty = await actions.createTerminal({ workspace_id: workspaceId, cwd: worktree.path, cols: 80, rows: 24 });
+          const pty = await actions.createTerminal({
+            workspace_id: workspaceId,
+            session_id: sessionId,
+            cwd: worktree.path,
+            cols: 80,
+            rows: 24,
+          });
           actions.openPanel(workspaceId, { kind: "pty", ptyId: pty.pty_id });
         }),
     },
@@ -84,6 +98,14 @@ function WorktreeSection({
       },
     },
   ];
+
+  if (workspace.is_scratch) {
+    return (
+      <InspectorSection section="worktrees" title={t("worktrees.title")}>
+        <p className="nx-ri-empty">{t("rightPane.noWorkspaceHint")}</p>
+      </InspectorSection>
+    );
+  }
 
   if (!workspace.is_git_repo) {
     return (
@@ -140,10 +162,17 @@ function WorktreeSection({
         <p className="nx-ri-empty">{t("worktrees.empty")}</p>
       ) : (
         <ul className="nx-ri-list">
-          {worktrees.map((worktree) => {
+          {sorted.map((worktree) => {
             const name = worktree.branch ?? t("worktrees.detached");
+            const current = isCurrentWorktree(worktree.path);
             return (
-              <li key={worktree.path} className="nx-ri-row" onContextMenu={(e) => menu.openAt(e, menuItems(worktree))}>
+              <li
+                key={worktree.path}
+                className="nx-ri-row"
+                data-session-worktree={current ? "true" : undefined}
+                aria-current={current ? "true" : undefined}
+                onContextMenu={(e) => menu.openAt(e, menuItems(worktree))}
+              >
                 <span className="nx-ri-row-icon">
                   <Icon name="branch" />
                 </span>
@@ -171,24 +200,29 @@ function WorktreeSection({
   );
 }
 
+/** アクティブセッションに紐づくターミナルだけを一覧し、新規作成も同じセッションへ紐づける。 */
 function TerminalSection({
   workspaceId,
+  sessionId,
   terminals,
   actions,
 }: {
   workspaceId: string;
+  sessionId: string;
   terminals: RightPaneTerminal[];
   actions: RightPaneActions;
 }) {
   const { t } = useTranslation();
   const action = useAction();
   const menu = useRowMenu();
-  const sorted = [...terminals].sort((a, b) => a.info.created_at_ms - b.info.created_at_ms);
+  const sorted = terminals
+    .filter((terminal) => terminal.info.session_id === sessionId)
+    .sort((a, b) => a.info.created_at_ms - b.info.created_at_ms);
   const open = (ptyId: string) => actions.openPanel(workspaceId, { kind: "pty", ptyId });
 
   const create = () =>
     void action.run(async () => {
-      const pty = await actions.createTerminal({ workspace_id: workspaceId, cols: 80, rows: 24 });
+      const pty = await actions.createTerminal({ workspace_id: workspaceId, session_id: sessionId, cols: 80, rows: 24 });
       open(pty.pty_id);
     });
 
@@ -231,7 +265,7 @@ function TerminalSection({
     <InspectorSection
       section="terminals"
       title={t("terminals.title")}
-      count={terminals.length}
+      count={sorted.length}
       action={
         <button
           type="button"
@@ -278,25 +312,36 @@ function TerminalSection({
   );
 }
 
-/** 第 1 タブ: ワークツリー・ターミナル・サブエージェント/タスクの 3 段の折りたたみセクション。 */
+/** 「このセッション」ゾーン: アクティブセッション単位のワークツリー・ターミナル・サブエージェント/タスクの 3 段の折りたたみセクション。 */
 export function WorktreeTerminalTab({
   workspace,
+  activeSessionId,
   worktrees,
   terminals,
   sessions,
   workflowRuns,
   actions,
-}: Pick<RightInspectorPaneProps, "workspace" | "worktrees" | "terminals" | "sessions" | "workflowRuns" | "actions">) {
+}: Pick<RightInspectorPaneProps, "workspace" | "worktrees" | "terminals" | "sessions" | "workflowRuns" | "actions"> & {
+  activeSessionId: string;
+}) {
   const { t } = useTranslation();
   if (!workspace) {
     return <p className="nx-ri-empty">{t("rightPane.noWorkspace", { defaultValue: "ワークスペースを選択してください。" })}</p>;
   }
+  const activeSession = sessions.find((item) => item.session_id === activeSessionId);
   return (
     <>
-      <WorktreeSection workspace={workspace} worktrees={worktrees} actions={actions} />
-      <TerminalSection workspaceId={workspace.workspace_id} terminals={terminals} actions={actions} />
+      <WorktreeSection
+        workspace={workspace}
+        worktrees={worktrees}
+        sessionId={activeSessionId}
+        sessionWorktreePath={activeSession?.worktree_path}
+        actions={actions}
+      />
+      <TerminalSection workspaceId={workspace.workspace_id} sessionId={activeSessionId} terminals={terminals} actions={actions} />
       <SubagentsTasksSection
         workspaceId={workspace.workspace_id}
+        activeSessionId={activeSessionId}
         sessions={sessions}
         workflowRuns={workflowRuns}
         actions={actions}

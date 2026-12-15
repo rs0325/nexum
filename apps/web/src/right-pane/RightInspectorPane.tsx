@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
-import { activateView, closeView, useOpenViewsStore } from "../open-views/openViewsStore";
+import { activateView, closeView, type OpenViewsState, useOpenViewsStore } from "../open-views/openViewsStore";
 import { InspectorSection } from "./InspectorSection";
 import type { RightInspectorPaneProps as BaseRightInspectorPaneProps } from "./types";
 import { WorktreeTerminalTab } from "./WorktreeTerminalTab";
@@ -15,11 +15,17 @@ export interface RightInspectorPaneProps extends BaseRightInspectorPaneProps {
   onCloseOpenView?: (id: string) => void;
 }
 
-/** 開いている／最小化中のファイル・ブラウザービュー一覧。ビューが無い間は描画しない。 */
-function OpenViewsSection({ onActivate, onClose }: { onActivate: (id: string) => void; onClose: (id: string) => void }) {
+/** 開いている／最小化中のファイル・ブラウザービュー一覧。 */
+function OpenViewsSection({
+  state: { views, activeViewId, minimized },
+  onActivate,
+  onClose,
+}: {
+  state: OpenViewsState;
+  onActivate: (id: string) => void;
+  onClose: (id: string) => void;
+}) {
   const { t } = useTranslation();
-  const { views, activeViewId, minimized } = useOpenViewsStore();
-  if (views.length === 0) return null;
   return (
     <InspectorSection section="openViews" title={t("openViews.title")} count={views.length}>
       <ul className="nx-ri-list">
@@ -57,7 +63,8 @@ function OpenViewsSection({ onActivate, onClose }: { onActivate: (id: string) =>
 }
 
 /**
- * 右ペイン本体。開いているビュー・Worktree・ターミナル・サブエージェント/タスクのセクションに専念する。
+ * 右ペイン本体。上部の「共通」ゾーンにアプリ全体の開いているビュー（無い間は区切りごと省略）、
+ * 下部の「このセッション」ゾーンにアクティブセッション単位の Worktree・ターミナル・サブエージェント/タスクを置く。
  * GitHub と使用量は独立モーダル（`GithubModal` / `UsageModal`）へ分離した。
  * `React.lazy` で遅延読み込みする前提で default export し、ルートの `data-right-inspector-root` は
  * バンドル検査で遅延チャンク所属を判定する署名。
@@ -69,6 +76,9 @@ export default function RightInspectorPane({
 }: RightInspectorPaneProps) {
   const { t } = useTranslation();
   const title = t("rightPane.title", { defaultValue: "インスペクター" });
+  const openViews = useOpenViewsStore();
+  const { activeSessionId, sessions, workspace } = props;
+  const activeSession = activeSessionId ? sessions.find((item) => item.session_id === activeSessionId) : undefined;
 
   return (
     <aside className="nx-ri-root" data-right-inspector-root="true" aria-label={title}>
@@ -85,8 +95,30 @@ export default function RightInspectorPane({
         </button>
       </header>
       <div className="nx-ri-body">
-        <OpenViewsSection onActivate={onActivateOpenView} onClose={onCloseOpenView} />
-        <WorktreeTerminalTab key={props.workspace?.workspace_id} {...props} />
+        {openViews.views.length > 0 && (
+          <>
+            <div className="nx-ri-scope-group" data-scope="shared">
+              <p className="nx-ri-scope-label">{t("rightPane.scopeShared")}</p>
+              <OpenViewsSection state={openViews} onActivate={onActivateOpenView} onClose={onCloseOpenView} />
+            </div>
+            <hr className="nx-ri-scope-divider" />
+          </>
+        )}
+        <div className="nx-ri-scope-group" data-scope="session">
+          <p className="nx-ri-scope-label">
+            <span className="nx-ri-scope-title">{t("rightPane.scopeSession")}</span>
+            {activeSession && <span className="nx-ri-scope-name">{activeSession.title}</span>}
+          </p>
+          {activeSession ? (
+            <WorktreeTerminalTab
+              key={`${workspace?.workspace_id}:${activeSession.session_id}`}
+              {...props}
+              activeSessionId={activeSession.session_id}
+            />
+          ) : (
+            <p className="nx-ri-empty">{t("rightPane.selectSessionHint")}</p>
+          )}
+        </div>
       </div>
     </aside>
   );

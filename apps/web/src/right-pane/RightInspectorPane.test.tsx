@@ -31,7 +31,7 @@ import {
   setSectionCollapsed,
   toggleRightPane,
 } from "./rightPanePrefs";
-import { formatElapsed, SubagentsTasksSection } from "./SubagentsTasksSection";
+import { formatElapsed, sessionFamilyIds, SubagentsTasksSection } from "./SubagentsTasksSection";
 import type { RightPaneActions } from "./types";
 import { gaugeLevel, periodStarts, UsageQuotaTab } from "./UsageQuotaTab";
 
@@ -229,23 +229,31 @@ function renderPane(overrides: Partial<RightInspectorPaneProps> = {}) {
   const rpc = vi.fn();
   const props: RightInspectorPaneProps = {
     workspace,
-    activeSessionId: "s-active",
+    activeSessionId: "parent",
     worktrees: [
       { path: "/repo", branch: "develop", is_main: true, is_bare: false, is_detached: false },
       { path: "/wt/feature-1", branch: "feature/issue-1", is_main: false, is_bare: false, is_detached: false },
     ],
     terminals: [
       {
-        info: { pty_id: "pty-a", workspace_id: "ws1", cwd: "/repo", shell: "/bin/zsh", cols: 80, rows: 24, alive: true, created_at_ms: 1 },
+        info: { pty_id: "pty-a", workspace_id: "ws1", session_id: "parent", cwd: "/repo", shell: "/bin/zsh", cols: 80, rows: 24, alive: true, created_at_ms: 1 },
         exited: false,
       },
       {
-        info: { pty_id: "pty-b", workspace_id: "ws1", cwd: "/repo", shell: "/bin/bash", cols: 80, rows: 24, alive: false, created_at_ms: 2 },
+        info: { pty_id: "pty-b", workspace_id: "ws1", session_id: "parent", cwd: "/repo", shell: "/bin/bash", cols: 80, rows: 24, alive: false, created_at_ms: 2 },
         exited: true,
+      },
+      {
+        info: { pty_id: "pty-other", workspace_id: "ws1", session_id: "other-root", cwd: "/repo", shell: "/bin/fish", cols: 80, rows: 24, alive: true, created_at_ms: 3 },
+        exited: false,
+      },
+      {
+        info: { pty_id: "pty-none", workspace_id: "ws1", cwd: "/repo", shell: "/bin/nu", cols: 80, rows: 24, alive: true, created_at_ms: 4 },
+        exited: false,
       },
     ],
     sessions: [
-      session({ session_id: "parent", title: "親" }),
+      session({ session_id: "parent", title: "親", worktree_path: "/wt/feature-1", workflow_run_id: "run-2" }),
       session({
         session_id: "child-run",
         parent_session_id: "parent",
@@ -257,6 +265,9 @@ function renderPane(overrides: Partial<RightInspectorPaneProps> = {}) {
         last_turn_started_at_ms: NOW - 29_000,
       }),
       session({ session_id: "child-old", parent_session_id: "parent", title: "古い子", status: "stopped" }),
+      session({ session_id: "grandchild", parent_session_id: "child-run", title: "孫", status: "idle" }),
+      session({ session_id: "other-root", title: "別セッション" }),
+      session({ session_id: "other-child", parent_session_id: "other-root", title: "別の子", status: "running" }),
     ],
     workflowRuns: [
       run({
@@ -269,12 +280,30 @@ function renderPane(overrides: Partial<RightInspectorPaneProps> = {}) {
             driver_id: "claude-code",
             status: "running",
             depends_on: [],
+            session_id: "grandchild",
             started_at_ms: NOW - 134_000,
             updated_at_ms: NOW,
           },
         ],
       }),
       run({ workflow_run_id: "run-2", display_name: "完了済み WF", status: "completed", finished_at_ms: NOW - 1000 }),
+      run({
+        workflow_run_id: "run-other",
+        display_name: "別 WF",
+        stages: [
+          {
+            stage_id: "x",
+            display_name: "別ステージ",
+            stage_kind: "agent",
+            driver_id: "codex",
+            status: "running",
+            depends_on: [],
+            session_id: "other-child",
+            started_at_ms: NOW - 1000,
+            updated_at_ms: NOW,
+          },
+        ],
+      }),
     ],
     rpc: rpc as unknown as RpcCaller,
     actions,
@@ -324,6 +353,13 @@ beforeEach(() => {
   localStorage.clear();
   resetRightPanePrefsForTests();
 });
+
+const scopeSections = (container: HTMLElement, scope: "shared" | "session") =>
+  Array.from(container.querySelectorAll(`.nx-ri-scope-group[data-scope="${scope}"] > .nx-ri-section`)).map((el) =>
+    el.getAttribute("data-section"),
+  );
+const sectionBody = (container: HTMLElement, section: string) =>
+  container.querySelector(`[data-section="${section}"] > .nx-collapsible`) as HTMLElement;
 
 afterEach(() => {
   cleanup();
@@ -397,16 +433,17 @@ describe("rightPanePrefs", () => {
 });
 
 describe("RightInspectorPane", () => {
-  it("遅延チャンク署名を持ち、タブを持たず 3 セクションに専念し、閉じるボタンで onClose を呼ぶ", () => {
+  it("遅延チャンク署名を持ち、タブを持たず「このセッション」ゾーンの 3 セクションに専念し、閉じるボタンで onClose を呼ぶ", () => {
     const { container, props, rpc } = renderPane();
     expect(container.querySelector("[data-right-inspector-root]")).not.toBeNull();
     expect(screen.queryByRole("tablist")).toBeNull();
     expect(screen.getByRole("heading", { name: "インスペクター" })).toBeTruthy();
-    expect(Array.from(container.querySelectorAll(".nx-ri-body > .nx-ri-section")).map((el) => el.getAttribute("data-section"))).toEqual([
-      "worktrees",
-      "terminals",
-      "subagents",
-    ]);
+    expect(container.querySelector('[data-scope="shared"]')).toBeNull();
+    expect(container.querySelector(".nx-ri-scope-divider")).toBeNull();
+    const label = container.querySelector('[data-scope="session"] > .nx-ri-scope-label') as HTMLElement;
+    expect(label.textContent).toBe("このセッション親");
+    expect(within(label).getByText("親").className).toBe("nx-ri-scope-name");
+    expect(scopeSections(container, "session")).toEqual(["worktrees", "terminals", "subagents"]);
     expect(rpc).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "右ペインの表示を切り替え" }));
     expect(props.onClose).toHaveBeenCalledTimes(1);
@@ -418,6 +455,11 @@ describe("RightInspectorPane", () => {
     const toggle = screen.getByRole("button", { name: /^Worktree\s*2$/ });
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText("main")).toBeTruthy();
+    const rows = Array.from(document.querySelectorAll('[data-section="worktrees"] .nx-ri-row'));
+    expect(rows[0].getAttribute("data-session-worktree")).toBe("true");
+    expect(rows[0].getAttribute("aria-current")).toBe("true");
+    expect(within(rows[0] as HTMLElement).getByText("feature/issue-1")).toBeTruthy();
+    expect(rows[1].hasAttribute("data-session-worktree")).toBe(false);
 
     fireEvent.contextMenu(screen.getByText("develop"));
     expect((screen.getByRole("menuitem", { name: "repo を削除" }) as HTMLButtonElement).disabled).toBe(true);
@@ -429,16 +471,91 @@ describe("RightInspectorPane", () => {
     await waitFor(() =>
       expect(actions.openPanel).toHaveBeenCalledWith("ws1", { kind: "pty", ptyId: "pty-new" }),
     );
-    expect(actions.createTerminal).toHaveBeenCalledWith({ workspace_id: "ws1", cwd: "/wt/feature-1", cols: 80, rows: 24 });
+    expect(actions.createTerminal).toHaveBeenCalledWith({
+      workspace_id: "ws1",
+      session_id: "parent",
+      cwd: "/wt/feature-1",
+      cols: 80,
+      rows: 24,
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "feature/issue-1 の操作" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "feature-1 を削除" }));
     await waitFor(() => expect(actions.removeWorktree).toHaveBeenCalledWith("ws1", "/wt/feature-1"));
 
+    const body = sectionBody(document.body, "worktrees");
+    const chevron = toggle.querySelector(".nx-collapsible-chevron") as HTMLElement;
+    expect(body.getAttribute("data-open")).toBe("true");
+    expect(chevron.getAttribute("data-open")).toBe("true");
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByText("feature/issue-1")).toBeNull();
+    expect(body.getAttribute("data-open")).toBe("false");
+    expect(body.getAttribute("aria-hidden")).toBe("true");
+    expect(body.hasAttribute("inert")).toBe(true);
+    expect(chevron.getAttribute("data-open")).toBe("false");
+    expect(toggle.getAttribute("aria-controls")).toBe(body.id);
     expect(getRightPanePrefs().collapsed.worktrees).toBe(true);
+    fireEvent.click(toggle);
+    expect(body.getAttribute("data-open")).toBe("true");
+    expect(body.hasAttribute("inert")).toBe(false);
+  });
+
+  it("ターミナルはアクティブセッションのものだけを表示し、+ で session_id 付きで作成する", async () => {
+    const { actions, container } = renderPane();
+    const section = container.querySelector('[data-section="terminals"]') as HTMLElement;
+    expect(within(section).getByRole("button", { name: /^ターミナル\s*2$/ })).toBeTruthy();
+    expect(within(section).getByText("zsh")).toBeTruthy();
+    expect(within(section).getByText("bash")).toBeTruthy();
+    expect(within(section).queryByText("fish")).toBeNull();
+    expect(within(section).queryByText("nu")).toBeNull();
+
+    fireEvent.click(within(section).getByRole("button", { name: "新規ターミナル" }));
+    await waitFor(() => expect(actions.openPanel).toHaveBeenCalledWith("ws1", { kind: "pty", ptyId: "pty-new" }));
+    expect(actions.createTerminal).toHaveBeenCalledWith({ workspace_id: "ws1", session_id: "parent", cols: 80, rows: 24 });
+  });
+
+  it("セッション未選択ではセッション選択の案内だけを表示する", () => {
+    const { container } = renderPane({ activeSessionId: null });
+    const zone = container.querySelector('[data-scope="session"]') as HTMLElement;
+    expect(within(zone).getByText("セッションを選択すると、このセッション専用の項目を表示します。")).toBeTruthy();
+    expect(zone.querySelector(".nx-ri-scope-name")).toBeNull();
+    expect(scopeSections(container, "session")).toEqual([]);
+  });
+
+  it("ワークスペースなし（scratch）のセッションはワークツリーに案内を表示し、作成ボタンを出さない", () => {
+    const { container } = renderPane({ workspace: { ...workspace, is_scratch: true } });
+    const section = container.querySelector('[data-section="worktrees"]') as HTMLElement;
+    expect(
+      within(section).getByText("ワークスペースなしのセッションでは、ワークスペース依存の項目は表示されません。"),
+    ).toBeTruthy();
+    expect(within(section).queryByRole("button", { name: "Worktree を追加" })).toBeNull();
+    expect(within(section).queryByText("develop")).toBeNull();
+  });
+
+  it("サブエージェント/タスクはアクティブセッションの子孫とその関連ワークフローだけを表示する", () => {
+    const { container } = renderPane();
+    const section = container.querySelector('[data-section="subagents"]') as HTMLElement;
+    const rowIds = Array.from(section.querySelectorAll("[data-agent-row]")).map((el) => el.getAttribute("data-agent-row"));
+    expect(rowIds).toEqual(
+      expect.arrayContaining(["session:child-run", "stage:run-1:build", "session:child-old", "session:grandchild", "workflow:run-2"]),
+    );
+    expect(rowIds).toHaveLength(5);
+    expect(rowIds).not.toContain("session:parent");
+    expect(rowIds).not.toContain("session:other-child");
+    expect(rowIds).not.toContain("stage:run-other:x");
+  });
+
+  it("sessionFamilyIds は再帰的に子孫をたどり、循環でも停止する", () => {
+    const sessions = [
+      session({ session_id: "a" }),
+      session({ session_id: "b", parent_session_id: "a" }),
+      session({ session_id: "c", parent_session_id: "b" }),
+      session({ session_id: "x", parent_session_id: "y" }),
+      session({ session_id: "y", parent_session_id: "x" }),
+    ];
+    expect([...sessionFamilyIds(sessions, "a")].sort()).toEqual(["a", "b", "c"]);
+    expect([...sessionFamilyIds(sessions, "b")].sort()).toEqual(["b", "c"]);
+    expect([...sessionFamilyIds(sessions, "x")].sort()).toEqual(["x", "y"]);
   });
 
   it("ターミナルの右クリックで停止・生存中の強制削除・終了済みの即時削除を行う", async () => {
@@ -495,18 +612,26 @@ describe("RightInspectorPane", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "実行停止" }));
     expect(actions.cancelWorkflow).toHaveBeenCalledWith("run-1");
 
-    const past = screen.getByRole("button", { name: /以前のエージェント \/ 完了タスク \(2\)/ });
+    const past = screen.getByRole("button", { name: /以前のエージェント \/ 完了タスク \(3\)/ });
+    const pastBody = sectionBody(container, "pastAgents");
+    const pastChevron = past.querySelector(".nx-collapsible-chevron") as HTMLElement;
     expect(past.getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByText("古い子")).toBeNull();
+    expect(pastBody.getAttribute("data-open")).toBe("false");
+    expect(pastBody.getAttribute("aria-hidden")).toBe("true");
+    expect(pastChevron.getAttribute("data-open")).toBe("false");
     fireEvent.click(past);
-    expect(screen.getByText("古い子")).toBeTruthy();
-    expect(screen.getByText("完了済み WF")).toBeTruthy();
-    expect(screen.queryByText("親")).toBeNull();
+    expect(past.getAttribute("aria-expanded")).toBe("true");
+    expect(pastBody.getAttribute("data-open")).toBe("true");
+    expect(pastChevron.getAttribute("data-open")).toBe("true");
+    expect(within(pastBody).getByText("古い子")).toBeTruthy();
+    expect(within(pastBody).getByText("完了済み WF")).toBeTruthy();
+    expect(container.querySelector('[data-agent-row="session:parent"]')).toBeNull();
   });
 
   it("非稼働の子セッションに紐づく waiting_gate ステージを重複排除で消さない", () => {
     const { container } = renderPane({
       sessions: [
+        session({ session_id: "parent", title: "親セッション" }),
         session({
           session_id: "child-old",
           parent_session_id: "parent",
@@ -544,7 +669,7 @@ describe("RightInspectorPane", () => {
   it("稼働 0 件・折りたたみ中はタイマーを起動せず、アンマウント時に clearInterval する", () => {
     const setIntervalSpy = vi.spyOn(window, "setInterval");
     const clearIntervalSpy = vi.spyOn(window, "clearInterval");
-    const props = { workspaceId: "ws1", workflowRuns: [], actions: makeActions() };
+    const props = { workspaceId: "ws1", activeSessionId: "p", workflowRuns: [], actions: makeActions() };
     const idle = render(<SubagentsTasksSection {...props} sessions={[session({ parent_session_id: "p", status: "stopped" })]} />);
     expect(setIntervalSpy).not.toHaveBeenCalled();
     idle.unmount();
@@ -787,18 +912,21 @@ describe("UsageQuotaTab", () => {
 });
 
 describe("RightInspectorPane（開いているビュー）", () => {
-  const sections = (container: HTMLElement) =>
-    Array.from(container.querySelectorAll(".nx-ri-body > .nx-ri-section")).map((el) => el.getAttribute("data-section"));
-
-  it("ビューが無い間は描画せず、開くと Worktrees の上に件数・状態ピル付きで表示する", () => {
+  it("ビューが無い間は共通ゾーンごと省略し、開くと区切り線の上の共通ゾーンに件数・状態ピル付きで表示する", () => {
     const { container } = renderPane();
-    expect(sections(container)[0]).toBe("worktrees");
+    expect(container.querySelector('[data-scope="shared"]')).toBeNull();
+    expect(scopeSections(container, "session")[0]).toBe("worktrees");
 
     const fileId = openFileView({ path: "/repo/src/App.tsx" }, { workspaceId: "ws1", sessionId: "s-active" });
     act(() => {
       openBrowserView({ kind: "url", url: "https://github.com/o/r" });
     });
-    expect(sections(container)).toEqual(["openViews", "worktrees", "terminals", "subagents"]);
+    expect(scopeSections(container, "shared")).toEqual(["openViews"]);
+    expect(scopeSections(container, "session")).toEqual(["worktrees", "terminals", "subagents"]);
+    const shared = container.querySelector('[data-scope="shared"]') as HTMLElement;
+    expect(within(shared).getByText("共通").className).toBe("nx-ri-scope-label");
+    expect(shared.nextElementSibling?.className).toBe("nx-ri-scope-divider");
+    expect(shared.nextElementSibling?.nextElementSibling?.getAttribute("data-scope")).toBe("session");
     const section = container.querySelector("[data-section='openViews']") as HTMLElement;
     expect(within(section).getByRole("button", { name: /開いているビュー/ }).textContent).toContain("2");
     expect(within(section).getAllByText("表示中")).toHaveLength(1);
@@ -845,5 +973,24 @@ describe("RightInspectorPane（開いているビュー）", () => {
     fireEvent.click(within(section).getByRole("button", { name: "ビューを閉じる: github.com" }));
     expect(onCloseOpenView).toHaveBeenCalledWith(id);
     expect(getOpenViewsState().minimized).toBe(true);
+  });
+
+  it("Windows パス表記差でもアクティブセッションのワークツリーを強調し、存在しないセッション ID では選択案内を出す", () => {
+    const { container } = renderPane({
+      activeSessionId: "parent",
+      sessions: [session({ session_id: "parent", title: "Win親", worktree_path: "d:/repo/feat/" })],
+      worktrees: [
+        { path: "D:\\repo\\main", branch: "main", is_main: true, is_bare: false, is_detached: false },
+        { path: "D:\\repo\\feat", branch: "feat/win", is_main: false, is_bare: false, is_detached: false },
+      ],
+    });
+    const rows = Array.from(container.querySelectorAll("[data-section='worktrees'] .nx-ri-row"));
+    expect(rows[0].getAttribute("data-session-worktree")).toBe("true");
+    expect(rows[0].textContent).toContain("feat/win");
+    cleanup();
+
+    const missing = renderPane({ activeSessionId: "missing-id", sessions: [session({ session_id: "parent" })] });
+    expect(missing.container.querySelector("[data-section='terminals']")).toBeNull();
+    expect(missing.getByText("セッションを選択すると、このセッション専用の項目を表示します。")).toBeTruthy();
   });
 });

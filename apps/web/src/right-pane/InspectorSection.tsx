@@ -1,9 +1,10 @@
 import { useCallback, useState, type MouseEvent, type ReactNode } from "react";
+import { Collapsible } from "../components/Collapsible";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { Icon } from "../components/icons";
 import { isSectionCollapsed, setSectionCollapsed, useRightPanePrefs, type RightPaneSection } from "./rightPanePrefs";
 
-/** 件数ピル・操作ボタン付きの折りたたみセクション。開閉状態は `rightPanePrefs` に永続化する。 */
+/** 件数ピル・操作ボタン付きの折りたたみセクション。開閉は `Collapsible` で滑らかに切り替え、状態は `rightPanePrefs` に永続化する。 */
 export function InspectorSection({
   section,
   title,
@@ -30,17 +31,17 @@ export function InspectorSection({
           aria-controls={bodyId}
           onClick={() => setSectionCollapsed(section, !collapsed)}
         >
-          <Icon name={collapsed ? "chevronRight" : "chevronDown"} />
+          <span className="nx-collapsible-chevron" data-open={collapsed ? "false" : "true"}>
+            <Icon name="chevronRight" />
+          </span>
           <span className="nx-ri-section-title">{title}</span>
           {count !== undefined && <span className="nx-ri-pill">{count}</span>}
         </button>
         {action}
       </header>
-      {!collapsed && (
-        <div id={bodyId} className="nx-ri-section-body">
-          {children}
-        </div>
-      )}
+      <Collapsible open={!collapsed} id={bodyId}>
+        <div className="nx-ri-section-body">{children}</div>
+      </Collapsible>
     </section>
   );
 }
