@@ -57,35 +57,59 @@
   height: 24px;
 }
 
+/* 220px 幅でも見切れないよう、グループ切替を 1 段目、新規セッションと追加・取込を 2 段目に置く。 */
 .nx-sb-toolbar {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--nx-space-2);
+  gap: var(--nx-space-1);
+}
+
+.nx-sb-new-session {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--nx-space-1);
+  min-width: 0;
+  height: 26px;
+  padding: 0 var(--nx-space-2);
+  font-size: 12px;
+}
+
+.nx-sb-new-session svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+}
+
+.nx-sb-new-session span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .nx-sb-segment,
 .nx-sb-tabs {
-  display: inline-flex;
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
   padding: 2px;
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-md);
   background: var(--nx-bg);
 }
 
-.nx-sb-tabs {
-  display: flex;
-}
-
 .nx-sb-segment button,
 .nx-sb-tabs button {
-  flex: 1;
+  min-width: 0;
+  overflow: hidden;
   padding: 2px var(--nx-space-2);
   border: 0;
   border-radius: var(--nx-radius-sm);
   background: transparent;
   color: var(--nx-text-muted);
   font-size: 11px;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -113,8 +137,14 @@
   gap: 2px;
   min-height: 30px;
   padding: 0 var(--nx-space-1);
-  border-top: 1px solid transparent;
   border-left: 2px solid transparent;
+}
+
+/* 行の文字選択がドラッグ開始を奪わないようにする。 */
+.nx-sb-group-header,
+.nx-sb-session {
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .nx-sb-group-header:hover {
@@ -125,10 +155,47 @@
   border-left-color: var(--nx-accent);
 }
 
-.nx-sb-group-header[data-drop="true"],
-.nx-sb-session[data-drop="true"] {
-  border-top-color: var(--nx-accent);
+.nx-sb-group-header[data-drop="before"],
+.nx-sb-session[data-drop="before"] {
+  box-shadow: inset 0 2px 0 var(--nx-accent);
+}
+
+.nx-sb-group-header[data-drop="after"],
+.nx-sb-session[data-drop="after"] {
+  box-shadow: inset 0 -2px 0 var(--nx-accent);
+}
+
+.nx-sb-group-header[data-drop="inside"] {
+  box-shadow: inset 0 0 0 1px var(--nx-accent);
   background: var(--nx-accent-soft);
+}
+
+.nx-sb-drag-handle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  margin-left: -4px;
+  color: var(--nx-text-muted);
+  cursor: grab;
+  opacity: 0;
+}
+
+.nx-sb-drag-handle svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-width: 3;
+}
+
+.nx-sb-group-header:hover .nx-sb-drag-handle,
+.nx-sb-group-header:focus-within .nx-sb-drag-handle,
+.nx-sb-session:hover .nx-sb-drag-handle,
+.nx-sb-session:focus-within .nx-sb-drag-handle {
+  opacity: 1;
 }
 
 .nx-sb-group-header .icon-button,
@@ -195,8 +262,7 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 0 var(--nx-space-1) 0 var(--nx-space-4);
-  border-top: 1px solid transparent;
+  padding: 0 var(--nx-space-1) 0 var(--nx-space-3);
 }
 
 .nx-sb-session:hover {
@@ -301,8 +367,17 @@
   font-size: 12px;
 }
 
+.nx-sb-model {
+  min-width: 0;
+}
+
 .nx-sb-reveal {
   opacity: 0;
+}
+
+.search-form .nx-sb-search {
+  flex: 1;
+  min-width: 0;
 }
 
 .nx-sb-group-header:hover .nx-sb-reveal,
@@ -313,6 +388,7 @@
 }
 
 @media (hover: none) {
+  .nx-sb-drag-handle,
   .nx-sb-reveal {
     opacity: 1;
   }

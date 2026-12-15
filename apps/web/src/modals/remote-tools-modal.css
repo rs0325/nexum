@@ -1,0 +1,122 @@
+/* リース監視・SFTP・DB インスペクタを縦タブで切り替えるリモートツールモーダル */
+
+.nx-rtm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--nx-space-4);
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.nx-rtm {
+  display: flex;
+  flex-direction: column;
+  width: min(1080px, 95vw);
+  height: min(780px, 90vh);
+  overflow: hidden;
+  border: 1px solid var(--nx-border-strong);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-surface-elevated);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.4);
+}
+
+.nx-rtm-header {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+  padding: var(--nx-space-2) var(--nx-space-3);
+  border-bottom: 1px solid var(--nx-border);
+}
+
+.nx-rtm-header h2 {
+  flex: 1;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.nx-rtm-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.nx-rtm-nav {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 2px;
+  width: 180px;
+  padding: var(--nx-space-2);
+  border-right: 1px solid var(--nx-border);
+  background: var(--nx-surface);
+}
+
+.nx-rtm-nav button {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+  min-width: 0;
+  padding: 6px var(--nx-space-2);
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: var(--nx-text-muted);
+  font-size: 12px;
+  text-align: left;
+}
+
+.nx-rtm-nav button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nx-rtm-nav button svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+
+.nx-rtm-nav button:hover {
+  background: var(--nx-surface-hover);
+}
+
+.nx-rtm-nav button[aria-selected="true"] {
+  border-left-color: var(--nx-accent);
+  background: var(--nx-accent-soft);
+  color: var(--nx-text);
+  font-weight: 600;
+}
+
+.nx-rtm-pane {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+}
+
+@media (max-width: 640px) {
+  .nx-rtm-body {
+    flex-direction: column;
+  }
+
+  .nx-rtm-nav {
+    flex-direction: row;
+    width: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--nx-border);
+  }
+
+  .nx-rtm-nav button {
+    flex: 1;
+    justify-content: center;
+    border-left: 0;
+  }
+}

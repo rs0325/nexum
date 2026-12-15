@@ -15,6 +15,8 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useCore, useCoreState } from "../core-store";
+import type { RemoteToolTab } from "../modals/RemoteToolsModal";
+import { formatSessionModelEffort } from "../model-meta/modelMeta";
 import type { DockPanelRef } from "../views/dockTypes";
 import type { ContextMenuItem } from "./ContextMenu";
 import { Icon, ModelIcon } from "./icons";
@@ -35,7 +37,15 @@ export interface SidebarProps {
   onImport: () => void;
   /** 指定スコープの辞書を開く。未指定ならメニューに辞書項目を出さない。 */
   onOpenGlossary?: (target: GlossaryScopeTarget) => void;
+  /** セッションを分割ペインで開く。未指定ならメニューに分割項目を出さない。 */
+  onOpenSplit?: (workspaceId: string, sessionId: string, direction: "right" | "down") => void;
+  /** リモートツールモーダルを指定タブで開く。未指定なら各パネルを `onOpen` で Dock に開く。 */
+  onOpenRemoteTool?: (tab: RemoteToolTab) => void;
 }
+
+export type DropPosition = "before" | "after" | "inside";
+
+const DRAG_MIME = "application/x-nexum-sidebar";
 
 /** プロジェクトのカラーパレット。色未指定のグループは名前のハッシュでここから選ぶ。 */
 export const PROJECT_COLORS = ["#6366F1", "#0EA5E9", "#10B981", "#F59E0B", "#EF4444", "#EC4899", "#8B5CF6", "#14B8A6"];
@@ -82,6 +92,11 @@ export function moveId(ids: string[], id: string, targetId: string, after: boole
   if (index < 0) return ids;
   rest.splice(after ? index + 1 : index, 0, id);
   return rest;
+}
+
+/** ポインタの縦位置が対象行の上半分なら `before`、下半分なら `after` を返す。 */
+export function dropPosition(clientY: number, rect: { top: number; height: number }): "before" | "after" {
+  return rect.height > 0 && clientY < rect.top + rect.height / 2 ? "before" : "after";
 }
 
 /** `intervalMs` ごとに現在時刻を更新する。`null` なら更新しない。 */
@@ -206,6 +221,7 @@ function useTimeLabels() {
 
 type StatusTab = "active" | "completed";
 type DragItem = { kind: "workspace" | "project" | "session"; id: string; groupKey: string };
+type DropState = { key: string; position: DropPosition } | null;
 type Renaming = { kind: "workspace" | "session"; id: string } | null;
 interface CreateRequest {
   workspaceId?: string;
@@ -236,7 +252,7 @@ interface SidebarGroup {
 }
 
 /** ワークスペース／プロジェクト別のグループ、横断検索、状態タブ、並べ替え、コンテキストメニューを備えた左サイドバー。 */
-export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
+export function Sidebar({ onOpen, onImport, onOpenGlossary, onOpenSplit, onOpenRemoteTool }: SidebarProps) {
   const { t } = useTranslation();
   const { store } = useCore();
   const workspaces = useCoreState((s) => s.workspaces);
@@ -257,7 +273,7 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
   const [editingProject, setEditingProject] = useState<ProjectRecord | "new" | null>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [renaming, setRenaming] = useState<Renaming>(null);
-  const [dropKey, setDropKey] = useState<string | null>(null);
+  const [drop, setDrop] = useState<DropState>(null);
   const drag = useRef<DragItem | null>(null);
   const [error, setError] = useState<string | null>(null);
   const labels = useTimeLabels();
@@ -531,8 +547,25 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
         onSelect: () => run(() => moveSessionToProject(session, null)),
       },
     ];
+    const split: ContextMenuItem[] = onOpenSplit
+      ? [
+          {
+            id: "split-right",
+            label: t("sidebar.openSplitRight"),
+            icon: "sidebarRight",
+            onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "right"),
+          },
+          {
+            id: "split-down",
+            label: t("sidebar.openSplitDown"),
+            icon: "chevronDown",
+            onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "down"),
+          },
+        ]
+      : [];
     return [
       { id: "open", label: t("sidebar.open", { defaultValue: "開く" }), icon: "chat", onSelect: () => openSession(session) },
+      ...split,
       { id: "rename", label: t("sidebar.rename"), icon: "edit", onSelect: () => setRenaming({ kind: "session", id: session.session_id }) },
       { id: "move-project", label: t("sidebar.moveToProject"), icon: "project", children: moveTargets },
       {
@@ -595,81 +628,90 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
   // --- ドラッグ＆ドロップ ---------------------------------------------------------
 
   const startDrag = (event: DragEvent<HTMLElement>, item: DragItem) => {
-    // 名前編集欄やテキスト選択から始まったドラッグは並べ替えとして扱わない。
-    const selection = window.getSelection()?.toString() ?? "";
-    if (event.target !== event.currentTarget || (event.target as Element).closest("input, textarea, select") || selection) {
-      return;
-    }
+    // 名前編集欄からのドラッグだけは文字選択として扱い、並べ替えを始めない。
+    if ((event.target as Element).closest("input, textarea, select")) return;
     event.stopPropagation();
     drag.current = item;
     event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData(DRAG_MIME, JSON.stringify(item));
     event.dataTransfer.setData("text/plain", item.id);
   };
 
   const endDrag = () => {
     drag.current = null;
-    setDropKey(null);
+    setDrop(null);
   };
 
-  /** 受け入れ可能なドロップ先ならハイライトし、ドロップを許可する。 */
-  const overTarget = (event: DragEvent<HTMLElement>, key: string, accepts: (item: DragItem) => boolean) => {
+  const positionOf = (event: DragEvent<HTMLElement>, inside: boolean): DropPosition =>
+    inside ? "inside" : dropPosition(event.clientY, event.currentTarget.getBoundingClientRect());
+
+  /** 受け入れ可能なドロップ先なら挿入位置を示し、ドロップを許可する。セッションをグループ見出しへ運ぶ場合は `inside`。 */
+  const overTarget = (event: DragEvent<HTMLElement>, key: string, accepts: (item: DragItem) => boolean, header: boolean) => {
     const item = drag.current;
     if (!item || !accepts(item)) return;
     event.preventDefault();
     event.stopPropagation();
-    if (dropKey !== key) setDropKey(key);
+    event.dataTransfer.dropEffect = "move";
+    const position = positionOf(event, header && item.kind === "session");
+    if (drop?.key !== key || drop.position !== position) setDrop({ key, position });
   };
 
-  /** 子要素間の移動では消さず、ドロップ先の外へ出たときだけハイライトを外す。 */
+  /** 子要素間の移動では消さず、ドロップ先の外へ出たときだけ表示を外す。 */
   const leaveTarget = (event: DragEvent<HTMLElement>, key: string) => {
     if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-    if (dropKey === key) setDropKey(null);
-  };
-
-  const dropOnGroup = (event: DragEvent<HTMLElement>, group: SidebarGroup) => {
-    const item = drag.current;
-    endDrag();
-    if (!item) return;
-    event.preventDefault();
-    event.stopPropagation();
-    if (item.kind === "session") {
-      const session = sessionMap[item.id];
-      if (session && item.groupKey !== group.key && group.kind !== "workspace") {
-        run(async () => {
-          await moveSessionToProject(session, group.id);
-          await reorderGroupSessions(group, [...group.orderedIds, session.session_id]);
-        });
-      }
-      return;
-    }
-    const kind = item.kind;
-    if (kind !== group.kind || item.id === group.id) return;
-    const ids = groupIds(kind);
-    run(() => reorderGroups(kind, moveId(ids, item.id, group.id!, ids.indexOf(item.id) < ids.indexOf(group.id!))));
-  };
-
-  const dropOnSession = (event: DragEvent<HTMLElement>, group: SidebarGroup, target: SessionSummary) => {
-    const item = drag.current;
-    if (!item || item.kind !== "session") return;
-    endDrag();
-    event.preventDefault();
-    event.stopPropagation();
-    if (item.id === target.session_id) return;
-    const session = sessionMap[item.id];
-    if (!session) return;
-    if (item.groupKey === group.key) {
-      const after = group.orderedIds.indexOf(item.id) < group.orderedIds.indexOf(target.session_id);
-      run(() => reorderGroupSessions(group, moveId(group.orderedIds, item.id, target.session_id, after)));
-    } else if (group.kind !== "workspace") {
-      run(async () => {
-        await moveSessionToProject(session, group.id);
-        await reorderGroupSessions(group, moveId([...group.orderedIds, item.id], item.id, target.session_id, false));
-      });
-    }
+    if (drop?.key === key) setDrop(null);
   };
 
   const acceptsGroup = (group: SidebarGroup) => (item: DragItem) =>
     item.kind === "session" ? item.groupKey !== group.key && group.kind !== "workspace" : item.kind === group.kind && item.id !== group.id;
+
+  const acceptsSession = (group: SidebarGroup, target: SessionSummary) => (item: DragItem) =>
+    item.kind === "session" && item.id !== target.session_id && (item.groupKey === group.key || group.kind !== "workspace");
+
+  /** セッションを別プロジェクト（または「プロジェクトなし」）へ移し、移動先での並び順を確定する。 */
+  const moveIntoGroup = (session: SessionSummary, group: SidebarGroup, orderedIds: string[]) =>
+    run(async () => {
+      await moveSessionToProject(session, group.id);
+      await reorderGroupSessions(group, orderedIds);
+    });
+
+  const dropOnGroup = (event: DragEvent<HTMLElement>, group: SidebarGroup) => {
+    const item = drag.current;
+    endDrag();
+    if (!item || !acceptsGroup(group)(item)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (item.kind === "session") {
+      const session = sessionMap[item.id];
+      if (session) moveIntoGroup(session, group, [...group.orderedIds, item.id]);
+      return;
+    }
+    const kind = item.kind as "workspace" | "project";
+    const after = positionOf(event, false) === "after";
+    run(() => reorderGroups(kind, moveId(groupIds(kind), item.id, group.id!, after)));
+  };
+
+  const dropOnSession = (event: DragEvent<HTMLElement>, group: SidebarGroup, target: SessionSummary) => {
+    const item = drag.current;
+    endDrag();
+    if (!item || !acceptsSession(group, target)(item)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const session = sessionMap[item.id];
+    if (!session) return;
+    const after = positionOf(event, false) === "after";
+    if (item.groupKey === group.key) {
+      run(() => reorderGroupSessions(group, moveId(group.orderedIds, item.id, target.session_id, after)));
+    } else {
+      moveIntoGroup(session, group, moveId([...group.orderedIds, item.id], item.id, target.session_id, after));
+    }
+  };
+
+  const dragHandle = (
+    <span className="nx-sb-drag-handle" title={t("sidebar.dragHandle")} aria-hidden="true">
+      <Icon name="grip" />
+    </span>
+  );
 
   // --- 描画 ---------------------------------------------------------------------
 
@@ -692,22 +734,23 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
       <li
         key={session.session_id}
         className="nx-sb-session"
-        data-drop={dropKey === key ? "true" : undefined}
+        data-drop={drop?.key === key ? drop.position : undefined}
         draggable={sessionDraggable}
         onDragStart={sessionDraggable ? (e) => startDrag(e, { kind: "session", id: session.session_id, groupKey: group.key }) : undefined}
         onDragEnd={endDrag}
-        onDragOver={(e) => overTarget(e, key, (item) => item.kind === "session" && item.id !== session.session_id && (item.groupKey === group.key || group.kind !== "workspace"))}
+        onDragOver={(e) => overTarget(e, key, acceptsSession(group, session), false)}
         onDragLeave={(e) => leaveTarget(e, key)}
         onDrop={(e) => dropOnSession(e, group, session)}
         onContextMenu={(e) => openMenu(e, session.title, items())}
       >
+        {dragHandle}
         {renamingSession ? (
           <div className="nx-sb-session-main">
             <Monogram name={badge.name} color={badge.color} />
             <InlineRename value={session.title} onCommit={commitRename} onCancel={() => setRenaming(null)} />
           </div>
         ) : (
-          <button type="button" className="nx-sb-session-main" onClick={() => openSession(session)}>
+          <button type="button" className="nx-sb-session-main" draggable onClick={() => openSession(session)}>
             <Monogram name={badge.name} color={badge.color} />
             <span className="nx-sb-session-body">
               <span className="nx-sb-session-title">
@@ -716,7 +759,14 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
               </span>
               <span className="nx-sb-session-meta">
                 <ModelIcon model={session.model_override} driverId={session.driver_id} size={14} />
-                <span className="nx-sb-ellipsis">{driverNames.get(session.driver_id) ?? session.driver_id}</span>
+                <span className="nx-sb-ellipsis nx-sb-model" title={driverNames.get(session.driver_id) ?? session.driver_id}>
+                  {formatSessionModelEffort(
+                    session.model_override,
+                    session.reasoning_effort,
+                    session.driver_id,
+                    session.model_override ? undefined : driverNames.get(session.driver_id),
+                  )}
+                </span>
                 {groupMode === "project" && workspace && <span className="nx-sb-ws-badge">{workspace.name}</span>}
                 {branch && (
                   <span className="nx-sb-branch mono">
@@ -767,17 +817,18 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
         <div
           className="nx-sb-group-header"
           aria-current={isActive || undefined}
-          data-drop={dropKey === group.key ? "true" : undefined}
+          data-drop={drop?.key === group.key ? drop.position : undefined}
           draggable={draggable}
           onDragStart={
             draggable ? (e) => startDrag(e, { kind: group.kind as "workspace" | "project", id: group.id!, groupKey: group.key }) : undefined
           }
           onDragEnd={endDrag}
-          onDragOver={(e) => overTarget(e, group.key, acceptsGroup(group))}
+          onDragOver={(e) => overTarget(e, group.key, acceptsGroup(group), true)}
           onDragLeave={(e) => leaveTarget(e, group.key)}
           onDrop={(e) => dropOnGroup(e, group)}
           onContextMenu={(e) => openMenu(e, group.name, items())}
         >
+          {draggable && dragHandle}
           <button
             type="button"
             className="icon-button ghost nx-sb-chevron"
@@ -794,6 +845,7 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
               type="button"
               className="nx-sb-group-main"
               title={group.path}
+              draggable={draggable}
               onClick={() => (group.kind === "workspace" ? store.setActiveWorkspace(group.id!) : toggleCollapse(group))}
             >
               <Monogram name={group.name} color={group.color} />
@@ -838,7 +890,7 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
   const projectMode = groupMode === "project";
 
   return (
-    <aside className="sidebar nx-sb">
+    <aside className="sidebar nx-sb" data-sidebar-root="true">
       <div className="nx-sb-header">
         <div className="nx-sb-search" role="search">
           <Icon name="search" />
@@ -856,40 +908,50 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
             </button>
           )}
         </div>
+        <div className="nx-sb-segment" role="group" aria-label={t("sidebar.groupMode", { defaultValue: "表示グループ" })}>
+          <button
+            type="button"
+            aria-pressed={!projectMode}
+            aria-label={t("sidebar.groupByWorkspace")}
+            title={t("sidebar.groupByWorkspace")}
+            onClick={() => store.setSidebarGroupMode("workspace")}
+          >
+            {t("sidebar.groupByWorkspaceShort")}
+          </button>
+          <button
+            type="button"
+            aria-pressed={projectMode}
+            aria-label={t("sidebar.groupByProject")}
+            title={t("sidebar.groupByProject")}
+            onClick={() => store.setSidebarGroupMode("project")}
+          >
+            {t("sidebar.groupByProjectShort")}
+          </button>
+        </div>
         <div className="nx-sb-toolbar">
-          <div className="nx-sb-segment" role="group" aria-label={t("sidebar.groupMode", { defaultValue: "表示グループ" })}>
-            <button type="button" aria-pressed={!projectMode} onClick={() => store.setSidebarGroupMode("workspace")}>
-              {t("sidebar.groupByWorkspace")}
-            </button>
-            <button type="button" aria-pressed={projectMode} onClick={() => store.setSidebarGroupMode("project")}>
-              {t("sidebar.groupByProject")}
-            </button>
-          </div>
-          <span className="side-section-actions">
-            <button
-              type="button"
-              className="icon-button ghost"
-              aria-label={projectMode ? t("sidebar.newProject") : t("workspaces.add")}
-              title={projectMode ? t("sidebar.newProject") : t("workspaces.add")}
-              aria-expanded={projectMode ? undefined : addingWorkspace}
-              onClick={() => (projectMode ? setEditingProject("new") : setAddingWorkspace(!addingWorkspace))}
-            >
-              <Icon name={!projectMode && addingWorkspace ? "x" : "plus"} />
-            </button>
-            <button type="button" className="icon-button ghost" aria-label={t("sessionImport.open")} title={t("sessionImport.open")} onClick={onImport}>
-              <Icon name="import" />
-            </button>
-            <button
-              type="button"
-              className="icon-button ghost"
-              aria-label={t("sidebar.newSession")}
-              title={t("sidebar.newSession")}
-              disabled={workspaceOrder.length === 0}
-              onClick={() => setCreating({})}
-            >
-              <Icon name="edit" />
-            </button>
-          </span>
+          <button
+            type="button"
+            className="button nx-sb-new-session"
+            title={t("sidebar.newSession")}
+            disabled={workspaceOrder.length === 0}
+            onClick={() => setCreating({})}
+          >
+            <Icon name="edit" />
+            <span>{t("sidebar.newSession")}</span>
+          </button>
+          <button
+            type="button"
+            className="icon-button ghost"
+            aria-label={projectMode ? t("sidebar.newProject") : t("workspaces.add")}
+            title={projectMode ? t("sidebar.newProject") : t("workspaces.add")}
+            aria-expanded={projectMode ? undefined : addingWorkspace}
+            onClick={() => (projectMode ? setEditingProject("new") : setAddingWorkspace(!addingWorkspace))}
+          >
+            <Icon name={!projectMode && addingWorkspace ? "x" : "plus"} />
+          </button>
+          <button type="button" className="icon-button ghost" aria-label={t("sessionImport.open")} title={t("sessionImport.open")} onClick={onImport}>
+            <Icon name="import" />
+          </button>
         </div>
         <div className="nx-sb-tabs" role="tablist" aria-label={t("sidebar.statusTabs", { defaultValue: "セッションの状態" })}>
           {(["active", "completed"] as const).map((value) => (
@@ -908,7 +970,7 @@ export function Sidebar({ onOpen, onImport, onOpenGlossary }: SidebarProps) {
       ) : (
         <ul className="nx-sb-groups">{shownGroups.map(renderGroup)}</ul>
       )}
-      {activeId && <RemoteSection workspaceId={activeId} onOpen={onOpen} />}
+      {activeId && <RemoteSection workspaceId={activeId} onOpen={onOpen} onOpenTool={onOpenRemoteTool} />}
       <SearchSection onOpen={onOpen} />
       {menu && (
         <Suspense fallback={null}>
@@ -954,6 +1016,7 @@ function SearchSection({ onOpen }: { onOpen: OpenPanel }) {
   const results = useCoreState((s) => s.searchResults);
   const searchedQuery = useCoreState((s) => s.searchQuery);
   const [query, setQuery] = useState("");
+  const input = useRef<HTMLInputElement>(null);
   const action = useAction();
 
   const submit = (event: FormEvent) => {
@@ -961,16 +1024,49 @@ function SearchSection({ onOpen }: { onOpen: OpenPanel }) {
     void action.run(() => store.search(query));
   };
 
+  /** 入力と検索結果をまとめて消す。結果の消去は Enter を待たずに行う。 */
+  const clear = () => {
+    setQuery("");
+    void store.search("");
+  };
+
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229 || !(query || searchedQuery)) return;
+    event.preventDefault();
+    clear();
+  };
+
   return (
     <Section title={t("search.title")}>
       <form className="search-form" role="search" onSubmit={submit}>
-        <input
-          type="search"
-          value={query}
-          aria-label={t("search.placeholder")}
-          placeholder={t("search.placeholder")}
-          onChange={(e) => setQuery(e.target.value)}
-        />
+        <div className="nx-sb-search">
+          <input
+            ref={input}
+            type="search"
+            value={query}
+            aria-label={t("search.placeholder")}
+            placeholder={t("search.placeholder")}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              if (!e.target.value.trim()) void store.search("");
+            }}
+            onKeyDown={onKeyDown}
+          />
+          {(query || searchedQuery) && (
+            <button
+              type="button"
+              className="icon-button ghost"
+              aria-label={t("search.clear")}
+              title={t("search.clear")}
+              onClick={() => {
+                clear();
+                input.current?.focus();
+              }}
+            >
+              <Icon name="x" />
+            </button>
+          )}
+        </div>
         <button
           type="submit"
           className="icon-button"
@@ -1006,23 +1102,35 @@ function SearchSection({ onOpen }: { onOpen: OpenPanel }) {
   );
 }
 
-/** リース監視・SFTP・対象 DB の各パネルを Dock に開く。パネル本体は Dock 側で遅延ロードする。 */
-function RemoteSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: OpenPanel }) {
+/** リース監視・SFTP・対象 DB を開く。`onOpenTool` があればリモートツールモーダル、無ければ Dock のパネルで開く。 */
+function RemoteSection({
+  workspaceId,
+  onOpen,
+  onOpenTool,
+}: {
+  workspaceId: string;
+  onOpen: OpenPanel;
+  onOpenTool?: (tab: RemoteToolTab) => void;
+}) {
   const { t } = useTranslation();
   const entries = [
-    { icon: "server", label: t("leases.title"), ref: { kind: "lease-monitor" } },
-    { icon: "folder", label: t("sftp.title"), ref: { kind: "sftp" } },
-    { icon: "database", label: t("dbInspector.title"), ref: { kind: "db-inspector" } },
+    { tab: "leases", icon: "server", label: t("leases.title"), ref: { kind: "lease-monitor" } },
+    { tab: "sftp", icon: "folder", label: t("sftp.title"), ref: { kind: "sftp" } },
+    { tab: "db", icon: "database", label: t("dbInspector.title"), ref: { kind: "db-inspector" } },
   ] as const;
   return (
     <Section title={t("remotes.title")}>
       <ul className="side-list">
         {entries.map((entry) => (
-          <li key={entry.ref.kind} className="side-item">
+          <li key={entry.tab} className="side-item">
             <span className="side-item-icon">
               <Icon name={entry.icon} />
             </span>
-            <button type="button" className="side-item-main" onClick={() => onOpen(workspaceId, entry.ref)}>
+            <button
+              type="button"
+              className="side-item-main"
+              onClick={() => (onOpenTool ? onOpenTool(entry.tab) : onOpen(workspaceId, entry.ref))}
+            >
               <span className="side-item-title">{entry.label}</span>
             </button>
           </li>
@@ -1031,3 +1139,5 @@ function RemoteSection({ workspaceId, onOpen }: { workspaceId: string; onOpen: O
     </Section>
   );
 }
+
+export default Sidebar;
