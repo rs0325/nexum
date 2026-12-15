@@ -1778,6 +1778,7 @@ pub fn render_typescript_definitions() -> String {
         GithubIssueItem::decl(&config),
         GithubMilestoneItem::decl(&config),
         GithubSummaryResult::decl(&config),
+        UsagePeriod::decl(&config),
         UsageSummaryParams::decl(&config),
         UsageMetricsBucket::decl(&config),
         UsagePeriodSummary::decl(&config),
@@ -1786,6 +1787,13 @@ pub fn render_typescript_definitions() -> String {
         SessionUsageBreakdown::decl(&config),
         QuotaNoteKind::decl(&config),
         ProviderQuotaNote::decl(&config),
+        UsageWindowTotals::decl(&config),
+        UsageProviderBreakdown::decl(&config),
+        UsageModelBreakdown::decl(&config),
+        UsageDailyProviderCell::decl(&config),
+        UsageDailyPoint::decl(&config),
+        QuotaWindowMeasureKind::decl(&config),
+        UsageQuotaWindow::decl(&config),
         UsageSummaryResult::decl(&config),
     ];
 
@@ -3582,6 +3590,13 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
                 pricing_available: true,
                 quota_note_kind: QuotaNoteKind::HarnessBudgeted,
             }],
+            selected_period: UsagePeriod::Last30d,
+            window_totals: UsageWindowTotals::default(),
+            cache_savings_microdollars: 0,
+            by_provider: vec![],
+            by_model: vec![],
+            daily_series: vec![],
+            quota_windows: vec![],
         };
         let decoded_usage: UsageSummaryResult = serde_json::from_str(
             &serde_json::to_string(&usage_result).expect("serialize UsageSummaryResult"),
@@ -3800,6 +3815,195 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             "FsListDirParams",
             "FsListDirEntry",
             "FsListDirResult",
+        ] {
+            assert!(
+                ts.contains(&format!("export type {type_name} =")),
+                "missing TS export for {type_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_5_rc3使用量ダッシュボード拡張共有契約がラウンドトリップし後方互換とts定義を維持する() {
+        for (period, expected) in [
+            (UsagePeriod::Last24h, "\"24h\""),
+            (UsagePeriod::Last7d, "\"7d\""),
+            (UsagePeriod::Last30d, "\"30d\""),
+            (UsagePeriod::Last90d, "\"90d\""),
+            (UsagePeriod::Today, "\"today\""),
+            (UsagePeriod::ThisMonth, "\"this_month\""),
+            (UsagePeriod::AllTime, "\"all_time\""),
+        ] {
+            let json = serde_json::to_string(&period).expect("serialize UsagePeriod");
+            assert_eq!(json, expected);
+            let decoded: UsagePeriod =
+                serde_json::from_str(&json).expect("deserialize UsagePeriod");
+            assert_eq!(decoded, period);
+        }
+        assert_eq!(UsagePeriod::default(), UsagePeriod::Last30d);
+
+        for (kind, expected) in [
+            (QuotaWindowMeasureKind::ExactLimit, "\"exact_limit\""),
+            (
+                QuotaWindowMeasureKind::ObservedWindowOnly,
+                "\"observed_window_only\"",
+            ),
+        ] {
+            let json = serde_json::to_string(&kind).expect("serialize QuotaWindowMeasureKind");
+            assert_eq!(json, expected);
+            let decoded: QuotaWindowMeasureKind =
+                serde_json::from_str(&json).expect("deserialize QuotaWindowMeasureKind");
+            assert_eq!(decoded, kind);
+        }
+
+        // 旧形式 UsageSummaryParams / UsageSummaryResult からの後方互換デシリアライズ
+        let legacy_params: UsageSummaryParams = serde_json::from_str(r#"{"workspace_id":"ws_1"}"#)
+            .expect("deserialize legacy UsageSummaryParams");
+        assert_eq!(legacy_params.period, None);
+        assert_eq!(legacy_params.tz_offset_minutes, None);
+
+        let legacy_result: UsageSummaryResult = serde_json::from_str(
+            r#"{
+                "captured_at_ms": 1765700000500,
+                "global": {
+                    "today": {"turn_count":0,"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"cache_creation_input_tokens":0,"estimated_cost_usd":0.0,"unpriced_tokens":0},
+                    "this_month": {"turn_count":0,"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"cache_creation_input_tokens":0,"estimated_cost_usd":0.0,"unpriced_tokens":0},
+                    "all_time": {"turn_count":0,"input_tokens":0,"output_tokens":0,"cached_input_tokens":0,"cache_creation_input_tokens":0,"estimated_cost_usd":0.0,"unpriced_tokens":0}
+                }
+            }"#,
+        )
+        .expect("deserialize legacy UsageSummaryResult");
+        assert_eq!(legacy_result.selected_period, UsagePeriod::Last30d);
+        assert_eq!(legacy_result.window_totals, UsageWindowTotals::default());
+        assert_eq!(legacy_result.cache_savings_microdollars, 0);
+        assert!(legacy_result.by_provider.is_empty());
+        assert!(legacy_result.by_model.is_empty());
+        assert!(legacy_result.daily_series.is_empty());
+        assert!(legacy_result.quota_windows.is_empty());
+
+        let params = UsageSummaryParams {
+            workspace_id: Some("ws_1".to_owned()),
+            session_id: Some("ses_1".to_owned()),
+            today_start_ms: None,
+            month_start_ms: None,
+            period: Some(UsagePeriod::Last7d),
+            tz_offset_minutes: Some(-540),
+        };
+        let decoded_params: UsageSummaryParams = serde_json::from_str(
+            &serde_json::to_string(&params).expect("serialize UsageSummaryParams"),
+        )
+        .expect("deserialize UsageSummaryParams");
+        assert_eq!(decoded_params, params);
+
+        let result = UsageSummaryResult {
+            captured_at_ms: 1_765_700_000_900,
+            global: UsagePeriodSummary::default(),
+            workspace: None,
+            active_session: None,
+            top_sessions: vec![],
+            quota_notes: vec![],
+            selected_period: UsagePeriod::Last7d,
+            window_totals: UsageWindowTotals {
+                session_count: 4,
+                turn_count: 18,
+                processed_tokens: 150_000,
+                cached_input_tokens: 50_000,
+                uncached_input_tokens: 40_000,
+                cache_creation_input_tokens: 10_000,
+                output_tokens: 50_000,
+                unpriced_tokens: 0,
+                total_cost_microdollars: 1_250_000,
+                input_cost_microdollars: 300_000,
+                cache_read_cost_microdollars: 50_000,
+                cache_write_cost_microdollars: 100_000,
+                output_cost_microdollars: 800_000,
+                cache_savings_microdollars: 250_000,
+            },
+            cache_savings_microdollars: 250_000,
+            by_provider: vec![UsageProviderBreakdown {
+                provider_id: "claude".to_owned(),
+                display_name: "Claude".to_owned(),
+                session_count: 4,
+                processed_tokens: 150_000,
+                cost_microdollars: 1_250_000,
+                pricing_known: true,
+                cost_share_ratio: 1.0,
+                token_share_ratio: 1.0,
+            }],
+            by_model: vec![UsageModelBreakdown {
+                provider_id: "claude".to_owned(),
+                provider_display_name: "Claude".to_owned(),
+                model_id: "claude-sonnet-4-6".to_owned(),
+                model_display_name: "Claude Sonnet 4.6".to_owned(),
+                session_count: 4,
+                processed_tokens: 150_000,
+                cost_microdollars: 1_250_000,
+                pricing_known: true,
+                cost_share_ratio: 1.0,
+                token_share_ratio: 1.0,
+            }],
+            daily_series: vec![UsageDailyPoint {
+                date_key: "2026-12-15".to_owned(),
+                bucket_start_ms: 1_797_292_800_000,
+                total_cost_microdollars: 1_250_000,
+                total_processed_tokens: 150_000,
+                providers: vec![UsageDailyProviderCell {
+                    provider_id: "claude".to_owned(),
+                    cost_microdollars: 1_250_000,
+                    processed_tokens: 150_000,
+                }],
+            }],
+            quota_windows: vec![
+                UsageQuotaWindow {
+                    provider_id: "nexum-harness".to_owned(),
+                    provider_display_name: "Nexum Harness".to_owned(),
+                    window_id: "harness_cost".to_owned(),
+                    window_label: "Harness Budget".to_owned(),
+                    measure_kind: QuotaWindowMeasureKind::ExactLimit,
+                    remaining_percent: Some(75.0),
+                    used_value: 250_000,
+                    limit_value: Some(1_000_000),
+                    value_unit: "microdollars".to_owned(),
+                    resets_at_ms: None,
+                },
+                UsageQuotaWindow {
+                    provider_id: "claude".to_owned(),
+                    provider_display_name: "Claude".to_owned(),
+                    window_id: "5h".to_owned(),
+                    window_label: "Session (5h)".to_owned(),
+                    measure_kind: QuotaWindowMeasureKind::ObservedWindowOnly,
+                    remaining_percent: None,
+                    used_value: 150_000,
+                    limit_value: None,
+                    value_unit: "tokens".to_owned(),
+                    resets_at_ms: Some(1_797_310_800_000),
+                },
+            ],
+        };
+        let decoded_result: UsageSummaryResult = serde_json::from_str(
+            &serde_json::to_string(&result).expect("serialize UsageSummaryResult"),
+        )
+        .expect("deserialize UsageSummaryResult");
+        assert_eq!(decoded_result, result);
+
+        let ts = render_typescript_definitions();
+        assert!(
+            !ts.contains("bigint"),
+            "TS definitions must not contain bigint"
+        );
+        assert!(
+            !ts.contains("Record<symbol, never>"),
+            "TS definitions must not contain Record<symbol, never>"
+        );
+        for type_name in [
+            "UsagePeriod",
+            "UsageWindowTotals",
+            "UsageProviderBreakdown",
+            "UsageModelBreakdown",
+            "UsageDailyProviderCell",
+            "UsageDailyPoint",
+            "QuotaWindowMeasureKind",
+            "UsageQuotaWindow",
         ] {
             assert!(
                 ts.contains(&format!("export type {type_name} =")),

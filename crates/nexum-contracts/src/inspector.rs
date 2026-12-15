@@ -122,6 +122,24 @@ pub struct GithubSummaryResult {
     pub fetched_at_ms: u64,
 }
 
+/// 使用量集計期間（新規 4 期間 + 既存互換 3 期間）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum UsagePeriod {
+    #[serde(rename = "24h")]
+    Last24h,
+    #[serde(rename = "7d")]
+    Last7d,
+    #[default]
+    #[serde(rename = "30d")]
+    Last30d,
+    #[serde(rename = "90d")]
+    Last90d,
+    Today,
+    ThisMonth,
+    AllTime,
+}
+
 /// `usage.summary` RPC パラメータ型。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct UsageSummaryParams {
@@ -137,6 +155,12 @@ pub struct UsageSummaryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub month_start_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub period: Option<UsagePeriod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tz_offset_minutes: Option<i32>,
 }
 
 /// 単一期間の使用量・コスト集計バケット。
@@ -229,6 +253,132 @@ pub struct ProviderQuotaNote {
     pub quota_note_kind: QuotaNoteKind,
 }
 
+/// 選択期間内の合計 KPI & 種類別コスト/トークン内訳。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct UsageWindowTotals {
+    #[ts(type = "number")]
+    pub session_count: u64,
+    #[ts(type = "number")]
+    pub turn_count: u64,
+    #[ts(type = "number")]
+    pub processed_tokens: u64,
+    #[ts(type = "number")]
+    pub cached_input_tokens: u64,
+    #[ts(type = "number")]
+    pub uncached_input_tokens: u64,
+    #[ts(type = "number")]
+    pub cache_creation_input_tokens: u64,
+    #[ts(type = "number")]
+    pub output_tokens: u64,
+    #[ts(type = "number")]
+    pub unpriced_tokens: u64,
+    #[ts(type = "number")]
+    pub total_cost_microdollars: u64,
+    #[ts(type = "number")]
+    pub input_cost_microdollars: u64,
+    #[ts(type = "number")]
+    pub cache_read_cost_microdollars: u64,
+    #[ts(type = "number")]
+    pub cache_write_cost_microdollars: u64,
+    #[ts(type = "number")]
+    pub output_cost_microdollars: u64,
+    #[ts(type = "number")]
+    pub cache_savings_microdollars: u64,
+}
+
+/// プロバイダー別集計行（左ペインプロバイダー一覧 & 折れ線グラフ系列メタ）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct UsageProviderBreakdown {
+    pub provider_id: String,
+    pub display_name: String,
+    #[ts(type = "number")]
+    pub session_count: u64,
+    #[ts(type = "number")]
+    pub processed_tokens: u64,
+    #[ts(type = "number")]
+    pub cost_microdollars: u64,
+    pub pricing_known: bool,
+    pub cost_share_ratio: f64,
+    pub token_share_ratio: f64,
+}
+
+/// モデル別ランキング行（内訳「モデル」タブ）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct UsageModelBreakdown {
+    pub provider_id: String,
+    pub provider_display_name: String,
+    pub model_id: String,
+    pub model_display_name: String,
+    #[ts(type = "number")]
+    pub session_count: u64,
+    #[ts(type = "number")]
+    pub processed_tokens: u64,
+    #[ts(type = "number")]
+    pub cost_microdollars: u64,
+    pub pricing_known: bool,
+    pub cost_share_ratio: f64,
+    pub token_share_ratio: f64,
+}
+
+/// 日別 × プロバイダー別の値セル。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UsageDailyProviderCell {
+    pub provider_id: String,
+    #[ts(type = "number")]
+    pub cost_microdollars: u64,
+    #[ts(type = "number")]
+    pub processed_tokens: u64,
+}
+
+/// 1 日単位の連続時系列バケット（折れ線グラフ & 内訳「日」テーブル共用、データ 0 の日も 0 埋め生成）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UsageDailyPoint {
+    pub date_key: String,
+    #[ts(type = "number")]
+    pub bucket_start_ms: u64,
+    #[ts(type = "number")]
+    pub total_cost_microdollars: u64,
+    #[ts(type = "number")]
+    pub total_processed_tokens: u64,
+    #[serde(default)]
+    pub providers: Vec<UsageDailyProviderCell>,
+}
+
+/// 上限（クォータ）ウィンドウ計測状態。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindowMeasureKind {
+    /// ハーネス予算・コンテキスト枠など確定上限値から残り%を厳密算出可能。
+    #[default]
+    ExactLimit,
+    /// 公式 CLI 定額プランで外部 API が残枠%を公開していないため、ウィンドウ内実測消費量を表示。
+    ObservedWindowOnly,
+}
+
+/// 「上限」タブの円グラフ 1 枠分データ。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct UsageQuotaWindow {
+    pub provider_id: String,
+    pub provider_display_name: String,
+    pub window_id: String,
+    pub window_label: String,
+    pub measure_kind: QuotaWindowMeasureKind,
+    // `ExactLimit` 時は `0.0..=100.0` の残り割合（%）。`ObservedWindowOnly` 時は `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remaining_percent: Option<f64>,
+    #[ts(type = "number")]
+    pub used_value: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub limit_value: Option<u64>,
+    pub value_unit: String,
+    // リセット時刻が判明する場合のエポックミリ秒（例: ローリング 5 時間枠・週間枠）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub resets_at_ms: Option<u64>,
+}
+
 /// `usage.summary` RPC 結果型。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct UsageSummaryResult {
@@ -245,4 +395,19 @@ pub struct UsageSummaryResult {
     pub top_sessions: Vec<SessionUsageBreakdown>,
     #[serde(default)]
     pub quota_notes: Vec<ProviderQuotaNote>,
+    #[serde(default)]
+    pub selected_period: UsagePeriod,
+    #[serde(default)]
+    pub window_totals: UsageWindowTotals,
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub cache_savings_microdollars: u64,
+    #[serde(default)]
+    pub by_provider: Vec<UsageProviderBreakdown>,
+    #[serde(default)]
+    pub by_model: Vec<UsageModelBreakdown>,
+    #[serde(default)]
+    pub daily_series: Vec<UsageDailyPoint>,
+    #[serde(default)]
+    pub quota_windows: Vec<UsageQuotaWindow>,
 }

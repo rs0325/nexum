@@ -531,7 +531,10 @@
     "forbidden_origin": "Not allowed from this origin",
     "ssrf_blocked": "Destination URL is not allowed",
     "import_parse_failed": "Could not parse the import file",
-    "permission_denied": "Permission denied"
+    "permission_denied": "Permission denied",
+    "generic": "Something went wrong. Please try again later.",
+    "networkDisconnected": "Could not connect to the service. Please check your connection.",
+    "operationCancelled": "The operation was cancelled."
   },
   "remotes": {
     "title": "Remote",
@@ -1109,7 +1112,9 @@
     "groupByProjectShort": "Projects",
     "openSplitRight": "Open in right split",
     "openSplitDown": "Open in bottom split",
-    "dragHandle": "Drag to reorder"
+    "dragHandle": "Drag to reorder",
+    "remoteTools": "Remote Tools",
+    "splitBadge": "Open in split pane"
   },
   "projects": {
     "title": "Projects",
@@ -1213,7 +1218,17 @@
     "modeToggleLabel": "Input mode",
     "dropOverlay": "Drop files to attach",
     "dropFolderOutsideRoot": "Folders outside the workspace cannot be attached directly.",
-    "dropFolderBrowserUnsupported": "Browser drag-and-drop does not support folders. Use the \"Attach folder\" button instead."
+    "dropFolderBrowserUnsupported": "Browser drag-and-drop does not support folders. Use the \"Attach folder\" button instead.",
+    "voiceListening": "Listening…",
+    "voiceErrorPrivacyDisabled": "Enable Speech Recognition in Windows Settings, or use Win + H voice typing.",
+    "voiceErrorNoMicrophone": "No microphone was detected or microphone access was denied.",
+    "voiceErrorNoLanguagePack": "The speech recognition language pack is not installed.",
+    "voiceErrorRecognizerUnavailable": "Could not start speech recognition. Please try your OS voice input.",
+    "voiceErrorCancelled": "Voice input was cancelled.",
+    "voiceErrorNetwork": "Could not connect to the speech recognition service.",
+    "voiceUnsupportedDesktop": "Built-in voice input is not supported on this OS desktop app. Please use your OS dictation shortcut (e.g., press Fn twice on macOS).",
+    "voiceUnsupportedMacos": "On macOS desktop, please use system Dictation (press Fn twice).",
+    "voiceUnsupportedLinux": "Voice input is not supported on Linux desktop. Please use your system voice input tool."
   },
   "richMessage": {
     "previewMode": "Preview",
@@ -1279,7 +1294,9 @@
     "bgError": {
       "too_large": "Image is too large (max 15 MiB)",
       "unsupported_type": "Choose a PNG / JPEG / WebP / GIF / AVIF image"
-    }
+    },
+    "promptSubmitHint": "Customize the prompt submit shortcut in Keybindings settings (current: {{combo}}).",
+    "openKeybindingsButton": "Change in Keybindings…"
   },
   "closeConfirm": {
     "title": "Close window?",
@@ -1401,13 +1418,15 @@
         "openExternal": "Open in external editor (VS Code, etc.)"
       },
       "composer": {
-        "toggleMarkdown": "Toggle prompt Markdown / Raw"
+        "toggleMarkdown": "Toggle prompt Markdown / Raw",
+        "submit": "Send prompt"
       },
       "attention": {
         "approve": "Approve selected attention item",
         "deny": "Deny selected attention item"
       }
-    }
+    },
+    "enterAllowedHint": "You can bind Enter alone or any modifier + Enter."
   },
   "glossarySelection": {
     "registerPill": "Add \"{{term}}\" to dictionary",
@@ -1428,7 +1447,53 @@
     "cachedRead": "Cached read",
     "cacheWrite": "Cache write",
     "output": "Output",
-    "contextUnavailable": "Context usage is not available yet."
+    "contextUnavailable": "Context usage is not available yet.",
+    "heading": "Usage",
+    "period24h": "Last 24h",
+    "period7d": "7 days",
+    "period30d": "30 days",
+    "period90d": "90 days",
+    "tabCost": "Cost",
+    "tabTokens": "Tokens",
+    "tabLimits": "Limits",
+    "sessionsCount": "{{count}} sessions",
+    "estimatedApiCost": "Estimated API cost",
+    "estimatedApiCostTooltip": "Estimated from reference API token rates (differs from flat-rate CLI plan billing).",
+    "providerCostShare": "{{percent}}% of cost",
+    "providerTokenShare": "{{percent}}% of tokens",
+    "tokensUnit": "tokens",
+    "dailyCostTitle": "Daily cost",
+    "dailyTokensTitle": "Daily processed tokens",
+    "totalsHeading": "Totals",
+    "kpiProcessedTokens": "Processed tokens",
+    "kpiCachedInput": "Cached input",
+    "kpiUncachedInput": "Uncached input",
+    "kpiOutput": "Output",
+    "kpiCacheSavings": "Cache savings",
+    "costByTypeTitle": "Cost by type",
+    "tokensByTypeTitle": "Tokens by type",
+    "typeInput": "Input",
+    "typeCacheRead": "Cache read",
+    "typeCacheWrite": "Cache write",
+    "typeOutput": "Output",
+    "breakdownHeading": "Breakdown",
+    "breakdownByModel": "Models",
+    "breakdownByDay": "Days",
+    "colRank": "#",
+    "colModel": "Model",
+    "colCost": "Cost",
+    "colShare": "Share",
+    "colTokens": "Tokens",
+    "colDay": "Day",
+    "colTotal": "Total",
+    "pricingUnknown": "Price unknown",
+    "remainingLabel": "remaining",
+    "remainingPercent": "{{percent}}% remaining",
+    "resetsIn": "Resets in {{time}}",
+    "resetsAt": "Resets: {{time}}",
+    "observedWindowNote": "CLI plan window (limit not exposed) · observed usage",
+    "noQuotaWindows": "No limit window data available yet.",
+    "noBreakdownData": "No usage data for this period."
   },
   "githubModal": {
     "title": "GitHub",
@@ -1509,5 +1574,32 @@
     "emptyBody": "Choose a session below or create a new one.",
     "newSession": "New session",
     "resizeHandle": "Resize split pane"
+  },
+  "openViews": {
+    "title": "Open Views",
+    "minimize": "Minimize",
+    "restore": "Restore",
+    "newBrowser": "New Browser",
+    "closeView": "Close view",
+    "closeAll": "Close all",
+    "statusMinimized": "Minimized",
+    "statusVisible": "Visible",
+    "empty": "No open views.",
+    "toggleSidebar": "Toggle open views sidebar",
+    "minimizedCountBadge": "Minimized views ({{count}})"
+  },
+  "browser": {
+    "title": "Integrated Browser",
+    "addressPlaceholder": "Enter URL (https://...)",
+    "back": "Back",
+    "forward": "Forward",
+    "reload": "Reload",
+    "openExternal": "Open in external browser",
+    "nativeBadge": "Native WebView",
+    "fallbackBadge": "Embedded Preview",
+    "blockedInvalidScheme": "Only http:// and https:// URLs are allowed.",
+    "blockedDaemonPort": "Access to the Nexum daemon management port is blocked for security.",
+    "blockedCredentials": "URLs containing embedded credentials are not allowed.",
+    "loadFailed": "Failed to load the page."
   }
 }

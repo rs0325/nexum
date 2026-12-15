@@ -151,6 +151,81 @@ declare global {
     onDropEvent(cb: (payload: DesktopFileDropPayload) => void): () => void;
   }
 
+  /** デスクトップ音声認識が利用不可な場合の理由識別子。 */
+  type NexumSpeechUnavailableReason =
+    | "unsupported_os"
+    | "privacy_disabled"
+    | "no_language_pack"
+    | "no_microphone";
+
+  /** デスクトップ音声認識の利用可否スナップショット。 */
+  interface NexumSpeechStatus {
+    available: boolean;
+    backend: "windows_winrt" | "unavailable";
+    reason?: NexumSpeechUnavailableReason;
+  }
+
+  /** デスクトップ音声認識の構造化エラーコード（生 HRESULT 等は露出しない）。 */
+  type NexumSpeechErrorCode =
+    | "privacy_disabled"
+    | "no_microphone"
+    | "recognizer_unavailable"
+    | "cancelled";
+
+  /** デスクトップ音声認識から WebView へ配信されるイベント。 */
+  type NexumSpeechEvent =
+    | { kind: "state"; listening: boolean }
+    | { kind: "interim"; text: string }
+    | { kind: "final"; text: string }
+    | { kind: "error"; code: NexumSpeechErrorCode };
+
+  /** デスクトップシェルが注入するネイティブ連続音声認識ブリッジ。 */
+  interface NexumSpeechBridge {
+    status(): Promise<NexumSpeechStatus>;
+    start(lang?: string): Promise<void>;
+    stop(): Promise<void>;
+    onEvent(cb: (event: NexumSpeechEvent) => void): () => void;
+  }
+
+  /** ネイティブ統合ブラウザー子 WebView の論理ピクセル矩形。 */
+  interface NexumBrowserBounds {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }
+
+  /** ネイティブ統合ブラウザー子 WebView から WebView へ配信されるイベント。 */
+  type NexumBrowserEvent =
+    | {
+        kind: "navigated";
+        url: string;
+        canGoBack: boolean;
+        canGoForward: boolean;
+      }
+    | {
+        kind: "loading";
+        loading: boolean;
+        url?: string;
+      }
+    | {
+        kind: "blocked";
+        reason: "invalid_scheme" | "daemon_port_blocked" | "credentials_not_allowed";
+      };
+
+  /** デスクトップシェルが注入するネイティブ埋め込み統合ブラウザーブリッジ。 */
+  interface NexumBrowserBridge {
+    open(url: string, bounds: NexumBrowserBounds): Promise<void>;
+    navigate(url: string): Promise<void>;
+    setBounds(bounds: NexumBrowserBounds): Promise<void>;
+    setVisible(visible: boolean): Promise<void>;
+    goBack(): Promise<void>;
+    goForward(): Promise<void>;
+    reload(): Promise<void>;
+    close(): Promise<void>;
+    onEvent(cb: (event: NexumBrowserEvent) => void): () => void;
+  }
+
   /** Tauri v2 WebView ランタイムが注入する IPC ブリッジ。`this` を参照し得るためメソッドとして呼ぶ。 */
   interface TauriInternals {
     invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
@@ -181,5 +256,13 @@ declare global {
     __NEXUM_FILE_DROP__?: NexumFileDropBridge;
     /** デスクトップシェル内部から WebView へファイル D&D イベントをプッシュするディスパッチャ。 */
     __NEXUM_TRIGGER_FILE_DROP__?: (payload: DesktopFileDropPayload) => void;
+    /** デスクトップシェルだけが注入するネイティブ音声認識ブリッジ（ブラウザ・PWA では未定義）。 */
+    __NEXUM_SPEECH__?: NexumSpeechBridge;
+    /** デスクトップシェル内部から WebView へ音声認識イベントをプッシュするディスパッチャ。 */
+    __NEXUM_TRIGGER_SPEECH_EVENT__?: (event: NexumSpeechEvent) => void;
+    /** デスクトップシェルだけが注入するネイティブ統合ブラウザーブリッジ（ブラウザ・PWA では未定義）。 */
+    __NEXUM_BROWSER__?: NexumBrowserBridge;
+    /** デスクトップシェル内部から WebView へ統合ブラウザーイベントをプッシュするディスパッチャ。 */
+    __NEXUM_TRIGGER_BROWSER_EVENT__?: (event: NexumBrowserEvent) => void;
   }
 }
