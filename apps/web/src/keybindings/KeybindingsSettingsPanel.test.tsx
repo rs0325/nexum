@@ -23,6 +23,12 @@ function press(code: string, init: KeyboardEventInit = {}) {
   });
 }
 
+function release(code: string, init: KeyboardEventInit = {}) {
+  act(() => {
+    fireEvent.keyUp(window, { code, key: init.key ?? code, ...init });
+  });
+}
+
 beforeEach(async () => {
   await i18n.changeLanguage("ja");
 });
@@ -41,7 +47,7 @@ describe("KeybindingsSettingsPanel", () => {
     const { container } = render(<KeybindingsSettingsPanel platform="other" />);
     expect(container.querySelector('[data-keybindings-panel-root="true"]')).not.toBeNull();
     expect(container.querySelectorAll(".kb-category")).toHaveLength(6);
-    expect(container.querySelectorAll(".kb-row")).toHaveLength(23);
+    expect(container.querySelectorAll(".kb-row")).toHaveLength(24);
     expect(screen.getByRole("heading", { name: "モーダル" })).toBeTruthy();
     expect(within(row("pane.splitDown")).getByText("Ctrl+Shift+\\")).toBeTruthy();
   });
@@ -188,5 +194,45 @@ describe("KeybindingsSettingsPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "すべて既定に戻す" }));
     expect(confirm).toHaveBeenCalledWith("すべてのキーバインドを既定値に戻しますか？");
     expect(getKeybinds()["view.inbox"]).toBe("Alt+Digit3");
+  });
+
+  it("canvas.dragConnected は修飾キー単体・組み合わせを離した時点で録音し、修飾キー＋通常キーも録音できる", () => {
+    render(<KeybindingsSettingsPanel platform="other" />);
+    expect(within(row("canvas.dragConnected")).getByText("Ctrl")).toBeTruthy();
+    expect(within(row("canvas.dragConnected")).getByText("Canvas")).toBeTruthy();
+
+    fireEvent.click(recordButton("canvas.dragConnected"));
+    press("AltLeft", { key: "Alt", altKey: true });
+    expect(recordButton("canvas.dragConnected").getAttribute("aria-pressed")).toBe("true");
+    release("AltLeft", { key: "Alt" });
+    expect(getKeybinds()["canvas.dragConnected"]).toBe("Alt");
+    expect(within(row("canvas.dragConnected")).getByText("Alt")).toBeTruthy();
+
+    fireEvent.click(recordButton("canvas.dragConnected"));
+    press("ControlLeft", { key: "Control", ctrlKey: true });
+    press("ShiftLeft", { key: "Shift", ctrlKey: true, shiftKey: true });
+    release("ShiftLeft", { key: "Shift", ctrlKey: true });
+    expect(getKeybinds()["canvas.dragConnected"]).toBe("Ctrl+Shift");
+
+    fireEvent.click(recordButton("canvas.dragConnected"));
+    press("ControlLeft", { key: "Control", ctrlKey: true });
+    press("KeyG", { ctrlKey: true });
+    release("ControlLeft", { key: "Control" });
+    expect(getKeybinds()["canvas.dragConnected"]).toBe("Mod+KeyG");
+    expect(document.querySelector(".kb-conflict")).toBeNull();
+
+    fireEvent.click(recordButton("canvas.dragConnected"));
+    press("Escape");
+    release("Escape");
+    expect(getKeybinds()["canvas.dragConnected"]).toBe("Mod+KeyG");
+  });
+
+  it("canvas.dragConnected 以外は修飾キーを離しても録音を確定しない", () => {
+    render(<KeybindingsSettingsPanel platform="other" />);
+    fireEvent.click(recordButton("modal.github"));
+    press("ControlLeft", { key: "Control", ctrlKey: true });
+    release("ControlLeft", { key: "Control" });
+    expect(recordButton("modal.github").getAttribute("aria-pressed")).toBe("true");
+    expect(getKeybinds()["modal.github"]).toBe("Mod+Shift+KeyG");
   });
 });

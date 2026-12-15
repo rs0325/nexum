@@ -44,6 +44,7 @@ import { useAction } from "../components/useAction";
 import { compareAttention, useCore, useCoreState } from "../core-store";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import { listCanvasNodeExtensions, type CanvasNodeExtensionProps } from "../extensions";
+import { formatCombo, matchesDragModifier, useKeybindStore } from "../keybindings/keybindStore";
 import { formatSessionModelEffort } from "../model-meta/modelMeta";
 import { RevokeLeaseButton } from "../panels/remoteShared";
 import { autoLayout } from "./canvasLayout";
@@ -91,6 +92,15 @@ interface CanvasActions {
 }
 
 const CanvasActionsContext = createContext<CanvasActions | null>(null);
+/** 連結カードの一括移動で追従させているノード ID。 */
+const GroupDragContext = createContext<ReadonlySet<string>>(new Set());
+
+/** ドラッグ開始時点の連結成分と、追従を始めた時点の各ノード位置。 */
+interface GroupDrag {
+  ids: Set<string>;
+  /** 修飾キーを押している間だけ設定する。`dragged` は追従開始時点のドラッグ中ノードの位置。 */
+  anchor: { dragged: CanvasPosition; positions: Map<string, CanvasPosition> } | null;
+}
 /** 全ノードの時間表示が共有する現在時刻。タイマーはビュー全体で 1 本にする。 */
 const NowContext = createContext(0);
 
@@ -167,6 +177,33 @@ function projectNodes(graph: CanvasGetGraphResult, sessions: Record<string, Sess
   for (const edge of graph.edges) {
     if (result.has(edge.source_node_id) && stages.has(edge.target_node_id)) result.add(edge.target_node_id);
     if (result.has(edge.target_node_id) && stages.has(edge.source_node_id)) result.add(edge.source_node_id);
+  }
+  return result;
+}
+
+/** エッジを無向グラフとして辿り、`startNodeId` と直接・間接につながるノード ID を自身を含めて集める。 */
+export function collectConnectedNodeIds(startNodeId: string, edges: readonly Pick<Edge, "source" | "target">[]): Set<string> {
+  const neighbors = new Map<string, string[]>();
+  const link = (from: string, to: string) => {
+    let list = neighbors.get(from);
+    if (!list) {
+      list = [];
+      neighbors.set(from, list);
+    }
+    list.push(to);
+  };
+  for (const { source, target } of edges) {
+    link(source, target);
+    link(target, source);
+  }
+  const result = new Set([startNodeId]);
+  const queue = [startNodeId];
+  for (let i = 0; i < queue.length; i++) {
+    for (const next of neighbors.get(queue[i]) ?? []) {
+      if (result.has(next)) continue;
+      result.add(next);
+      queue.push(next);
+    }
   }
   return result;
 }
@@ -283,9 +320,14 @@ function NodeTiming({ session }: { session: SessionSummary }) {
   );
 }
 
-function NodeFrame({ data, children }: { data: FlowNodeData; children: ReactNode }) {
+function NodeFrame({ id, data, children }: { id: string; data: FlowNodeData; children: ReactNode }) {
+  const grouped = useContext(GroupDragContext).has(id);
   return (
-    <div className="wf-node" data-tone={toneAttr(data.tone)} data-node-id={data.node.node_id}>
+    <div
+      className={grouped ? "wf-node is-group-dragging" : "wf-node"}
+      data-tone={toneAttr(data.tone)}
+      data-node-id={data.node.node_id}
+    >
       <Handle type="target" position={Position.Top} isConnectable={false} />
       {children}
       {data.node.lease_badge && <NodeLease badge={data.node.lease_badge} tone={data.tone} />}
@@ -295,14 +337,14 @@ function NodeFrame({ data, children }: { data: FlowNodeData; children: ReactNode
   );
 }
 
-function WorkflowNodeCard({ data }: NodeProps<FlowNode>) {
+function WorkflowNodeCard({ id, data }: NodeProps<FlowNode>) {
   const { t } = useTranslation();
   const actions = useContext(CanvasActionsContext)!;
   const { node, tone, pendingCount, session, workspaceId, workspaceName } = data;
   const sessionId = node.session_id;
   const openSession = actions.openSession;
   return (
-    <NodeFrame data={data}>
+    <NodeFrame id={id} data={data}>
       <div className="wf-node-header">
         <span className="tone-dot" data-tone={toneAttr(tone)} />
         <span className="wf-node-title">{node.title}</span>
@@ -348,8 +390,8 @@ const extensionNodes = new WeakMap<ComponentType<CanvasNodeExtensionProps>, Comp
 function extensionNode(Component: ComponentType<CanvasNodeExtensionProps>): ComponentType<NodeProps<FlowNode>> {
   let wrapped = extensionNodes.get(Component);
   if (!wrapped) {
-    wrapped = ({ data, selected }: NodeProps<FlowNode>) => (
-      <NodeFrame data={data}>
+    wrapped = ({ id, data, selected }: NodeProps<FlowNode>) => (
+      <NodeFrame id={id} data={data}>
         <Component node={data.node} tone={data.tone} selected={selected} />
       </NodeFrame>
     );
@@ -399,6 +441,8 @@ export default function WorkflowCanvasView({
   const appearance = useAppearanceSettings();
   const hasCustomBackground = activeBackgroundSlot(appearance, "canvas") !== null;
   const action = useAction();
+  const dragCombo = useKeybindStore()["canvas.dragConnected"];
+  const [groupDragIds, setGroupDragIds] = useState<ReadonlySet<string>>(() => new Set());
 
   const activeSession = activeSessionId ? sessions[activeSessionId] : undefined;
   const projectId = selectedProjectId ?? activeSession?.project_id ?? "";
@@ -461,6 +505,33 @@ export default function WorkflowCanvasView({
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const appliedLayout = useRef<CanvasLayout | undefined>(undefined);
   const draggingIds = useRef(new Set<string>());
+  const groupDrag = useRef<GroupDrag | null>(null);
+  const pressedCodes = useRef(new Set<string>());
+
+  useEffect(() => {
+    const pressed = pressedCodes.current;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code) pressed.add(event.code);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "Meta") pressed.clear();
+      else if (event.code) pressed.delete(event.code);
+    };
+    const onBlur = () => {
+      pressed.clear();
+      groupDrag.current = null;
+      draggingIds.current.clear();
+      setGroupDragIds((prev) => (prev.size > 0 ? new Set() : prev));
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, []);
   const viewKey =
     scope === "session" ? `session|${activeSessionId ?? ""}` : scope === "project" ? `project|${projectId}` : scope;
   const appliedViewKey = useRef(viewKey);
@@ -481,9 +552,14 @@ export default function WorkflowCanvasView({
     // レイアウトが更新されたら（イベント・再読込）、ドラッグ中でも保存待ちでもないノードへ保存済み位置を反映する。
     const adoptLayout = layoutGraph?.layout !== appliedLayout.current && saveTimer.current === null;
     appliedLayout.current = layoutGraph?.layout;
-    // 表示範囲が変わったら前の範囲の表示位置を引き継がない。
+    // 表示範囲が変わったら前の範囲の表示位置と進行中ドラッグ状態を引き継がない。
     const reset = appliedViewKey.current !== viewKey;
     appliedViewKey.current = viewKey;
+    if (reset) {
+      groupDrag.current = null;
+      draggingIds.current.clear();
+      setGroupDragIds((prev) => (prev.size > 0 ? new Set() : prev));
+    }
     setNodes((previous) => {
       const byId = new Map(reset ? [] : previous.map((node) => [node.id, node]));
       return view.entries.map(({ id, workspaceId: ws, node, position, saved }): FlowNode => {
@@ -568,6 +644,70 @@ export default function WorkflowCanvasView({
 
   const savedViewport = scope === "workspace" ? graphs[workspaceId]?.layout?.viewport : undefined;
 
+  /** 連結成分の追従を始める。`moving` は React Flow が自身で動かしているノード。 */
+  const startFollowing = (group: GroupDrag, dragged: CanvasPosition, moving: ReadonlySet<string>) => {
+    const positions = new Map(
+      nodesRef.current.filter((n) => group.ids.has(n.id) && !moving.has(n.id)).map((n) => [n.id, n.position]),
+    );
+    group.anchor = { dragged, positions };
+    for (const id of positions.keys()) draggingIds.current.add(id);
+    setGroupDragIds(new Set(group.ids));
+  };
+
+  const onNodeDragStart = (event: MouseEvent | TouchEvent, node: FlowNode, dragged: FlowNode[] = []) => {
+    draggingIds.current.add(node.id);
+    const ids = collectConnectedNodeIds(node.id, view?.edges ?? []);
+    if (ids.size < 2) {
+      groupDrag.current = null;
+      return;
+    }
+    const group: GroupDrag = { ids, anchor: null };
+    groupDrag.current = group;
+    const start = nodesRef.current.find((n) => n.id === node.id)?.position;
+    if (start && matchesDragModifier(dragCombo, event, pressedCodes.current)) {
+      startFollowing(group, start, new Set([node.id, ...dragged.map((n) => n.id)]));
+    }
+  };
+
+  /**
+   * 修飾キーを押している間、連結成分の他ノードを追従開始時点の位置 + ドラッグ中ノードの移動量へ置く。
+   * 離すと追従を止めてその位置に残し、再び押すとその時点の位置から追従し直す。
+   * React Flow が同時にドラッグしている選択ノードは二重に動かさない。
+   */
+  const onNodeDrag = (event: MouseEvent | TouchEvent, node: FlowNode, dragged: FlowNode[] = []) => {
+    const group = groupDrag.current;
+    if (!group) return;
+    if (!matchesDragModifier(dragCombo, event, pressedCodes.current)) {
+      if (group.anchor) {
+        for (const id of group.anchor.positions.keys()) draggingIds.current.delete(id);
+        group.anchor = null;
+        setGroupDragIds(new Set());
+      }
+      return;
+    }
+    const moving = new Set([node.id, ...dragged.map((n) => n.id)]);
+    if (!group.anchor) startFollowing(group, node.position, moving);
+    const { dragged: origin, positions } = group.anchor!;
+    const dx = node.position.x - origin.x;
+    const dy = node.position.y - origin.y;
+    setNodes((current) =>
+      current.map((n) => {
+        const start = positions.get(n.id);
+        return start && !moving.has(n.id) ? { ...n, position: { x: start.x + dx, y: start.y + dy } } : n;
+      }),
+    );
+  };
+
+  const onNodeDragStop = (_: unknown, node: FlowNode, dragged: FlowNode[] = []) => {
+    draggingIds.current.delete(node.id);
+    for (const item of dragged) draggingIds.current.delete(item.id);
+    for (const id of groupDrag.current?.ids ?? []) draggingIds.current.delete(id);
+    for (const id of groupDrag.current?.anchor?.positions.keys() ?? []) draggingIds.current.delete(id);
+    groupDrag.current = null;
+    setGroupDragIds(new Set());
+    if (scope === "workspace") scheduleSave();
+  };
+
   return (
     <div className="nx-canvas" data-has-custom-bg={hasCustomBackground ? "true" : undefined}>
       <header className="canvas-toolbar">
@@ -611,6 +751,16 @@ export default function WorkflowCanvasView({
           ))}
         </ul>
         <div className="canvas-toolbar-actions">
+          {dragCombo && (
+            <span
+              className="canvas-drag-hint muted"
+              data-connected-drag-hint="true"
+              title={t("canvas.connectedDragHint", { key: formatCombo(dragCombo) })}
+            >
+              <kbd>{formatCombo(dragCombo)}</kbd>
+              <span className="canvas-drag-hint-text">{t("canvas.connectedDragHint", { key: formatCombo(dragCombo) })}</span>
+            </span>
+          )}
           <button
             type="button"
             className="icon-button"
@@ -652,36 +802,42 @@ export default function WorkflowCanvasView({
         </div>
       ) : (
         <CanvasActionsContext.Provider value={actions}>
-          <NowContext.Provider value={now}>
-            <ReactFlow<FlowNode>
-              key={viewKey}
-              className="nx-canvas-flow"
-              nodes={nodes}
-              edges={view.edges}
-              nodeTypes={nodeTypes}
-              nodesConnectable={false}
-              deleteKeyCode={null}
-              defaultViewport={savedViewport}
-              fitView={!savedViewport}
-              minZoom={0.2}
-              maxZoom={2}
-              onNodesChange={(changes: NodeChangeset<FlowNode>) => setNodes((current) => changes.applyTo(current))}
-              onNodeDragStart={(_, node) => draggingIds.current.add(node.id)}
-              onNodeDragStop={(_, node) => {
-                draggingIds.current.delete(node.id);
-                if (scope === "workspace") scheduleSave();
-              }}
-              onMoveEnd={(event, viewport) => {
-                // fitView などプログラムからの移動（event が null）と、保存対象外の範囲の移動は保存しない。
-                if (!event || scope !== "workspace") return;
-                viewportRef.current = viewport;
-                scheduleSave();
-              }}
-            >
-              {appearance.canvasDotGrid && <Background />}
-              <Controls showInteractive={false} />
-            </ReactFlow>
-          </NowContext.Provider>
+          <GroupDragContext.Provider value={groupDragIds}>
+            <NowContext.Provider value={now}>
+              <ReactFlow<FlowNode>
+                key={viewKey}
+                className="nx-canvas-flow"
+                nodes={nodes}
+                edges={view.edges}
+                nodeTypes={nodeTypes}
+                nodesConnectable={false}
+                deleteKeyCode={null}
+                defaultViewport={savedViewport}
+                fitView={!savedViewport}
+                minZoom={0.2}
+                maxZoom={2}
+                onNodesChange={(changes: NodeChangeset<FlowNode>) => setNodes((current) => changes.applyTo(current))}
+                onNodeDragStart={onNodeDragStart}
+                onNodeDrag={onNodeDrag}
+                onNodeDragStop={onNodeDragStop}
+                onMoveEnd={(event, viewport) => {
+                  // fitView などプログラムからの移動（event が null）と、保存対象外の範囲の移動は保存しない。
+                  if (!event || scope !== "workspace") return;
+                  viewportRef.current = viewport;
+                  scheduleSave();
+                }}
+              >
+                {appearance.canvasDotGrid && <Background />}
+                <Controls showInteractive={false} />
+              </ReactFlow>
+              {groupDragIds.size > 0 && (
+                <p className="canvas-group-drag-status" role="status">
+                  {t("canvas.connectedDragActive", { count: groupDragIds.size })}
+                  <span className="canvas-group-drag-count mono">{groupDragIds.size}</span>
+                </p>
+              )}
+            </NowContext.Provider>
+          </GroupDragContext.Provider>
         </CanvasActionsContext.Provider>
       )}
     </div>

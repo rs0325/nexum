@@ -10,7 +10,10 @@ import {
   findConflicts,
   formatCombo,
   getKeybinds,
+  isValidCombo,
+  matchesDragModifier,
   matchesKeybind,
+  modifierComboFromEvent,
   reloadKeybindsForTests,
   requiresModifier,
   resetAllKeybinds,
@@ -39,9 +42,9 @@ afterEach(() => {
 });
 
 describe("カタログ", () => {
-  it("設計どおり 23 アクションを重複なく定義し、既定バインドに競合がない", () => {
-    expect(KEYBIND_ACTIONS).toHaveLength(23);
-    expect(new Set(KEYBIND_ACTIONS.map((a) => a.id)).size).toBe(23);
+  it("設計どおり 24 アクションを重複なく定義し、既定バインドに競合がない", () => {
+    expect(KEYBIND_ACTIONS).toHaveLength(24);
+    expect(new Set(KEYBIND_ACTIONS.map((a) => a.id)).size).toBe(24);
     for (const action of KEYBIND_ACTIONS) {
       expect(findConflicts(action.id, action.defaultCombo)).toEqual([]);
     }
@@ -265,5 +268,85 @@ describe("matchesKeybind / useKeybindStore", () => {
     render(createElement(Probe));
     act(() => setKeybind("modal.github", "Alt+KeyG"));
     expect(seen.at(-1)).toBe("Alt+KeyG");
+  });
+});
+
+describe("canvas.dragConnected（修飾キー単体コンボ）", () => {
+  const up = (key: string, init: KeyboardEventInit = {}) => new KeyboardEvent("keyup", { key, ...init });
+  const pointer = (init: Partial<Record<"ctrlKey" | "metaKey" | "altKey" | "shiftKey", boolean>> = {}) => ({
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    ...init,
+  });
+
+  it("canvas スコープ・既定 Ctrl で定義し、他スコープの同じコンボと競合扱いしない", () => {
+    expect(KEYBIND_ACTIONS.find((a) => a.id === "canvas.dragConnected")).toEqual({
+      id: "canvas.dragConnected",
+      category: "navigation",
+      scope: "canvas",
+      defaultCombo: "Ctrl",
+    });
+    expect(getKeybinds()["canvas.dragConnected"]).toBe("Ctrl");
+    expect(findConflicts("canvas.dragConnected", "Mod+KeyB")).toEqual([]);
+    expect(findConflicts("pane.toggleLeft", "Mod+KeyB", { ...getKeybinds(), "canvas.dragConnected": "Mod+KeyB" })).toEqual(
+      [],
+    );
+    expect(requiresModifier("canvas.dragConnected", "Ctrl")).toBe(false);
+  });
+
+  it("isValidCombo は修飾キーのみの組み合わせを canvas スコープだけで受け入れる", () => {
+    for (const combo of ["Ctrl", "Alt", "Shift", "Meta", "Mod", "Ctrl+Shift", "Alt+Shift", "Mod+KeyG"]) {
+      expect(isValidCombo(combo, "canvas")).toBe(true);
+    }
+    expect(isValidCombo("Ctrl", "global")).toBe(false);
+    expect(isValidCombo("Alt+Shift", "nonInput")).toBe(false);
+    expect(isValidCombo("Mod+KeyG", "global")).toBe(true);
+    expect(isValidCombo("Ctrl+", "canvas")).toBe(false);
+    expect(isValidCombo("KeyA", "canvas")).toBe(false);
+    expect(isValidCombo("invalid", "canvas")).toBe(false);
+    expect(isValidCombo("Ctrl+Ctrl", "canvas")).toBe(false);
+    expect(requiresModifier("canvas.dragConnected", "KeyY")).toBe(true);
+  });
+
+  it("保存済みの修飾キー単体コンボは canvas アクションだけ復元する", () => {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ "canvas.dragConnected": "Alt+Shift", "app.reload": "Ctrl" }));
+    reloadKeybindsForTests();
+    expect(getKeybinds()["canvas.dragConnected"]).toBe("Alt+Shift");
+    expect(getKeybinds()["app.reload"]).toBe("Mod+KeyR");
+  });
+
+  it("formatCombo は修飾キー単体・組み合わせもラベル化する", () => {
+    expect(formatCombo("Ctrl", "other")).toBe("Ctrl");
+    expect(formatCombo("Mod", "other")).toBe("Ctrl");
+    expect(formatCombo("Meta", "other")).toBe("Win");
+    expect(formatCombo("Alt+Shift", "other")).toBe("Alt+Shift");
+    expect(formatCombo("Mod", "mac")).toBe("⌘");
+    expect(formatCombo("Ctrl+Shift", "mac")).toBe("⌃⇧");
+  });
+
+  it("modifierComboFromEvent は離した修飾キーと押下中の修飾キーを正規順で返し、通常キーは null", () => {
+    expect(modifierComboFromEvent(up("Control"))).toBe("Ctrl");
+    expect(modifierComboFromEvent(up("Shift", { ctrlKey: true }))).toBe("Ctrl+Shift");
+    expect(modifierComboFromEvent(up("Alt", { shiftKey: true, metaKey: true }))).toBe("Meta+Alt+Shift");
+    expect(modifierComboFromEvent(up("g", { ctrlKey: true }))).toBeNull();
+  });
+
+  it("matchesDragModifier は修飾キー・Mod のプラットフォーム解決・物理キー押下を判定する", () => {
+    expect(matchesDragModifier("Ctrl", pointer({ ctrlKey: true }))).toBe(true);
+    expect(matchesDragModifier("Ctrl", pointer({ metaKey: true }))).toBe(false);
+    expect(matchesDragModifier("Mod", pointer({ metaKey: true }), undefined, "mac")).toBe(true);
+    expect(matchesDragModifier("Mod", pointer({ ctrlKey: true }), undefined, "mac")).toBe(false);
+    expect(matchesDragModifier("Mod", pointer({ ctrlKey: true }), undefined, "other")).toBe(true);
+    expect(matchesDragModifier("Alt", pointer({ altKey: true }))).toBe(true);
+    expect(matchesDragModifier("Shift", pointer({ shiftKey: true }))).toBe(true);
+    expect(matchesDragModifier("Meta", pointer({ metaKey: true }))).toBe(true);
+    expect(matchesDragModifier("Alt+Shift", pointer({ altKey: true }))).toBe(false);
+    expect(matchesDragModifier("Alt+Shift", pointer({ altKey: true, shiftKey: true }))).toBe(true);
+    expect(matchesDragModifier("Ctrl+KeyG", pointer({ ctrlKey: true }))).toBe(false);
+    expect(matchesDragModifier("Ctrl+KeyG", pointer({ ctrlKey: true }), new Set(["KeyG"]))).toBe(true);
+    expect(matchesDragModifier("KeyG", pointer(), new Set(["KeyG"]))).toBe(true);
+    expect(matchesDragModifier(null, pointer({ ctrlKey: true }))).toBe(false);
   });
 });

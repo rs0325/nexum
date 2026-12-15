@@ -3,13 +3,14 @@ import brand from "virtual:nexum-brand";
 import { getPromptSettings, setPromptSendKeybind } from "../composer/promptSettingsStore";
 
 export type KeybindCategory = "navigation" | "sessionSplit" | "search" | "modals" | "editor" | "attention";
-export type KeybindScope = "global" | "nonInput" | "split" | "fileViewer" | "composer" | "attention";
+export type KeybindScope = "global" | "nonInput" | "split" | "fileViewer" | "composer" | "attention" | "canvas";
 export type KeybindPlatform = "mac" | "other";
 
 /**
  * 正規化済みキー組み合わせ。修飾子を `Mod` / `Ctrl` / `Meta` / `Alt` / `Shift` の順に並べ、
  * 末尾に `KeyboardEvent.code`（物理キー）を `+` で連結する（例: `Mod+Shift+Backslash`）。
  * `Mod` は macOS では `⌘`、それ以外では `Ctrl` を表す。
+ * `canvas` スコープだけは物理キーを省いた修飾キーのみの組み合わせ（例: `Ctrl`, `Alt+Shift`）も取る。
  */
 export type KeyCombo = string;
 
@@ -37,6 +38,7 @@ export const KEYBIND_ACTIONS = [
   { id: "composer.toggleMarkdown", category: "editor", scope: "composer", defaultCombo: "Mod+Shift+KeyM" },
   { id: "attention.approve", category: "attention", scope: "attention", defaultCombo: "KeyY" },
   { id: "attention.deny", category: "attention", scope: "attention", defaultCombo: "KeyN" },
+  { id: "canvas.dragConnected", category: "navigation", scope: "canvas", defaultCombo: "Ctrl" },
 ] as const satisfies readonly {
   id: string;
   category: KeybindCategory;
@@ -65,6 +67,8 @@ const OVERLAPPING_SCOPES: Readonly<Record<KeybindScope, readonly KeybindScope[]>
   attention: ["global", "nonInput", "split", "attention"],
   fileViewer: ["global", "fileViewer"],
   composer: ["global", "composer"],
+  // ドラッグ中に押し続ける修飾キーとして判定し、キー押下で発火する他スコープとは衝突しない。
+  canvas: ["canvas"],
 };
 
 /** 文字入力と同時に有効なため、修飾キーなしの単一キーを割り当てられないスコープ。 */
@@ -72,6 +76,7 @@ const TYPING_SCOPES: ReadonlySet<KeybindScope> = new Set(["global", "composer"])
 
 const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta", "AltGraph", "OS"]);
 const COMBO_PATTERN = /^(?:(?:Mod|Ctrl|Meta|Alt|Shift)\+)*[A-Za-z0-9]+$/;
+const COMBO_MODIFIERS = new Set(["Mod", "Ctrl", "Meta", "Alt", "Shift"]);
 
 const KEY_LABELS: Readonly<Record<string, string>> = {
   Backslash: "\\",
@@ -146,9 +151,32 @@ export function comboFromEvent(
   return parts.join("+");
 }
 
-function splitCombo(combo: KeyCombo): { modifiers: string[]; code: string } {
+/** 修飾キーのみの組み合わせでは `code` を `null` にする。 */
+function splitCombo(combo: KeyCombo): { modifiers: string[]; code: string | null } {
   const parts = combo.split("+");
-  return { modifiers: parts.slice(0, -1), code: parts[parts.length - 1] };
+  const last = parts[parts.length - 1];
+  return COMBO_MODIFIERS.has(last) ? { modifiers: parts, code: null } : { modifiers: parts.slice(0, -1), code: last };
+}
+
+/** `scope` で割り当て可能な形式か。`canvas` スコープは 1 つ以上の修飾キー（単体含む）を必須とし、他スコープは物理キー必須。 */
+export function isValidCombo(combo: KeyCombo, scope: KeybindScope): boolean {
+  if (!COMBO_PATTERN.test(combo)) return false;
+  const { modifiers, code } = splitCombo(combo);
+  if (new Set(modifiers).size !== modifiers.length) return false;
+  if (scope === "canvas") return modifiers.length > 0;
+  return code !== null;
+}
+
+/**
+ * 修飾キーだけを押して離したときの組み合わせ（`canvas` スコープの録音用）。
+ * `Ctrl` / `Meta` / `Alt` / `Shift` をそのまま並べ、離したキー自身も含める。修飾キー以外なら `null`。
+ */
+export function modifierComboFromEvent(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">): KeyCombo | null {
+  const released: Readonly<Record<string, string>> = { Control: "Ctrl", Meta: "Meta", OS: "Meta", Alt: "Alt", Shift: "Shift" };
+  const key = released[event.key];
+  if (!key) return null;
+  const held = { Ctrl: event.ctrlKey, Meta: event.metaKey, Alt: event.altKey, Shift: event.shiftKey };
+  return (["Ctrl", "Meta", "Alt", "Shift"] as const).filter((m) => m === key || held[m]).join("+");
 }
 
 function formatKey(code: string): string {
@@ -162,7 +190,8 @@ function formatKey(code: string): string {
 export function formatCombo(combo: KeyCombo, platform: KeybindPlatform = detectPlatform()): string {
   const { modifiers, code } = splitCombo(combo);
   const labels = platform === "mac" ? MAC_MODIFIER_LABELS : OTHER_MODIFIER_LABELS;
-  const parts = [...modifiers.map((modifier) => labels[modifier] ?? modifier), formatKey(code)];
+  const parts = modifiers.map((modifier) => labels[modifier] ?? modifier);
+  if (code !== null) parts.push(formatKey(code));
   return parts.join(platform === "mac" ? "" : "+");
 }
 
@@ -171,9 +200,11 @@ export function formatCombo(combo: KeyCombo, platform: KeybindPlatform = detectP
  * F1〜F12 は単体でも許可し、`composer.submit` は Enter 単体・修飾キー＋Enter も許可する。
  */
 export function requiresModifier(id: KeybindActionId, combo: KeyCombo): boolean {
-  if (!TYPING_SCOPES.has(getKeybindAction(id).scope)) return false;
+  const scope = getKeybindAction(id).scope;
   const { modifiers, code } = splitCombo(combo);
-  if (/^F(?:[1-9]|1[0-2])$/.test(code)) return false;
+  if (scope === "canvas") return modifiers.length === 0;
+  if (!TYPING_SCOPES.has(scope)) return false;
+  if (code === null || /^F(?:[1-9]|1[0-2])$/.test(code)) return false;
   if (id === SUBMIT_ACTION_ID && code === "Enter") return false;
   return !modifiers.some((modifier) => modifier !== "Shift");
 }
@@ -214,7 +245,8 @@ function loadFromStorage(): KeybindMap {
     if (!parsed || typeof parsed !== "object") return defaults;
     const next: Record<string, KeyCombo | null> = { ...defaults };
     for (const [id, combo] of Object.entries(parsed)) {
-      if (ACTION_BY_ID.has(id) && (combo === null || (typeof combo === "string" && COMBO_PATTERN.test(combo)))) {
+      const action = ACTION_BY_ID.get(id);
+      if (action && (combo === null || (typeof combo === "string" && isValidCombo(combo, action.scope)))) {
         next[id] = combo;
       }
     }
@@ -283,6 +315,29 @@ export function reloadKeybindsForTests(): void {
 export function matchesKeybind(event: KeyEventLike, id: KeybindActionId, platform: KeybindPlatform = detectPlatform()): boolean {
   const combo = cachedKeybinds[id];
   return combo !== null && comboFromEvent(event, platform, { allowEnterCombos: id === SUBMIT_ACTION_ID }) === combo;
+}
+
+/**
+ * ドラッグ中のポインタイベントが `combo`（`canvas.dragConnected` 等）を押している状態か。
+ * 組み合わせ中の修飾キーがすべて押されていれば一致とし、物理キーを含む場合は `pressedCodes` に押下中であることも要求する。
+ * `Mod` は macOS では `metaKey`、それ以外では `ctrlKey` で判定する。未割当（`null`）は常に `false`。
+ */
+export function matchesDragModifier(
+  combo: KeyCombo | null,
+  event: { ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean },
+  pressedCodes?: ReadonlySet<string>,
+  platform: KeybindPlatform = detectPlatform(),
+): boolean {
+  if (!combo) return false;
+  const { modifiers, code } = splitCombo(combo);
+  const held: Readonly<Record<string, boolean>> = {
+    Mod: platform === "mac" ? event.metaKey : event.ctrlKey,
+    Ctrl: event.ctrlKey,
+    Meta: event.metaKey,
+    Alt: event.altKey,
+    Shift: event.shiftKey,
+  };
+  return modifiers.every((modifier) => held[modifier]) && (code === null || pressedCodes?.has(code) === true);
 }
 
 function subscribe(listener: () => void): () => void {

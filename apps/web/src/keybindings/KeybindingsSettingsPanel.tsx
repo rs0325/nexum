@@ -11,6 +11,8 @@ import {
   detectPlatform,
   findConflicts,
   formatCombo,
+  getKeybindAction,
+  modifierComboFromEvent,
   requiresModifier,
   resetAllKeybinds,
   resetKeybind,
@@ -38,12 +40,30 @@ export default function KeybindingsSettingsPanel({ platform = detectPlatform() }
 
   useEffect(() => {
     if (!recordingId) return;
+    // `canvas` スコープは修飾キーのみも割り当てられるため、押下中に最大となった修飾キーの組を離した時点で確定する。
+    const modifierOnly = getKeybindAction(recordingId).scope === "canvas";
+    let heldModifiers: KeyCombo | null = null;
+    const assign = (combo: KeyCombo) => {
+      setRecordingId(null);
+      const conflicts = findConflicts(recordingId, combo);
+      if (conflicts.length > 0) setPending({ id: recordingId, combo, conflicts });
+      else setKeybind(recordingId, combo);
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       event.stopPropagation();
+      if (event.code === "Escape" || event.key === "Escape") {
+        heldModifiers = null;
+        setRecordingId(null);
+        return;
+      }
       const combo = comboFromEvent(event, platform, { allowEnterCombos: recordingId === "composer.submit" });
-      if (!combo) return;
+      if (!combo) {
+        if (modifierOnly) heldModifiers = modifierComboFromEvent(event) ?? heldModifiers;
+        return;
+      }
+      heldModifiers = null;
       setRecordingId(null);
       if (combo === "Escape") return;
       if (combo === "Backspace" || combo === "Delete") {
@@ -54,12 +74,28 @@ export default function KeybindingsSettingsPanel({ platform = detectPlatform() }
         setErrorId(recordingId);
         return;
       }
-      const conflicts = findConflicts(recordingId, combo);
-      if (conflicts.length > 0) setPending({ id: recordingId, combo, conflicts });
-      else setKeybind(recordingId, combo);
+      assign(combo);
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (!heldModifiers || !modifierComboFromEvent(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const combo = heldModifiers;
+      heldModifiers = null;
+      assign(combo);
+    };
+    const onBlur = () => {
+      heldModifiers = null;
+      setRecordingId(null);
     };
     window.addEventListener("keydown", onKeyDown, { capture: true });
-    return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
+    window.addEventListener("keyup", onKeyUp, { capture: true });
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, { capture: true });
+      window.removeEventListener("keyup", onKeyUp, { capture: true });
+      window.removeEventListener("blur", onBlur);
+    };
   }, [recordingId, platform]);
 
   const startRecording = (id: KeybindActionId) => {
@@ -154,7 +190,9 @@ export default function KeybindingsSettingsPanel({ platform = detectPlatform() }
                   <li key={action.id} className="kb-row" data-action-id={action.id} data-conflict={pending?.id === action.id || undefined}>
                     <div className="kb-label">
                       <span>{actionLabel(action.id)}</span>
-                      <span className="kb-scope">{t(`keybindings.scope.${action.scope}`)}</span>
+                      <span className="kb-scope">
+                        {action.scope === "canvas" ? t("views.canvas") : t(`keybindings.scope.${action.scope}`)}
+                      </span>
                       {errorId === action.id && (
                         <span className="kb-error" role="alert">
                           {t("keybindings.modifierRequired")}

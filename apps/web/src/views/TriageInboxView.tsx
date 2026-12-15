@@ -2,12 +2,47 @@ import "./triage-inbox.css";
 import type { AttentionDecision, AttentionItem } from "@nexum/rpc-types";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
+import brand from "virtual:nexum-brand";
 import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent } from "../components/attention";
+import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { selectSortedAttentionItems, useCore, useCoreState } from "../core-store";
 
 const ALL_WORKSPACES = "";
 const ELAPSED_TICK_MS = 15_000;
+const LIST_COLLAPSED_KEY = `${brand.cliName}.inboxListCollapsed.v1`;
+/** 一覧と詳細を切り替える 1 ペイン表示の幅。折りたたみはこの幅では適用しない。 */
+const SINGLE_PANE_QUERY = "(max-width: 767px)";
+
+function loadListCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(LIST_COLLAPSED_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function saveListCollapsed(collapsed: boolean): void {
+  try {
+    if (collapsed) window.localStorage.setItem(LIST_COLLAPSED_KEY, "true");
+    else window.localStorage.removeItem(LIST_COLLAPSED_KEY);
+  } catch {
+    // ストレージが使えない環境ではこの表示中だけ状態を保つ。
+  }
+}
+
+function useSinglePane(): boolean {
+  const [single, setSingle] = useState(() => window.matchMedia?.(SINGLE_PANE_QUERY).matches === true);
+  useEffect(() => {
+    const query = window.matchMedia?.(SINGLE_PANE_QUERY);
+    if (!query) return;
+    setSingle(query.matches);
+    const onChange = () => setSingle(query.matches);
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+  return single;
+}
 
 function useElapsedClock(): number {
   const [now, setNow] = useState(Date.now);
@@ -178,6 +213,7 @@ function AttentionDetail({
 /**
  * 要対応を優先度順に並べるトリアージ受信箱。デスクトップ幅は一覧＋詳細の 2 ペイン、
  * 768px 未満は一覧と詳細を切り替える 1 ペインで表示する。
+ * デスクトップ幅では一覧ペインを折りたためる（状態は localStorage に保存）。折りたたみ中は詳細ペイン左上の再表示ボタンで戻す。
  */
 export default function TriageInboxView({ focusAttentionId }: { focusAttentionId?: string | null }) {
   const { t } = useTranslation();
@@ -190,8 +226,16 @@ export default function TriageInboxView({ focusAttentionId }: { focusAttentionId
   const [workspaceFilter, setWorkspaceFilter] = useState(ALL_WORKSPACES);
   const [selectedId, setSelectedId] = useState<string | null>(focusAttentionId ?? null);
   const [showDetail, setShowDetail] = useState(Boolean(focusAttentionId));
+  const [listCollapsed, setListCollapsed] = useState(loadListCollapsed);
+  const singlePane = useSinglePane();
+  const collapsed = listCollapsed && !singlePane;
   const action = useAction();
   const now = useElapsedClock();
+
+  const toggleList = (next: boolean) => {
+    setListCollapsed(next);
+    saveListCollapsed(next);
+  };
 
   useEffect(() => {
     if (!focusAttentionId) return;
@@ -255,9 +299,20 @@ export default function TriageInboxView({ focusAttentionId }: { focusAttentionId
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selected]);
 
+  const pendingCount = items.filter((item) => item.status === "pending").length;
+
   return (
-    <div className="inbox" data-pane={showDetail && selected ? "detail" : "list"}>
-      <section className="inbox-list-pane" aria-label={t("inbox.title")}>
+    <div
+      className="inbox"
+      data-pane={showDetail && selected ? "detail" : "list"}
+      data-list-collapsed={collapsed ? "true" : "false"}
+    >
+      <section
+        className="inbox-list-pane"
+        aria-label={t("inbox.title")}
+        aria-hidden={collapsed || undefined}
+        inert={collapsed || undefined}
+      >
         <header className="inbox-toolbar">
           <div className="segmented" role="group" aria-label={t("inbox.statusFilter")}>
             <button type="button" aria-pressed={statusFilter === "pending"} onClick={() => setStatusFilter("pending")}>
@@ -279,6 +334,18 @@ export default function TriageInboxView({ focusAttentionId }: { focusAttentionId
               </option>
             ))}
           </select>
+          {!singlePane && (
+            <button
+              type="button"
+              className="icon-button inbox-collapse-btn"
+              aria-label={t("inbox.collapseList")}
+              title={t("inbox.collapseList")}
+              aria-expanded={!collapsed}
+              onClick={() => toggleList(true)}
+            >
+              <Icon name="sidebar" />
+            </button>
+          )}
         </header>
         {items.length === 0 ? (
           <p className="panel-placeholder">{t("inbox.empty")}</p>
@@ -318,6 +385,20 @@ export default function TriageInboxView({ focusAttentionId }: { focusAttentionId
         )}
       </section>
       <section className="inbox-detail-pane">
+        {collapsed && (
+          <button
+            type="button"
+            className="button inbox-expand-list-btn"
+            aria-label={t("inbox.expandList")}
+            title={t("inbox.expandList")}
+            aria-expanded={false}
+            onClick={() => toggleList(false)}
+          >
+            <Icon name="sidebar" />
+            <span>{t("inbox.expandList")}</span>
+            {pendingCount > 0 && <span className="inbox-expand-count">{pendingCount}</span>}
+          </button>
+        )}
         {selected ? (
           <AttentionDetail
             key={selected.attention_id}
