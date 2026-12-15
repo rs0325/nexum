@@ -3,15 +3,19 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use nexum_contracts::{
     AuthLayer, BudgetGaugeItem, DriverDescriptor, HarnessConfig, ProviderAuthScheme,
     ProviderPresetDescriptor, ProviderQuotaNote, QuotaNoteKind, QuotaWindowMeasureKind,
-    SessionBudgetGauge, SessionUsageBreakdown, UsageDailyPoint, UsageDailyProviderCell,
-    UsageModelBreakdown, UsagePeriod, UsagePeriodSummary, UsageProviderBreakdown, UsageQuotaWindow,
-    UsageSummaryParams, UsageSummaryResult, UsageWindowTotals,
+    QuotaWindowSourceKind, SessionBudgetGauge, SessionUsageBreakdown, UsageDailyPoint,
+    UsageDailyProviderCell, UsageModelBreakdown, UsagePeriod, UsagePeriodSummary,
+    UsageProviderBreakdown, UsageQuotaWindow, UsageSummaryParams, UsageSummaryResult,
+    UsageWindowTotals,
 };
 use nexum_core::id::unix_time_ms;
 use nexum_harness::config::HarnessRepository;
@@ -117,8 +121,6 @@ pub(crate) async fn build_usage_summary(
         .as_ref()
         .map(|_| UsagePeriodSummary::default());
     let mut active_session: Option<SessionUsageBreakdown> = None;
-    let mut active_session_context_used: Option<u64> = None;
-    let mut active_session_context_limit: Option<u64> = None;
     let mut candidate_sessions: Vec<SessionUsageBreakdown> = Vec::with_capacity(rows.len());
 
     for row in rows {
@@ -127,87 +129,48 @@ pub(crate) async fn build_usage_summary(
             .copied()
             .unwrap_or(AuthLayer::Mock);
 
-        let (pricing, model_label, budget_policy, resolved_context_limit) =
-            if row.driver_id == BUILTIN_HARNESS_DRIVER_ID {
-                let harness_name = row
-                    .harness_name
-                    .clone()
-                    .unwrap_or_else(|| "default".to_owned());
-                let cache_key = (Some(row.workspace_id.clone()), harness_name.clone());
-                let cfg_opt = harness_cache
-                    .entry(cache_key)
-                    .or_insert_with(|| {
-                        let ws_root = workspace_roots.get(&row.workspace_id).cloned();
-                        let repo = HarnessRepository::new(ws_root);
-                        repo.get(&harness_name).ok().map(|loaded| loaded.config)
-                    })
-                    .clone();
+        let (pricing, model_label, budget_policy) = if row.driver_id == BUILTIN_HARNESS_DRIVER_ID {
+            let harness_name = row
+                .harness_name
+                .clone()
+                .unwrap_or_else(|| "default".to_owned());
+            let cache_key = (Some(row.workspace_id.clone()), harness_name.clone());
+            let cfg_opt = harness_cache
+                .entry(cache_key)
+                .or_insert_with(|| {
+                    let ws_root = workspace_roots.get(&row.workspace_id).cloned();
+                    let repo = HarnessRepository::new(ws_root);
+                    repo.get(&harness_name).ok().map(|loaded| loaded.config)
+                })
+                .clone();
 
-                if let Some(cfg) = cfg_opt {
-                    let route = resolve_model_route(
-                        &cfg.models,
-                        row.harness_role.as_deref(),
-                        row.model_override.as_deref(),
-                    );
-                    let pricing = lookup_model_pricing(
-                        &state.providers,
-                        Some(&route.provider_id),
-                        &route.model_id,
-                    );
-                    let ctx_limit = lookup_context_window_tokens(
-                        &state.providers,
-                        Some(&route.provider_id),
-                        &route.model_id,
-                    );
-                    let label = Some(format!("{}::{}", route.provider_id, route.model_id));
-                    (
-                        pricing,
-                        label,
-                        Some((cfg.name, cfg.policy.budget)),
-                        ctx_limit,
-                    )
-                } else {
-                    let (pricing, ctx_limit) = row
-                        .model_override
-                        .as_deref()
-                        .map(|raw| {
-                            let (pid, mid) = split_model_override(raw);
-                            (
-                                lookup_model_pricing(&state.providers, pid, mid),
-                                lookup_context_window_tokens(&state.providers, pid, mid),
-                            )
-                        })
-                        .unwrap_or((None, None));
-                    (pricing, row.model_override.clone(), None, ctx_limit)
-                }
+            if let Some(cfg) = cfg_opt {
+                let route = resolve_model_route(
+                    &cfg.models,
+                    row.harness_role.as_deref(),
+                    row.model_override.as_deref(),
+                );
+                let pricing = lookup_model_pricing(
+                    &state.providers,
+                    Some(&route.provider_id),
+                    &route.model_id,
+                );
+                let label = Some(format!("{}::{}", route.provider_id, route.model_id));
+                (pricing, label, Some((cfg.name, cfg.policy.budget)))
             } else {
-                let (pricing, ctx_limit) = row
-                    .model_override
-                    .as_deref()
-                    .map(|raw| {
-                        let (pid, mid) = split_model_override(raw);
-                        (
-                            lookup_model_pricing(&state.providers, pid, mid),
-                            lookup_context_window_tokens(&state.providers, pid, mid),
-                        )
-                    })
-                    .unwrap_or((None, None));
-                (pricing, row.model_override.clone(), None, ctx_limit)
-            };
-
-        let exclusive_cache = is_exclusive_cache_input(&row.driver_id, model_label.as_deref());
-        let last_event_context_tokens = row
-            .events
-            .last()
-            .map(|ev| {
-                compute_context_window_used_tokens(
-                    ev.input_tokens,
-                    ev.cached_input_tokens,
-                    ev.cache_creation_input_tokens,
-                    exclusive_cache,
-                )
-            })
-            .filter(|&used| used > 0);
+                let pricing = row.model_override.as_deref().and_then(|raw| {
+                    let (pid, mid) = split_model_override(raw);
+                    lookup_model_pricing(&state.providers, pid, mid)
+                });
+                (pricing, row.model_override.clone(), None)
+            }
+        } else {
+            let pricing = row.model_override.as_deref().and_then(|raw| {
+                let (pid, mid) = split_model_override(raw);
+                lookup_model_pricing(&state.providers, pid, mid)
+            });
+            (pricing, row.model_override.clone(), None)
+        };
 
         let periods = aggregate_session_periods(&row, today_start_ms, month_start_ms, pricing);
         add_period_summary(&mut global, &periods);
@@ -251,8 +214,6 @@ pub(crate) async fn build_usage_summary(
         };
 
         if params.session_id.as_deref() == Some(breakdown.session_id.as_str()) {
-            active_session_context_used = last_event_context_tokens;
-            active_session_context_limit = resolved_context_limit;
             active_session = Some(breakdown.clone());
         }
 
@@ -335,15 +296,21 @@ pub(crate) async fn build_usage_summary(
         .query_rolling_usage_by_driver(captured_at_ms.saturating_sub(ROLLING_7D_MS), captured_at_ms)
         .await?;
 
+    let codex_telemetry = tokio::task::spawn_blocking(move || {
+        read_codex_local_telemetry_from_dirs(&default_codex_sessions_dirs(), captured_at_ms)
+    })
+    .await
+    .ok()
+    .flatten();
+
     let quota_windows = build_quota_windows(
         captured_at_ms,
         active_session.as_ref(),
-        active_session_context_used,
-        active_session_context_limit,
         &driver_descriptors,
         &driver_display_map,
         &rolling_5h,
         &rolling_7d,
+        codex_telemetry.as_ref(),
     );
 
     let cache_savings_microdollars = aggregation.window_totals.cache_savings_microdollars;
@@ -667,24 +634,6 @@ fn is_exclusive_cache_input(driver_id: &str, model_id: Option<&str>) -> bool {
         }
     }
     false
-}
-
-/// 最新イベントの総コンテキスト占有トークン数を、排他/包含カウント仕様に応じて算出する。
-fn compute_context_window_used_tokens(
-    input_tokens: u64,
-    cached_input_tokens: u64,
-    cache_creation_input_tokens: u64,
-    exclusive_cache_input: bool,
-) -> u64 {
-    if exclusive_cache_input {
-        input_tokens
-            .saturating_add(cached_input_tokens)
-            .saturating_add(cache_creation_input_tokens)
-    } else {
-        input_tokens
-            .max(cached_input_tokens)
-            .saturating_add(cache_creation_input_tokens)
-    }
 }
 
 fn compute_uncached_input_tokens(
@@ -1023,52 +972,6 @@ fn resolve_model_pricing(
         return Some(derive_cache_rates(model_id, input, output));
     }
     lookup_builtin_api_pricing(model_id)
-}
-
-fn lookup_context_window_tokens(
-    providers: &[ProviderPresetDescriptor],
-    provider_hint: Option<&str>,
-    model_id: &str,
-) -> Option<u64> {
-    let trimmed = model_id.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let find_in_provider = |p: &ProviderPresetDescriptor| -> Option<u64> {
-        p.models
-            .iter()
-            .find(|m| m.model_id == trimmed)
-            .map(|m| m.context_window_tokens)
-            .filter(|&v| v > 0)
-    };
-
-    if let Some(pid) = provider_hint.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(found) = providers
-            .iter()
-            .find(|p| p.provider_id == pid)
-            .and_then(find_in_provider)
-    {
-        return Some(found);
-    }
-    if let Some(found) = providers.iter().find_map(find_in_provider) {
-        return Some(found);
-    }
-
-    let key = normalize_model_key(trimmed);
-    if key.contains("claude") {
-        Some(200_000)
-    } else if key.starts_with("gpt-4.1") || key.starts_with("gemini-") {
-        Some(1_048_576)
-    } else if key.starts_with("gpt-5") {
-        Some(400_000)
-    } else if key == "o3" || key.starts_with("o3-") || key.starts_with("o4-mini") {
-        Some(200_000)
-    } else if key.starts_with("gpt-4o") {
-        Some(128_000)
-    } else {
-        None
-    }
 }
 
 fn format_provider_display_name(
@@ -1565,51 +1468,297 @@ where
     }
 }
 
-fn remaining_percent_from_used_limit(used: f64, limit: f64) -> f64 {
+const CODEX_TAIL_MAX_BYTES: u64 = 64 * 1024;
+const CODEX_MAX_SCAN_FILES: usize = 256;
+const CODEX_MAX_SCAN_DIRS: usize = 512;
+const CODEX_MAX_SCAN_DEPTH: usize = 4;
+const CODEX_MAX_CANDIDATE_FILES: usize = 8;
+
+/// Codex CLI ローカルセッションログから抽出した単一クォータ枠。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CodexRateLimitWindow {
+    used_percent: f64,
+    #[allow(dead_code)]
+    window_minutes: Option<u64>,
+    resets_at_ms: Option<u64>,
+}
+
+/// Codex CLI ローカルセッションログから抽出した最新レートリミット情報。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct CodexLocalTelemetry {
+    primary: Option<CodexRateLimitWindow>,
+    secondary: Option<CodexRateLimitWindow>,
+}
+
+fn used_percent_from_used_limit(used: f64, limit: f64) -> f64 {
     if !limit.is_finite() || limit <= 0.0 {
         return 0.0;
     }
-    let safe_used = if used.is_finite() && used >= 0.0 {
+    let safe_used = if used.is_finite() && used > 0.0 {
         used
     } else {
         0.0
     };
-    let ratio = (safe_used / limit).clamp(0.0, 1.0);
-    ((1.0 - ratio) * 100.0).clamp(0.0, 100.0)
+    ((safe_used / limit) * 100.0).clamp(0.0, 100.0)
+}
+
+fn is_codex_driver_id(driver_id: &str) -> bool {
+    let lower = driver_id.trim().to_ascii_lowercase();
+    lower == "codex" || lower == "acp:codex" || lower.contains("codex")
+}
+
+/// 標準の Codex CLI セッションログディレクトリ一覧を返す（`$CODEX_HOME/sessions`, `~/.codex/sessions`）。
+fn default_codex_sessions_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+        let trimmed = codex_home.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join("sessions"));
+        }
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if let Some(home_dir) = home {
+        let candidate = PathBuf::from(home_dir).join(".codex").join("sessions");
+        if !dirs.iter().any(|d| d == &candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+/// 指定ディレクトリ群の最新 `rollout-*.jsonl` 末尾（最大 64 KiB、読み取り専用）から
+/// Codex CLI の最新 `event_msg` (`payload.type == "token_count"`) レートリミットを抽出する。
+fn read_codex_local_telemetry_from_dirs(
+    dirs: &[PathBuf],
+    now_ms: u64,
+) -> Option<CodexLocalTelemetry> {
+    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut scanned_files = 0usize;
+    let mut scanned_dirs = 0usize;
+
+    for root in dirs {
+        if scanned_files >= CODEX_MAX_SCAN_FILES || scanned_dirs >= CODEX_MAX_SCAN_DIRS {
+            break;
+        }
+        if !root.is_dir() {
+            continue;
+        }
+        collect_codex_rollout_files(
+            root,
+            0,
+            &mut scanned_files,
+            &mut scanned_dirs,
+            &mut candidates,
+        );
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    for (_, path) in candidates.into_iter().take(CODEX_MAX_CANDIDATE_FILES) {
+        if let Some(bytes) = read_file_tail_readonly(&path, CODEX_TAIL_MAX_BYTES)
+            && let Some(telemetry) = parse_codex_rate_limits_from_tail(&bytes, now_ms)
+        {
+            return Some(telemetry);
+        }
+    }
+    None
+}
+
+fn collect_codex_rollout_files(
+    dir: &Path,
+    depth: usize,
+    scanned_files: &mut usize,
+    scanned_dirs: &mut usize,
+    out: &mut Vec<(SystemTime, PathBuf)>,
+) {
+    if depth > CODEX_MAX_SCAN_DEPTH
+        || *scanned_files >= CODEX_MAX_SCAN_FILES
+        || *scanned_dirs >= CODEX_MAX_SCAN_DIRS
+    {
+        return;
+    }
+    *scanned_dirs += 1;
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<std::fs::DirEntry> = read_dir.flatten().collect();
+    // 最新の YYYY/MM/DD/rollout-*.jsonl を優先走査するため各階層でエントリ名降順ソートする。
+    entries.sort_by_key(|a| std::cmp::Reverse(a.file_name()));
+
+    for entry in entries {
+        if *scanned_files >= CODEX_MAX_SCAN_FILES || *scanned_dirs >= CODEX_MAX_SCAN_DIRS {
+            break;
+        }
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_codex_rollout_files(&path, depth + 1, scanned_files, scanned_dirs, out);
+        } else if file_type.is_file() {
+            *scanned_files += 1;
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                let modified = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                out.push((modified, path));
+            }
+        }
+    }
+}
+
+fn read_file_tail_readonly(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let read_len = len.min(max_bytes);
+    let sought_mid_file = len > read_len;
+    if sought_mid_file {
+        file.seek(SeekFrom::End(-(read_len as i64))).ok()?;
+    }
+    let mut buf = Vec::with_capacity(read_len as usize);
+    file.take(read_len).read_to_end(&mut buf).ok()?;
+    if sought_mid_file {
+        // 途中シーク時は先頭の途切れ行（UTF-8 マルチバイト途中切断を含む）を破棄する。
+        if let Some(newline_pos) = buf.iter().position(|&b| b == b'\n') {
+            buf.drain(..=newline_pos);
+        } else {
+            buf.clear();
+        }
+    }
+    Some(buf)
+}
+
+fn normalize_epoch_to_ms(raw: &serde_json::Value) -> Option<u64> {
+    let val = if let Some(u) = raw.as_u64() {
+        u
+    } else if let Some(i) = raw.as_i64() {
+        u64::try_from(i).ok()?
+    } else {
+        let f = raw.as_f64()?;
+        if !f.is_finite() || f <= 0.0 {
+            return None;
+        }
+        f.round() as u64
+    };
+    if val == 0 {
+        return None;
+    }
+    // 10^10 未満は Unix 秒（西暦 2286 年まで）、それ以上は Unix ミリ秒として正規化する。
+    if val < 10_000_000_000 {
+        Some(val.saturating_mul(1_000))
+    } else {
+        Some(val)
+    }
+}
+
+fn parse_codex_rate_limit_window(
+    val: &serde_json::Value,
+    now_ms: u64,
+) -> Option<CodexRateLimitWindow> {
+    let obj = val.as_object()?;
+    let raw_used = obj.get("used_percent")?.as_f64()?;
+    if !raw_used.is_finite() || raw_used < 0.0 {
+        return None;
+    }
+    let used_percent = raw_used.clamp(0.0, 100.0);
+    let window_minutes = obj
+        .get("window_minutes")
+        .and_then(serde_json::Value::as_u64);
+    let resets_at_ms = obj.get("resets_at").and_then(normalize_epoch_to_ms);
+    if let Some(resets) = resets_at_ms
+        && resets <= now_ms
+    {
+        return None;
+    }
+    Some(CodexRateLimitWindow {
+        used_percent,
+        window_minutes,
+        resets_at_ms,
+    })
+}
+
+fn parse_codex_rate_limits_from_tail(bytes: &[u8], now_ms: u64) -> Option<CodexLocalTelemetry> {
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(serde_json::Value::as_str) != Some("event_msg") {
+            continue;
+        }
+        let Some(payload) = val.get("payload").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        if payload.get("type").and_then(serde_json::Value::as_str) != Some("token_count") {
+            continue;
+        }
+        let Some(rate_limits) = payload
+            .get("rate_limits")
+            .and_then(serde_json::Value::as_object)
+        else {
+            continue;
+        };
+        let primary = rate_limits
+            .get("primary")
+            .and_then(|v| parse_codex_rate_limit_window(v, now_ms));
+        let secondary = rate_limits
+            .get("secondary")
+            .and_then(|v| parse_codex_rate_limit_window(v, now_ms));
+        if primary.is_some() || secondary.is_some() {
+            return Some(CodexLocalTelemetry { primary, secondary });
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_quota_windows(
     captured_at_ms: u64,
     active_session: Option<&SessionUsageBreakdown>,
-    active_session_context_used: Option<u64>,
-    active_session_context_limit: Option<u64>,
     driver_descriptors: &[DriverDescriptor],
     driver_display_map: &HashMap<String, String>,
     rolling_5h: &[RollingDriverUsageRow],
     rolling_7d: &[RollingDriverUsageRow],
+    codex_telemetry: Option<&CodexLocalTelemetry>,
 ) -> Vec<UsageQuotaWindow> {
     let mut windows = Vec::new();
 
-    // 1. ExactLimit: アクティブセッションのハーネス予算上限・コンテキスト枠
+    // 1. ExactLimit: アクティブセッションのハーネス予算上限（context_window は除外）
     if let Some(active) = active_session {
         let provider_display_name =
             format_provider_display_name(&active.driver_id, driver_display_map);
 
         if let Some(gauge) = active.budget_gauge.as_ref().filter(|g| g.limits_configured) {
             if let Some(cost_g) = gauge.cost_usd.as_ref().filter(|g| g.limit > 0.0) {
+                let used_pct = used_percent_from_used_limit(cost_g.used, cost_g.limit);
                 windows.push(UsageQuotaWindow {
                     provider_id: active.driver_id.clone(),
                     provider_display_name: provider_display_name.clone(),
                     window_id: "harness_cost".to_owned(),
                     window_label: "ハーネス予算 (コスト)".to_owned(),
                     measure_kind: QuotaWindowMeasureKind::ExactLimit,
-                    remaining_percent: Some(remaining_percent_from_used_limit(
-                        cost_g.used,
-                        cost_g.limit,
-                    )),
-                    used_percent: None,
-                    source_kind: None,
+                    remaining_percent: Some((100.0 - used_pct).clamp(0.0, 100.0)),
+                    used_percent: Some(used_pct),
+                    source_kind: Some(QuotaWindowSourceKind::HarnessBudget),
                     used_value: (cost_g.used * 1_000_000.0).max(0.0).round() as u64,
                     limit_value: Some((cost_g.limit * 1_000_000.0).max(0.0).round() as u64),
                     value_unit: "microdollars".to_owned(),
@@ -1617,18 +1766,16 @@ fn build_quota_windows(
                 });
             }
             if let Some(tok_g) = gauge.input_tokens.as_ref().filter(|g| g.limit > 0.0) {
+                let used_pct = used_percent_from_used_limit(tok_g.used, tok_g.limit);
                 windows.push(UsageQuotaWindow {
                     provider_id: active.driver_id.clone(),
                     provider_display_name: provider_display_name.clone(),
                     window_id: "harness_input_tokens".to_owned(),
                     window_label: "ハーネス予算 (入力トークン)".to_owned(),
                     measure_kind: QuotaWindowMeasureKind::ExactLimit,
-                    remaining_percent: Some(remaining_percent_from_used_limit(
-                        tok_g.used,
-                        tok_g.limit,
-                    )),
-                    used_percent: None,
-                    source_kind: None,
+                    remaining_percent: Some((100.0 - used_pct).clamp(0.0, 100.0)),
+                    used_percent: Some(used_pct),
+                    source_kind: Some(QuotaWindowSourceKind::HarnessBudget),
                     used_value: tok_g.used.max(0.0).round() as u64,
                     limit_value: Some(tok_g.limit.max(0.0).round() as u64),
                     value_unit: "tokens".to_owned(),
@@ -1636,18 +1783,16 @@ fn build_quota_windows(
                 });
             }
             if let Some(turn_g) = gauge.turns.as_ref().filter(|g| g.limit > 0.0) {
+                let used_pct = used_percent_from_used_limit(turn_g.used, turn_g.limit);
                 windows.push(UsageQuotaWindow {
                     provider_id: active.driver_id.clone(),
                     provider_display_name: provider_display_name.clone(),
                     window_id: "harness_turns".to_owned(),
                     window_label: "ハーネス予算 (ターン)".to_owned(),
                     measure_kind: QuotaWindowMeasureKind::ExactLimit,
-                    remaining_percent: Some(remaining_percent_from_used_limit(
-                        turn_g.used,
-                        turn_g.limit,
-                    )),
-                    used_percent: None,
-                    source_kind: None,
+                    remaining_percent: Some((100.0 - used_pct).clamp(0.0, 100.0)),
+                    used_percent: Some(used_pct),
+                    source_kind: Some(QuotaWindowSourceKind::HarnessBudget),
                     used_value: turn_g.used.max(0.0).round() as u64,
                     limit_value: Some(turn_g.limit.max(0.0).round() as u64),
                     value_unit: "turns".to_owned(),
@@ -1655,32 +1800,9 @@ fn build_quota_windows(
                 });
             }
         }
-
-        if let (Some(used_tokens), Some(limit_tokens)) = (
-            active_session_context_used.filter(|&v| v > 0),
-            active_session_context_limit.filter(|&v| v > 0),
-        ) {
-            windows.push(UsageQuotaWindow {
-                provider_id: active.driver_id.clone(),
-                provider_display_name,
-                window_id: "context_window".to_owned(),
-                window_label: "コンテキスト枠".to_owned(),
-                measure_kind: QuotaWindowMeasureKind::ExactLimit,
-                remaining_percent: Some(remaining_percent_from_used_limit(
-                    used_tokens as f64,
-                    limit_tokens as f64,
-                )),
-                used_percent: None,
-                source_kind: None,
-                used_value: used_tokens,
-                limit_value: Some(limit_tokens),
-                value_unit: "tokens".to_owned(),
-                resets_at_ms: None,
-            });
-        }
     }
 
-    // 2. ObservedWindowOnly: アクティブな外部 CLI ドライバーの 5h / 週間ローリング実測枠
+    // 2. 外部定額 CLI ドライバーの 5h / 週間枠（Codex 公式ローカルテレメトリ優先・その他は観測フォールバック）
     let rolling_5h_map: HashMap<&str, &RollingDriverUsageRow> = rolling_5h
         .iter()
         .map(|r| (r.driver_id.as_str(), r))
@@ -1712,6 +1834,7 @@ fn build_quota_windows(
     for driver_id in cli_driver_ids {
         let display_name = format_provider_display_name(&driver_id, driver_display_map);
         let exclusive_cache = is_exclusive_cache_input(&driver_id, None);
+        let is_codex = is_codex_driver_id(&driver_id);
 
         let (used_5h, resets_5h) = match rolling_5h_map.get(driver_id.as_str()) {
             Some(row) => {
@@ -1749,34 +1872,78 @@ fn build_quota_windows(
             None => (0, captured_at_ms.saturating_add(ROLLING_7D_MS)),
         };
 
+        let primary_win = if is_codex {
+            codex_telemetry.and_then(|t| t.primary)
+        } else {
+            None
+        };
+        let (measure_5h, used_pct_5h, rem_pct_5h, source_5h, eff_resets_5h) = match primary_win {
+            Some(win) => (
+                QuotaWindowMeasureKind::ExactLimit,
+                Some(win.used_percent),
+                Some((100.0 - win.used_percent).clamp(0.0, 100.0)),
+                Some(QuotaWindowSourceKind::OfficialTelemetry),
+                win.resets_at_ms.or(Some(resets_5h)),
+            ),
+            None => (
+                QuotaWindowMeasureKind::ObservedWindowOnly,
+                None,
+                None,
+                Some(QuotaWindowSourceKind::ObservedFallback),
+                Some(resets_5h),
+            ),
+        };
+
         windows.push(UsageQuotaWindow {
             provider_id: driver_id.clone(),
             provider_display_name: display_name.clone(),
             window_id: "5h".to_owned(),
             window_label: "セッション (5h)".to_owned(),
-            measure_kind: QuotaWindowMeasureKind::ObservedWindowOnly,
-            remaining_percent: None,
-            used_percent: None,
-            source_kind: None,
+            measure_kind: measure_5h,
+            remaining_percent: rem_pct_5h,
+            used_percent: used_pct_5h,
+            source_kind: source_5h,
             used_value: used_5h,
             limit_value: None,
             value_unit: "tokens".to_owned(),
-            resets_at_ms: Some(resets_5h),
+            resets_at_ms: eff_resets_5h,
         });
+
+        let secondary_win = if is_codex {
+            codex_telemetry.and_then(|t| t.secondary)
+        } else {
+            None
+        };
+        let (measure_7d, used_pct_7d, rem_pct_7d, source_7d, eff_resets_7d) = match secondary_win {
+            Some(win) => (
+                QuotaWindowMeasureKind::ExactLimit,
+                Some(win.used_percent),
+                Some((100.0 - win.used_percent).clamp(0.0, 100.0)),
+                Some(QuotaWindowSourceKind::OfficialTelemetry),
+                win.resets_at_ms.or(Some(resets_7d)),
+            ),
+            None => (
+                QuotaWindowMeasureKind::ObservedWindowOnly,
+                None,
+                None,
+                Some(QuotaWindowSourceKind::ObservedFallback),
+                Some(resets_7d),
+            ),
+        };
 
         windows.push(UsageQuotaWindow {
             provider_id: driver_id,
             provider_display_name: display_name,
             window_id: "weekly".to_owned(),
             window_label: "週間 (7d)".to_owned(),
-            measure_kind: QuotaWindowMeasureKind::ObservedWindowOnly,
-            remaining_percent: None,
-            used_percent: None,
-            source_kind: None,
+            measure_kind: measure_7d,
+            remaining_percent: rem_pct_7d,
+            used_percent: used_pct_7d,
+            source_kind: source_7d,
             used_value: used_7d,
             limit_value: None,
             value_unit: "tokens".to_owned(),
-            resets_at_ms: Some(resets_7d),
+            resets_at_ms: eff_resets_7d,
         });
     }
 
@@ -2141,12 +2308,11 @@ mod tests {
         let windows = build_quota_windows(
             now_ms,
             Some(&active),
-            Some(40_000),
-            Some(200_000),
             &drivers,
             &display_map,
             &rolling_5h,
             &rolling_7d,
+            None,
         );
 
         let harness_cost = windows
@@ -2157,14 +2323,18 @@ mod tests {
             harness_cost.measure_kind,
             QuotaWindowMeasureKind::ExactLimit
         );
+        assert_eq!(
+            harness_cost.source_kind,
+            Some(QuotaWindowSourceKind::HarnessBudget)
+        );
+        assert!((harness_cost.used_percent.expect("used_pct") - 25.0).abs() < 1e-6);
         assert!((harness_cost.remaining_percent.expect("pct") - 75.0).abs() < 1e-6);
 
-        let ctx_win = windows
-            .iter()
-            .find(|w| w.window_id == "context_window")
-            .expect("context_window");
-        assert_eq!(ctx_win.measure_kind, QuotaWindowMeasureKind::ExactLimit);
-        assert!((ctx_win.remaining_percent.expect("pct") - 80.0).abs() < 1e-6);
+        // context_window は上限タブから完全除外される
+        assert!(
+            windows.iter().all(|w| w.window_id != "context_window"),
+            "context_window must never be emitted"
+        );
 
         let codex_5h = windows
             .iter()
@@ -2174,7 +2344,12 @@ mod tests {
             codex_5h.measure_kind,
             QuotaWindowMeasureKind::ObservedWindowOnly
         );
+        assert_eq!(codex_5h.used_percent, None);
         assert_eq!(codex_5h.remaining_percent, None);
+        assert_eq!(
+            codex_5h.source_kind,
+            Some(QuotaWindowSourceKind::ObservedFallback)
+        );
         assert_eq!(codex_5h.used_value, 60_000);
         assert_eq!(
             codex_5h.resets_at_ms,
@@ -2189,7 +2364,12 @@ mod tests {
             codex_weekly.measure_kind,
             QuotaWindowMeasureKind::ObservedWindowOnly
         );
+        assert_eq!(codex_weekly.used_percent, None);
         assert_eq!(codex_weekly.remaining_percent, None);
+        assert_eq!(
+            codex_weekly.source_kind,
+            Some(QuotaWindowSourceKind::ObservedFallback)
+        );
         assert_eq!(codex_weekly.used_value, 600_000);
         assert_eq!(
             codex_weekly.resets_at_ms,
@@ -2205,25 +2385,17 @@ mod tests {
             claude_5h.measure_kind,
             QuotaWindowMeasureKind::ObservedWindowOnly
         );
+        assert_eq!(claude_5h.used_percent, None);
         assert_eq!(claude_5h.remaining_percent, None);
+        assert_eq!(
+            claude_5h.source_kind,
+            Some(QuotaWindowSourceKind::ObservedFallback)
+        );
         assert!(claude_5h.resets_at_ms.is_some());
     }
 
     #[test]
-    fn context_window_sums_cached_tokens_for_claude_and_omits_zero_usage() {
-        // Claude Code CLI (排他報告): input=500, cached=120_000, cache_creation=10_000 -> 130_500
-        let claude_exclusive = is_exclusive_cache_input("claude-cli", Some("claude-sonnet-4-5"));
-        assert!(claude_exclusive);
-        let claude_used =
-            compute_context_window_used_tokens(500, 120_000, 10_000, claude_exclusive);
-        assert_eq!(claude_used, 130_500);
-
-        // OpenAI / Codex (包含報告): input=120_000 (うち cached=100_000), cache_creation=0 -> 120_000
-        let codex_exclusive = is_exclusive_cache_input("acp:codex", Some("gpt-5.4"));
-        assert!(!codex_exclusive);
-        let codex_used = compute_context_window_used_tokens(120_000, 100_000, 0, codex_exclusive);
-        assert_eq!(codex_used, 120_000);
-
+    fn context_window_is_excluded_and_harness_used_percent_clamps_correctly() {
         // uncached_input_tokens: Claude は input >= cached でも減算しない、Codex は減算する
         assert_eq!(
             compute_uncached_input_tokens(500_000, 400_000, true),
@@ -2234,67 +2406,226 @@ mod tests {
             100_000
         );
 
+        // used_percent_from_used_limit の境界値検証（0%, 25%, 100%, 超過クランプ 100%）
+        assert!((used_percent_from_used_limit(0.0, 100.0) - 0.0).abs() < 1e-6);
+        assert!((used_percent_from_used_limit(25.0, 100.0) - 25.0).abs() < 1e-6);
+        assert!((used_percent_from_used_limit(100.0, 100.0) - 100.0).abs() < 1e-6);
+        assert!((used_percent_from_used_limit(250.0, 100.0) - 100.0).abs() < 1e-6);
+
         let now_ms = 1_780_000_000_000u64;
-        let active_claude = SessionUsageBreakdown {
-            session_id: "s_claude".to_owned(),
+        let active_harness = SessionUsageBreakdown {
+            session_id: "s_harness_clamp".to_owned(),
             workspace_id: "ws1".to_owned(),
-            title: "Claude Session".to_owned(),
-            driver_id: "claude-cli".to_owned(),
-            auth_layer: AuthLayer::PlanCli,
-            model_label: Some("claude-sonnet-4-5".to_owned()),
+            title: "Harness Clamp".to_owned(),
+            driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+            auth_layer: AuthLayer::ApiKeyOrIam,
+            model_label: Some("openai::gpt-4.1".to_owned()),
             metrics: UsageMetricsBucket {
-                turn_count: 1,
-                input_tokens: 500,
-                output_tokens: 1_000,
-                cached_input_tokens: 120_000,
-                cache_creation_input_tokens: 10_000,
+                turn_count: 15,
+                input_tokens: 100_000,
+                output_tokens: 5_000,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
                 estimated_cost_usd: 0.0,
                 unpriced_tokens: 0,
             },
             compaction_count: 0,
-            budget_gauge: None,
+            budget_gauge: Some(SessionBudgetGauge {
+                harness_name: "default".to_owned(),
+                limits_configured: true,
+                cost_usd: Some(build_budget_gauge_item(0.0, 10.0)),
+                input_tokens: Some(build_budget_gauge_item(100_000.0, 100_000.0)),
+                turns: Some(build_budget_gauge_item(15.0, 10.0)),
+            }),
         };
         let display_map = HashMap::new();
-
-        // 130_500 / 200_000 -> 残り 34.75%
         let windows = build_quota_windows(
             now_ms,
-            Some(&active_claude),
-            Some(claude_used),
-            Some(200_000),
+            Some(&active_harness),
             &[],
             &display_map,
             &[],
             &[],
+            None,
         );
-        let ctx_win = windows
-            .iter()
-            .find(|w| w.window_id == "context_window")
-            .expect("context_window present");
-        assert_eq!(ctx_win.provider_display_name, "Claude");
-        assert_eq!(ctx_win.used_value, 130_500);
-        assert_eq!(ctx_win.limit_value, Some(200_000));
-        assert!((ctx_win.remaining_percent.expect("pct") - 34.75).abs() < 1e-6);
 
-        // イベント 0 件（None）や占有 0（Some(0)）では context_window を出力しない
-        for zero_used in [None, Some(0)] {
-            let empty_windows = build_quota_windows(
-                now_ms,
-                Some(&active_claude),
-                zero_used,
-                Some(200_000),
-                &[],
-                &display_map,
-                &[],
-                &[],
-            );
-            assert!(
-                empty_windows
-                    .iter()
-                    .all(|w| w.window_id != "context_window"),
-                "context_window must not be emitted when used={zero_used:?}"
-            );
-        }
+        assert!(windows.iter().all(|w| w.window_id != "context_window"));
+
+        let cost = windows
+            .iter()
+            .find(|w| w.window_id == "harness_cost")
+            .expect("harness_cost");
+        assert!((cost.used_percent.expect("cost used_pct") - 0.0).abs() < 1e-6);
+        assert!((cost.remaining_percent.expect("cost rem_pct") - 100.0).abs() < 1e-6);
+        assert_eq!(cost.source_kind, Some(QuotaWindowSourceKind::HarnessBudget));
+
+        let tokens = windows
+            .iter()
+            .find(|w| w.window_id == "harness_input_tokens")
+            .expect("harness_input_tokens");
+        assert!((tokens.used_percent.expect("tokens used_pct") - 100.0).abs() < 1e-6);
+        assert!((tokens.remaining_percent.expect("tokens rem_pct") - 0.0).abs() < 1e-6);
+        assert_eq!(
+            tokens.source_kind,
+            Some(QuotaWindowSourceKind::HarnessBudget)
+        );
+
+        let turns = windows
+            .iter()
+            .find(|w| w.window_id == "harness_turns")
+            .expect("harness_turns");
+        assert!((turns.used_percent.expect("turns used_pct") - 100.0).abs() < 1e-6);
+        assert!((turns.remaining_percent.expect("turns rem_pct") - 0.0).abs() < 1e-6);
+        assert_eq!(
+            turns.source_kind,
+            Some(QuotaWindowSourceKind::HarnessBudget)
+        );
+    }
+
+    #[test]
+    fn codex_local_telemetry_parses_rollout_tail_and_handles_fallback_cases() {
+        let now_ms = 1_780_000_000_000u64;
+        let future_5h_sec = (now_ms + 3 * MS_PER_HOUR) / 1_000;
+        let future_weekly_sec = (now_ms + 5 * MS_PER_DAY) / 1_000;
+        let expired_sec = (now_ms - MS_PER_HOUR) / 1_000;
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "nexum-codex-telemetry-test-{}-{}",
+            std::process::id(),
+            unix_time_ms()
+        ));
+        let sessions_dir = tmp_root.join("2026").join("12").join("16");
+        std::fs::create_dir_all(&sessions_dir).expect("create temp sessions dir");
+
+        // 破損行 + 古い token_count + 最新 token_count を含む合成 rollout JSONL
+        let rollout_path = sessions_dir.join("rollout-2026-12-16T01-00-00.jsonl");
+        let lines = [
+            r#"{"type":"session_meta","payload":{"id":"s1"}}"#.to_owned(),
+            "{corrupted json line".to_owned(),
+            format!(
+                r#"{{"type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":12.5,"window_minutes":300,"resets_at":{future_5h_sec}}},"secondary":{{"used_percent":20.0,"window_minutes":10080,"resets_at":{future_weekly_sec}}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":37.5,"window_minutes":300,"resets_at":{future_5h_sec}}},"secondary":{{"used_percent":62.0,"window_minutes":10080,"resets_at":{future_weekly_sec}}}}}}}}}"#
+            ),
+            "trailing broken line without brace".to_owned(),
+        ];
+        std::fs::write(&rollout_path, lines.join("\n")).expect("write rollout jsonl");
+
+        let telemetry =
+            read_codex_local_telemetry_from_dirs(std::slice::from_ref(&tmp_root), now_ms)
+                .expect("telemetry parsed");
+        let primary = telemetry.primary.expect("primary");
+        assert!((primary.used_percent - 37.5).abs() < 1e-6);
+        assert_eq!(primary.resets_at_ms, Some(future_5h_sec * 1_000));
+        let secondary = telemetry.secondary.expect("secondary");
+        assert!((secondary.used_percent - 62.0).abs() < 1e-6);
+        assert_eq!(secondary.resets_at_ms, Some(future_weekly_sec * 1_000));
+
+        // build_quota_windows に渡すと Codex は ExactLimit + OfficialTelemetry、Claude は ObservedFallback
+        let drivers = vec![
+            DriverDescriptor {
+                driver_id: "acp:codex".to_owned(),
+                display_name: "Codex".to_owned(),
+                capabilities: DriverCapabilities {
+                    supports_streaming: true,
+                    supports_native_resume: true,
+                    supports_fork_session: false,
+                    supports_cancel: true,
+                    supports_remote_target: false,
+                    auth_layer: AuthLayer::PlanCli,
+                },
+                availability: DriverAvailability {
+                    available: true,
+                    resolved_command: Some("codex".to_owned()),
+                    reason: None,
+                },
+            },
+            DriverDescriptor {
+                driver_id: "claude-cli".to_owned(),
+                display_name: "Claude".to_owned(),
+                capabilities: DriverCapabilities {
+                    supports_streaming: true,
+                    supports_native_resume: true,
+                    supports_fork_session: true,
+                    supports_cancel: true,
+                    supports_remote_target: false,
+                    auth_layer: AuthLayer::PlanCli,
+                },
+                availability: DriverAvailability {
+                    available: true,
+                    resolved_command: Some("claude".to_owned()),
+                    reason: None,
+                },
+            },
+        ];
+        let display_map = HashMap::new();
+        let windows = build_quota_windows(
+            now_ms,
+            None,
+            &drivers,
+            &display_map,
+            &[],
+            &[],
+            Some(&telemetry),
+        );
+
+        let codex_5h = windows
+            .iter()
+            .find(|w| w.provider_id == "acp:codex" && w.window_id == "5h")
+            .expect("codex 5h");
+        assert_eq!(codex_5h.measure_kind, QuotaWindowMeasureKind::ExactLimit);
+        assert_eq!(
+            codex_5h.source_kind,
+            Some(QuotaWindowSourceKind::OfficialTelemetry)
+        );
+        assert!((codex_5h.used_percent.expect("used") - 37.5).abs() < 1e-6);
+        assert!((codex_5h.remaining_percent.expect("rem") - 62.5).abs() < 1e-6);
+        assert_eq!(codex_5h.resets_at_ms, Some(future_5h_sec * 1_000));
+
+        let codex_weekly = windows
+            .iter()
+            .find(|w| w.provider_id == "acp:codex" && w.window_id == "weekly")
+            .expect("codex weekly");
+        assert_eq!(
+            codex_weekly.measure_kind,
+            QuotaWindowMeasureKind::ExactLimit
+        );
+        assert_eq!(
+            codex_weekly.source_kind,
+            Some(QuotaWindowSourceKind::OfficialTelemetry)
+        );
+        assert!((codex_weekly.used_percent.expect("used") - 62.0).abs() < 1e-6);
+        assert!((codex_weekly.remaining_percent.expect("rem") - 38.0).abs() < 1e-6);
+
+        let claude_5h = windows
+            .iter()
+            .find(|w| w.provider_id == "claude-cli" && w.window_id == "5h")
+            .expect("claude 5h");
+        assert_eq!(
+            claude_5h.measure_kind,
+            QuotaWindowMeasureKind::ObservedWindowOnly
+        );
+        assert_eq!(
+            claude_5h.source_kind,
+            Some(QuotaWindowSourceKind::ObservedFallback)
+        );
+        assert_eq!(claude_5h.used_percent, None);
+
+        // 期限切れのテレメトリは無視されて None を返す
+        let expired_line = format!(
+            r#"{{"type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":99.0,"window_minutes":300,"resets_at":{expired_sec}}},"secondary":{{"used_percent":88.0,"window_minutes":10080,"resets_at":{expired_sec}}}}}}}}}"#
+        );
+        std::fs::write(&rollout_path, expired_line).expect("write expired rollout");
+        assert!(
+            read_codex_local_telemetry_from_dirs(std::slice::from_ref(&tmp_root), now_ms).is_none()
+        );
+
+        // 不在ディレクトリでもパニックせず None を返す
+        let missing = tmp_root.join("nonexistent-dir");
+        assert!(read_codex_local_telemetry_from_dirs(&[missing], now_ms).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
     #[test]
@@ -2369,5 +2700,134 @@ mod tests {
             format_provider_display_name("acp:opencode", &empty),
             "OpenCode"
         );
+    }
+
+    #[test]
+    fn codex_tail_readonly_skips_partial_leading_line_across_utf8_boundary_over_64kib() {
+        let now_ms = 1_780_000_000_000u64;
+        let future_ms = now_ms + 2 * MS_PER_HOUR;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nexum-codex-tail-utf8-{}-{}",
+            std::process::id(),
+            unix_time_ms()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let path = tmp_dir.join("rollout-large.jsonl");
+
+        // 64 KiB 超のファイルを作成し、先頭シーク位置がマルチバイト UTF-8 文字の途中に当たるようにする
+        let mut content = String::new();
+        let jp_line = format!(
+            r#"{{"type":"session_meta","note":"{}"}}"#,
+            "日本語マルチバイト境界テスト".repeat(10)
+        );
+        while content.len() < (CODEX_TAIL_MAX_BYTES as usize) + 4096 {
+            content.push_str(&jp_line);
+            content.push('\n');
+        }
+        content.push_str(&format!(
+            r#"{{"type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":41.5,"window_minutes":300,"resets_at":{future_ms}}}}}}}}}"#
+        ));
+        content.push('\n');
+        std::fs::write(&path, content.as_bytes()).expect("write large rollout");
+
+        let tail = read_file_tail_readonly(&path, CODEX_TAIL_MAX_BYTES).expect("read tail");
+        // 先頭途切れ行が破棄されているため、先頭は完全な JSON 行（'{'）から始まる
+        assert!(
+            tail.starts_with(b"{"),
+            "partial leading line must be skipped"
+        );
+        let parsed = parse_codex_rate_limits_from_tail(&tail, now_ms).expect("parse tail");
+        let primary = parsed.primary.expect("primary");
+        assert!((primary.used_percent - 41.5).abs() < 1e-6);
+        // ミリ秒エポックはそのまま保持される（1000 倍されない）
+        assert_eq!(primary.resets_at_ms, Some(future_ms));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn codex_rate_limit_window_handles_ms_resets_and_clamps_invalid_percentages() {
+        let now_ms = 1_780_000_000_000u64;
+        let future_ms = now_ms + 3 * MS_PER_HOUR;
+
+        // >100 は 100.0 にクランプ、ミリ秒 resets_at はそのまま保持
+        let over = serde_json::json!({
+            "used_percent": 150.0,
+            "window_minutes": 300,
+            "resets_at": future_ms
+        });
+        let win = parse_codex_rate_limit_window(&over, now_ms).expect("clamped");
+        assert!((win.used_percent - 100.0).abs() < 1e-6);
+        assert_eq!(win.resets_at_ms, Some(future_ms));
+
+        // 負数や非数値（null/文字列）は None
+        let neg = serde_json::json!({
+            "used_percent": -5.0,
+            "resets_at": future_ms
+        });
+        assert!(parse_codex_rate_limit_window(&neg, now_ms).is_none());
+
+        // used_percent_from_used_limit の NaN / 負数 / >100 クランプ
+        assert_eq!(used_percent_from_used_limit(f64::NAN, 100.0), 0.0);
+        assert_eq!(used_percent_from_used_limit(-10.0, 100.0), 0.0);
+        assert_eq!(used_percent_from_used_limit(10.0, f64::NAN), 0.0);
+        assert_eq!(used_percent_from_used_limit(180.0, 100.0), 100.0);
+    }
+
+    #[test]
+    fn codex_telemetry_prefers_newer_mtime_and_scans_over_256_files_descending() {
+        let now_ms = 1_780_000_000_000u64;
+        let future_sec = (now_ms + 4 * MS_PER_HOUR) / 1_000;
+        let tmp_root = std::env::temp_dir().join(format!(
+            "nexum-codex-desc-scan-{}-{}",
+            std::process::id(),
+            unix_time_ms()
+        ));
+
+        // 1. 2025/01/01 に 270 件（> CODEX_MAX_SCAN_FILES = 256）の古い rollout を作成
+        let old_dir = tmp_root.join("2025").join("01").join("01");
+        std::fs::create_dir_all(&old_dir).expect("create old dir");
+        let old_payload = format!(
+            r#"{{"type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":11.0,"resets_at":{future_sec}}}}}}}}}"#
+        );
+        for i in 0..270 {
+            let p = old_dir.join(format!("rollout-2025-01-01-{i:04}.jsonl"));
+            std::fs::write(&p, &old_payload).expect("write old rollout");
+        }
+
+        // 2. 2026/12/16 に最新 rollout を 2 件作成し、mtime 比較も検証する
+        let new_dir = tmp_root.join("2026").join("12").join("16");
+        std::fs::create_dir_all(&new_dir).expect("create new dir");
+        let older_new = new_dir.join("rollout-2026-12-16T01-00-00.jsonl");
+        std::fs::write(
+            &older_new,
+            format!(
+                r#"{{"type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":22.0,"resets_at":{future_sec}}}}}}}}}"#
+            ),
+        )
+        .expect("write older_new");
+
+        // 明確に新しい mtime を付与するためわずかに待機してから最新ファイルを書き込む
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let newest = new_dir.join("rollout-2026-12-16T02-00-00.jsonl");
+        std::fs::write(
+            &newest,
+            format!(
+                r#"{{"type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":77.0,"resets_at":{future_sec}}}}}}}}}"#
+            ),
+        )
+        .expect("write newest");
+
+        let telemetry =
+            read_codex_local_telemetry_from_dirs(std::slice::from_ref(&tmp_root), now_ms)
+                .expect("telemetry found via descending scan");
+        let primary = telemetry.primary.expect("primary");
+        assert!(
+            (primary.used_percent - 77.0).abs() < 1e-6,
+            "expected newest 2026 file (77.0%), got {}",
+            primary.used_percent
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

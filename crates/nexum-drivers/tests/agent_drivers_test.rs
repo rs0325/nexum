@@ -1840,3 +1840,102 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
         Err(DriverError::InvalidState(_))
     ));
 }
+
+#[tokio::test]
+async fn acpのpermission_mode切替が自動承認と自動拒否と人間承認を正しく制御する() {
+    let _env_read = ENV_LOCK.read().await;
+    let workdir = make_temp_workdir("acp-permission-modes");
+    let bin = mock_cli_binary().to_string_lossy().into_owned();
+    let driver = AcpDriver::new(
+        "acp:perm-modes",
+        "ACP Perm Modes",
+        bin,
+        vec!["--mode".to_owned(), "acp".to_owned()],
+    );
+
+    let (tx, mut rx) = mpsc::channel(128);
+    let mut spec = local_spec("acp:perm-modes", &workdir);
+    spec.permission_mode = nexum_contracts::PermissionMode::FullAccess;
+    let session = driver
+        .start_session(spec, tx)
+        .await
+        .expect("start acp session");
+
+    // 1. FullAccess: AttentionRequired を出さずに AllowAlways で自動応答
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "pm-full".to_owned(),
+            prompt: "[PERMISSION] full access".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::FullAccess,
+        })
+        .await
+        .expect("send pm-full");
+    let (ev_full, stop_full) = collect_until_turn_finished(&mut rx, "pm-full").await;
+    assert_eq!(stop_full, TurnStopReason::Completed);
+    assert!(
+        !ev_full
+            .iter()
+            .any(|ev| matches!(ev, NormalizedAgentEvent::AttentionRequired { .. })),
+        "FullAccess must not emit AttentionRequired"
+    );
+    assert_eq!(collect_text(&ev_full), "perm:selected:allow_always");
+
+    // 2. Auto: 安全な echo hi は AttentionRequired なしで AllowOnce で自動応答
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "pm-auto".to_owned(),
+            prompt: "[PERMISSION] auto safe".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::Auto,
+        })
+        .await
+        .expect("send pm-auto");
+    let (ev_auto, stop_auto) = collect_until_turn_finished(&mut rx, "pm-auto").await;
+    assert_eq!(stop_auto, TurnStopReason::Completed);
+    assert!(
+        !ev_auto
+            .iter()
+            .any(|ev| matches!(ev, NormalizedAgentEvent::AttentionRequired { .. })),
+        "Auto safe command must not emit AttentionRequired"
+    );
+    assert_eq!(collect_text(&ev_auto), "perm:selected:allow_once");
+
+    // 3. Plan: コマンド実行は AttentionRequired なしで RejectOnce 応答
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "pm-plan".to_owned(),
+            prompt: "[PERMISSION] plan reject".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::Plan,
+        })
+        .await
+        .expect("send pm-plan");
+    let (ev_plan, stop_plan) = collect_until_turn_finished(&mut rx, "pm-plan").await;
+    assert_eq!(stop_plan, TurnStopReason::Completed);
+    assert!(
+        !ev_plan
+            .iter()
+            .any(|ev| matches!(ev, NormalizedAgentEvent::AttentionRequired { .. })),
+        "Plan mode must auto-reject without AttentionRequired"
+    );
+    assert_eq!(collect_text(&ev_plan), "perm:selected:reject_once");
+
+    // 4. AutoEdit: run_shell_command はコマンド実行なので AttentionRequired を送出
+    session
+        .send_turn(DriverTurnInput {
+            turn_id: "pm-autoedit".to_owned(),
+            prompt: "[PERMISSION] autoedit asks shell".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::AutoEdit,
+        })
+        .await
+        .expect("send pm-autoedit");
+    let (att_id, kind, ..) = wait_for_attention_required(&mut rx, "pm-autoedit").await;
+    assert_eq!(kind, Some(AttentionKind::ToolApproval));
+    session
+        .resolve_attention(&att_id, AttentionDecision::Approve)
+        .await
+        .expect("resolve pm-autoedit");
+    let (ev_ae, stop_ae) = collect_until_turn_finished(&mut rx, "pm-autoedit").await;
+    assert_eq!(stop_ae, TurnStopReason::Completed);
+    assert_eq!(collect_text(&ev_ae), "perm:selected:allow_once");
+
+    session.shutdown().await.expect("shutdown acp session");
+}

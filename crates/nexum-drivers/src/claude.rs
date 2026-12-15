@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use nexum_contracts::{
     AuthLayer, DriverAvailability, DriverCapabilities, DriverTurnInput, ExecutionTarget,
-    NormalizedAgentEvent, TurnStopReason,
+    NormalizedAgentEvent, PermissionMode, TurnStopReason,
 };
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
 use nexum_core::presets::ExternalAgentPreset;
@@ -257,25 +257,16 @@ impl LiveSession for ClaudeLiveSession {
             payload_line.push('\n');
 
             let use_fork = guard.pending_fork_session && resume_id.is_some();
-            let filtered_args = filter_preset_args(
+            let turn_args = build_claude_turn_args(
                 &self.config.args,
-                resume_id.is_some(),
-                use_fork || resume_id.is_some(),
-                self.model_override.is_some(),
+                resume_id.as_deref(),
+                use_fork,
+                self.model_override.as_deref(),
+                input.permission_mode,
             );
 
             let mut cmd = Command::new(&self.config.command);
-            cmd.args(&filtered_args);
-
-            if let Some(id) = resume_id.as_deref() {
-                cmd.arg("--resume").arg(id);
-            }
-            if use_fork {
-                cmd.arg("--fork-session");
-            }
-            if let Some(model) = self.model_override.as_deref() {
-                cmd.arg("--model").arg(model);
-            }
+            cmd.args(&turn_args);
 
             cmd.current_dir(&self.working_dir)
                 .stdin(Stdio::piped())
@@ -409,11 +400,58 @@ impl LiveSession for ClaudeLiveSession {
     }
 }
 
+/// `PermissionMode` に対応する Claude Code CLI の `--permission-mode` 引数値を返す。
+///
+/// `ApprovalRequired` は全 CLI バージョン互換の安全な既定承認動作とするため `None` を返す。
+pub fn permission_mode_cli_value(mode: PermissionMode) -> Option<&'static str> {
+    match mode {
+        PermissionMode::ApprovalRequired => None,
+        PermissionMode::AutoEdit => Some("acceptEdits"),
+        PermissionMode::Auto => Some("auto"),
+        PermissionMode::FullAccess => Some("bypassPermissions"),
+        PermissionMode::Plan => Some("plan"),
+    }
+}
+
+fn build_claude_turn_args(
+    preset_args: &[String],
+    resume_id: Option<&str>,
+    use_fork: bool,
+    model_override: Option<&str>,
+    permission_mode: PermissionMode,
+) -> Vec<String> {
+    let permission_cli_value = permission_mode_cli_value(permission_mode);
+    let mut args = filter_preset_args(
+        preset_args,
+        resume_id.is_some(),
+        use_fork || resume_id.is_some(),
+        model_override.is_some(),
+        true,
+    );
+    if let Some(id) = resume_id {
+        args.push("--resume".to_owned());
+        args.push(id.to_owned());
+    }
+    if use_fork {
+        args.push("--fork-session".to_owned());
+    }
+    if let Some(model) = model_override {
+        args.push("--model".to_owned());
+        args.push(model.to_owned());
+    }
+    if let Some(perm) = permission_cli_value {
+        args.push("--permission-mode".to_owned());
+        args.push(perm.to_owned());
+    }
+    args
+}
+
 fn filter_preset_args(
     args: &[String],
     strip_resume: bool,
     strip_fork: bool,
     strip_model: bool,
+    strip_permission_mode: bool,
 ) -> Vec<String> {
     let mut filtered = Vec::with_capacity(args.len());
     let mut skip_next = false;
@@ -441,6 +479,15 @@ fn filter_preset_args(
                 continue;
             }
             if arg.starts_with("--model=") {
+                continue;
+            }
+        }
+        if strip_permission_mode {
+            if arg == "--permission-mode" {
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with("--permission-mode=") {
                 continue;
             }
         }
@@ -1369,5 +1416,96 @@ mod tests {
 
         session.shutdown().await.expect("shutdown claude session");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn permission_mode全5モードで期待されるclaude_cli引数が組み立てられる() {
+        let base_args: Vec<String> = vec!["-p".to_owned(), "--verbose".to_owned()];
+
+        let approval_args = build_claude_turn_args(
+            &base_args,
+            None,
+            false,
+            None,
+            PermissionMode::ApprovalRequired,
+        );
+        assert_eq!(approval_args, vec!["-p", "--verbose"]);
+        assert!(!approval_args.iter().any(|a| a == "--permission-mode"));
+
+        let auto_edit_args =
+            build_claude_turn_args(&base_args, None, false, None, PermissionMode::AutoEdit);
+        assert_eq!(
+            auto_edit_args,
+            vec!["-p", "--verbose", "--permission-mode", "acceptEdits"]
+        );
+
+        let auto_args = build_claude_turn_args(&base_args, None, false, None, PermissionMode::Auto);
+        assert_eq!(
+            auto_args,
+            vec!["-p", "--verbose", "--permission-mode", "auto"]
+        );
+
+        let full_access_args =
+            build_claude_turn_args(&base_args, None, false, None, PermissionMode::FullAccess);
+        assert_eq!(
+            full_access_args,
+            vec!["-p", "--verbose", "--permission-mode", "bypassPermissions"]
+        );
+
+        let plan_args = build_claude_turn_args(&base_args, None, false, None, PermissionMode::Plan);
+        assert_eq!(
+            plan_args,
+            vec!["-p", "--verbose", "--permission-mode", "plan"]
+        );
+
+        // プリセット側に既存の --permission-mode があっても重複せず上書きされる
+        let preset_with_perm = vec![
+            "-p".to_owned(),
+            "--permission-mode".to_owned(),
+            "plan".to_owned(),
+            "--permission-mode=auto".to_owned(),
+        ];
+        let overridden = build_claude_turn_args(
+            &preset_with_perm,
+            Some("ext-1"),
+            true,
+            Some("claude-sonnet-4-5"),
+            PermissionMode::FullAccess,
+        );
+        assert_eq!(
+            overridden,
+            vec![
+                "-p",
+                "--resume",
+                "ext-1",
+                "--fork-session",
+                "--model",
+                "claude-sonnet-4-5",
+                "--permission-mode",
+                "bypassPermissions",
+            ]
+        );
+
+        // ApprovalRequired でもプリセット側の --permission-mode を完全に除去し権限漏洩を防ぐ
+        let preset_with_bypass = vec![
+            "-p".to_owned(),
+            "--permission-mode".to_owned(),
+            "bypassPermissions".to_owned(),
+            "--permission-mode=auto".to_owned(),
+            "--verbose".to_owned(),
+        ];
+        let approval_sanitized = build_claude_turn_args(
+            &preset_with_bypass,
+            None,
+            false,
+            None,
+            PermissionMode::ApprovalRequired,
+        );
+        assert_eq!(approval_sanitized, vec!["-p", "--verbose"]);
+        assert!(
+            !approval_sanitized
+                .iter()
+                .any(|a| a == "--permission-mode" || a.starts_with("--permission-mode="))
+        );
     }
 }

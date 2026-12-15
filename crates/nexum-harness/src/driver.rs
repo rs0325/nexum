@@ -14,7 +14,7 @@ use nexum_contracts::{
     AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, AuthLayer,
     BuiltinToolKind, CompactionTriggerKind, DriverAvailability, DriverCapabilities,
     DriverTurnInput, ExecutionTarget, HarnessConfig, HarnessScope, HookEventKind, ModelRouteSpec,
-    NormalizedAgentEvent, PolicyDecision, PolicyTargetKind, ProviderAuthScheme,
+    NormalizedAgentEvent, PermissionMode, PolicyDecision, PolicyTargetKind, ProviderAuthScheme,
     ProviderPresetDescriptor, ScratchFileRef, SessionCompactionRecord, TurnStopReason,
 };
 use nexum_core::brand::BrandConfig;
@@ -37,7 +37,7 @@ use crate::llm::{
     resolve_compactor_route,
 };
 use crate::mcp::{McpFilterPolicy, RmcpClientPool, parse_mcp_tool_name};
-use crate::policy::{BudgetTracker, PolicyEvaluationInput, PolicyEvaluator};
+use crate::policy::{BudgetTracker, PolicyEvaluationInput, PolicyEvaluator, apply_permission_mode};
 use crate::ports::{
     AttentionBridge, AttentionRequest, BuiltinMcpToolBridge, ChatMessage, ChatRole, HarnessError,
     HookAction, HookExecutor, HookInput, LlmChatRequest, LlmDetailedStreamDelta, LlmStreamDelta,
@@ -752,6 +752,7 @@ impl LiveSession for HarnessLiveSession {
                 data_dir: self.data_dir.clone(),
                 target: self.target.clone(),
                 role: self.role.clone(),
+                permission_mode: input.permission_mode,
                 config: self.config.clone(),
                 route: self.route.clone(),
                 system_prompt,
@@ -958,6 +959,7 @@ struct TurnExecutionContext {
     data_dir: PathBuf,
     target: ExecutionTarget,
     role: Option<String>,
+    permission_mode: PermissionMode,
     config: HarnessConfig,
     route: ModelRouteSpec,
     system_prompt: String,
@@ -1618,15 +1620,17 @@ impl TurnExecutionContext {
             ExecutionTarget::SshLease { .. } => PolicyTargetKind::SshLease,
         };
 
-        let policy_eval = {
-            let state = self.conversation.lock().await;
-            state.policy_evaluator.evaluate(&PolicyEvaluationInput {
-                tool: &call.tool_name,
-                target_kind,
-                command: command_arg,
-                path: path_arg,
-            })
+        let policy_input = PolicyEvaluationInput {
+            tool: &call.tool_name,
+            target_kind,
+            command: command_arg,
+            path: path_arg,
         };
+        let base_eval = {
+            let state = self.conversation.lock().await;
+            state.policy_evaluator.evaluate(&policy_input)
+        };
+        let policy_eval = apply_permission_mode(self.permission_mode, base_eval, &policy_input);
 
         match policy_eval.decision {
             PolicyDecision::Deny => {

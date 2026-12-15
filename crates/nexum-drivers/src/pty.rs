@@ -452,6 +452,19 @@ impl PtyManager {
         rows: u16,
         shell: Option<String>,
     ) -> Result<PtyInfo, PtyError> {
+        self.create_pty_with_session(workspace_id, None, cwd, cols, rows, shell)
+    }
+
+    /// 任意のセッション ID 紐づけ付きで新しいローカル PTY を起動して登録する。
+    pub fn create_pty_with_session(
+        &self,
+        workspace_id: String,
+        session_id: Option<String>,
+        cwd: PathBuf,
+        cols: u16,
+        rows: u16,
+        shell: Option<String>,
+    ) -> Result<PtyInfo, PtyError> {
         let canonical_cwd = validate_pty_cwd(&cwd)?;
         let resolved_shell = resolve_pty_shell(shell.as_deref())?;
         let (clamped_cols, clamped_rows) = clamp_pty_size(cols, rows);
@@ -501,7 +514,7 @@ impl PtyManager {
         let info = PtyInfo {
             pty_id: pty_id.clone(),
             workspace_id,
-            session_id: None,
+            session_id,
             cwd: canonical_cwd.to_string_lossy().into_owned(),
             shell: resolved_shell,
             cols: clamped_cols,
@@ -601,11 +614,12 @@ impl PtyManager {
                 }
                 let root_pid = entry.tracked_root_pid();
                 let root_pids = root_pid.into_iter().collect();
+                let session_id = info.session_id.clone();
                 Some(TrackedPtyEntry {
                     info,
                     root_pid,
                     root_pids,
-                    session_id: None,
+                    session_id,
                 })
             })
             .collect();

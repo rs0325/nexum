@@ -941,3 +941,287 @@ async fn session_hostは600件超の未ackリプレイ中にsync_secretsを先�
         .expect("host join")
         .expect("host ok");
 }
+
+#[tokio::test]
+async fn pty_hostはsession_idを保持しデタッチ再アタッチ後も維持する() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cwd = tmp.path().join("ws_pty_session");
+    std::fs::create_dir_all(&cwd).expect("create cwd");
+
+    let listener = IpcListener::bind_loopback_tcp().await.expect("bind");
+    let transport = listener.transport();
+    let token = WorkerToken::generate().expect("token");
+    let worker_id = "wrk_pty_session_id";
+
+    let host_cfg = PtyHostConfig::new(worker_id);
+    let host_token = token.clone();
+    let host_task = tokio::spawn(async move { run_pty_host(listener, host_token, host_cfg).await });
+
+    let meta = make_metadata(worker_id, WorkerKind::Pty, "pty_ses_1", None, transport);
+    let (client1, _, _events1) = WorkerClient::connect_with_metadata(meta.clone(), &token, 0, None)
+        .await
+        .expect("connect1");
+
+    let resp = client1
+        .send_raw_command(
+            "start_pty",
+            serde_json::json!({
+                "pty_id": "pty_ses_1",
+                "workspace_id": "ws_1",
+                "session_id": "ses_bound_42",
+                "shell": null,
+                "cwd": cwd.to_string_lossy(),
+                "cols": 80,
+                "rows": 24,
+            }),
+        )
+        .await
+        .expect("start_pty raw");
+    assert!(resp.ok, "start_pty failed: {:?}", resp.message);
+    let initial_snap: nexum_worker::PtyAttachSnapshot =
+        serde_json::from_value(resp.payload.expect("payload")).expect("decode snapshot");
+    assert_eq!(
+        initial_snap.info.session_id.as_deref(),
+        Some("ses_bound_42")
+    );
+
+    // デタッチ後に再アタッチしても PtyAttachSnapshot.info.session_id が維持されていること
+    client1.prepare_detach().await.expect("prepare detach");
+
+    let (client2, attach_info, _events2) =
+        WorkerClient::connect_with_metadata(meta, &token, 0, None)
+            .await
+            .expect("reattach client2");
+    let reattached_snap = attach_info.pty_snapshot().expect("reattached pty snapshot");
+    assert_eq!(
+        reattached_snap.info.session_id.as_deref(),
+        Some("ses_bound_42")
+    );
+
+    client2.shutdown().await.expect("shutdown pty worker");
+    timeout(Duration::from_secs(5), host_task)
+        .await
+        .expect("pty host exit timeout")
+        .expect("pty host join")
+        .expect("pty host ok");
+}
+
+#[derive(Default)]
+struct WorkerPermissionRecorder {
+    start_modes: Vec<nexum_contracts::PermissionMode>,
+    turn_modes: Vec<(String, nexum_contracts::PermissionMode)>,
+}
+
+struct WorkerPermissionDriver {
+    recorder: Arc<std::sync::Mutex<WorkerPermissionRecorder>>,
+}
+
+struct WorkerPermissionLiveSession {
+    event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    recorder: Arc<std::sync::Mutex<WorkerPermissionRecorder>>,
+}
+
+impl AgentDriver for WorkerPermissionDriver {
+    fn driver_id(&self) -> &str {
+        "worker-perm-mock"
+    }
+
+    fn display_name(&self) -> &str {
+        "Worker Permission Mock"
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        test_driver_capabilities()
+    }
+
+    fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {
+        Box::pin(async { test_driver_availability() })
+    }
+
+    fn start_session(
+        &self,
+        spec: SessionStartSpec,
+        event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> BoxFuture<'_, Result<Arc<dyn LiveSession>, DriverError>> {
+        let recorder = Arc::clone(&self.recorder);
+        Box::pin(async move {
+            recorder
+                .lock()
+                .unwrap()
+                .start_modes
+                .push(spec.permission_mode);
+            Ok(Arc::new(WorkerPermissionLiveSession { event_tx, recorder })
+                as Arc<dyn LiveSession>)
+        })
+    }
+}
+
+impl LiveSession for WorkerPermissionLiveSession {
+    fn external_session_id(&self) -> Option<String> {
+        None
+    }
+
+    fn send_turn(&self, input: DriverTurnInput) -> BoxFuture<'_, Result<(), DriverError>> {
+        let tx = self.event_tx.clone();
+        let recorder = Arc::clone(&self.recorder);
+        Box::pin(async move {
+            recorder
+                .lock()
+                .unwrap()
+                .turn_modes
+                .push((input.turn_id.clone(), input.permission_mode));
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnStarted {
+                        turn_id: input.turn_id.clone(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnFinished {
+                        turn_id: input.turn_id,
+                        stop_reason: TurnStopReason::Completed,
+                    })
+                    .await;
+            });
+            Ok(())
+        })
+    }
+
+    fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resolve_attention(
+        &self,
+        _attention_id: &str,
+        _decision: AttentionDecision,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn session_hostはstart_sessionとsend_turnのpermission_mode切替をドライバへ伝搬する() {
+    use nexum_contracts::PermissionMode;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace_dir = tmp.path().join("ws_perm");
+    std::fs::create_dir_all(&workspace_dir).expect("create ws");
+
+    let listener = IpcListener::bind_loopback_tcp().await.expect("bind");
+    let transport = listener.transport();
+    let token = WorkerToken::generate().expect("token");
+    let worker_id = "wrk_session_perm";
+
+    let recorder = Arc::new(std::sync::Mutex::new(WorkerPermissionRecorder::default()));
+    let driver: Arc<dyn AgentDriver> = Arc::new(WorkerPermissionDriver {
+        recorder: Arc::clone(&recorder),
+    });
+
+    let host_config = SessionHostConfig::new(worker_id, tmp.path().to_path_buf());
+    let host_token = token.clone();
+    let host_task = tokio::spawn(async move {
+        run_session_host(listener, host_token, host_config, vec![driver]).await
+    });
+
+    let meta = make_metadata(
+        worker_id,
+        WorkerKind::Session,
+        "ses_perm",
+        Some("worker-perm-mock"),
+        transport,
+    );
+
+    let (client, _, mut events) = WorkerClient::connect_with_metadata(meta, &token, 0, None)
+        .await
+        .expect("connect");
+
+    let start_resp = client
+        .send_raw_command(
+            "start_session",
+            json!({
+                "session_id": "ses_perm",
+                "driver_id": "worker-perm-mock",
+                "target": {
+                    "kind": "local",
+                    "working_dir": workspace_dir.to_string_lossy(),
+                },
+                "resume_external_id": null,
+                "fork_session": false,
+                "model_override": null,
+                "harness_name": null,
+                "harness_role": null,
+                "provider_endpoint_overrides": {},
+                "workspace_roots": {},
+                "builtin_mcp_tools": [],
+                "permission_mode": "auto_edit",
+            }),
+        )
+        .await
+        .expect("start_session raw");
+    assert!(
+        start_resp.ok,
+        "start_session failed: {:?}",
+        start_resp.message
+    );
+
+    for (turn_id, mode) in [
+        ("turn_p1", PermissionMode::AutoEdit),
+        ("turn_p2", PermissionMode::Plan),
+        ("turn_p3", PermissionMode::FullAccess),
+    ] {
+        client
+            .send_turn(DriverTurnInput {
+                turn_id: turn_id.to_owned(),
+                prompt: format!("prompt for {turn_id}"),
+                permission_mode: mode,
+            })
+            .await
+            .expect("send turn");
+
+        loop {
+            let ev = timeout(Duration::from_secs(3), events.recv())
+                .await
+                .expect("wait turn finished timeout")
+                .expect("event stream open");
+            if let WorkerClientEvent::SessionEvent(seq_ev) = ev
+                && matches!(
+                    seq_ev.event,
+                    WorkerSessionEvent::Normalized {
+                        event: NormalizedAgentEvent::TurnFinished {
+                            turn_id: ref tid,
+                            stop_reason: TurnStopReason::Completed,
+                        }
+                    } if tid == turn_id
+                )
+            {
+                client.ack(seq_ev.worker_seq).await.expect("ack turn");
+                break;
+            }
+        }
+    }
+
+    {
+        let guard = recorder.lock().unwrap();
+        assert_eq!(guard.start_modes, vec![PermissionMode::AutoEdit]);
+        assert_eq!(
+            guard.turn_modes,
+            vec![
+                ("turn_p1".to_owned(), PermissionMode::AutoEdit),
+                ("turn_p2".to_owned(), PermissionMode::Plan),
+                ("turn_p3".to_owned(), PermissionMode::FullAccess),
+            ]
+        );
+    }
+
+    client.shutdown().await.expect("shutdown worker");
+    timeout(Duration::from_secs(3), host_task)
+        .await
+        .expect("host exit timeout")
+        .expect("host join")
+        .expect("host ok");
+}
