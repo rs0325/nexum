@@ -1,44 +1,148 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { StrictMode } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getAppearanceSettings, resetAppearanceSettingsForTests } from "../appearance/appearanceStore";
 import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
-import "../i18n";
+import i18n from "../i18n";
 import { getSoundSettings, resetSoundSettingsForTests } from "../sound/soundSettingsStore";
 import * as synth from "../sound/soundSynth";
 import SettingsModal from "./SettingsModal";
 
-function renderModal() {
+function renderModal(props: Partial<ComponentProps<typeof SettingsModal>> = {}) {
   const onClose = vi.fn();
-  const view = render(<SettingsModal onClose={onClose} />);
+  const view = render(<SettingsModal onClose={onClose} {...props} />);
   return { ...view, onClose };
 }
 
+function mockDesktopClose(current: DesktopCloseBehavior = "ask") {
+  const getBehavior = vi.fn(async () => ({ behavior: current }));
+  const setBehavior = vi.fn(async (behavior: DesktopCloseBehavior) => ({ behavior }));
+  window.__NEXUM_CLOSE__ = {
+    getBehavior,
+    setBehavior,
+    executeAction: vi.fn(async () => {}),
+    onCloseRequested: () => () => {},
+  };
+  return { getBehavior, setBehavior };
+}
+
+const WEB_TABS = [
+  "一般",
+  "外観・背景",
+  "プロンプト操作",
+  "キーバインド",
+  "通知サウンド",
+  "略語・用語辞書",
+  "遠隔アクセス",
+  "会話の引き継ぎ",
+  "アプリ情報・ライセンス",
+];
+
 const openTab = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await i18n.changeLanguage("ja");
   vi.restoreAllMocks();
   delete window.__NEXUM_CLOSE__;
   localStorage.clear();
   resetAppearanceSettingsForTests();
   resetSoundSettingsForTests();
   resetPromptSettingsForTests();
+  delete document.documentElement.dataset.theme;
 });
 
 describe("SettingsModal", () => {
-  it("縦タブで 3 タブを表示し、Web / PWA では閉じ方タブを出さない", () => {
+  it("縦タブで 9 タブを表示し、Web / PWA では閉じ方タブを出さない", () => {
     const { container, onClose } = renderModal();
-    expect(container.ownerDocument.querySelector("[data-settings-modal-root]")).not.toBeNull();
-    const tablist = screen.getByRole("tablist", { name: "設定" });
+    expect(container.ownerDocument.querySelector('[data-settings-modal-root="true"]')).not.toBeNull();
+    expect(screen.getByRole("dialog", { name: "設定" }).getAttribute("aria-modal")).toBe("true");
+    const tablist = screen.getByRole("tablist", { name: "設定カテゴリ" });
     expect(tablist.getAttribute("aria-orientation")).toBe("vertical");
-    expect(within(tablist).getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["外観・背景", "通知サウンド", "プロンプト操作"]);
+    expect(within(tablist).getAllByRole("tab").map((tab) => tab.textContent)).toEqual(WEB_TABS);
+    expect(screen.getByRole("tab", { name: "一般" }).getAttribute("aria-selected")).toBe("true");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("外観タブで背景モード・画像・不透明度・ドット背景を即時反映する", async () => {
+  it("デスクトップでは閉じ方タブを含む 10 タブを表示する", () => {
+    mockDesktopClose();
     renderModal();
+    const tabs = within(screen.getByRole("tablist")).getAllByRole("tab").map((tab) => tab.textContent);
+    expect(tabs).toEqual([...WEB_TABS.slice(0, 8), "閉じ方・常駐", "アプリ情報・ライセンス"]);
+  });
+
+  it("上下・Home・End キーでタブを移動し、選択とフォーカスを追従させる", () => {
+    renderModal();
+    const general = screen.getByRole("tab", { name: "一般" });
+    general.focus();
+    fireEvent.keyDown(general, { key: "ArrowDown" });
+    const appearance = screen.getByRole("tab", { name: "外観・背景" });
+    expect(appearance.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(appearance);
+    expect(appearance.tabIndex).toBe(0);
+    expect(general.tabIndex).toBe(-1);
+    fireEvent.keyDown(appearance, { key: "ArrowUp" });
+    fireEvent.keyDown(general, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "アプリ情報・ライセンス" }));
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(document.activeElement).toBe(general);
+    fireEvent.keyDown(general, { key: "End" });
+    expect(screen.getByRole("tab", { name: "アプリ情報・ライセンス" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("バックドロップクリックで閉じ、ダイアログ内クリックでは閉じない", () => {
+    const { container, onClose } = renderModal();
+    fireEvent.click(screen.getByRole("dialog"));
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(container.ownerDocument.querySelector("[data-settings-modal-root]")!);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("子要素が Escape を preventDefault した場合はモーダルを閉じない", () => {
+    const { onClose } = renderModal({
+      initialTab: "keybindings",
+      renderKeybindingsTab: () => <input aria-label="キー入力" onKeyDown={(event) => event.preventDefault()} />,
+    });
+    fireEvent.keyDown(screen.getByLabelText("キー入力"), { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("一般タブで表示言語を即時に切り替え、コールバックへ通知する", async () => {
+    const onLanguageChange = vi.fn();
+    renderModal({ onLanguageChange });
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("English"));
+    });
+    expect(onLanguageChange).toHaveBeenCalledWith("en");
+    expect(await screen.findByRole("tab", { name: "General" })).toBeTruthy();
+    expect(i18n.language).toBe("en");
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("日本語"));
+    });
+    await waitFor(() => expect(i18n.language).toBe("ja"));
+    expect(onLanguageChange).toHaveBeenLastCalledWith("ja");
+  });
+
+  it("一般タブのテーマは onThemeChange があれば委ね、無ければ data-theme を書き換える", () => {
+    const onThemeChange = vi.fn();
+    const { unmount } = renderModal({ theme: "dark", onThemeChange });
+    expect((screen.getByLabelText("ダーク") as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByLabelText("ライト"));
+    expect(onThemeChange).toHaveBeenCalledWith("light");
+    expect(document.documentElement.dataset.theme).toBeUndefined();
+    unmount();
+
+    renderModal();
+    fireEvent.click(screen.getByLabelText("ライト"));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect((screen.getByLabelText("ライト") as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("外観タブで背景モード・画像・不透明度・ドット背景を即時反映する", async () => {
+    renderModal({ initialTab: "appearance" });
     expect(screen.queryByLabelText(/画像を選択/)).toBeNull();
 
     fireEvent.click(screen.getByLabelText("全ビュー統一"));
@@ -74,7 +178,7 @@ describe("SettingsModal", () => {
   });
 
   it("許可外の画像形式はエラーを表示して保存しない", async () => {
-    renderModal();
+    renderModal({ initialTab: "appearance" });
     fireEvent.click(screen.getByLabelText("ビュー別"));
     await act(async () => {
       fireEvent.change(screen.getByLabelText("Dock: 画像を選択"), {
@@ -114,16 +218,49 @@ describe("SettingsModal", () => {
     expect(getPromptSettings().sendKeybind).toBe("mod_enter");
     fireEvent.click(screen.getByLabelText("生テキスト"));
     expect(getPromptSettings().defaultMessageViewMode).toBe("raw");
+    expect(screen.queryByText("プロンプト入力モード")).toBeNull();
+  });
+
+  it("プロンプト操作タブで composerInputMode が渡されたときだけ入力モードを切り替えられる", () => {
+    const onComposerInputModeChange = vi.fn();
+    renderModal({ initialTab: "prompt", composerInputMode: "markdown_live", onComposerInputModeChange });
+    expect((screen.getByLabelText("Markdown 自動整形") as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByLabelText("生テキスト (Raw)"));
+    expect(onComposerInputModeChange).toHaveBeenCalledWith("raw");
+  });
+
+  it.each([
+    ["keybindings", "renderKeybindingsTab", "キーバインド"],
+    ["glossary", "renderGlossaryTab", "略語・用語辞書"],
+    ["remoteAccess", "renderRemoteAccessTab", "遠隔アクセス"],
+    ["import", "renderImportTab", "会話の引き継ぎ"],
+    ["about", "renderAboutTab", "アプリ情報・ライセンス"],
+  ] as const)("initialTab=%s で %s スロットを描画する", (initialTab, slot, label) => {
+    renderModal({ initialTab, [slot]: () => <p>slot-{initialTab}</p> });
+    expect(screen.getByRole("tab", { name: label }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tabpanel").textContent).toBe(`slot-${initialTab}`);
+  });
+
+  it("スロット未指定のタブは案内を表示し、アプリ情報は既存画面を埋め込む", async () => {
+    renderModal({ initialTab: "keybindings" });
+    expect(screen.getByRole("tabpanel").textContent).toContain("準備中");
+    openTab("遠隔アクセス");
+    expect(screen.getByRole("tabpanel").textContent).toContain("「遠隔アクセス設定」から開けます。");
+    openTab("会話の引き継ぎ");
+    expect(screen.getByRole("tabpanel").textContent).toContain("「会話を引き継ぐ」から開けます。");
+    openTab("アプリ情報・ライセンス");
+    expect(await screen.findByText("アプリ情報")).toBeTruthy();
+    expect(screen.getByRole("tabpanel").querySelector(".nx-settings-embedded-host [data-about-notices-root]")).not.toBeNull();
+  });
+
+  it("Web / PWA で initialTab=close を指定しても一般タブを開く", () => {
+    renderModal({ initialTab: "close" });
+    expect(screen.queryByRole("tab", { name: "閉じ方・常駐" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "一般" }).getAttribute("aria-selected")).toBe("true");
   });
 
   it("デスクトップでは閉じ方タブに現在値を読み込み、選択を即時同期する", async () => {
-    const setBehavior = vi.fn(async (behavior: DesktopCloseBehavior) => ({ behavior }));
-    window.__NEXUM_CLOSE__ = {
-      getBehavior: vi.fn(async () => ({ behavior: "tray" as const })),
-      setBehavior,
-      executeAction: vi.fn(async () => {}),
-      onCloseRequested: () => () => {},
-    };
+    const { setBehavior } = mockDesktopClose("tray");
     renderModal();
     await act(async () => openTab("閉じ方・常駐"));
     expect((screen.getByLabelText("トレイに格納して常駐") as HTMLInputElement).checked).toBe(true);
@@ -135,14 +272,7 @@ describe("SettingsModal", () => {
   });
 
   it("StrictMode の二重 effect でも閉じ方の現在値を読み込み、ラジオ操作を受け付ける", async () => {
-    const getBehavior = vi.fn(async () => ({ behavior: "ask" as const }));
-    const setBehavior = vi.fn(async (behavior: DesktopCloseBehavior) => ({ behavior }));
-    window.__NEXUM_CLOSE__ = {
-      getBehavior,
-      setBehavior,
-      executeAction: vi.fn(async () => {}),
-      onCloseRequested: () => () => {},
-    };
+    const { getBehavior, setBehavior } = mockDesktopClose();
     render(
       <StrictMode>
         <SettingsModal onClose={vi.fn()} />
@@ -158,5 +288,18 @@ describe("SettingsModal", () => {
     });
     expect(setBehavior).toHaveBeenCalledWith("tray");
     expect(tray.checked).toBe(true);
+  });
+
+  it("デスクトップでは initialTab=close で閉じ方タブを直接開き、StrictMode でも現在値を読み込む", async () => {
+    const { getBehavior } = mockDesktopClose("quit_app");
+    await act(async () => {
+      render(
+        <StrictMode>
+          <SettingsModal onClose={vi.fn()} initialTab="close" />
+        </StrictMode>,
+      );
+    });
+    expect(getBehavior).toHaveBeenCalled();
+    expect((screen.getByLabelText("アプリのみ終了（デーモン継続）") as HTMLInputElement).checked).toBe(true);
   });
 });
