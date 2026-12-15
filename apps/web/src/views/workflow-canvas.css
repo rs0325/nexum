@@ -10,12 +10,57 @@
 
 .canvas-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--nx-space-3);
   padding: var(--nx-space-2) var(--nx-space-3);
   border-bottom: 1px solid var(--nx-border);
   background: var(--nx-surface);
+}
+
+.canvas-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-2);
+}
+
+.canvas-scope-segment {
+  display: inline-flex;
+  overflow: hidden;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+}
+
+.canvas-scope-button {
+  padding: 2px var(--nx-space-2);
+  border: 0;
+  background: transparent;
+  color: var(--nx-text-muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.canvas-scope-button + .canvas-scope-button {
+  border-left: 1px solid var(--nx-border);
+}
+
+.canvas-scope-button:hover {
+  background: var(--nx-surface-hover);
+  color: var(--nx-text);
+}
+
+.canvas-scope-button[aria-pressed="true"] {
+  background: var(--nx-accent-soft);
+  color: var(--nx-accent);
+}
+
+.canvas-project-select {
+  max-width: 200px;
+  font-size: 12px;
 }
 
 .canvas-toolbar-actions {
@@ -57,6 +102,8 @@
   --xy-background-pattern-color: var(--nx-border);
   --xy-edge-stroke: var(--nx-border-strong);
   --xy-edge-stroke-selected: var(--nx-accent);
+  --xy-edge-stroke-width: 2.25px;
+  --xy-edge-stroke-width-selected: 3.25px;
   --xy-edge-label-background-color: var(--nx-surface);
   --xy-edge-label-color: var(--nx-text-muted);
   --xy-handle-background-color: var(--nx-border-strong);
@@ -69,6 +116,15 @@
   --xy-attribution-background-color: color-mix(in srgb, var(--nx-surface) 70%, transparent);
 }
 
+.nx-canvas-flow .react-flow__edge-path {
+  stroke-width: 2.25px;
+}
+
+.nx-canvas-flow .react-flow__edge.selected .react-flow__edge-path,
+.nx-canvas-flow .react-flow__edge:focus .react-flow__edge-path {
+  stroke-width: 3.25px;
+}
+
 .wf-edge-stage_dependency path {
   stroke-dasharray: 6 4;
 }
@@ -77,7 +133,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--nx-space-1);
-  width: 220px;
+  width: 252px;
   padding: var(--nx-space-2) var(--nx-space-3);
   border: 1px solid color-mix(in srgb, var(--tone) 60%, var(--nx-border));
   border-left-width: 4px;
@@ -120,6 +176,8 @@
 }
 
 .wf-node-title {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   font-size: 13px;
   font-weight: 600;
@@ -127,8 +185,33 @@
   white-space: nowrap;
 }
 
+.wf-node-open {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 2px;
+  padding: 0 var(--nx-space-1);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.wf-node-open svg {
+  width: 12px;
+  height: 12px;
+}
+
+.wf-node-model {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-1);
+  min-width: 0;
+}
+
 .wf-node-sub,
-.wf-node-status {
+.wf-node-status,
+.wf-node-workspace,
+.wf-node-timing,
+.wf-node-model-label {
   overflow: hidden;
   color: var(--nx-text-muted);
   text-overflow: ellipsis;
