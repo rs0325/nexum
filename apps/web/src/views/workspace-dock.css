@@ -129,76 +129,16 @@
   height: 26px;
 }
 
-.nx-pane-empty {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--nx-space-4);
-  overflow: auto;
+.nx-split-empty-clean {
+  position: relative;
 }
 
-.nx-pane-empty-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--nx-space-2);
-  width: min(420px, 100%);
-  padding: var(--nx-space-4);
-  border: 1px solid var(--nx-border);
-  border-radius: var(--nx-radius-md);
-  background: var(--nx-surface);
-}
-
-.nx-pane-empty-card h2 {
-  margin: 0;
-  font-size: 14px;
-}
-
-.nx-pane-empty-card p {
-  margin: 0;
-  font-size: 12px;
-}
-
-.nx-pane-session-list {
-  display: flex;
-  flex-direction: column;
-  max-height: 240px;
-  margin: 0;
-  padding: 0;
-  overflow-y: auto;
-  list-style: none;
-}
-
-.nx-pane-session {
-  display: flex;
-  align-items: center;
-  gap: var(--nx-space-2);
-  width: 100%;
-  padding: var(--nx-space-1) var(--nx-space-2);
-  border: 0;
-  border-radius: var(--nx-radius-sm);
-  background: transparent;
-  color: var(--nx-text);
-  text-align: left;
-  cursor: pointer;
-}
-
-.nx-pane-session:hover,
-.nx-pane-session:focus-visible {
-  background: var(--nx-surface-hover);
-}
-
-.nx-pane-session-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.nx-pane-empty-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: var(--nx-space-2);
+.nx-split-empty-close {
+  position: absolute;
+  top: var(--nx-space-1);
+  right: var(--nx-space-1);
+  width: 26px;
+  height: 26px;
 }
 
 .dock-banner {

@@ -35,6 +35,7 @@ import { Icon, ModelIcon } from "../components/icons";
 import { sessionTone } from "../components/sessionTone";
 import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
+import { formatUserErrorMessage } from "../errors/formatUserError";
 import {
   latestContextUsage,
   totalUsage,
@@ -405,7 +406,7 @@ function Notice({ notice }: { notice: SessionNotice }) {
     case "session_error":
       return (
         <p className="inline-notice mono" data-tone="error" role="alert">
-          {t("agent.sessionError", { code: notice.code, message: notice.message })}
+          {formatUserErrorMessage(Object.assign(new Error(notice.message), { code: notice.code }))}
         </p>
       );
   }
@@ -433,52 +434,22 @@ function SessionTiming({ running, startedAtMs, lastOutputAtMs }: { running: bool
   );
 }
 
-function SplitIcon({ direction }: { direction: "right" | "down" }) {
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d={direction === "right" ? "M4 5h16v14H4z M12 5v14" : "M4 5h16v14H4z M4 12h16"} />
-    </svg>
-  );
-}
-
-/** 分割ペインの「右に分割」「下に分割」「ペインを閉じる」。閉じる操作は 2 ペイン以上の時だけ出す。 */
+/** 分割ペインの「ペインを閉じる」。2 ペイン以上の時だけ描画する。 */
 export function PaneActionButtons({ actions }: { actions: PaneActions }) {
   const { t } = useTranslation();
-  const splitTitle = (key: string) => (actions.canSplit ? t(key) : t("splitPane.maxPanesReached"));
+  if (!actions.canClose) return null;
   return (
     <div className="pane-actions">
       <button
         type="button"
         className="icon-button ghost"
-        aria-label={t("splitPane.splitRight")}
-        title={splitTitle("splitPane.splitRight")}
-        disabled={!actions.canSplit}
-        onClick={actions.onSplitRight}
+        aria-label={t("splitPane.closePane")}
+        title={t("splitPane.closePane")}
+        data-pane-close-button=""
+        onClick={actions.onClosePane}
       >
-        <SplitIcon direction="right" />
+        <Icon name="x" />
       </button>
-      <button
-        type="button"
-        className="icon-button ghost"
-        aria-label={t("splitPane.splitDown")}
-        title={splitTitle("splitPane.splitDown")}
-        disabled={!actions.canSplit}
-        onClick={actions.onSplitDown}
-      >
-        <SplitIcon direction="down" />
-      </button>
-      {actions.canClose && (
-        <button
-          type="button"
-          className="icon-button ghost"
-          aria-label={t("splitPane.closePane")}
-          title={t("splitPane.closePane")}
-          data-pane-close-button=""
-          onClick={actions.onClosePane}
-        >
-          <Icon name="x" />
-        </button>
-      )}
     </div>
   );
 }
@@ -712,7 +683,7 @@ export function AgentSessionPanel({
         .then(
           (staged) => updateAttachment(id, { staging: false, stagedId: staged.attachment_id, kind: staged.kind }),
           (err: unknown) => {
-            const message = err instanceof Error ? err.message : String(err);
+            const message = formatUserErrorMessage(err);
             updateAttachment(id, { staging: false, error: message });
             setAttachError(t("agent.attachmentFailed", { name: file.name, message }));
           },
@@ -786,7 +757,7 @@ export function AgentSessionPanel({
       }
     },
     onAddFiles: addFiles,
-    onError: setAttachError,
+    onError: (msg) => setAttachError(formatUserErrorMessage(msg)),
     disabled: composerDisabled,
     maxFileBytes: MAX_ATTACHMENT_BYTES,
     onFileSizeExceeded: reportTooLarge,
@@ -962,7 +933,11 @@ export function AgentSessionPanel({
       }),
     );
 
-  const error = attachError ?? action.error ?? settingAction.error ?? voice.error;
+  const actionFailure = action.failure ?? settingAction.failure;
+  const error =
+    attachError ??
+    (actionFailure === null ? null : formatUserErrorMessage(actionFailure)) ??
+    (voice.error ? formatUserErrorMessage(voice.error) : null);
   const voiceLabel = !voice.supported ? t("composer.voiceUnsupported") : t(voice.listening ? "composer.voiceStop" : "composer.voiceStart");
 
   return (
@@ -1008,7 +983,11 @@ export function AgentSessionPanel({
         >
           {loadError && !timeline ? (
             <div className="panel-placeholder" role="alert">
-              <p className="mono">{t("agent.loadFailed", { message: loadError })}</p>
+              <p className="mono">
+                {t("agent.loadFailed", {
+                  message: formatUserErrorMessage(loadError === "unauthorized" ? { code: "unauthorized" } : loadError),
+                })}
+              </p>
               <button type="button" className="button" onClick={() => void store.ensureSessionEvents(sessionId)}>
                 <Icon name="refresh" />
                 {t("agent.retry")}
@@ -1092,7 +1071,7 @@ export function AgentSessionPanel({
           onAddFiles={addFiles}
           onAddDirectory={addDirectory}
           onPickDirectoryFallback={() => setBrowsingFolder(true)}
-          onDirectoryError={(err) => setAttachError(err instanceof Error ? err.message : String(err))}
+          onDirectoryError={(err) => setAttachError(formatUserErrorMessage(err))}
           maxFileBytes={MAX_ATTACHMENT_BYTES}
           onFileSizeExceeded={reportTooLarge}
           onRemove={removeAttachment}

@@ -35,7 +35,6 @@ import {
   computeSplitGeometry,
   countLeaves,
   focusPane,
-  MAX_SPLIT_PANES,
   openPanelInLayout,
   parseWorkspaceLayout,
   resizeBranch,
@@ -160,7 +159,7 @@ function PanelBody({ panel, workspaceId, onOpenInbox, onReplace }: PanelBodyProp
   }
 }
 
-/** セッション以外のパネルへ付ける、タイトルと分割操作だけの薄いヘッダ。 */
+/** セッション以外のパネルへ付ける、タイトルと閉鎖操作だけの薄いヘッダ。 */
 function PaneHeader({ panel, actions }: { panel: DockPanelDescriptor; actions: PaneActions }) {
   const { t } = useTranslation();
   const title = useCoreState((state) => panelTitle(panel.ref, state, t));
@@ -172,59 +171,23 @@ function PaneHeader({ panel, actions }: { panel: DockPanelDescriptor; actions: P
   );
 }
 
-/** 空ペイン。同じワークスペースのセッションから表示対象を選ぶ。 */
-function EmptyPane({
-  workspaceId,
-  actions,
-  onPick,
-  onRequestNewSession,
-}: {
-  workspaceId: string;
-  actions: PaneActions;
-  onPick: (sessionId: string) => void;
-  onRequestNewSession?: (workspaceId: string) => void;
-}) {
+/** パネル未割当のペイン。案内は出さず、複数ペイン時だけ閉じるボタンを置く。 */
+function EmptyCleanPane({ actions }: { actions: PaneActions }) {
   const { t } = useTranslation();
-  const sessions = useCoreState((state) => state.sessions);
-  const candidates = useMemo(
-    () =>
-      Object.values(sessions)
-        .filter((session) => session.workspace_id === workspaceId)
-        .sort((a, b) => b.updated_at_ms - a.updated_at_ms),
-    [sessions, workspaceId],
-  );
   return (
-    <div className="nx-pane-empty">
-      <div className="nx-pane-empty-card">
-        <h2>{t("splitPane.emptyTitle")}</h2>
-        <p className="muted">{t("splitPane.emptyBody")}</p>
-        {candidates.length > 0 && (
-          <ul className="nx-pane-session-list">
-            {candidates.map((session) => (
-              <li key={session.session_id}>
-                <button type="button" className="nx-pane-session" onClick={() => onPick(session.session_id)}>
-                  <span className="tone-dot" data-tone={session.status === "running" ? "running" : "idle"} />
-                  <span className="nx-pane-session-title">{session.title}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        <div className="nx-pane-empty-actions">
-          {onRequestNewSession && (
-            <button type="button" className="button primary" onClick={() => onRequestNewSession(workspaceId)}>
-              <Icon name="plus" />
-              {t("splitPane.newSession")}
-            </button>
-          )}
-          {actions.canClose && (
-            <button type="button" className="button" data-pane-close-button="" onClick={actions.onClosePane}>
-              <Icon name="x" />
-              {t("splitPane.closePane")}
-            </button>
-          )}
-        </div>
-      </div>
+    <div className="nx-split-empty-clean" data-testid="dock-empty-clean">
+      {actions.canClose && (
+        <button
+          type="button"
+          className="icon-button ghost nx-split-empty-close"
+          aria-label={t("splitPane.closePane")}
+          title={t("splitPane.closePane")}
+          data-pane-close-button=""
+          onClick={actions.onClosePane}
+        >
+          <Icon name="x" />
+        </button>
+      )}
     </div>
   );
 }
@@ -311,11 +274,19 @@ interface WorkspaceDockProps {
   openRequest: DockOpenRequest | null;
   onOpenHandled: (nonce: number) => void;
   onOpenInbox: (attentionId: string) => void;
-  /** 空ペインの「新規セッション」。未指定ならボタンを出さない。 */
+  /** @deprecated 空ペインの案内撤去により使用しない。呼び出し側の互換のためだけに受け付ける。 */
   onRequestNewSession?: (workspaceId: string) => void;
   /** セッションパネルのファイル・URL 参照と辞書登録の委譲先。 */
   sessionShellActions?: SessionShellActions;
+  /** アクティブペインのセッションと、全ペインで開いているセッション一覧が変わるたびに通知する。 */
+  onLayoutSessionsChange?: (snapshot: DockLayoutSessions) => void;
   ref?: Ref<WorkspaceDockHandle>;
+}
+
+/** Dock のペイン配置から求めたセッション表示状態。 */
+export interface DockLayoutSessions {
+  activeSessionId: string | null;
+  openSessionIds: string[];
 }
 
 /**
@@ -335,8 +306,8 @@ function WorkspaceDockInner({
   openRequest,
   onOpenHandled,
   onOpenInbox,
-  onRequestNewSession,
   sessionShellActions,
+  onLayoutSessionsChange,
   ref,
 }: WorkspaceDockProps) {
   const { t } = useTranslation();
@@ -400,12 +371,25 @@ function WorkspaceDockInner({
   const resize = useCallback((branchId: string, ratio: number) => setLayout((current) => resizeBranch(current, branchId, ratio)), []);
 
   const actionsFor = (paneId: string): PaneActions => ({
-    canSplit: paneCount < MAX_SPLIT_PANES,
     canClose: multi,
-    onSplitRight: () => setLayout((current) => splitPane(current, paneId, "horizontal")),
-    onSplitDown: () => setLayout((current) => splitPane(current, paneId, "vertical")),
     onClosePane: () => setLayout((current) => closePane(current, paneId)),
   });
+
+  const sessionOf = (panel: DockPanelDescriptor | null) => (panel?.ref.kind === "session" ? panel.ref.sessionId : null);
+  const activeSessionId = sessionOf(panes.find((pane) => pane.paneId === layout.activePaneId)?.panel ?? null);
+  const openSessionIds = useMemo(
+    () => [...new Set(panes.map((pane) => sessionOf(pane.panel)).filter((id): id is string => id !== null))],
+    [panes],
+  );
+  const notifySessions = useRef(onLayoutSessionsChange);
+  notifySessions.current = onLayoutSessionsChange;
+  const notifiedKey = useRef<string | null>(null);
+  useEffect(() => {
+    const key = JSON.stringify([activeSessionId, openSessionIds]);
+    if (key === notifiedKey.current) return;
+    notifiedKey.current = key;
+    notifySessions.current?.({ activeSessionId, openSessionIds });
+  }, [activeSessionId, openSessionIds]);
 
   return (
     <div className="nx-dock" data-workspace-split-root="true">
@@ -446,12 +430,7 @@ function WorkspaceDockInner({
               onFocusCapture={(event) => !isPaneCloseTarget(event.target) && focus()}
             >
               {!pane.panel ? (
-                <EmptyPane
-                  workspaceId={workspaceId}
-                  actions={actions}
-                  onPick={(sessionId) => replace(dockPanelDescriptor({ kind: "session", sessionId }))}
-                  onRequestNewSession={onRequestNewSession}
-                />
+                <EmptyCleanPane actions={actions} />
               ) : pane.panel.ref.kind === "session" ? (
                 <AgentSessionPanel
                   key={pane.panel.id}

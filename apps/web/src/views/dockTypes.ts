@@ -17,12 +17,9 @@ export interface DockPanelDescriptor {
   ref: DockPanelRef;
 }
 
-/** 分割ペインがパネルのヘッダへ渡す分割・閉鎖操作。 */
+/** 分割ペインがパネルのヘッダへ渡す閉鎖操作。分割はサイドバーの右クリックメニューからだけ行う。 */
 export interface PaneActions {
-  canSplit: boolean;
   canClose: boolean;
-  onSplitRight: () => void;
-  onSplitDown: () => void;
   onClosePane: () => void;
 }
 

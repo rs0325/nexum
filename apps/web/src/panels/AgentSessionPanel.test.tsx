@@ -646,7 +646,7 @@ describe("AgentSessionPanel", () => {
   });
 
   it("分割ペインで削除済み・不在のセッションでもペインを閉じられる", async () => {
-    const actions = { canSplit: true, canClose: true, onSplitRight: vi.fn(), onSplitDown: vi.fn(), onClosePane: vi.fn() };
+    const actions = { canClose: true, onClosePane: vi.fn() };
     await mountPanel(
       { "harness.list": () => ({ harnesses: [], providers: [] }), "glossary.settings.get": () => ({ annotations_enabled: false }) },
       <AgentSessionPanel sessionId="gone" onTitle={() => {}} paneActions={actions} />,
@@ -665,19 +665,45 @@ describe("AgentSessionPanel", () => {
     expect(document.querySelector(".panel-placeholder")).toBeTruthy();
   });
 
-  it("paneActions を渡した場合だけヘッダ右端に分割操作を出し、閉じるは canClose の時だけ出す", async () => {
-    const actions = { canSplit: true, canClose: false, onSplitRight: vi.fn(), onSplitDown: vi.fn(), onClosePane: vi.fn() };
-    await mount("claude-cli", { paneActions: actions });
+  it("ペインヘッダに分割ボタンを出さず、閉じるボタンは canClose の時だけ出す", async () => {
+    const onClosePane = vi.fn();
+    await mount("claude-cli", { paneActions: { canClose: true, onClosePane } });
     const header = document.querySelector<HTMLElement>(".agent-header")!;
-    fireEvent.click(within(header).getByRole("button", { name: "右に分割" }));
-    fireEvent.click(within(header).getByRole("button", { name: "下に分割" }));
-    expect(actions.onSplitRight).toHaveBeenCalledTimes(1);
-    expect(actions.onSplitDown).toHaveBeenCalledTimes(1);
-    expect(within(header).queryByRole("button", { name: "ペインを閉じる" })).toBeNull();
+    expect(within(header).queryByRole("button", { name: "右に分割" })).toBeNull();
+    expect(within(header).queryByRole("button", { name: "下に分割" })).toBeNull();
+    fireEvent.click(within(header).getByRole("button", { name: "ペインを閉じる" }));
+    expect(onClosePane).toHaveBeenCalledTimes(1);
     cleanup();
 
-    await mount("claude-cli");
-    expect(within(document.querySelector<HTMLElement>(".agent-header")!).queryByRole("button", { name: "右に分割" })).toBeNull();
+    await mount("claude-cli", { paneActions: { canClose: false, onClosePane } });
+    expect(document.querySelector(".agent-header .pane-actions")).toBeNull();
+  });
+
+  it("送信エラー・セッションエラーの内部値をサニタイズして表示する", async () => {
+    const { prompt, emit } = await mount("claude-cli", {
+      handlers: {
+        "session.send_turn": () => {
+          throw new Error("internal_error: sqlx::Error at /home/dev/nexum/db.rs:12:3");
+        },
+      },
+    });
+    fireEvent.change(prompt, { target: { value: "送信" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    const alert = await screen.findByRole("alert");
+    await waitFor(() => expect(alert.textContent).toBe(i18n.t("error.generic")));
+
+    emit({
+      type: "agent_event",
+      session_id: "s1",
+      event: { kind: "session_error", code: "driver_unavailable", message: "spawn failed: C:\\tools\\agent.exe" },
+    });
+    emit({ type: "agent_event", session_id: "s1", event: { kind: "session_error", code: "boom", message: "unknown variant `x`" } });
+    const notices = await waitFor(() => {
+      const found = [...document.querySelectorAll<HTMLElement>(".inline-notice[data-tone='error']")];
+      expect(found).toHaveLength(2);
+      return found;
+    });
+    expect(notices.map((n) => n.textContent)).toEqual([i18n.t("error.driver_unavailable"), i18n.t("error.generic")]);
   });
 
   describe("RC2 アプリシェル配線", () => {
