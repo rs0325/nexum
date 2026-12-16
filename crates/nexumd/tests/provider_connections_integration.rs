@@ -156,13 +156,27 @@ async fn provider_connections_rpc_secret_sync_ollama_live_probe_and_session_disa
     assert!(test_res.ok);
     assert!(test_res.provider.usable);
     assert!(test_res.provider.has_api_key);
-    assert!(
-        test_res
-            .provider
-            .available_models
-            .iter()
-            .any(|m| m.model_id == "gpt-5.4")
-    );
+    let expected_openai_model_ids: Vec<String> = nexum_core::presets::load_builtin_providers()
+        .into_iter()
+        .find(|p| p.provider_id == "openai")
+        .expect("openai preset must exist")
+        .models
+        .into_iter()
+        .map(|m| m.model_id)
+        .collect();
+    assert!(!expected_openai_model_ids.is_empty());
+    let actual_openai_model_ids: Vec<&str> = test_res
+        .provider
+        .available_models
+        .iter()
+        .map(|m| m.model_id.as_str())
+        .collect();
+    for expected_id in &expected_openai_model_ids {
+        assert!(
+            actual_openai_model_ids.contains(&expected_id.as_str()),
+            "expected preset model {expected_id} in available_models: {actual_openai_model_ids:?}"
+        );
+    }
 
     // 5. secret.delete_provider_key で削除 → 再び usable=false かつ available_models 空
     let del_key_resp = rpc_call(
