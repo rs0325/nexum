@@ -10,6 +10,7 @@ pub mod m4;
 mod notices;
 pub mod orchestrator;
 pub mod peer_group;
+pub mod provider_connections;
 mod pwa;
 pub mod remote_auth;
 pub mod resources;
@@ -26,7 +27,7 @@ mod ws;
 pub use nexum_core::brand;
 pub use nexum_worker::WorkerMode;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -259,6 +260,10 @@ pub struct AppState {
     pub resource_monitor: Arc<resources::ResourceMonitor>,
     pub glossary: Arc<glossary::GlossaryExplainer>,
     pub github_service: Arc<github::GithubSummaryService>,
+    pub provider_connections: Arc<provider_connections::ProviderConnectionService>,
+    pub provider_endpoint_overrides: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    pub disabled_providers: Arc<std::sync::RwLock<HashSet<String>>>,
+    pub base_provider_endpoint_overrides: HashMap<String, String>,
     pub workspace_create_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) importer_registry: Arc<ImporterRegistry>,
     pub peer_group: Arc<peer_group::PeerGroupManager>,
@@ -566,13 +571,30 @@ pub async fn start_daemon_with_options(
         Arc::new(StorageDbProfileResolver::new(storage.clone())),
     ));
 
+    let saved_connections = storage
+        .list_provider_connections()
+        .await
+        .unwrap_or_default();
+
+    let mut initial_endpoint_overrides = options.provider_endpoint_overrides.clone();
+    let mut initial_disabled_providers = HashSet::new();
+    for cfg in &saved_connections {
+        if let Some(ep) = cfg.endpoint_override.as_ref() {
+            initial_endpoint_overrides.insert(cfg.provider_id.clone(), ep.clone());
+        }
+        if !cfg.enabled {
+            initial_disabled_providers.insert(cfg.provider_id.clone());
+        }
+    }
+    let shared_endpoint_overrides = Arc::new(std::sync::RwLock::new(initial_endpoint_overrides));
+    let shared_disabled_providers = Arc::new(std::sync::RwLock::new(initial_disabled_providers));
+
     let transport: Arc<dyn LlmTransport> = match options.harness_transport_override.clone() {
         Some(custom) => custom,
         None => {
-            let mut genai = GenaiTransport::new(providers.clone(), Arc::clone(&secret_store));
-            for (provider_id, endpoint) in &options.provider_endpoint_overrides {
-                genai = genai.with_endpoint_override(provider_id.clone(), endpoint.clone());
-            }
+            let genai = GenaiTransport::new(providers.clone(), Arc::clone(&secret_store))
+                .with_shared_endpoint_overrides(Arc::clone(&shared_endpoint_overrides))
+                .with_shared_disabled_providers(Arc::clone(&shared_disabled_providers));
             Arc::new(genai)
         }
     };
@@ -614,13 +636,16 @@ pub async fn start_daemon_with_options(
     all_extra_drivers.extend(nexum_extensions::extra_drivers());
     all_extra_drivers.extend(extra_drivers);
 
-    let endpoint_overrides_btree: BTreeMap<String, String> = options
-        .provider_endpoint_overrides
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-
     let drivers = DriverRegistry::with_builtin_and_extra(all_extra_drivers);
+    for cfg in &saved_connections {
+        drivers.apply_provider_override(cfg);
+    }
+    let provider_connections = Arc::new(provider_connections::ProviderConnectionService::new(
+        storage.clone(),
+        Arc::clone(&secret_store),
+        providers.clone(),
+        options.provider_endpoint_overrides.clone(),
+    ));
     let orchestrator = SessionOrchestrator::new(storage.clone(), events.clone(), drivers.clone())
         .with_lease_context(Arc::clone(&lease_engine), ledger.clone())
         .with_sql_approval_context(
@@ -633,7 +658,8 @@ pub async fn start_daemon_with_options(
             runtime_manager: shadow_runtime_manager.clone(),
             secret_store: Arc::clone(&secret_store),
             providers: providers.clone(),
-            provider_endpoint_overrides: endpoint_overrides_btree,
+            provider_endpoint_overrides: Arc::clone(&shared_endpoint_overrides),
+            disabled_providers: Arc::clone(&shared_disabled_providers),
             builtin_mcp_bridge,
             remote_exec_port,
             harness_driver: Arc::clone(&harness_driver),
@@ -1035,6 +1061,10 @@ pub async fn start_daemon_with_options(
         resource_monitor: Arc::new(resources::ResourceMonitor::new()),
         glossary: Arc::new(glossary::GlossaryExplainer::new()),
         github_service: Arc::new(github::GithubSummaryService::new()),
+        provider_connections,
+        provider_endpoint_overrides: shared_endpoint_overrides,
+        disabled_providers: shared_disabled_providers,
+        base_provider_endpoint_overrides: options.provider_endpoint_overrides,
         workspace_create_lock: Arc::new(tokio::sync::Mutex::new(())),
         importer_registry,
         peer_group,

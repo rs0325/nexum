@@ -1520,6 +1520,16 @@ async fn handle_session_fork(
             )
         })?;
 
+    if !state.drivers.is_enabled(&params.target_driver_id) {
+        return Err(RpcError::new(
+            ErrorCode::DriverUnavailable,
+            format!(
+                "target driver '{}' is disabled in provider connection settings",
+                params.target_driver_id
+            ),
+        ));
+    }
+
     let _driver = state.drivers.get(&params.target_driver_id).ok_or_else(|| {
         RpcError::new(
             ErrorCode::DriverUnavailable,

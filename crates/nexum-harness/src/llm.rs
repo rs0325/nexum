@@ -3,10 +3,10 @@
 //! 認証二層分離規約に従い、`genai` 既定の環境変数フォールバック（`OPENAI_API_KEY` 等）を
 //! カスタム `ServiceTargetResolver` により完全に遮断し、`SecretStore` からのみ API キーを解決する。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
@@ -289,7 +289,8 @@ struct ResolvedTarget {
 pub struct GenaiTransport {
     providers: Vec<ProviderPresetDescriptor>,
     secret_store: Arc<dyn SecretStore>,
-    endpoint_overrides: HashMap<String, String>,
+    endpoint_overrides: Arc<RwLock<HashMap<String, String>>>,
+    disabled_providers: Arc<RwLock<HashSet<String>>>,
 }
 
 impl GenaiTransport {
@@ -301,19 +302,65 @@ impl GenaiTransport {
         Self {
             providers,
             secret_store,
-            endpoint_overrides: HashMap::new(),
+            endpoint_overrides: Arc::new(RwLock::new(HashMap::new())),
+            disabled_providers: Arc::new(RwLock::new(HashSet::new())),
         }
+    }
+
+    /// 共有 `RwLock` による動的エンドポイント上書きマップを接続する。
+    pub fn with_shared_endpoint_overrides(
+        mut self,
+        overrides: Arc<RwLock<HashMap<String, String>>>,
+    ) -> Self {
+        self.endpoint_overrides = overrides;
+        self
+    }
+
+    /// 共有 `RwLock` による無効化プロバイダー集合を接続する。
+    pub fn with_shared_disabled_providers(
+        mut self,
+        disabled: Arc<RwLock<HashSet<String>>>,
+    ) -> Self {
+        self.disabled_providers = disabled;
+        self
     }
 
     /// 特定プロバイダのエンドポイント URL を上書き登録する（テスト・ローカルゲートウェイ用）。
     pub fn with_endpoint_override(
-        mut self,
+        self,
         provider_id: impl Into<String>,
         endpoint: impl Into<String>,
     ) -> Self {
-        self.endpoint_overrides
-            .insert(provider_id.into(), endpoint.into());
+        if let Ok(mut guard) = self.endpoint_overrides.write() {
+            guard.insert(provider_id.into(), endpoint.into());
+        }
         self
+    }
+
+    /// 特定プロバイダのエンドポイント URL を動的に更新または解除する。
+    pub fn set_endpoint_override(&self, provider_id: impl Into<String>, endpoint: Option<String>) {
+        if let Ok(mut guard) = self.endpoint_overrides.write() {
+            let pid = provider_id.into();
+            match endpoint {
+                Some(ep) => {
+                    guard.insert(pid, ep);
+                }
+                None => {
+                    guard.remove(&pid);
+                }
+            }
+        }
+    }
+
+    /// 特定プロバイダの無効化フラグを動的に更新する。
+    pub fn set_provider_disabled(&self, provider_id: &str, disabled: bool) {
+        if let Ok(mut guard) = self.disabled_providers.write() {
+            if disabled {
+                guard.insert(provider_id.to_owned());
+            } else {
+                guard.remove(provider_id);
+            }
+        }
     }
 
     /// 保持しているプロバイダ定義一覧を参照する。
@@ -334,17 +381,30 @@ impl GenaiTransport {
     }
 
     fn resolve_target(&self, route: &ModelRouteSpec) -> Result<ResolvedTarget, HarnessError> {
+        if self
+            .disabled_providers
+            .read()
+            .is_ok_and(|guard| guard.contains(&route.provider_id))
+        {
+            return Err(HarnessError::InvalidConfig(format!(
+                "provider '{}' is disabled by provider connection settings",
+                route.provider_id
+            )));
+        }
+
         let provider = self.resolve_provider(&route.provider_id)?;
         let adapter_kind = map_adapter_kind(provider.adapter_kind);
+
+        let override_endpoint = self
+            .endpoint_overrides
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&provider.provider_id).cloned());
 
         let effective_endpoint_raw = route
             .endpoint
             .as_deref()
-            .or_else(|| {
-                self.endpoint_overrides
-                    .get(&provider.provider_id)
-                    .map(String::as_str)
-            })
+            .or(override_endpoint.as_deref())
             .or(provider.default_endpoint.as_deref());
 
         let is_loopback = effective_endpoint_raw.is_some_and(is_loopback_endpoint);
@@ -902,5 +962,28 @@ mod tests {
             .err()
             .expect("unavailable secret store must fail");
         assert!(matches!(err, HarnessError::SecretStoreUnavailable(_)));
+    }
+
+    #[test]
+    fn 無効化された内蔵プロバイダはresolve_targetで拒否される() {
+        let store = Arc::new(InMemorySecretStore::new());
+        store
+            .set_provider_key("openai", SecretString::from("sk-fixture"))
+            .expect("set key");
+        let transport = GenaiTransport::new(load_builtin_providers(), store);
+        transport.set_provider_disabled("openai", true);
+        let route = ModelRouteSpec {
+            provider_id: "openai".to_owned(),
+            model_id: "gpt-4.1".to_owned(),
+            endpoint: None,
+            reasoning_effort: None,
+            temperature: None,
+            max_output_tokens: None,
+        };
+        let err = transport
+            .resolve_target(&route)
+            .err()
+            .expect("disabled provider must fail");
+        assert!(matches!(err, HarnessError::InvalidConfig(ref msg) if msg.contains("disabled")));
     }
 }

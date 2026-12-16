@@ -459,6 +459,156 @@ pub fn validate_resolved_ip_not_private(ip: IpAddr) -> Result<(), SecurityError>
     }
 }
 
+fn is_blocked_endpoint_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_this_network = octets[0] == 0; // 0.0.0.0/8
+    is_this_network
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
+fn is_blocked_endpoint_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_endpoint_ipv4(v4);
+    }
+
+    let segments = ip.segments();
+    // IPv4-compatible IPv6 (::a.b.c.d、:: と ::1 を除く)
+    if segments[0..6] == [0, 0, 0, 0, 0, 0] && (segments[6] != 0 || segments[7] > 1) {
+        let v4 = Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            (segments[6] & 0xff) as u8,
+            (segments[7] >> 8) as u8,
+            (segments[7] & 0xff) as u8,
+        );
+        return is_blocked_endpoint_ipv4(v4);
+    }
+
+    let is_link_local = (segments[0] & 0xffc0) == 0xfe80; // fe80::/10
+    let is_aws_imds_v6 = segments[0] == 0xfd00 && segments[1] == 0x0ec2; // fd00:ec2::/32
+    let is_nat64_well_known =
+        segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0]; // 64:ff9b::/96
+    let is_nat64_local = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001; // 64:ff9b:1::/48
+    let is_ipv4_translated =
+        segments[0..4] == [0, 0, 0, 0] && segments[4] == 0xffff && segments[5] == 0; // ::ffff:0:0:0/96
+
+    ip.is_unspecified()
+        || ip.is_multicast()
+        || is_link_local
+        || is_aws_imds_v6
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_ipv4_translated
+}
+
+/// 厳格なループバック IP（`127.0.0.0/8` または `::1`）か判定する。
+pub fn is_strict_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+/// プロバイダーエンドポイント URL の SSRF 検証を行う。
+///
+/// - `http://` / `https://` のみ許可し、`userinfo` (`user:pass@`)・`?query`・`#fragment` を拒否する。
+/// - ホスト末尾の `.` を正規化し、クラウドメタデータホスト名・`0.0.0.0/8`・`169.254.0.0/16`・
+///   `fe80::/10`・`fd00:ec2::/32`・IPv4-mapped・IPv4-compatible・NAT64・IPv4-translated を遮断する。
+/// - `local_only == true`（`NoneLocalOnly` / Ollama 等）の場合、ループバック（`127.0.0.0/8`, `::1`, `localhost`）のみ許可する。
+pub fn validate_provider_endpoint_url(raw: &str, local_only: bool) -> Result<Url, SecurityError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SecurityError::SsrfBlocked(
+            "endpoint URL must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(SecurityError::SsrfBlocked(
+            "endpoint URL must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| SecurityError::SsrfBlocked(format!("invalid endpoint URL syntax: {err}")))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(SecurityError::SsrfBlocked(format!(
+            "endpoint URL must use http:// or https:// scheme (got '{}')",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SecurityError::SsrfBlocked(
+            "endpoint URL userinfo is not allowed".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() {
+        return Err(SecurityError::SsrfBlocked(
+            "endpoint URL query string is not allowed".to_owned(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(SecurityError::SsrfBlocked(
+            "endpoint URL fragment is not allowed".to_owned(),
+        ));
+    }
+
+    let host = parsed
+        .host()
+        .ok_or_else(|| SecurityError::SsrfBlocked("endpoint URL host is required".to_owned()))?;
+
+    let validate_ip = |ip: IpAddr| -> Result<(), SecurityError> {
+        let blocked = match ip {
+            IpAddr::V4(v4) => is_blocked_endpoint_ipv4(v4),
+            IpAddr::V6(v6) => is_blocked_endpoint_ipv6(v6),
+        };
+        if blocked {
+            return Err(SecurityError::SsrfBlocked(format!(
+                "metadata or reserved IP address is not allowed: {ip}"
+            )));
+        }
+        if local_only && !is_strict_loopback_ip(ip) {
+            return Err(SecurityError::SsrfBlocked(format!(
+                "local-only endpoint must use a loopback IP address (got {ip})"
+            )));
+        }
+        Ok(())
+    };
+
+    match host {
+        Host::Ipv4(v4) => validate_ip(IpAddr::V4(v4))?,
+        Host::Ipv6(v6) => validate_ip(IpAddr::V6(v6))?,
+        Host::Domain(domain) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.is_empty() {
+                return Err(SecurityError::SsrfBlocked(
+                    "endpoint URL host must not be empty".to_owned(),
+                ));
+            }
+            if normalized == "metadata.google.internal"
+                || normalized == "metadata"
+                || normalized.ends_with(".metadata.google.internal")
+            {
+                return Err(SecurityError::SsrfBlocked(format!(
+                    "metadata hostname is not allowed: {domain}"
+                )));
+            }
+            if let Ok(ip) = normalized.parse::<IpAddr>() {
+                validate_ip(ip)?;
+            } else if local_only && normalized != "localhost" && !normalized.ends_with(".localhost")
+            {
+                return Err(SecurityError::SsrfBlocked(format!(
+                    "local-only endpoint must use localhost or loopback IP (got '{domain}')"
+                )));
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
 fn is_loopback_host(host: &Host<&str>) -> bool {
     match host {
         Host::Ipv4(v4) => v4.is_loopback(),

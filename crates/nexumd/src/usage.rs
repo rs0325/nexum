@@ -296,12 +296,31 @@ pub(crate) async fn build_usage_summary(
         .query_rolling_usage_by_driver(captured_at_ms.saturating_sub(ROLLING_7D_MS), captured_at_ms)
         .await?;
 
-    let codex_telemetry = tokio::task::spawn_blocking(move || {
-        read_codex_local_telemetry_from_dirs(&default_codex_sessions_dirs(), captured_at_ms)
-    })
-    .await
-    .ok()
-    .flatten();
+    let codex_conn = state
+        .storage
+        .get_provider_connection("acp:codex")
+        .await
+        .ok()
+        .flatten();
+    let codex_usage_enabled = codex_conn.as_ref().is_none_or(|c| c.usage_access_enabled);
+    let codex_home_override = codex_conn.and_then(|c| c.home_dir);
+
+    let codex_telemetry = if codex_usage_enabled {
+        tokio::task::spawn_blocking(move || {
+            let dirs = if let Some(raw_home) = codex_home_override.as_deref() {
+                // home_dir 上書き時は指定ディレクトリのみをスキャンし、個人 ~/.codex/sessions との混在を防ぐ。
+                vec![nexum_drivers::expand_tilde_path(raw_home).join("sessions")]
+            } else {
+                default_codex_sessions_dirs()
+            };
+            read_codex_local_telemetry_from_dirs(&dirs, captured_at_ms)
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
 
     let quota_windows = build_quota_windows(
         captured_at_ms,
@@ -1513,19 +1532,11 @@ fn default_codex_sessions_dirs() -> Vec<PathBuf> {
     if let Ok(codex_home) = std::env::var("CODEX_HOME") {
         let trimmed = codex_home.trim();
         if !trimmed.is_empty() {
-            dirs.push(PathBuf::from(trimmed).join("sessions"));
+            dirs.push(nexum_drivers::expand_tilde_path(trimmed).join("sessions"));
         }
     }
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("USERPROFILE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
-    if let Some(home_dir) = home {
-        let candidate = PathBuf::from(home_dir).join(".codex").join("sessions");
+    if let Some(home_dir) = nexum_drivers::runtime_override::current_home_dir() {
+        let candidate = home_dir.join(".codex").join("sessions");
         if !dirs.iter().any(|d| d == &candidate) {
             dirs.push(candidate);
         }

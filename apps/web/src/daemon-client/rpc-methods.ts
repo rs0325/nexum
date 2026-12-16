@@ -110,6 +110,12 @@ import type {
   ProjectReorderParams,
   ProjectReorderResult,
   ProjectUpdateParams,
+  ProviderConnectionsListResult,
+  ProviderConnectionsRefreshParams,
+  ProviderConnectionTestParams,
+  ProviderConnectionTestResult,
+  ProviderConnectionUpdateParams,
+  ProviderConnectionView,
   SessionCancelTurnParams,
   SessionCancelTurnResult,
   SessionCompactionsParams,
@@ -342,6 +348,10 @@ export interface RpcMethods {
   "peer_group.leave": [undefined, PeerGroupLeaveResult];
   "peer_group.revoke_member": [PeerGroupRevokeMemberParams, PeerGroupStatusResult];
   "peer_group.reconnect": [undefined, PeerGroupStatusResult];
+  "provider.connections.list": [undefined, ProviderConnectionsListResult];
+  "provider.connections.refresh": [ProviderConnectionsRefreshParams | undefined, ProviderConnectionsListResult];
+  "provider.connections.update": [ProviderConnectionUpdateParams, ProviderConnectionView];
+  "provider.connections.test": [ProviderConnectionTestParams, ProviderConnectionTestResult];
 }
 
 export type RpcMethod = keyof RpcMethods;
