@@ -18,7 +18,7 @@ import {
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
-import { useCore, useCoreState, type CoreState } from "../core-store";
+import { isPeerScopedId, parsePeerScopedId, selectAnySession, useCore, useCoreState, type CoreState } from "../core-store";
 import { getDockPanelExtension } from "../extensions";
 import { AgentSessionPanel, PaneActionButtons } from "../panels/AgentSessionPanel";
 import {
@@ -70,7 +70,7 @@ function shellName(shell: string): string {
 function panelTitle(ref: DockPanelRef, state: CoreState, t: TFunction): string {
   switch (ref.kind) {
     case "session":
-      return state.sessions[ref.sessionId]?.title ?? ref.sessionId;
+      return selectAnySession(state, ref.sessionId)?.title ?? ref.sessionId;
     case "pty": {
       const pty = state.ptys[ref.ptyId];
       return pty ? shellName(pty.info.shell) : ref.ptyId;
@@ -346,8 +346,11 @@ function WorkspaceDockInner({
     [save],
   );
 
+  // ピアセッションは別 PC のワークスペースに属するため、表示中のワークスペースの Dock へそのまま開く。
   useEffect(() => {
-    if (!openRequest || openRequest.workspaceId !== workspaceId) return;
+    if (!openRequest) return;
+    const peerSession = openRequest.ref.kind === "session" && isPeerScopedId(openRequest.ref.sessionId);
+    if (openRequest.workspaceId !== workspaceId && !peerSession) return;
     setLayout((current) => openPanelInLayout(current, dockPanelDescriptor(openRequest.ref), openRequest.mode));
     onOpenHandled(openRequest.nonce);
   }, [openRequest, onOpenHandled, workspaceId]);
@@ -366,6 +369,31 @@ function WorkspaceDockInner({
   );
 
   const { panes, sashes } = useMemo(() => computeSplitGeometry(layout.root), [layout.root]);
+
+  // ハイドレーション後もローカル・ピアのどちらにも無いピアセッションのペインは取り除く。
+  // PC グループの状態を取得できていない間は判断できないため残す。
+  // 接続中のピアはスナップショット同期前のため、セッションが未着でも閉じない。
+  const missingPeerPaneIds = useCoreState((state) => {
+    if (!state.hydrated || !state.peerGroup) return "";
+    const { group, members } = state.peerGroup;
+    const missing = panes.filter((pane) => {
+      if (pane.panel?.ref.kind !== "session") return false;
+      const peerId = parsePeerScopedId(pane.panel.ref.sessionId)?.peerId;
+      if (!peerId || selectAnySession(state, pane.panel.ref.sessionId)) return false;
+      return !group || members.find((m) => m.peer_id === peerId)?.status !== "connecting";
+    });
+    return missing.length > 0 ? JSON.stringify(missing.map((pane) => pane.paneId)) : "";
+  });
+  useEffect(() => {
+    if (!missingPeerPaneIds) return;
+    setLayout((current) =>
+      (JSON.parse(missingPeerPaneIds) as string[])
+        .reduce(
+          (next, paneId) => (countLeaves(next.root) > 1 ? closePane(next, paneId) : setPanePanel(next, paneId, null)),
+          current,
+        ),
+    );
+  }, [missingPeerPaneIds]);
   const paneCount = countLeaves(layout.root);
   const multi = paneCount > 1;
   const resize = useCallback((branchId: string, ratio: number) => setLayout((current) => resizeBranch(current, branchId, ratio)), []);

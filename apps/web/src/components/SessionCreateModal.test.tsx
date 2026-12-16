@@ -32,9 +32,11 @@ const created = (workspaceId: string): SessionSummary => ({
   updated_at_ms: 1,
 });
 
-async function renderModal(props: Partial<ComponentProps<typeof SessionCreateModal>> = {}) {
+type Handlers = Partial<Record<RpcMethod, (params: never) => unknown>>;
+
+async function renderModal(props: Partial<ComponentProps<typeof SessionCreateModal>> = {}, extra: Handlers = {}) {
   const calls: { method: string; params: unknown }[] = [];
-  const handlers: Partial<Record<RpcMethod, (params: never) => unknown>> = {
+  const handlers: Handlers = {
     "workspace.list": () => ({
       workspaces: [ws("w1", "alpha-repo"), ws("w9", "nexum-scratch-1a2b", { is_scratch: true, root_path: "/tmp/nexum-scratch-1a2b" })],
     }),
@@ -46,6 +48,7 @@ async function renderModal(props: Partial<ComponentProps<typeof SessionCreateMod
     "worktree.list": () => ({ worktrees: [] }),
     "workflow.list": () => ({ runs: [] }),
     "session.create": (p: { workspace_id?: string }) => created(p.workspace_id ?? "w9"),
+    ...extra,
   };
   const rpc = (async (method: RpcMethod, params?: unknown) => {
     calls.push({ method, params });
@@ -131,5 +134,55 @@ describe("SessionCreateModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     fireEvent.mouseDown(dialog.parentElement!);
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("SessionCreateModal（PC グループ）", () => {
+  const peerStatus = () => ({
+    local_peer: { peer_id: "pc_a", display_name: "PC_A", detected_lan_urls: [], lan_listener_active: false },
+    group: { group_id: "g1", name: "home", role: "owner", coordinator_url: "https://example.invalid", lan_enabled: false, created_at_ms: 1, updated_at_ms: 1 },
+    members: [
+      { peer_id: "pc_b", display_name: "Desk PC", role: "member", is_self: false, status: "online", workspace_count: 2, session_count: 0,
+        drivers: [{ driver_id: "codex", display_name: "Codex", availability: { available: true } }] },
+    ],
+    peer_workspaces: [
+      { peer_id: "pc_b", peer_name: "Desk PC", workspace: ws("peer::pc_b::w5", "remote-repo") },
+      { peer_id: "pc_b", peer_name: "Desk PC", workspace: ws("peer::pc_b::w6", "remote-scratch", { is_scratch: true }) },
+    ],
+    peer_sessions: [],
+    peer_attentions: [],
+  });
+  const peerCreated = (p: { workspace_id: string }) => ({
+    ...created(p.workspace_id),
+    session_id: "peer::pc_b::s-new",
+    driver_id: "codex",
+  });
+
+  it("実行先 PC を表示し、プロジェクト段階を飛ばしてピアのワークスペースとドライバーで作成する", async () => {
+    const { dialog, input, options, sent, onCreated } = await renderModal(
+      { targetPeerId: "pc_b" },
+      { "peer_group.status": peerStatus, "session.create": peerCreated },
+    );
+    expect(within(dialog).getByText("実行先 PC: Desk PC")).toBeTruthy();
+    expect(options().map((o) => o.textContent)).toEqual([
+      expect.stringContaining("remote-repo"),
+      expect.stringContaining("ワークスペースなし（Scratch）"),
+    ]);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(options().map((o) => o.textContent)).toEqual([expect.stringContaining("Codex")]);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(sent()).toEqual([{ workspace_id: "peer::pc_b::w5", driver_id: "codex", permission_mode: "approval_required" }]);
+  });
+
+  it("ピアの Scratch を選ぶとセンチネル付きの workspace_id で作成する", async () => {
+    const { options, input, sent, onCreated } = await renderModal(
+      { targetPeerId: "pc_b" },
+      { "peer_group.status": peerStatus, "session.create": peerCreated },
+    );
+    fireEvent.click(options()[1]);
+    fireEvent.keyDown(input, { key: "Enter" });
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(sent()).toEqual([{ workspace_id: "peer::pc_b::__scratch__", driver_id: "codex", permission_mode: "approval_required" }]);
   });
 });

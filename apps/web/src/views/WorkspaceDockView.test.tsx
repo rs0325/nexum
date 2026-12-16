@@ -70,6 +70,19 @@ async function setup(layout?: string) {
         return { ptys: [] };
       case "attention.list":
         return { items: [] };
+      case "peer_group.status":
+        return {
+          local_peer: { peer_id: "pc_a", display_name: "PC_A", detected_lan_urls: [], lan_listener_active: false },
+          group: { group_id: "g1", name: "home", role: "owner", coordinator_url: "https://example.invalid", lan_enabled: false, created_at_ms: 1, updated_at_ms: 1 },
+          members: [
+            { peer_id: "pc_b", display_name: "Desk PC", role: "member", is_self: false, status: "online", workspace_count: 1, session_count: 1, drivers: [] },
+          ],
+          peer_workspaces: [],
+          peer_sessions: [
+            { peer_id: "pc_b", peer_name: "Desk PC", session: sessionSummary("peer::pc_b::s9", "peer::pc_b::w9", 4) },
+          ],
+          peer_attentions: [],
+        };
       default:
         return {};
     }
@@ -153,6 +166,64 @@ describe("WorkspaceDockView", () => {
     view.request(sessionRequest("s1", 2));
     expect(screen.getByText("session:s1")).toBeTruthy();
     expect(handled).toHaveBeenCalledWith(2);
+  });
+
+  it("ピアセッションは別ワークスペース宛てでも現在の Dock へ開き、ローカルと左右に並べ、消えたら取り除く", async () => {
+    const { store, renderDock } = await setup();
+    const handled = vi.fn();
+    const view = renderDock(sessionRequest("s1", 1), handled);
+    view.request({ workspaceId: "peer::pc_b::w9", ref: { kind: "session", sessionId: "peer::pc_b::s9" }, nonce: 2, mode: "split-right" });
+    expect(handled).toHaveBeenCalledWith(2);
+    expect(panes()).toHaveLength(2);
+    expect(screen.getByText("session:s1")).toBeTruthy();
+    expect(screen.getByText("session:peer::pc_b::s9")).toBeTruthy();
+
+    act(() =>
+      store.onEnvelope({
+        seq_id: 2,
+        timestamp_ms: 2,
+        event: { type: "peer_session_deleted", peer_id: "pc_b", session_id: "peer::pc_b::s9" },
+      }),
+    );
+    expect(panes()).toHaveLength(1);
+    expect(screen.queryByText("session:peer::pc_b::s9")).toBeNull();
+    expect(screen.getByText("session:s1")).toBeTruthy();
+  });
+
+  it("ピアが接続中の間はセッションが未着でもペインを閉じず、接続後も無ければ閉じる", async () => {
+    const { store, renderDock } = await setup();
+    const view = renderDock(sessionRequest("s1", 1));
+    view.request({ workspaceId: "peer::pc_b::w9", ref: { kind: "session", sessionId: "peer::pc_b::s9" }, nonce: 2, mode: "split-right" });
+    expect(panes()).toHaveLength(2);
+    const groupChanged = (seqId: number, status: "connecting" | "online") =>
+      act(() =>
+        store.onEnvelope({
+          seq_id: seqId,
+          timestamp_ms: seqId,
+          event: {
+            type: "peer_group_changed",
+            local_peer: { peer_id: "pc_a", display_name: "PC_A", detected_lan_urls: [], lan_listener_active: false },
+            group: { group_id: "g1", name: "home", role: "owner", coordinator_url: "https://example.invalid", lan_enabled: false, created_at_ms: 1, updated_at_ms: 1 },
+            members: [
+              { peer_id: "pc_b", display_name: "Desk PC", role: "member", is_self: false, status, workspace_count: 1, session_count: 1, drivers: [] },
+            ],
+          },
+        }),
+      );
+
+    groupChanged(2, "connecting");
+    act(() =>
+      store.onEnvelope({
+        seq_id: 3,
+        timestamp_ms: 3,
+        event: { type: "peer_session_deleted", peer_id: "pc_b", session_id: "peer::pc_b::s9" },
+      }),
+    );
+    expect(panes()).toHaveLength(2);
+
+    groupChanged(4, "online");
+    expect(panes()).toHaveLength(1);
+    expect(screen.getByText("session:s1")).toBeTruthy();
   });
 
   it("1→2→3→4 分割で既存ペインを再マウントせず、5 枚目はアクティブペインへ置き、閉じると兄弟を昇格する", async () => {

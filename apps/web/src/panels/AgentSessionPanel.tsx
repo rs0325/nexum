@@ -1,4 +1,4 @@
-import type { PermissionMode, PromptAttachmentInput, SessionSendTurnParams } from "@nexum/rpc-types";
+import type { DriverDescriptor, PermissionMode, PromptAttachmentInput, SessionSendTurnParams } from "@nexum/rpc-types";
 import {
   lazy,
   memo,
@@ -41,6 +41,8 @@ import { useAction } from "../components/useAction";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import {
   latestContextUsage,
+  selectAnySession,
+  selectAnyWorkspace,
   totalUsage,
   useCore,
   useCoreState,
@@ -81,6 +83,7 @@ const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 /** 「今すぐ反映」で現行ターンの停止を待つ上限。 */
 const INTERRUPT_WAIT_MS = 5000;
 const NO_QUEUE: QueuedPromptItem[] = [];
+const NO_DRIVERS: DriverDescriptor[] = [];
 
 type RenderText = (text: string) => ReactNode;
 type PreviewImage = NonNullable<Parameters<typeof RichMessageView>[0]["previewImage"]>;
@@ -119,7 +122,7 @@ function waitUntilIdle(store: CoreStore, sessionId: string, timeoutMs: number): 
       resolve(idle);
     };
     const check = () => {
-      if (store.getState().sessions[sessionId]?.status !== "running") finish(true);
+      if (selectAnySession(store.getState(), sessionId)?.status !== "running") finish(true);
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
     const unsubscribe = store.subscribe(check);
@@ -566,11 +569,14 @@ export function AgentSessionPanel({
 }) {
   const { t, i18n } = useTranslation();
   const { store, connection } = useCore();
-  const session = useCoreState((s) => s.sessions[sessionId]);
+  const session = useCoreState((s) => selectAnySession(s, sessionId));
+  const peerRecord = useCoreState((s) => s.peerSessions[sessionId]);
   const timeline = useCoreState((s) => s.sessionTurns[sessionId]);
   const loadError = useCoreState((s) => s.sessionLoadErrors[sessionId]);
   const hydrated = useCoreState((s) => s.hydrated);
-  const drivers = useCoreState((s) => s.drivers);
+  const drivers = useCoreState((s) =>
+    peerRecord ? (s.peerDriversByPeer[peerRecord.peer_id] ?? NO_DRIVERS) : s.drivers,
+  );
   const providerPresets = useCoreState((s) => s.providerPresets);
   const queue = useCoreState((s) => s.queuedPrompts[sessionId] ?? NO_QUEUE);
   const prompt = useCoreState((s) => s.sessionDrafts[sessionId] ?? "");
@@ -579,6 +585,7 @@ export function AgentSessionPanel({
   const submitCombo = useKeybindStore()["composer.submit"];
   const sendHintId = useId();
   const workspaces = useCoreState((s) => s.workspaces);
+  const workspace = useCoreState((s) => (session ? selectAnyWorkspace(s, session.workspace_id) : undefined));
   const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
   const action = useAction();
   const settingAction = useAction();
@@ -616,10 +623,14 @@ export function AgentSessionPanel({
   }, [store, sessionId, present]);
 
   // モデル一覧はプロバイダプリセットから作る。未取得なら 1 度だけ読み込む。
-  const needsPresets = workspaceId !== undefined && providerPresets.length === 0;
+  // ピアセッションのワークスペースは自端末に無いため、自端末のワークスペースで取得する。
+  const presetWorkspaceId = useCoreState((s) =>
+    peerRecord ? (s.activeWorkspaceId ?? s.workspaceOrder[0]) : workspaceId,
+  );
+  const needsPresets = presetWorkspaceId !== undefined && providerPresets.length === 0;
   useEffect(() => {
-    if (needsPresets) void store.loadHarnesses(workspaceId).catch(() => {});
-  }, [store, needsPresets, workspaceId]);
+    if (needsPresets) void store.loadHarnesses(presetWorkspaceId).catch(() => {});
+  }, [store, needsPresets, presetWorkspaceId]);
 
   const title = session?.title;
   useEffect(() => {
@@ -685,7 +696,12 @@ export function AgentSessionPanel({
   useEffect(
     () =>
       store.subscribeLiveEvents((event) => {
-        if (event.type !== "agent_event" || event.session_id !== sessionId || event.event.kind !== "turn_finished") return;
+        if (
+          (event.type !== "agent_event" && event.type !== "peer_agent_event") ||
+          event.session_id !== sessionId ||
+          event.event.kind !== "turn_finished"
+        )
+          return;
         if (interrupting.current) return;
         if (event.event.stop_reason !== "completed") setQueuePaused(true);
         else if (!queuePausedRef.current) sendNextRef.current();
@@ -778,21 +794,25 @@ export function AgentSessionPanel({
     onDropError: setAttachError,
   });
   // デスクトップのネイティブ D&D でゼロコピー参照を許すのは、登録済みワークスペース・管理 worktree と
-  // ローカルセッション自身の作業ディレクトリの配下だけ。SSH リース先のリモートパスは含めない。
+  // ローカルセッション自身の作業ディレクトリの配下だけ。SSH リース先・ピア PC のパスは含めない。
+  const peerSession = peerRecord !== undefined;
   const localWorkingDir = session?.target.kind === "local" ? session.target.working_dir : undefined;
   const localWorktreePath = session?.target.kind === "local" ? session.worktree_path : undefined;
   const allowedRoots = useMemo(
-    () => [
-      ...new Set(
-        [
-          ...Object.values(workspaces).map((workspace) => workspace.root_path),
-          ...Object.values(worktreesByWorkspace).flatMap((worktrees) => worktrees.map((worktree) => worktree.path)),
-          localWorkingDir,
-          localWorktreePath,
-        ].filter((root): root is string => Boolean(root)),
-      ),
-    ],
-    [workspaces, worktreesByWorkspace, localWorkingDir, localWorktreePath],
+    () =>
+      peerSession
+        ? []
+        : [
+            ...new Set(
+              [
+                ...Object.values(workspaces).map((workspace) => workspace.root_path),
+                ...Object.values(worktreesByWorkspace).flatMap((worktrees) => worktrees.map((worktree) => worktree.path)),
+                localWorkingDir,
+                localWorktreePath,
+              ].filter((root): root is string => Boolean(root)),
+            ),
+          ],
+    [peerSession, workspaces, worktreesByWorkspace, localWorkingDir, localWorktreePath],
   );
   const { desktopDragActive } = useDesktopComposerFileDrop({
     sessionId,
@@ -936,7 +956,7 @@ export function AgentSessionPanel({
     try {
       const ok = await action.run(() =>
         sendQueued(item, async () => {
-          if (store.getState().sessions[sessionId]?.status !== "running") return;
+          if (selectAnySession(store.getState(), sessionId)?.status !== "running") return;
           await store.cancelTurn(sessionId);
           if (!(await waitUntilIdle(store, sessionId, INTERRUPT_WAIT_MS))) throw new Error(t("agent.interruptTimeout"));
         }),
@@ -1007,12 +1027,17 @@ export function AgentSessionPanel({
           <span className="agent-sub mono">
             {driverName}
             {modelEffort && ` · ${modelEffort}`} ·{" "}
-            {workspaces[session.workspace_id]?.is_scratch
+            {workspace?.is_scratch
               ? t("sidebar.noWorkspace")
               : (session.worktree_path ?? session.target.working_dir)}
             {timeline?.externalSessionId && ` · ${t("agent.externalSession", { id: timeline.externalSessionId })}`}
           </span>
         </div>
+        {peerRecord && (
+          <span className="badge mono" data-peer-badge={peerRecord.peer_id}>
+            <Icon name="server" /> {t("peerGroup.peerBadge", { name: peerRecord.peer_name })}
+          </span>
+        )}
         <SessionTiming running={running} startedAtMs={session.last_turn_started_at_ms} lastOutputAtMs={session.last_output_at_ms} />
         <span className="tone-badge" data-tone={tone}>
           {t(`sessionStatus.${tone}`)}
@@ -1129,8 +1154,8 @@ export function AgentSessionPanel({
         <AttachmentBar
           attachments={attachments}
           onAddFiles={addFiles}
-          onAddDirectory={addDirectory}
-          onPickDirectoryFallback={() => setBrowsingFolder(true)}
+          onAddDirectory={peerSession ? undefined : addDirectory}
+          onPickDirectoryFallback={peerSession ? undefined : () => setBrowsingFolder(true)}
           onDirectoryError={(err) => setAttachError(formatUserErrorMessage(err))}
           maxFileBytes={MAX_ATTACHMENT_BYTES}
           onFileSizeExceeded={reportTooLarge}
@@ -1225,7 +1250,7 @@ export function AgentSessionPanel({
           </button>
         </div>
       </div>
-      {browsingFolder && (
+      {browsingFolder && !peerSession && (
         <Suspense fallback={null}>
           <LocalPathBrowserModal
             mode="directory"

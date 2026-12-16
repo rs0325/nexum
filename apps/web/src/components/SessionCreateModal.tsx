@@ -1,7 +1,7 @@
-import type { PermissionMode, SessionSummary } from "@nexum/rpc-types";
+import type { DriverDescriptor, PermissionMode, SessionSummary } from "@nexum/rpc-types";
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { useCore, useCoreState } from "../core-store";
+import { formatPeerScopedId, PEER_SCRATCH_WORKSPACE_SENTINEL, useCore, useCoreState } from "../core-store";
 import { ModelIcon } from "./icons";
 import { colorFor, Monogram } from "./Sidebar";
 import { useAction } from "./useAction";
@@ -25,11 +25,14 @@ interface SessionCreateModalProps {
   /** 作成するセッションの worktree と題名の初期値（右ペインのワークツリー・Issue から起動した場合）。 */
   initialWorktreePath?: string;
   initialTitle?: string;
+  /** 指定時はその PC 上にセッションを作る。プロジェクト選択はローカル専用のため飛ばす。 */
+  targetPeerId?: string | null;
   onClose: () => void;
   onCreated: (session: SessionSummary) => void;
 }
 
 const SHORTCUT_COUNT = 9;
+const NO_DRIVERS: DriverDescriptor[] = [];
 const PERMISSION_MODES: readonly PermissionMode[] = ["approval_required", "auto_edit", "auto", "full_access", "plan"];
 
 /** ワークスペース → プロジェクト → ドライバーを順に選び、選び終えた時点でセッションを作るコマンドパレット。 */
@@ -38,6 +41,7 @@ export default function SessionCreateModal({
   initialProjectId,
   initialWorktreePath,
   initialTitle,
+  targetPeerId,
   onClose,
   onCreated,
 }: SessionCreateModalProps) {
@@ -47,19 +51,42 @@ export default function SessionCreateModal({
   const workspaceOrder = useCoreState((s) => s.workspaceOrder);
   const activeId = useCoreState((s) => s.activeWorkspaceId);
   const projects = useCoreState((s) => s.projects);
-  const drivers = useCoreState((s) => s.drivers);
+  const localDrivers = useCoreState((s) => s.drivers);
+  const peerWorkspaces = useCoreState((s) => s.peerWorkspaces);
+  const peerDriversByPeer = useCoreState((s) => s.peerDriversByPeer);
+  const peerName = useCoreState((s) =>
+    targetPeerId ? s.peerGroup?.members.find((m) => m.peer_id === targetPeerId)?.display_name ?? targetPeerId : undefined,
+  );
+  const peerScratchId = targetPeerId ? formatPeerScopedId(targetPeerId, PEER_SCRATCH_WORKSPACE_SENTINEL) : undefined;
+  const drivers = targetPeerId ? (peerDriversByPeer[targetPeerId] ?? NO_DRIVERS) : localDrivers;
   // `null` は Scratch、`undefined`（空文字を含む）は未選択。既存の Scratch ワークスペース ID も `null` へ正規化する。
+  // ピア宛てでは Scratch を `peerScratchId` で表す。
   const [workspaceId, setWorkspaceId] = useState<string | null | undefined>(() => {
     if (initialWorkspaceId === "" || initialWorkspaceId === undefined) return undefined;
+    if (peerScratchId) {
+      return initialWorkspaceId === null || peerWorkspaces[initialWorkspaceId]?.workspace.is_scratch
+        ? peerScratchId
+        : initialWorkspaceId;
+    }
     if (initialWorkspaceId === null) return null;
     return workspaces[initialWorkspaceId]?.is_scratch ? null : initialWorkspaceId;
   });
   const effectiveWorkspaceId: string | null | undefined =
-    typeof workspaceId === "string" && workspaces[workspaceId]?.is_scratch ? null : workspaceId;
+    typeof workspaceId !== "string"
+      ? workspaceId
+      : workspaces[workspaceId]?.is_scratch
+        ? null
+        : peerScratchId && peerWorkspaces[workspaceId]?.workspace.is_scratch
+          ? peerScratchId
+          : workspaceId;
   const [projectId, setProjectId] = useState(initialProjectId);
   const [history, setHistory] = useState<Step[]>([]);
   const [step, setStep] = useState<Step>(() =>
-    initialWorkspaceId === undefined || initialWorkspaceId === "" ? "workspace" : initialProjectId === undefined ? "project" : "driver",
+    initialWorkspaceId === undefined || initialWorkspaceId === ""
+      ? "workspace"
+      : initialProjectId === undefined && !targetPeerId
+        ? "project"
+        : "driver",
   );
   const [query, setQuery] = useState("");
   const [highlight, setHighlight] = useState(0);
@@ -67,6 +94,24 @@ export default function SessionCreateModal({
   const action = useAction();
 
   const options = useMemo<Option[]>(() => {
+    if (step === "workspace" && targetPeerId) {
+      return [
+        ...Object.values(peerWorkspaces)
+          .filter((w) => w.peer_id === targetPeerId && !w.workspace.is_scratch)
+          .sort((a, b) => a.workspace.sort_order - b.workspace.sort_order)
+          .map(({ workspace }) => ({
+            id: workspace.workspace_id,
+            label: workspace.name,
+            sub: workspace.root_path,
+            badge: <Monogram name={workspace.name} color={colorFor(workspace.workspace_id)} />,
+          })),
+        {
+          id: peerScratchId!,
+          label: t("sessionCreate.noWorkspaceOption"),
+          badge: <Monogram name={t("sidebar.noWorkspace")} color="var(--nx-text-muted)" />,
+        },
+      ];
+    }
     if (step === "workspace") {
       return [
         ...workspaceOrder
@@ -107,7 +152,7 @@ export default function SessionCreateModal({
       disabled: !driver.availability.available,
       badge: <ModelIcon driverId={driver.driver_id} size={22} />,
     }));
-  }, [step, workspaceOrder, workspaces, projects, drivers, t]);
+  }, [step, workspaceOrder, workspaces, projects, drivers, targetPeerId, peerWorkspaces, peerScratchId, t]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -116,7 +161,7 @@ export default function SessionCreateModal({
   const current = Math.min(highlight, filtered.length - 1);
 
   // 段階が変わったら、選択済みの値（なければ最初の選択可能な候補）を強調する。
-  const normalizedActiveId = activeId && workspaces[activeId]?.is_scratch ? null : activeId;
+  const normalizedActiveId = targetPeerId ? undefined : activeId && workspaces[activeId]?.is_scratch ? null : activeId;
   useEffect(() => {
     const selected =
       step === "workspace"
@@ -133,6 +178,19 @@ export default function SessionCreateModal({
   // 遅延ロード等で選択中 ID が Scratch ワークスペースと判明したら `null` へ正規化し、削除されたら選択をやり直す。
   useEffect(() => {
     if (!workspaceId) return;
+    if (targetPeerId) {
+      if (workspaceId === peerScratchId) return;
+      const peerTarget = peerWorkspaces[workspaceId];
+      if (peerTarget?.peer_id === targetPeerId) {
+        if (peerTarget.workspace.is_scratch) setWorkspaceId(peerScratchId);
+        return;
+      }
+      setWorkspaceId(undefined);
+      setHistory([]);
+      setStep("workspace");
+      setQuery("");
+      return;
+    }
     const target = workspaces[workspaceId];
     if (target?.is_scratch) {
       setWorkspaceId(null);
@@ -143,7 +201,7 @@ export default function SessionCreateModal({
     setHistory([]);
     setStep("workspace");
     setQuery("");
-  }, [workspaceId, workspaces]);
+  }, [workspaceId, workspaces, targetPeerId, peerScratchId, peerWorkspaces]);
 
   const advance = (next: Step) => {
     setHistory([...history, step]);
@@ -155,10 +213,21 @@ export default function SessionCreateModal({
     if (!option || option.disabled || action.pending) return;
     if (step === "workspace") {
       setWorkspaceId(option.id);
-      advance(projectId === undefined ? "project" : "driver");
+      advance(projectId === undefined && !targetPeerId ? "project" : "driver");
     } else if (step === "project") {
       setProjectId(option.id);
       advance("driver");
+    } else if (targetPeerId) {
+      if (!workspaceId) return;
+      void action.run(async () => {
+        const session = await store.createSession({
+          workspace_id: workspaceId,
+          driver_id: option.id!,
+          permission_mode: permissionMode,
+          ...(initialTitle ? { title: initialTitle } : {}),
+        });
+        onCreated(session);
+      });
     } else {
       if (effectiveWorkspaceId === undefined || (effectiveWorkspaceId && !workspaces[effectiveWorkspaceId])) return;
       void action.run(async () => {
@@ -215,7 +284,7 @@ export default function SessionCreateModal({
   const title = t("sidebar.newSession");
   const listId = "nx-session-create-options";
   const selectedProjectName =
-    projectId === undefined ? undefined : projectId === null ? t("sidebar.noProject") : projects.find((p) => p.project_id === projectId)?.name;
+    targetPeerId || projectId === undefined ? undefined : projectId === null ? t("sidebar.noProject") : projects.find((p) => p.project_id === projectId)?.name;
 
   return (
     <div className="nx-palette-backdrop" onMouseDown={onClose}>
@@ -230,9 +299,16 @@ export default function SessionCreateModal({
       >
         <header className="nx-palette-header">
           <span className="nx-palette-title">{title}</span>
+          {peerName !== undefined && (
+            <span className="nx-palette-chip" data-peer-target={targetPeerId}>
+              {t("peerGroup.sessionCreatePeerHeader", { name: peerName })}
+            </span>
+          )}
           {effectiveWorkspaceId !== undefined && step !== "workspace" && (
             <span className="nx-palette-chip">
-              {effectiveWorkspaceId === null ? t("sidebar.noWorkspace") : workspaces[effectiveWorkspaceId]?.name}
+              {effectiveWorkspaceId === null || effectiveWorkspaceId === peerScratchId
+                ? t("sidebar.noWorkspace")
+                : (workspaces[effectiveWorkspaceId]?.name ?? peerWorkspaces[effectiveWorkspaceId]?.workspace.name)}
             </span>
           )}
           {selectedProjectName && step === "driver" && <span className="nx-palette-chip">{selectedProjectName}</span>}
