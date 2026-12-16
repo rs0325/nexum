@@ -215,8 +215,8 @@ describe("ModelIcon & resolveModelBrand", () => {
     expect(resolveModelBrand({ model: "custom-local" })).toBe("generic");
 
     const { container } = render(<ModelIcon model="claude-sonnet-4-6" size={18} />);
-    const svg = container.querySelector("svg");
-    expect(svg?.getAttribute("data-model-brand")).toBe("anthropic");
-    expect(svg?.getAttribute("width")).toBe("18");
+    const icon = container.querySelector("[data-model-brand]");
+    expect(icon?.getAttribute("data-model-brand")).toBe("anthropic");
+    expect(icon?.getAttribute("width")).toBe("18");
   });
 });

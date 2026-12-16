@@ -657,7 +657,7 @@ describe("WorkflowCanvasView", () => {
     );
     const card = (id: string) => screen.getByTestId(`node-${id}`);
     expect(card("r1").querySelector(".wf-node-model-label")!.textContent).toBe("Claude Opus 4.6 · High");
-    expect(card("r1").querySelector("svg[data-model-brand]")!.getAttribute("data-model-brand")).toBe("anthropic");
+    expect(card("r1").querySelector("[data-model-brand]")!.getAttribute("data-model-brand")).toBe("anthropic");
     expect(card("r2").querySelector(".wf-node-model-label")!.textContent).toBe("Codex (ACP)");
     expect(card("idle").querySelector(".wf-node-model-label")!.textContent).toBe("GPT-5.4");
 

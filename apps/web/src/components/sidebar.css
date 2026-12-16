@@ -41,3 +41,35 @@
   font-size: 11px;
   line-height: 1.4;
 }
+
+.nx-palette-chip-button {
+  background: transparent;
+  color: var(--nx-accent);
+  cursor: pointer;
+}
+
+.nx-palette-chip-button:hover {
+  border-color: var(--nx-accent);
+}
+
+.nx-palette-status {
+  flex: none;
+  padding: 0 var(--nx-space-2);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-full);
+  color: var(--nx-text-muted);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.nx-palette-status.is-ok {
+  color: var(--nx-status-done);
+}
+
+.nx-palette-status.is-warn {
+  color: var(--nx-status-attention);
+}
+
+.nx-palette-status.is-error {
+  color: var(--nx-status-error);
+}

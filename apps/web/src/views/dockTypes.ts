@@ -72,4 +72,6 @@ export interface SessionShellActions {
   openUrl: (url: string) => void;
   openLocalHtml: (target: FileLinkTarget, scope: SessionLinkScope) => void;
   registerGlossaryTerm: (request: SettingsGlossaryRequest) => void;
+  /** 設定モーダルのプロバイダータブを開く。未指定ならモデルピッカーに導線を出さない。 */
+  openProviderSettings?: () => void;
 }

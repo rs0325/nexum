@@ -1,4 +1,12 @@
-import { useId } from "react";
+import antigravityIcon from "@lobehub/icons-static-svg/icons/antigravity-color.svg?no-inline";
+import bedrockIcon from "@lobehub/icons-static-svg/icons/bedrock-color.svg?no-inline";
+import claudeIcon from "@lobehub/icons-static-svg/icons/claude-color.svg?no-inline";
+import geminiIcon from "@lobehub/icons-static-svg/icons/gemini-color.svg?no-inline";
+import ollamaIcon from "@lobehub/icons-static-svg/icons/ollama.svg?no-inline";
+import openaiIcon from "@lobehub/icons-static-svg/icons/openai.svg?no-inline";
+import opencodeIcon from "@lobehub/icons-static-svg/icons/opencode.svg?no-inline";
+import openrouterIcon from "@lobehub/icons-static-svg/icons/openrouter.svg?no-inline";
+import vertexIcon from "@lobehub/icons-static-svg/icons/vertexai-color.svg?no-inline";
 
 const PATHS = {
   plus: "M12 5v14M5 12h14",
@@ -84,6 +92,7 @@ export type ModelBrand =
   | "antigravity"
   | "openai"
   | "google"
+  | "vertex"
   | "opencode"
   | "ollama"
   | "bedrock"
@@ -122,6 +131,7 @@ export function resolveModelBrand(input: {
   if (provider === "local" || provider === "openai-compatible") return "local";
   if (combined.includes("opencode")) return "opencode";
   if (combined.includes("antigravity") || /\bagy\b/.test(combined)) return "antigravity";
+  if (provider === "vertex" || provider === "vertexai") return "vertex";
   if (
     combined.includes("anthropic") ||
     combined.includes("claude") ||
@@ -139,32 +149,18 @@ export function resolveModelBrand(input: {
   ) {
     return "openai";
   }
-  if (combined.includes("google") || combined.includes("gemini") || combined.includes("vertex")) {
-    return "google";
-  }
+  if (combined.includes("vertex")) return "vertex";
+  if (combined.includes("google") || combined.includes("gemini")) return "google";
   if (/(?:^|[-:])harness$/.test(input.driverId?.trim().toLowerCase() ?? "")) return "harness";
   return "generic";
 }
-
-const MODEL_BRAND_COLORS: Record<ModelBrand, string> = {
-  anthropic: "#D97757",
-  antigravity: "#38BDF8",
-  openai: "#10A37F",
-  google: "#4F8CFF",
-  opencode: "#8B5CF6",
-  ollama: "#0EA5E9",
-  bedrock: "#F59E0B",
-  openrouter: "#EC4899",
-  local: "#84CC16",
-  harness: "#6366F1",
-  generic: "#64748B",
-};
 
 const MODEL_BRAND_LABELS: Record<ModelBrand, string> = {
   anthropic: "Claude (Anthropic)",
   antigravity: "Antigravity",
   openai: "OpenAI / Codex",
   google: "Gemini (Google)",
+  vertex: "Vertex AI (Google Cloud)",
   opencode: "OpenCode",
   ollama: "Ollama",
   bedrock: "Amazon Bedrock",
@@ -174,133 +170,69 @@ const MODEL_BRAND_LABELS: Record<ModelBrand, string> = {
   generic: "AI",
 };
 
-const PETAL_ANGLES = [0, 60, 120, 180, 240, 300];
+// ブランド SVG は個別ファイルとして配信し、初期 JS へ data URI で埋め込まない。
+const BRAND_ICON_SOURCES: Partial<Record<ModelBrand, { src: string; mono: boolean }>> = {
+  openai: { src: openaiIcon, mono: true },
+  anthropic: { src: claudeIcon, mono: false },
+  antigravity: { src: antigravityIcon, mono: false },
+  google: { src: geminiIcon, mono: false },
+  vertex: { src: vertexIcon, mono: false },
+  opencode: { src: opencodeIcon, mono: true },
+  ollama: { src: ollamaIcon, mono: true },
+  bedrock: { src: bedrockIcon, mono: false },
+  openrouter: { src: openrouterIcon, mono: true },
+};
 
-function BrandGlyph({ brand, color, gradientId }: { brand: ModelBrand; color: string; gradientId: string }) {
-  const stroke = { stroke: color, strokeLinecap: "round", strokeLinejoin: "round" } as const;
-  switch (brand) {
-    case "anthropic":
-      return (
-        <path
-          d="M11.85 10.11 11.55 6.42M12.95 10.35 14.2 8.19M13.72 11.18 16.7 9.77M13.89 11.85 15.99 11.68M13.65 12.95 17.02 14.9M12.82 13.72 13.97 16.15M12.15 13.89 12.4 16.98M11.05 13.65 9.9 15.64M10.28 12.82 6.94 14.4M10.11 12.15 7.61 12.35M10.35 11.05 7.32 9.3M11.18 10.28 10.28 8.39"
-          strokeWidth="1.7"
-          {...stroke}
-        />
-      );
-    case "antigravity":
-      return (
-        <>
-          <defs>
-            <linearGradient id={gradientId} x1="12" y1="5.5" x2="12" y2="16.5" gradientUnits="userSpaceOnUse">
-              <stop offset="0" stopColor="#38BDF8" />
-              <stop offset="1" stopColor="#60A5FA" />
-            </linearGradient>
-          </defs>
-          <path d="M12 5.5 17.5 15.5 12 13.2 6.5 15.5Z" fill={`url(#${gradientId})`} />
-          <path d="M7 18.2c3 1 7 1 10 0" strokeWidth="1.5" {...stroke} />
-        </>
-      );
-    case "openai":
-      return (
-        <g strokeWidth="1.3" fill="none" stroke={color}>
-          {PETAL_ANGLES.map((angle) => (
-            <ellipse key={angle} cx="12" cy="9.4" rx="1.9" ry="3.3" transform={`rotate(${angle} 12 12)`} />
-          ))}
-        </g>
-      );
-    case "google":
-      return (
-        <>
-          <defs>
-            <linearGradient id={gradientId} x1="6" y1="6" x2="18" y2="18" gradientUnits="userSpaceOnUse">
-              <stop offset="0" stopColor="#4F8CFF" />
-              <stop offset="1" stopColor="#8B5CF6" />
-            </linearGradient>
-          </defs>
-          <path
-            d="M12 5.5C12.3 9.6 14.4 11.7 18.5 12 14.4 12.3 12.3 14.4 12 18.5 11.7 14.4 9.6 12.3 5.5 12 9.6 11.7 11.7 9.6 12 5.5Z"
-            fill={`url(#${gradientId})`}
-          />
-        </>
-      );
-    case "opencode":
-      return <path d="M9 8.5 5.8 12 9 15.5M15 8.5l3.2 3.5-3.2 3.5M13.2 7.5l-2.4 9" strokeWidth="1.8" {...stroke} />;
-    case "ollama":
-      return (
-        <path
-          d="M8.5 17v-4.5a3.5 3.5 0 0 1 7 0V17M9.6 9.4 8.8 6.2M14.4 9.4l.8-3.2M10.6 13h.01M13.4 13h.01M11.2 15h1.6"
-          strokeWidth="1.7"
-          {...stroke}
-        />
-      );
-    case "bedrock":
-      return (
-        <path
-          d="M12 6 17.5 8.8 12 11.6 6.5 8.8ZM6.5 12 12 14.8 17.5 12M6.5 15.2 12 18l5.5-2.8"
-          strokeWidth="1.6"
-          {...stroke}
-        />
-      );
-    case "openrouter":
-      return (
-        <path
-          d="M7 12h4.5M11.5 12l4-3.5M11.5 12l4 3.5M16.5 8.5h.01M16.5 15.5h.01"
-          strokeWidth="1.9"
-          {...stroke}
-        />
-      );
-    case "local":
-      return (
-        <path
-          d="M8.5 8.5h7v7h-7zM10.5 6v2.5M13.5 6v2.5M10.5 15.5V18M13.5 15.5V18M6 10.5h2.5M6 13.5h2.5M15.5 10.5H18M15.5 13.5H18"
-          strokeWidth="1.5"
-          {...stroke}
-        />
-      );
-    case "harness":
-      return (
-        <path
-          d="M12 6.2 17 9.1v5.8L12 17.8 7 14.9V9.1ZM12 6.2V12l5 2.9M12 12l-5 2.9"
-          strokeWidth="1.5"
-          {...stroke}
-        />
-      );
-    case "generic":
-      return (
-        <path
-          d="M14.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM12 6.5v3M12 14.5v3M6.5 12h3M14.5 12h3"
-          strokeWidth="1.6"
-          {...stroke}
-        />
-      );
-  }
-}
+const FALLBACK_GLYPHS: Record<"local" | "harness" | "generic", string> = {
+  local: "M8 8h8v8H8zM10.5 5v3M13.5 5v3M10.5 16v3M13.5 16v3M5 10.5h3M5 13.5h3M16 10.5h3M16 13.5h3",
+  harness: "M12 4.5 19 8.5v7L12 19.5 5 15.5v-7ZM12 4.5V12l7 3.5M12 12l-7 3.5",
+  generic: "M12 3.5 13.9 10.1 20.5 12 13.9 13.9 12 20.5 10.1 13.9 3.5 12 10.1 10.1Z",
+};
 
 /**
- * 純 MIT 自作のインライン SVG モデル・プロバイダアイコン。ホバー時は `<title>` でブランド名をツールチップ表示する。
- * 支援技術には隣接するモデル名・ボタンのラベルで伝えるため、アイコン自体は装飾として扱う。
+ * 純 MIT の標準ブランド SVG（`@lobehub/icons-static-svg`）によるモデル・プロバイダアイコン。
+ * ホバー時はブランド名をツールチップ表示し、支援技術には隣接するラベルで伝えるため装飾として扱う。
+ * モノクロ SVG は `nx-model-icon-mono` でテーマに合わせて明暗を反転する。
  */
 export function ModelIcon({ model, driverId, provider, size = 16, className }: ModelIconProps) {
-  const gradientId = useId();
   const brand = resolveModelBrand({ model, driverId, provider });
-  const color = MODEL_BRAND_COLORS[brand];
   const label = MODEL_BRAND_LABELS[brand];
+  const source = BRAND_ICON_SOURCES[brand];
+  const classes = ["nx-model-icon", source?.mono && "nx-model-icon-mono", className].filter(Boolean).join(" ");
+
+  if (!source) {
+    const glyph = FALLBACK_GLYPHS[brand as keyof typeof FALLBACK_GLYPHS];
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        data-model-brand={brand}
+        className={classes}
+      >
+        <title>{label}</title>
+        <path d={glyph} />
+      </svg>
+    );
+  }
 
   return (
-    <svg
+    <img
+      src={source.src}
       width={size}
       height={size}
-      viewBox="0 0 24 24"
-      fill="none"
+      alt=""
       aria-hidden="true"
       data-model-brand={brand}
-      className={className}
-      style={{ flexShrink: 0, display: "inline-block", verticalAlign: "middle" }}
-    >
-      <title>{label}</title>
-      <rect x="2" y="2" width="20" height="20" rx="6" fill={color} fillOpacity="0.14" />
-      <rect x="2.75" y="2.75" width="18.5" height="18.5" rx="5.25" stroke={color} strokeOpacity="0.55" strokeWidth="1.5" />
-      <BrandGlyph brand={brand} color={color} gradientId={gradientId} />
-    </svg>
+      title={label}
+      draggable={false}
+      className={classes}
+    />
   );
 }

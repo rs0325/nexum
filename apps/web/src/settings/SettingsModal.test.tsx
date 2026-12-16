@@ -36,6 +36,7 @@ const WEB_TABS = [
   "キーバインド",
   "通知サウンド",
   "略語・用語辞書",
+  "プロバイダー",
   "遠隔アクセス",
   "PC グループ",
   "会話の引き継ぎ",
@@ -58,7 +59,7 @@ afterEach(async () => {
 });
 
 describe("SettingsModal", () => {
-  it("縦タブで 10 タブを表示し、Web / PWA では閉じ方タブを出さない", () => {
+  it("縦タブで 11 タブを表示し、Web / PWA では閉じ方タブを出さない", () => {
     const { container, onClose } = renderModal();
     expect(container.ownerDocument.querySelector('[data-settings-modal-root="true"]')).not.toBeNull();
     expect(screen.getByRole("dialog", { name: "設定" }).getAttribute("aria-modal")).toBe("true");
@@ -70,11 +71,11 @@ describe("SettingsModal", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("デスクトップでは閉じ方タブを含む 11 タブを表示する", () => {
+  it("デスクトップでは閉じ方タブを含む 12 タブを表示する", () => {
     mockDesktopClose();
     renderModal();
     const tabs = within(screen.getByRole("tablist")).getAllByRole("tab").map((tab) => tab.textContent);
-    expect(tabs).toEqual([...WEB_TABS.slice(0, 9), "閉じ方・常駐", "アプリ情報・ライセンス"]);
+    expect(tabs).toEqual([...WEB_TABS.slice(0, 10), "閉じ方・常駐", "アプリ情報・ライセンス"]);
   });
 
   it("上下・Home・End キーでタブを移動し、選択とフォーカスを追従させる", () => {
@@ -122,6 +123,24 @@ describe("SettingsModal", () => {
     expect(screen.getByRole("tab", { name: "会話の引き継ぎ" }).getAttribute("aria-selected")).toBe("true");
     openTab("PC グループ");
     expect(peerGroup.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("プロバイダータブは既定で ProviderSettingsPanel を遅延読み込みし、render 指定時はそれを優先する", async () => {
+    const callRpc = vi.fn(async () => ({ providers: [], checked_at_ms: Date.now() })) as unknown as RpcCaller;
+    const store = new CoreStore(callRpc);
+    const view = render(
+      <CoreProvider value={{ store, connection: { callRpc } as DaemonConnection }}>
+        <SettingsModal onClose={vi.fn()} />
+      </CoreProvider>,
+    );
+    openTab("プロバイダー");
+    expect(await screen.findByText("プロバイダーが見つかりません。")).toBeTruthy();
+    expect(document.querySelector("[data-provider-settings-root]")).not.toBeNull();
+    expect(callRpc).toHaveBeenCalledWith("provider.connections.list");
+    view.unmount();
+
+    renderModal({ initialTab: "providers", renderProvidersTab: () => <p>custom providers</p> });
+    expect(screen.getByRole("tabpanel").textContent).toBe("custom providers");
   });
 
   it("renderPeerGroupTab を渡すと PC グループタブはその描画を優先する", () => {

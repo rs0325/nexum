@@ -39,9 +39,12 @@ describe("resolveModelBrand", () => {
     expect(resolveModelBrand({ driverId: "antigravity" })).toBe("antigravity");
   });
 
-  it("Vertex AI は Gemini、OpenAI 互換・local プロバイダはローカルとして扱う", () => {
-    expect(resolveModelBrand({ provider: "vertex" })).toBe("google");
+  it("Vertex AI は専用ブランド、Gemini ACP は Google、OpenAI 互換・local プロバイダはローカルとして扱う", () => {
+    expect(resolveModelBrand({ provider: "vertex" })).toBe("vertex");
+    expect(resolveModelBrand({ provider: "vertex", model: "gemini-2.5-pro" })).toBe("vertex");
     expect(resolveModelBrand({ driverId: "acp:gemini" })).toBe("google");
+    expect(resolveModelBrand({ driverId: "acp:codex" })).toBe("openai");
+    expect(resolveModelBrand({ driverId: "claude-cli" })).toBe("anthropic");
     expect(resolveModelBrand({ provider: "openai-compatible", model: "qwen3" })).toBe("local");
     expect(resolveModelBrand({ provider: "local" })).toBe("local");
   });
@@ -62,38 +65,46 @@ describe("ModelIcon", () => {
         モデル
       </button>,
     );
-    expect(container.querySelector("svg title")?.textContent).toBe("Claude (Anthropic)");
+    const icon = container.querySelector("img")!;
+    expect(icon.getAttribute("title")).toBe("Claude (Anthropic)");
+    expect(icon.getAttribute("alt")).toBe("");
+    expect(icon.getAttribute("aria-hidden")).toBe("true");
+    expect(icon.getAttribute("draggable")).toBe("false");
     expect(screen.getByRole("button", { name: "モデル" })).toBeTruthy();
-    expect(container.querySelector('[stroke="#D97757"]')).not.toBeNull();
   });
 
   it.each([
-    [{ driverId: "acp:codex" }, "openai", "#10A37F"],
-    [{ driverId: "acp:agy" }, "antigravity", "#38BDF8"],
-    [{ model: "gemini-2.5-pro" }, "google", "#4F8CFF"],
-    [{ driverId: "opencode" }, "opencode", "#8B5CF6"],
-    [{ provider: "ollama" }, "ollama", "#0EA5E9"],
-    [{ provider: "bedrock" }, "bedrock", "#F59E0B"],
-    [{ provider: "local" }, "local", "#84CC16"],
-    [{ driverId: "nexum-harness" }, "harness", "#6366F1"],
-  ] as const)("%o は %s のシルエットを %s で描画する", (props, brand, color) => {
-    const { container } = render(<ModelIcon {...props} />);
-    const svg = container.querySelector("svg");
-    expect(svg?.getAttribute("data-model-brand")).toBe(brand);
-    expect(svg?.innerHTML).toContain(color);
-    expect(svg?.querySelectorAll("path, ellipse").length).toBeGreaterThan(0);
+    [{ driverId: "acp:codex" }, "openai", "openai.svg", true],
+    [{ driverId: "claude-cli" }, "anthropic", "claude-color.svg", false],
+    [{ driverId: "acp:agy" }, "antigravity", "antigravity-color.svg", false],
+    [{ driverId: "acp:gemini" }, "google", "gemini-color.svg", false],
+    [{ provider: "vertex" }, "vertex", "vertexai-color.svg", false],
+    [{ driverId: "acp:opencode" }, "opencode", "opencode.svg", true],
+    [{ provider: "ollama" }, "ollama", "ollama.svg", true],
+    [{ provider: "bedrock" }, "bedrock", "bedrock-color.svg", false],
+    [{ provider: "openrouter" }, "openrouter", "openrouter.svg", true],
+  ] as const)("%o は %s の標準ブランド SVG（%s）を枠なしで描画する", (props, brand, file, mono) => {
+    const { container } = render(<ModelIcon {...props} size={20} />);
+    const icon = container.querySelector("img")!;
+    expect(icon.getAttribute("data-model-brand")).toBe(brand);
+    expect(icon.getAttribute("src")).toContain(file.replace(".svg", ""));
+    expect(icon.getAttribute("width")).toBe("20");
+    expect(icon.getAttribute("height")).toBe("20");
+    expect(icon.classList.contains("nx-model-icon-mono")).toBe(mono);
+    expect(container.querySelector("rect")).toBeNull();
   });
 
-  it("グラデーション ID はインスタンスごとに一意で参照と一致する", () => {
-    const { container } = render(
-      <>
-        <ModelIcon driverId="acp:agy" />
-        <ModelIcon driverId="acp:agy" />
-      </>,
-    );
-    const ids = [...container.querySelectorAll("linearGradient")].map((el) => el.id);
-    expect(new Set(ids).size).toBe(2);
-    const fills = [...container.querySelectorAll("path[fill^='url(']")].map((el) => el.getAttribute("fill"));
-    expect(fills).toEqual(ids.map((id) => `url(#${id})`));
+  it.each([
+    [{ provider: "local" }, "local"],
+    [{ driverId: "nexum-harness" }, "harness"],
+    [{ model: "custom-local" }, "generic"],
+  ] as const)("%o は %s の枠なしインライン SVG を currentColor で描画する", (props, brand) => {
+    const { container } = render(<ModelIcon {...props} />);
+    const svg = container.querySelector("svg")!;
+    expect(svg.getAttribute("data-model-brand")).toBe(brand);
+    expect(svg.getAttribute("aria-hidden")).toBe("true");
+    expect(svg.getAttribute("stroke")).toBe("currentColor");
+    expect(svg.querySelector("rect")).toBeNull();
+    expect(svg.querySelector("path")?.getAttribute("d")).toMatch(/^M/);
   });
 });

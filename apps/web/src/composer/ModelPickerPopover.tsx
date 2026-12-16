@@ -23,6 +23,10 @@ export interface ModelPickerPopoverProps {
   onSelectReasoning?: (level: ReasoningLevel) => void;
   disabled?: boolean;
   defaultOpen?: boolean;
+  /** 選択中モデルが候補外のとき、トリガーのアイコン判定に使うドライバー ID。 */
+  fallbackDriverId?: string;
+  /** 指定時、利用可能なモデルが 0 件ならプロバイダー設定を開く導線を出す。 */
+  onOpenProviderSettings?: () => void;
 }
 
 const REASONING_LEVELS: Array<{ value: ReasoningLevel; label: string; hint: string }> = [
@@ -37,7 +41,7 @@ type ProviderTabId = "all" | "favorites" | string;
 
 /**
  * 3 列構成（左：プロバイダアイコンレール / 中央：検索＆モデル一覧 / 右：推論レベル）の
- * モデルピッカーポップオーバー。
+ * モデルピッカーポップオーバー。プロバイダーが 1 つでお気に入りもなければレールを省いて 2 列にする。
  */
 export function ModelPickerPopover({
   options,
@@ -47,10 +51,12 @@ export function ModelPickerPopover({
   onSelectReasoning,
   disabled = false,
   defaultOpen = false,
+  fallbackDriverId,
+  onOpenProviderSettings,
 }: ModelPickerPopoverProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(defaultOpen);
-  const [activeProvider, setActiveProvider] = useState<ProviderTabId>("all");
+  const [selectedProvider, setActiveProvider] = useState<ProviderTabId>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [customModelId, setCustomModelId] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
@@ -76,6 +82,14 @@ export function ModelPickerPopover({
     }
     return Array.from(map.values());
   }, [options]);
+
+  // 候補の絞り込みで選択中のタブが消えたら「すべて」へ戻す。
+  const activeProvider =
+    selectedProvider === "all" ||
+    (selectedProvider === "favorites" ? hasFavorites : providers.some((p) => p.id === selectedProvider))
+      ? selectedProvider
+      : "all";
+  const showRail = providers.length > 1 || hasFavorites;
 
   const filteredModels = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -161,10 +175,11 @@ export function ModelPickerPopover({
   };
 
   const triggerLabel = selectedOption?.displayName ?? selectedModelId ?? t("composer.modelSelect");
+  const triggerDriverId = selectedOption?.driverId ?? fallbackDriverId;
   const triggerBrand = resolveModelBrand({
     model: selectedModelId,
     provider: selectedOption?.providerId,
-    driverId: selectedOption?.driverId,
+    driverId: triggerDriverId,
   });
 
   return (
@@ -180,7 +195,7 @@ export function ModelPickerPopover({
         <ModelIcon
           model={selectedModelId}
           provider={selectedOption?.providerId ?? triggerBrand}
-          driverId={selectedOption?.driverId}
+          driverId={triggerDriverId}
           size={16}
         />
         <span className="nx-model-picker-label">{triggerLabel}</span>
@@ -192,49 +207,51 @@ export function ModelPickerPopover({
 
       {open && (
         <div
-          className="nx-model-picker-popover"
+          className={showRail ? "nx-model-picker-popover" : "nx-model-picker-popover is-compact"}
           role="dialog"
           aria-label={t("composer.modelSelect")}
         >
           {/* 左列：プロバイダアイコンレール */}
-          <div className="nx-mp-rail" role="tablist" aria-label="プロバイダ">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeProvider === "all"}
-              className={activeProvider === "all" ? "nx-mp-rail-btn is-active" : "nx-mp-rail-btn"}
-              onClick={() => setActiveProvider("all")}
-              title="すべて"
-            >
-              <span className="nx-mp-rail-all">ALL</span>
-            </button>
-            {hasFavorites && (
+          {showRail && (
+            <div className="nx-mp-rail" role="tablist" aria-label="プロバイダ">
               <button
                 type="button"
                 role="tab"
-                aria-selected={activeProvider === "favorites"}
-                className={activeProvider === "favorites" ? "nx-mp-rail-btn is-active" : "nx-mp-rail-btn"}
-                onClick={() => setActiveProvider("favorites")}
-                title="お気に入り"
+                aria-selected={activeProvider === "all"}
+                className={activeProvider === "all" ? "nx-mp-rail-btn is-active" : "nx-mp-rail-btn"}
+                onClick={() => setActiveProvider("all")}
+                title="すべて"
               >
-                <span aria-hidden="true">★</span>
+                <span className="nx-mp-rail-all">ALL</span>
               </button>
-            )}
-            {providers.map((provider) => (
-              <button
-                key={provider.id}
-                type="button"
-                role="tab"
-                aria-selected={activeProvider === provider.id}
-                className={activeProvider === provider.id ? "nx-mp-rail-btn is-active" : "nx-mp-rail-btn"}
-                onClick={() => setActiveProvider(provider.id)}
-                title={provider.label}
-                aria-label={provider.label}
-              >
-                <ModelIcon provider={provider.id} driverId={provider.driverId} size={18} />
-              </button>
-            ))}
-          </div>
+              {hasFavorites && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeProvider === "favorites"}
+                  className={activeProvider === "favorites" ? "nx-mp-rail-btn is-active" : "nx-mp-rail-btn"}
+                  onClick={() => setActiveProvider("favorites")}
+                  title="お気に入り"
+                >
+                  <span aria-hidden="true">★</span>
+                </button>
+              )}
+              {providers.map((provider) => (
+                <button
+                  key={provider.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={activeProvider === provider.id}
+                  className={activeProvider === provider.id ? "nx-mp-rail-btn is-active" : "nx-mp-rail-btn"}
+                  onClick={() => setActiveProvider(provider.id)}
+                  title={provider.label}
+                  aria-label={provider.label}
+                >
+                  <ModelIcon provider={provider.id} driverId={provider.driverId} size={18} />
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* 中央列：検索入力＋モデル一覧＋カスタムモデル ID 入力 */}
           <div className="nx-mp-models">
@@ -252,7 +269,23 @@ export function ModelPickerPopover({
             </div>
 
             <div className="nx-mp-model-list" role="listbox" aria-label={t("composer.modelSelect")}>
-              {filteredModels.length === 0 ? (
+              {options.length === 0 ? (
+                <div className="nx-mp-empty muted">
+                  <p>{t("modelPicker.noUsableModels")}</p>
+                  {onOpenProviderSettings && (
+                    <button
+                      type="button"
+                      className="nx-mp-custom-btn"
+                      onClick={() => {
+                        setOpen(false);
+                        onOpenProviderSettings();
+                      }}
+                    >
+                      {t("modelPicker.openProviderSettings")}
+                    </button>
+                  )}
+                </div>
+              ) : filteredModels.length === 0 ? (
                 <p className="nx-mp-empty muted">一致するモデルがありません</p>
               ) : (
                 filteredModels.map((opt, idx) => {

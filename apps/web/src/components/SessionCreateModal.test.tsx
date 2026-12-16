@@ -1,4 +1,11 @@
-import type { DriverDescriptor, PermissionMode, SessionSummary, WorkspaceRecord, WsServerEnvelope } from "@nexum/rpc-types";
+import type {
+  DriverDescriptor,
+  PermissionMode,
+  ProviderConnectionView,
+  SessionSummary,
+  WorkspaceRecord,
+  WsServerEnvelope,
+} from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -175,6 +182,16 @@ describe("SessionCreateModal（PC グループ）", () => {
     expect(sent()).toEqual([{ workspace_id: "peer::pc_b::w5", driver_id: "codex", permission_mode: "approval_required" }]);
   });
 
+  it("実行先 PC 指定時は自端末のプロバイダー設定ボタンを出さない", async () => {
+    const { dialog, input, options } = await renderModal(
+      { targetPeerId: "pc_b", onOpenProviderSettings: vi.fn() },
+      { "peer_group.status": peerStatus, "session.create": peerCreated },
+    );
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(options().map((o) => o.textContent)).toEqual([expect.stringContaining("Codex")]);
+    expect(within(dialog).queryByRole("button", { name: "プロバイダー設定" })).toBeNull();
+  });
+
   it("ピアの Scratch を選ぶとセンチネル付きの workspace_id で作成する", async () => {
     const { options, input, sent, onCreated } = await renderModal(
       { targetPeerId: "pc_b" },
@@ -184,5 +201,69 @@ describe("SessionCreateModal（PC グループ）", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     await vi.waitFor(() => expect(onCreated).toHaveBeenCalled());
     expect(sent()).toEqual([{ workspace_id: "peer::pc_b::__scratch__", driver_id: "codex", permission_mode: "approval_required" }]);
+  });
+
+  describe("プロバイダー接続状態", () => {
+    const driver = (id: string, name: string) => ({ driver_id: id, display_name: name, availability: { available: true } }) as DriverDescriptor;
+    const conn = (id: string, overrides: Partial<ProviderConnectionView>): ProviderConnectionView => ({
+      provider_id: id,
+      driver_id: id,
+      kind: "plan_cli",
+      auth_layer: "plan_cli",
+      default_display_name: id,
+      display_name: id,
+      enabled: true,
+      usable: true,
+      installed: true,
+      usage_access_enabled: false,
+      has_api_key: false,
+      auth_status: { status: "authenticated" },
+      available_models: [],
+      checked_at_ms: 1,
+      ...overrides,
+    });
+    const drivers = { "driver.list": () => ({ drivers: [driver("claude-cli", "Claude Code"), driver("acp:codex", "Codex"), driver("acp:gemini", "Gemini")] }) };
+
+    it("無効化したドライバーを除外し、各候補に標準アイコンと認証・導入状態を出す", async () => {
+      const openProviderSettings = vi.fn();
+      const { dialog, options } = await renderModal(
+        { initialWorkspaceId: "w1", initialProjectId: null, onOpenProviderSettings: openProviderSettings },
+        {
+          ...drivers,
+          "provider.connections.list": () => ({
+            providers: [
+              conn("claude-cli", { auth_status: { status: "unauthenticated", hint: "ログインが必要です" } }),
+              conn("acp:codex", { enabled: false }),
+              conn("acp:gemini", { installed: false, usable: false, auth_status: { status: "not_installed", expected_command: "gemini" } }),
+            ],
+            checked_at_ms: 1,
+          }),
+        },
+      );
+      await vi.waitFor(() => expect(options()).toHaveLength(2));
+      const [claude, gemini] = options();
+      expect(claude.textContent).toContain("Claude Code");
+      expect(within(claude).getByText("未認証")).toBeTruthy();
+      expect(claude.querySelector('[data-model-brand="anthropic"]')).not.toBeNull();
+      expect(within(gemini).getByText("未インストール")).toBeTruthy();
+      expect(within(dialog).queryByText("Codex")).toBeNull();
+      fireEvent.click(within(dialog).getByRole("button", { name: "プロバイダー設定" }));
+      expect(openProviderSettings).toHaveBeenCalledTimes(1);
+    });
+
+    it("すべてのドライバーが無効なら有効化を促す案内を出す", async () => {
+      const { dialog } = await renderModal(
+        { initialWorkspaceId: "w1", initialProjectId: null },
+        {
+          ...drivers,
+          "provider.connections.list": () => ({
+            providers: ["claude-cli", "acp:codex", "acp:gemini"].map((id) => conn(id, { enabled: false })),
+            checked_at_ms: 1,
+          }),
+        },
+      );
+      expect(await within(dialog).findByText("有効なドライバーがありません。プロバイダー設定で有効化してください。")).toBeTruthy();
+      expect(within(dialog).queryByRole("button", { name: "プロバイダー設定" })).toBeNull();
+    });
   });
 });

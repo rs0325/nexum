@@ -45,6 +45,9 @@ import type {
   ProjectRecord,
   ProjectUpdateParams,
   PromptAttachmentInput,
+  ProviderConnectionTestResult,
+  ProviderConnectionUpdateParams,
+  ProviderConnectionView,
   ProviderKeyStatus,
   ProviderPresetDescriptor,
   PtyCreateParams,
@@ -149,6 +152,12 @@ export interface CoreState {
   /** OS キーリングが利用可能か。`secret.list_provider_keys` の取得前は `false`。 */
   providerKeyBackendAvailable: boolean;
   providerKeyBackendReason?: string;
+  /** `provider.connections.*` で取得したプロバイダー接続のライブ検査結果。 */
+  providerConnections: ProviderConnectionView[];
+  providerConnectionsCheckedAtMs: number | null;
+  /** 一度でも取得を試みたか（失敗時も `true`）。 */
+  providerConnectionsLoaded: boolean;
+  providerConnectionsLoading: boolean;
   /** `workflow.list` の取得結果と以降の `workflow_run_updated`。作成の新しい順。 */
   workflowRunsByWorkspace: Record<string, WorkflowRunDetail[]>;
   /** `remote.preset.list` の取得結果。 */
@@ -246,6 +255,10 @@ function initialState(): CoreState {
     providerPresets: [],
     providerKeyStatuses: [],
     providerKeyBackendAvailable: false,
+    providerConnections: [],
+    providerConnectionsCheckedAtMs: null,
+    providerConnectionsLoaded: false,
+    providerConnectionsLoading: false,
     workflowRunsByWorkspace: {},
     ...emptyRemoteState(),
     ...emptyPeerState(),
@@ -750,6 +763,9 @@ export class CoreStore implements SyncHandler {
   private readonly listTokens = new Map<string, object>();
   /** 最新の PC グループ状態 RPC。先行要求や切断前の遅延応答で新しい状態を上書きしない。 */
   private peerGroupToken: object | null = null;
+  private providerConnectionsToken = 0;
+  /** リプレイ中に届いた `provider_connections_changed`。完了時に 1 回だけ取り直す。 */
+  private staleProviderConnections = false;
 
   constructor(private readonly rpc: RpcCaller) {}
 
@@ -885,6 +901,7 @@ export class CoreStore implements SyncHandler {
         });
         for (const workspaceId of this.staleHarnessWorkspaces) void this.loadHarnesses(workspaceId).catch(() => {});
         this.staleHarnessWorkspaces.clear();
+        this.flushStaleProviderConnections();
         return;
       default:
         if (this.hydrationBuffer) this.hydrationBuffer.push(envelope);
@@ -912,6 +929,7 @@ export class CoreStore implements SyncHandler {
     if (hydrated && lastConfirmedSeqId > 0 && currentSeqId >= highestSeenSeqId) {
       const replaying = currentSeqId > lastConfirmedSeqId;
       this.patch({ isReplaying: replaying, connectionStatus: replaying ? "replaying" : "live", lastError: null });
+      if (!replaying) this.flushStaleProviderConnections();
       return;
     }
     // 初回接続、WebView 再生成、またはデーモン再起動で系列が巻き戻った場合は全量を取り直す。
@@ -925,6 +943,8 @@ export class CoreStore implements SyncHandler {
     this.harnessListTokens.clear();
     this.staleHarnessWorkspaces.clear();
     this.listTokens.clear();
+    this.providerConnectionsToken += 1;
+    this.staleProviderConnections = false;
     const openSessionIds = Object.keys(this.state.sessionTurns);
     this.patch({
       connectionStatus: "hydrating",
@@ -940,6 +960,7 @@ export class CoreStore implements SyncHandler {
       providerKeyStatuses: [],
       providerKeyBackendAvailable: false,
       providerKeyBackendReason: undefined,
+      providerConnectionsLoading: false,
       workflowRunsByWorkspace: {},
       ...emptyRemoteState(),
     });
@@ -998,6 +1019,7 @@ export class CoreStore implements SyncHandler {
       for (const sessionId of openSessionIds) {
         if (known(sessionId)) void this.loadSessionEvents(sessionId);
       }
+      if (this.state.providerConnectionsLoaded) void this.loadProviderConnections().catch(() => {});
       const activeId = this.state.activeWorkspaceId;
       if (activeId) {
         if (!this.state.workspaces[activeId]?.is_scratch) void this.refreshWorktrees(activeId).catch(() => {});
@@ -1028,6 +1050,10 @@ export class CoreStore implements SyncHandler {
       highestSeenSeqId: envelope.seq_id,
       lastConfirmedSeqId: next.isReplaying ? next.lastConfirmedSeqId : envelope.seq_id,
     });
+    if (event.type === "provider_connections_changed") {
+      if (next.isReplaying) this.staleProviderConnections = true;
+      else void this.loadProviderConnections().catch(() => {});
+    }
     // ワークスペース定義が消えると同名の組み込み定義が再び有効になるが、イベントには含まれないため取り直す。
     if (
       event.type === "harness_deleted" &&
@@ -1716,11 +1742,78 @@ export class CoreStore implements SyncHandler {
   async setProviderKey(providerId: string, apiKey: string): Promise<void> {
     const { status } = await this.rpc("secret.set_provider_key", { provider_id: providerId, api_key: apiKey });
     this.set(upsertProviderKey(this.state, status));
+    await this.reloadProviderConnectionsIfUsed();
   }
 
   async deleteProviderKey(providerId: string): Promise<void> {
     const { status } = await this.rpc("secret.delete_provider_key", { provider_id: providerId });
     this.set(upsertProviderKey(this.state, status));
+    await this.reloadProviderConnectionsIfUsed();
+  }
+
+  /** キー変更は接続状態と利用可能モデルを変えるため、変更イベントの到着を待たずに取り直す。 */
+  private async reloadProviderConnectionsIfUsed(): Promise<void> {
+    if (this.state.providerConnectionsLoaded || this.state.providerConnections.length > 0) {
+      await this.loadProviderConnections().catch(() => {});
+    }
+  }
+
+  private flushStaleProviderConnections(): void {
+    if (!this.staleProviderConnections) return;
+    this.staleProviderConnections = false;
+    void this.loadProviderConnections().catch(() => {});
+  }
+
+  /** `forceRefresh` は CLI・認証状態を再検査する。後発の要求があれば古い応答は反映しない。 */
+  async loadProviderConnections(forceRefresh = false): Promise<void> {
+    const token = ++this.providerConnectionsToken;
+    const generation = this.syncGeneration;
+    this.patch({ providerConnectionsLoading: true });
+    try {
+      const result = forceRefresh
+        ? await this.rpc("provider.connections.refresh", {})
+        : await this.rpc("provider.connections.list");
+      if (token !== this.providerConnectionsToken) return;
+      if (generation !== this.syncGeneration) {
+        this.patch({ providerConnectionsLoading: false });
+        return;
+      }
+      this.patch({
+        providerConnections: result.providers,
+        providerConnectionsCheckedAtMs: result.checked_at_ms,
+        providerConnectionsLoaded: true,
+        providerConnectionsLoading: false,
+      });
+    } catch (err) {
+      if (token === this.providerConnectionsToken) this.patch({ providerConnectionsLoaded: true, providerConnectionsLoading: false });
+      throw err;
+    }
+  }
+
+  async updateProviderConnection(params: ProviderConnectionUpdateParams): Promise<ProviderConnectionView> {
+    const generation = this.syncGeneration;
+    const view = await this.rpc("provider.connections.update", params);
+    if (generation === this.syncGeneration) this.upsertProviderConnection(view);
+    return view;
+  }
+
+  async testProviderConnection(providerId: string): Promise<ProviderConnectionTestResult> {
+    const generation = this.syncGeneration;
+    const result = await this.rpc("provider.connections.test", { provider_id: providerId });
+    if (generation === this.syncGeneration) this.upsertProviderConnection(result.provider);
+    return result;
+  }
+
+  /** 単一プロバイダーの確定状態を反映し、進行中の古い一覧応答を無効化する。 */
+  private upsertProviderConnection(view: ProviderConnectionView): void {
+    this.providerConnectionsToken += 1;
+    const list = this.state.providerConnections;
+    this.patch({
+      providerConnectionsLoading: false,
+      providerConnections: list.some((p) => p.provider_id === view.provider_id)
+        ? list.map((p) => (p.provider_id === view.provider_id ? view : p))
+        : [...list, view],
+    });
   }
 
   async refreshWorkflowRuns(workspaceId: string): Promise<void> {

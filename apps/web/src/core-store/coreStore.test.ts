@@ -8,6 +8,7 @@ import type {
   PeerMemberSummary,
   PersistedSessionEvent,
   ProjectRecord,
+  ProviderConnectionView,
   ProviderKeyStatus,
   SessionEventsParams,
   SessionSummary,
@@ -2026,5 +2027,143 @@ describe("CoreStore v1.6: PC グループ", () => {
     expect(record).toMatchObject({ peer_id: "pc_b", peer_name: "PC_B" });
     expect(record.workspace).toMatchObject({ is_scratch: true, is_git_repo: false, name: "Scratch", root_path: "" });
     expectSynced(store);
+  });
+});
+
+describe("CoreStore v1.6: プロバイダー接続", () => {
+  const conn = (id: string, overrides: Partial<ProviderConnectionView> = {}): ProviderConnectionView => ({
+    provider_id: id,
+    driver_id: id,
+    kind: "plan_cli",
+    auth_layer: "plan_cli",
+    default_display_name: id,
+    display_name: id,
+    enabled: true,
+    usable: true,
+    installed: true,
+    usage_access_enabled: false,
+    has_api_key: false,
+    auth_status: { status: "authenticated" },
+    available_models: [],
+    checked_at_ms: 1,
+    ...overrides,
+  });
+
+  it("list / refresh を取得し、後発の要求があれば古い応答で上書きしない", async () => {
+    const slow = deferred<{ providers: ProviderConnectionView[]; checked_at_ms: number }>();
+    const { store, calls } = await liveStore(1, {
+      "provider.connections.list": () => slow.promise,
+      "provider.connections.refresh": () => ({ providers: [conn("claude-cli")], checked_at_ms: 20 }),
+    });
+    expect(store.getState()).toMatchObject({ providerConnectionsLoaded: false, providerConnectionsCheckedAtMs: null });
+
+    const first = store.loadProviderConnections();
+    expect(store.getState().providerConnectionsLoading).toBe(true);
+    await store.loadProviderConnections(true);
+    slow.resolve({ providers: [conn("acp:codex")], checked_at_ms: 10 });
+    await first;
+    expect(store.getState()).toMatchObject({
+      providerConnectionsLoaded: true,
+      providerConnectionsLoading: false,
+      providerConnectionsCheckedAtMs: 20,
+    });
+    expect(store.getState().providerConnections.map((p) => p.provider_id)).toEqual(["claude-cli"]);
+    expect(calls.filter((c) => c.method === "provider.connections.refresh").map((c) => c.params)).toEqual([{}]);
+  });
+
+  it("update / test の結果を一覧へ反映し、provider_connections_changed で再同期する", async () => {
+    let listed = [conn("claude-cli"), conn("acp:codex")];
+    const { store, calls } = await liveStore(1, {
+      "provider.connections.list": () => ({ providers: listed, checked_at_ms: 5 }),
+      "provider.connections.update": () => conn("acp:codex", { enabled: false, usable: false }),
+      "provider.connections.test": () => ({ provider: conn("claude-cli", { detected_version: "v2.0.0" }), ok: true, message: "ok" }),
+    });
+    await store.loadProviderConnections();
+    await store.updateProviderConnection({ provider_id: "acp:codex", enabled: false });
+    expect(store.getState().providerConnections.find((p) => p.provider_id === "acp:codex")?.enabled).toBe(false);
+    const result = await store.testProviderConnection("claude-cli");
+    expect(result.ok).toBe(true);
+    expect(store.getState().providerConnections.find((p) => p.provider_id === "claude-cli")?.detected_version).toBe("v2.0.0");
+
+    listed = [conn("claude-cli", { usable: false })];
+    store.onEnvelope(envelope(2, { type: "provider_connections_changed", checked_at_ms: 30 }));
+    await flush();
+    expect(calls.filter((c) => c.method === "provider.connections.list")).toHaveLength(2);
+    expect(store.getState().providerConnections).toEqual(listed);
+  });
+
+  it("取得に失敗しても読み込み済みとして扱い、再試行のループを起こさない", async () => {
+    const { store } = await liveStore(1, {
+      "provider.connections.list": () => {
+        throw new Error("unavailable");
+      },
+    });
+    await expect(store.loadProviderConnections()).rejects.toThrow();
+    expect(store.getState()).toMatchObject({ providerConnectionsLoaded: true, providerConnectionsLoading: false, providerConnections: [] });
+  });
+
+  it("test の確定結果は進行中だった古い list 応答で上書きされない", async () => {
+    const slow = deferred<{ providers: ProviderConnectionView[]; checked_at_ms: number }>();
+    const { store } = await liveStore(1, {
+      "provider.connections.list": () => slow.promise,
+      "provider.connections.test": () => ({ provider: conn("claude-cli", { detected_version: "v2.0.0" }), ok: true, message: "ok" }),
+    });
+    const loading = store.loadProviderConnections();
+    await store.testProviderConnection("claude-cli");
+    expect(store.getState().providerConnectionsLoading).toBe(false);
+    slow.resolve({ providers: [conn("claude-cli", { usable: false })], checked_at_ms: 10 });
+    await loading;
+    expect(store.getState().providerConnections).toEqual([conn("claude-cli", { detected_version: "v2.0.0" })]);
+  });
+
+  it("切断をまたいで完了した update / test / list の応答は反映しない", async () => {
+    const update = deferred<ProviderConnectionView>();
+    const list = deferred<{ providers: ProviderConnectionView[]; checked_at_ms: number }>();
+    const { store } = await liveStore(1, {
+      "provider.connections.update": () => update.promise,
+      "provider.connections.list": () => list.promise,
+    });
+    const updating = store.updateProviderConnection({ provider_id: "acp:codex", enabled: false });
+    const loading = store.loadProviderConnections();
+    store.onDisconnected();
+    update.resolve(conn("acp:codex", { enabled: false }));
+    list.resolve({ providers: [conn("acp:codex")], checked_at_ms: 10 });
+    await updating;
+    await loading;
+    expect(store.getState()).toMatchObject({ providerConnections: [], providerConnectionsLoaded: false, providerConnectionsLoading: false });
+  });
+
+  it("リプレイ中の provider_connections_changed は replay_completed で 1 回の取得に集約する", async () => {
+    const { store, calls } = await liveStore(1, {
+      "provider.connections.list": () => ({ providers: [conn("claude-cli")], checked_at_ms: 5 }),
+    });
+    await store.loadProviderConnections();
+    const listCalls = () => calls.filter((c) => c.method === "provider.connections.list").length;
+    store.onDisconnected();
+    store.onEnvelope(connected(5));
+    expect(store.getState().isReplaying).toBe(true);
+    for (const seq of [2, 3, 4]) store.onEnvelope(envelope(seq, { type: "provider_connections_changed", checked_at_ms: seq }));
+    await flush();
+    expect(listCalls()).toBe(1);
+    store.onEnvelope(envelope(5, { type: "replay_completed", replayed_count: 3, up_to_seq_id: 5 }));
+    await flush();
+    expect(listCalls()).toBe(2);
+  });
+
+  it("API キーの保存・削除後は変更イベントを待たずに接続状態を取り直す", async () => {
+    let hasKey = false;
+    const { store, calls } = await liveStore(1, {
+      "provider.connections.list": () => ({ providers: [conn("openai", { has_api_key: hasKey, usable: hasKey })], checked_at_ms: 5 }),
+      "secret.set_provider_key": () => ((hasKey = true), { status: keyStatus(true, 1) }),
+      "secret.delete_provider_key": () => ((hasKey = false), { status: keyStatus(false, 2) }),
+    });
+    await store.setProviderKey("openai", "sk-test-secret");
+    expect(calls.filter((c) => c.method === "provider.connections.list")).toHaveLength(0);
+    await store.loadProviderConnections();
+    await store.setProviderKey("openai", "sk-test-secret");
+    expect(store.getState().providerConnections[0]).toMatchObject({ has_api_key: true, usable: true });
+    await store.deleteProviderKey("openai");
+    expect(store.getState().providerConnections[0]).toMatchObject({ has_api_key: false, usable: false });
+    expect(JSON.stringify(store.getState())).not.toContain("sk-test-secret");
   });
 });
