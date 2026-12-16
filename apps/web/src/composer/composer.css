@@ -267,6 +267,7 @@
   z-index: 40;
   display: grid;
   grid-template-columns: 44px minmax(220px, 280px) 140px;
+  max-width: calc(100vw - 24px);
   max-height: 360px;
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-md, 8px);
@@ -876,4 +877,13 @@
   color: var(--perm-tone);
   font-size: 11px;
   line-height: 1.4;
+}
+
+.nx-model-picker-popover.is-compact {
+  grid-template-columns: minmax(220px, 280px) 140px;
+  max-width: calc(100vw - 24px);
+}
+
+.nx-mp-empty p {
+  margin: 0 0 8px;
 }

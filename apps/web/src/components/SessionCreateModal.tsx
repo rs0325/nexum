@@ -2,6 +2,7 @@ import type { DriverDescriptor, PermissionMode, SessionSummary } from "@nexum/rp
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { formatPeerScopedId, PEER_SCRATCH_WORKSPACE_SENTINEL, useCore, useCoreState } from "../core-store";
+import { providerStatus, type ProviderStatusTone } from "../settings/providerStatus";
 import { ModelIcon } from "./icons";
 import { colorFor, Monogram } from "./Sidebar";
 import { useAction } from "./useAction";
@@ -15,6 +16,7 @@ interface Option {
   sub?: string;
   disabled?: boolean;
   badge: ReactNode;
+  status?: { tone: ProviderStatusTone; label: string };
 }
 
 interface SessionCreateModalProps {
@@ -29,6 +31,8 @@ interface SessionCreateModalProps {
   targetPeerId?: string | null;
   onClose: () => void;
   onCreated: (session: SessionSummary) => void;
+  /** 指定時はドライバー選択にプロバイダー設定へのショートカットを出す。 */
+  onOpenProviderSettings?: () => void;
 }
 
 const SHORTCUT_COUNT = 9;
@@ -44,6 +48,7 @@ export default function SessionCreateModal({
   targetPeerId,
   onClose,
   onCreated,
+  onOpenProviderSettings,
 }: SessionCreateModalProps) {
   const { t } = useTranslation();
   const { store } = useCore();
@@ -58,7 +63,18 @@ export default function SessionCreateModal({
     targetPeerId ? s.peerGroup?.members.find((m) => m.peer_id === targetPeerId)?.display_name ?? targetPeerId : undefined,
   );
   const peerScratchId = targetPeerId ? formatPeerScopedId(targetPeerId, PEER_SCRATCH_WORKSPACE_SENTINEL) : undefined;
-  const drivers = targetPeerId ? (peerDriversByPeer[targetPeerId] ?? NO_DRIVERS) : localDrivers;
+  const providerConnections = useCoreState((s) => s.providerConnections);
+  const connectionsLoaded = useCoreState((s) => s.providerConnectionsLoaded);
+  const allDrivers = targetPeerId ? (peerDriversByPeer[targetPeerId] ?? NO_DRIVERS) : localDrivers;
+  // 接続状態は自端末のものなので、ピア宛てでは無効化による除外も状態表示も行わない。
+  const connections = useMemo(
+    () => new Map(targetPeerId ? [] : providerConnections.map((p) => [p.provider_id, p])),
+    [targetPeerId, providerConnections],
+  );
+  const drivers = useMemo(
+    () => allDrivers.filter((driver) => connections.get(driver.driver_id)?.enabled !== false),
+    [allDrivers, connections],
+  );
   // `null` は Scratch、`undefined`（空文字を含む）は未選択。既存の Scratch ワークスペース ID も `null` へ正規化する。
   // ピア宛てでは Scratch を `peerScratchId` で表す。
   const [workspaceId, setWorkspaceId] = useState<string | null | undefined>(() => {
@@ -92,6 +108,12 @@ export default function SessionCreateModal({
   const [highlight, setHighlight] = useState(0);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("approval_required");
   const action = useAction();
+
+  useEffect(() => {
+    if (!targetPeerId && !connectionsLoaded && !store.getState().providerConnectionsLoading) {
+      void store.loadProviderConnections().catch(() => {});
+    }
+  }, [store, targetPeerId, connectionsLoaded]);
 
   const options = useMemo<Option[]>(() => {
     if (step === "workspace" && targetPeerId) {
@@ -145,14 +167,19 @@ export default function SessionCreateModal({
         },
       ];
     }
-    return drivers.map((driver) => ({
-      id: driver.driver_id,
-      label: driver.availability.available ? driver.display_name : `${driver.display_name} (${t("sessions.unavailable")})`,
-      sub: driver.driver_id,
-      disabled: !driver.availability.available,
-      badge: <ModelIcon driverId={driver.driver_id} size={22} />,
-    }));
-  }, [step, workspaceOrder, workspaces, projects, drivers, targetPeerId, peerWorkspaces, peerScratchId, t]);
+    return drivers.map((driver) => {
+      const connection = connections.get(driver.driver_id);
+      const status = connection && providerStatus(connection);
+      return {
+        id: driver.driver_id,
+        label: driver.availability.available ? driver.display_name : `${driver.display_name} (${t("sessions.unavailable")})`,
+        sub: driver.driver_id,
+        disabled: !driver.availability.available,
+        badge: <ModelIcon driverId={driver.driver_id} size={22} />,
+        status: status && { tone: status.tone, label: t(`providerSettings.status.${status.key}`) },
+      };
+    });
+  }, [step, workspaceOrder, workspaces, projects, drivers, connections, targetPeerId, peerWorkspaces, peerScratchId, t]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -313,6 +340,11 @@ export default function SessionCreateModal({
           )}
           {selectedProjectName && step === "driver" && <span className="nx-palette-chip">{selectedProjectName}</span>}
           <span className="nx-palette-step">{stepLabels[step]}</span>
+          {step === "driver" && !targetPeerId && onOpenProviderSettings && (
+            <button type="button" className="nx-palette-chip nx-palette-chip-button" onClick={onOpenProviderSettings}>
+              {t("sessionCreate.providerSettings")}
+            </button>
+          )}
         </header>
         <input
           className="nx-palette-input"
@@ -333,8 +365,10 @@ export default function SessionCreateModal({
           {filtered.length === 0 ? (
             <li className="side-empty">
               {step === "driver" && drivers.length === 0
-                  ? t("sessions.noDrivers")
-                  : t("sessionCreate.noResults", { defaultValue: "一致する候補はありません。" })}
+                ? allDrivers.length > 0
+                  ? t("sessionCreate.allDriversDisabled")
+                  : t("sessions.noDrivers")
+                : t("sessionCreate.noResults", { defaultValue: "一致する候補はありません。" })}
             </li>
           ) : (
             filtered.map((option, index) => (
@@ -353,6 +387,9 @@ export default function SessionCreateModal({
                   <span className="nx-palette-option-label">{option.label}</span>
                   {option.sub && <span className="nx-palette-option-sub mono">{option.sub}</span>}
                 </span>
+                {option.status && (
+                  <span className={`nx-palette-status is-${option.status.tone}`}>{option.status.label}</span>
+                )}
                 {index < SHORTCUT_COUNT && <kbd className="nx-palette-kbd">Ctrl+{index + 1}</kbd>}
               </li>
             ))

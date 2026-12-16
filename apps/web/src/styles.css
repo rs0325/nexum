@@ -1114,3 +1114,19 @@ textarea:focus-visible {
     padding-bottom: calc(56px + env(safe-area-inset-bottom));
   }
 }
+
+.nx-model-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+  object-fit: contain;
+}
+
+/* 原文 fill="currentColor" は <img> 内で黒になるため、ダークテーマでは白へ反転する。 */
+.nx-model-icon-mono {
+  filter: invert(1);
+}
+
+[data-theme="light"] .nx-model-icon-mono {
+  filter: none;
+}

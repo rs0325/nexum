@@ -1,4 +1,4 @@
-import type { NormalizedAgentEvent, PersistedSessionEvent, SessionSummary } from "@nexum/rpc-types";
+import type { NormalizedAgentEvent, PersistedSessionEvent, ProviderConnectionView, SessionSummary } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
@@ -46,6 +46,53 @@ const PROVIDERS = [
   },
 ];
 
+function connection(
+  providerId: string,
+  driverId: string,
+  models: string[],
+  overrides: Partial<ProviderConnectionView> = {},
+): ProviderConnectionView {
+  return {
+    provider_id: providerId,
+    driver_id: driverId,
+    kind: driverId === "nexum-harness" ? "api_key" : "plan_cli",
+    auth_layer: driverId === "nexum-harness" ? "api_key_or_iam" : "plan_cli",
+    default_display_name: providerId,
+    display_name: providerId,
+    enabled: true,
+    usable: true,
+    installed: true,
+    usage_access_enabled: false,
+    has_api_key: false,
+    auth_status: { status: "authenticated" },
+    // Rust 正本どおり、利用不可のプロバイダーはモデルを返さない。
+    available_models: (overrides.usable === false ? [] : models).map((name) => ({
+      model_id: `${driverId === "claude-cli" ? "claude-" : ""}${name.toLowerCase().replace(/[\s.]+/g, "-")}`,
+      display_name: name,
+      provider_id: providerId,
+      driver_id: driverId,
+      supports_reasoning: true,
+      is_default: false,
+      source: "preset",
+    })),
+    checked_at_ms: 1,
+    ...overrides,
+  };
+}
+
+const CONNECTIONS = [
+  connection("claude-cli", "claude-cli", ["Opus 5.5", "Sonnet 5.5"]),
+  connection("acp:codex", "acp:codex", ["GPT Codex"]),
+  connection("anthropic", "nexum-harness", ["Harness Claude"], { has_api_key: true }),
+  connection("openai", "nexum-harness", ["Harness GPT"], { usable: false, auth_status: { status: "unauthenticated", hint: "キー未設定" } }),
+  connection("bedrock", "nexum-harness", ["Bedrock Claude"], { kind: "cloud_iam", usable: false }),
+  connection("vertex", "nexum-harness", ["Vertex Gemini"], { kind: "cloud_iam", enabled: false, usable: false }),
+  connection("openrouter", "nexum-harness", ["Router Model"], { usable: false }),
+  connection("ollama", "nexum-harness", ["Llama Local"], { kind: "local", usable: false }),
+];
+
+const modelNames = () => screen.queryAllByRole("option").map((option) => option.querySelector(".nx-mp-model-name")?.textContent);
+
 async function mount(
   driverId: string,
   {
@@ -81,6 +128,7 @@ async function mount(
         return current;
       },
       "harness.list": () => ({ harnesses: [], providers: PROVIDERS }),
+      "provider.connections.list": () => ({ providers: CONNECTIONS, checked_at_ms: 1 }),
       "glossary.settings.get": () => ({ annotations_enabled: false }),
       "glossary.list": () => ({ entries: [] }),
       ...handlers,
@@ -116,6 +164,7 @@ function peerHandlers(remote: SessionSummary) {
     }),
     "session.events": () => ({ events: [], has_more: false }),
     "harness.list": () => ({ harnesses: [], providers: PROVIDERS }),
+    "provider.connections.list": () => ({ providers: CONNECTIONS, checked_at_ms: 1 }),
     "glossary.settings.get": () => ({ annotations_enabled: false }),
     "glossary.list": () => ({ entries: [] }),
   };
@@ -556,6 +605,67 @@ describe("AgentSessionPanel", () => {
     expect(callsOf("workspace.search_files")).toEqual([{ workspace_id: workspaceId, query: "li", limit: 20 }]);
   });
 
+  it("ピアセッションは自端末で無効でも同じドライバーのモデルだけを出す", async () => {
+    const id = "peer::pc_b::s9";
+    const remote = session(id, "claude-cli", { workspace_id: "peer::pc_b::w9" });
+    await mountPanel(
+      {
+        ...peerHandlers(remote),
+        "provider.connections.list": () => ({
+          providers: [connection("claude-cli", "claude-cli", ["Opus 5.5"], { enabled: false }), ...CONNECTIONS.slice(1)],
+          checked_at_ms: 1,
+        }),
+      },
+      <AgentSessionPanel sessionId={id} onTitle={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    await waitFor(() => expect(modelNames()).toEqual(["Opus 5.5"]));
+  });
+
+  it("ピアの内蔵ハーネスは自端末で利用不可でもプリセットのモデルで補い、自端末のプロバイダー設定を開かせない", async () => {
+    const id = "peer::pc_b::s9";
+    const remote = session(id, "nexum-harness", { workspace_id: "peer::pc_b::w9" });
+    const openProviderSettings = vi.fn();
+    await mountPanel(
+      {
+        ...peerHandlers(remote),
+        "provider.connections.list": () => ({
+          providers: [connection("anthropic", "nexum-harness", ["Harness Claude"], { usable: false })],
+          checked_at_ms: 1,
+        }),
+      },
+      <AgentSessionPanel
+        sessionId={id}
+        onTitle={() => {}}
+        shellActions={{ openFile: vi.fn(), openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    await waitFor(() => expect(modelNames()).toEqual(["Opus 5.5"]));
+  });
+
+  it("ピアセッションでモデル候補が 0 件でも自端末のプロバイダー設定ボタンを出さない", async () => {
+    const id = "peer::pc_b::s9";
+    const remote = session(id, "claude-cli", { workspace_id: "peer::pc_b::w9" });
+    await mountPanel(
+      {
+        ...peerHandlers(remote),
+        "provider.connections.list": () => ({
+          providers: [connection("claude-cli", "claude-cli", ["Opus 5.5"], { usable: false, installed: false })],
+          checked_at_ms: 1,
+        }),
+      },
+      <AgentSessionPanel
+        sessionId={id}
+        onTitle={() => {}}
+        shellActions={{ openFile: vi.fn(), openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings: vi.fn() }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    expect(await screen.findByText("利用可能なモデルがありません。プロバイダーを有効化・認証してください。")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "プロバイダー設定を開く" })).toBeNull();
+  });
+
   it("ピアセッションでも peer_agent_event の正常完了で待機キューを自動送信し、エラーで一時停止する", async () => {
     const id = "peer::pc_b::s9";
     const remote = session(id, "codex", { workspace_id: "peer::pc_b::w9", status: "running" });
@@ -596,6 +706,76 @@ describe("AgentSessionPanel", () => {
     await waitFor(() =>
       expect(callsOf("session.update")[0]).toMatchObject({ session_id: "s1", update_model: true, model_override: "claude-opus-5-5" }),
     );
+  });
+
+  it("claude-cli セッションでは Claude の利用可能モデルだけを出し、他プロバイダーのモデルとレールを出さない", async () => {
+    await mount("claude-cli");
+    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    await waitFor(() => expect(modelNames()).toEqual(["Opus 5.5", "Sonnet 5.5"]));
+    expect(document.querySelector(".nx-mp-rail")).toBeNull();
+    expect(document.querySelector(".nx-model-picker-popover.is-compact")).not.toBeNull();
+  });
+
+  it("内蔵ハーネスでは有効かつ利用可能なプロバイダーのモデルだけを出す", async () => {
+    await mount("nexum-harness");
+    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    await waitFor(() => expect(modelNames()).toEqual(["Harness Claude"]));
+    for (const hidden of ["Harness GPT", "Bedrock Claude", "Vertex Gemini", "Router Model", "Llama Local", "Opus 5.5"]) {
+      expect(screen.queryByText(hidden)).toBeNull();
+    }
+  });
+
+  it("利用可能なモデルが 0 件なら空状態とプロバイダー設定を開くボタンを出す", async () => {
+    const openProviderSettings = vi.fn();
+    await mount("acp:codex", {
+      handlers: {
+        "provider.connections.list": () => ({
+          providers: [connection("acp:codex", "acp:codex", ["GPT Codex"], { usable: false })],
+          checked_at_ms: 1,
+        }),
+      },
+      shellActions: { openFile: vi.fn(), openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    expect(await screen.findByText("利用可能なモデルがありません。プロバイダーを有効化・認証してください。")).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "カスタムモデル ID" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "プロバイダー設定を開く" }));
+    expect(openProviderSettings).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog", { name: "モデル" })).toBeNull();
+  });
+
+  it("選択中モデルのプロバイダーが無効化されたら空状態を出し、偽のプロバイダータブを作らない", async () => {
+    const openProviderSettings = vi.fn();
+    await mount("nexum-harness", {
+      overrides: { model_override: "harness-claude" },
+      handlers: {
+        "provider.connections.list": () => ({
+          providers: [connection("anthropic", "nexum-harness", ["Harness Claude"], { enabled: false, usable: false })],
+          checked_at_ms: 1,
+        }),
+      },
+      shellActions: { openFile: vi.fn(), openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings },
+    });
+    const trigger = await screen.findByRole("button", { name: /harness-claude/ });
+    expect(trigger.querySelector(".nx-model-picker-label")?.textContent).toBe("harness-claude");
+    fireEvent.click(trigger);
+    expect(await screen.findByText("利用可能なモデルがありません。プロバイダーを有効化・認証してください。")).toBeTruthy();
+    expect(modelNames()).toEqual([]);
+    expect(document.querySelector(".nx-mp-rail")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "プロバイダー設定を開く" }));
+    expect(openProviderSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("provider_connections_changed で再取得した利用可能モデルへ追従する", async () => {
+    let providers = [connection("acp:codex", "acp:codex", ["GPT Codex"], { usable: false })];
+    const { emit, callsOf } = await mount("acp:codex", {
+      handlers: { "provider.connections.list": () => ({ providers, checked_at_ms: 1 }) },
+    });
+    expect(callsOf("provider.connections.list")).toHaveLength(1);
+    providers = [connection("acp:codex", "acp:codex", ["GPT Codex"])];
+    emit({ type: "provider_connections_changed", checked_at_ms: 2 });
+    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    await waitFor(() => expect(modelNames()).toEqual(["GPT Codex"]));
   });
 
   const WORK_HISTORY = [

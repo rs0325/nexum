@@ -338,8 +338,8 @@ describe("check-bundle-size", () => {
     }
   });
 
-  it("RC3 シンタックスハイライト: prismEngine の遅延チャンクを登録し、計 32 項目で混入と欠落を検出する", () => {
-    assert.equal(LAZY_LIBRARIES.length, 32);
+  it("RC3 シンタックスハイライト: prismEngine の遅延チャンクを登録し、計 32 項目以上で混入と欠落を検出する", () => {
+    assert.ok(LAZY_LIBRARIES.length >= 32);
     assertRegisteredLazyChunks([
       { label: "prism-syntax", fileName: "prismEngine-a1b2c3.js", signature: "nx-prism-syntax-engine" },
     ]);
@@ -351,6 +351,25 @@ describe("check-bundle-size", () => {
       assert.ok(
         result.leaks.includes("prism-syntax → assets/index-abc123.js"),
         `署名による prism-syntax の初期チャンク混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("v1.6 プロバイダー設定: ProviderSettingsPanel の遅延チャンクを登録し、計 33 項目で混入と欠落を検出する", () => {
+    assert.equal(LAZY_LIBRARIES.length, 33);
+    assertRegisteredLazyChunks([
+      { label: "provider-settings", fileName: "ProviderSettingsPanel-a1b2c3.js", signature: "data-provider-settings-root" },
+    ]);
+
+    const dir = createMockDist({ initialJs: 'const x = "data-provider-settings-root";' });
+    try {
+      const result = checkBundleSize({ distDir: dir });
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.leaks.includes("provider-settings → assets/index-abc123.js"),
+        `署名による provider-settings の初期チャンク混入が検出されるべき: ${JSON.stringify(result.leaks)}`,
       );
     } finally {
       rmSync(dir, { recursive: true, force: true });

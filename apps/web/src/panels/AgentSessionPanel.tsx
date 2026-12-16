@@ -578,6 +578,8 @@ export function AgentSessionPanel({
     peerRecord ? (s.peerDriversByPeer[peerRecord.peer_id] ?? NO_DRIVERS) : s.drivers,
   );
   const providerPresets = useCoreState((s) => s.providerPresets);
+  const providerConnections = useCoreState((s) => s.providerConnections);
+  const providerConnectionsLoaded = useCoreState((s) => s.providerConnectionsLoaded);
   const queue = useCoreState((s) => s.queuedPrompts[sessionId] ?? NO_QUEUE);
   const prompt = useCoreState((s) => s.sessionDrafts[sessionId] ?? "");
   const setPrompt = useCallback((draft: string) => store.setSessionDraft(sessionId, draft), [store, sessionId]);
@@ -622,7 +624,14 @@ export function AgentSessionPanel({
     if (present) void store.ensureSessionEvents(sessionId);
   }, [store, sessionId, present]);
 
-  // モデル一覧はプロバイダプリセットから作る。未取得なら 1 度だけ読み込む。
+  // モデル候補はプロバイダー接続のライブ検査結果から作る。未取得なら 1 度だけ読み込む。
+  useEffect(() => {
+    if (!providerConnectionsLoaded && !store.getState().providerConnectionsLoading) {
+      void store.loadProviderConnections().catch(() => {});
+    }
+  }, [store, providerConnectionsLoaded]);
+
+  // コンテキスト上限はプロバイダプリセットから引く。未取得なら 1 度だけ読み込む。
   // ピアセッションのワークスペースは自端末に無いため、自端末のワークスペースで取得する。
   const presetWorkspaceId = useCoreState((s) =>
     peerRecord ? (s.activeWorkspaceId ?? s.workspaceOrder[0]) : workspaceId,
@@ -855,22 +864,44 @@ export function AgentSessionPanel({
     [connection, workspaceId],
   );
 
+  // 自端末ではセッションのドライバーで有効かつ利用可能なプロバイダーのモデルだけを出す。
+  // ピアセッションは相手 PC の導入・認証状態を持たないため、同じドライバーのプロバイダーに絞るだけにする。
+  // 自端末で利用不可のプロバイダーはモデルを返さないため、ピアの内蔵ハーネスはプリセットのモデルで補う。
+  const isPeerSession = peerRecord !== undefined;
   const modelOptions = useMemo<ModelPickerOption[]>(() => {
-    const options = providerPresets.flatMap((preset) =>
-      preset.models.map((model) => ({
-        id: model.model_id,
-        displayName: model.display_name,
-        providerId: preset.provider_id,
-        providerName: preset.display_name,
-        supportsReasoning: model.supports_reasoning,
-      })),
-    );
-    const current = session?.model_override;
-    if (current && !options.some((option) => option.id === current)) {
-      options.push({ id: current, displayName: current, providerId: session.driver_id, providerName: session.driver_id, supportsReasoning: true });
+    const driverId = session?.driver_id;
+    const options: ModelPickerOption[] = [];
+    for (const provider of providerConnections) {
+      if (provider.driver_id !== driverId || (!isPeerSession && !(provider.enabled && provider.usable))) continue;
+      for (const model of provider.available_models) {
+        if (options.some((option) => option.id === model.model_id)) continue;
+        options.push({
+          id: model.model_id,
+          displayName: model.display_name,
+          providerId: provider.provider_id,
+          providerName: provider.display_name,
+          driverId: provider.driver_id,
+          supportsReasoning: model.supports_reasoning,
+        });
+      }
+    }
+    if (isPeerSession && driverId === "nexum-harness" && options.length === 0) {
+      for (const preset of providerPresets) {
+        for (const model of preset.models) {
+          if (options.some((option) => option.id === model.model_id)) continue;
+          options.push({
+            id: model.model_id,
+            displayName: model.display_name,
+            providerId: preset.provider_id,
+            providerName: preset.display_name,
+            driverId,
+            supportsReasoning: model.supports_reasoning,
+          });
+        }
+      }
     }
     return options;
-  }, [providerPresets, session?.model_override, session?.driver_id]);
+  }, [providerConnections, providerPresets, isPeerSession, session?.driver_id]);
 
   const workspaceRoot = session?.worktree_path ?? session?.target.working_dir;
   const linkActions = useMemo<LinkActionContextValue | null>(() => {
@@ -1202,6 +1233,8 @@ export function AgentSessionPanel({
             onSelectModel={selectModel}
             onSelectReasoning={selectReasoning}
             disabled={composerDisabled || settingAction.pending}
+            fallbackDriverId={session.driver_id}
+            onOpenProviderSettings={isPeerSession ? undefined : shellActions?.openProviderSettings}
           />
           <PermissionModePicker
             value={session.permission_mode ?? "approval_required"}
