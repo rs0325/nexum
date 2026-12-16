@@ -66,7 +66,7 @@ async function mount(
   const mounted = await mountPanel(
     {
       "driver.list": () => ({
-        drivers: [{ driver_id: "claude-cli", display_name: "Claude Code", capabilities: {}, availability: { status: "available" } }],
+        drivers: [{ driver_id: "claude-cli", display_name: "Claude Code", capabilities: {}, availability: { available: true } }],
       }),
       "session.list": () => ({ sessions: [current] }),
       "session.events": () => ({ events, has_more: false }),
@@ -91,6 +91,34 @@ async function mount(
   // Markdown ライブ編集は編集中（フォーカス中）だけ入力欄を出すため、実操作と同じく先にフォーカスする。
   act(() => prompt.focus());
   return { ...mounted, prompt };
+}
+
+function peerHandlers(remote: SessionSummary) {
+  return {
+    "peer_group.status": () => ({
+      local_peer: { peer_id: "pc_a", display_name: "PC_A", detected_lan_urls: [], lan_listener_active: false },
+      group: { group_id: "g1", name: "home", role: "owner", coordinator_url: "https://example.invalid", lan_enabled: false, created_at_ms: 1, updated_at_ms: 1 },
+      members: [
+        {
+          peer_id: "pc_b",
+          display_name: "Desk PC",
+          role: "member",
+          is_self: false,
+          status: "online",
+          workspace_count: 1,
+          session_count: 1,
+          drivers: [{ driver_id: "codex", display_name: "Codex CLI", capabilities: {}, availability: { available: true } }],
+        },
+      ],
+      peer_workspaces: [],
+      peer_sessions: [{ peer_id: "pc_b", peer_name: "Desk PC", session: remote }],
+      peer_attentions: [],
+    }),
+    "session.events": () => ({ events: [], has_more: false }),
+    "harness.list": () => ({ harnesses: [], providers: PROVIDERS }),
+    "glossary.settings.get": () => ({ annotations_enabled: false }),
+    "glossary.list": () => ({ entries: [] }),
+  };
 }
 
 describe("AgentSessionPanel", () => {
@@ -497,6 +525,67 @@ describe("AgentSessionPanel", () => {
     fireEvent.mouseDown(option);
     fireEvent.click(option);
     await waitFor(() => expect(prompt.value).toBe("見て @src/main.rs "));
+  });
+
+  it("ピアセッションは実行元 PC のバッジ・ドライバーを表示し、会話取得・ライブイベント・@ 補完でスコープ付き ID を使う", async () => {
+    const id = "peer::pc_b::s9";
+    const workspaceId = "peer::pc_b::w9";
+    const remote = session(id, "codex", { workspace_id: workspaceId, title: "Remote chat" });
+    const { callsOf, emit } = await mountPanel(
+      {
+        ...peerHandlers(remote),
+        "workspace.search_files": () => ({ files: [{ relative_path: "src/lib.rs", is_dir: false }], truncated: false }),
+      },
+      <AgentSessionPanel sessionId={id} onTitle={() => {}} />,
+    );
+    const header = document.querySelector<HTMLElement>(".agent-header")!;
+    expect(header.querySelector('[data-peer-badge="pc_b"]')!.textContent).toContain("Desk PC");
+    expect(header.textContent).toContain("Codex CLI");
+    expect(callsOf("session.events")[0]).toMatchObject({ session_id: id });
+    // ピアのワークスペースは自端末に無いため、モデル一覧は自端末のワークスペースで取得する。
+    expect(callsOf("harness.list")).toEqual([{ workspace_id: "w1" }]);
+
+    emit({ type: "peer_agent_event", peer_id: "pc_b", session_id: id, event: { kind: "turn_started", turn_id: "t1" } });
+    emit({ type: "peer_agent_event", peer_id: "pc_b", session_id: id, event: { kind: "text_delta", turn_id: "t1", delta: "遠隔の応答" } });
+    expect(await screen.findByText("遠隔の応答")).toBeTruthy();
+
+    const prompt = screen.getByRole("textbox", { name: "プロンプト" }) as HTMLTextAreaElement;
+    act(() => prompt.focus());
+    fireEvent.change(prompt, { target: { value: "見て @li", selectionStart: 7 } });
+    await screen.findByText("src/lib.rs");
+    expect(callsOf("workspace.search_files")).toEqual([{ workspace_id: workspaceId, query: "li", limit: 20 }]);
+  });
+
+  it("ピアセッションでも peer_agent_event の正常完了で待機キューを自動送信し、エラーで一時停止する", async () => {
+    const id = "peer::pc_b::s9";
+    const remote = session(id, "codex", { workspace_id: "peer::pc_b::w9", status: "running" });
+    const { callsOf, emit, store } = await mountPanel(
+      { ...peerHandlers(remote), "session.send_turn": () => ({}) },
+      <AgentSessionPanel sessionId={id} onTitle={() => {}} />,
+    );
+    const prompt = screen.getByRole("textbox", { name: "プロンプト" }) as HTMLTextAreaElement;
+    for (const text of ["一つ目", "二つ目"]) {
+      fireEvent.change(prompt, { target: { value: text } });
+      fireEvent.keyDown(prompt, { key: "Enter" });
+    }
+    expect(callsOf("session.send_turn")).toEqual([]);
+
+    emit({ type: "peer_agent_event", peer_id: "pc_b", session_id: id, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" } });
+    await waitFor(() => expect(callsOf("session.send_turn")).toEqual([{ session_id: id, prompt: "一つ目" }]));
+    await waitFor(() => expect(store.getState().queuedPrompts[id]?.map((item) => item.prompt)).toEqual(["二つ目"]));
+
+    emit({ type: "peer_agent_event", peer_id: "pc_b", session_id: id, event: { kind: "turn_finished", turn_id: "t2", stop_reason: "error" } });
+    expect(callsOf("session.send_turn")).toHaveLength(1);
+    expect(await screen.findByRole("button", { name: "再開して送信" })).toBeTruthy();
+  });
+
+  it("ピアセッションでは自端末のフォルダを添付できない", async () => {
+    const id = "peer::pc_b::s9";
+    await mountPanel(peerHandlers(session(id, "codex", { workspace_id: "peer::pc_b::w9" })), (
+      <AgentSessionPanel sessionId={id} onTitle={() => {}} />
+    ));
+    expect(screen.getByRole("button", { name: i18n.t("composer.attachFile") })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: i18n.t("composer.attachFolder") })).toBeNull();
   });
 
   it("モデルピッカーでモデルと推論レベルを選ぶと session.update で保存する", async () => {

@@ -1,12 +1,12 @@
 import "./triage-inbox.css";
-import type { AttentionDecision, AttentionItem } from "@nexum/rpc-types";
+import type { AttentionDecision, AttentionItem, PeerAttentionRecord } from "@nexum/rpc-types";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import brand from "virtual:nexum-brand";
 import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent } from "../components/attention";
 import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
-import { selectSortedAttentionItems, useCore, useCoreState } from "../core-store";
+import { selectAnySession, selectAnyWorkspace, selectSortedAttentionItems, useCore, useCoreState } from "../core-store";
 
 const ALL_WORKSPACES = "";
 const ELAPSED_TICK_MS = 15_000;
@@ -42,6 +42,17 @@ function useSinglePane(): boolean {
     return () => query.removeEventListener("change", onChange);
   }, []);
   return single;
+}
+
+/** 接続中の別 PC から届いた要対応の出所を示すバッジ。 */
+function PeerBadge({ record }: { record: PeerAttentionRecord | undefined }) {
+  const { t } = useTranslation();
+  if (!record) return null;
+  return (
+    <span className="badge mono" data-peer-badge={record.peer_id}>
+      <Icon name="server" /> {t("peerGroup.inboxPeerBadge", { name: record.peer_name })}
+    </span>
+  );
 }
 
 function useElapsedClock(): number {
@@ -157,8 +168,9 @@ function AttentionDetail({
   now: number;
 }) {
   const { t } = useTranslation();
-  const session = useCoreState((s) => s.sessions[item.session_id]);
-  const workspace = useCoreState((s) => s.workspaces[item.workspace_id]);
+  const session = useCoreState((s) => selectAnySession(s, item.session_id));
+  const workspace = useCoreState((s) => selectAnyWorkspace(s, item.workspace_id));
+  const peerRecord = useCoreState((s) => s.peerAttentions[item.attention_id]);
   const isPending = item.status === "pending";
   return (
     <article className="inbox-detail" aria-label={item.title}>
@@ -169,6 +181,7 @@ function AttentionDetail({
         <span className="tone-badge" data-tone={isPending ? "attention" : "idle"}>
           {t(`attention.kind.${item.kind}`)}
         </span>
+        <PeerBadge record={peerRecord} />
         <h2>{item.title}</h2>
         <span className="inbox-meta">
           {workspace?.name} · {session?.title ?? item.session_id} · <Elapsed since={item.created_at_ms} now={now} />
@@ -222,6 +235,19 @@ export default function TriageInboxView({ focusAttentionId }: { focusAttentionId
   const workspaces = useCoreState((s) => s.workspaces);
   const workspaceOrder = useCoreState((s) => s.workspaceOrder);
   const sessions = useCoreState((s) => s.sessions);
+  const peerSessions = useCoreState((s) => s.peerSessions);
+  const peerWorkspaces = useCoreState((s) => s.peerWorkspaces);
+  const peerAttentions = useCoreState((s) => s.peerAttentions);
+  const peerWorkspaceOptions = useMemo(
+    () =>
+      Object.values(peerWorkspaces).sort(
+        (a, b) =>
+          a.peer_name.localeCompare(b.peer_name) ||
+          a.peer_id.localeCompare(b.peer_id) ||
+          a.workspace.sort_order - b.workspace.sort_order,
+      ),
+    [peerWorkspaces],
+  );
   const [statusFilter, setStatusFilter] = useState<"pending" | "all">("pending");
   const [workspaceFilter, setWorkspaceFilter] = useState(ALL_WORKSPACES);
   const [selectedId, setSelectedId] = useState<string | null>(focusAttentionId ?? null);
@@ -245,7 +271,8 @@ export default function TriageInboxView({ focusAttentionId }: { focusAttentionId
   }, [focusAttentionId]);
 
   // 選択中のワークスペースが削除されたら全ワークスペース表示へ戻す。
-  const effectiveWorkspaceFilter = workspaces[workspaceFilter] ? workspaceFilter : ALL_WORKSPACES;
+  const effectiveWorkspaceFilter =
+    workspaces[workspaceFilter] || peerWorkspaces[workspaceFilter] ? workspaceFilter : ALL_WORKSPACES;
   const items = useMemo(
     () =>
       sorted.filter(
@@ -333,6 +360,11 @@ export default function TriageInboxView({ focusAttentionId }: { focusAttentionId
                 {workspaces[id].name}
               </option>
             ))}
+            {peerWorkspaceOptions.map(({ peer_name, workspace }) => (
+              <option key={workspace.workspace_id} value={workspace.workspace_id}>
+                {workspace.name} · {t("peerGroup.inboxPeerBadge", { name: peer_name })}
+              </option>
+            ))}
           </select>
           {!singlePane && (
             <button
@@ -368,9 +400,11 @@ export default function TriageInboxView({ focusAttentionId }: { focusAttentionId
                     {item.title}
                   </span>
                   <span className="inbox-item-sub">
-                    {t(`attention.kind.${item.kind}`)} · {sessions[item.session_id]?.title ?? item.session_id}
+                    {t(`attention.kind.${item.kind}`)} ·{" "}
+                    {(sessions[item.session_id] ?? peerSessions[item.session_id]?.session)?.title ?? item.session_id}
                   </span>
                   <span className="inbox-item-meta">
+                    <PeerBadge record={peerAttentions[item.attention_id]} />
                     {item.blocked_downstream_count > 0 && (
                       <span className="tag accent" title={t("inbox.blocked", { count: item.blocked_downstream_count })}>
                         {t("inbox.blockedShort", { count: item.blocked_downstream_count })}

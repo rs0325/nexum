@@ -4,6 +4,8 @@ import type {
   DaemonEvent,
   HarnessSummary,
   NormalizedAgentEvent,
+  PeerGroupStatusResult,
+  PeerMemberSummary,
   PersistedSessionEvent,
   ProjectRecord,
   ProviderKeyStatus,
@@ -18,9 +20,16 @@ import type { RpcCaller, RpcMethod } from "../daemon-client";
 import { auditLog, dbProfile, deferred, lease, target } from "../panels/remoteTestSupport";
 import {
   CoreStore,
+  formatPeerScopedId,
+  isPeerScopedId,
+  parsePeerScopedId,
+  PEER_SCRATCH_WORKSPACE_SENTINEL,
   REMOTE_AUDIT_LIMIT,
   selectActiveWorkflowRunCount,
+  selectAnySession,
+  selectAnyWorkspace,
   selectPendingAttentionCount,
+  selectSessionPeer,
   selectSortedAttentionItems,
 } from "./coreStore";
 import { totalUsage } from "./timeline";
@@ -1609,5 +1618,413 @@ describe("CoreStore v1.5: プロジェクト・並べ替え・待機キュー・
       session_id: "s1",
     });
     expect(store.getState().ptys.pty_s1.info.session_id).toBe("s1");
+  });
+});
+
+describe("CoreStore v1.6: PC グループ", () => {
+  const peerWorkspace: WorkspaceRecord = { ...workspace, workspace_id: "peer::pc_b::w9", name: "remote-repo" };
+  const peerSession = (id: string, peerId = "pc_b"): SessionSummary => ({
+    ...session,
+    session_id: `peer::${peerId}::${id}`,
+    workspace_id: `peer::${peerId}::w9`,
+    title: `Remote ${id}`,
+  });
+  const peerAttention = (id: string, peerId = "pc_b", sessionId = "s9"): AttentionItem => ({
+    attention_id: `peer::${peerId}::${id}`,
+    workspace_id: `peer::${peerId}::w9`,
+    session_id: `peer::${peerId}::${sessionId}`,
+    kind: "tool_approval",
+    status: "pending",
+    title: `Remote ${id}`,
+    options: [],
+    blocked_downstream_count: 0,
+    created_at_ms: 5,
+  });
+  const member = (peerId: string, patch: Partial<PeerMemberSummary> = {}): PeerMemberSummary => ({
+    peer_id: peerId,
+    display_name: peerId.toUpperCase(),
+    role: "member",
+    is_self: false,
+    status: "online",
+    workspace_count: 1,
+    session_count: 1,
+    drivers: [],
+    ...patch,
+  });
+  const localPeer = { peer_id: "pc_a", display_name: "PC_A", detected_lan_urls: [], lan_listener_active: false };
+  const group = {
+    group_id: "g1",
+    name: "home",
+    role: "owner" as const,
+    coordinator_url: "https://example.invalid",
+    lan_enabled: false,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  };
+  const status = (patch: Partial<PeerGroupStatusResult> = {}): PeerGroupStatusResult => ({
+    local_peer: localPeer,
+    group,
+    members: [member("pc_a", { is_self: true }), member("pc_b"), member("pc_c")],
+    peer_workspaces: [{ peer_id: "pc_b", peer_name: "PC_B", workspace: peerWorkspace }],
+    peer_sessions: [{ peer_id: "pc_b", peer_name: "PC_B", session: peerSession("s9") }],
+    peer_attentions: [{ peer_id: "pc_b", peer_name: "PC_B", item: peerAttention("a9") }],
+    ...patch,
+  });
+  const peerStore = (overrides: Handlers = {}) => liveStore(0, { "peer_group.status": () => status(), ...overrides });
+  const expectSynced = (store: CoreStore) => {
+    const state = store.getState();
+    expect(state.peerGroup?.peer_workspaces).toEqual(Object.values(state.peerWorkspaces));
+    expect(state.peerGroup?.peer_sessions).toEqual(Object.values(state.peerSessions));
+    expect(state.peerGroup?.peer_attentions).toEqual(Object.values(state.peerAttentions));
+  };
+
+  it("ピアスコープ ID を Rust 側と同じ規則で生成・厳格に分解する", () => {
+    expect(formatPeerScopedId("pc_01", "sess-123")).toBe("peer::pc_01::sess-123");
+    expect(parsePeerScopedId("peer::pc_01::sess-123")).toEqual({ peerId: "pc_01", rawId: "sess-123" });
+    expect(parsePeerScopedId("peer::pc_01::ns::item")).toEqual({ peerId: "pc_01", rawId: "ns::item" });
+    expect(parsePeerScopedId(formatPeerScopedId("pc-2", PEER_SCRATCH_WORKSPACE_SENTINEL))).toEqual({
+      peerId: "pc-2",
+      rawId: PEER_SCRATCH_WORKSPACE_SENTINEL,
+    });
+    for (const invalid of [
+      "sess-123",
+      "peer::pc_01",
+      "peer::::sess-123",
+      "peer::pc_01::",
+      "peer::pc/01::sess-1",
+      "peer::pc 01::sess-1",
+      `peer::${"x".repeat(65)}::sess-1`,
+      "peer::pc_a::peer::pc_b::sess-1",
+      "peer::pc_a:: peer::pc_b::sess-1",
+      "peer::pc_a::sess-1\r\n",
+      "peer::pc_a::\0",
+      "peer::pc_a::sess 1",
+    ]) {
+      expect(parsePeerScopedId(invalid)).toBeNull();
+    }
+    expect(isPeerScopedId("peer::pc_b::s1")).toBe(true);
+    expect(isPeerScopedId("s1")).toBe(false);
+    expect(isPeerScopedId(null)).toBe(false);
+    expect(isPeerScopedId(undefined)).toBe(false);
+  });
+
+  it("ハイドレーションで peer_group.status を取り込み、未対応デーモンでは peerGroup を null のまま同期する", async () => {
+    const { store } = await peerStore();
+    const state = store.getState();
+    expect(state.peerGroup?.group?.group_id).toBe("g1");
+    expect(Object.keys(state.peerWorkspaces)).toEqual(["peer::pc_b::w9"]);
+    expect(Object.keys(state.peerSessions)).toEqual(["peer::pc_b::s9"]);
+    expect(Object.keys(state.peerAttentions)).toEqual(["peer::pc_b::a9"]);
+    expect(Object.keys(state.peerDriversByPeer).sort()).toEqual(["pc_b", "pc_c"]);
+    expectSynced(store);
+
+    const legacy = await liveStore();
+    expect(legacy.store.getState()).toMatchObject({
+      hydrated: true,
+      peerGroup: null,
+      peerWorkspaces: {},
+      peerSessions: {},
+      peerAttentions: {},
+      peerDriversByPeer: {},
+    });
+  });
+
+  it("ローカルとピアの要対応を合わせて並べ、未処理数とセッション・ワークスペース・実行元 PC を引ける", async () => {
+    const local: AttentionItem = { ...peerAttention("x"), attention_id: "a1", workspace_id: "w1", session_id: "s1", created_at_ms: 9 };
+    const { store } = await peerStore({ "attention.list": () => ({ items: [local] }) });
+    const state = store.getState();
+    expect(selectSortedAttentionItems(state).map((item) => item.attention_id)).toEqual(["peer::pc_b::a9", "a1"]);
+    expect(selectSortedAttentionItems(state)).toBe(selectSortedAttentionItems(store.getState()));
+    expect(selectPendingAttentionCount(state)).toBe(2);
+    expect(selectAnySession(state, "s1")?.title).toBe("Session 1");
+    expect(selectAnySession(state, "peer::pc_b::s9")?.title).toBe("Remote s9");
+    expect(selectAnyWorkspace(state, "peer::pc_b::w9")?.name).toBe("remote-repo");
+    expect(selectSessionPeer(state, "peer::pc_b::s9")).toEqual({ peerId: "pc_b", peerName: "PC_B" });
+    expect(selectSessionPeer(state, "s1")).toBeNull();
+  });
+
+  it("peer_snapshot_synced は該当 PC の記録だけを差し替え、消えたセッションの会話を取り除く", async () => {
+    const { store } = await peerStore();
+    await store.ensureSessionEvents("peer::pc_b::s9");
+    expect(store.getState().sessionTurns["peer::pc_b::s9"]?.loaded).toBe(true);
+    store.onEnvelope(
+      envelope(1, {
+        type: "peer_snapshot_synced",
+        peer_id: "pc_c",
+        peer_name: "PC_C",
+        workspaces: [],
+        sessions: [{ peer_id: "pc_c", peer_name: "PC_C", session: peerSession("s1", "pc_c") }],
+        drivers: [{ driver_id: "mock" } as never],
+        attentions: [],
+      }),
+    );
+    store.onEnvelope(
+      envelope(2, {
+        type: "peer_snapshot_synced",
+        peer_id: "pc_b",
+        peer_name: "PC_B",
+        workspaces: [],
+        sessions: [{ peer_id: "pc_b", peer_name: "PC_B", session: peerSession("s10") }],
+        drivers: [],
+        attentions: [],
+      }),
+    );
+    const state = store.getState();
+    expect(Object.keys(state.peerSessions).sort()).toEqual(["peer::pc_b::s10", "peer::pc_c::s1"]);
+    expect(state.peerWorkspaces).toEqual({});
+    expect(state.peerAttentions).toEqual({});
+    expect(state.peerDriversByPeer.pc_c).toHaveLength(1);
+    expect(state.sessionTurns["peer::pc_b::s9"]).toBeUndefined();
+    expectSynced(store);
+  });
+
+  it("peer_session_updated / peer_attention_updated / peer_session_deleted を反映し peerGroup の一覧も揃える", async () => {
+    const { store } = await peerStore();
+    store.onEnvelope(
+      envelope(1, { type: "peer_session_updated", peer_id: "pc_b", peer_name: "PC_B", session: { ...peerSession("s9"), title: "Renamed" } }),
+    );
+    store.onEnvelope(
+      envelope(2, { type: "peer_attention_updated", peer_id: "pc_b", peer_name: "PC_B", item: { ...peerAttention("a9"), status: "resolved" } }),
+    );
+    expect(store.getState().peerSessions["peer::pc_b::s9"].session.title).toBe("Renamed");
+    expect(selectPendingAttentionCount(store.getState())).toBe(0);
+    expectSynced(store);
+
+    await store.ensureSessionEvents("peer::pc_b::s9");
+    store.onEnvelope(envelope(3, { type: "peer_session_deleted", peer_id: "pc_b", session_id: "peer::pc_b::s9" }));
+    expect(store.getState().peerSessions).toEqual({});
+    expect(store.getState().sessionTurns["peer::pc_b::s9"]).toBeUndefined();
+    expectSynced(store);
+  });
+
+  it("peer_agent_event をローカルと同じ会話パイプラインへ流し、取得中のイベントも取りこぼさない", async () => {
+    const page = deferred<{ events: PersistedSessionEvent[]; has_more: boolean }>();
+    const id = "peer::pc_b::s9";
+    const { store } = await peerStore({
+      "session.events": (params) =>
+        (params as SessionEventsParams).session_id === id ? page.promise : { events: [], has_more: false },
+    });
+    const loading = store.ensureSessionEvents(id);
+    const peerAgent = (seqId: number, event: NormalizedAgentEvent) =>
+      envelope(seqId, { type: "peer_agent_event", peer_id: "pc_b", session_id: id, event });
+    store.onEnvelope(peerAgent(1, { kind: "turn_started", turn_id: "t1" }));
+    page.resolve({ events: [], has_more: false });
+    await loading;
+    store.onEnvelope(peerAgent(2, { kind: "text_delta", turn_id: "t1", delta: "remote" }));
+    const turn = store.getState().sessionTurns[id].turns.t1;
+    expect(turn.parts.map((part) => (part.kind === "text" ? part.text : "")).join("")).toBe("remote");
+  });
+
+  it("peer_group_changed で失効・離脱したメンバーの記録を取り除き、グループ離脱で全ピア状態を空にする", async () => {
+    const { store } = await peerStore();
+    const changed = (seqId: number, members: PeerMemberSummary[], withGroup = true) =>
+      envelope(seqId, {
+        type: "peer_group_changed",
+        local_peer: localPeer,
+        ...(withGroup ? { group } : {}),
+        members,
+      });
+    store.onEnvelope(changed(1, [member("pc_a", { is_self: true }), member("pc_b", { status: "offline" }), member("pc_c")]));
+    expect(Object.keys(store.getState().peerSessions)).toEqual(["peer::pc_b::s9"]);
+    expect(store.getState().peerGroup?.members.find((m) => m.peer_id === "pc_b")?.status).toBe("offline");
+
+    store.onEnvelope(changed(2, [member("pc_a", { is_self: true }), member("pc_b", { status: "revoked" }), member("pc_c")]));
+    expect(store.getState().peerSessions).toEqual({});
+    expect(store.getState().peerWorkspaces).toEqual({});
+    expect(store.getState().peerAttentions).toEqual({});
+    expect(Object.keys(store.getState().peerDriversByPeer)).toEqual(["pc_c"]);
+    expectSynced(store);
+
+    store.onEnvelope(changed(3, [member("pc_a", { is_self: true })], false));
+    expect(store.getState().peerGroup?.group).toBeUndefined();
+    expect(store.getState().peerDriversByPeer).toEqual({});
+  });
+
+  it("ピアスコープ ID のセッション・要対応操作はピア記録を更新し、ローカルの workspace.list を呼ばない", async () => {
+    const created = peerSession("s20");
+    const { store, calls } = await peerStore({
+      "session.create": () => created,
+      "session.update": () => ({ ...created, title: "Updated" }),
+      "session.set_completed": () => ({ session: { ...created, title: "Done" } }),
+      "session.delete": () => ({}),
+      "attention.resolve": () => ({ item: { ...peerAttention("a9"), status: "resolved" } }),
+      "attention.dismiss": () => ({ item: { ...peerAttention("a9"), status: "dismissed" } }),
+    });
+    calls.length = 0;
+    await store.createSession({ workspace_id: "peer::pc_b::w9", driver_id: "mock" } as never);
+    expect(calls.map((c) => c.method)).toEqual(["session.create"]);
+    expect(store.getState().peerSessions["peer::pc_b::s20"]).toMatchObject({ peer_id: "pc_b", peer_name: "PC_B" });
+    expect(store.getState().sessions["peer::pc_b::s20"]).toBeUndefined();
+
+    await store.updateSession({ session_id: created.session_id } as never);
+    expect(store.getState().peerSessions[created.session_id].session.title).toBe("Updated");
+    await store.setSessionCompleted(created.session_id, true);
+    expect(store.getState().peerSessions[created.session_id].session.title).toBe("Done");
+    await store.resolveAttention("peer::pc_b::a9", { kind: "approve" });
+    expect(store.getState().peerAttentions["peer::pc_b::a9"].item.status).toBe("resolved");
+    await store.dismissAttention("peer::pc_b::a9");
+    expect(store.getState().peerAttentions["peer::pc_b::a9"].item.status).toBe("dismissed");
+    expect(store.getState().attentionItems["peer::pc_b::a9"]).toBeUndefined();
+
+    await store.deleteSession(created.session_id);
+    expect(store.getState().peerSessions[created.session_id]).toBeUndefined();
+    expectSynced(store);
+  });
+
+  it("PC グループ操作の結果で状態を更新し、退出時は自端末以外のピア状態を空にする", async () => {
+    const { store, calls } = await peerStore({
+      "peer_group.create": () => status({ peer_sessions: [] }),
+      "peer_group.revoke_member": () => status({ members: [member("pc_a", { is_self: true }), member("pc_b")] }),
+      "peer_group.create_invite": () => ({ invite_code: "code", invite_uri: "uri", join_url: "url", expires_at_ms: 1, qr_svg: "" }),
+      "peer_group.leave": () => ({ left: true }),
+    });
+    await store.createPeerGroup({ name: "home" });
+    expect(store.getState().peerSessions).toEqual({});
+    await store.revokePeerGroupMember("pc_c");
+    expect(calls.find((c) => c.method === "peer_group.revoke_member")?.params).toEqual({ peer_id: "pc_c" });
+    expect(Object.keys(store.getState().peerDriversByPeer)).toEqual(["pc_b"]);
+    expect((await store.createPeerGroupInvite({ ttl_secs: 60 })).invite_code).toBe("code");
+    await store.leavePeerGroup();
+    expect(store.getState().peerGroup).toMatchObject({ members: [{ peer_id: "pc_a" }] });
+    expect(store.getState().peerGroup?.group).toBeUndefined();
+    expect(store.getState().peerWorkspaces).toEqual({});
+    expect(store.getState().peerAttentions).toEqual({});
+  });
+
+  it("ピア会話は永続 seq_id の後に届く小さい自端末の封筒 seq_id の peer_agent_event も適用する", async () => {
+    const id = "peer::pc_b::s9";
+    const { store, calls } = await peerStore({
+      "session.events": (params) => {
+        const { session_id, after_seq_id } = params as SessionEventsParams;
+        if (session_id !== id) return { events: [], has_more: false };
+        return after_seq_id
+          ? { events: [], has_more: false }
+          : { events: [{ ...persisted(10000, { kind: "turn_started", turn_id: "t1" }), session_id: id }], has_more: true };
+      },
+    });
+    await store.ensureSessionEvents(id);
+    expect(calls.filter((c) => c.method === "session.events").map((c) => c.params)).toContainEqual(
+      expect.objectContaining({ session_id: id, after_seq_id: 10000 }),
+    );
+    store.onEnvelope(
+      envelope(12, { type: "peer_agent_event", peer_id: "pc_b", session_id: id, event: { kind: "text_delta", turn_id: "t1", delta: "live" } }),
+    );
+    const turn = store.getState().sessionTurns[id].turns.t1;
+    expect(turn.parts.map((part) => (part.kind === "text" ? part.text : "")).join("")).toBe("live");
+  });
+
+  it("失効・離脱・未知・自端末のピアの遅延イベントで記録を復活させない", async () => {
+    const { store } = await peerStore({ "peer_group.leave": () => ({ left: true }) });
+    store.onEnvelope(
+      envelope(1, {
+        type: "peer_group_changed",
+        local_peer: localPeer,
+        group,
+        members: [member("pc_a", { is_self: true }), member("pc_b", { status: "revoked" }), member("pc_c")],
+      }),
+    );
+    store.onEnvelope(envelope(2, { type: "peer_session_updated", peer_id: "pc_b", peer_name: "PC_B", session: peerSession("s9") }));
+    store.onEnvelope(envelope(3, { type: "peer_attention_updated", peer_id: "pc_b", peer_name: "PC_B", item: peerAttention("a9") }));
+    store.onEnvelope(envelope(4, { type: "peer_session_updated", peer_id: "pc_x", peer_name: "PC_X", session: peerSession("s1", "pc_x") }));
+    store.onEnvelope(envelope(5, { type: "peer_session_updated", peer_id: "pc_a", peer_name: "PC_A", session: peerSession("s1", "pc_a") }));
+    store.onEnvelope(
+      envelope(6, {
+        type: "peer_snapshot_synced",
+        peer_id: "pc_b",
+        peer_name: "PC_B",
+        workspaces: [{ peer_id: "pc_b", peer_name: "PC_B", workspace: peerWorkspace }],
+        sessions: [{ peer_id: "pc_b", peer_name: "PC_B", session: peerSession("s9") }],
+        drivers: [],
+        attentions: [],
+      }),
+    );
+    // 送信元と ID のピアが食い違う記録も取り込まない。
+    store.onEnvelope(envelope(7, { type: "peer_session_updated", peer_id: "pc_c", peer_name: "PC_C", session: peerSession("s2", "pc_b") }));
+    store.onEnvelope(
+      envelope(8, {
+        type: "peer_snapshot_synced",
+        peer_id: "pc_c",
+        peer_name: "PC_C",
+        workspaces: [],
+        sessions: [{ peer_id: "pc_b", peer_name: "PC_B", session: peerSession("s3") }],
+        drivers: [],
+        attentions: [],
+      }),
+    );
+    const state = store.getState();
+    expect(state.peerSessions).toEqual({});
+    expect(state.peerWorkspaces).toEqual({});
+    expect(state.peerAttentions).toEqual({});
+    expect(state.peerDriversByPeer.pc_b).toBeUndefined();
+
+    await store.leavePeerGroup();
+    store.onEnvelope(envelope(9, { type: "peer_session_updated", peer_id: "pc_c", peer_name: "PC_C", session: peerSession("s1", "pc_c") }));
+    expect(store.getState().peerSessions).toEqual({});
+  });
+
+  it("退出・切断前に送った peer_group.status の遅延応答で新しい状態を上書きしない", async () => {
+    let respond: () => unknown = () => status();
+    const { store } = await peerStore({
+      "peer_group.status": () => respond(),
+      "peer_group.leave": () => ({ left: true }),
+    });
+    const pending = deferred<PeerGroupStatusResult>();
+    respond = () => pending.promise;
+    const refreshing = store.refreshPeerGroup();
+    await store.leavePeerGroup();
+    pending.resolve(status());
+    expect((await refreshing).group?.group_id).toBe("g1");
+    expect(store.getState().peerGroup?.group).toBeUndefined();
+    expect(store.getState().peerSessions).toEqual({});
+
+    respond = () => status();
+    const { store: other } = await peerStore({ "peer_group.status": () => respond() });
+    const late = deferred<PeerGroupStatusResult>();
+    respond = () => late.promise;
+    const stale = other.refreshPeerGroup();
+    other.onDisconnected();
+    late.resolve(status({ peer_sessions: [] }));
+    await stale;
+    expect(Object.keys(other.getState().peerSessions)).toEqual(["peer::pc_b::s9"]);
+  });
+
+  it("peer_session_deleted で該当セッションの要対応も取り除く", async () => {
+    const { store } = await peerStore();
+    store.onEnvelope(envelope(1, { type: "peer_session_deleted", peer_id: "pc_b", session_id: "peer::pc_b::s9" }));
+    expect(store.getState().peerAttentions).toEqual({});
+    expect(selectPendingAttentionCount(store.getState())).toBe(0);
+    expectSynced(store);
+  });
+
+  it("別グループへの peer_group_changed では前グループの記録を持ち越さない", async () => {
+    const { store } = await peerStore();
+    store.onEnvelope(
+      envelope(1, {
+        type: "peer_group_changed",
+        local_peer: localPeer,
+        group: { ...group, group_id: "g2" },
+        members: [member("pc_a", { is_self: true }), member("pc_b")],
+      }),
+    );
+    expect(store.getState().peerSessions).toEqual({});
+    expect(store.getState().peerWorkspaces).toEqual({});
+    expect(store.getState().peerAttentions).toEqual({});
+  });
+
+  it("ピアの Scratch へ作成したセッションには暫定の Scratch ワークスペース記録を補う", async () => {
+    const created: SessionSummary = {
+      ...peerSession("s30"),
+      workspace_id: "peer::pc_b::tmp1",
+      target: { kind: "local", working_dir: "/remote/tmp/scratch-1" } as never,
+    };
+    const { store } = await peerStore({ "session.create": () => created });
+    await store.createSession({
+      workspace_id: formatPeerScopedId("pc_b", PEER_SCRATCH_WORKSPACE_SENTINEL),
+      driver_id: "mock",
+    } as never);
+    const record = store.getState().peerWorkspaces["peer::pc_b::tmp1"];
+    expect(record).toMatchObject({ peer_id: "pc_b", peer_name: "PC_B" });
+    expect(record.workspace).toMatchObject({ is_scratch: true, is_git_repo: false, name: "Scratch", root_path: "" });
+    expectSynced(store);
   });
 });

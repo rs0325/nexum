@@ -31,6 +31,16 @@ import type {
   LeaseToken,
   NormalizedAgentEvent,
   PasskeyDeviceRecord,
+  PeerAttentionRecord,
+  PeerGroupCreateInviteParams,
+  PeerGroupCreateInviteResult,
+  PeerGroupCreateParams,
+  PeerGroupJoinParams,
+  PeerGroupLeaveResult,
+  PeerGroupStatusResult,
+  PeerGroupUpdateSettingsParams,
+  PeerSessionRecord,
+  PeerWorkspaceRecord,
   ProjectCreateParams,
   ProjectRecord,
   ProjectUpdateParams,
@@ -159,6 +169,16 @@ export interface CoreState {
   currentDeviceId?: string;
   /** `push.subscription.list` で取得した Web Push 購読。 */
   pushSubscriptions: PushSubscriptionSummary[];
+  /** `peer_group.status` の最新スナップショット。未対応デーモンでは `null`。 */
+  peerGroup: PeerGroupStatusResult | null;
+  /** スコープ付き `workspace_id` ごとのピアワークスペース。 */
+  peerWorkspaces: Record<string, PeerWorkspaceRecord>;
+  /** スコープ付き `session_id` ごとのピアセッション。 */
+  peerSessions: Record<string, PeerSessionRecord>;
+  /** `peer_id` ごとのピアで利用可能なドライバー。 */
+  peerDriversByPeer: Record<string, DriverDescriptor[]>;
+  /** スコープ付き `attention_id` ごとのピア要対応。 */
+  peerAttentions: Record<string, PeerAttentionRecord>;
   /** 再接続時に `last_seq_id` として渡す、取りこぼしがないと確定した `seq_id`。 */
   lastConfirmedSeqId: number;
   /** 適用済みの最大 `seq_id`。これ以下の状態変更封筒は重複として無視する。 */
@@ -228,6 +248,7 @@ function initialState(): CoreState {
     providerKeyBackendAvailable: false,
     workflowRunsByWorkspace: {},
     ...emptyRemoteState(),
+    ...emptyPeerState(),
     lastConfirmedSeqId: 0,
     highestSeenSeqId: 0,
     isReplaying: false,
@@ -262,6 +283,126 @@ function emptyRemoteState(): Pick<
   };
 }
 
+function emptyPeerState(): Pick<
+  CoreState,
+  "peerGroup" | "peerWorkspaces" | "peerSessions" | "peerDriversByPeer" | "peerAttentions"
+> {
+  return { peerGroup: null, peerWorkspaces: {}, peerSessions: {}, peerDriversByPeer: {}, peerAttentions: {} };
+}
+
+export const PEER_ID_PREFIX = "peer::";
+/** ピア上の Scratch（ワークスペースなし）セッション作成時に `workspace_id` の生 ID として渡す。 */
+export const PEER_SCRATCH_WORKSPACE_SENTINEL = "__scratch__";
+const PEER_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const INVALID_RAW_ID_PATTERN = /[\s\p{Cc}]/u;
+
+export function formatPeerScopedId(peerId: string, rawId: string): string {
+  return `${PEER_ID_PREFIX}${peerId}::${rawId}`;
+}
+
+/** `peer::<peer_id>::<raw_id>` を Rust 側と同じ規則で厳格に分解する。不正なら `null`。 */
+export function parsePeerScopedId(id: string): { peerId: string; rawId: string } | null {
+  if (!id.startsWith(PEER_ID_PREFIX)) return null;
+  const rest = id.slice(PEER_ID_PREFIX.length);
+  const separator = rest.indexOf("::");
+  if (separator < 0) return null;
+  const peerId = rest.slice(0, separator);
+  const rawId = rest.slice(separator + 2);
+  if (
+    !PEER_ID_PATTERN.test(peerId) ||
+    !rawId ||
+    rawId.startsWith(PEER_ID_PREFIX) ||
+    INVALID_RAW_ID_PATTERN.test(rawId)
+  ) {
+    return null;
+  }
+  return { peerId, rawId };
+}
+
+export function isPeerScopedId(id: string | null | undefined): boolean {
+  return !!id && parsePeerScopedId(id) !== null;
+}
+
+type PeerRecords = Pick<CoreState, "peerWorkspaces" | "peerSessions" | "peerAttentions">;
+
+/** ピア記録を差し替え、`peerGroup` 側の一覧も同じ内容に揃える。 */
+function setPeerRecords(state: CoreState, records: Partial<PeerRecords>): CoreState {
+  const next = { ...state, ...records };
+  if (!next.peerGroup) return next;
+  return {
+    ...next,
+    peerGroup: {
+      ...next.peerGroup,
+      peer_workspaces: Object.values(next.peerWorkspaces),
+      peer_sessions: Object.values(next.peerSessions),
+      peer_attentions: Object.values(next.peerAttentions),
+    },
+  };
+}
+
+function keepPeers<T extends { peer_id: string }>(
+  records: Iterable<T>,
+  key: (record: T) => string,
+  peers: ReadonlySet<string>,
+): Record<string, T> {
+  return Object.fromEntries([...records].filter((r) => peers.has(r.peer_id)).map((r) => [key(r), r]));
+}
+
+/**
+ * 状態スナップショットからピア状態を組み直す。グループ未参加なら記録を空にし、
+ * 自端末・失効済みメンバーに属する記録は取り除く。
+ */
+function applyPeerGroupStatus(state: CoreState, status: PeerGroupStatusResult): CoreState {
+  const members = status.group ? status.members.filter((m) => !m.is_self && m.status !== "revoked") : [];
+  const peers = new Set(members.map((m) => m.peer_id));
+  return setPeerRecords(
+    {
+      ...state,
+      peerGroup: status,
+      peerDriversByPeer: Object.fromEntries(members.map((m) => [m.peer_id, m.drivers])),
+    },
+    {
+      peerWorkspaces: keepPeers(status.peer_workspaces, (r) => r.workspace.workspace_id, peers),
+      peerSessions: keepPeers(status.peer_sessions, (r) => r.session.session_id, peers),
+      peerAttentions: keepPeers(status.peer_attentions, (r) => r.item.attention_id, peers),
+    },
+  );
+}
+
+function peerDisplayName(state: CoreState, peerId: string): string {
+  return state.peerGroup?.members.find((m) => m.peer_id === peerId)?.display_name ?? peerId;
+}
+
+/** 参加中グループの、自端末でも失効済みでもないメンバーか。 */
+function isActiveRemotePeer(state: CoreState, peerId: string): boolean {
+  return Boolean(
+    state.peerGroup?.group &&
+      state.peerGroup.members.some((m) => m.peer_id === peerId && !m.is_self && m.status !== "revoked"),
+  );
+}
+
+function upsertPeerSession(state: CoreState, session: SessionSummary, peerName?: string): CoreState {
+  const parsed = parsePeerScopedId(session.session_id);
+  if (!parsed || !isActiveRemotePeer(state, parsed.peerId)) return state;
+  const record: PeerSessionRecord = {
+    peer_id: parsed.peerId,
+    peer_name: peerName ?? state.peerSessions[session.session_id]?.peer_name ?? peerDisplayName(state, parsed.peerId),
+    session,
+  };
+  return setPeerRecords(state, { peerSessions: { ...state.peerSessions, [session.session_id]: record } });
+}
+
+function upsertPeerAttention(state: CoreState, item: AttentionItem, peerName?: string): CoreState {
+  const parsed = parsePeerScopedId(item.attention_id);
+  if (!parsed || !isActiveRemotePeer(state, parsed.peerId)) return state;
+  const record: PeerAttentionRecord = {
+    peer_id: parsed.peerId,
+    peer_name: peerName ?? state.peerAttentions[item.attention_id]?.peer_name ?? peerDisplayName(state, parsed.peerId),
+    item,
+  };
+  return setPeerRecords(state, { peerAttentions: { ...state.peerAttentions, [item.attention_id]: record } });
+}
+
 function omit<T>(record: Record<string, T>, key: string): Record<string, T> {
   const { [key]: _removed, ...rest } = record;
   return rest;
@@ -282,6 +423,7 @@ function omitKeys<T>(record: Record<string, T>, keys: Set<string>): Record<strin
 }
 
 function upsertAttention(state: CoreState, item: AttentionItem): CoreState {
+  if (isPeerScopedId(item.attention_id)) return upsertPeerAttention(state, item);
   // 削除済みワークスペースへ遅れて届いた要対応は復活させない。
   if (!state.workspaces[item.workspace_id]) return state;
   return { ...state, attentionItems: { ...state.attentionItems, [item.attention_id]: item } };
@@ -305,20 +447,45 @@ export function compareAttention(a: AttentionItem, b: AttentionItem): number {
   );
 }
 
-const sortedAttentionCache = new WeakMap<Record<string, AttentionItem>, AttentionItem[]>();
+const sortedAttentionCache = new WeakMap<
+  Record<string, AttentionItem>,
+  WeakMap<Record<string, PeerAttentionRecord>, AttentionItem[]>
+>();
 
-/** 優先度順の要対応一覧。同じ `attentionItems` には同一参照を返す。 */
+/** ローカルとピアを合わせた優先度順の要対応一覧。同じ `attentionItems` / `peerAttentions` には同一参照を返す。 */
 export function selectSortedAttentionItems(state: CoreState): AttentionItem[] {
-  let sorted = sortedAttentionCache.get(state.attentionItems);
+  let byPeer = sortedAttentionCache.get(state.attentionItems);
+  if (!byPeer) {
+    byPeer = new WeakMap();
+    sortedAttentionCache.set(state.attentionItems, byPeer);
+  }
+  let sorted = byPeer.get(state.peerAttentions);
   if (!sorted) {
-    sorted = Object.values(state.attentionItems).sort(compareAttention);
-    sortedAttentionCache.set(state.attentionItems, sorted);
+    sorted = [
+      ...Object.values(state.attentionItems),
+      ...Object.values(state.peerAttentions).map((record) => record.item),
+    ].sort(compareAttention);
+    byPeer.set(state.peerAttentions, sorted);
   }
   return sorted;
 }
 
 export function selectPendingAttentionCount(state: CoreState): number {
-  return Object.values(state.attentionItems).filter((item) => item.status === "pending").length;
+  return selectSortedAttentionItems(state).filter((item) => item.status === "pending").length;
+}
+
+export function selectAnySession(state: CoreState, sessionId: string): SessionSummary | undefined {
+  return state.sessions[sessionId] ?? state.peerSessions[sessionId]?.session;
+}
+
+export function selectAnyWorkspace(state: CoreState, workspaceId: string): WorkspaceRecord | undefined {
+  return state.workspaces[workspaceId] ?? state.peerWorkspaces[workspaceId]?.workspace;
+}
+
+/** ピアセッションなら実行元 PC を返す。ローカルセッションは `null`。 */
+export function selectSessionPeer(state: CoreState, sessionId: string): { peerId: string; peerName: string } | null {
+  const record = state.peerSessions[sessionId];
+  return record ? { peerId: record.peer_id, peerName: record.peer_name } : null;
 }
 
 const ACTIVE_WORKFLOW_STATUSES = new Set<WorkflowRunDetail["status"]>(["running", "waiting_gate"]);
@@ -454,6 +621,7 @@ function removeDbProfile(state: CoreState, workspaceId: string, profileId: strin
 }
 
 function upsertSession(state: CoreState, session: SessionSummary): CoreState {
+  if (isPeerScopedId(session.session_id)) return upsertPeerSession(state, session);
   // 削除済みワークスペースへ遅れて届いたセッションは復活させない。
   if (!state.workspaces[session.workspace_id]) return state;
   return { ...state, sessions: { ...state.sessions, [session.session_id]: session } };
@@ -580,6 +748,8 @@ export class CoreStore implements SyncHandler {
   private readonly staleHarnessWorkspaces = new Set<string>();
   /** 一覧系 RPC ごとの最新要求。先行要求の遅延応答で一覧を巻き戻さない。 */
   private readonly listTokens = new Map<string, object>();
+  /** 最新の PC グループ状態 RPC。先行要求や切断前の遅延応答で新しい状態を上書きしない。 */
+  private peerGroupToken: object | null = null;
 
   constructor(private readonly rpc: RpcCaller) {}
 
@@ -650,6 +820,44 @@ export class CoreStore implements SyncHandler {
       harnessesByWorkspace: omit(state.harnessesByWorkspace, workspaceId),
       workflowRunsByWorkspace: omit(state.workflowRunsByWorkspace, workspaceId),
       activeWorkspaceId: state.activeWorkspaceId === workspaceId ? (workspaceOrder[0] ?? null) : state.activeWorkspaceId,
+    };
+  }
+
+  /** `next` で消えたピアセッションの会話・下書き・取得中状態を取り除く。 */
+  private prunePeerSessions(before: CoreState, next: CoreState): CoreState {
+    let state = next;
+    const removed = new Set<string>();
+    for (const sessionId of Object.keys(before.peerSessions)) {
+      if (next.peerSessions[sessionId]) continue;
+      removed.add(sessionId);
+      this.loadTokens.delete(sessionId);
+      this.pendingAgentEvents.delete(sessionId);
+      state = removeSession(state, sessionId);
+    }
+    const orphaned = Object.values(state.peerAttentions).filter((r) => removed.has(r.item.session_id));
+    if (orphaned.length === 0) return state;
+    return setPeerRecords(state, {
+      peerAttentions: omitKeys(state.peerAttentions, new Set(orphaned.map((r) => r.item.attention_id))),
+    });
+  }
+
+  private applyAgentEvent(
+    state: CoreState,
+    seqId: number,
+    sessionId: string,
+    event: NormalizedAgentEvent,
+    timestampMs: number,
+  ): CoreState {
+    const timeline = state.sessionTurns[sessionId];
+    if (!timeline) return state;
+    if (!timeline.loaded) {
+      this.pendingAgentEvents.get(sessionId)?.push({ seqId, event, timestampMs });
+      return state;
+    }
+    if (seqId <= timeline.lastSeqId) return state;
+    return {
+      ...state,
+      sessionTurns: { ...state.sessionTurns, [sessionId]: applyAgentEvent(timeline, seqId, event, timestampMs) },
     };
   }
 
@@ -736,7 +944,7 @@ export class CoreStore implements SyncHandler {
       ...emptyRemoteState(),
     });
     try {
-      const [workspaceList, driverList, sessionList, ptyList, attentionList, projectList] = await Promise.all([
+      const [workspaceList, driverList, sessionList, ptyList, attentionList, projectList, peerStatus] = await Promise.all([
         this.rpc("workspace.list"),
         this.rpc("driver.list"),
         this.rpc("session.list", { include_completed: true }),
@@ -744,6 +952,11 @@ export class CoreStore implements SyncHandler {
         this.rpc("attention.list", {}),
         // プロジェクト未対応のデーモンでもサイドバーを表示できるよう、取得失敗は空一覧として扱う。
         this.rpc("project.list").catch(() => undefined),
+        // PC グループ未対応のデーモンや形式外の応答では、ピア状態なしで続行する。
+        this.rpc("peer_group.status").then(
+          (status) => (Array.isArray(status?.members) ? status : undefined),
+          () => undefined,
+        ),
       ]);
       if (generation !== this.syncGeneration) return;
 
@@ -751,8 +964,12 @@ export class CoreStore implements SyncHandler {
       const workspaceOrder = workspaceList.workspaces.map((w) => w.workspace_id);
       const active = this.state.activeWorkspaceId;
       const sessions = Object.fromEntries(sessionList.sessions.map((s) => [s.session_id, s]));
+      const peerState = peerStatus
+        ? applyPeerGroupStatus({ ...this.state, ...emptyPeerState() }, peerStatus)
+        : { ...this.state, ...emptyPeerState() };
+      const known = (id: string) => !!sessions[id] || !!peerState.peerSessions[id];
       this.set({
-        ...this.state,
+        ...peerState,
         workspaces,
         workspaceOrder,
         activeWorkspaceId: active && workspaces[active] ? active : (workspaceOrder[0] ?? null),
@@ -767,8 +984,8 @@ export class CoreStore implements SyncHandler {
         attentionItems: Object.fromEntries(
           attentionList.items.filter((item) => workspaces[item.workspace_id]).map((item) => [item.attention_id, item]),
         ),
-        sessionDrafts: Object.fromEntries(Object.entries(this.state.sessionDrafts).filter(([id]) => sessions[id])),
-        queuedPrompts: Object.fromEntries(Object.entries(this.state.queuedPrompts).filter(([id]) => sessions[id])),
+        sessionDrafts: Object.fromEntries(Object.entries(this.state.sessionDrafts).filter(([id]) => known(id))),
+        queuedPrompts: Object.fromEntries(Object.entries(this.state.queuedPrompts).filter(([id]) => known(id))),
         lastConfirmedSeqId: currentSeqId,
         highestSeenSeqId: currentSeqId,
         hydrated: true,
@@ -779,7 +996,7 @@ export class CoreStore implements SyncHandler {
       this.hydrationBuffer = null;
       for (const envelope of buffered) this.applyStateEnvelope(envelope);
       for (const sessionId of openSessionIds) {
-        if (sessions[sessionId]) void this.loadSessionEvents(sessionId);
+        if (known(sessionId)) void this.loadSessionEvents(sessionId);
       }
       const activeId = this.state.activeWorkspaceId;
       if (activeId) {
@@ -914,19 +1131,58 @@ export class CoreStore implements SyncHandler {
           },
         };
       }
-      case "agent_event": {
-        const timeline = state.sessionTurns[event.session_id];
-        if (!timeline) return state;
-        if (!timeline.loaded) {
-          this.pendingAgentEvents.get(event.session_id)?.push({ seqId, event: event.event, timestampMs });
-          return state;
-        }
-        if (seqId <= timeline.lastSeqId) return state;
-        return {
-          ...state,
-          sessionTurns: { ...state.sessionTurns, [event.session_id]: applyAgentEvent(timeline, seqId, event.event, timestampMs) },
-        };
+      case "agent_event":
+      case "peer_agent_event":
+        return this.applyAgentEvent(state, seqId, event.session_id, event.event, timestampMs);
+      case "peer_group_changed": {
+        const sameGroup = state.peerGroup?.group?.group_id === event.group?.group_id;
+        return this.prunePeerSessions(
+          state,
+          applyPeerGroupStatus(state, {
+            local_peer: event.local_peer,
+            group: event.group,
+            members: event.members,
+            peer_workspaces: sameGroup ? Object.values(state.peerWorkspaces) : [],
+            peer_sessions: sameGroup ? Object.values(state.peerSessions) : [],
+            peer_attentions: sameGroup ? Object.values(state.peerAttentions) : [],
+          }),
+        );
       }
+      case "peer_snapshot_synced": {
+        if (!isActiveRemotePeer(state, event.peer_id)) return state;
+        const own = <T extends { peer_id: string }>(records: T[]) => records.filter((r) => r.peer_id === event.peer_id);
+        const others = <T extends { peer_id: string }>(records: Record<string, T>) =>
+          Object.entries(records).filter(([, r]) => r.peer_id !== event.peer_id);
+        const next = setPeerRecords(
+          { ...state, peerDriversByPeer: { ...state.peerDriversByPeer, [event.peer_id]: event.drivers } },
+          {
+            peerWorkspaces: Object.fromEntries([
+              ...others(state.peerWorkspaces),
+              ...own(event.workspaces).map((r) => [r.workspace.workspace_id, r] as const),
+            ]),
+            peerSessions: Object.fromEntries([
+              ...others(state.peerSessions),
+              ...own(event.sessions).map((r) => [r.session.session_id, r] as const),
+            ]),
+            peerAttentions: Object.fromEntries([
+              ...others(state.peerAttentions),
+              ...own(event.attentions).map((r) => [r.item.attention_id, r] as const),
+            ]),
+          },
+        );
+        return this.prunePeerSessions(state, next);
+      }
+      case "peer_session_updated":
+        if (parsePeerScopedId(event.session.session_id)?.peerId !== event.peer_id) return state;
+        return upsertPeerSession(state, event.session, event.peer_name);
+      case "peer_session_deleted":
+        return this.prunePeerSessions(
+          state,
+          setPeerRecords(state, { peerSessions: omit(state.peerSessions, event.session_id) }),
+        );
+      case "peer_attention_updated":
+        if (parsePeerScopedId(event.item.attention_id)?.peerId !== event.peer_id) return state;
+        return upsertPeerAttention(state, event.item, event.peer_name);
       default:
         return state;
     }
@@ -936,7 +1192,7 @@ export class CoreStore implements SyncHandler {
 
   /** 未取得のセッションだけ `session.events` から会話を再構築する。 */
   ensureSessionEvents(sessionId: string): Promise<void> {
-    if (!this.state.sessions[sessionId]) return Promise.resolve();
+    if (!selectAnySession(this.state, sessionId)) return Promise.resolve();
     if (this.state.sessionTurns[sessionId]) return Promise.resolve();
     return this.loadSessionEvents(sessionId);
   }
@@ -951,20 +1207,24 @@ export class CoreStore implements SyncHandler {
     });
     try {
       let timeline = emptyTimeline();
+      let persistedLastSeqId = 0;
       for (;;) {
         const page = await this.rpc("session.events", {
           session_id: sessionId,
-          ...(timeline.lastSeqId > 0 ? { after_seq_id: timeline.lastSeqId } : {}),
+          ...(persistedLastSeqId > 0 ? { after_seq_id: persistedLastSeqId } : {}),
           limit: EVENTS_PAGE_LIMIT,
         });
         if (this.loadTokens.get(sessionId) !== token) return;
         for (const persisted of page.events) {
-          if (persisted.seq_id > timeline.lastSeqId) {
+          if (persisted.seq_id > persistedLastSeqId) {
             timeline = applyAgentEvent(timeline, persisted.seq_id, persisted.event, persisted.created_at_ms);
+            persistedLastSeqId = persisted.seq_id;
           }
         }
         if (!page.has_more || page.events.length === 0) break;
       }
+      // ピアの永続 seq_id はピア側の採番で、以降の `peer_agent_event` は自端末の封筒 seq_id で並ぶため基準を戻す。
+      if (isPeerScopedId(sessionId)) timeline = { ...timeline, lastSeqId: 0 };
       for (const pending of this.pendingAgentEvents.get(sessionId) ?? []) {
         if (pending.seqId > timeline.lastSeqId) {
           timeline = applyAgentEvent(timeline, pending.seqId, pending.event, pending.timestampMs);
@@ -1097,6 +1357,41 @@ export class CoreStore implements SyncHandler {
     const generation = this.syncGeneration;
     const session = await this.rpc("session.create", params);
     if (generation !== this.syncGeneration) return session;
+    const target = parsePeerScopedId(params.workspace_id ?? "");
+    if (target) {
+      const peerName = this.state.peerWorkspaces[params.workspace_id ?? ""]?.peer_name;
+      let next = upsertPeerSession(this.state, session, peerName);
+      // スナップショット同期前でも Scratch として表示し、ピア側の一時ディレクトリを見せない。
+      if (
+        next !== this.state &&
+        target.rawId === PEER_SCRATCH_WORKSPACE_SENTINEL &&
+        isPeerScopedId(session.workspace_id) &&
+        !next.peerWorkspaces[session.workspace_id]
+      ) {
+        next = setPeerRecords(next, {
+          peerWorkspaces: {
+            ...next.peerWorkspaces,
+            [session.workspace_id]: {
+              peer_id: target.peerId,
+              peer_name: next.peerSessions[session.session_id].peer_name,
+              workspace: {
+                workspace_id: session.workspace_id,
+                name: "Scratch",
+                root_path: "",
+                is_git_repo: false,
+                is_scratch: true,
+                sort_order: 0,
+                is_collapsed: false,
+                created_at_ms: session.created_at_ms,
+                updated_at_ms: session.updated_at_ms,
+              },
+            },
+          },
+        });
+      }
+      this.set(next);
+      return session;
+    }
     if (!this.state.workspaces[session.workspace_id]) {
       const list = await this.rpc("workspace.list").catch(() => undefined);
       if (generation !== this.syncGeneration) return session;
@@ -1158,7 +1453,10 @@ export class CoreStore implements SyncHandler {
     await this.rpc("session.delete", { session_id: sessionId, force_stop: forceStop });
     this.loadTokens.delete(sessionId);
     this.pendingAgentEvents.delete(sessionId);
-    this.set(removeSession(this.state, sessionId));
+    const state = this.state.peerSessions[sessionId]
+      ? setPeerRecords(this.state, { peerSessions: omit(this.state.peerSessions, sessionId) })
+      : this.state;
+    this.set(removeSession(state, sessionId));
   }
 
   async setSessionCompleted(sessionId: string, completed: boolean): Promise<SessionSummary> {
@@ -1236,6 +1534,67 @@ export class CoreStore implements SyncHandler {
     });
     this.set(upsertAttention(this.state, item));
     return item;
+  }
+
+  // --- PC グループ -------------------------------------------------------------
+
+  private applyPeerStatus(status: PeerGroupStatusResult): void {
+    this.set(this.prunePeerSessions(this.state, applyPeerGroupStatus(this.state, status)));
+  }
+
+  /** 最新の PC グループ要求かつ同じ接続世代の応答だけを状態へ反映し、応答自体は常に返す。 */
+  private async peerGroupRequest<T>(request: () => Promise<T>, apply: (result: T) => void): Promise<T> {
+    const token = {};
+    const generation = this.syncGeneration;
+    this.peerGroupToken = token;
+    const result = await request();
+    if (this.peerGroupToken === token && generation === this.syncGeneration) apply(result);
+    return result;
+  }
+
+  private peerGroupStatusRequest(request: () => Promise<PeerGroupStatusResult>): Promise<PeerGroupStatusResult> {
+    return this.peerGroupRequest(request, (status) => this.applyPeerStatus(status));
+  }
+
+  refreshPeerGroup(): Promise<PeerGroupStatusResult> {
+    return this.peerGroupStatusRequest(() => this.rpc("peer_group.status"));
+  }
+
+  createPeerGroup(params: PeerGroupCreateParams): Promise<PeerGroupStatusResult> {
+    return this.peerGroupStatusRequest(() => this.rpc("peer_group.create", params));
+  }
+
+  updatePeerGroupSettings(params: PeerGroupUpdateSettingsParams): Promise<PeerGroupStatusResult> {
+    return this.peerGroupStatusRequest(() => this.rpc("peer_group.update_settings", params));
+  }
+
+  createPeerGroupInvite(params?: PeerGroupCreateInviteParams): Promise<PeerGroupCreateInviteResult> {
+    return this.rpc("peer_group.create_invite", params);
+  }
+
+  joinPeerGroup(params: PeerGroupJoinParams): Promise<PeerGroupStatusResult> {
+    return this.peerGroupStatusRequest(() => this.rpc("peer_group.join", params));
+  }
+
+  /** 退出後は自端末だけを残し、ピアの記録と会話を取り除く。 */
+  leavePeerGroup(): Promise<PeerGroupLeaveResult> {
+    return this.peerGroupRequest(
+      () => this.rpc("peer_group.leave"),
+      (result) => {
+        const current = this.state.peerGroup;
+        if (result.left && current) {
+          this.applyPeerStatus({ ...current, group: undefined, members: current.members.filter((m) => m.is_self) });
+        }
+      },
+    );
+  }
+
+  revokePeerGroupMember(peerId: string): Promise<PeerGroupStatusResult> {
+    return this.peerGroupStatusRequest(() => this.rpc("peer_group.revoke_member", { peer_id: peerId }));
+  }
+
+  reconnectPeerGroup(): Promise<PeerGroupStatusResult> {
+    return this.peerGroupStatusRequest(() => this.rpc("peer_group.reconnect"));
   }
 
   async loadCanvasGraph(workspaceId: string): Promise<void> {

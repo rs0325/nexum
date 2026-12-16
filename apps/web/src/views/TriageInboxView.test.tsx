@@ -1,4 +1,4 @@
-import type { AttentionItem } from "@nexum/rpc-types";
+import type { AttentionItem, PeerGroupStatusResult } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -38,7 +38,13 @@ async function setup(
     workspaces = [workspace("w1", "repo")],
     hold,
     failIds = [],
-  }: { workspaces?: ReturnType<typeof workspace>[]; hold?: Promise<void>; failIds?: string[] } = {},
+    peerStatus,
+  }: {
+    workspaces?: ReturnType<typeof workspace>[];
+    hold?: Promise<void>;
+    failIds?: string[];
+    peerStatus?: PeerGroupStatusResult;
+  } = {},
 ) {
   const resolved: { attention_id: string; decision: unknown }[] = [];
   const rpc = (async (method: string, params?: unknown) => {
@@ -53,6 +59,9 @@ async function setup(
         return { ptys: [] };
       case "attention.list":
         return { items };
+      case "peer_group.status":
+        if (!peerStatus) throw new Error("method not found");
+        return peerStatus;
       case "attention.resolve": {
         const request = params as { attention_id: string; decision: unknown };
         resolved.push(request);
@@ -253,6 +262,56 @@ describe("TriageInboxView", () => {
     act(() => store.onEnvelope({ seq_id: 2, timestamp_ms: 2, event: { type: "workspace_deleted", workspace_id: "w2" } }));
     expect(select.value).toBe("");
     expect(titles()).toEqual(["item a1"]);
+  });
+
+  it("接続中の別 PC の要対応を PC バッジと遠隔のワークスペース・セッション名付きで並べ、PC のワークスペースで絞り込める", async () => {
+    const remote = attention("peer::pc_b::a9", {
+      workspace_id: "peer::pc_b::w9",
+      session_id: "peer::pc_b::s9",
+      blocked_downstream_count: 2,
+    });
+    const remoteWorkspace = { ...workspace("peer::pc_b::w9", "remote-repo"), sort_order: 0, is_collapsed: false };
+    await setup([attention("a1")], {
+      peerStatus: {
+        local_peer: { peer_id: "pc_a", display_name: "PC_A", detected_lan_urls: [], lan_listener_active: false },
+        group: { group_id: "g1", name: "home", role: "owner", coordinator_url: "https://example.invalid", lan_enabled: false, created_at_ms: 1, updated_at_ms: 1 },
+        members: [
+          { peer_id: "pc_b", display_name: "Desk PC", role: "member", is_self: false, status: "online", workspace_count: 1, session_count: 1, drivers: [] },
+        ],
+        peer_workspaces: [{ peer_id: "pc_b", peer_name: "Desk PC", workspace: remoteWorkspace }],
+        peer_sessions: [
+          {
+            peer_id: "pc_b",
+            peer_name: "Desk PC",
+            session: {
+              session_id: "peer::pc_b::s9",
+              workspace_id: "peer::pc_b::w9",
+              driver_id: "mock",
+              title: "Remote chat",
+              status: "idle",
+              target: { kind: "local", working_dir: "/remote" },
+              sort_order: 0,
+              project_sort_order: 0,
+              created_at_ms: 1,
+              updated_at_ms: 1,
+            },
+          },
+        ],
+        peer_attentions: [{ peer_id: "pc_b", peer_name: "Desk PC", item: remote }],
+      },
+    });
+    expect(titles()).toEqual(["item peer::pc_b::a9", "item a1"]);
+    const rows = screen.getAllByRole("button", { name: /^item / });
+    expect(within(rows[0]).getByText("PC: Desk PC")).toBeTruthy();
+    expect(within(rows[0]).getByText(/Remote chat/)).toBeTruthy();
+    expect(within(rows[1]).queryByText(/PC:/)).toBeNull();
+    expect(within(detail()).getByText("PC: Desk PC")).toBeTruthy();
+    expect(within(detail()).getByText(/remote-repo · Remote chat/)).toBeTruthy();
+
+    const select = screen.getByRole("combobox") as HTMLSelectElement;
+    expect(within(select).getByRole("option", { name: "remote-repo · PC: Desk PC" })).toBeTruthy();
+    fireEvent.change(select, { target: { value: "peer::pc_b::w9" } });
+    expect(titles()).toEqual(["item peer::pc_b::a9"]);
   });
 
   it("前の項目の操作エラーを別の項目へ持ち越さない", async () => {
