@@ -1,4 +1,12 @@
-import type { DriverDescriptor, ProjectRecord, SessionSummary, WorkspaceRecord, WsServerEnvelope } from "@nexum/rpc-types";
+import type {
+  DriverDescriptor,
+  PeerGroupStatusResult,
+  PeerMemberSummary,
+  ProjectRecord,
+  SessionSummary,
+  WorkspaceRecord,
+  WsServerEnvelope,
+} from "@nexum/rpc-types";
 import { act, cleanup, createEvent, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
@@ -850,5 +858,253 @@ describe("Sidebar v1.5", () => {
       { query: "token", limit: 50 },
       { query: "token", limit: 50 },
     ]);
+  });
+});
+
+const member = (peerId: string, name: string, extra: Partial<PeerMemberSummary> = {}): PeerMemberSummary => ({
+  peer_id: peerId,
+  display_name: name,
+  role: "member",
+  is_self: false,
+  status: "online",
+  workspace_count: 1,
+  session_count: 0,
+  drivers: [],
+  ...extra,
+});
+
+const peerSessions = [
+  session("ps1", "rw1", "Remote build", { status: "running", last_turn_started_at_ms: NOW - 10_000 }),
+  session("ps2", "rw1", "Remote review", { sort_order: 1, last_output_at_ms: NOW - 2 * MIN }),
+  session("ps3", "rw1", "Remote done", { completed_at_ms: NOW - 1 }),
+];
+
+const peerStatus = (extra: Partial<PeerGroupStatusResult> = {}): PeerGroupStatusResult => ({
+  local_peer: { peer_id: "self", display_name: "Main PC", detected_lan_urls: [], lan_listener_active: true },
+  group: {
+    group_id: "g1",
+    name: "Home Lab",
+    role: "owner",
+    coordinator_url: "http://192.0.2.10:48200",
+    lan_enabled: true,
+    created_at_ms: 1,
+    updated_at_ms: 1,
+  },
+  members: [
+    member("self", "Main PC", { is_self: true, role: "owner" }),
+    member("peer-a", "Desk PC"),
+    member("peer-b", "Laptop", { status: "offline" }),
+    member("peer-c", "Old PC", { status: "revoked" }),
+  ],
+  peer_workspaces: [{ peer_id: "peer-a", peer_name: "Desk PC", workspace: ws("rw1", "remote-repo", 0) }],
+  peer_sessions: peerSessions.map((s) => ({ peer_id: "peer-a", peer_name: "Desk PC", session: s })),
+  peer_attentions: [],
+  ...extra,
+});
+
+const peerSection = () => document.querySelector<HTMLElement>(".nx-sb-peer-group");
+const peerMember = (name: string) => screen.getByText(name, { selector: ".nx-sb-group-name" }).closest(".nx-sb-peer-member")! as HTMLElement;
+const peerTitles = () => [...document.querySelectorAll(".nx-sb-peer-session .nx-sb-session-title-text")].map((el) => el.textContent);
+
+describe("Sidebar PC グループ", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    vi.setSystemTime(NOW);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("peerGroup が未指定・null・グループ未参加なら専用セクションを出さない", async () => {
+    await renderSidebar();
+    expect(peerSection()).toBeNull();
+    cleanup();
+    await renderSidebar({}, { peerGroup: null });
+    expect(peerSection()).toBeNull();
+    cleanup();
+    await renderSidebar({}, { peerGroup: peerStatus({ group: undefined }) });
+    expect(peerSection()).toBeNull();
+  });
+
+  it("ローカルのワークスペースと分けて、オンライン数・接続先 PC・状態・セッション数を表示する", async () => {
+    await renderSidebar({}, { peerGroup: peerStatus() });
+    const section = peerSection()!;
+    expect(section.getAttribute("aria-label")).toBe("Home Lab");
+    expect(section.closest(".nx-sb-groups")).toBeNull();
+    expect(within(section).queryByText("alpha-repo")).toBeNull();
+    expect(within(section).getByText("1/2 オンライン")).toBeTruthy();
+    expect([...section.querySelectorAll(".nx-sb-peer-member .nx-sb-group-name")].map((el) => el.textContent)).toEqual(["Desk PC", "Laptop"]);
+
+    const desk = peerMember("Desk PC");
+    expect(desk.querySelector(".nx-sb-peer-dot")?.getAttribute("data-status")).toBe("online");
+    expect(desk.querySelector(".nx-sb-peer-pill")).toBeNull();
+    expect(desk.querySelector(".nx-sb-count")?.textContent).toBe("2");
+    expect(within(desk).getAllByText("remote-repo")).toHaveLength(2);
+    const laptop = peerMember("Laptop");
+    expect(within(laptop).getByText("オフライン", { selector: ".nx-sb-peer-pill" })).toBeTruthy();
+    expect(within(laptop).getByText("セッションなし")).toBeTruthy();
+
+    expect(peerTitles()).toEqual(["Remote build", "Remote review"]);
+    expect(titles()).toContain("Fix login");
+    expect(screen.getByRole("tab", { name: /進行中/ }).textContent).toBe("進行中 (5)");
+  });
+
+  it("検索語と進行中／完了済みタブで接続先 PC のセッションも絞り込む", async () => {
+    await renderSidebar({}, { peerGroup: peerStatus() });
+    fireEvent.change(search(), { target: { value: "review" } });
+    expect(peerTitles()).toEqual(["Remote review"]);
+    fireEvent.change(search(), { target: { value: "remote-repo build" } });
+    expect(peerTitles()).toEqual(["Remote build"]);
+    fireEvent.change(search(), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("tab", { name: /完了済み/ }));
+    expect(peerTitles()).toEqual(["Remote done"]);
+  });
+
+  it("選択中・分割表示中を強調し、クリックで接続先のセッションを開く", async () => {
+    const { onOpen } = await renderSidebar({}, { peerGroup: peerStatus(), activeSessionId: "ps2", openSessionIds: ["ps1", "ps2"] });
+    expect(card("Remote review").getAttribute("data-selected")).toBe("true");
+    expect(card("Remote build").getAttribute("data-split-open")).toBe("true");
+    fireEvent.click(screen.getByText("Remote build"));
+    expect(onOpen).toHaveBeenCalledWith("rw1", { kind: "session", sessionId: "ps1" });
+  });
+
+  it("セクションと接続先 PC を折りたたみ、状態を localStorage に保存する", async () => {
+    await renderSidebar({}, { peerGroup: peerStatus() });
+    const section = peerSection()!;
+    fireEvent.click(within(peerMember("Desk PC")).getByRole("button", { name: "折りたたむ" }));
+    expect(collapsedText("Remote build")).toBe(true);
+    fireEvent.click(within(section.querySelector(".nx-sb-peer-section-header")! as HTMLElement).getByRole("button", { name: "折りたたむ" }));
+    expect(document.getElementById("nx-sb-peer-body")?.getAttribute("aria-hidden")).toBe("true");
+    expect(JSON.parse(localStorage.getItem("nexum.sidebar.peerCollapsed")!)).toEqual({ section: true, peers: ["peer-a"] });
+
+    cleanup();
+    await renderSidebar({}, { peerGroup: peerStatus() });
+    expect(document.getElementById("nx-sb-peer-body")?.getAttribute("aria-hidden")).toBe("true");
+    fireEvent.change(search(), { target: { value: "remote" } });
+    expect(document.getElementById("nx-sb-peer-body")?.getAttribute("aria-hidden")).toBe("false");
+    expect(collapsedText("Remote build")).toBe(false);
+  });
+
+  it("新規セッションはオンラインの PC だけ要求でき、管理ボタンで PC グループ設定を開く", async () => {
+    const onNewPeerSession = vi.fn();
+    const onManagePeerGroup = vi.fn();
+    await renderSidebar({}, { peerGroup: peerStatus(), onNewPeerSession, onManagePeerGroup });
+    const laptopNew = within(peerMember("Laptop")).getByRole("button", { name: "この PC で新規セッション" }) as HTMLButtonElement;
+    expect(laptopNew.disabled).toBe(true);
+    fireEvent.click(within(peerMember("Desk PC")).getByRole("button", { name: "この PC で新規セッション" }));
+    expect(onNewPeerSession).toHaveBeenCalledWith("peer-a");
+    fireEvent.click(within(peerSection()!).getByRole("button", { name: "PC グループを管理" }));
+    expect(onManagePeerGroup).toHaveBeenCalledTimes(1);
+  });
+
+  it("接続先 PC が無いグループは空表示と管理ボタンを出す", async () => {
+    const onManagePeerGroup = vi.fn();
+    await renderSidebar({}, { peerGroup: peerStatus({ members: [member("self", "Main PC", { is_self: true })], peer_sessions: [] }), onManagePeerGroup });
+    const section = peerSection()!;
+    expect(within(section).getByText("接続済みの PC はありません")).toBeTruthy();
+    expect(within(section).queryByText(/オンライン$/)).toBeNull();
+    const manage = within(section).getAllByRole("button", { name: "PC グループを管理" });
+    expect(manage).toHaveLength(2);
+    fireEvent.click(manage[1]);
+    expect(onManagePeerGroup).toHaveBeenCalledTimes(1);
+  });
+
+  it("接続先セッションのメニューは分割・完了・停止を出し、プロジェクト移動と並べ替えを出さない", async () => {
+    const onOpenSplit = vi.fn();
+    const { sent } = await renderSidebar(
+      {
+        "session.set_completed": (p: { session_id: string }) => ({
+          session: { ...peerSessions.find((s) => s.session_id === p.session_id)!, completed_at_ms: NOW },
+        }),
+        "session.stop": () => ({ stopped: true }),
+      },
+      { peerGroup: peerStatus(), onOpenSplit, activeSessionId: "s1" },
+    );
+    expect(card("Remote review").getAttribute("draggable")).toBeNull();
+    fireEvent.contextMenu(card("Remote review"));
+    expect(await screen.findByRole("menuitem", { name: "下に分割して開く" })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: "プロジェクトへ移動" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "上へ移動" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "実行停止" })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "右に分割して開く" }));
+    expect(onOpenSplit).toHaveBeenCalledWith("rw1", "ps2", "right");
+
+    fireEvent.contextMenu(card("Remote review"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "完了済みに移動" }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(sent("session.set_completed")).toEqual([{ session_id: "ps2", completed: true }]);
+
+    fireEvent.contextMenu(card("Remote build"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "実行停止" }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(sent("session.stop")).toHaveLength(1);
+  });
+  it("失効済みと自分自身の peer_sessions はサイドバー表示・件数・稼働判定から除外する", async () => {
+    const extra = [
+      { peer_id: "peer-c", peer_name: "Old PC", session: session("rc1", "rw9", "Revoked run", { status: "running" }) },
+      { peer_id: "peer-c", peer_name: "Old PC", session: session("rc2", "rw9", "Revoked done", { completed_at_ms: NOW - 1 }) },
+      { peer_id: "self", peer_name: "Main PC", session: session("self1", "rw8", "Self echo") },
+    ];
+    const base = peerStatus();
+    await renderSidebar({}, { peerGroup: { ...base, peer_sessions: [...base.peer_sessions, ...extra] } });
+    expect(screen.queryByText("Revoked run")).toBeNull();
+    expect(screen.queryByText("Self echo")).toBeNull();
+    expect(screen.getByRole("tab", { name: /進行中/ }).textContent).toBe("進行中 (5)");
+    expect(screen.getByRole("tab", { name: /完了済み/ }).textContent).toBe("完了済み (2)");
+    fireEvent.click(screen.getByRole("tab", { name: /完了済み/ }));
+    expect(peerTitles()).toEqual(["Remote done"]);
+  });
+
+  it("接続先セッションのインライン名前変更は session.update で確定する", async () => {
+    const { sent } = await renderSidebar(
+      { "session.update": (p: { session_id: string; title?: string }) => ({ ...peerSessions[1], title: p.title }) },
+      { peerGroup: peerStatus() },
+    );
+    fireEvent.contextMenu(card("Remote review"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "名前を変更" }));
+    const input = screen.getByRole("textbox", { name: "名前を変更" });
+    fireEvent.change(input, { target: { value: "Remote review 2" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(sent("session.update")).toEqual([
+      { session_id: "ps2", title: "Remote review 2", update_project: false, update_model: false, update_reasoning_effort: false },
+    ]);
+  });
+
+  it("接続先の Scratch ワークスペースは「ワークスペースなし」と表示し、root_path を出さない", async () => {
+    const scratch = ws("rw2", "nexum-scratch-9z", 1, { root_path: "/tmp/nexum-scratch-9z", is_git_repo: false, is_scratch: true });
+    const base = peerStatus();
+    await renderSidebar(
+      {},
+      {
+        peerGroup: {
+          ...base,
+          peer_workspaces: [...base.peer_workspaces, { peer_id: "peer-a", peer_name: "Desk PC", workspace: scratch }],
+          peer_sessions: [{ peer_id: "peer-a", peer_name: "Desk PC", session: session("ps9", "rw2", "Remote scratch") }],
+        },
+      },
+    );
+    expect(within(card("Remote scratch")).getByText("ワークスペースなし")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("nexum-scratch-9z");
+    expect(document.querySelector('[title="/tmp/nexum-scratch-9z"]')).toBeNull();
+  });
+
+  it("検索が接続先セッションだけに一致すると「一致なし」を出さず、ローカルだけに一致すると空の接続先を隠す", async () => {
+    await renderSidebar({}, { peerGroup: peerStatus() });
+    fireEvent.change(search(), { target: { value: "Remote review" } });
+    expect(peerTitles()).toEqual(["Remote review"]);
+    expect(screen.queryByText("一致するセッションはありません。")).toBeNull();
+    expect([...peerSection()!.querySelectorAll(".nx-sb-peer-member .nx-sb-group-name")].map((el) => el.textContent)).toEqual(["Desk PC"]);
+
+    fireEvent.change(search(), { target: { value: "Fix login" } });
+    expect(titles()).toEqual(["Fix login"]);
+    expect(peerSection()).toBeNull();
+
+    fireEvent.change(search(), { target: { value: "zzz-nothing" } });
+    expect(screen.getByText("一致するセッションはありません。")).toBeTruthy();
   });
 });

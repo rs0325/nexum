@@ -36,6 +36,7 @@ export type SettingsTab =
   | "sound"
   | "glossary"
   | "remoteAccess"
+  | "peerGroup"
   | "import"
   | "close"
   | "about";
@@ -54,6 +55,7 @@ export interface SettingsGlossaryRequest {
 const GlossaryModal = lazy(() => import("../glossary/GlossaryModal"));
 const SessionImportModal = lazy(() => import("../views/SessionImportModal"));
 const AboutNoticesModal = lazy(() => import("../components/AboutNoticesModal"));
+const PeerGroupSettingsPanel = lazy(() => import("./PeerGroupSettingsPanel"));
 
 const TABS: { id: SettingsTab; label: string; icon: IconName }[] = [
   { id: "general", label: "settings.tabGeneral", icon: "settings" },
@@ -63,6 +65,7 @@ const TABS: { id: SettingsTab; label: string; icon: IconName }[] = [
   { id: "sound", label: "settings.tabSound", icon: "volume" },
   { id: "glossary", label: "settings.tabGlossary", icon: "book" },
   { id: "remoteAccess", label: "settings.tabRemoteAccess", icon: "remote" },
+  { id: "peerGroup", label: "settings.tabPeerGroup", icon: "server" },
   { id: "import", label: "settings.tabImport", icon: "import" },
   { id: "close", label: "settings.tabClose", icon: "winClose" },
   { id: "about", label: "settings.tabAbout", icon: "info" },
@@ -497,6 +500,7 @@ export interface SettingsModalProps {
   renderKeybindingsTab?: () => ReactNode;
   renderGlossaryTab?: () => ReactNode;
   renderRemoteAccessTab?: () => ReactNode;
+  renderPeerGroupTab?: () => ReactNode;
   renderImportTab?: () => ReactNode;
   renderAboutTab?: () => ReactNode;
   onOpenImportedSession?: (workspaceId: string, sessionId: string) => void;
@@ -504,7 +508,7 @@ export interface SettingsModalProps {
 }
 
 /**
- * 一般・外観・プロンプト・キーバインド・通知音・辞書・遠隔アクセス・引き継ぎ・閉じ方・アプリ情報を
+ * 一般・外観・プロンプト・キーバインド・通知音・辞書・遠隔アクセス・PC グループ・引き継ぎ・閉じ方・アプリ情報を
  * 左縦タブで切り替える設定モーダル。各設定は対応するストアまたはコールバックへ即時に反映する。
  * 閉じ方のタブはデスクトップシェルのブリッジがあるときだけ表示し、無い環境で `initialTab="close"` は一般タブを開く。
  * `render*Tab` を渡したタブはその描画を優先し、未指定時は既存モーダルの埋め込みまたは案内を表示する。
@@ -522,6 +526,7 @@ export function SettingsModal({
   renderKeybindingsTab,
   renderGlossaryTab,
   renderRemoteAccessTab,
+  renderPeerGroupTab,
   renderImportTab,
   renderAboutTab,
   onOpenImportedSession,
@@ -643,6 +648,14 @@ export function SettingsModal({
               ))}
             {tab === "remoteAccess" &&
               (renderRemoteAccessTab ? renderRemoteAccessTab() : <OpenFromGuide entry="remoteSettings.open" />)}
+            {tab === "peerGroup" &&
+              (renderPeerGroupTab ? (
+                renderPeerGroupTab()
+              ) : (
+                <Suspense fallback={null}>
+                  <PeerGroupSettingsPanel />
+                </Suspense>
+              ))}
             {tab === "import" &&
               (renderImportTab ? (
                 renderImportTab()
