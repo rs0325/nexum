@@ -13,8 +13,8 @@ describe("formatUserError", () => {
     await i18n.changeLanguage("ja");
   });
 
-  it("全 29 ErrorCode を安全に翻訳し、生 message / data を一切露出しない", () => {
-    expect(KNOWN_ERROR_CODES).toHaveLength(29);
+  it("全 31 ErrorCode を安全に翻訳し、生 message / data を一切露出しない", () => {
+    expect(KNOWN_ERROR_CODES).toHaveLength(31);
     for (const code of KNOWN_ERROR_CODES) {
       const secretMsg = `${code}: internal detail /Users/dev/secret.rs {"token":"sk-123"}`;
       const err = new DaemonRpcError({

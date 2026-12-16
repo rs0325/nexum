@@ -9,7 +9,7 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target" | "secret_store_unavailable" | "secret_not_configured" | "auth_boundary_violation" | "invalid_harness_config" | "invalid_workflow_dag" | "hook_execution_failed" | "lease_fencing_rejected" | "lease_conflict_blocked" | "remote_connection_failed" | "db_operation_failed" | "pairing_expired_or_invalid" | "webauthn_verification_failed" | "passkey_clone_detected" | "forbidden_origin" | "ssrf_blocked" | "import_parse_failed" | "permission_denied";
+export type ErrorCode = "unauthorized" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "not_found" | "conflict" | "path_denied" | "driver_unavailable" | "git_operation_failed" | "pty_error" | "unsupported_target" | "secret_store_unavailable" | "secret_not_configured" | "auth_boundary_violation" | "invalid_harness_config" | "invalid_workflow_dag" | "hook_execution_failed" | "lease_fencing_rejected" | "lease_conflict_blocked" | "remote_connection_failed" | "db_operation_failed" | "pairing_expired_or_invalid" | "webauthn_verification_failed" | "passkey_clone_detected" | "forbidden_origin" | "ssrf_blocked" | "import_parse_failed" | "permission_denied" | "peer_unavailable" | "peer_invite_invalid";
 
 export type JsonRpcRequest = { jsonrpc: string, id: JsonValue, method: string, params?: JsonValue, };
 
@@ -580,7 +580,7 @@ export type WebAuthnLoginFinishResponse = { authenticated: boolean, device_id: s
 
 export type RemoteAuthLogoutResponse = { logged_out: boolean, };
 
-export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, } | { "type": "harness_updated", workspace_id: string, summary: HarnessSummary, } | { "type": "harness_deleted", workspace_id: string, name: string, } | { "type": "provider_key_updated", status: ProviderKeyStatus, } | { "type": "workflow_run_updated", run: WorkflowRunDetail, } | { "type": "lease_updated", lease: LeaseRecord, } | { "type": "lease_queue_updated", queue: LeaseQueueSnapshot, } | { "type": "remote_audit_logged", entry: RemoteAuditLog, } | { "type": "remote_target_updated", target: RemoteTargetRecord, } | { "type": "remote_target_deleted", target_id: string, } | { "type": "db_profile_updated", profile: DbProfileRecord, } | { "type": "db_profile_deleted", workspace_id: string, profile_id: string, } | { "type": "remote_device_paired", device: PasskeyDeviceRecord, } | { "type": "remote_device_revoked", device_id: string, } | { "type": "push_subscription_updated", subscription: PushSubscriptionSummary, } | { "type": "push_subscription_removed", subscription_id: string, reason: string, } | { "type": "session_imported", import_record: ImportedSessionRecord, session: SessionSummary, } | { "type": "project_updated", project: ProjectRecord, } | { "type": "project_deleted", project_id: string, unassigned_session_ids: Array<string>, } | { "type": "workspaces_reordered", workspaces: Array<WorkspaceRecord>, } | { "type": "projects_reordered", projects: Array<ProjectRecord>, } | { "type": "sessions_reordered", scope: SessionReorderScope, workspace_id?: string, project_id?: string, orders: Array<SessionOrderEntry>, } | { "type": "session_deleted", session_id: string, workspace_id: string, } | { "type": "pty_deleted", pty_id: string, workspace_id: string, } | { "type": "glossary_updated", target: GlossaryScopeTarget, };
+export type DaemonEvent = { "type": "connected", server_version: string, current_seq_id: number, } | { "type": "heartbeat", uptime_ms: number, } | { "type": "replay_completed", replayed_count: number, up_to_seq_id: number, } | { "type": "workspace_updated", workspace: WorkspaceRecord, } | { "type": "workspace_deleted", workspace_id: string, } | { "type": "session_updated", session: SessionSummary, } | { "type": "agent_event", session_id: string, event: NormalizedAgentEvent, } | { "type": "attention_created", item: AttentionItem, } | { "type": "attention_updated", item: AttentionItem, } | { "type": "canvas_layout_updated", layout: CanvasLayout, } | { "type": "pty_updated", pty: PtyInfo, } | { "type": "pty_exited", pty_id: string, exit_code?: number, } | { "type": "harness_updated", workspace_id: string, summary: HarnessSummary, } | { "type": "harness_deleted", workspace_id: string, name: string, } | { "type": "provider_key_updated", status: ProviderKeyStatus, } | { "type": "workflow_run_updated", run: WorkflowRunDetail, } | { "type": "lease_updated", lease: LeaseRecord, } | { "type": "lease_queue_updated", queue: LeaseQueueSnapshot, } | { "type": "remote_audit_logged", entry: RemoteAuditLog, } | { "type": "remote_target_updated", target: RemoteTargetRecord, } | { "type": "remote_target_deleted", target_id: string, } | { "type": "db_profile_updated", profile: DbProfileRecord, } | { "type": "db_profile_deleted", workspace_id: string, profile_id: string, } | { "type": "remote_device_paired", device: PasskeyDeviceRecord, } | { "type": "remote_device_revoked", device_id: string, } | { "type": "push_subscription_updated", subscription: PushSubscriptionSummary, } | { "type": "push_subscription_removed", subscription_id: string, reason: string, } | { "type": "session_imported", import_record: ImportedSessionRecord, session: SessionSummary, } | { "type": "project_updated", project: ProjectRecord, } | { "type": "project_deleted", project_id: string, unassigned_session_ids: Array<string>, } | { "type": "workspaces_reordered", workspaces: Array<WorkspaceRecord>, } | { "type": "projects_reordered", projects: Array<ProjectRecord>, } | { "type": "sessions_reordered", scope: SessionReorderScope, workspace_id?: string, project_id?: string, orders: Array<SessionOrderEntry>, } | { "type": "session_deleted", session_id: string, workspace_id: string, } | { "type": "pty_deleted", pty_id: string, workspace_id: string, } | { "type": "glossary_updated", target: GlossaryScopeTarget, } | { "type": "peer_group_changed", local_peer: LocalPeerInfo, group?: PeerGroupRecord, members: Array<PeerMemberSummary>, } | { "type": "peer_snapshot_synced", peer_id: string, peer_name: string, workspaces: Array<PeerWorkspaceRecord>, sessions: Array<PeerSessionRecord>, drivers: Array<DriverDescriptor>, attentions: Array<PeerAttentionRecord>, } | { "type": "peer_session_updated", peer_id: string, peer_name: string, session: SessionSummary, } | { "type": "peer_session_deleted", peer_id: string, session_id: string, } | { "type": "peer_agent_event", peer_id: string, session_id: string, event: NormalizedAgentEvent, } | { "type": "peer_attention_updated", peer_id: string, peer_name: string, item: AttentionItem, };
 
 export type WsServerEnvelope = { seq_id: number, timestamp_ms: number, event: DaemonEvent, };
 
@@ -964,3 +964,35 @@ export type QuotaWindowSourceKind = "official_telemetry" | "harness_budget" | "o
 export type UsageQuotaWindow = { provider_id: string, provider_display_name: string, window_id: string, window_label: string, measure_kind: QuotaWindowMeasureKind, remaining_percent?: number, used_percent?: number, source_kind?: QuotaWindowSourceKind, used_value: number, limit_value?: number, value_unit: string, resets_at_ms?: number, };
 
 export type UsageSummaryResult = { captured_at_ms: number, global: UsagePeriodSummary, workspace?: UsagePeriodSummary, active_session?: SessionUsageBreakdown, top_sessions: Array<SessionUsageBreakdown>, quota_notes: Array<ProviderQuotaNote>, selected_period: UsagePeriod, window_totals: UsageWindowTotals, cache_savings_microdollars: number, by_provider: Array<UsageProviderBreakdown>, by_model: Array<UsageModelBreakdown>, daily_series: Array<UsageDailyPoint>, quota_windows: Array<UsageQuotaWindow>, };
+
+export type PeerGroupRole = "owner" | "member";
+
+export type PeerMemberStatus = "online" | "connecting" | "offline" | "revoked";
+
+export type LocalPeerInfo = { peer_id: string, display_name: string, detected_lan_urls: Array<string>, lan_listener_active: boolean, lan_listen_port?: number, };
+
+export type PeerGroupRecord = { group_id: string, name: string, role: PeerGroupRole, coordinator_url: string, public_url?: string, lan_enabled: boolean, lan_port?: number, created_at_ms: number, updated_at_ms: number, };
+
+export type PeerMemberSummary = { peer_id: string, display_name: string, role: PeerGroupRole, is_self: boolean, status: PeerMemberStatus, last_seen_at_ms?: number, workspace_count: number, session_count: number, drivers: Array<DriverDescriptor>, };
+
+export type PeerWorkspaceRecord = { peer_id: string, peer_name: string, workspace: WorkspaceRecord, };
+
+export type PeerSessionRecord = { peer_id: string, peer_name: string, session: SessionSummary, };
+
+export type PeerAttentionRecord = { peer_id: string, peer_name: string, item: AttentionItem, };
+
+export type PeerGroupStatusResult = { local_peer: LocalPeerInfo, group?: PeerGroupRecord, members: Array<PeerMemberSummary>, peer_workspaces: Array<PeerWorkspaceRecord>, peer_sessions: Array<PeerSessionRecord>, peer_attentions: Array<PeerAttentionRecord>, };
+
+export type PeerGroupCreateParams = { name: string, display_name?: string, public_url?: string, enable_lan_listener?: boolean, lan_port?: number, };
+
+export type PeerGroupUpdateSettingsParams = { name?: string, display_name?: string, public_url?: string, clear_public_url?: boolean, enable_lan_listener?: boolean, lan_port?: number, clear_lan_port?: boolean, };
+
+export type PeerGroupCreateInviteParams = { ttl_secs?: number, };
+
+export type PeerGroupCreateInviteResult = { invite_code: string, invite_uri: string, join_url: string, expires_at_ms: number, qr_svg: string, };
+
+export type PeerGroupJoinParams = { invite_uri?: string, coordinator_url?: string, invite_code?: string, display_name?: string, };
+
+export type PeerGroupRevokeMemberParams = { peer_id: string, };
+
+export type PeerGroupLeaveResult = { left: boolean, };

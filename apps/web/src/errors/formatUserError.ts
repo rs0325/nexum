@@ -14,7 +14,7 @@ export interface SanitizedUserError {
   title?: string;
 }
 
-/** `crates/nexum-contracts` の全 29 `ErrorCode` 一覧。 */
+/** `crates/nexum-contracts` の全 31 `ErrorCode` 一覧。 */
 export const KNOWN_ERROR_CODES = [
   "unauthorized",
   "invalid_request",
@@ -45,6 +45,8 @@ export const KNOWN_ERROR_CODES = [
   "ssrf_blocked",
   "import_parse_failed",
   "permission_denied",
+  "peer_unavailable",
+  "peer_invite_invalid",
 ] as const satisfies readonly ErrorCode[];
 
 const KNOWN_ERROR_CODE_SET = new Set<string>(KNOWN_ERROR_CODES);
