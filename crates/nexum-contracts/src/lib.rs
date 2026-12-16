@@ -13,6 +13,7 @@ pub mod fs_browser;
 pub mod glossary;
 pub mod harness;
 pub mod inspector;
+pub mod peer_group;
 pub mod project;
 pub mod remote;
 pub mod remote_pwa;
@@ -22,6 +23,7 @@ pub use fs_browser::*;
 pub use glossary::*;
 pub use harness::*;
 pub use inspector::*;
+pub use peer_group::*;
 pub use project::*;
 pub use remote::*;
 pub use remote_pwa::*;
@@ -33,6 +35,7 @@ pub mod rpc_methods {
     pub use crate::glossary::rpc_methods::*;
     pub use crate::harness::rpc_methods::*;
     pub use crate::inspector::rpc_methods::*;
+    pub use crate::peer_group::rpc_methods::*;
     pub use crate::project::rpc_methods::*;
     pub use crate::remote::rpc_methods::*;
     pub use crate::remote_pwa::rpc_methods::*;
@@ -75,6 +78,8 @@ pub enum ErrorCode {
     SsrfBlocked,
     ImportParseFailed,
     PermissionDenied,
+    PeerUnavailable,
+    PeerInviteInvalid,
 }
 
 /// JSON-RPC 2.0 リクエスト封筒。
@@ -1462,6 +1467,45 @@ pub enum DaemonEvent {
     GlossaryUpdated {
         target: GlossaryScopeTarget,
     },
+    PeerGroupChanged {
+        local_peer: LocalPeerInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        group: Option<Box<PeerGroupRecord>>,
+        #[serde(default)]
+        members: Vec<PeerMemberSummary>,
+    },
+    PeerSnapshotSynced {
+        peer_id: String,
+        peer_name: String,
+        #[serde(default)]
+        workspaces: Vec<PeerWorkspaceRecord>,
+        #[serde(default)]
+        sessions: Vec<PeerSessionRecord>,
+        #[serde(default)]
+        drivers: Vec<DriverDescriptor>,
+        #[serde(default)]
+        attentions: Vec<PeerAttentionRecord>,
+    },
+    PeerSessionUpdated {
+        peer_id: String,
+        peer_name: String,
+        session: Box<SessionSummary>,
+    },
+    PeerSessionDeleted {
+        peer_id: String,
+        session_id: String,
+    },
+    PeerAgentEvent {
+        peer_id: String,
+        session_id: String,
+        event: NormalizedAgentEvent,
+    },
+    PeerAttentionUpdated {
+        peer_id: String,
+        peer_name: String,
+        item: Box<AttentionItem>,
+    },
 }
 
 /// WebSocket サーバー配信封筒型。
@@ -1877,6 +1921,22 @@ pub fn render_typescript_definitions() -> String {
         QuotaWindowSourceKind::decl(&config),
         UsageQuotaWindow::decl(&config),
         UsageSummaryResult::decl(&config),
+        PeerGroupRole::decl(&config),
+        PeerMemberStatus::decl(&config),
+        LocalPeerInfo::decl(&config),
+        PeerGroupRecord::decl(&config),
+        PeerMemberSummary::decl(&config),
+        PeerWorkspaceRecord::decl(&config),
+        PeerSessionRecord::decl(&config),
+        PeerAttentionRecord::decl(&config),
+        PeerGroupStatusResult::decl(&config),
+        PeerGroupCreateParams::decl(&config),
+        PeerGroupUpdateSettingsParams::decl(&config),
+        PeerGroupCreateInviteParams::decl(&config),
+        PeerGroupCreateInviteResult::decl(&config),
+        PeerGroupJoinParams::decl(&config),
+        PeerGroupRevokeMemberParams::decl(&config),
+        PeerGroupLeaveResult::decl(&config),
     ];
 
     let mut out = String::new();

@@ -208,6 +208,14 @@ import type {
   RemotePairingStartParams,
   RemotePairingStartResult,
   SessionForkParams,
+  PeerGroupCreateInviteParams,
+  PeerGroupCreateInviteResult,
+  PeerGroupCreateParams,
+  PeerGroupJoinParams,
+  PeerGroupLeaveResult,
+  PeerGroupRevokeMemberParams,
+  PeerGroupStatusResult,
+  PeerGroupUpdateSettingsParams,
 } from "@nexum/rpc-types";
 
 /** `nexumd` の JSON-RPC メソッド名と `[params, result]` の対応表。`params` が `undefined` のメソッドは引数なしで呼ぶ。 */
@@ -326,6 +334,14 @@ export interface RpcMethods {
   "pty.delete": [PtyDeleteParams, PtyDeleteResult];
   "github.summary": [GithubSummaryParams, GithubSummaryResult];
   "usage.summary": [UsageSummaryParams, UsageSummaryResult];
+  "peer_group.status": [undefined, PeerGroupStatusResult];
+  "peer_group.create": [PeerGroupCreateParams, PeerGroupStatusResult];
+  "peer_group.update_settings": [PeerGroupUpdateSettingsParams, PeerGroupStatusResult];
+  "peer_group.create_invite": [PeerGroupCreateInviteParams | undefined, PeerGroupCreateInviteResult];
+  "peer_group.join": [PeerGroupJoinParams, PeerGroupStatusResult];
+  "peer_group.leave": [undefined, PeerGroupLeaveResult];
+  "peer_group.revoke_member": [PeerGroupRevokeMemberParams, PeerGroupStatusResult];
+  "peer_group.reconnect": [undefined, PeerGroupStatusResult];
 }
 
 export type RpcMethod = keyof RpcMethods;

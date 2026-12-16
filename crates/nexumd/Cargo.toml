@@ -12,6 +12,7 @@ axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 ciborium.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 getrandom.workspace = true
 hex.workspace = true
 hkdf.workspace = true
@@ -19,13 +20,13 @@ hmac.workspace = true
 nexum-contracts.workspace = true
 nexum-core.workspace = true
 nexum-db-inspector.workspace = true
-nexum-drivers = { path = "../nexum-drivers", version = "1.5.0" }
+nexum-drivers = { path = "../nexum-drivers", version = "1.6.0" }
 nexum-extensions.workspace = true
 nexum-harness.workspace = true
 nexum-importer.workspace = true
 nexum-lease.workspace = true
 nexum-remote.workspace = true
-nexum-storage = { path = "../nexum-storage", version = "1.5.0" }
+nexum-storage = { path = "../nexum-storage", version = "1.6.0" }
 nexum-worker.workspace = true
 p256.workspace = true
 qrcode.workspace = true
@@ -35,15 +36,14 @@ serde_json.workspace = true
 sha2.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 russh.workspace = true
 russh-sftp.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
-tokio-tungstenite.workspace = true

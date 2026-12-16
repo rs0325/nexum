@@ -5,6 +5,7 @@ mod error;
 pub mod glossary;
 pub mod lease_scope;
 pub mod lease_types;
+pub mod peer_group;
 pub mod postgres;
 pub mod project;
 mod remote;
@@ -35,6 +36,7 @@ pub use lease_types::{
     LeaseInvalidation, LeaseListFilter, LeaseRecoveryOutcome, LeaseReleaseOutcome,
     LeaseRevokeOutcome, LeaseTickOutcome,
 };
+pub use peer_group::*;
 pub use postgres::{
     LEASE_EVENTS_CHANNEL, PgLeaseEventListener, PostgresSharedStorage, SHARED_MIGRATION_SQL,
 };
