@@ -202,7 +202,115 @@ pub(crate) async fn handle_rpc(
     (StatusCode::OK, Json(response)).into_response()
 }
 
+/// ピア WS トンネル経由で受信した RPC を、厳格アローリスト + ループ防止付きでローカル実行する。
+pub(crate) async fn dispatch_local_peer_rpc(
+    state: &Arc<AppState>,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    if !crate::peer_group::is_allowed_peer_rpc_method(method) {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            format!("method '{method}' is not allowed over peer tunnel"),
+        ));
+    }
+    dispatch_method_core(state, &auth::AuthContext::Loopback, method, params).await
+}
+
+fn require_loopback_peer_group_admin(
+    auth_ctx: &auth::AuthContext,
+    method: &str,
+) -> Result<(), RpcError> {
+    if !matches!(auth_ctx, auth::AuthContext::Loopback) {
+        return Err(RpcError::new(
+            ErrorCode::Unauthorized,
+            format!("{method} is only permitted from loopback"),
+        ));
+    }
+    Ok(())
+}
+
 async fn dispatch_method(
+    state: &Arc<AppState>,
+    auth_ctx: &auth::AuthContext,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    if let Some((target_peer_id, rewritten_params)) =
+        crate::peer_group::extract_and_rewrite_peer_rpc_params(method, &params)?
+    {
+        let raw_result = state
+            .peer_group
+            .forward_rpc(state, &target_peer_id, method, rewritten_params)
+            .await?;
+        return crate::peer_group::rescope_peer_rpc_result(&target_peer_id, raw_result);
+    }
+
+    // v1.6: デスクトップ PC グループ接続（ローカル管理 RPC のみ。ピアトンネルからは到達不可）
+    match method {
+        nexum_contracts::peer_group::rpc_methods::PEER_GROUP_STATUS => {
+            return to_json_value(state.peer_group.rpc_status(state).await?);
+        }
+        nexum_contracts::peer_group::rpc_methods::PEER_GROUP_CREATE => {
+            require_loopback_peer_group_admin(auth_ctx, method)?;
+            return to_json_value(
+                state
+                    .peer_group
+                    .rpc_create(state, parse_params(params)?)
+                    .await?,
+            );
+        }
+        nexum_contracts::peer_group::rpc_methods::PEER_GROUP_UPDATE_SETTINGS => {
+            require_loopback_peer_group_admin(auth_ctx, method)?;
+            return to_json_value(
+                state
+                    .peer_group
+                    .rpc_update_settings(state, parse_params(params)?)
+                    .await?,
+            );
+        }
+        nexum_contracts::peer_group::rpc_methods::PEER_GROUP_CREATE_INVITE => {
+            require_loopback_peer_group_admin(auth_ctx, method)?;
+            return to_json_value(
+                state
+                    .peer_group
+                    .rpc_create_invite(state, parse_optional_params(params)?)
+                    .await?,
+            );
+        }
+        nexum_contracts::peer_group::rpc_methods::PEER_GROUP_JOIN => {
+            require_loopback_peer_group_admin(auth_ctx, method)?;
+            return to_json_value(
+                state
+                    .peer_group
+                    .rpc_join(state, parse_params(params)?)
+                    .await?,
+            );
+        }
+        nexum_contracts::peer_group::rpc_methods::PEER_GROUP_LEAVE => {
+            require_loopback_peer_group_admin(auth_ctx, method)?;
+            return to_json_value(state.peer_group.rpc_leave(state).await?);
+        }
+        nexum_contracts::peer_group::rpc_methods::PEER_GROUP_REVOKE_MEMBER => {
+            require_loopback_peer_group_admin(auth_ctx, method)?;
+            return to_json_value(
+                state
+                    .peer_group
+                    .rpc_revoke_member(state, parse_params(params)?)
+                    .await?,
+            );
+        }
+        nexum_contracts::peer_group::rpc_methods::PEER_GROUP_RECONNECT => {
+            require_loopback_peer_group_admin(auth_ctx, method)?;
+            return to_json_value(state.peer_group.rpc_reconnect(state).await?);
+        }
+        _ => {}
+    }
+
+    dispatch_method_core(state, auth_ctx, method, params).await
+}
+
+async fn dispatch_method_core(
     state: &Arc<AppState>,
     auth_ctx: &auth::AuthContext,
     method: &str,
@@ -2000,4 +2108,37 @@ pub(crate) fn to_json_value<T: Serialize>(payload: T) -> Result<Value, RpcError>
             format!("failed to serialize response: {err}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_group管理rpcはloopback以外をunauthorizedで拒否する() {
+        let remote_ctx = auth::AuthContext::RemotePasskey {
+            device_id: "dev-1".to_owned(),
+            remote_session_id: "rsess-1".to_owned(),
+        };
+        let mutating_methods = [
+            nexum_contracts::peer_group::rpc_methods::PEER_GROUP_CREATE,
+            nexum_contracts::peer_group::rpc_methods::PEER_GROUP_UPDATE_SETTINGS,
+            nexum_contracts::peer_group::rpc_methods::PEER_GROUP_CREATE_INVITE,
+            nexum_contracts::peer_group::rpc_methods::PEER_GROUP_JOIN,
+            nexum_contracts::peer_group::rpc_methods::PEER_GROUP_LEAVE,
+            nexum_contracts::peer_group::rpc_methods::PEER_GROUP_REVOKE_MEMBER,
+            nexum_contracts::peer_group::rpc_methods::PEER_GROUP_RECONNECT,
+        ];
+        for method in mutating_methods {
+            assert!(
+                require_loopback_peer_group_admin(&auth::AuthContext::Loopback, method).is_ok()
+            );
+            let err = require_loopback_peer_group_admin(&remote_ctx, method).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::Unauthorized,
+                "expected Unauthorized for {method}"
+            );
+        }
+    }
 }

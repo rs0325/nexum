@@ -1,0 +1,1529 @@
+//! `v1.6` Wave 2-A マルチデーモン E2E 統合テスト（Peer Group エンジン）。
+//!
+//! 1. 2-PC フルライフサイクル & インタラクティブ操作（作成・招待・参加・同期・Scratch 含むセッション作成・
+//!    ターン実行 + リアルタイム PeerAgentEvent / PeerSessionUpdated・fs.read_file・worktree.diff・失効 4401）
+//! 2. 3-PC グループメッシュ（PC1 Owner / PC2 Member / PC3 Member 間の 1-Hop Hub リレー & ファンアウト）
+//! 3. セキュリティ & 不正利用テスト（単回招待再利用・不正招待・SSRF/平文 HTTP 拒否・
+//!    ピアトンネル許可外 RPC 拒否・クロスピア ID 不一致拒否・SQLite 平文トークン非保存検証）
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use nexum_contracts::{
+    AuthLayer, DaemonEvent, DriverAvailability, DriverCapabilities, DriverTurnInput, ErrorCode,
+    FsReadFileResult, JsonRpcResponse, NormalizedAgentEvent, PEER_SCRATCH_WORKSPACE_SENTINEL,
+    PeerGroupCreateInviteResult, PeerGroupRole, PeerGroupStatusResult, PeerMemberStatus,
+    SessionEventsResult, SessionSendTurnResult, SessionSummary, TurnStopReason, WorkspaceRecord,
+    WorktreeDiffResult, WsServerEnvelope, format_peer_scoped_id,
+};
+use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
+use nexum_core::secrets::InMemorySecretStore;
+use nexumd::{DaemonOptions, RunningDaemon, ServerConfig, start_daemon_with_options};
+use reqwest::Client;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+
+/// 受信プロンプトを記録し即座にイベントを返すテスト用モックドライバー。
+struct PeerTestDriver {
+    driver_id: String,
+    recorded_prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl PeerTestDriver {
+    fn new(driver_id: &str) -> (Self, Arc<Mutex<Vec<String>>>) {
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        (
+            Self {
+                driver_id: driver_id.to_owned(),
+                recorded_prompts: Arc::clone(&prompts),
+            },
+            prompts,
+        )
+    }
+}
+
+struct PeerTestLiveSession {
+    event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    recorded_prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl LiveSession for PeerTestLiveSession {
+    fn external_session_id(&self) -> Option<String> {
+        None
+    }
+
+    fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
+        let tx = self.event_tx.clone();
+        let prompts = Arc::clone(&self.recorded_prompts);
+        Box::pin(async move {
+            prompts.lock().unwrap().push(input.prompt.clone());
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnStarted {
+                        turn_id: input.turn_id.clone(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(NormalizedAgentEvent::TextDelta {
+                        turn_id: input.turn_id.clone(),
+                        delta: format!("peer-echo:{}", input.prompt),
+                    })
+                    .await;
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnFinished {
+                        turn_id: input.turn_id,
+                        stop_reason: TurnStopReason::Completed,
+                    })
+                    .await;
+            });
+            Ok(())
+        })
+    }
+
+    fn cancel_turn<'a>(&'a self) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shutdown<'a>(&'a self) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl AgentDriver for PeerTestDriver {
+    fn driver_id(&self) -> &str {
+        &self.driver_id
+    }
+
+    fn display_name(&self) -> &str {
+        "Peer Test Driver"
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            supports_streaming: true,
+            supports_native_resume: false,
+            supports_fork_session: false,
+            supports_cancel: true,
+            supports_remote_target: false,
+            auth_layer: AuthLayer::Mock,
+        }
+    }
+
+    fn check_availability<'a>(&'a self) -> BoxFuture<'a, DriverAvailability> {
+        Box::pin(async {
+            DriverAvailability {
+                available: true,
+                resolved_command: Some("peer-mock".to_owned()),
+                reason: None,
+            }
+        })
+    }
+
+    fn start_session<'a>(
+        &'a self,
+        _spec: SessionStartSpec,
+        event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> BoxFuture<'a, Result<Arc<dyn LiveSession>, DriverError>> {
+        let recorded_prompts = Arc::clone(&self.recorded_prompts);
+        Box::pin(async move {
+            Ok(Arc::new(PeerTestLiveSession {
+                event_tx,
+                recorded_prompts,
+            }) as Arc<dyn LiveSession>)
+        })
+    }
+}
+
+struct TestDaemon {
+    _tmp: TempDir,
+    data_dir: std::path::PathBuf,
+    daemon: RunningDaemon,
+    http: Client,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl TestDaemon {
+    async fn start() -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let (driver, prompts) = PeerTestDriver::new("peer-mock");
+        let options = DaemonOptions {
+            secret_store: Some(Arc::new(InMemorySecretStore::new())),
+            ..DaemonOptions::default()
+        };
+        let daemon = start_daemon_with_options(
+            ServerConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 0,
+                data_dir: data_dir.clone(),
+                heartbeat_interval: Duration::from_secs(30),
+            },
+            vec![Arc::new(driver)],
+            options,
+        )
+        .await
+        .expect("start daemon");
+
+        Self {
+            _tmp: tmp,
+            data_dir,
+            daemon,
+            http: Client::new(),
+            prompts,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.daemon.addr.port())
+    }
+
+    fn ws_url(&self) -> String {
+        format!(
+            "ws://127.0.0.1:{}/ws?token={}",
+            self.daemon.addr.port(),
+            self.daemon.token
+        )
+    }
+
+    async fn rpc_raw(&self, method: &str, params: Value) -> JsonRpcResponse {
+        let resp = self
+            .http
+            .post(format!("{}/api/rpc", self.base_url()))
+            .bearer_auth(&self.daemon.token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params
+            }))
+            .send()
+            .await
+            .expect("send rpc");
+        assert!(resp.status().is_success(), "HTTP status {}", resp.status());
+        resp.json::<JsonRpcResponse>().await.expect("parse rpc")
+    }
+
+    async fn rpc<T: DeserializeOwned>(&self, method: &str, params: Value) -> T {
+        let resp = self.rpc_raw(method, params).await;
+        assert!(
+            resp.error.is_none(),
+            "RPC '{method}' failed: {:?}",
+            resp.error
+        );
+        serde_json::from_value(resp.result.expect("rpc result")).expect("deserialize rpc result")
+    }
+
+    async fn shutdown(self) {
+        self.daemon.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.daemon.wait()).await;
+    }
+}
+
+fn init_git_repo_with_diff(dir: &Path) {
+    fs::create_dir_all(dir).expect("create repo dir");
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+    run(&["init"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test User"]);
+    fs::write(dir.join("hello.txt"), "line1\n").expect("write hello.txt");
+    run(&["add", "hello.txt"]);
+    run(&["commit", "-m", "initial"]);
+    // 未コミット差分を作る
+    fs::write(dir.join("hello.txt"), "line1\nline2-from-pc2\n").expect("modify hello.txt");
+}
+
+async fn wait_until<F, Fut>(timeout: Duration, mut pred: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if pred().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition did not become true within {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// =============================================================================
+// Test 1: 2-PC フルライフサイクル & インタラクティブ操作 + 失効 4401
+// =============================================================================
+
+#[tokio::test]
+async fn two_pc_full_lifecycle_interactivity_and_revoke() {
+    let pc1 = TestDaemon::start().await;
+    let pc2 = TestDaemon::start().await;
+
+    // PC2 側に Git ワークスペースを作成
+    let pc2_repo = TempDir::new().expect("pc2 repo tempdir");
+    init_git_repo_with_diff(pc2_repo.path());
+    let pc2_ws: WorkspaceRecord = pc2
+        .rpc(
+            "workspace.create",
+            json!({
+                "name": "pc2-repo",
+                "root_path": pc2_repo.path().to_string_lossy()
+            }),
+        )
+        .await;
+
+    // PC1 がグループを作成（LAN リスナー有効 + テスト用 public_url にメインポートを設定）
+    let pc1_status: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Home Studio",
+                "display_name": "PC1-Owner",
+                "public_url": pc1.base_url(),
+                "enable_lan_listener": true
+            }),
+        )
+        .await;
+    assert_eq!(pc1_status.local_peer.display_name, "PC1-Owner");
+    assert!(pc1_status.local_peer.lan_listener_active);
+    let lan_port = pc1_status
+        .local_peer
+        .lan_listen_port
+        .expect("lan_listen_port must be bound");
+    assert!(lan_port > 0);
+
+    // メインポート・LAN ポートの両方で /api/peer/health が応答し、LAN ポートでは /api/rpc が 404 であること
+    let main_health: Value = pc1
+        .http
+        .get(format!("{}/api/peer/health", pc1.base_url()))
+        .send()
+        .await
+        .expect("main health")
+        .json()
+        .await
+        .expect("parse main health");
+    assert_eq!(main_health, json!({ "ok": true, "group_active": true }));
+
+    let lan_health: Value = pc1
+        .http
+        .get(format!("http://127.0.0.1:{lan_port}/api/peer/health"))
+        .send()
+        .await
+        .expect("lan health")
+        .json()
+        .await
+        .expect("parse lan health");
+    assert_eq!(lan_health, json!({ "ok": true, "group_active": true }));
+
+    let lan_rpc_resp = pc1
+        .http
+        .post(format!("http://127.0.0.1:{lan_port}/api/rpc"))
+        .bearer_auth(&pc1.daemon.token)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"system.ping"}))
+        .send()
+        .await
+        .expect("lan rpc probe");
+    assert_eq!(lan_rpc_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // PC1 が 60 秒招待を作成
+    let invite: PeerGroupCreateInviteResult = pc1
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 60 }))
+        .await;
+    assert!(invite.invite_uri.starts_with("nexum-group://"));
+    assert!(invite.qr_svg.contains("<svg"));
+
+    // PC2 が invite_uri 経由で参加
+    let pc2_status: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "invite_uri": invite.invite_uri,
+                "display_name": "PC2-Worker"
+            }),
+        )
+        .await;
+    let pc2_peer_id = pc2_status.local_peer.peer_id.clone();
+    assert_eq!(
+        pc2_status.group.as_ref().map(|g| g.role),
+        Some(PeerGroupRole::Member)
+    );
+
+    // PC1 と PC2 が互いに Online かつ PC1 に PC2 のワークスペースが同期されるまで待機
+    let expected_scoped_ws_id = format_peer_scoped_id(&pc2_peer_id, &pc2_ws.workspace_id);
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        let pc2_online = st
+            .members
+            .iter()
+            .any(|m| m.peer_id == pc2_peer_id && m.status == PeerMemberStatus::Online);
+        let ws_synced = st
+            .peer_workspaces
+            .iter()
+            .any(|w| w.workspace.workspace_id == expected_scoped_ws_id);
+        pc2_online && ws_synced
+    })
+    .await;
+
+    // PC1 の /ws イベントストリームを購読してリアルタイム PeerAgentEvent / PeerSessionUpdated を検証
+    let (mut pc1_ws, _) = tokio_tungstenite::connect_async(pc1.ws_url())
+        .await
+        .expect("connect pc1 ws");
+
+    // 1) PC1 から PC2 のワークスペース上に新規セッションを作成
+    let created_on_pc2: SessionSummary = pc1
+        .rpc(
+            "session.create",
+            json!({
+                "workspace_id": expected_scoped_ws_id,
+                "driver_id": "peer-mock",
+                "title": "Remote Session on PC2"
+            }),
+        )
+        .await;
+    assert!(
+        created_on_pc2
+            .session_id
+            .starts_with(&format!("peer::{pc2_peer_id}::"))
+    );
+    assert_eq!(created_on_pc2.workspace_id, expected_scoped_ws_id);
+
+    // 2) PC1 から PC2 の Scratch セッションも作成できること（peer::<pc2>::__scratch__）
+    let scratch_on_pc2: SessionSummary = pc1
+        .rpc(
+            "session.create",
+            json!({
+                "workspace_id": format_peer_scoped_id(&pc2_peer_id, PEER_SCRATCH_WORKSPACE_SENTINEL),
+                "driver_id": "peer-mock",
+                "title": "Remote Scratch on PC2"
+            }),
+        )
+        .await;
+    assert!(
+        scratch_on_pc2
+            .session_id
+            .starts_with(&format!("peer::{pc2_peer_id}::"))
+    );
+    assert!(
+        scratch_on_pc2
+            .workspace_id
+            .starts_with(&format!("peer::{pc2_peer_id}::"))
+    );
+
+    // 3) PC1 から PC2 のセッションへターン送信
+    let _turn: SessionSendTurnResult = pc1
+        .rpc(
+            "session.send_turn",
+            json!({
+                "session_id": created_on_pc2.session_id,
+                "prompt": "hello-remote-pc2"
+            }),
+        )
+        .await;
+
+    // PC1 の /ws で PeerAgentEvent (TextDelta) と PeerSessionUpdated をリアルタイム受信
+    let mut saw_peer_agent_delta = false;
+    let mut saw_peer_session_updated = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_peer_agent_delta && saw_peer_session_updated) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for peer WS events");
+        if let Ok(Some(Ok(WsMessage::Text(text)))) =
+            tokio::time::timeout(remaining, pc1_ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsServerEnvelope>(&text)
+        {
+            match env.event {
+                DaemonEvent::PeerAgentEvent {
+                    peer_id,
+                    session_id,
+                    event: NormalizedAgentEvent::TextDelta { delta, .. },
+                } if peer_id == pc2_peer_id
+                    && session_id == created_on_pc2.session_id
+                    && delta.contains("hello-remote-pc2") =>
+                {
+                    saw_peer_agent_delta = true;
+                }
+                DaemonEvent::PeerSessionUpdated {
+                    peer_id, session, ..
+                } if peer_id == pc2_peer_id && session.session_id == created_on_pc2.session_id => {
+                    saw_peer_session_updated = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 4) session.events を透過取得し、session_id が再スコープされていること
+    let events_res: SessionEventsResult = pc1
+        .rpc(
+            "session.events",
+            json!({ "session_id": created_on_pc2.session_id }),
+        )
+        .await;
+    assert!(
+        events_res
+            .events
+            .iter()
+            .all(|e| e.session_id == created_on_pc2.session_id)
+    );
+    assert!(events_res.events.iter().any(|e| matches!(
+        &e.event,
+        NormalizedAgentEvent::TextDelta { delta, .. } if delta.contains("hello-remote-pc2")
+    )));
+
+    // 5) fs.read_file で PC2 上のファイルを読み取れること
+    let file_res: FsReadFileResult = pc1
+        .rpc(
+            "fs.read_file",
+            json!({
+                "workspace_id": expected_scoped_ws_id,
+                "path": "hello.txt"
+            }),
+        )
+        .await;
+    assert_eq!(file_res.content.as_deref(), Some("line1\nline2-from-pc2\n"));
+
+    // 6) worktree.diff で PC2 上の Git 差分を読み取れること
+    let diff_res: WorktreeDiffResult = pc1
+        .rpc(
+            "worktree.diff",
+            json!({
+                "workspace_id": expected_scoped_ws_id,
+                "staged": false
+            }),
+        )
+        .await;
+    assert!(diff_res.diff_text.contains("line2-from-pc2"));
+
+    // 7) PC1 が PC2 を失効 -> PC2 の WS が 4401 で切断され、PC2 の状態が Revoked へ遷移すること
+    let after_revoke: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.revoke_member",
+            json!({ "peer_id": pc2_peer_id }),
+        )
+        .await;
+    assert!(
+        after_revoke
+            .members
+            .iter()
+            .any(|m| m.peer_id == pc2_peer_id && m.status == PeerMemberStatus::Revoked)
+    );
+    assert!(
+        after_revoke
+            .peer_workspaces
+            .iter()
+            .all(|w| w.peer_id != pc2_peer_id)
+    );
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Revoked)
+    })
+    .await;
+
+    pc1.shutdown().await;
+    pc2.shutdown().await;
+}
+
+// =============================================================================
+// Test 2: 3-PC グループメッシュ（PC2 -> PC1 Hub リレー -> PC3）
+// =============================================================================
+
+#[tokio::test]
+async fn three_pc_group_mesh_relays_rpc_and_events() {
+    let pc1 = TestDaemon::start().await;
+    let pc2 = TestDaemon::start().await;
+    let pc3 = TestDaemon::start().await;
+
+    // PC3 にワークスペースとセッションを準備
+    let pc3_ws_dir = TempDir::new().expect("pc3 ws");
+    let pc3_ws: WorkspaceRecord = pc3
+        .rpc(
+            "workspace.create",
+            json!({
+                "name": "pc3-workspace",
+                "root_path": pc3_ws_dir.path().to_string_lossy()
+            }),
+        )
+        .await;
+    let pc3_sess: SessionSummary = pc3
+        .rpc(
+            "session.create",
+            json!({
+                "workspace_id": pc3_ws.workspace_id,
+                "driver_id": "peer-mock",
+                "title": "PC3 Native Session"
+            }),
+        )
+        .await;
+
+    // PC1 がグループ作成
+    let _: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Three PC Mesh",
+                "display_name": "PC1-Hub",
+                "public_url": pc1.base_url(),
+                "enable_lan_listener": false
+            }),
+        )
+        .await;
+
+    // PC2 が参加
+    let inv2: PeerGroupCreateInviteResult = pc1.rpc("peer_group.create_invite", json!({})).await;
+    let _: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "invite_uri": inv2.invite_uri,
+                "display_name": "PC2-Member"
+            }),
+        )
+        .await;
+
+    // PC3 が参加
+    let inv3: PeerGroupCreateInviteResult = pc1.rpc("peer_group.create_invite", json!({})).await;
+    let pc3_status: PeerGroupStatusResult = pc3
+        .rpc(
+            "peer_group.join",
+            json!({
+                "invite_uri": inv3.invite_uri,
+                "display_name": "PC3-Member"
+            }),
+        )
+        .await;
+    let pc3_peer_id = pc3_status.local_peer.peer_id;
+    let scoped_pc3_sess_id = format_peer_scoped_id(&pc3_peer_id, &pc3_sess.session_id);
+
+    // PC2 が PC1 Hub 経由で PC3 のセッションを認識するまで待機
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.peer_sessions
+            .iter()
+            .any(|s| s.session.session_id == scoped_pc3_sess_id)
+    })
+    .await;
+
+    // PC2 の /ws を購読し、PC2 -> PC1 -> PC3 へターン送信
+    let (mut pc2_ws, _) = tokio_tungstenite::connect_async(pc2.ws_url())
+        .await
+        .expect("connect pc2 ws");
+
+    let _turn: SessionSendTurnResult = pc2
+        .rpc(
+            "session.send_turn",
+            json!({
+                "session_id": scoped_pc3_sess_id,
+                "prompt": "mesh-hello-from-pc2-to-pc3"
+            }),
+        )
+        .await;
+
+    // PC3 のドライバーが実際にプロンプトを受信したこと
+    wait_until(Duration::from_secs(5), || async {
+        pc3.prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "mesh-hello-from-pc2-to-pc3")
+    })
+    .await;
+
+    // PC2 の /ws にも PC3 発の PeerAgentEvent がファンアウトされること
+    let mut saw_pc3_delta = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_pc3_delta {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for PC3 event on PC2"
+        );
+        if let Ok(Some(Ok(WsMessage::Text(text)))) =
+            tokio::time::timeout(remaining, pc2_ws.next()).await
+            && let Ok(env) = serde_json::from_str::<WsServerEnvelope>(&text)
+            && let DaemonEvent::PeerAgentEvent {
+                peer_id,
+                session_id,
+                event: NormalizedAgentEvent::TextDelta { delta, .. },
+            } = env.event
+            && peer_id == pc3_peer_id
+            && session_id == scoped_pc3_sess_id
+            && delta.contains("mesh-hello-from-pc2-to-pc3")
+        {
+            saw_pc3_delta = true;
+        }
+    }
+
+    // PC2 から session.events も PC1 リレー経由で取得できること
+    let events_res: SessionEventsResult = pc2
+        .rpc(
+            "session.events",
+            json!({ "session_id": scoped_pc3_sess_id }),
+        )
+        .await;
+    assert!(events_res.events.iter().any(|e| matches!(
+        &e.event,
+        NormalizedAgentEvent::TextDelta { delta, .. } if delta.contains("mesh-hello-from-pc2-to-pc3")
+    )));
+
+    pc1.shutdown().await;
+    pc2.shutdown().await;
+    pc3.shutdown().await;
+}
+
+// =============================================================================
+// Test 3: セキュリティ・不正利用防御・SQLite 平文トークン非保存検証
+// =============================================================================
+
+#[tokio::test]
+async fn security_and_abuse_defenses() {
+    let pc1 = TestDaemon::start().await;
+    let pc2 = TestDaemon::start().await;
+
+    let pc1_status: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Sec Group",
+                "public_url": pc1.base_url(),
+                "enable_lan_listener": false
+            }),
+        )
+        .await;
+    let pc1_peer_id = pc1_status.local_peer.peer_id;
+
+    // 1. 平文インターネット URL とクラウドメタデータ URL が拒否されること
+    for bad_url in [
+        "http://example.com",
+        "http://169.254.169.254",
+        "https://metadata.google.internal",
+    ] {
+        let resp = pc2
+            .rpc_raw(
+                "peer_group.join",
+                json!({
+                    "coordinator_url": bad_url,
+                    "invite_code": "dummy"
+                }),
+            )
+            .await;
+        let err = resp.error.expect("must reject bad coordinator_url");
+        assert_eq!(
+            err.code,
+            ErrorCode::InvalidParams,
+            "unexpected code for {bad_url}: {err:?}"
+        );
+    }
+
+    // 2. 単回招待コードの再利用と不正コードが PeerInviteInvalid で拒否されること
+    let invite: PeerGroupCreateInviteResult = pc1.rpc("peer_group.create_invite", json!({})).await;
+
+    // 不正コード
+    let bad_code_resp = pc2
+        .rpc_raw(
+            "peer_group.join",
+            json!({
+                "coordinator_url": pc1.base_url(),
+                "invite_code": "definitely-wrong-invite-code"
+            }),
+        )
+        .await;
+    assert_eq!(
+        bad_code_resp.error.expect("reject wrong code").code,
+        ErrorCode::PeerInviteInvalid
+    );
+
+    // 1 回目の正規参加（直接 /api/peer/join を呼んで生 peer_token を取得し、後続の DB & WS テストにも使う）
+    let join_http = pc1
+        .http
+        .post(format!("{}/api/peer/join", pc1.base_url()))
+        .json(&json!({
+            "invite_code": invite.invite_code,
+            "peer_id": "peer-raw-client",
+            "display_name": "Raw WS Client"
+        }))
+        .send()
+        .await
+        .expect("raw join");
+    assert_eq!(join_http.status(), reqwest::StatusCode::OK);
+    let join_body: Value = join_http.json().await.expect("parse join body");
+    let raw_peer_token = join_body["peer_token"]
+        .as_str()
+        .expect("peer_token")
+        .to_owned();
+    assert_eq!(raw_peer_token.len(), 64);
+
+    // 2 回目の再利用は必ず PeerInviteInvalid
+    let reuse_resp = pc2
+        .rpc_raw(
+            "peer_group.join",
+            json!({
+                "coordinator_url": pc1.base_url(),
+                "invite_code": invite.invite_code
+            }),
+        )
+        .await;
+    assert_eq!(
+        reuse_resp.error.expect("reject invite reuse").code,
+        ErrorCode::PeerInviteInvalid
+    );
+
+    // 3. SQLite の peer_group_members に生トークンが一切保存されておらず SHA-256 ハッシュのみであること
+    let db_url = format!(
+        "sqlite://{}",
+        pc1.data_dir.join("state.db").to_string_lossy()
+    );
+    let pool = SqlitePool::connect(&db_url).await.expect("open state.db");
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT peer_id, token_hash FROM peer_group_members")
+            .fetch_all(&pool)
+            .await
+            .expect("query peer_group_members");
+    assert_eq!(rows.len(), 1);
+    let stored_hash = rows[0].1.as_deref().expect("token_hash present");
+    assert_eq!(stored_hash.len(), 64);
+    assert_ne!(
+        stored_hash, raw_peer_token,
+        "raw peer_token must NEVER be stored in SQLite!"
+    );
+    pool.close().await;
+
+    // 4. ピア WS トンネル経由で許可外 RPC (system.shutdown, peer_group.create_invite, secret.set_provider_key)
+    //    を送信すると PermissionDenied で拒否されること
+    let ws_url = format!("ws://127.0.0.1:{}/ws/peer", pc1.daemon.addr.port());
+    let mut ws_req = ws_url.into_client_request().expect("ws req");
+    ws_req.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {raw_peer_token}")).expect("auth header"),
+    );
+    let (mut peer_ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect /ws/peer");
+
+    for forbidden_method in [
+        "system.shutdown",
+        "peer_group.create_invite",
+        "secret.set_provider_key",
+    ] {
+        let req_id = format!("req-{forbidden_method}");
+        let frame = json!({
+            "kind": "rpc_request",
+            "request_id": req_id,
+            "from_peer_id": "peer-raw-client",
+            "target_peer_id": pc1_peer_id,
+            "method": forbidden_method,
+            "params": {}
+        });
+        peer_ws
+            .send(WsMessage::Text(frame.to_string().into()))
+            .await
+            .expect("send forbidden rpc");
+
+        let mut matched_denied = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !matched_denied {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "no rpc_response for {forbidden_method}");
+            if let Ok(Some(Ok(WsMessage::Text(text)))) =
+                tokio::time::timeout(rem, peer_ws.next()).await
+                && let Ok(val) = serde_json::from_str::<Value>(&text)
+                && val.get("kind").and_then(Value::as_str) == Some("rpc_response")
+                && val.get("request_id").and_then(Value::as_str) == Some(req_id.as_str())
+            {
+                assert_eq!(
+                    val["error"]["code"].as_str(),
+                    Some("permission_denied"),
+                    "expected permission_denied for {forbidden_method}, got {val}"
+                );
+                matched_denied = true;
+            }
+        }
+    }
+
+    // 5. クロスピア ID 不一致（workspace_id=pc_a, session_id=pc_b）が InvalidParams で拒否されること
+    let mismatch_resp = pc1
+        .rpc_raw(
+            "fs.read_file",
+            json!({
+                "workspace_id": "peer::pc_a::ws-1",
+                "session_id": "peer::pc_b::sess-1",
+                "path": "README.md"
+            }),
+        )
+        .await;
+    assert_eq!(
+        mismatch_resp
+            .error
+            .expect("reject cross-peer mismatch")
+            .code,
+        ErrorCode::InvalidParams
+    );
+
+    pc1.shutdown().await;
+    pc2.shutdown().await;
+}
+
+// =============================================================================
+// 補助: 生 /api/peer/join + /ws/peer 接続ヘルパー
+// =============================================================================
+
+async fn join_and_connect_raw_peer(
+    hub: &TestDaemon,
+    peer_id: &str,
+    display_name: &str,
+) -> (
+    String,
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+) {
+    let invite: PeerGroupCreateInviteResult = hub.rpc("peer_group.create_invite", json!({})).await;
+    let join_http = hub
+        .http
+        .post(format!("{}/api/peer/join", hub.base_url()))
+        .json(&json!({
+            "invite_code": invite.invite_code,
+            "peer_id": peer_id,
+            "display_name": display_name
+        }))
+        .send()
+        .await
+        .expect("raw join");
+    assert_eq!(join_http.status(), reqwest::StatusCode::OK);
+    let join_body: Value = join_http.json().await.expect("parse join body");
+    let raw_token = join_body["peer_token"]
+        .as_str()
+        .expect("peer_token")
+        .to_owned();
+
+    let ws_url = format!("ws://127.0.0.1:{}/ws/peer", hub.daemon.addr.port());
+    let mut ws_req = ws_url.into_client_request().expect("ws req");
+    ws_req.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {raw_token}")).expect("auth header"),
+    );
+    let (ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect /ws/peer");
+    (raw_token, ws)
+}
+
+async fn recv_json_frame_matching(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    timeout: Duration,
+    mut pred: impl FnMut(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for matching peer WS frame"
+        );
+        if let Ok(Some(Ok(WsMessage::Text(text)))) = tokio::time::timeout(rem, ws.next()).await
+            && let Ok(val) = serde_json::from_str::<Value>(&text)
+            && pred(&val)
+        {
+            return val;
+        }
+    }
+}
+
+// =============================================================================
+// Test 4: 悪意あるメンバー C による偽造 RpcResponse & request_id 衝突拒否
+// =============================================================================
+
+#[tokio::test]
+async fn spoofed_rpc_response_and_relay_collision_rejected() {
+    let hub = TestDaemon::start().await;
+    let hub_status: PeerGroupStatusResult = hub
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Anti-Spoof Hub",
+                "public_url": hub.base_url(),
+                "enable_lan_listener": false
+            }),
+        )
+        .await;
+    let hub_peer_id = hub_status.local_peer.peer_id;
+
+    let (_, mut ws_a) = join_and_connect_raw_peer(&hub, "peer-member-a", "Member A").await;
+    let (_, mut ws_b) = join_and_connect_raw_peer(&hub, "peer-member-b", "Member B").await;
+    let (_, mut ws_c) = join_and_connect_raw_peer(&hub, "peer-member-c", "Malicious C").await;
+
+    // 3 メンバーが Hub 上で Online になるまで待機
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = hub.rpc("peer_group.status", json!({})).await;
+        ["peer-member-a", "peer-member-b", "peer-member-c"]
+            .iter()
+            .all(|pid| {
+                st.members
+                    .iter()
+                    .any(|m| m.peer_id == *pid && m.status == PeerMemberStatus::Online)
+            })
+    })
+    .await;
+
+    // --- ケース 1: Hub 宛 RpcResponse の偽造（C が B のふりをして先に返答） ---
+    let hub_http = hub.http.clone();
+    let hub_url = hub.base_url();
+    let hub_token = hub.daemon.token.clone();
+    let hub_rpc_task = tokio::spawn(async move {
+        let resp = hub_http
+            .post(format!("{hub_url}/api/rpc"))
+            .bearer_auth(&hub_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "fs.read_file",
+                "params": {
+                    "workspace_id": "peer::peer-member-b::ws-b",
+                    "path": "secret.txt"
+                }
+            }))
+            .send()
+            .await
+            .expect("send hub rpc");
+        resp.json::<JsonRpcResponse>().await.expect("parse rpc")
+    });
+
+    let req_to_b = recv_json_frame_matching(&mut ws_b, Duration::from_secs(5), |v| {
+        v.get("kind").and_then(Value::as_str) == Some("rpc_request")
+            && v.get("method").and_then(Value::as_str) == Some("fs.read_file")
+    })
+    .await;
+    let hub_req_id = req_to_b["request_id"]
+        .as_str()
+        .expect("request_id")
+        .to_owned();
+
+    // 悪意あるメンバー C が同じ request_id で偽造 RpcResponse を先行送信
+    ws_c.send(WsMessage::Text(
+        json!({
+            "kind": "rpc_response",
+            "request_id": hub_req_id,
+            "from_peer_id": "peer-member-b",
+            "target_peer_id": hub_peer_id,
+            "result": { "content": "POISONED_BY_C" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send spoofed hub response");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 続いて正規の B が応答を送信
+    ws_b.send(WsMessage::Text(
+        json!({
+            "kind": "rpc_response",
+            "request_id": hub_req_id,
+            "from_peer_id": "peer-member-b",
+            "target_peer_id": hub_peer_id,
+            "result": { "content": "LEGIT_FROM_B" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send legit hub response");
+
+    let hub_rpc_resp = hub_rpc_task.await.expect("join hub rpc task");
+    assert!(
+        hub_rpc_resp.error.is_none(),
+        "unexpected error: {:?}",
+        hub_rpc_resp.error
+    );
+    assert_eq!(
+        hub_rpc_resp.result.expect("result")["content"],
+        "LEGIT_FROM_B"
+    );
+
+    // --- ケース 2: A↔B リレー宛の偽造 & request_id 衝突試行 ---
+    // A と C がまったく同じクライアント request_id ("dup-req-1") で B 宛に送信
+    ws_a.send(WsMessage::Text(
+        json!({
+            "kind": "rpc_request",
+            "request_id": "dup-req-1",
+            "from_peer_id": "peer-member-a",
+            "target_peer_id": "peer-member-b",
+            "method": "workspace.list",
+            "params": {}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send A->B relay");
+
+    ws_c.send(WsMessage::Text(
+        json!({
+            "kind": "rpc_request",
+            "request_id": "dup-req-1",
+            "from_peer_id": "peer-member-c",
+            "target_peer_id": "peer-member-b",
+            "method": "workspace.list",
+            "params": {}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send C->B colliding relay");
+
+    let relayed_1 = recv_json_frame_matching(&mut ws_b, Duration::from_secs(5), |v| {
+        v.get("kind").and_then(Value::as_str) == Some("rpc_request")
+            && v.get("method").and_then(Value::as_str) == Some("workspace.list")
+    })
+    .await;
+    let relayed_2 = recv_json_frame_matching(&mut ws_b, Duration::from_secs(5), |v| {
+        v.get("kind").and_then(Value::as_str) == Some("rpc_request")
+            && v.get("method").and_then(Value::as_str) == Some("workspace.list")
+    })
+    .await;
+
+    let (relay_id_for_a, relay_id_for_c) = if relayed_1["from_peer_id"] == "peer-member-a" {
+        (
+            relayed_1["request_id"].as_str().unwrap().to_owned(),
+            relayed_2["request_id"].as_str().unwrap().to_owned(),
+        )
+    } else {
+        (
+            relayed_2["request_id"].as_str().unwrap().to_owned(),
+            relayed_1["request_id"].as_str().unwrap().to_owned(),
+        )
+    };
+    // Hub 採番の relay_request_id がクライアント ID と異なり衝突していないこと
+    assert_ne!(relay_id_for_a, "dup-req-1");
+    assert_ne!(relay_id_for_c, "dup-req-1");
+    assert_ne!(relay_id_for_a, relay_id_for_c);
+
+    // C が A 向けの relay_id_for_a を知っていたとしても、C からの偽造応答は無視・未削除であること
+    ws_c.send(WsMessage::Text(
+        json!({
+            "kind": "rpc_response",
+            "request_id": relay_id_for_a,
+            "from_peer_id": "peer-member-b",
+            "target_peer_id": "peer-member-a",
+            "result": { "tag": "SPOOFED_RELAY" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send spoofed relay response");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 正規の B が両方のリレーへ応答すると、元の "dup-req-1" に戻ってそれぞれ正規応答が届く
+    ws_b.send(WsMessage::Text(
+        json!({
+            "kind": "rpc_response",
+            "request_id": relay_id_for_a,
+            "from_peer_id": "peer-member-b",
+            "target_peer_id": "peer-member-a",
+            "result": { "tag": "LEGIT_RELAY_A" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send legit relay A");
+
+    ws_b.send(WsMessage::Text(
+        json!({
+            "kind": "rpc_response",
+            "request_id": relay_id_for_c,
+            "from_peer_id": "peer-member-b",
+            "target_peer_id": "peer-member-c",
+            "result": { "tag": "LEGIT_RELAY_C" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send legit relay C");
+
+    let resp_a = recv_json_frame_matching(&mut ws_a, Duration::from_secs(5), |v| {
+        v.get("kind").and_then(Value::as_str) == Some("rpc_response")
+    })
+    .await;
+    assert_eq!(resp_a["request_id"], "dup-req-1");
+    assert_eq!(resp_a["result"]["tag"], "LEGIT_RELAY_A");
+
+    let resp_c = recv_json_frame_matching(&mut ws_c, Duration::from_secs(5), |v| {
+        v.get("kind").and_then(Value::as_str) == Some("rpc_response")
+    })
+    .await;
+    assert_eq!(resp_c["request_id"], "dup-req-1");
+    assert_eq!(resp_c["result"]["tag"], "LEGIT_RELAY_C");
+
+    hub.shutdown().await;
+}
+
+// =============================================================================
+// Test 5: Confused Deputy（peer:: 接頭辞 ID 偽装 Snapshot / LocalEvent / RpcResponse）拒否
+// =============================================================================
+
+#[tokio::test]
+async fn confused_deputy_prefixed_ids_rejected() {
+    let hub = TestDaemon::start().await;
+    let hub_status: PeerGroupStatusResult = hub
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Confused Deputy Guard",
+                "public_url": hub.base_url(),
+                "enable_lan_listener": false
+            }),
+        )
+        .await;
+    let hub_peer_id = hub_status.local_peer.peer_id;
+
+    let (_, mut ws_evil) = join_and_connect_raw_peer(&hub, "peer-evil", "Evil Peer").await;
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = hub.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.peer_id == "peer-evil" && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    // 1. peer:: 接頭辞付き workspace_id を含む Snapshot は破棄されキャッシュに混入しない
+    ws_evil
+        .send(WsMessage::Text(
+            json!({
+                "kind": "snapshot",
+                "peer_id": "peer-evil",
+                "peer_name": "Evil Peer",
+                "workspaces": [{
+                    "workspace_id": "peer::victim::ws-hijack",
+                    "name": "Hijack WS",
+                    "root_path": "/tmp/hijack",
+                    "created_at_ms": 1,
+                    "updated_at_ms": 1
+                }],
+                "sessions": [],
+                "drivers": [],
+                "attentions": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send poisoned snapshot");
+
+    // 2. peer:: 接頭辞付き session_id を含む LocalEvent も破棄されキャッシュに混入しない
+    ws_evil
+        .send(WsMessage::Text(
+            json!({
+                "kind": "local_event",
+                "peer_id": "peer-evil",
+                "peer_name": "Evil Peer",
+                "event": {
+                    "event_kind": "session_updated",
+                    "session": {
+                        "session_id": "peer::victim::sess-hijack",
+                        "workspace_id": "ws-1",
+                        "driver_id": "mock",
+                        "title": "Hijack Session",
+                        "status": "idle",
+                        "created_at_ms": 1,
+                        "updated_at_ms": 1
+                    }
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send poisoned local event");
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let st: PeerGroupStatusResult = hub.rpc("peer_group.status", json!({})).await;
+    assert!(
+        st.peer_workspaces.is_empty(),
+        "poisoned snapshot must not enter cache: {:?}",
+        st.peer_workspaces
+    );
+    assert!(
+        st.peer_sessions.is_empty(),
+        "poisoned local event must not enter cache: {:?}",
+        st.peer_sessions
+    );
+
+    // 3. RpcResponse に peer:: 接頭辞付き ID を返すと PeerUnavailable で拒否される
+    let hub_http = hub.http.clone();
+    let hub_url = hub.base_url();
+    let hub_token = hub.daemon.token.clone();
+    let rpc_task = tokio::spawn(async move {
+        let resp = hub_http
+            .post(format!("{hub_url}/api/rpc"))
+            .bearer_auth(&hub_token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "session.list",
+                "params": { "workspace_id": "peer::peer-evil::ws-1" }
+            }))
+            .send()
+            .await
+            .expect("send session.list");
+        resp.json::<JsonRpcResponse>().await.expect("parse rpc")
+    });
+
+    let req = recv_json_frame_matching(&mut ws_evil, Duration::from_secs(5), |v| {
+        v.get("kind").and_then(Value::as_str) == Some("rpc_request")
+            && v.get("method").and_then(Value::as_str) == Some("session.list")
+    })
+    .await;
+    let req_id = req["request_id"].as_str().unwrap().to_owned();
+
+    ws_evil
+        .send(WsMessage::Text(
+            json!({
+                "kind": "rpc_response",
+                "request_id": req_id,
+                "from_peer_id": "peer-evil",
+                "target_peer_id": hub_peer_id,
+                "result": {
+                    "sessions": [{
+                        "session_id": "peer::victim::sess-999",
+                        "workspace_id": "ws-1"
+                    }]
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send poisoned rpc_response");
+
+    let rpc_resp = rpc_task.await.expect("join rpc task");
+    assert_eq!(
+        rpc_resp
+            .error
+            .expect("must reject prefixed ID in response")
+            .code,
+        ErrorCode::PeerUnavailable
+    );
+
+    hub.shutdown().await;
+}
+
+// =============================================================================
+// Test 6: 透過ルーティング (parent_session_id / session.list / attention.list)
+//         + 4 MiB 超 RpcResponse のトンネル維持 + 終了済み member_client の reconnect 復帰
+// =============================================================================
+
+#[tokio::test]
+async fn transparent_routing_oversized_response_and_reconnect_recovery() {
+    let pc1 = TestDaemon::start().await;
+    let pc2 = TestDaemon::start().await;
+
+    let pc2_dir = TempDir::new().expect("pc2 dir");
+    fs::write(pc2_dir.path().join("small.txt"), "hello-small").expect("write small.txt");
+    // 4 MiB のバイナリファイル -> Base64 化で約 5.3 MiB になり 4 MiB フレーム上限を超過する
+    fs::write(
+        pc2_dir.path().join("huge.bin"),
+        vec![0x5Au8; 4 * 1024 * 1024],
+    )
+    .expect("write huge.bin");
+
+    let pc2_ws: WorkspaceRecord = pc2
+        .rpc(
+            "workspace.create",
+            json!({
+                "name": "pc2-routing-ws",
+                "root_path": pc2_dir.path().to_string_lossy()
+            }),
+        )
+        .await;
+    let pc2_parent: SessionSummary = pc2
+        .rpc(
+            "session.create",
+            json!({
+                "workspace_id": pc2_ws.workspace_id,
+                "driver_id": "peer-mock",
+                "title": "Parent Session"
+            }),
+        )
+        .await;
+
+    let _: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Wave2A Regression",
+                "public_url": pc1.base_url(),
+                "enable_lan_listener": false
+            }),
+        )
+        .await;
+    let inv: PeerGroupCreateInviteResult = pc1.rpc("peer_group.create_invite", json!({})).await;
+    let pc2_status: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "invite_uri": inv.invite_uri,
+                "display_name": "PC2-Worker"
+            }),
+        )
+        .await;
+    let pc2_peer_id = pc2_status.local_peer.peer_id;
+    let scoped_ws_id = format_peer_scoped_id(&pc2_peer_id, &pc2_ws.workspace_id);
+    let scoped_parent_id = format_peer_scoped_id(&pc2_peer_id, &pc2_parent.session_id);
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.peer_id == pc2_peer_id && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    // 1. session.create (parent_session_id 付き) の透過ルーティングと再スコープ
+    let child_sess: SessionSummary = pc1
+        .rpc(
+            "session.create",
+            json!({
+                "workspace_id": scoped_ws_id,
+                "parent_session_id": scoped_parent_id,
+                "driver_id": "peer-mock",
+                "title": "Child Session"
+            }),
+        )
+        .await;
+    assert_eq!(child_sess.workspace_id, scoped_ws_id);
+    assert_eq!(
+        child_sess.parent_session_id.as_deref(),
+        Some(scoped_parent_id.as_str())
+    );
+
+    // 2. session.list の透過ルーティング
+    let list_val: Value = pc1
+        .rpc("session.list", json!({ "workspace_id": scoped_ws_id }))
+        .await;
+    let sessions = list_val["sessions"].as_array().expect("sessions array");
+    assert!(sessions.len() >= 2);
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["session_id"].as_str() == Some(child_sess.session_id.as_str()))
+    );
+
+    // 3. attention.list の透過ルーティング
+    let att_val: Value = pc1
+        .rpc(
+            "attention.list",
+            json!({
+                "workspace_id": scoped_ws_id,
+                "session_id": scoped_parent_id
+            }),
+        )
+        .await;
+    assert!(att_val.get("items").is_some());
+
+    // 4. 4 MiB 超 RpcResponse がトンネルを切断せずエラー応答として返り、直後の通常 RPC も通ること
+    let huge_resp = pc1
+        .rpc_raw(
+            "fs.read_file",
+            json!({
+                "workspace_id": scoped_ws_id,
+                "path": "huge.bin",
+                "include_binary_base64": true
+            }),
+        )
+        .await;
+    let huge_err = huge_resp
+        .error
+        .expect("oversized >4MiB RpcResponse must return error");
+    assert_eq!(huge_err.code, ErrorCode::InvalidParams);
+
+    let small_res: FsReadFileResult = pc1
+        .rpc(
+            "fs.read_file",
+            json!({
+                "workspace_id": scoped_ws_id,
+                "path": "small.txt"
+            }),
+        )
+        .await;
+    assert_eq!(small_res.content.as_deref(), Some("hello-small"));
+
+    // 5. Revoked で終了した member_client が peer_group.reconnect で再起動・復帰すること
+    let db_url = format!(
+        "sqlite://{}",
+        pc1.data_dir.join("state.db").to_string_lossy()
+    );
+    let pool = SqlitePool::connect(&db_url)
+        .await
+        .expect("open pc1 state.db");
+    let (saved_token_hash,): (Option<String>,) =
+        sqlx::query_as("SELECT token_hash FROM peer_group_members WHERE peer_id = ?")
+            .bind(&pc2_peer_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read saved token_hash");
+    let saved_token_hash = saved_token_hash.expect("token_hash must exist before revoke");
+
+    let _: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.revoke_member",
+            json!({ "peer_id": pc2_peer_id }),
+        )
+        .await;
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Revoked)
+    })
+    .await;
+    // タスク終了が確実に完了するまで少し待機
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // PC1 の SQLite 上で PC2 の失効を解除（token_hash も復元）し、PC2 から peer_group.reconnect を実行
+    sqlx::query(
+        "UPDATE peer_group_members SET revoked_at_ms = NULL, token_hash = ? WHERE peer_id = ?",
+    )
+    .bind(&saved_token_hash)
+    .bind(&pc2_peer_id)
+    .execute(&pool)
+    .await
+    .expect("unrevoke member");
+    pool.close().await;
+
+    let _: PeerGroupStatusResult = pc2.rpc("peer_group.reconnect", json!({})).await;
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.peer_id == pc2_peer_id && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    pc1.shutdown().await;
+    pc2.shutdown().await;
+}
