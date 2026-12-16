@@ -15,6 +15,7 @@ pub mod harness;
 pub mod inspector;
 pub mod peer_group;
 pub mod project;
+pub mod provider_connection;
 pub mod remote;
 pub mod remote_pwa;
 pub mod resources;
@@ -25,6 +26,7 @@ pub use harness::*;
 pub use inspector::*;
 pub use peer_group::*;
 pub use project::*;
+pub use provider_connection::*;
 pub use remote::*;
 pub use remote_pwa::*;
 pub use resources::*;
@@ -37,6 +39,7 @@ pub mod rpc_methods {
     pub use crate::inspector::rpc_methods::*;
     pub use crate::peer_group::rpc_methods::*;
     pub use crate::project::rpc_methods::*;
+    pub use crate::provider_connection::rpc_methods::*;
     pub use crate::remote::rpc_methods::*;
     pub use crate::remote_pwa::rpc_methods::*;
     pub use crate::resources::rpc_methods::*;
@@ -1506,6 +1509,10 @@ pub enum DaemonEvent {
         peer_name: String,
         item: Box<AttentionItem>,
     },
+    ProviderConnectionsChanged {
+        #[ts(type = "number")]
+        checked_at_ms: u64,
+    },
 }
 
 /// WebSocket サーバー配信封筒型。
@@ -1937,6 +1944,16 @@ pub fn render_typescript_definitions() -> String {
         PeerGroupJoinParams::decl(&config),
         PeerGroupRevokeMemberParams::decl(&config),
         PeerGroupLeaveResult::decl(&config),
+        ProviderConnectionKind::decl(&config),
+        ProviderAuthStatus::decl(&config),
+        ProviderConnectionConfig::decl(&config),
+        ProviderModelDescriptor::decl(&config),
+        ProviderConnectionView::decl(&config),
+        ProviderConnectionsListResult::decl(&config),
+        ProviderConnectionsRefreshParams::decl(&config),
+        ProviderConnectionUpdateParams::decl(&config),
+        ProviderConnectionTestParams::decl(&config),
+        ProviderConnectionTestResult::decl(&config),
     ];
 
     let mut out = String::new();

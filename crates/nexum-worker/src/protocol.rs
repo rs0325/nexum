@@ -11,6 +11,7 @@ use nexum_contracts::{
     AttentionDecision, DriverTurnInput, ExecutionTarget, NormalizedAgentEvent, PtyInfo,
     SessionCompactionRecord,
 };
+use nexum_drivers::DriverRuntimeOverride;
 use nexum_harness::ports::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -267,6 +268,10 @@ pub enum WorkerCommand {
         harness_role: Option<String>,
         #[serde(default)]
         provider_endpoint_overrides: BTreeMap<String, String>,
+        #[serde(default)]
+        disabled_providers: BTreeSet<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        driver_override: Option<DriverRuntimeOverride>,
         #[serde(default)]
         workspace_roots: BTreeMap<String, String>,
         #[serde(default)]

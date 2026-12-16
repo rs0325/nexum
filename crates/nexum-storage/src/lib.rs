@@ -8,6 +8,7 @@ pub mod lease_types;
 pub mod peer_group;
 pub mod postgres;
 pub mod project;
+pub mod provider_connection;
 mod remote;
 mod remote_pwa;
 pub mod usage;
@@ -41,6 +42,7 @@ pub use postgres::{
     LEASE_EVENTS_CHANNEL, PgLeaseEventListener, PostgresSharedStorage, SHARED_MIGRATION_SQL,
 };
 pub use project::*;
+pub use provider_connection::*;
 pub use remote_pwa::*;
 pub use usage::*;
 

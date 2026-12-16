@@ -21,6 +21,19 @@ pub enum DriverProtocol {
     ClaudeCli,
 }
 
+/// 外部エージェント専用モデルカタログのプリセット定義。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAgentModelPreset {
+    pub model_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub supports_reasoning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u32>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
 /// 外部エージェントプリセット定義。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalAgentPreset {
@@ -35,6 +48,16 @@ pub struct ExternalAgentPreset {
     pub supports_native_resume: bool,
     #[serde(default)]
     pub supports_fork_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_dir_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_home_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_fallback_command: Option<String>,
+    #[serde(default)]
+    pub models: Vec<ExternalAgentModelPreset>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,12 +229,31 @@ mod tests {
         assert_eq!(codex.protocol, DriverProtocol::Acp);
         assert_eq!(codex.command, "codex-acp");
         assert!(codex.args.is_empty());
+        assert_eq!(codex.home_dir_env.as_deref(), Some("CODEX_HOME"));
+        assert_eq!(codex.default_home_dir.as_deref(), Some("~/.codex"));
+        assert_eq!(codex.login_hint.as_deref(), Some("codex login"));
+        assert_eq!(codex.version_fallback_command.as_deref(), Some("codex"));
+        assert!(
+            codex
+                .models
+                .iter()
+                .any(|m| m.model_id == "gpt-5.4" && m.is_default)
+        );
 
         let claude = presets.iter().find(|p| p.id == "claude-cli").unwrap();
         assert_eq!(claude.protocol, DriverProtocol::ClaudeCli);
         assert_eq!(claude.command, "claude");
         assert!(claude.supports_fork_session);
         assert!(claude.args.contains(&"stream-json".to_owned()));
+        assert_eq!(claude.home_dir_env.as_deref(), Some("CLAUDE_CONFIG_DIR"));
+        assert_eq!(claude.default_home_dir.as_deref(), Some("~/.claude"));
+        assert_eq!(claude.login_hint.as_deref(), Some("claude auth login"));
+        assert!(
+            claude
+                .models
+                .iter()
+                .any(|m| m.model_id == "claude-sonnet-4-6" && m.is_default)
+        );
     }
 
     #[test]

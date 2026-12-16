@@ -1,9 +1,9 @@
 //! セッションライフサイクルおよびバックグラウンド完走オーケストレータ。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 
 use nexum_contracts::{
@@ -91,7 +91,8 @@ pub struct WorkerRuntimeContext {
     pub runtime_manager: Option<Arc<ShadowRuntimeManager>>,
     pub secret_store: Arc<dyn SecretStore>,
     pub providers: Vec<ProviderPresetDescriptor>,
-    pub provider_endpoint_overrides: BTreeMap<String, String>,
+    pub provider_endpoint_overrides: Arc<StdRwLock<HashMap<String, String>>>,
+    pub disabled_providers: Arc<StdRwLock<HashSet<String>>>,
     pub builtin_mcp_bridge: Arc<dyn BuiltinMcpToolBridge>,
     pub remote_exec_port: Arc<dyn RemoteTargetExecPort>,
     pub harness_driver: Arc<NexumHarnessDriver>,
@@ -508,6 +509,16 @@ impl SessionOrchestrator {
                     format!("session not found: {session_id}"),
                 )
             })?;
+
+        if !self.drivers.is_enabled(&session.driver_id) {
+            return Err(OrchestratorError::new(
+                ErrorCode::DriverUnavailable,
+                format!(
+                    "driver '{}' is disabled in provider connection settings",
+                    session.driver_id
+                ),
+            ));
+        }
 
         let entry = self.ensure_live_session_locked(&session).await?;
 
@@ -1666,6 +1677,16 @@ impl SessionOrchestrator {
         &self,
         session: &nexum_contracts::SessionSummary,
     ) -> Result<Arc<ActiveSessionEntry>, OrchestratorError> {
+        if !self.drivers.is_enabled(&session.driver_id) {
+            return Err(OrchestratorError::new(
+                ErrorCode::DriverUnavailable,
+                format!(
+                    "driver '{}' is disabled in provider connection settings",
+                    session.driver_id
+                ),
+            ));
+        }
+
         {
             let guard = self.active_sessions.lock().await;
             if let Some(existing) = guard.get(&session.session_id) {
@@ -1733,6 +1754,17 @@ impl SessionOrchestrator {
 
             let workspace_roots = self.collect_workspace_roots_map().await;
             let builtin_mcp_tools = ctx.builtin_mcp_bridge.tool_definitions();
+            let endpoint_overrides_snapshot: BTreeMap<String, String> = ctx
+                .provider_endpoint_overrides
+                .read()
+                .map(|guard| guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            let disabled_providers_snapshot: BTreeSet<String> = ctx
+                .disabled_providers
+                .read()
+                .map(|guard| guard.iter().cloned().collect())
+                .unwrap_or_default();
+            let driver_override = self.drivers.get_override(&session.driver_id);
             let start_payload = serde_json::json!({
                 "session_id": session.session_id,
                 "driver_id": session.driver_id,
@@ -1743,7 +1775,9 @@ impl SessionOrchestrator {
                 "harness_name": session.harness_name,
                 "harness_role": session.harness_role,
                 "permission_mode": session.effective_permission_mode(),
-                "provider_endpoint_overrides": ctx.provider_endpoint_overrides,
+                "provider_endpoint_overrides": endpoint_overrides_snapshot,
+                "disabled_providers": disabled_providers_snapshot,
+                "driver_override": driver_override,
                 "workspace_roots": workspace_roots,
                 "builtin_mcp_tools": builtin_mcp_tools,
             });

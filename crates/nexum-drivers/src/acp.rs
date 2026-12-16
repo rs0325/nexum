@@ -33,6 +33,11 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+use crate::runtime_override::{
+    DriverRuntimeOverride, apply_home_dir_env, resolve_command_availability,
+    validate_binary_path_override,
+};
+
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -54,7 +59,9 @@ pub struct AcpDriver {
     auth_layer: AuthLayer,
     supports_native_resume: bool,
     supports_fork_session: bool,
+    home_dir_env: Option<String>,
     permission_timeout: Duration,
+    runtime_override: Arc<RwLock<DriverRuntimeOverride>>,
 }
 
 impl AcpDriver {
@@ -68,7 +75,9 @@ impl AcpDriver {
             auth_layer: preset.auth_layer,
             supports_native_resume: preset.supports_native_resume,
             supports_fork_session: preset.supports_fork_session,
+            home_dir_env: preset.home_dir_env,
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+            runtime_override: Arc::new(RwLock::new(DriverRuntimeOverride::default())),
         }
     }
 
@@ -87,7 +96,9 @@ impl AcpDriver {
             auth_layer: AuthLayer::PlanCli,
             supports_native_resume: true,
             supports_fork_session: false,
+            home_dir_env: None,
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+            runtime_override: Arc::new(RwLock::new(DriverRuntimeOverride::default())),
         }
     }
 
@@ -95,6 +106,21 @@ impl AcpDriver {
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
         self.permission_timeout = timeout;
         self
+    }
+
+    /// 実行時設定上書き（有効/無効・表示名・バイナリパス・ホームディレクトリ）をスレッドセーフに適用する。
+    pub fn apply_runtime_override(&self, override_cfg: DriverRuntimeOverride) {
+        if let Ok(mut guard) = self.runtime_override.write() {
+            *guard = override_cfg;
+        }
+    }
+
+    /// 現在適用中の実行時設定上書きを取得する。
+    pub fn runtime_override(&self) -> DriverRuntimeOverride {
+        self.runtime_override
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -119,8 +145,31 @@ impl AgentDriver for AcpDriver {
     }
 
     fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {
-        let command = self.command.clone();
-        Box::pin(async move { resolve_command_availability(&command) })
+        let ov = self.runtime_override();
+        let default_command = self.command.clone();
+        Box::pin(async move {
+            if !ov.enabled {
+                return DriverAvailability {
+                    available: false,
+                    resolved_command: None,
+                    reason: Some("driver is disabled by provider connection settings".to_owned()),
+                };
+            }
+            let command = match ov.binary_path.as_deref() {
+                Some(raw) => match validate_binary_path_override(raw) {
+                    Ok(validated) => validated,
+                    Err(err) => {
+                        return DriverAvailability {
+                            available: false,
+                            resolved_command: None,
+                            reason: Some(err.to_string()),
+                        };
+                    }
+                },
+                None => default_command,
+            };
+            resolve_command_availability(&command)
+        })
     }
 
     fn start_session<'a>(
@@ -128,12 +177,28 @@ impl AgentDriver for AcpDriver {
         spec: SessionStartSpec,
         event_tx: mpsc::Sender<NormalizedAgentEvent>,
     ) -> BoxFuture<'a, Result<Arc<dyn LiveSession>, DriverError>> {
-        let command = self.command.clone();
+        let ov = self.runtime_override();
+        let driver_id = self.driver_id.clone();
+        let default_command = self.command.clone();
         let args = self.args.clone();
         let auth_layer = self.auth_layer;
         let permission_timeout = self.permission_timeout;
+        let home_dir_env = ov
+            .home_dir_env
+            .clone()
+            .or_else(|| self.home_dir_env.clone());
 
         Box::pin(async move {
+            if !ov.enabled {
+                return Err(DriverError::Unavailable(format!(
+                    "driver '{driver_id}' is disabled by provider connection settings"
+                )));
+            }
+            let command = match ov.binary_path.as_deref() {
+                Some(raw) => validate_binary_path_override(raw)?,
+                None => default_command,
+            };
+
             let working_dir = validate_local_target(&spec.target)?;
             if let Some(model) = spec.model_override.as_deref() {
                 validate_cli_arg_value("model_override", model)?;
@@ -156,6 +221,7 @@ impl AgentDriver for AcpDriver {
             if auth_layer == AuthLayer::PlanCli {
                 sanitize_plan_cli_env(&mut cmd);
             }
+            apply_home_dir_env(&mut cmd, home_dir_env.as_deref(), ov.home_dir.as_deref())?;
 
             let mut child = cmd.spawn().map_err(|err| {
                 DriverError::ProcessFailed(format!("failed to spawn command '{command}': {err}"))
@@ -1924,112 +1990,6 @@ fn validate_cli_arg_value(field: &str, value: &str) -> Result<(), DriverError> {
         )));
     }
     Ok(())
-}
-
-fn resolve_command_availability(command: &str) -> DriverAvailability {
-    if command.trim().is_empty() {
-        return DriverAvailability {
-            available: false,
-            resolved_command: None,
-            reason: Some("command is empty".to_owned()),
-        };
-    }
-
-    if let Some(resolved) = find_executable(command) {
-        DriverAvailability {
-            available: true,
-            resolved_command: Some(resolved.to_string_lossy().into_owned()),
-            reason: None,
-        }
-    } else {
-        DriverAvailability {
-            available: false,
-            resolved_command: None,
-            reason: Some(format!("executable '{command}' was not found on PATH")),
-        }
-    }
-}
-
-fn find_executable(command: &str) -> Option<PathBuf> {
-    let candidate = Path::new(command);
-    let has_separator = command.contains('/') || command.contains('\\') || candidate.is_absolute();
-    if has_separator {
-        return check_candidate_path(candidate);
-    }
-
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            continue;
-        }
-        if let Some(found) = check_candidate_path(&dir.join(command)) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn windows_pathext_entries() -> Vec<String> {
-    let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    let mut exts: Vec<String> = raw
-        .split(';')
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .map(|ext| {
-            if ext.starts_with('.') {
-                ext.to_owned()
-            } else {
-                format!(".{ext}")
-            }
-        })
-        .collect();
-    if exts.is_empty() {
-        exts = [".COM", ".EXE", ".BAT", ".CMD"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-    }
-    exts
-}
-
-fn check_candidate_path(path: &Path) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let pathext = windows_pathext_entries();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            let dot_ext = format!(".{ext}");
-            if pathext.iter().any(|p| p.eq_ignore_ascii_case(&dot_ext)) {
-                return path.is_file().then(|| path.to_path_buf());
-            }
-        }
-
-        for ext in &pathext {
-            let mut with_ext = path.as_os_str().to_os_string();
-            with_ext.push(ext);
-            let with_ext_path = PathBuf::from(with_ext);
-            if with_ext_path.is_file() {
-                return Some(with_ext_path);
-            }
-        }
-
-        None
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(path).ok()?;
-        if metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0) {
-            return Some(path.to_path_buf());
-        }
-        None
-    }
-
-    #[cfg(not(any(windows, unix)))]
-    {
-        path.is_file().then(|| path.to_path_buf())
-    }
 }
 
 #[cfg(test)]

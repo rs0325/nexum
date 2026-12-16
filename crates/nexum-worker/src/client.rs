@@ -592,6 +592,8 @@ impl WorkerClient {
                 harness_name: params.harness_name,
                 harness_role: params.harness_role,
                 provider_endpoint_overrides: params.provider_endpoint_overrides,
+                disabled_providers: std::collections::BTreeSet::new(),
+                driver_override: None,
                 workspace_roots: params.workspace_roots,
                 builtin_mcp_tools: params.builtin_mcp_tools,
             })

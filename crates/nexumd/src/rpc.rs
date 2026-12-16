@@ -18,21 +18,22 @@ use nexum_contracts::{
     ExecutionTarget, HarnessDeleteParams, HarnessDeleteResult, HarnessGetParams, HarnessGetResult,
     HarnessInspectPromptParams, HarnessInspectPromptResult, HarnessListParams, HarnessListResult,
     HarnessSaveParams, HarnessSaveResult, HarnessScope, JSONRPC_VERSION, JsonRpcRequest,
-    JsonRpcResponse, NormalizedAgentEvent, ProviderAuthScheme, ProviderKeyStatus, PtyCreateParams,
-    PtyKillParams, PtyKillResult, PtyListParams, PtyListResult, PtyResizeParams, PtyResizeResult,
-    SecretDeleteProviderKeyParams, SecretDeleteProviderKeyResult, SecretListProviderKeysParams,
-    SecretListProviderKeysResult, SecretSetProviderKeyParams, SecretSetProviderKeyResult,
-    SessionCancelTurnParams, SessionCancelTurnResult, SessionCompactParams, SessionCompactResult,
-    SessionCompactionsParams, SessionCompactionsResult, SessionCreateParams, SessionEventsParams,
-    SessionEventsResult, SessionListParams, SessionListResult, SessionSearchParams,
-    SessionSearchResult, SessionSendTurnParams, SessionStatus, SessionStopParams,
-    SessionStopResult, SessionSummary, SystemInfoResult, SystemPingResult,
-    SystemProcessTerminateParams, SystemResourcesSnapshotParams, SystemShutdownParams,
-    SystemShutdownResult, WorkflowCancelParams, WorkflowCancelResult, WorkflowEdge,
-    WorkflowEdgeKind, WorkflowListParams, WorkflowListResult, WorkflowNode, WorkflowNodeTone,
-    WorkflowRunParams, WorkflowRunResult, WorkflowStatusParams, WorkflowStatusResult,
-    WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceDeleteResult, WorkspaceListResult,
-    WorkspaceRecord, WorkspaceUpdateLayoutParams, WorkspaceUpdateLayoutResult,
+    JsonRpcResponse, NormalizedAgentEvent, ProviderAuthScheme, ProviderConnectionConfig,
+    ProviderConnectionTestParams, ProviderConnectionUpdateParams, ProviderConnectionsRefreshParams,
+    ProviderKeyStatus, PtyCreateParams, PtyKillParams, PtyKillResult, PtyListParams, PtyListResult,
+    PtyResizeParams, PtyResizeResult, SecretDeleteProviderKeyParams, SecretDeleteProviderKeyResult,
+    SecretListProviderKeysParams, SecretListProviderKeysResult, SecretSetProviderKeyParams,
+    SecretSetProviderKeyResult, SessionCancelTurnParams, SessionCancelTurnResult,
+    SessionCompactParams, SessionCompactResult, SessionCompactionsParams, SessionCompactionsResult,
+    SessionCreateParams, SessionEventsParams, SessionEventsResult, SessionListParams,
+    SessionListResult, SessionSearchParams, SessionSearchResult, SessionSendTurnParams,
+    SessionStatus, SessionStopParams, SessionStopResult, SessionSummary, SystemInfoResult,
+    SystemPingResult, SystemProcessTerminateParams, SystemResourcesSnapshotParams,
+    SystemShutdownParams, SystemShutdownResult, WorkflowCancelParams, WorkflowCancelResult,
+    WorkflowEdge, WorkflowEdgeKind, WorkflowListParams, WorkflowListResult, WorkflowNode,
+    WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult, WorkflowStatusParams,
+    WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceDeleteResult,
+    WorkspaceListResult, WorkspaceRecord, WorkspaceUpdateLayoutParams, WorkspaceUpdateLayoutResult,
     WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams, WorktreeListResult,
     WorktreeRemoveParams, WorktreeRemoveResult, rpc_methods,
 };
@@ -385,6 +386,23 @@ async fn dispatch_method_core(
         "driver.list" => {
             let drivers = state.drivers.list_descriptors().await;
             to_json_value(DriverListResult { drivers })
+        }
+
+        // v1.6 プロバイダー接続設定・ライブ検出・利用可能モデルカタログ
+        rpc_methods::PROVIDER_CONNECTIONS_LIST => {
+            handle_provider_connections_list(state, auth_ctx).await
+        }
+        rpc_methods::PROVIDER_CONNECTIONS_REFRESH => {
+            require_loopback(auth_ctx, rpc_methods::PROVIDER_CONNECTIONS_REFRESH)?;
+            handle_provider_connections_refresh(state, parse_optional_params(params)?).await
+        }
+        rpc_methods::PROVIDER_CONNECTIONS_UPDATE => {
+            require_loopback(auth_ctx, rpc_methods::PROVIDER_CONNECTIONS_UPDATE)?;
+            handle_provider_connection_update(state, parse_params(params)?).await
+        }
+        rpc_methods::PROVIDER_CONNECTIONS_TEST => {
+            require_loopback(auth_ctx, rpc_methods::PROVIDER_CONNECTIONS_TEST)?;
+            handle_provider_connection_test(state, parse_params(params)?).await
         }
 
         // セッション管理
@@ -1183,6 +1201,16 @@ async fn handle_session_create(
         ));
     }
 
+    if !state.drivers.is_enabled(&params.driver_id) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "driver '{}' is disabled in provider connection settings",
+                params.driver_id
+            ),
+        ));
+    }
+
     let driver = state.drivers.get(&params.driver_id).ok_or_else(|| {
         RpcError::new(
             ErrorCode::DriverUnavailable,
@@ -1281,13 +1309,18 @@ async fn handle_session_create(
     let validated_reasoning_effort =
         nexum_storage::validate_reasoning_effort(params.reasoning_effort.as_deref())?;
 
+    let default_driver_display_name = state
+        .drivers
+        .display_name(&params.driver_id)
+        .unwrap_or_else(|| driver.display_name().to_owned());
+
     let title = params
         .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| format!("{} Session", driver.display_name()));
+        .unwrap_or_else(|| format!("{default_driver_display_name} Session"));
 
     let now = unix_time_ms();
     let session_id = new_id("ses");
@@ -1782,6 +1815,14 @@ async fn handle_secret_set_provider_key(
         )
         .await;
     state.orchestrator.sync_secrets_to_active_workers().await;
+    state.provider_connections.invalidate_cache().await;
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::ProviderConnectionsChanged { checked_at_ms: now },
+        )
+        .await;
 
     to_json_value(SecretSetProviderKeyResult { status })
 }
@@ -1888,8 +1929,267 @@ async fn handle_secret_delete_provider_key(
         )
         .await;
     state.orchestrator.sync_secrets_to_active_workers().await;
+    state.provider_connections.invalidate_cache().await;
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::ProviderConnectionsChanged {
+                checked_at_ms: unix_time_ms(),
+            },
+        )
+        .await;
 
     to_json_value(SecretDeleteProviderKeyResult { deleted, status })
+}
+
+// -----------------------------------------------------------------------------
+// v1.6: プロバイダー接続設定・CLI/認証状態ライブ検出・利用可能モデルカタログ
+// -----------------------------------------------------------------------------
+
+fn require_loopback(auth_ctx: &auth::AuthContext, method: &str) -> Result<(), RpcError> {
+    if !matches!(auth_ctx, auth::AuthContext::Loopback) {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            format!("{method} is only permitted from loopback"),
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_provider_connections_list(
+    state: &Arc<AppState>,
+    auth_ctx: &auth::AuthContext,
+) -> Result<Value, RpcError> {
+    let mut result = state.provider_connections.list_connections().await;
+    if *auth_ctx != auth::AuthContext::Loopback {
+        crate::provider_connections::redact_list_result_for_remote(&mut result);
+    }
+    to_json_value(result)
+}
+
+async fn handle_provider_connections_refresh(
+    state: &Arc<AppState>,
+    params: ProviderConnectionsRefreshParams,
+) -> Result<Value, RpcError> {
+    if let Some(pid) = params.provider_id.as_deref()
+        && !state.provider_connections.is_known_provider(pid)
+    {
+        return Err(RpcError::new(
+            ErrorCode::NotFound,
+            format!("unknown provider_id: {pid}"),
+        ));
+    }
+    if params.provider_id.is_none() {
+        state.provider_connections.invalidate_cache().await;
+    }
+    let result = state
+        .provider_connections
+        .refresh_connections(params.provider_id.as_deref())
+        .await;
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::ProviderConnectionsChanged {
+                checked_at_ms: result.checked_at_ms,
+            },
+        )
+        .await;
+    to_json_value(result)
+}
+
+async fn handle_provider_connection_update(
+    state: &Arc<AppState>,
+    params: ProviderConnectionUpdateParams,
+) -> Result<Value, RpcError> {
+    let kind = state
+        .provider_connections
+        .provider_kind(&params.provider_id)
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("unknown provider_id: {}", params.provider_id),
+            )
+        })?;
+
+    // clear_* と対応する通常値の同時指定を拒否する。
+    if params.clear_display_name == Some(true) && params.display_name.is_some() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "cannot specify both display_name and clear_display_name=true",
+        ));
+    }
+    if params.clear_binary_path == Some(true) && params.binary_path.is_some() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "cannot specify both binary_path and clear_binary_path=true",
+        ));
+    }
+    if params.clear_home_dir == Some(true) && params.home_dir.is_some() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "cannot specify both home_dir and clear_home_dir=true",
+        ));
+    }
+    if params.clear_endpoint_override == Some(true) && params.endpoint_override.is_some() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "cannot specify both endpoint_override and clear_endpoint_override=true",
+        ));
+    }
+
+    // プロバイダー種別と不適合なフィールド指定を拒否する。
+    match kind {
+        nexum_contracts::ProviderConnectionKind::PlanCli => {
+            if params.endpoint_override.is_some() || params.clear_endpoint_override == Some(true) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "endpoint_override is not supported for plan_cli providers",
+                ));
+            }
+        }
+        nexum_contracts::ProviderConnectionKind::ApiKey
+        | nexum_contracts::ProviderConnectionKind::CloudIam
+        | nexum_contracts::ProviderConnectionKind::Local => {
+            if params.binary_path.is_some()
+                || params.clear_binary_path == Some(true)
+                || params.home_dir.is_some()
+                || params.clear_home_dir == Some(true)
+            {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "binary_path and home_dir are only supported for plan_cli providers",
+                ));
+            }
+        }
+    }
+
+    if let Some(raw_bin) = params.binary_path.as_deref() {
+        nexum_drivers::validate_binary_path_override(raw_bin)
+            .map_err(|err| RpcError::new(ErrorCode::InvalidParams, err.to_string()))?;
+    }
+    if let Some(raw_home) = params.home_dir.as_deref() {
+        nexum_drivers::validate_home_dir_override(raw_home)
+            .map_err(|err| RpcError::new(ErrorCode::InvalidParams, err.to_string()))?;
+    }
+    if let Some(raw_ep) = params.endpoint_override.as_deref() {
+        let local_only = state
+            .provider_connections
+            .builtin_auth_scheme(&params.provider_id)
+            == Some(ProviderAuthScheme::NoneLocalOnly);
+        nexum_core::security::validate_provider_endpoint_url(raw_ep, local_only)
+            .map_err(|err| RpcError::new(ErrorCode::InvalidParams, err.to_string()))?;
+    }
+
+    let existing = state
+        .storage
+        .get_provider_connection(&params.provider_id)
+        .await?;
+    let now = unix_time_ms();
+
+    let mut next = existing.unwrap_or_else(|| ProviderConnectionConfig {
+        provider_id: params.provider_id.clone(),
+        enabled: true,
+        display_name: None,
+        binary_path: None,
+        home_dir: None,
+        usage_access_enabled: true,
+        endpoint_override: None,
+        updated_at_ms: now,
+    });
+
+    if let Some(enabled) = params.enabled {
+        next.enabled = enabled;
+    }
+    if params.clear_display_name == Some(true) {
+        next.display_name = None;
+    } else if let Some(display_name) = params.display_name {
+        next.display_name = Some(display_name);
+    }
+    if params.clear_binary_path == Some(true) {
+        next.binary_path = None;
+    } else if let Some(binary_path) = params.binary_path {
+        next.binary_path = Some(binary_path);
+    }
+    if params.clear_home_dir == Some(true) {
+        next.home_dir = None;
+    } else if let Some(home_dir) = params.home_dir {
+        next.home_dir = Some(home_dir);
+    }
+    if let Some(usage_access_enabled) = params.usage_access_enabled {
+        next.usage_access_enabled = usage_access_enabled;
+    }
+    if params.clear_endpoint_override == Some(true) {
+        next.endpoint_override = None;
+    } else if let Some(endpoint_override) = params.endpoint_override {
+        next.endpoint_override = Some(endpoint_override);
+    }
+    next.updated_at_ms = now;
+
+    state.storage.upsert_provider_connection(&next).await?;
+    state.drivers.apply_provider_override(&next);
+    // 内蔵ハーネス（GenaiTransport）および Detached ワーカー共有コンテキストへ即時反映する。
+    if let Ok(mut ep_guard) = state.provider_endpoint_overrides.write() {
+        if let Some(ep) = next.endpoint_override.as_ref() {
+            ep_guard.insert(next.provider_id.clone(), ep.clone());
+        } else if let Some(base_ep) = state
+            .base_provider_endpoint_overrides
+            .get(&next.provider_id)
+        {
+            ep_guard.insert(next.provider_id.clone(), base_ep.clone());
+        } else {
+            ep_guard.remove(&next.provider_id);
+        }
+    }
+    if let Ok(mut disabled_guard) = state.disabled_providers.write() {
+        if next.enabled {
+            disabled_guard.remove(&next.provider_id);
+        } else {
+            disabled_guard.insert(next.provider_id.clone());
+        }
+    }
+    state.provider_connections.invalidate_cache().await;
+
+    let view = state
+        .provider_connections
+        .probe_single_provider(&params.provider_id)
+        .await
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("unknown provider_id: {}", params.provider_id),
+            )
+        })?;
+
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::ProviderConnectionsChanged {
+                checked_at_ms: view.checked_at_ms,
+            },
+        )
+        .await;
+
+    to_json_value(view)
+}
+
+async fn handle_provider_connection_test(
+    state: &Arc<AppState>,
+    params: ProviderConnectionTestParams,
+) -> Result<Value, RpcError> {
+    let result = state
+        .provider_connections
+        .test_connection(&params.provider_id)
+        .await
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("unknown provider_id: {}", params.provider_id),
+            )
+        })?;
+    to_json_value(result)
 }
 
 // -----------------------------------------------------------------------------
@@ -2139,6 +2439,24 @@ mod tests {
                 ErrorCode::Unauthorized,
                 "expected Unauthorized for {method}"
             );
+        }
+    }
+
+    #[test]
+    fn remote_auth_is_denied_for_mutating_provider_connection_rpcs() {
+        let remote = auth::AuthContext::RemotePasskey {
+            device_id: "dev-1".to_owned(),
+            remote_session_id: "rsess-1".to_owned(),
+        };
+
+        for method in [
+            rpc_methods::PROVIDER_CONNECTIONS_REFRESH,
+            rpc_methods::PROVIDER_CONNECTIONS_UPDATE,
+            rpc_methods::PROVIDER_CONNECTIONS_TEST,
+        ] {
+            let err = require_loopback(&remote, method).expect_err("remote must be denied");
+            assert_eq!(err.code, ErrorCode::PermissionDenied);
+            assert!(require_loopback(&auth::AuthContext::Loopback, method).is_ok());
         }
     }
 }

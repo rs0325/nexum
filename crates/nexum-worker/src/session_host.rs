@@ -477,10 +477,20 @@ pub async fn run_session_host(
     extra_drivers: Vec<Arc<dyn AgentDriver>>,
 ) -> Result<(), WorkerError> {
     let mut drivers: HashMap<String, Arc<dyn AgentDriver>> = HashMap::new();
+    let mut acp_drivers: HashMap<String, Arc<AcpDriver>> = HashMap::new();
+    let mut claude_drivers: HashMap<String, Arc<ClaudeCliDriver>> = HashMap::new();
     for preset in load_builtin_external_agents() {
         let driver: Arc<dyn AgentDriver> = match preset.protocol {
-            DriverProtocol::Acp => Arc::new(AcpDriver::from_preset(preset)),
-            DriverProtocol::ClaudeCli => Arc::new(ClaudeCliDriver::from_preset(preset)),
+            DriverProtocol::Acp => {
+                let d = Arc::new(AcpDriver::from_preset(preset));
+                acp_drivers.insert(d.driver_id().to_owned(), Arc::clone(&d));
+                d
+            }
+            DriverProtocol::ClaudeCli => {
+                let d = Arc::new(ClaudeCliDriver::from_preset(preset));
+                claude_drivers.insert(d.driver_id().to_owned(), Arc::clone(&d));
+                d
+            }
         };
         drivers.insert(driver.driver_id().to_owned(), driver);
     }
@@ -739,6 +749,8 @@ pub async fn run_session_host(
                                         harness_name,
                                         harness_role,
                                         provider_endpoint_overrides,
+                                        disabled_providers,
+                                        driver_override,
                                         workspace_roots: roots,
                                         builtin_mcp_tools,
                                     } => {
@@ -781,6 +793,9 @@ pub async fn run_session_host(
                                                 for (pid, ep) in provider_endpoint_overrides {
                                                     transport = transport.with_endpoint_override(pid, ep);
                                                 }
+                                                for pid in disabled_providers {
+                                                    transport.set_provider_disabled(&pid, true);
+                                                }
                                                 let hub_for_factory = callback_hub.clone();
                                                 let harness = Arc::new(
                                                     NexumHarnessDriver::new(
@@ -815,6 +830,15 @@ pub async fn run_session_host(
                                                 }
                                                 started
                                             } else if let Some(driver) = drivers.get(&driver_id) {
+                                                if let Some(ov) = driver_override {
+                                                    if let Some(acp) = acp_drivers.get(&driver_id) {
+                                                        acp.apply_runtime_override(ov);
+                                                    } else if let Some(claude) =
+                                                        claude_drivers.get(&driver_id)
+                                                    {
+                                                        claude.apply_runtime_override(ov);
+                                                    }
+                                                }
                                                 driver.start_session(spec, tx).await
                                             } else {
                                                 Err(DriverError::Unavailable(format!(
