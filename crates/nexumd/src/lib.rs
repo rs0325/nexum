@@ -9,6 +9,7 @@ pub mod glossary;
 pub mod m4;
 mod notices;
 pub mod orchestrator;
+pub mod peer_group;
 mod pwa;
 pub mod remote_auth;
 pub mod resources;
@@ -260,6 +261,7 @@ pub struct AppState {
     pub github_service: Arc<github::GithubSummaryService>,
     pub workspace_create_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) importer_registry: Arc<ImporterRegistry>,
+    pub peer_group: Arc<peer_group::PeerGroupManager>,
 }
 
 impl AppState {
@@ -410,6 +412,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/third-party-notices.html",
             get(notices::handle_third_party_notices),
         )
+        .route("/api/peer/health", get(peer_group::handle_peer_health))
+        .route(
+            "/api/peer/join",
+            post(peer_group::handle_peer_join).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/ws/peer", get(peer_group::handle_peer_ws))
         .route("/ws", get(ws::handle_ws))
         .route("/ws/pty/{pty_id}", get(ws::handle_pty_ws))
         .fallback(pwa::handle_spa_or_static)
@@ -986,6 +994,15 @@ pub async fn start_daemon_with_options(
         .clone()
         .unwrap_or_else(|| Arc::new(ImporterRegistry::with_builtin_and_extensions()));
 
+    let peer_group = match peer_group::PeerGroupManager::initialize(&storage).await {
+        Ok(mgr) => Arc::new(mgr),
+        Err(err) => {
+            ledger.close_postgres_if_shared().await;
+            storage.close().await;
+            return Err(io::Error::other(err));
+        }
+    };
+
     let state = Arc::new(AppState {
         brand,
         version,
@@ -1020,7 +1037,10 @@ pub async fn start_daemon_with_options(
         github_service: Arc::new(github::GithubSummaryService::new()),
         workspace_create_lock: Arc::new(tokio::sync::Mutex::new(())),
         importer_registry,
+        peer_group,
     });
+
+    state.peer_group.start_background(Arc::clone(&state)).await;
 
     let state_for_shutdown = Arc::clone(&state);
     let router = build_router(state);
@@ -1056,7 +1076,8 @@ pub async fn start_daemon_with_options(
             gc_handle.abort();
         }
 
-        // グレースフルシャットダウン: Push ディスパッチャ・M4 Reaper/Listener・SQL 承認待機・リモート接続・glossary を停止
+        // グレースフルシャットダウン: PeerGroup・Push ディスパッチャ・M4 Reaper/Listener・SQL 承認待機・リモート接続・glossary を停止
+        state_for_shutdown.peer_group.shutdown().await;
         state_for_shutdown.events.shutdown_push_dispatcher().await;
         m4_cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(2), reaper_task).await;
