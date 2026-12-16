@@ -689,6 +689,27 @@ describe("AgentSessionPanel", () => {
     expect(await screen.findByRole("button", { name: "再開して送信" })).toBeTruthy();
   });
 
+  it("ピアセッションのスコープ付き ID を自端末の用語集の文脈へ渡さない", async () => {
+    const id = "peer::pc_b::s9";
+    const remote = session(id, "codex", { workspace_id: "peer::pc_b::w9", project_id: "p-remote" });
+    const { callsOf } = await mountPanel(
+      {
+        ...peerHandlers(remote),
+        "glossary.settings.get": () => ({ annotations_enabled: true }),
+      },
+      <AgentSessionPanel sessionId={id} onTitle={() => {}} />,
+    );
+    const prompt = screen.getByRole("textbox", { name: "プロンプト" }) as HTMLTextAreaElement;
+    act(() => prompt.focus());
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(callsOf("glossary.list").length).toBeGreaterThan(0);
+    for (const params of callsOf("glossary.list")) {
+      expect(params).not.toHaveProperty("workspace_id");
+      expect(params).not.toHaveProperty("project_id");
+      expect(params).not.toHaveProperty("session_id");
+    }
+  });
+
   it("ピアセッションでは自端末のフォルダを添付できない", async () => {
     const id = "peer::pc_b::s9";
     await mountPanel(peerHandlers(session(id, "codex", { workspace_id: "peer::pc_b::w9" })), (

@@ -206,6 +206,25 @@ describe("IntegratedBrowserModal", () => {
     await waitFor(() => expect(openLocalHtmlInBrowser).toHaveBeenCalledWith({ workspaceId: "ws-1", path: "/repo/a.htm" }));
   });
 
+  it("ピアのローカル HTML はデスクトップでも既定ブラウザーへ渡さず、sandbox 表示は続ける", async () => {
+    const openLocalHtmlInBrowser = vi.fn(async () => undefined);
+    window.__NEXUM_DESKTOP_SHELL__ = { platform: "windows", openLocalHtmlInBrowser } as unknown as NexumDesktopShellBridge;
+    const rpc = vi.fn(async () => ({ content: "<p>remote</p>" }));
+    render(
+      <IntegratedBrowserModal
+        source={{ kind: "local_html", workspaceId: "peer::pc_b::w9", sessionId: "peer::pc_b::s9", path: "/repo/a.html" }}
+        rpc={rpc as unknown as RpcCaller}
+        onClose={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(frame().getAttribute("srcdoc")).toContain("remote"));
+    const button = screen.getByRole("button", { name: "デフォルトブラウザーで開く" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe("接続先 PC のファイルは自端末のアプリで開けません");
+    fireEvent.click(button);
+    expect(openLocalHtmlInBrowser).not.toHaveBeenCalled();
+  });
+
   it("読み込み失敗を表示し、Escape・背景クリックで閉じる", async () => {
     const rpc = vi.fn(async () => {
       throw new Error("permission denied");

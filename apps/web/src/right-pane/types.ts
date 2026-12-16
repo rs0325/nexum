@@ -16,11 +16,16 @@ export interface RightPaneTerminal {
   exited: boolean;
 }
 
-/** 右ペイン等から新規セッション作成 UI を開く要求。`workspaceId` の `null` は「ワークスペースなし（Scratch）」を表す。`worktreePath` と `title` は作成フォームの初期値。 */
+/**
+ * 右ペイン等から新規セッション作成 UI を開く要求。`workspaceId` の `null` は「ワークスペースなし（Scratch）」、
+ * `undefined` は未選択を表す。`worktreePath` と `title` は作成フォームの初期値。
+ * `targetPeerId` 指定時はその接続先 PC 上に作成する。
+ */
 export interface NewSessionRequest {
-  workspaceId: string | null;
+  workspaceId?: string | null;
   worktreePath?: string;
   title?: string;
+  targetPeerId?: string;
 }
 
 /**
@@ -54,4 +59,6 @@ export interface RightInspectorPaneProps {
   rpc: RpcCaller;
   actions: RightPaneActions;
   onClose: () => void;
+  /** 接続先 PC のセッションならその PC 名。ローカル専用のターミナル操作を出さない。 */
+  peerName?: string | null;
 }

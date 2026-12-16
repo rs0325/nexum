@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import i18n from "../i18n";
 import { Icon } from "../components/icons";
+import { isPeerScopedId } from "../core-store/coreStore";
 import type { RpcCaller } from "../daemon-client";
 import {
   isDesktopShellAvailable,
@@ -333,7 +334,9 @@ export function IntegratedBrowserModal({
 
   const canBack = native ? nativeNav.canGoBack : source.kind === "url" && history.index > 0;
   const canForward = native ? nativeNav.canGoForward : source.kind === "url" && history.index < history.entries.length - 1;
-  const canOpenDefault = source.kind === "url" ? Boolean(currentUrl) : desktop;
+  // ピアのローカル HTML は自端末に無いため、OS 既定ブラウザーでは開かせない（sandbox 表示は継続）。
+  const peerLocal = source.kind === "local_html" && isPeerScopedId(source.workspaceId);
+  const canOpenDefault = source.kind === "url" ? Boolean(currentUrl) : desktop && !peerLocal;
   const title = source.kind === "url" ? t("integratedBrowser.title") : baseName(source.path);
 
   return createPortal(
@@ -406,7 +409,13 @@ export function IntegratedBrowserModal({
               type="button"
               className="ib-open-external"
               disabled={!canOpenDefault}
-              title={canOpenDefault ? t("integratedBrowser.openExternal") : t("fileViewer.desktopOnlyHint")}
+              title={
+                canOpenDefault
+                  ? t("integratedBrowser.openExternal")
+                  : peerLocal
+                    ? t("fileViewer.peerLocalOnlyHint")
+                    : t("fileViewer.desktopOnlyHint")
+              }
               onClick={openDefault}
             >
               <span>{t("integratedBrowser.openExternal")}</span>

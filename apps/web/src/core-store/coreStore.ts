@@ -809,6 +809,7 @@ export class CoreStore implements SyncHandler {
     }
     this.listTokens.delete(`db.profile.list:${workspaceId}`);
     this.listTokens.delete(`remote.target.list:${workspaceId}`);
+    this.listTokens.delete(`worktree.list:${workspaceId}`);
     const targetIds = new Set(
       state.remoteTargets.filter((t) => t.workspace_id === workspaceId).map((t) => t.target_id),
     );
@@ -839,9 +840,18 @@ export class CoreStore implements SyncHandler {
     };
   }
 
-  /** `next` で消えたピアセッションの会話・下書き・取得中状態を取り除く。 */
+  /** `next` で消えたピアセッションの会話・下書き・取得中状態と、消えたピアワークスペースの worktree 一覧を取り除く。 */
   private prunePeerSessions(before: CoreState, next: CoreState): CoreState {
     let state = next;
+    const removedWorkspaces = new Set<string>();
+    for (const workspaceId of Object.keys(before.peerWorkspaces)) {
+      if (next.peerWorkspaces[workspaceId]) continue;
+      removedWorkspaces.add(workspaceId);
+      this.listTokens.delete(`worktree.list:${workspaceId}`);
+    }
+    if (removedWorkspaces.size > 0) {
+      state = { ...state, worktreesByWorkspace: omitKeys(state.worktreesByWorkspace, removedWorkspaces) };
+    }
     const removed = new Set<string>();
     for (const sessionId of Object.keys(before.peerSessions)) {
       if (next.peerSessions[sessionId]) continue;
@@ -1361,11 +1371,15 @@ export class CoreStore implements SyncHandler {
     this.set(applyProjectOrder(this.state, projects));
   }
 
+  /** ピアのワークスペースもピア透過 RPC 経由で一覧を取り直す。 */
   async refreshWorktrees(workspaceId: string): Promise<void> {
-    const workspace = this.state.workspaces[workspaceId];
+    const workspace = selectAnyWorkspace(this.state, workspaceId);
     if (!workspace?.is_git_repo || workspace.is_scratch) return;
-    const { worktrees } = await this.rpc("worktree.list", { workspace_id: workspaceId });
-    if (!this.state.workspaces[workspaceId]) return;
+    const result = await this.latest(`worktree.list:${workspaceId}`, () =>
+      this.rpc("worktree.list", { workspace_id: workspaceId }),
+    );
+    if (!result || !selectAnyWorkspace(this.state, workspaceId)) return;
+    const { worktrees } = result;
     this.patch({ worktreesByWorkspace: { ...this.state.worktreesByWorkspace, [workspaceId]: worktrees } });
   }
 

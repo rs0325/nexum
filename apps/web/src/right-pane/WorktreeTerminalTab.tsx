@@ -21,12 +21,15 @@ function WorktreeSection({
   sessionId,
   sessionWorktreePath,
   actions,
+  peer,
 }: {
   workspace: WorkspaceRecord;
   worktrees: WorktreeInfo[];
   sessionId: string;
   sessionWorktreePath?: string;
   actions: RightPaneActions;
+  /** 接続先 PC のワークスペースなら `true`。ピア先で起動できないターミナル項目を出さない。 */
+  peer: boolean;
 }) {
   const { t } = useTranslation();
   const [formOpen, setFormOpen] = useState(false);
@@ -61,22 +64,26 @@ function WorktreeSection({
       icon: "chat",
       onSelect: () => actions.requestNewSession({ workspaceId, worktreePath: worktree.path }),
     },
-    {
-      id: "terminal",
-      label: t("rightPane.worktreeNewTerminal", { defaultValue: "このワークツリーで新規ターミナル" }),
-      icon: "terminal",
-      onSelect: () =>
-        void action.run(async () => {
-          const pty = await actions.createTerminal({
-            workspace_id: workspaceId,
-            session_id: sessionId,
-            cwd: worktree.path,
-            cols: 80,
-            rows: 24,
-          });
-          actions.openPanel(workspaceId, { kind: "pty", ptyId: pty.pty_id });
-        }),
-    },
+    ...(peer
+      ? []
+      : [
+          {
+            id: "terminal",
+            label: t("rightPane.worktreeNewTerminal", { defaultValue: "このワークツリーで新規ターミナル" }),
+            icon: "terminal" as const,
+            onSelect: () =>
+              void action.run(async () => {
+                const pty = await actions.createTerminal({
+                  workspace_id: workspaceId,
+                  session_id: sessionId,
+                  cwd: worktree.path,
+                  cols: 80,
+                  rows: 24,
+                });
+                actions.openPanel(workspaceId, { kind: "pty", ptyId: pty.pty_id });
+              }),
+          },
+        ]),
     {
       id: "copy",
       label: t("sidebar.copyPath"),
@@ -321,7 +328,8 @@ export function WorktreeTerminalTab({
   sessions,
   workflowRuns,
   actions,
-}: Pick<RightInspectorPaneProps, "workspace" | "worktrees" | "terminals" | "sessions" | "workflowRuns" | "actions"> & {
+  peerName,
+}: Pick<RightInspectorPaneProps, "workspace" | "worktrees" | "terminals" | "sessions" | "workflowRuns" | "actions" | "peerName"> & {
   activeSessionId: string;
 }) {
   const { t } = useTranslation();
@@ -337,8 +345,15 @@ export function WorktreeTerminalTab({
         sessionId={activeSessionId}
         sessionWorktreePath={activeSession?.worktree_path}
         actions={actions}
+        peer={Boolean(peerName)}
       />
-      <TerminalSection workspaceId={workspace.workspace_id} sessionId={activeSessionId} terminals={terminals} actions={actions} />
+      {peerName ? (
+        <InspectorSection section="terminals" title={t("terminals.title")}>
+          <p className="nx-ri-empty">{t("rightPane.peerTerminalHint", { name: peerName })}</p>
+        </InspectorSection>
+      ) : (
+        <TerminalSection workspaceId={workspace.workspace_id} sessionId={activeSessionId} terminals={terminals} actions={actions} />
+      )}
       <SubagentsTasksSection
         workspaceId={workspace.workspace_id}
         activeSessionId={activeSessionId}

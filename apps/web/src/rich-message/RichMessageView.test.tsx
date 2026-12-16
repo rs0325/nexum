@@ -660,4 +660,21 @@ describe("RichMessageView リンク操作（LinkActionContext）", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Finder で表示" }));
     expect((await screen.findByRole("alert")).textContent).toBe("permission denied");
   });
+
+  it("ピアのファイルはデスクトップでも外部エディタ・Finder・既定ブラウザーを無効にし、ダウンロード・統合ブラウザーは使える", () => {
+    window.__NEXUM_DESKTOP_SHELL__ = {
+      platform: "macos",
+      openFileWith: vi.fn(),
+      revealInExplorer: vi.fn(),
+      openLocalHtmlInBrowser: vi.fn(),
+    } as unknown as NexumDesktopShellBridge;
+    renderWithContext({ workspaceId: "peer::pc_b::w9", sessionId: "peer::pc_b::s9", rpc: vi.fn() as unknown as RpcCaller });
+    fireEvent.contextMenu(screen.getByRole("button", { name: "レポート" }));
+    const disabled = (name: string) => (screen.getByRole("menuitem", { name }) as HTMLButtonElement).disabled;
+    expect(disabled("VS Code で開く")).toBe(true);
+    expect(disabled("Finder で表示")).toBe(true);
+    expect(disabled("デフォルトブラウザーで開く")).toBe(true);
+    expect(disabled("ダウンロード")).toBe(false);
+    expect(disabled("統合ブラウザーで開く")).toBe(false);
+  });
 });

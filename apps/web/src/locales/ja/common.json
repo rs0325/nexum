@@ -1203,7 +1203,8 @@
     "scopeShared": "共通",
     "scopeSession": "このセッション",
     "selectSessionHint": "セッションを選択すると、このセッション専用の項目を表示します。",
-    "noWorkspaceHint": "ワークスペースなしのセッションでは、ワークスペース依存の項目は表示されません。"
+    "noWorkspaceHint": "ワークスペースなしのセッションでは、ワークスペース依存の項目は表示されません。",
+    "peerTerminalHint": "接続先 PC「{{name}}」のセッションです。ターミナルはこの画面から起動できません。"
   },
   "composer": {
     "placeholder": "何でも聞いてください。@ でファイル、$ でスキル、/ でコマンド",
@@ -1624,7 +1625,8 @@
     "binaryNotice": "バイナリファイル（{{size}}）のためテキスト表示できません。",
     "truncatedNotice": "ファイルが大きいため先頭部分のみ表示しています（全体 {{size}}）。",
     "closeTab": "タブを閉じる",
-    "desktopOnlyHint": "デスクトップアプリでのみ利用できます"
+    "desktopOnlyHint": "デスクトップアプリでのみ利用できます",
+    "peerLocalOnlyHint": "接続先 PC のファイルは自端末のアプリで開けません"
   },
   "integratedBrowser": {
     "title": "統合ブラウザー",

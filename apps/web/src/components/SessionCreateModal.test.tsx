@@ -192,6 +192,30 @@ describe("SessionCreateModal（PC グループ）", () => {
     expect(within(dialog).queryByRole("button", { name: "プロバイダー設定" })).toBeNull();
   });
 
+  it("ピアのワークツリーから開くと worktree_path を送る", async () => {
+    const { input, options, sent, onCreated } = await renderModal(
+      { targetPeerId: "pc_b", initialWorkspaceId: "peer::pc_b::w5", initialWorktreePath: "/work/remote-repo-wt" },
+      { "peer_group.status": peerStatus, "session.create": peerCreated },
+    );
+    await vi.waitFor(() => expect(options().map((o) => o.textContent)).toEqual([expect.stringContaining("Codex")]));
+    fireEvent.keyDown(input, { key: "Enter" });
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(sent()).toEqual([
+      { workspace_id: "peer::pc_b::w5", driver_id: "codex", permission_mode: "approval_required", worktree_path: "/work/remote-repo-wt" },
+    ]);
+  });
+
+  it("ピアの Scratch では worktree_path を送らない", async () => {
+    const { input, options, sent, onCreated } = await renderModal(
+      { targetPeerId: "pc_b", initialWorkspaceId: null, initialWorktreePath: "/work/remote-repo-wt" },
+      { "peer_group.status": peerStatus, "session.create": peerCreated },
+    );
+    await vi.waitFor(() => expect(options().map((o) => o.textContent)).toEqual([expect.stringContaining("Codex")]));
+    fireEvent.keyDown(input, { key: "Enter" });
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(sent()).toEqual([{ workspace_id: "peer::pc_b::__scratch__", driver_id: "codex", permission_mode: "approval_required" }]);
+  });
+
   it("ピアの Scratch を選ぶとセンチネル付きの workspace_id で作成する", async () => {
     const { options, input, sent, onCreated } = await renderModal(
       { targetPeerId: "pc_b" },

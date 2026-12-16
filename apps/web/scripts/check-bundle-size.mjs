@@ -31,6 +31,7 @@ export const LAZY_LIBRARIES = [
   { name: "right-inspector", fileName: /RightInspectorPane/i, signature: "data-right-inspector-root" },
   { name: "settings-modal", fileName: /SettingsModal/i, signature: "data-settings-modal-root" },
   { name: "provider-settings", fileName: /ProviderSettingsPanel/i, signature: "data-provider-settings-root" },
+  { name: "peer-group-settings", fileName: /PeerGroupSettingsPanel/i, signature: "data-peer-group-settings-root" },
   { name: "close-confirm-modal", fileName: /CloseConfirmModal/i, signature: "data-close-confirm-modal-root" },
   { name: "project-manage-modal", fileName: /ProjectManageModal/i, signature: "data-project-manage-modal-root" },
   { name: "session-create-modal", fileName: /SessionCreateModal/i, signature: "data-session-create-modal-root" },

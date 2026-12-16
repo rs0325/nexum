@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { Icon } from "../components/icons";
+import { isPeerScopedId } from "../core-store/coreStore";
 import type { RpcCaller } from "../daemon-client";
 import {
   desktopPlatform,
@@ -167,7 +168,10 @@ export function FileViewerModal({
   const activeKey = comparable(active.path);
   const load = loads.get(activeKey);
   const result = load?.status === "loaded" ? load.result : null;
-  const desktop = isDesktopShellAvailable();
+  // ピアのファイルは自端末に無いため、自端末の OS 起動系アクションを使わせない。
+  const isPeer = isPeerScopedId(workspaceId);
+  const desktop = isDesktopShellAvailable() && !isPeer;
+  const localOnlyHint = isPeer ? t("fileViewer.peerLocalOnlyHint") : t("fileViewer.desktopOnlyHint");
   const scope = { workspaceId, ...(sessionId ? { sessionId } : {}) };
   const rpcScope = { workspace_id: workspaceId, ...(sessionId ? { session_id: sessionId } : {}) };
 
@@ -255,7 +259,7 @@ export function FileViewerModal({
       ?.scrollIntoView?.({ block: "center" });
   }, [lines, startLine, preview]);
 
-  const availableEditors = editors.filter((editor) => editor.available);
+  const availableEditors = desktop ? editors.filter((editor) => editor.available) : [];
   const listedEditors = desktop ? availableEditors : FALLBACK_EDITORS;
   const primaryEditor =
     availableEditors.find((editor) => editor.kind === preferredEditor) ?? availableEditors[0] ?? null;
@@ -612,7 +616,7 @@ export function FileViewerModal({
                     className="fv-icon-btn"
                     disabled={!desktop}
                     aria-label={t("linkMenu.openInDefaultBrowser")}
-                    title={desktop ? t("linkMenu.openInDefaultBrowser") : t("fileViewer.desktopOnlyHint")}
+                    title={desktop ? t("linkMenu.openInDefaultBrowser") : localOnlyHint}
                     onClick={() => void openLocalHtmlInBrowser({ ...scope, path: targetPath }).catch(report)}
                   >
                     <FileViewerIcon name="externalLink" />
@@ -638,7 +642,7 @@ export function FileViewerModal({
                   title={
                     primaryEditor
                       ? `${t("fileViewer.openWithEditor", { editor: primaryEditor.displayName })}${shortcut ? ` (${shortcut})` : ""}`
-                      : t("fileViewer.desktopOnlyHint")
+                      : localOnlyHint
                   }
                   aria-label={t("fileViewer.openWithEditor", { editor: primaryLabel })}
                   onClick={() => primaryEditor && openWith(primaryEditor.kind)}
@@ -665,7 +669,7 @@ export function FileViewerModal({
                         role="menuitem"
                         className="fv-editor-item"
                         disabled={!editor.available}
-                        title={editor.available ? undefined : t("fileViewer.desktopOnlyHint")}
+                        title={editor.available ? undefined : localOnlyHint}
                         onClick={() => openWith(editor.kind)}
                       >
                         <EditorIcon kind={editor.kind} />
@@ -680,7 +684,7 @@ export function FileViewerModal({
                       role="menuitem"
                       className="fv-editor-item"
                       disabled={!desktop}
-                      title={desktop ? undefined : t("fileViewer.desktopOnlyHint")}
+                      title={desktop ? undefined : localOnlyHint}
                       onClick={reveal}
                     >
                       <EditorIcon kind="explorer" />

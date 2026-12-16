@@ -64,6 +64,8 @@ export interface SidebarProps {
   onManagePeerGroup?: () => void;
   /** 指定した接続先 PC での新規セッション作成を要求する。未指定なら作成ボタンを出さない。 */
   onNewPeerSession?: (peerId: string) => void;
+  /** 自端末のプロバイダー設定を開く。新規セッション作成モーダルのドライバー段階に設定ボタンを出す。 */
+  onOpenProviderSettings?: () => void;
 }
 
 export type DropPosition = "before" | "after" | "inside";
@@ -319,6 +321,7 @@ export function Sidebar({
   peerGroup,
   onManagePeerGroup,
   onNewPeerSession,
+  onOpenProviderSettings,
 }: SidebarProps) {
   const { t } = useTranslation();
   const { store } = useCore();
@@ -1390,6 +1393,13 @@ export function Sidebar({
               setCreating(null);
               openSession(session);
             }}
+            onOpenProviderSettings={
+              onOpenProviderSettings &&
+              (() => {
+                setCreating(null);
+                onOpenProviderSettings();
+              })
+            }
           />
         </Suspense>
       )}

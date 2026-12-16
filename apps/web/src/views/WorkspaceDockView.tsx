@@ -18,7 +18,15 @@ import {
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
-import { isPeerScopedId, parsePeerScopedId, selectAnySession, useCore, useCoreState, type CoreState } from "../core-store";
+import {
+  isPeerScopedId,
+  parsePeerScopedId,
+  selectAnySession,
+  selectAnyWorkspace,
+  useCore,
+  useCoreState,
+  type CoreState,
+} from "../core-store";
 import { getDockPanelExtension } from "../extensions";
 import { AgentSessionPanel, PaneActionButtons } from "../panels/AgentSessionPanel";
 import {
@@ -77,7 +85,7 @@ function panelTitle(ref: DockPanelRef, state: CoreState, t: TFunction): string {
     }
     case "diff": {
       const worktree = state.worktreesByWorkspace[ref.workspaceId]?.find((w) => w.path === ref.worktreePath);
-      const name = worktree?.branch ?? shellName(ref.worktreePath ?? state.workspaces[ref.workspaceId]?.root_path ?? "");
+      const name = worktree?.branch ?? shellName(ref.worktreePath ?? selectAnyWorkspace(state, ref.workspaceId)?.root_path ?? "");
       return t("diff.title", { name });
     }
     case "extension":
@@ -346,11 +354,11 @@ function WorkspaceDockInner({
     [save],
   );
 
-  // ピアセッションは別 PC のワークスペースに属するため、表示中のワークスペースの Dock へそのまま開く。
+  // ピアのセッション・差分は別 PC のワークスペースに属するため、表示中のワークスペースの Dock へそのまま開く。
   useEffect(() => {
     if (!openRequest) return;
     const peerSession = openRequest.ref.kind === "session" && isPeerScopedId(openRequest.ref.sessionId);
-    if (openRequest.workspaceId !== workspaceId && !peerSession) return;
+    if (openRequest.workspaceId !== workspaceId && !peerSession && !isPeerScopedId(openRequest.workspaceId)) return;
     setLayout((current) => openPanelInLayout(current, dockPanelDescriptor(openRequest.ref), openRequest.mode));
     onOpenHandled(openRequest.nonce);
   }, [openRequest, onOpenHandled, workspaceId]);

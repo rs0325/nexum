@@ -1203,7 +1203,8 @@
     "scopeShared": "Shared",
     "scopeSession": "This session",
     "selectSessionHint": "Select a session to view items scoped to this session.",
-    "noWorkspaceHint": "Workspace-specific items are unavailable for sessions without a workspace."
+    "noWorkspaceHint": "Workspace-specific items are unavailable for sessions without a workspace.",
+    "peerTerminalHint": "This session runs on the connected PC {{name}}. Terminals cannot be started from here."
   },
   "composer": {
     "placeholder": "Ask anything. @ for files, $ for skills, / for commands",
@@ -1624,7 +1625,8 @@
     "binaryNotice": "Binary file ({{size}}) cannot be displayed as text.",
     "truncatedNotice": "File is large; showing the beginning only (total {{size}}).",
     "closeTab": "Close tab",
-    "desktopOnlyHint": "Available in the desktop app only"
+    "desktopOnlyHint": "Available in the desktop app only",
+    "peerLocalOnlyHint": "Files on a connected PC can't be opened in apps on this device"
   },
   "integratedBrowser": {
     "title": "Integrated Browser",

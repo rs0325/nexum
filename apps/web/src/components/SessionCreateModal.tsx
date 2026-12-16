@@ -251,6 +251,9 @@ export default function SessionCreateModal({
           workspace_id: workspaceId,
           driver_id: option.id!,
           permission_mode: permissionMode,
+          ...(effectiveWorkspaceId && effectiveWorkspaceId !== peerScratchId && initialWorktreePath
+            ? { worktree_path: initialWorktreePath }
+            : {}),
           ...(initialTitle ? { title: initialTitle } : {}),
         });
         onCreated(session);
