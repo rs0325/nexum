@@ -681,3 +681,97 @@
   border-color: color-mix(in srgb, var(--nx-status-error) 45%, transparent);
   color: var(--nx-status-error);
 }
+
+/* --- PC グループ（接続先 PC のセッション） --- */
+
+.nx-sb-peer-group {
+  margin-top: var(--nx-space-1);
+  padding: var(--nx-space-1) 0 var(--nx-space-2);
+  border-top: 1px solid var(--nx-border);
+}
+
+.nx-sb-peer-section-header .nx-sb-group-main svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--nx-text-muted);
+}
+
+.nx-sb-peer-online {
+  flex: none;
+  color: var(--nx-text-muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.nx-sb-peer-members {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.nx-sb-peer-member-header {
+  padding-left: var(--nx-space-2);
+}
+
+.nx-sb-peer-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--nx-radius-full);
+  background: var(--nx-text-muted);
+  opacity: 0.6;
+}
+
+.nx-sb-peer-dot[data-status="online"] {
+  background: var(--nx-status-done);
+  opacity: 1;
+}
+
+.nx-sb-peer-dot[data-status="connecting"] {
+  background: var(--nx-status-attention);
+  opacity: 1;
+}
+
+.nx-sb-peer-pill {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-full);
+  color: var(--nx-text-muted);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.nx-sb-peer-pill[data-status="connecting"] {
+  border-color: color-mix(in srgb, var(--nx-status-attention) 45%, transparent);
+  color: var(--nx-status-attention);
+}
+
+.nx-sb-peer-member .nx-sb-session {
+  padding-left: calc(var(--nx-space-3) + var(--nx-space-2));
+}
+
+.nx-sb-peer-member[data-status="offline"] .nx-sb-session-main {
+  opacity: 0.8;
+}
+
+.nx-sb-peer-empty {
+  margin: 0;
+  padding: var(--nx-space-1) var(--nx-space-3) var(--nx-space-1) calc(var(--nx-space-3) + var(--nx-space-3));
+  color: var(--nx-text-muted);
+  font-size: 11px;
+}
+
+.nx-sb-peer-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--nx-space-2);
+  padding-bottom: var(--nx-space-1);
+}
+
+.nx-sb-peer-empty-state .button {
+  margin-left: calc(var(--nx-space-3) + var(--nx-space-3));
+  font-size: 11px;
+}

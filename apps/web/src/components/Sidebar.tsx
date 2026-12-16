@@ -1,4 +1,13 @@
-import type { GlossaryScopeTarget, ProjectRecord, SessionSummary, WorkspaceRecord } from "@nexum/rpc-types";
+import type {
+  GlossaryScopeTarget,
+  PeerGroupStatusResult,
+  PeerMemberSummary,
+  PeerMemberStatus,
+  PeerSessionRecord,
+  ProjectRecord,
+  SessionSummary,
+  WorkspaceRecord,
+} from "@nexum/rpc-types";
 import {
   lazy,
   Suspense,
@@ -49,11 +58,48 @@ export interface SidebarProps {
   openSessionIds?: readonly string[];
   /** 「ワークスペースなし」の新規セッション作成を要求する。未指定ならサイドバー内の作成モーダルを開く。 */
   onNewScratchSession?: () => void;
+  /** PC グループの状態。`group` があるときだけ接続先 PC のセッションを専用セクションに表示する。 */
+  peerGroup?: PeerGroupStatusResult | null;
+  /** PC グループ設定を開く。未指定なら管理ボタンを出さない。 */
+  onManagePeerGroup?: () => void;
+  /** 指定した接続先 PC での新規セッション作成を要求する。未指定なら作成ボタンを出さない。 */
+  onNewPeerSession?: (peerId: string) => void;
 }
 
 export type DropPosition = "before" | "after" | "inside";
 
 const DRAG_MIME = "application/x-nexum-sidebar";
+const PEER_COLLAPSE_KEY = "nexum.sidebar.peerCollapsed";
+const NO_PEER_SESSIONS: PeerSessionRecord[] = [];
+const PEER_STATUS_LABELS: Record<PeerMemberStatus, string> = {
+  online: "peerGroup.sidebarPeerOnline",
+  connecting: "peerGroup.sidebarPeerConnecting",
+  offline: "peerGroup.sidebarPeerOffline",
+  revoked: "peerGroup.sidebarPeerRevoked",
+};
+
+/** PC グループ全体（`section`）と接続先 PC ごと（`peers`）の折りたたみ状態。 */
+interface PeerCollapse {
+  section: boolean;
+  peers: string[];
+}
+
+function readPeerCollapse(): PeerCollapse {
+  try {
+    const value = JSON.parse(localStorage.getItem(PEER_COLLAPSE_KEY) ?? "null") as Partial<PeerCollapse> | null;
+    return { section: value?.section === true, peers: Array.isArray(value?.peers) ? value.peers : [] };
+  } catch {
+    return { section: false, peers: [] };
+  }
+}
+
+function writePeerCollapse(value: PeerCollapse) {
+  try {
+    localStorage.setItem(PEER_COLLAPSE_KEY, JSON.stringify(value));
+  } catch {
+    // 保存できない環境ではメモリ上の状態だけで動かす。
+  }
+}
 
 /** プロジェクトのカラーパレット。色未指定のグループは名前のハッシュでここから選ぶ。 */
 export const PROJECT_COLORS = ["#6366F1", "#0EA5E9", "#10B981", "#F59E0B", "#EF4444", "#EC4899", "#8B5CF6", "#14B8A6"];
@@ -270,6 +316,9 @@ export function Sidebar({
   activeSessionId,
   openSessionIds,
   onNewScratchSession,
+  peerGroup,
+  onManagePeerGroup,
+  onNewPeerSession,
 }: SidebarProps) {
   const { t } = useTranslation();
   const { store } = useCore();
@@ -294,11 +343,21 @@ export function Sidebar({
   const [drop, setDrop] = useState<DropState>(null);
   const drag = useRef<DragItem | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [peerCollapse, setPeerCollapse] = useState(readPeerCollapse);
   const labels = useTimeLabels();
 
   const sessions = useMemo(() => Object.values(sessionMap), [sessionMap]);
-  const hasRunning = sessions.some((s) => s.status === "running");
-  const now = useNow(sessions.length === 0 ? null : hasRunning ? 1000 : 30_000);
+  const peerMembers = useMemo(
+    () => (peerGroup?.group ? peerGroup.members.filter((m) => !m.is_self && m.status !== "revoked") : []),
+    [peerGroup],
+  );
+  const activePeerIds = useMemo(() => new Set(peerMembers.map((m) => m.peer_id)), [peerMembers]);
+  const peerSessions = useMemo(
+    () => (peerGroup?.group ? peerGroup.peer_sessions.filter((r) => activePeerIds.has(r.peer_id)) : NO_PEER_SESSIONS),
+    [peerGroup, activePeerIds],
+  );
+  const hasRunning = sessions.some((s) => s.status === "running") || peerSessions.some((r) => r.session.status === "running");
+  const now = useNow(sessions.length + peerSessions.length === 0 ? null : hasRunning ? 1000 : 30_000);
   const closeMenu = useCallback(() => setMenu(null), []);
   const closeProjectModal = useCallback(() => setEditingProject(null), []);
 
@@ -343,10 +402,39 @@ export function Sidebar({
     });
   }, [sessions, tokens, driverNames, workspaces, projectById, worktreesByWorkspace]);
 
+  const peerWorkspaceNames = useMemo(
+    () =>
+      new Map(
+        (peerGroup?.peer_workspaces ?? [])
+          .filter((r) => activePeerIds.has(r.peer_id))
+          .map((r) => [`${r.peer_id}:${r.workspace.workspace_id}`, r.workspace.is_scratch ? t("sidebar.noWorkspace") : r.workspace.name]),
+      ),
+    [peerGroup, activePeerIds, t],
+  );
+  const peerMatched = useMemo(() => {
+    if (tokens.length === 0) return peerSessions;
+    return peerSessions.filter(({ peer_id, peer_name, session }) => {
+      const haystack = [
+        session.title,
+        peer_name,
+        peerWorkspaceNames.get(`${peer_id}:${session.workspace_id}`),
+        driverNames.get(session.driver_id),
+        session.driver_id,
+        session.harness_name,
+        session.model_override,
+      ]
+        .filter(Boolean)
+        .join("\n")
+        .toLowerCase();
+      return tokens.every((token) => haystack.includes(token));
+    });
+  }, [peerSessions, tokens, peerWorkspaceNames, driverNames]);
+
   const counts = useMemo(() => {
-    const completed = matched.filter((s) => s.completed_at_ms !== undefined).length;
-    return { active: matched.length - completed, completed };
-  }, [matched]);
+    const all = [...matched, ...peerMatched.map((r) => r.session)];
+    const completed = all.filter((s) => s.completed_at_ms !== undefined).length;
+    return { active: all.length - completed, completed };
+  }, [matched, peerMatched]);
   const visibleIds = useMemo(
     () => new Set(matched.filter((s) => (s.completed_at_ms !== undefined) === (tab === "completed")).map((s) => s.session_id)),
     [matched, tab],
@@ -552,9 +640,41 @@ export function Sidebar({
     return [...common, collapse];
   };
 
+  const splitItems = (session: SessionSummary): ContextMenuItem[] =>
+    onOpenSplit
+      ? [
+          {
+            id: "split-right",
+            label: t("sidebar.openSplitRight"),
+            icon: "sidebarRight",
+            onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "right"),
+          },
+          {
+            id: "split-down",
+            label: t("sidebar.openSplitDown"),
+            icon: "chevronDown",
+            onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "down"),
+          },
+        ]
+      : [];
+
+  const completedItem = (session: SessionSummary): ContextMenuItem => {
+    const completed = session.completed_at_ms !== undefined;
+    return {
+      id: "completed",
+      label: completed ? t("sidebar.restoreActive") : t("sidebar.markCompleted"),
+      icon: completed ? "refresh" : "checkCircle",
+      onSelect: () => run(() => store.setSessionCompleted(session.session_id, !completed)),
+    };
+  };
+
+  const stopItems = (session: SessionSummary): ContextMenuItem[] =>
+    session.status === "running"
+      ? [{ id: "stop", label: t("sidebar.stopSession"), icon: "stop", onSelect: () => run(() => store.stopSession(session.session_id)) }]
+      : [];
+
   const sessionMenu = (group: SidebarGroup, session: SessionSummary): ContextMenuItem[] => {
     const index = group.visible.findIndex((s) => s.session_id === session.session_id);
-    const completed = session.completed_at_ms !== undefined;
     const moveTargets: ContextMenuItem[] = [
       ...projects.map((project) => ({
         id: `project:${project.project_id}`,
@@ -577,34 +697,13 @@ export function Sidebar({
       sessions.some((item) => item.session_id === activeSessionId && item.workspace_id === activeId);
     const canSplitThisSession =
       activeInCurrentWorkspace && session.workspace_id === activeId && session.session_id !== activeSessionId;
-    const split: ContextMenuItem[] =
-      onOpenSplit && canSplitThisSession
-        ? [
-            {
-              id: "split-right",
-              label: t("sidebar.openSplitRight"),
-              icon: "sidebarRight",
-              onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "right"),
-            },
-            {
-              id: "split-down",
-              label: t("sidebar.openSplitDown"),
-              icon: "chevronDown",
-              onSelect: () => onOpenSplit(session.workspace_id, session.session_id, "down"),
-            },
-          ]
-        : [];
+    const split = canSplitThisSession ? splitItems(session) : [];
     return [
       { id: "open", label: t("sidebar.open", { defaultValue: "開く" }), icon: "chat", onSelect: () => openSession(session) },
       ...split,
       { id: "rename", label: t("sidebar.rename"), icon: "edit", onSelect: () => setRenaming({ kind: "session", id: session.session_id }) },
       { id: "move-project", label: t("sidebar.moveToProject"), icon: "project", children: moveTargets },
-      {
-        id: "completed",
-        label: completed ? t("sidebar.restoreActive") : t("sidebar.markCompleted"),
-        icon: completed ? "refresh" : "checkCircle",
-        onSelect: () => run(() => store.setSessionCompleted(session.session_id, !completed)),
-      },
+      completedItem(session),
       { id: "up", label: t("sidebar.moveUp"), icon: "chevronUp", disabled: index <= 0, onSelect: () => shiftSession(group, session, -1) },
       {
         id: "down",
@@ -619,9 +718,7 @@ export function Sidebar({
         session_id: session.session_id,
         ...(session.project_id ? { project_id: session.project_id } : {}),
       }),
-      ...(session.status === "running"
-        ? [{ id: "stop", label: t("sidebar.stopSession"), icon: "stop" as const, onSelect: () => run(() => store.stopSession(session.session_id)) }]
-        : []),
+      ...stopItems(session),
       { type: "separator" },
       { id: "delete", label: t("sidebar.deleteSession"), icon: "trash", danger: true, onSelect: () => removeSession(session) },
     ];
@@ -929,6 +1026,237 @@ export function Sidebar({
     );
   };
 
+  // --- PC グループ（接続先 PC のセッション） -----------------------------------------
+
+  const peerPending = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { item } of peerGroup?.peer_attentions ?? []) {
+      if (item.status === "pending") counts.set(item.session_id, (counts.get(item.session_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [peerGroup]);
+  const peerVisible = useMemo(() => {
+    const byPeer = new Map<string, PeerSessionRecord[]>();
+    const shown = peerMatched
+      .filter((r) => (r.session.completed_at_ms !== undefined) === (tab === "completed"))
+      .sort((a, b) => a.session.sort_order - b.session.sort_order || b.session.updated_at_ms - a.session.updated_at_ms);
+    for (const record of shown) byPeer.set(record.peer_id, [...(byPeer.get(record.peer_id) ?? []), record]);
+    return byPeer;
+  }, [peerMatched, tab]);
+  const shownPeerMembers = searching ? peerMembers.filter((m) => (peerVisible.get(m.peer_id)?.length ?? 0) > 0) : peerMembers;
+
+  const updatePeerCollapse = (next: PeerCollapse) => {
+    setPeerCollapse(next);
+    writePeerCollapse(next);
+  };
+  const togglePeerSection = () => updatePeerCollapse({ ...peerCollapse, section: !peerCollapse.section });
+  const togglePeer = (peerId: string) =>
+    updatePeerCollapse({
+      ...peerCollapse,
+      peers: peerCollapse.peers.includes(peerId) ? peerCollapse.peers.filter((id) => id !== peerId) : [...peerCollapse.peers, peerId],
+    });
+
+  const openPeerSession = (session: SessionSummary) => onOpen(session.workspace_id, { kind: "session", sessionId: session.session_id });
+
+  /** 接続先 PC のセッションはローカルのプロジェクト割り当て・並べ替えを持たないため、それ以外の操作だけを出す。 */
+  const peerSessionMenu = (session: SessionSummary): ContextMenuItem[] => [
+    { id: "open", label: t("sidebar.open", { defaultValue: "開く" }), icon: "chat", onSelect: () => openPeerSession(session) },
+    ...(activeSessionId && activeSessionId !== session.session_id ? splitItems(session) : []),
+    { id: "rename", label: t("sidebar.rename"), icon: "edit", onSelect: () => setRenaming({ kind: "session", id: session.session_id }) },
+    completedItem(session),
+    ...stopItems(session),
+    { type: "separator" },
+    { id: "delete", label: t("sidebar.deleteSession"), icon: "trash", danger: true, onSelect: () => removeSession(session) },
+  ];
+
+  const renderPeerSession = ({ peer_id, session }: PeerSessionRecord) => {
+    const tone = sessionTone(session, timelines[session.session_id]);
+    const pending = peerPending.get(session.session_id) ?? 0;
+    const workspaceLabel = peerWorkspaceNames.get(`${peer_id}:${session.workspace_id}`);
+    const lastActivity = session.last_output_at_ms ?? session.updated_at_ms;
+    const startedAt = session.last_turn_started_at_ms ?? session.updated_at_ms;
+    const items = () => peerSessionMenu(session);
+    const renamingSession = renaming?.kind === "session" && renaming.id === session.session_id;
+    const isSelected = activeSessionId !== null && activeSessionId !== undefined && session.session_id === activeSessionId;
+    const isSplitOpen = !isSelected && Boolean(openSessionIds?.includes(session.session_id));
+    return (
+      <li
+        key={session.session_id}
+        className="nx-sb-session nx-sb-peer-session"
+        data-selected={isSelected || undefined}
+        aria-current={isSelected || undefined}
+        data-split-open={isSplitOpen || undefined}
+        onContextMenu={(e) => openMenu(e, session.title, items())}
+      >
+        {renamingSession ? (
+          <div className="nx-sb-session-main">
+            <InlineRename value={session.title} onCommit={commitRename} onCancel={() => setRenaming(null)} />
+          </div>
+        ) : (
+          <button type="button" className="nx-sb-session-main" onClick={() => openPeerSession(session)}>
+            <span className="nx-sb-session-body">
+              <span className="nx-sb-session-title">
+                <span className="tone-dot" data-tone={tone} title={t(`sessionStatus.${tone}`)} />
+                <span className="nx-sb-session-title-text">{session.title}</span>
+              </span>
+              <span className="nx-sb-session-meta">
+                <ModelIcon model={session.model_override} driverId={session.driver_id} size={14} />
+                <span className="nx-sb-ellipsis nx-sb-model" title={driverNames.get(session.driver_id) ?? session.driver_id}>
+                  {formatSessionModelEffort(
+                    session.model_override,
+                    session.reasoning_effort,
+                    session.driver_id,
+                    session.model_override ? undefined : driverNames.get(session.driver_id),
+                  )}
+                </span>
+                {workspaceLabel && <span className="nx-sb-ws-badge">{workspaceLabel}</span>}
+                <span className="nx-sb-spacer" />
+                {session.status === "running" ? (
+                  <span className="nx-sb-running">{labels.working(now - startedAt)}</span>
+                ) : (
+                  <time className="nx-sb-elapsed" dateTime={new Date(lastActivity).toISOString()} title={labels.exact(lastActivity)}>
+                    {labels.elapsed(now - lastActivity)}
+                  </time>
+                )}
+              </span>
+            </span>
+          </button>
+        )}
+        {isSplitOpen && (
+          <span className="nx-sb-split-badge" title={t("sidebar.splitBadge")} aria-label={t("sidebar.splitBadge")} role="img">
+            <Icon name="splitVertical" />
+          </span>
+        )}
+        {pending > 0 && (
+          <span className="count-badge" title={t("sessions.pendingAttention", { count: pending })}>
+            {pending}
+          </span>
+        )}
+        <button
+          type="button"
+          className="icon-button ghost nx-sb-reveal"
+          aria-label={t("sidebar.moreActions", { defaultValue: "{{name}} の操作", name: session.title })}
+          aria-haspopup="menu"
+          onClick={(e) => openMenu(e, session.title, items())}
+        >
+          <Icon name="moreHorizontal" />
+        </button>
+      </li>
+    );
+  };
+
+  const renderPeerMember = (member: PeerMemberSummary) => {
+    const visible = peerVisible.get(member.peer_id) ?? [];
+    const collapsed = !searching && peerCollapse.peers.includes(member.peer_id);
+    const bodyId = `nx-sb-peer-${member.peer_id}`;
+    const statusLabel = t(PEER_STATUS_LABELS[member.status]);
+    return (
+      <li key={member.peer_id} className="nx-sb-peer-member" data-status={member.status}>
+        <div className="nx-sb-group-header nx-sb-peer-member-header">
+          <button
+            type="button"
+            className="icon-button ghost nx-sb-chevron"
+            aria-expanded={!collapsed}
+            aria-controls={bodyId}
+            aria-label={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+            onClick={() => togglePeer(member.peer_id)}
+          >
+            <span className="nx-collapsible-chevron" data-open={!collapsed}>
+              <Icon name="chevronRight" />
+            </span>
+          </button>
+          <button type="button" className="nx-sb-group-main" onClick={() => togglePeer(member.peer_id)}>
+            <span className="nx-sb-peer-dot" data-status={member.status} title={statusLabel} />
+            <span className="nx-sb-group-name">{member.display_name}</span>
+          </button>
+          {member.status !== "online" && (
+            <span className="nx-sb-peer-pill" data-status={member.status}>
+              {statusLabel}
+            </span>
+          )}
+          <span className="nx-sb-count">{visible.length}</span>
+          {onNewPeerSession && (
+            <button
+              type="button"
+              className="icon-button ghost"
+              aria-label={t("peerGroup.sidebarNewSession")}
+              title={t("peerGroup.sidebarNewSession")}
+              disabled={member.status !== "online"}
+              onClick={() => onNewPeerSession(member.peer_id)}
+            >
+              <Icon name="plus" />
+            </button>
+          )}
+        </div>
+        <Collapsible id={bodyId} open={!collapsed}>
+          {visible.length > 0 ? (
+            <ul className="nx-sb-sessions">{visible.map(renderPeerSession)}</ul>
+          ) : (
+            <p className="nx-sb-peer-empty">{t("peerGroup.sidebarNoSessions")}</p>
+          )}
+        </Collapsible>
+      </li>
+    );
+  };
+
+  const renderPeerSection = () => {
+    const group = peerGroup?.group;
+    if (!group || (searching && shownPeerMembers.length === 0)) return null;
+    const title = group.name || t("peerGroup.sidebarGroupTitle");
+    const online = peerMembers.filter((m) => m.status === "online").length;
+    const collapsed = !searching && peerCollapse.section;
+    return (
+      <section className="nx-sb-peer-group" aria-label={title}>
+        <div className="nx-sb-group-header nx-sb-peer-section-header">
+          <button
+            type="button"
+            className="icon-button ghost nx-sb-chevron"
+            aria-expanded={!collapsed}
+            aria-controls="nx-sb-peer-body"
+            aria-label={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+            onClick={togglePeerSection}
+          >
+            <span className="nx-collapsible-chevron" data-open={!collapsed}>
+              <Icon name="chevronRight" />
+            </span>
+          </button>
+          <button type="button" className="nx-sb-group-main" onClick={togglePeerSection}>
+            <Icon name="server" />
+            <span className="nx-sb-group-name">{title}</span>
+          </button>
+          {peerMembers.length > 0 && (
+            <span className="nx-sb-peer-online">{t("peerGroup.sidebarOnlineCount", { online, total: peerMembers.length })}</span>
+          )}
+          {onManagePeerGroup && (
+            <button
+              type="button"
+              className="icon-button ghost"
+              aria-label={t("peerGroup.sidebarManageAction")}
+              title={t("peerGroup.sidebarManageAction")}
+              onClick={onManagePeerGroup}
+            >
+              <Icon name="settings" />
+            </button>
+          )}
+        </div>
+        <Collapsible id="nx-sb-peer-body" open={!collapsed}>
+          {peerMembers.length === 0 ? (
+            <div className="nx-sb-peer-empty-state">
+              <p className="nx-sb-peer-empty">{t("peerGroup.sidebarGroupEmpty")}</p>
+              {onManagePeerGroup && (
+                <button type="button" className="button" onClick={onManagePeerGroup}>
+                  {t("peerGroup.sidebarManageAction")}
+                </button>
+              )}
+            </div>
+          ) : (
+            <ul className="nx-sb-peer-members">{shownPeerMembers.map(renderPeerMember)}</ul>
+          )}
+        </Collapsible>
+      </section>
+    );
+  };
+
   const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape" && query) {
       event.preventDefault();
@@ -1021,10 +1349,11 @@ export function Sidebar({
         {workspaceOrder.length === 0 ? (
           <p className="side-empty">{t("workspaces.empty")}</p>
         ) : shownGroups.length === 0 ? (
-          <p className="side-empty">{t("sidebar.noMatches")}</p>
+          (!peerGroup?.group || shownPeerMembers.length === 0) && <p className="side-empty">{t("sidebar.noMatches")}</p>
         ) : (
           <ul className="nx-sb-groups">{shownGroups.map(renderGroup)}</ul>
         )}
+        {renderPeerSection()}
       </div>
       <footer className="nx-sb-footer">
         <button

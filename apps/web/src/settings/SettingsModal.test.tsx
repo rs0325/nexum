@@ -7,6 +7,8 @@ import i18n from "../i18n";
 import { reloadKeybindsForTests, setKeybind } from "../keybindings/keybindStore";
 import { getSoundSettings, resetSoundSettingsForTests } from "../sound/soundSettingsStore";
 import * as synth from "../sound/soundSynth";
+import { CoreProvider, CoreStore } from "../core-store";
+import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import SettingsModal from "./SettingsModal";
 
 function renderModal(props: Partial<ComponentProps<typeof SettingsModal>> = {}) {
@@ -35,6 +37,7 @@ const WEB_TABS = [
   "通知サウンド",
   "略語・用語辞書",
   "遠隔アクセス",
+  "PC グループ",
   "会話の引き継ぎ",
   "アプリ情報・ライセンス",
 ];
@@ -55,7 +58,7 @@ afterEach(async () => {
 });
 
 describe("SettingsModal", () => {
-  it("縦タブで 9 タブを表示し、Web / PWA では閉じ方タブを出さない", () => {
+  it("縦タブで 10 タブを表示し、Web / PWA では閉じ方タブを出さない", () => {
     const { container, onClose } = renderModal();
     expect(container.ownerDocument.querySelector('[data-settings-modal-root="true"]')).not.toBeNull();
     expect(screen.getByRole("dialog", { name: "設定" }).getAttribute("aria-modal")).toBe("true");
@@ -67,11 +70,11 @@ describe("SettingsModal", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("デスクトップでは閉じ方タブを含む 10 タブを表示する", () => {
+  it("デスクトップでは閉じ方タブを含む 11 タブを表示する", () => {
     mockDesktopClose();
     renderModal();
     const tabs = within(screen.getByRole("tablist")).getAllByRole("tab").map((tab) => tab.textContent);
-    expect(tabs).toEqual([...WEB_TABS.slice(0, 8), "閉じ方・常駐", "アプリ情報・ライセンス"]);
+    expect(tabs).toEqual([...WEB_TABS.slice(0, 9), "閉じ方・常駐", "アプリ情報・ライセンス"]);
   });
 
   it("上下・Home・End キーでタブを移動し、選択とフォーカスを追従させる", () => {
@@ -91,6 +94,39 @@ describe("SettingsModal", () => {
     expect(document.activeElement).toBe(general);
     fireEvent.keyDown(general, { key: "End" });
     expect(screen.getByRole("tab", { name: "アプリ情報・ライセンス" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("PC グループタブへ矢印キーとクリックで移動し、既定では PeerGroupSettingsPanel を遅延読み込みする", async () => {
+    const callRpc = vi.fn(async () => ({
+      local_peer: { peer_id: "peer-local", display_name: "Main PC", detected_lan_urls: [], lan_listener_active: false },
+      members: [],
+      peer_workspaces: [],
+      peer_sessions: [],
+      peer_attentions: [],
+    })) as unknown as RpcCaller;
+    const store = new CoreStore(callRpc);
+    render(
+      <CoreProvider value={{ store, connection: { callRpc } as DaemonConnection }}>
+        <SettingsModal onClose={vi.fn()} initialTab="remoteAccess" />
+      </CoreProvider>,
+    );
+    const remote = screen.getByRole("tab", { name: "遠隔アクセス" });
+    remote.focus();
+    fireEvent.keyDown(remote, { key: "ArrowDown" });
+    const peerGroup = screen.getByRole("tab", { name: "PC グループ" });
+    expect(peerGroup.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(peerGroup);
+    expect(await screen.findByText("新しい PC グループを作成")).toBeTruthy();
+    expect(callRpc).toHaveBeenCalledWith("peer_group.status");
+    fireEvent.keyDown(peerGroup, { key: "ArrowDown" });
+    expect(screen.getByRole("tab", { name: "会話の引き継ぎ" }).getAttribute("aria-selected")).toBe("true");
+    openTab("PC グループ");
+    expect(peerGroup.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("renderPeerGroupTab を渡すと PC グループタブはその描画を優先する", () => {
+    renderModal({ initialTab: "peerGroup", renderPeerGroupTab: () => <p>custom peer panel</p> });
+    expect(screen.getByRole("tabpanel").textContent).toBe("custom peer panel");
   });
 
   it("バックドロップクリックで閉じ、ダイアログ内クリックでは閉じない", () => {
