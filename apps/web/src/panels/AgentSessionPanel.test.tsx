@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { NormalizedAgentEvent, PersistedSessionEvent, ProviderConnectionView, SessionSummary } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -234,6 +235,197 @@ describe("AgentSessionPanel", () => {
     fireEvent.click(within(user).getByRole("button", { name: "編集（再送信）" }));
     expect(prompt.value).toBe("README を **要約** して");
     expect(document.activeElement).toBe(prompt);
+  });
+
+  it("送信済みプロンプトを個別に折りたたみ、1 行要約を出してもコピー・編集は開閉に影響しない", async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const events = [
+      persisted(1, { kind: "user_message", turn_id: "t1", content: "一行目\n\n  二行目" }),
+      ...HISTORY.slice(1),
+    ];
+    const { prompt } = await mount("claude-cli", { events });
+    const user = await waitFor(() => document.querySelector<HTMLElement>('[data-role="user"]')!);
+    const toggle = within(user).getByRole("button", { name: "あなたのメッセージを折りたたむ" });
+    const body = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(body.dataset.open).toBe("true");
+    expect(user.querySelector(".message-preview")).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.getAttribute("aria-label")).toBe("あなたのメッセージを展開する");
+    expect(user.dataset.collapsed).toBe("true");
+    expect(body.dataset.open).toBe("false");
+    expect(body.getAttribute("aria-hidden")).toBe("true");
+    expect(body.hasAttribute("inert")).toBe(true);
+    expect(body.querySelector(".message-body")!.textContent).toBe("一行目\n\n  二行目");
+    const previewEl = user.querySelector<HTMLElement>(".message-preview")!;
+    expect(previewEl.textContent).toBe("一行目 二行目");
+    expect(toggle.getAttribute("aria-describedby")).toBe(previewEl.id);
+
+    fireEvent.click(within(user).getByRole("button", { name: "コピー" }));
+    await within(user).findByText("コピーしました");
+    expect(writeText).toHaveBeenCalledWith("一行目\n\n  二行目");
+    fireEvent.click(within(user).getByRole("button", { name: "編集（再送信）" }));
+    expect(prompt.value).toContain("一行目");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(toggle);
+    expect(user.dataset.collapsed).toBeUndefined();
+    expect(body.hasAttribute("inert")).toBe(false);
+    expect(user.querySelector(".message-preview")).toBeNull();
+  });
+
+  it("アシスタント出力を個別に折りたたむと本文・作業経過・メタ情報を隠し、要対応の通知は表示したままにする", async () => {
+    const events = [
+      ...WORK_HISTORY.slice(0, 9),
+      persisted(10, { kind: "attention_required", turn_id: "t1", attention_id: "a1", reason: "approval", title: "Bash の実行承認" }),
+      persisted(11, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+    ];
+    await mount("claude-cli", { events });
+    const assistant = await waitFor(() => document.querySelector<HTMLElement>('[data-role="assistant"]')!);
+    const toggle = within(assistant).getByRole("button", { name: "アシスタントのメッセージを折りたたむ" });
+    const body = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(body.querySelector(".work-group")).toBeTruthy();
+    expect(body.querySelector(".turn-meta")).toBeTruthy();
+    expect(body.textContent).toContain("結果です");
+
+    fireEvent.click(toggle);
+    expect(assistant.dataset.collapsed).toBe("true");
+    expect(body.dataset.open).toBe("false");
+    expect(body.hasAttribute("inert")).toBe(true);
+    expect(assistant.querySelector(".message-preview")!.textContent).toBe("結果です");
+    const notice = assistant.querySelector<HTMLElement>('[data-tone="attention"]')!;
+    expect(notice.textContent).toContain("Bash の実行承認");
+    expect(body.contains(notice)).toBe(false);
+
+    fireEvent.click(toggle);
+    expect(body.dataset.open).toBe("true");
+    expect(assistant.querySelector(".message-preview")).toBeNull();
+  });
+
+  it("本文の無いアシスタント出力は折りたたみ時に思考プロセスを要約として示す", async () => {
+    await mount("claude-cli", { events: [...WORK_HISTORY.slice(0, 3), WORK_HISTORY[9]] });
+    const assistant = await waitFor(() => document.querySelector<HTMLElement>('[data-role="assistant"]')!);
+    fireEvent.click(within(assistant).getByRole("button", { name: "アシスタントのメッセージを折りたたむ" }));
+    expect(assistant.querySelector(".message-preview")!.textContent).toBe("思考プロセス");
+  });
+
+  it("ヘッダの一括操作で全ターンのメッセージを折りたたみ・展開し、その後も個別に開閉できる", async () => {
+    const events = [
+      ...HISTORY,
+      persisted(5, { kind: "user_message", turn_id: "t2", content: "次の質問" }),
+      persisted(6, { kind: "turn_started", turn_id: "t2" }),
+      persisted(7, { kind: "text_delta", turn_id: "t2", delta: "次の回答" }),
+      persisted(8, { kind: "turn_finished", turn_id: "t2", stop_reason: "completed" }),
+    ];
+    await mount("claude-cli", { events });
+    await waitFor(() => expect(document.querySelectorAll(".message")).toHaveLength(4));
+    const messages = () => Array.from(document.querySelectorAll<HTMLElement>(".message"));
+    const header = document.querySelector<HTMLElement>(".agent-header")!;
+
+    const collapseAll = within(header).getByRole("button", { name: "すべて折りたたむ" });
+    expect(collapseAll.dataset.collapsed).toBeUndefined();
+    fireEvent.click(collapseAll);
+    expect(messages().every((message) => message.dataset.collapsed === "true")).toBe(true);
+    const expandAll = within(header).getByRole("button", { name: "すべて展開" });
+    expect(expandAll.dataset.collapsed).toBe("true");
+
+    const [, firstAssistant] = messages();
+    fireEvent.click(within(firstAssistant).getByRole("button", { name: "アシスタントのメッセージを展開する" }));
+    expect(firstAssistant.dataset.collapsed).toBeUndefined();
+    expect(messages().filter((message) => message.dataset.collapsed === "true")).toHaveLength(3);
+
+    fireEvent.click(expandAll);
+    expect(messages().some((message) => message.dataset.collapsed === "true")).toBe(false);
+    expect(within(header).getByRole("button", { name: "すべて折りたたむ" })).toBeTruthy();
+
+    fireEvent.click(within(messages()[2]).getByRole("button", { name: "あなたのメッセージを折りたたむ" }));
+    expect(messages()[2].dataset.collapsed).toBe("true");
+  });
+
+  it("ターンが無い間は一括開閉ボタンを表示しない", async () => {
+    await mount("claude-cli");
+    await screen.findByText("まだメッセージはありません。最初のプロンプトを送信してください。");
+    expect(screen.queryByRole("button", { name: "すべて折りたたむ" })).toBeNull();
+  });
+
+  it("140 文字超の要約はサロゲートペア絵文字を壊さず省略記号を付け、本文・思考なしの終了ターンは終了理由を示す", async () => {
+    const longPrompt = `${"a".repeat(139)}🚀続きのテキスト`;
+    const events = [
+      persisted(1, { kind: "user_message", turn_id: "t1", content: longPrompt }),
+      persisted(2, { kind: "turn_started", turn_id: "t1" }),
+      persisted(3, { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "Bash", arguments_json: "{}" }),
+      persisted(4, { kind: "turn_finished", turn_id: "t1", stop_reason: "cancelled" }),
+    ];
+    await mount("claude-cli", { events });
+    const user = await waitFor(() => document.querySelector<HTMLElement>('[data-role="user"]')!);
+    fireEvent.click(within(user).getByRole("button", { name: "あなたのメッセージを折りたたむ" }));
+    expect(user.querySelector(".message-preview")!.textContent).toBe(`${"a".repeat(139)}🚀…`);
+
+    const assistant = document.querySelector<HTMLElement>('[data-role="assistant"]')!;
+    fireEvent.click(within(assistant).getByRole("button", { name: "アシスタントのメッセージを折りたたむ" }));
+    expect(assistant.querySelector(".message-preview")!.textContent).toBe("キャンセル済み");
+  });
+
+  it("一括折りたたみ後にライブ到着した新規ターンは開いたまま表示し、別セッション切替時に同じ turnId へ状態を持ち越さない", async () => {
+    const secondSession = session("s2", "claude-cli", { title: "別セッション" });
+    const eventsBySession: Record<string, PersistedSessionEvent[]> = {
+      s1: HISTORY,
+      s2: [
+        persisted(1, { kind: "user_message", turn_id: "t1", content: "別セッションの質問" }),
+        persisted(2, { kind: "turn_started", turn_id: "t1" }),
+        persisted(3, { kind: "text_delta", turn_id: "t1", delta: "別セッションの回答" }),
+        persisted(4, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+      ],
+    };
+    let switchSession!: (id: string) => void;
+    function Switcher() {
+      const [id, setId] = useState("s1");
+      switchSession = setId;
+      return <AgentSessionPanel sessionId={id} onTitle={() => {}} />;
+    }
+    const { store } = await mountPanel(
+      {
+        "driver.list": () => ({
+          drivers: [{ driver_id: "claude-cli", display_name: "Claude Code", capabilities: {}, availability: { available: true } }],
+        }),
+        "session.list": () => ({ sessions: [session("s1", "claude-cli"), secondSession] }),
+        "session.events": (params) => {
+          const id = (params as { session_id: string }).session_id;
+          const evs = eventsBySession[id] ?? [];
+          return { session_id: id, events: evs, has_more: false, next_after_seq_id: evs.at(-1)?.seq_id ?? 0 };
+        },
+        "harness.list": () => ({ harnesses: [], providers: PROVIDERS }),
+        "provider.connections.list": () => ({ providers: CONNECTIONS, checked_at_ms: 1 }),
+        "glossary.settings.get": () => ({ annotations_enabled: false }),
+        "glossary.list": () => ({ entries: [] }),
+      },
+      <Switcher />,
+    );
+    await waitFor(() => expect(document.querySelectorAll(".message")).toHaveLength(2));
+    fireEvent.click(screen.getByRole("button", { name: "すべて折りたたむ" }));
+    expect(Array.from(document.querySelectorAll<HTMLElement>(".message")).every((el) => el.dataset.collapsed === "true")).toBe(true);
+
+    // ライブイベントで新規ターンが到着しても開いたまま表示される。
+    act(() => {
+      store.onEnvelope({ seq_id: 10, timestamp_ms: 10, event: { type: "agent_event", session_id: "s1", event: { kind: "user_message", turn_id: "t2", content: "新ターン" } } });
+      store.onEnvelope({ seq_id: 11, timestamp_ms: 11, event: { type: "agent_event", session_id: "s1", event: { kind: "turn_started", turn_id: "t2" } } });
+      store.onEnvelope({ seq_id: 12, timestamp_ms: 12, event: { type: "agent_event", session_id: "s1", event: { kind: "text_delta", turn_id: "t2", delta: "新応答" } } });
+    });
+    await waitFor(() => expect(document.querySelectorAll(".message")).toHaveLength(4));
+    const afterLive = Array.from(document.querySelectorAll<HTMLElement>(".message"));
+    expect(afterLive[0].dataset.collapsed).toBe("true");
+    expect(afterLive[1].dataset.collapsed).toBe("true");
+    expect(afterLive[2].dataset.collapsed).toBeUndefined();
+    expect(afterLive[3].dataset.collapsed).toBeUndefined();
+
+    // 同じ turnId ("t1") を持つ別セッションへ切り替えても折りたたみ状態を引き継がない。
+    act(() => switchSession("s2"));
+    await screen.findByText("別セッションの回答");
+    expect(screen.getByRole("button", { name: "すべて折りたたむ" })).toBeTruthy();
+    expect(Array.from(document.querySelectorAll<HTMLElement>(".message")).every((el) => el.dataset.collapsed === undefined)).toBe(true);
   });
 
   it("composer.submit が既定の Enter なら Enter で送り、Shift+Enter・IME 変換中の Enter では送らない", async () => {

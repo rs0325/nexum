@@ -621,6 +621,7 @@
 
 .message-actions {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--nx-space-1);
   opacity: 0;
@@ -646,6 +647,66 @@
 .message-feedback {
   color: var(--nx-text-muted);
   font-size: 11px;
+  white-space: nowrap;
+}
+
+/* メッセージ単位の折りたたみ。閉じている間は役割と 1 行要約だけを並べる。 */
+.message-toggle {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--nx-space-2);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--nx-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.message-toggle:hover .message-role {
+  color: var(--nx-text);
+}
+
+.message-toggle:focus-visible {
+  outline: 2px solid var(--nx-accent);
+  outline-offset: 2px;
+}
+
+.message-toggle .message-role {
+  flex: none;
+}
+
+.message-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--nx-text-muted);
+  font-size: 12px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-sections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-1);
+}
+
+.message[data-collapsed="true"] {
+  gap: 0;
+}
+
+.message[data-collapsed="true"] > .inline-notice {
+  margin-top: var(--nx-space-1);
+}
+
+.agent-collapse-all {
+  flex: none;
 }
 
 .agent-timing {
