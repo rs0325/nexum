@@ -26,6 +26,8 @@ import { MobileNav } from "./components/MobileNav";
 import {
   CoreProvider,
   CoreStore,
+  isPeerScopedId,
+  parsePeerScopedId,
   selectActiveWorkflowRunCount,
   selectPendingAttentionCount,
   useCore,
@@ -534,10 +536,15 @@ interface InspectorPaneProps {
   onNewSession: (request: NewSessionRequest) => void;
 }
 
-/** 右ペインへ選択中ワークスペースに絞り込んだ一覧と操作を渡す。開いている間だけ描画し、遅延チャンクもその時に読み込む。 */
+/**
+ * 右ペインへ選択中ワークスペースに絞り込んだ一覧と操作を渡す。開いている間だけ描画し、遅延チャンクもその時に読み込む。
+ * 接続先 PC のワークスペースはピア透過 RPC で扱えるワークツリーだけを取り直し、ワークフロー実行は取得しない。
+ */
 function InspectorPane({ workspaceId, activeSessionId, onOpen, onNewSession }: InspectorPaneProps) {
   const { store, connection } = useCore();
   const workspaces = useCoreState((s) => s.workspaces);
+  const peerWorkspaces = useCoreState((s) => s.peerWorkspaces);
+  const peerSessions = useCoreState((s) => s.peerSessions);
   const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
   const ptys = useCoreState((s) => s.ptys);
   const sessionMap = useCoreState((s) => s.sessions);
@@ -546,17 +553,26 @@ function InspectorPane({ workspaceId, activeSessionId, onOpen, onNewSession }: I
     () => Object.values(ptys).filter((pty) => pty.info.workspace_id === workspaceId),
     [ptys, workspaceId],
   );
+  const peerRecord = workspaceId && !workspaces[workspaceId] ? peerWorkspaces[workspaceId] : undefined;
+  const peerName = peerRecord?.peer_name ?? null;
   const sessions = useMemo(
-    () => Object.values(sessionMap).filter((session) => session.workspace_id === workspaceId),
-    [sessionMap, workspaceId],
+    () =>
+      peerRecord
+        ? Object.values(peerSessions)
+            .map((record) => record.session)
+            .filter((session) => session.workspace_id === workspaceId)
+        : Object.values(sessionMap).filter((session) => session.workspace_id === workspaceId),
+    [peerRecord, peerSessions, sessionMap, workspaceId],
   );
-  const activeWorkspace = workspaceId ? (workspaces[workspaceId] ?? null) : null;
+  const activeWorkspace = workspaceId ? (workspaces[workspaceId] ?? peerRecord?.workspace ?? null) : null;
   const isScratchWorkspace = activeWorkspace?.is_scratch === true;
+  // 失効直後でピアの記録が消えていても、スコープ付き ID なら自端末の一覧を取りに行かない。
+  const isPeer = peerName !== null || isPeerScopedId(workspaceId);
   useEffect(() => {
     if (!workspaceId) return;
     if (!isScratchWorkspace) void store.refreshWorktrees(workspaceId).catch(() => {});
-    void store.refreshWorkflowRuns(workspaceId).catch(() => {});
-  }, [store, workspaceId, isScratchWorkspace]);
+    if (!isPeer) void store.refreshWorkflowRuns(workspaceId).catch(() => {});
+  }, [store, workspaceId, isScratchWorkspace, isPeer]);
   const actions = useMemo<RightPaneActions>(
     () => ({
       openPanel: onOpen,
@@ -583,6 +599,7 @@ function InspectorPane({ workspaceId, activeSessionId, onOpen, onNewSession }: I
         rpc={connection.callRpc}
         actions={actions}
         onClose={() => setRightPaneOpen(false)}
+        peerName={peerName}
       />
     </Suspense>
   );
@@ -645,6 +662,9 @@ function Workbench({
   const activeView = useCoreState((s) => s.activeView);
   const workspaces = useCoreState((s) => s.workspaces);
   const workspaceOrder = useCoreState((s) => s.workspaceOrder);
+  const peerGroup = useCoreState((s) => s.peerGroup);
+  const peerSessions = useCoreState((s) => s.peerSessions);
+  const peerWorkspaces = useCoreState((s) => s.peerWorkspaces);
   const { rightOpen } = useRightPanePrefs();
   const { composerInputMode } = usePromptSettings();
   const glossary = useGlossaryStore();
@@ -655,15 +675,24 @@ function Workbench({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [openSessionIds, setOpenSessionIds] = useState<string[]>([]);
   const [newSession, setNewSession] = useState<NewSessionRequest | null>(null);
+  // 自端末のワークスペースが無い状態で接続先 PC のセッションを開いたとき、Dock を載せるピアのワークスペース。
+  const [peerDockWorkspaceId, setPeerDockWorkspaceId] = useState<string | null>(null);
+  const dockWorkspaceId = activeId ?? (peerGroup?.group ? peerDockWorkspaceId : null);
   const { views, activeViewId, minimized } = useOpenViewsStore();
   // 終了確認・更新・設定等の別モーダル表示中はネイティブ子 WebView 含む OpenViews を一時非マウントし Z オーダー衝突を防ぐ。
   const openViewSuppressed = overlayOpen || modal !== null || newSession !== null;
   const openView = minimized || openViewSuppressed ? null : (views.find((view) => view.id === activeViewId) ?? null);
   const open = useCallback(
     (workspaceId: string, ref: DockPanelRef, mode?: DockOpenMode) => {
-      if (!store.getState().workspaces[workspaceId]) return;
-      // 引継ぎで別ワークスペースのセッションを開く場合も、その Dock をマウントしてからタブを開く。
-      if (store.getState().activeWorkspaceId !== workspaceId) store.setActiveWorkspace(workspaceId);
+      const state = store.getState();
+      if (isPeerScopedId(workspaceId)) {
+        // 接続先 PC のパネルは表示中の Dock に開く。自端末のワークスペースが無ければピアのワークスペースで Dock を載せる。
+        if (!state.activeWorkspaceId) setPeerDockWorkspaceId((prev) => prev ?? workspaceId);
+      } else {
+        if (!state.workspaces[workspaceId]) return;
+        // 引継ぎで別ワークスペースのセッションを開く場合も、その Dock をマウントしてからタブを開く。
+        if (state.activeWorkspaceId !== workspaceId) store.setActiveWorkspace(workspaceId);
+      }
       store.setActiveView("dock");
       setOpenRequest((prev) => ({ workspaceId, ref, nonce: (prev?.nonce ?? 0) + 1, ...(mode ? { mode } : {}) }));
       if (ref.kind === "session") setActiveSessionId(ref.sessionId);
@@ -676,19 +705,35 @@ function Workbench({
     [open],
   );
   // 選択中ワークスペースに属さない（切替・削除された）セッションは選択中として扱わない。
+  // 接続先 PC のセッションは別 PC のワークスペースに属したまま表示中の Dock に開くため、ワークスペースを問わない。
   const sessions = useCoreState((s) => s.sessions);
-  const activeSession = activeSessionId && sessions[activeSessionId]?.workspace_id === activeId ? sessions[activeSessionId] : null;
+  const activeSession = !activeSessionId
+    ? null
+    : sessions[activeSessionId]?.workspace_id === activeId
+      ? sessions[activeSessionId]
+      : (peerSessions[activeSessionId]?.session ?? null);
   useEffect(() => {
     if (activeSessionId && !activeSession) setActiveSessionId(null);
   }, [activeSessionId, activeSession]);
   useEffect(() => {
-    if (!activeId) setOpenSessionIds((prev) => (prev.length === 0 ? prev : []));
-  }, [activeId]);
-  const activeProjectId = activeSession?.project_id ?? null;
-  const activeSessionKey = activeSession?.session_id ?? null;
+    if (!dockWorkspaceId) setOpenSessionIds((prev) => (prev.length === 0 ? prev : []));
+  }, [dockWorkspaceId]);
+  // 自端末のワークスペースができたら、またはピアのワークスペースが失効して開いたセッションも無くなったら、
+  // ピアの Dock を外して空のペインを残さない。
   useEffect(() => {
-    void glossary.setContext({ workspaceId: activeId, projectId: activeProjectId, sessionId: activeSessionKey });
-  }, [glossary, activeId, activeProjectId, activeSessionKey]);
+    if (peerDockWorkspaceId === null) return;
+    if (activeId !== null || (!peerWorkspaces[peerDockWorkspaceId] && openSessionIds.length === 0)) {
+      setPeerDockWorkspaceId(null);
+    }
+  }, [peerDockWorkspaceId, activeId, peerWorkspaces, openSessionIds]);
+  const activeSessionKey = activeSession?.session_id ?? null;
+  // 辞書のプロジェクト・セッション文脈は自端末の記録だけを指す。
+  const localSession = activeSession && !isPeerScopedId(activeSession.session_id) ? activeSession : null;
+  const activeProjectId = localSession?.project_id ?? null;
+  const glossarySessionId = localSession?.session_id ?? null;
+  useEffect(() => {
+    void glossary.setContext({ workspaceId: activeId, projectId: activeProjectId, sessionId: glossarySessionId });
+  }, [glossary, activeId, activeProjectId, glossarySessionId]);
   const openGlossary = useCallback(
     (target: GlossaryScopeTarget) => {
       void glossary.setContext({
@@ -723,6 +768,12 @@ function Workbench({
   }, [initialAttentionId, openInbox, onInitialAttentionConsumed]);
   useEffect(() => subscribeOpenAttention(openInbox), [openInbox]);
   const requestNewSession = useCallback((workspaceId: string | null) => setNewSession({ workspaceId }), []);
+  // 接続先 PC のワークスペースを指す要求は、その PC 上での作成として開く。
+  const requestSessionCreate = useCallback((request: NewSessionRequest) => {
+    const peerId = request.targetPeerId ?? (request.workspaceId ? parsePeerScopedId(request.workspaceId)?.peerId : undefined);
+    setNewSession(peerId ? { ...request, targetPeerId: peerId } : request);
+  }, []);
+  const openProviderSettings = useCallback(() => onModal({ kind: "settings", tab: "providers" }), [onModal]);
   const syncLayoutSessions = useCallback(({ activeSessionId: nextActive, openSessionIds: nextOpen }: DockLayoutSessions) => {
     setActiveSessionId(nextActive);
     setOpenSessionIds(nextOpen);
@@ -749,8 +800,9 @@ function Workbench({
       openLocalHtml: (target, scope) =>
         openBrowserView({ kind: "local_html", workspaceId: scope.workspaceId, sessionId: scope.sessionId, path: target.path }),
       registerGlossaryTerm: onRegisterGlossaryTerm,
+      openProviderSettings,
     }),
-    [onRegisterGlossaryTerm],
+    [onRegisterGlossaryTerm, openProviderSettings],
   );
 
   // keybindStore の全操作をここで一元的に振り分ける。`attention.*` / `fileViewer.*` は各画面が自前で判定する。
@@ -780,7 +832,7 @@ function Workbench({
     "modal.resources": () => onModal({ kind: "resources" }),
     "composer.toggleMarkdown": () => setComposerInputMode(composerInputMode === "raw" ? "markdown_live" : "raw"),
     ...(activeId ? { "modal.remoteTools": () => onModal({ kind: "remoteTools" }) } : {}),
-    ...(activeId && activeView === "dock"
+    ...(dockWorkspaceId && activeView === "dock"
       ? {
           "pane.splitRight": () => dockRef.current?.splitActivePane("horizontal"),
           "pane.splitDown": () => dockRef.current?.splitActivePane("vertical"),
@@ -885,7 +937,7 @@ function Workbench({
         return (
           <UsageModal
             workspace={activeId ? (workspaces[activeId] ?? null) : null}
-            activeSessionId={activeSessionKey}
+            activeSessionId={localSession?.session_id ?? null}
             rpc={connection.callRpc}
             onClose={closeModal}
           />
@@ -896,7 +948,7 @@ function Workbench({
             workspaces={workspaceList}
             initialWorkspaceId={activeId}
             rpc={connection.callRpc}
-            onRequestNewSession={setNewSession}
+            onRequestNewSession={requestSessionCreate}
             onOpenUrl={(url) => {
               closeModal();
               openBrowserView({ kind: "url", url });
@@ -936,6 +988,10 @@ function Workbench({
               onNewScratchSession={() => requestNewSession(null)}
               activeSessionId={activeSessionKey}
               openSessionIds={openSessionIds}
+              peerGroup={peerGroup}
+              onManagePeerGroup={() => onModal({ kind: "settings", tab: "peerGroup" })}
+              onNewPeerSession={(peerId) => setNewSession({ targetPeerId: peerId })}
+              onOpenProviderSettings={openProviderSettings}
             />
           </Suspense>
           <button
@@ -949,12 +1005,12 @@ function Workbench({
       <main className="dock-area">
         <Notice snapshot={snapshot} />
         <BackgroundViewLayer view="dock" hidden={activeView !== "dock"}>
-          {activeId ? (
+          {dockWorkspaceId ? (
             <Suspense fallback={loading}>
               <WorkspaceDockView
-                key={activeId}
+                key={dockWorkspaceId}
                 ref={dockRef}
-                workspaceId={activeId}
+                workspaceId={dockWorkspaceId}
                 openRequest={openRequest}
                 onOpenHandled={handled}
                 onOpenInbox={openInbox}
@@ -986,7 +1042,7 @@ function Workbench({
                 <WorkflowCanvasView
                   key={activeId}
                   workspaceId={activeId}
-                  activeSessionId={activeSessionKey}
+                  activeSessionId={localSession?.session_id ?? null}
                   onOpenInbox={openInbox}
                   onOpenSession={openSession}
                 />
@@ -1007,7 +1063,12 @@ function Workbench({
         )}
       </main>
       {rightOpen && (
-        <InspectorPane workspaceId={activeId} activeSessionId={activeSessionKey} onOpen={open} onNewSession={setNewSession} />
+        <InspectorPane
+          workspaceId={activeSession?.workspace_id ?? activeId}
+          activeSessionId={activeSessionKey}
+          onOpen={open}
+          onNewSession={requestSessionCreate}
+        />
       )}
       {newSession && (
         <Suspense fallback={null}>
@@ -1015,7 +1076,12 @@ function Workbench({
             initialWorkspaceId={newSession.workspaceId}
             initialWorktreePath={newSession.worktreePath}
             initialTitle={newSession.title}
+            targetPeerId={newSession.targetPeerId}
             onClose={() => setNewSession(null)}
+            onOpenProviderSettings={() => {
+              setNewSession(null);
+              openProviderSettings();
+            }}
             onCreated={(session) => {
               setNewSession(null);
               openSession(session.workspace_id, session.session_id);
@@ -1205,14 +1271,22 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   };
 
   // 辞書タブは開いた時点の辞書ストアの文脈を登録先の初期値にするため、先に文脈を切り替える。
+  // ピア由来の `peer::...` ID は自端末の辞書スコープに使えないため、除外して自端末の文脈へ戻す。
   const registerGlossaryTerm = useCallback(
     (request: SettingsGlossaryRequest) => {
+      const { workspaceId, projectId, sessionId, ...rest } = request;
+      const local: SettingsGlossaryRequest = {
+        ...rest,
+        ...(workspaceId && !isPeerScopedId(workspaceId) ? { workspaceId } : {}),
+        ...(projectId && !isPeerScopedId(projectId) ? { projectId } : {}),
+        ...(sessionId && !isPeerScopedId(sessionId) ? { sessionId } : {}),
+      };
       void glossary.setContext({
-        workspaceId: request.workspaceId ?? store.getState().activeWorkspaceId,
-        projectId: request.projectId ?? null,
-        sessionId: request.sessionId ?? null,
+        workspaceId: local.workspaceId ?? store.getState().activeWorkspaceId,
+        projectId: local.projectId ?? null,
+        sessionId: local.sessionId ?? null,
       });
-      setModal({ kind: "settings", tab: "glossary", glossaryRequest: request });
+      setModal({ kind: "settings", tab: "glossary", glossaryRequest: local });
     },
     [glossary, store],
   );

@@ -287,6 +287,36 @@ describe("FileViewerModal", () => {
     });
   });
 
+  it("ピアのファイルはデスクトップでも自端末の外部エディタ・エクスプローラー・既定ブラウザーで開かず、閲覧・ダウンロードは続ける", async () => {
+    const bridge = installDesktop();
+    const onOpenHtmlInBrowser = vi.fn();
+    renderViewer("/repo/docs/review/page.html", { workspaceId: "peer::pc_b::w9", sessionId: "peer::pc_b::s9", onOpenHtmlInBrowser });
+    await screen.findByText("<h1>Hi</h1><script>alert(1)</script>");
+    await waitFor(() => expect(bridge.detectEditors).toHaveBeenCalled());
+    const main = document.querySelector(".fv-split-main") as HTMLButtonElement;
+    expect(main.disabled).toBe(true);
+    expect(main.title).toBe("接続先 PC のファイルは自端末のアプリで開けません");
+    const defaultBrowser = screen.getByRole("button", { name: "デフォルトブラウザーで開く" }) as HTMLButtonElement;
+    expect(defaultBrowser.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "外部アプリで開く" }));
+    const items = within(screen.getByRole("menu", { name: "外部アプリで開く" })).getAllByRole("menuitem") as HTMLButtonElement[];
+    expect(items.every((item) => item.disabled)).toBe(true);
+    fireEvent.keyDown(window, { key: "o", code: "KeyO", ctrlKey: true });
+    fireEvent.click(screen.getByRole("button", { name: "統合ブラウザーで開く" }));
+    expect(onOpenHtmlInBrowser).toHaveBeenCalledWith({ path: "/repo/docs/review/page.html" });
+
+    const tree = await findTree();
+    fireEvent.contextMenu(await within(tree).findByText("answers.txt"));
+    const menu = screen.getByRole("menu", { name: "Context menu" });
+    const disabled = (name: string) => (within(menu).getByRole("menuitem", { name }) as HTMLButtonElement).disabled;
+    expect(disabled("VS Code で開く")).toBe(true);
+    expect(disabled("エクスプローラーで表示")).toBe(true);
+    expect(disabled("ダウンロード")).toBe(false);
+    expect(bridge.openFileWith).not.toHaveBeenCalled();
+    expect(bridge.revealInExplorer).not.toHaveBeenCalled();
+    expect(bridge.openLocalHtmlInBrowser).not.toHaveBeenCalled();
+  });
+
   it("切り詰め警告・バイナリ案内・画像表示を出し分ける", async () => {
     const rpc = makeRpc({
       "/repo/big.log": file("/repo/big.log", { truncated: true, byte_length: 3 * 1024 * 1024 }),

@@ -62,6 +62,19 @@ node scripts/resolve-tauri-brand-config.mjs --out target/tauri-brand-config.json
 1. `brand.daemon_binary_name()`（例: `acmeforged` / Windows は `acmeforged.exe`）
 2. 開発ビルド時のフォールバック: Cargo 既定の `nexumd`（Windows は `nexumd.exe`）
 
+### 1.4 自動アップデートの配布先と署名公開鍵
+
+デスクトップ版の更新確認先と署名検証用公開鍵も `branding/brand.toml` に隔離されています。フォーク版では自分の配布先と鍵へ差し替えてください。
+
+```toml
+# branding/brand.toml (AcmeForge 例)
+updater_endpoint = "https://example.com/acmeforge/releases/latest/download/latest.json"
+updater_pubkey = "<minisign 公開鍵（Base64）>"
+```
+
+- `scripts/resolve-tauri-brand-config.mjs` は `--updater` 指定時に両項目を必須とし、`updater_endpoint` は `https://` URL のみを受け付けます。自動モードでは両項目と署名用秘密鍵（環境変数 `TAURI_SIGNING_PRIVATE_KEY`）が揃った場合だけ Tauri アップデーター設定を出力します。
+- リリース時は `latest.json` と各インストーラの `.sig`（Ed25519 / Minisign 署名）を決定論的に配布します。デスクトップ UI は起動 5 秒後・4 時間ごと・フォアグラウンド復帰時に更新を確認し、署名検証・稼働中デーモンのグレースフル停止・適用・再起動までを 1 クリックで行います。
+
 ---
 
 ## 2. フォーク境界 #2: `presets/`

@@ -609,7 +609,12 @@ export function AgentSessionPanel({
   const glossaryAnchor = useGlossaryAnchor();
   const workspaceId = session?.workspace_id;
   const projectId = session?.project_id ?? null;
-  const annotation = useSessionGlossary(workspaceId, timeline, { projectId, sessionId });
+  // ピアセッションの `peer::...` ID やピア側の生 ID は自端末の用語集スコープへ渡さない。
+  const isPeerSession = peerRecord !== undefined;
+  const glossaryWorkspaceId = isPeerSession ? undefined : workspaceId;
+  const glossaryProjectId = isPeerSession ? null : projectId;
+  const glossarySessionId = isPeerSession ? null : sessionId;
+  const annotation = useSessionGlossary(glossaryWorkspaceId, timeline, { projectId: glossaryProjectId, sessionId: glossarySessionId });
   const closeGlossary = glossaryAnchor.close;
   const openGlossaryModal = useCallback(
     (tab: GlossaryModalTab, term?: string) => {
@@ -839,8 +844,17 @@ export function AgentSessionPanel({
   });
 
   const renderText = useCallback<RenderText>(
-    (text) => <AnnotatedMessageText inline text={text} running={false} annotation={annotation} projectId={projectId} sessionId={sessionId} />,
-    [annotation, projectId, sessionId],
+    (text) => (
+      <AnnotatedMessageText
+        inline
+        text={text}
+        running={false}
+        annotation={annotation}
+        projectId={glossaryProjectId}
+        sessionId={glossarySessionId}
+      />
+    ),
+    [annotation, glossaryProjectId, glossarySessionId],
   );
   const previewImage = useCallback<PreviewImage>(
     (path) => connection.callRpc("fs.preview_image", { workspace_id: workspaceId ?? "", session_id: sessionId, path }),
@@ -867,7 +881,6 @@ export function AgentSessionPanel({
   // 自端末ではセッションのドライバーで有効かつ利用可能なプロバイダーのモデルだけを出す。
   // ピアセッションは相手 PC の導入・認証状態を持たないため、同じドライバーのプロバイダーに絞るだけにする。
   // 自端末で利用不可のプロバイダーはモデルを返さないため、ピアの内蔵ハーネスはプリセットのモデルで補う。
-  const isPeerSession = peerRecord !== undefined;
   const modelOptions = useMemo<ModelPickerOption[]>(() => {
     const driverId = session?.driver_id;
     const options: ModelPickerOption[] = [];
@@ -920,11 +933,11 @@ export function AgentSessionPanel({
       shellActions?.registerGlossaryTerm({
         term,
         contextExcerpt,
-        ...(workspaceId ? { workspaceId } : {}),
-        ...(projectId ? { projectId } : {}),
-        sessionId,
+        ...(glossaryWorkspaceId ? { workspaceId: glossaryWorkspaceId } : {}),
+        ...(glossaryProjectId ? { projectId: glossaryProjectId } : {}),
+        ...(glossarySessionId ? { sessionId: glossarySessionId } : {}),
       }),
-    [shellActions, workspaceId, projectId, sessionId],
+    [shellActions, glossaryWorkspaceId, glossaryProjectId, glossarySessionId],
   );
 
   if (!session) {
@@ -1049,7 +1062,10 @@ export function AgentSessionPanel({
   const voiceLabel = !voice.supported ? t("composer.voiceUnsupported") : t(voice.listening ? "composer.voiceStop" : "composer.voiceStart");
 
   return (
-    <div className="agent-panel" data-session-id={sessionId} onFocusCapture={() => void glossary.setContext({ workspaceId: session.workspace_id, projectId, sessionId })}>
+    <div className="agent-panel" data-session-id={sessionId} onFocusCapture={() =>
+        void glossary.setContext({ workspaceId: glossaryWorkspaceId ?? null, projectId: glossaryProjectId, sessionId: glossarySessionId })
+      }
+    >
       <header className="agent-header">
         <span className="tone-dot" data-tone={tone} />
         <ModelIcon model={session.model_override} driverId={session.driver_id} size={18} />
@@ -1135,21 +1151,21 @@ export function AgentSessionPanel({
       </LinkActionContext.Provider>
       <GlossarySelectionToolbar
         containerRef={scrollRef}
-        workspaceId={session.workspace_id}
-        projectId={projectId}
-        sessionId={sessionId}
+        workspaceId={glossaryWorkspaceId}
+        projectId={glossaryProjectId}
+        sessionId={glossarySessionId}
         onRegisterRequest={shellActions ? registerGlossaryTerm : undefined}
       />
-      {glossaryAnchor.active && annotation && (
+      {glossaryAnchor.active && annotation && glossaryWorkspaceId && (
         <Suspense fallback={null}>
           <GlossaryPopover
             key={glossaryAnchor.active.key}
             anchor={glossaryAnchor.active.element}
             pinned={glossaryAnchor.active.pinned}
             resolver={annotation.resolver}
-            workspaceId={session.workspace_id}
-            projectId={projectId}
-            sessionId={sessionId}
+            workspaceId={glossaryWorkspaceId}
+            projectId={glossaryProjectId}
+            sessionId={glossarySessionId}
             onPin={glossaryAnchor.pin}
             onClose={closeGlossary}
             onKeep={glossaryAnchor.keep}

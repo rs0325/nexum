@@ -190,6 +190,37 @@ describe("WorkspaceDockView", () => {
     expect(screen.getByText("session:s1")).toBeTruthy();
   });
 
+  it("接続先 PC のワークスペース宛ての差分も現在の Dock へ開く", async () => {
+    const { renderDock } = await setup();
+    const handled = vi.fn();
+    const view = renderDock(sessionRequest("s1", 1), handled);
+    view.request({ workspaceId: "peer::pc_b::w9", ref: { kind: "diff", workspaceId: "peer::pc_b::w9", worktreePath: "/srv/remote" }, nonce: 2, mode: "split-right" });
+    expect(handled).toHaveBeenCalledWith(2);
+    expect(panes()).toHaveLength(2);
+  });
+
+  it("ワークツリー未指定のピアの差分パネルはピアのワークスペースのルート名を題名にする", async () => {
+    const { store, renderDock } = await setup();
+    act(() =>
+      store.onEnvelope({
+        seq_id: 2,
+        timestamp_ms: 2,
+        event: {
+          type: "peer_snapshot_synced",
+          peer_id: "pc_b",
+          peer_name: "Desk PC",
+          workspaces: [{ peer_id: "pc_b", peer_name: "Desk PC", workspace: { ...workspace("peer::pc_b::w9"), root_path: "/srv/remote-repo" } }],
+          sessions: [],
+          drivers: [],
+          attentions: [],
+        },
+      }),
+    );
+    const view = renderDock(sessionRequest("s1", 1));
+    view.request({ workspaceId: "peer::pc_b::w9", ref: { kind: "diff", workspaceId: "peer::pc_b::w9" }, nonce: 2, mode: "split-right" });
+    expect(screen.getAllByText("差分: remote-repo").length).toBeGreaterThan(0);
+  });
+
   it("ピアが接続中の間はセッションが未着でもペインを閉じず、接続後も無ければ閉じる", async () => {
     const { store, renderDock } = await setup();
     const view = renderDock(sessionRequest("s1", 1));

@@ -1,4 +1,4 @@
-import type { DaemonEvent, NexumBootstrapConfig, SessionSummary } from "@nexum/rpc-types";
+import type { DaemonEvent, NexumBootstrapConfig, PeerSessionRecord, PeerWorkspaceRecord, SessionSummary } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useEffect, useImperativeHandle, type ReactNode, type Ref } from "react";
 import brand from "virtual:nexum-brand";
@@ -676,6 +676,25 @@ describe("App", () => {
     fireEvent.click(screen.getByText("Fix login"));
     await vi.waitFor(() =>
       expect(glossary.getState()).toMatchObject({ workspaceId: "w1", projectId: null, sessionId: "s1" }),
+    );
+    connection.stop();
+  });
+
+  it("ピアセッションからの辞書登録要求はスコープ付き ID を除き、自端末の文脈へフォールバックする", async () => {
+    const connection = await renderHydrated();
+    await vi.waitFor(() => expect(dockProps[dockProps.length - 1]?.sessionShellActions).toBeTruthy());
+    act(() =>
+      dockProps[dockProps.length - 1].sessionShellActions!.registerGlossaryTerm({
+        term: "API",
+        workspaceId: "peer::pc_b::w9",
+        projectId: "peer::pc_b::p1",
+        sessionId: "peer::pc_b::s9",
+      }),
+    );
+    expect((await screen.findByTestId("settings-modal")).dataset.tab).toBe("glossary");
+    expect(settingsProps[settingsProps.length - 1].initialGlossaryRequest).toEqual({ term: "API" });
+    await vi.waitFor(() =>
+      expect(glossaryStoreFor(connection).getState()).toMatchObject({ workspaceId: "w1", projectId: null, sessionId: null }),
     );
     connection.stop();
   });
@@ -1576,6 +1595,164 @@ describe("App", () => {
         expect(document.documentElement.style.getPropertyValue("--nx-prompt-card-opacity")).toBe("0.65");
         expect(document.documentElement.style.getPropertyValue("--nx-assistant-card-opacity")).toBe("0.8");
       });
+      connection.stop();
+    });
+  });
+
+  describe("v1.6 PC グループ・プロバイダー接続の配線", () => {
+    const peerWorkspace = {
+      workspace_id: "peer::pc_b::w5",
+      name: "remote-repo",
+      root_path: "/srv/remote",
+      is_git_repo: true,
+      created_at_ms: 1,
+      updated_at_ms: 1,
+    };
+    const peerSession: SessionSummary = {
+      ...(rpcResults["session.list"] as { sessions: SessionSummary[] }).sessions[0],
+      session_id: "peer::pc_b::s7",
+      workspace_id: "peer::pc_b::w5",
+      title: "Remote refactor",
+    };
+    const peerStatus = {
+      local_peer: { peer_id: "pc_a", display_name: "PC_A", detected_lan_urls: [], lan_listener_active: false },
+      group: { group_id: "g1", name: "home", role: "owner", coordinator_url: "https://example.invalid", lan_enabled: false, created_at_ms: 1, updated_at_ms: 1 },
+      members: [
+        { peer_id: "pc_b", display_name: "Desk PC", role: "member", is_self: false, status: "online", workspace_count: 1, session_count: 1, drivers: [] },
+      ],
+      peer_workspaces: [{ peer_id: "pc_b", peer_name: "Desk PC", workspace: peerWorkspace }],
+      peer_sessions: [{ peer_id: "pc_b", peer_name: "Desk PC", session: peerSession }],
+      peer_attentions: [],
+    };
+    const lastSessionCreate = () => sessionCreateProps[sessionCreateProps.length - 1] as { onOpenProviderSettings: () => void };
+
+    it("サイドバーの PC グループ管理・PC 指定の新規セッションを設定タブと作成モーダルへ配線する", async () => {
+      const connection = await renderHydrated("t", {}, { "peer_group.status": peerStatus });
+      fireEvent.click(await screen.findByRole("button", { name: "PC グループを管理" }));
+      expect((await screen.findByTestId("settings-modal")).dataset.tab).toBe("peerGroup");
+      fireEvent.click(screen.getByText("settings-close"));
+
+      fireEvent.click(screen.getByRole("button", { name: "この PC で新規セッション" }));
+      await screen.findByTestId("session-create");
+      expect(sessionCreateProps[sessionCreateProps.length - 1]).toMatchObject({ targetPeerId: "pc_b", initialWorkspaceId: undefined });
+
+      act(() => lastSessionCreate().onOpenProviderSettings());
+      expect(screen.queryByTestId("session-create")).toBeNull();
+      expect((await screen.findByTestId("settings-modal")).dataset.tab).toBe("providers");
+      connection.stop();
+    });
+
+    it("セッションパネルのプロバイダー設定導線で設定モーダルのプロバイダータブを開く", async () => {
+      const connection = await renderHydrated();
+      await screen.findByTestId("dock");
+      act(() => dockProps[dockProps.length - 1].sessionShellActions?.openProviderSettings?.());
+      expect((await screen.findByTestId("settings-modal")).dataset.tab).toBe("providers");
+      connection.stop();
+    });
+
+    it("接続先 PC のセッションは表示中の Dock に開き、右ペインへピアのワークスペースとセッションを渡す", async () => {
+      const connection = await renderHydrated("t", {}, { "peer_group.status": peerStatus });
+      fireEvent.click(await screen.findByText("Remote refactor"));
+      await vi.waitFor(() =>
+        expect(dockProps[dockProps.length - 1]).toMatchObject({
+          workspaceId: "w1",
+          openRequest: { workspaceId: "peer::pc_b::w5", ref: { kind: "session", sessionId: "peer::pc_b::s7" } },
+        }),
+      );
+      act(() =>
+        dockProps[dockProps.length - 1].onLayoutSessionsChange?.({ activeSessionId: "peer::pc_b::s7", openSessionIds: ["peer::pc_b::s7"] }),
+      );
+      rightPaneProps.length = 0;
+      fireEvent.click(screen.getByRole("button", { name: "右ペインの表示を切り替え" }));
+      await screen.findByTestId("right-pane");
+      const props = rightPaneProps[rightPaneProps.length - 1];
+      expect(props.workspace?.workspace_id).toBe("peer::pc_b::w5");
+      expect(props.peerName).toBe("Desk PC");
+      expect(props.activeSessionId).toBe("peer::pc_b::s7");
+      expect(props.sessions.map((session) => session.session_id)).toEqual(["peer::pc_b::s7"]);
+      expect(props.workflowRuns).toEqual([]);
+
+      // ピアのワークスペースを指す新規セッション要求は、その PC 上での作成として開く。
+      act(() => props.actions.requestNewSession({ workspaceId: "peer::pc_b::w5", worktreePath: "/srv/remote" }));
+      await screen.findByTestId("session-create");
+      expect(sessionCreateProps[sessionCreateProps.length - 1]).toMatchObject({
+        initialWorkspaceId: "peer::pc_b::w5",
+        targetPeerId: "pc_b",
+      });
+      connection.stop();
+    });
+
+    it("自端末のワークスペースが無くても接続先 PC のセッションをピアのワークスペースの Dock で開く", async () => {
+      const connection = await renderHydrated("t", {}, { "workspace.list": { workspaces: [] }, "peer_group.status": peerStatus });
+      expect(screen.queryByTestId("dock")).toBeNull();
+      fireEvent.click(await screen.findByText("Remote refactor"));
+      await vi.waitFor(() =>
+        expect(dockProps[dockProps.length - 1]).toMatchObject({
+          workspaceId: "peer::pc_b::w5",
+          openRequest: { ref: { kind: "session", sessionId: "peer::pc_b::s7" } },
+        }),
+      );
+      connection.stop();
+    });
+
+    const snapshot = (seqId: number, workspaces: PeerWorkspaceRecord[], sessions: PeerSessionRecord[]) =>
+      act(() =>
+        FakeWebSocket.latest.emit({
+          seq_id: seqId,
+          timestamp_ms: seqId,
+          event: { type: "peer_snapshot_synced", peer_id: "pc_b", peer_name: "Desk PC", workspaces, sessions, drivers: [], attentions: [] },
+        }),
+      );
+
+    it("自端末のワークスペースが無いまま接続先 PC のワークスペースが失効したら、開いたセッションが無ければピアの Dock を外す", async () => {
+      const connection = await renderHydrated("t", {}, { "workspace.list": { workspaces: [] }, "peer_group.status": peerStatus });
+      fireEvent.click(await screen.findByText("Remote refactor"));
+      await vi.waitFor(() => expect(dockProps[dockProps.length - 1]?.workspaceId).toBe("peer::pc_b::w5"));
+      act(() =>
+        dockProps[dockProps.length - 1].onLayoutSessionsChange?.({ activeSessionId: "peer::pc_b::s7", openSessionIds: ["peer::pc_b::s7"] }),
+      );
+      snapshot(4, [], [{ peer_id: "pc_b", peer_name: "Desk PC", session: peerSession }]);
+      // 開いたままのセッションがある間は Dock を保つ。
+      expect(screen.getByTestId("dock")).toBeTruthy();
+      act(() => dockProps[dockProps.length - 1].onLayoutSessionsChange?.({ activeSessionId: null, openSessionIds: [] }));
+      await vi.waitFor(() => expect(screen.queryByTestId("dock")).toBeNull());
+      connection.stop();
+    });
+
+    it("ピアの記録が消えてもスコープ付きワークスペースでは右ペインが自端末のワークフロー一覧を取りに行かない", async () => {
+      const connection = await renderHydrated("t", {}, { "peer_group.status": peerStatus });
+      fireEvent.click(await screen.findByText("Remote refactor"));
+      act(() =>
+        dockProps[dockProps.length - 1].onLayoutSessionsChange?.({ activeSessionId: "peer::pc_b::s7", openSessionIds: ["peer::pc_b::s7"] }),
+      );
+      snapshot(4, [], [{ peer_id: "pc_b", peer_name: "Desk PC", session: peerSession }]);
+      rightPaneProps.length = 0;
+      fireEvent.click(screen.getByRole("button", { name: "右ペインの表示を切り替え" }));
+      await screen.findByTestId("right-pane");
+      expect(rightPaneProps[rightPaneProps.length - 1].activeSessionId).toBe("peer::pc_b::s7");
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      const workflowLists = vi
+        .mocked(fetch)
+        .mock.calls.map(([, init]) => JSON.parse(String(init?.body ?? "{}")) as { method?: string; params?: { workspace_id?: string } })
+        .filter((body) => body.method === "workflow.list");
+      expect(workflowLists.map((body) => body.params?.workspace_id)).not.toContain("peer::pc_b::w5");
+      connection.stop();
+    });
+
+    it("接続先 PC のセッション選択中も使用量モーダルと Canvas へはピアのセッション ID を渡さない", async () => {
+      const connection = await renderHydrated("t", {}, { "peer_group.status": peerStatus });
+      fireEvent.click(await screen.findByText("Remote refactor"));
+      act(() =>
+        dockProps[dockProps.length - 1].onLayoutSessionsChange?.({ activeSessionId: "peer::pc_b::s7", openSessionIds: ["peer::pc_b::s7"] }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "使用量" }));
+      await screen.findByTestId("usage-modal");
+      expect((modalProps["usage-modal"] as { activeSessionId: string | null }).activeSessionId).toBeNull();
+      fireEvent.click(screen.getByTestId("usage-modal"));
+
+      fireEvent.click(within(screen.getByRole("group", { name: "表示ビュー" })).getByRole("button", { name: /Canvas/ }));
+      await screen.findByTestId("canvas");
+      expect(canvasProps[canvasProps.length - 1].activeSessionId).toBeNull();
       connection.stop();
     });
   });

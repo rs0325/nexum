@@ -17,6 +17,7 @@ import type { FsPreviewImageResult } from "@nexum/rpc-types";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { Icon } from "../components/icons";
 import { usePromptSettings, type MessageViewMode } from "../composer/promptSettingsStore";
+import { isPeerScopedId } from "../core-store/coreStore";
 import type { RpcCaller } from "../daemon-client";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import { HighlightedCodeBlock } from "../syntax/syntaxHighlighter";
@@ -129,7 +130,8 @@ export function buildFileMenuItems(
 ): ContextMenuItem[] {
   const fullPath = resolveWorkspacePath(target.path, ctx.workspaceRoot);
   const workspaceId = ctx.workspaceId;
-  const desktopReady = isDesktopShellAvailable() && Boolean(workspaceId);
+  // ピアのファイルは自端末に無いため、外部エディタ・エクスプローラー・既定ブラウザーでは開かせない。
+  const desktopReady = isDesktopShellAvailable() && Boolean(workspaceId) && !isPeerScopedId(workspaceId);
   const scope = workspaceId ? { workspaceId, ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}), path: fullPath } : null;
   const items: ContextMenuItem[] = [
     {

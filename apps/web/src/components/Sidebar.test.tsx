@@ -484,6 +484,17 @@ describe("Sidebar v1.5", () => {
     await vi.waitFor(() => expect(sent("session.create")).toEqual([{ workspace_id: "w1", driver_id: "claude-code", permission_mode: "approval_required", project_id: "p2" }]));
   });
 
+  it("作成モーダルのドライバー段階からプロバイダー設定を開くとモーダルを閉じて onOpenProviderSettings を呼ぶ", async () => {
+    const onOpenProviderSettings = vi.fn();
+    await renderSidebar({}, { onOpenProviderSettings });
+    fireEvent.click(within(groupHeader("alpha-repo")).getByRole("button", { name: "alpha-repo に新規セッション" }));
+    const dialog = await screen.findByRole("dialog", { name: "新規セッション" }, { timeout: 3000 });
+    fireEvent.keyDown(paletteInput(dialog), { key: "Enter" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "プロバイダー設定" }));
+    expect(onOpenProviderSettings).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("IME 変換中の Enter では名前変更を確定せず、モーダルの候補も選ばない", async () => {
     const { sent } = await renderSidebar();
     fireEvent.contextMenu(card("Fix login"), { clientX: 10, clientY: 20 });

@@ -1779,6 +1779,38 @@ describe("CoreStore v1.6: PC グループ", () => {
     expectSynced(store);
   });
 
+  it("worktree.list の古い応答が新しい一覧を上書きせず、消えたピアワークスペースの一覧と取得中の応答を破棄する", async () => {
+    type Listed = { worktrees: { path: string; branch: string; is_main: boolean; is_bare: boolean; is_detached: boolean }[] };
+    const wt = (path: string) => ({ worktrees: [{ path, branch: "main", is_main: true, is_bare: false, is_detached: false }] });
+    const pending: ReturnType<typeof deferred<Listed>>[] = [];
+    const { store } = await peerStore({
+      "worktree.list": () => {
+        const next = deferred<Listed>();
+        pending.push(next);
+        return next.promise;
+      },
+    });
+    const id = "peer::pc_b::w9";
+    pending.length = 0;
+
+    const older = store.refreshWorktrees(id);
+    const newer = store.refreshWorktrees(id);
+    pending[1].resolve(wt("/new"));
+    await newer;
+    pending[0].resolve(wt("/old"));
+    await older;
+    expect(store.getState().worktreesByWorkspace[id]?.map((w) => w.path)).toEqual(["/new"]);
+
+    const inFlight = store.refreshWorktrees(id);
+    store.onEnvelope(
+      envelope(1, { type: "peer_snapshot_synced", peer_id: "pc_b", peer_name: "PC_B", workspaces: [], sessions: [], drivers: [], attentions: [] }),
+    );
+    expect(store.getState().worktreesByWorkspace[id]).toBeUndefined();
+    pending[2].resolve(wt("/stale"));
+    await inFlight;
+    expect(store.getState().worktreesByWorkspace[id]).toBeUndefined();
+  });
+
   it("peer_session_updated / peer_attention_updated / peer_session_deleted を反映し peerGroup の一覧も揃える", async () => {
     const { store } = await peerStore();
     store.onEnvelope(

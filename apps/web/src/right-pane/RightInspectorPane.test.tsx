@@ -514,6 +514,23 @@ describe("RightInspectorPane", () => {
     expect(actions.createTerminal).toHaveBeenCalledWith({ workspace_id: "ws1", session_id: "parent", cols: 80, rows: 24 });
   });
 
+  it("接続先 PC のセッションはワークツリーの差分・削除を残し、ローカル専用のターミナル操作を出さない", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const { actions, container } = renderPane({ peerName: "Desk PC", terminals: [] });
+    const terminals = container.querySelector('[data-section="terminals"]') as HTMLElement;
+    expect(within(terminals).getByText("接続先 PC「Desk PC」のセッションです。ターミナルはこの画面から起動できません。")).toBeTruthy();
+    expect(within(terminals).queryByRole("button", { name: "新規ターミナル" })).toBeNull();
+
+    fireEvent.contextMenu(screen.getByText("feature/issue-1"));
+    expect(screen.queryByRole("menuitem", { name: "このワークツリーで新規ターミナル" })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "差分を開く" }));
+    expect(actions.openPanel).toHaveBeenCalledWith("ws1", { kind: "diff", workspaceId: "ws1", worktreePath: "/wt/feature-1" });
+    fireEvent.contextMenu(screen.getByText("feature/issue-1"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "feature-1 を削除" }));
+    await waitFor(() => expect(actions.removeWorktree).toHaveBeenCalledWith("ws1", "/wt/feature-1"));
+    expect(actions.createTerminal).not.toHaveBeenCalled();
+  });
+
   it("セッション未選択ではセッション選択の案内だけを表示する", () => {
     const { container } = renderPane({ activeSessionId: null });
     const zone = container.querySelector('[data-scope="session"]') as HTMLElement;

@@ -1,6 +1,6 @@
 # Nexum へのコントリビューションガイド
 
-Nexum への貢献ありがとうございます。本リポジトリで開発・PR 作成を行う前に、以下の規約と手順を確認してください。詳細な開発規約の正本は [AGENTS.md](AGENTS.md) です。
+Nexum への貢献ありがとうございます。本リポジトリで開発・PR 作成を行う前に、以下の規約と手順を確認してください。詳細な開発規約の正本は [AGENTS.md](AGENTS.md)、設計の正本は [docs/architecture.md](docs/architecture.md) です。
 
 ## 1. 開発前提環境（3 OS 対応）
 
@@ -39,6 +39,20 @@ sudo apt-get install -y \
   patchelf
 ```
 
+### ソースビルド
+
+```bash
+# Web フロントエンドビルド
+pnpm install --frozen-lockfile
+pnpm --dir apps/web build
+
+# 常駐デーモン + デスクトップシェル（Release ビルド）
+cargo build --release -p nexumd -p nexum-desktop
+```
+
+- ビルドした `nexum-desktop` は同一ディレクトリの `nexumd` を自動起動します。開発中に普段使いのデータへ影響を与えないよう、`--data-dir <path>`（または `NEXUM_DATA_DIR`）で隔離したデータディレクトリを指定できます。
+- ヘッドレス起動オプション・HTTP エンドポイントは [docs/architecture.md](docs/architecture.md) の「HTTP エンドポイントと CLI オプション」を参照してください。
+
 ## 2. ブランチ・コミット・ラベル規約
 
 - **言語**: コメント、ドキュメント、Issue、PR、コミットメッセージは日本語で記述します。
@@ -64,7 +78,7 @@ sudo apt-get install -y \
 1. **RPC / イベント型正本**: `crates/nexum-contracts` から `packages/rpc-types` へ自動生成します。`packages/rpc-types` の手編集は禁止です。
 2. **`AgentDriver` トレイト**: 外部ドライバー・内蔵ハーネス・UI が共通利用する統合契約（`crates/nexum-core/src/driver.rs`）。
 3. **`ExecutionTarget` & `LeaseToken`**: ローカル実行と SSH リース先実行の最小抽象（`lease_id`, `lease_epoch` 必須）。
-4. **DB マイグレーション採番**: マイルストーン冒頭でスキーマ変更を先行確定します（SQLite: `0001`〜`0005`、PostgreSQL: `migrations_pg/0001`）。
+4. **DB マイグレーション採番**: マイルストーン冒頭でスキーマ変更を先行確定します（`v1.6` 時点で SQLite: `0001`〜`0012`、PostgreSQL: `migrations_pg/0001`。一覧は [docs/architecture.md](docs/architecture.md) の「4 つの共有契約」を参照）。
 
 ## 5. フォーク境界 4 箇所の保護
 
@@ -125,6 +139,8 @@ node apps/web/scripts/check-bundle-size.mjs
 # 6. フォーク境界スモークテスト
 node scripts/test-fork-smoke.mjs
 ```
+
+起動性能ベンチマークのベースライン記録は [docs/benchmarks/m0-startup.md](docs/benchmarks/m0-startup.md) を参照してください。
 
 ## 9. 個人情報・シークレット秘匿ルール
 

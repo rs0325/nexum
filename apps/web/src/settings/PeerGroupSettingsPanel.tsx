@@ -654,7 +654,7 @@ export function PeerGroupSettingsPanel({ initialStatus, onStatusChange }: PeerGr
 
   const group = status?.group;
   return (
-    <div className="nx-pg">
+    <div className="nx-pg" data-peer-group-settings-root="true">
       <header className="nx-pg-header">
         <h3>{t("peerGroup.title")}</h3>
         <p className="muted">{t("peerGroup.subtitle")}</p>
