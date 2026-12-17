@@ -5,23 +5,13 @@ import type {
   UsageSummaryResult,
   WorkspaceRecord,
 } from "@nexum/rpc-types";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon, ModelIcon } from "../components/icons";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import { safeRatio } from "../right-pane/UsageQuotaTab";
 import { type ChartSeries, DailyLineChart, QuotaDonut, seriesBrand, TypeStackBar, usageLevel } from "./UsageCharts";
-import {
-  getLimitTokens,
-  isUsageLimitWindow,
-  resetUsageLimits,
-  setLimitTokens,
-  USAGE_LIMIT_WINDOWS,
-  type UsageLimits,
-  type UsageLimitWindow,
-  useUsageLimits,
-} from "./usageLimitsStore";
 import "./usage-modal.css";
 
 /**
@@ -420,59 +410,36 @@ function UsageView({
 
 const clampPercent = (value: number) => Math.max(0, Math.min(100, value));
 
-/** 公式の使用率が無い定額 CLI 実測枠のうち、目安上限で使用率を推定する枠の ID。対象外は `null`。 */
-function estimatedWindowOf(item: UsageQuotaWindow): UsageLimitWindow | null {
-  const hasOfficialPercent = item.used_percent !== undefined && Number.isFinite(item.used_percent);
-  return item.measure_kind === "observed_window_only" && !hasOfficialPercent && isUsageLimitWindow(item.window_id)
-    ? item.window_id
-    : null;
-}
-
 /**
- * 上限枠の使用率 %（0..100）。公式実測の `used_percent` → `exact_limit` の残り % → `used / limit` →
- * 定額 CLI 実測枠（`5h` / `weekly`）の目安上限の順に採用し、いずれも使えない枠は `null`。
+ * 上限枠の使用率 %（0..100）。公式実測の `used_percent` → `remaining_percent` → `exact_limit` の
+ * `used / limit` の順に採用し、公式上限が不明な観測枠（`observed_window_only`）は偽の % を捏造せず `null` を返す。
  */
-export function quotaUsedPercent(item: UsageQuotaWindow, limits: UsageLimits): number | null {
-  if (item.used_percent !== undefined && Number.isFinite(item.used_percent)) return clampPercent(item.used_percent);
-  if (item.measure_kind === "exact_limit") {
-    if (item.remaining_percent !== undefined && Number.isFinite(item.remaining_percent)) {
-      return clampPercent(100 - item.remaining_percent);
-    }
-    return item.limit_value !== undefined && Number.isFinite(item.limit_value) && item.limit_value > 0
-      ? safeRatio(item.used_value, item.limit_value) * 100
-      : null;
+export function quotaUsedPercent(item: UsageQuotaWindow): number | null {
+  if (item.used_percent !== undefined && Number.isFinite(item.used_percent)) {
+    return clampPercent(item.used_percent);
   }
-  const limitWindow = estimatedWindowOf(item);
-  return limitWindow ? safeRatio(item.used_value, getLimitTokens(item.provider_id, limitWindow, limits)) * 100 : null;
+  if (item.remaining_percent !== undefined && Number.isFinite(item.remaining_percent)) {
+    return clampPercent(100 - item.remaining_percent);
+  }
+  if (
+    item.measure_kind === "exact_limit" &&
+    item.limit_value !== undefined &&
+    Number.isFinite(item.limit_value) &&
+    item.limit_value > 0
+  ) {
+    return clampPercent(safeRatio(item.used_value, item.limit_value) * 100);
+  }
+  return null;
 }
 
 function LimitsView({ windows, language, now }: { windows: UsageQuotaWindow[]; language: string; now: number }) {
   const { t } = useTranslation();
-  const limits = useUsageLimits();
-  const [editing, setEditing] = useState(false);
   if (windows.length === 0) return <p className="nx-usage-empty">{t("usageModal.noQuotaWindows")}</p>;
   const groups = new Map<string, UsageQuotaWindow[]>();
   for (const item of windows) groups.set(item.provider_id, [...(groups.get(item.provider_id) ?? []), item]);
-  const editable = [...groups].filter(([, items]) => items.some((item) => estimatedWindowOf(item) !== null));
 
   return (
     <div className="nx-usage-limits">
-      {editable.length > 0 && (
-        <div className="nx-usage-limits-toolbar">
-          <button type="button" className="button" aria-expanded={editing} onClick={() => setEditing(!editing)}>
-            <Icon name={editing ? "x" : "settings"} />
-            {t("usageModal.editLimits")}
-          </button>
-        </div>
-      )}
-      {editing && editable.length > 0 && (
-        <section className="nx-usage-limits-editor" aria-label={t("usageModal.limitsEditorTitle")}>
-          <h3 className="nx-usage-section-title">{t("usageModal.limitsEditorTitle")}</h3>
-          {editable.map(([providerId, items]) => (
-            <ProviderLimitsForm key={providerId} providerId={providerId} name={items[0].provider_display_name} limits={limits} />
-          ))}
-        </section>
-      )}
       {[...groups].map(([providerId, items]) => (
         <section key={providerId} className="nx-usage-limit-provider" data-usage-provider={providerId} data-brand={seriesBrand(providerId)}>
           <h3>
@@ -481,26 +448,22 @@ function LimitsView({ windows, language, now }: { windows: UsageQuotaWindow[]; l
           </h3>
           <div className="nx-usage-limit-grid">
             {items.map((item) => {
-              const percent = quotaUsedPercent(item, limits);
-              const estimated = estimatedWindowOf(item);
+              const percent = quotaUsedPercent(item);
               const caption =
                 item.source_kind === "official_telemetry"
                   ? t("usageModal.officialTelemetryNote")
                   : item.measure_kind === "exact_limit" && item.limit_value !== undefined && Number.isFinite(item.limit_value)
                     ? `${formatWindowValue(item.used_value, item.value_unit)} / ${formatWindowValue(item.limit_value, item.value_unit)}`
-                    : estimated
-                      ? `${formatCompact(item.used_value)} / ${formatCompact(getLimitTokens(item.provider_id, estimated, limits))}`
-                      : item.measure_kind === "exact_limit" && percent !== null
-                        ? t("usageModal.officialTelemetryNote")
-                        : t("usageModal.observedWindowNote");
-              const remaining = item.resets_at_ms ? formatRemaining(item.resets_at_ms - now, language) : null;
+                    : percent !== null
+                      ? t("usageModal.officialTelemetryNote")
+                      : t("usageModal.observedWindowNote");
+              const remaining = item.resets_at_ms !== undefined ? formatRemaining(item.resets_at_ms - now, language) : null;
               return (
                 <article
                   key={item.window_id}
                   className="nx-usage-limit"
                   data-usage-window={item.window_id}
                   data-measure={item.measure_kind}
-                  data-estimated={estimated ? "true" : undefined}
                 >
                   <QuotaDonut
                     label={item.window_label}
@@ -512,7 +475,6 @@ function LimitsView({ windows, language, now }: { windows: UsageQuotaWindow[]; l
                   <div className="nx-usage-limit-text">
                     <strong>{item.window_label}</strong>
                     <span className="mono nx-usage-muted">{caption}</span>
-                    {estimated && <span className="nx-usage-muted nx-usage-limit-note">{t("usageModal.estimatedLimitNote")}</span>}
                     {remaining && <span className="nx-usage-muted">↻ {t("usageModal.resetsIn", { time: remaining })}</span>}
                   </div>
                 </article>
@@ -522,81 +484,6 @@ function LimitsView({ windows, language, now }: { windows: UsageQuotaWindow[]; l
         </section>
       ))}
     </div>
-  );
-}
-
-const LIMIT_LABEL_KEYS: Record<UsageLimitWindow, string> = {
-  "5h": "usageModal.limitTokens5h",
-  weekly: "usageModal.limitTokensWeekly",
-};
-
-/** 1 プロバイダー分の 5h / 週間の目安上限トークン数の編集フォーム。 */
-function ProviderLimitsForm({ providerId, name, limits }: { providerId: string; name: string; limits: UsageLimits }) {
-  const { t } = useTranslation();
-  const limit5h = getLimitTokens(providerId, "5h", limits);
-  const limitWeekly = getLimitTokens(providerId, "weekly", limits);
-  const [draft, setDraft] = useState<Record<UsageLimitWindow, string>>({ "5h": String(limit5h), weekly: String(limitWeekly) });
-
-  useEffect(() => {
-    setDraft({ "5h": String(limit5h), weekly: String(limitWeekly) });
-  }, [limit5h, limitWeekly]);
-
-  const parsePositiveInt = (raw: string): number | null => {
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    const num = Number(trimmed);
-    if (!Number.isFinite(num)) return null;
-    const rounded = Math.round(num);
-    return rounded >= 1 && rounded <= Number.MAX_SAFE_INTEGER ? rounded : null;
-  };
-
-  const save = (event: FormEvent) => {
-    event.preventDefault();
-    const parsed = {} as Record<UsageLimitWindow, number>;
-    for (const id of USAGE_LIMIT_WINDOWS) {
-      const value = parsePositiveInt(draft[id]);
-      if (value === null) return;
-      parsed[id] = value;
-    }
-    for (const id of USAGE_LIMIT_WINDOWS) setLimitTokens(providerId, id, parsed[id]);
-    setDraft({ "5h": String(parsed["5h"]), weekly: String(parsed.weekly) });
-  };
-  const reset = () => {
-    resetUsageLimits(providerId);
-    setDraft({ "5h": String(getLimitTokens(providerId, "5h", {})), weekly: String(getLimitTokens(providerId, "weekly", {})) });
-  };
-
-  return (
-    <form className="nx-usage-limits-form" data-usage-limits-provider={providerId} onSubmit={save}>
-      <fieldset>
-        <legend>
-          <ModelIcon provider={providerId} driverId={providerId} size={14} />
-          {name}
-        </legend>
-        {USAGE_LIMIT_WINDOWS.map((id) => (
-          <label key={id}>
-            <span>{t(LIMIT_LABEL_KEYS[id])}</span>
-            <input
-              className="mono"
-              type="number"
-              min={1}
-              step={1}
-              required
-              value={draft[id]}
-              onChange={(event) => setDraft({ ...draft, [id]: event.target.value })}
-            />
-          </label>
-        ))}
-        <div className="nx-usage-limits-actions">
-          <button type="button" className="button" onClick={reset}>
-            {t("usageModal.resetLimits")}
-          </button>
-          <button type="submit" className="button primary">
-            {t("usageModal.saveLimits")}
-          </button>
-        </div>
-      </fieldset>
-    </form>
   );
 }
 
