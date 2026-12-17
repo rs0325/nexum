@@ -351,4 +351,222 @@ describe("ProviderSettingsPanel", () => {
     expect(alert.textContent).not.toContain("/srv/example");
     expect(alert.textContent).not.toBe("");
   });
+
+  it("更新可能な CLI に ↑ インジケーターと最新版バッジを出し、今すぐ更新でバージョン遷移を表示する", async () => {
+    const updatableCodex = view({
+      ...codex,
+      detected_version: "v0.174.0",
+      latest_version: "v0.175.0",
+      update_available: true,
+      update_supported: true,
+      update_command_label: "npm install -g @agentclientprotocol/codex-acp@latest",
+      models_source: "hybrid",
+    });
+    const updatedCodex = view({
+      ...updatableCodex,
+      detected_version: "v0.175.0",
+      latest_version: "v0.175.0",
+      update_available: false,
+    });
+    const { callsOf } = renderPanel(
+      {
+        "provider.connections.update_cli": () => ({
+          provider_id: "acp:codex",
+          ok: true,
+          previous_version: "v0.174.0",
+          new_version: "v0.175.0",
+          command_display: "npm install -g @agentclientprotocol/codex-acp@latest",
+          message: "CLI を更新しました（v0.175.0）",
+          provider: updatedCodex,
+        }),
+      },
+      [updatableCodex, openai],
+    );
+
+    await screen.findByText("最新版: v0.175.0");
+    const indicator = row("Codex").querySelector(".nx-prov-update-indicator");
+    expect(indicator?.textContent).toBe("↑");
+    expect(indicator?.getAttribute("role")).toBe("img");
+    expect(indicator?.getAttribute("aria-label")).toBe("最新版: v0.175.0");
+
+    const updateBtn = within(detail()).getByRole("button", { name: "今すぐ更新" });
+    expect(updateBtn.getAttribute("title")).toBe("実行コマンド: npm install -g @agentclientprotocol/codex-acp@latest");
+
+    fireEvent.click(updateBtn);
+    await waitFor(() => expect(callsOf("provider.connections.update_cli")).toEqual([{ provider_id: "acp:codex" }]));
+    expect(await within(detail()).findByText("CLI を更新しました（v0.174.0 → v0.175.0）")).toBeTruthy();
+    expect(within(detail()).getByText("最新です")).toBeTruthy();
+
+    // update_supported=false のプロバイダーでは今すぐ更新ボタンを表示しない
+    fireEvent.click(screen.getByRole("button", { name: /OpenAI/ }));
+    expect(within(detail()).queryByRole("button", { name: "今すぐ更新" })).toBeNull();
+  });
+
+  it("モデル取得元バッジ（ライブ取得 / ライブ＋プリセット / プリセット）を表示する", async () => {
+    const liveOllama = view({
+      ...ollama,
+      installed: true,
+      usable: true,
+      auth_status: { status: "authenticated", plan_label: "Local" },
+      models_source: "live",
+      available_models: [
+        {
+          model_id: "qwen2.5-coder:32b",
+          display_name: "qwen2.5-coder:32b",
+          provider_id: "ollama",
+          driver_id: "nexum-harness",
+          supports_reasoning: false,
+          is_default: true,
+          source: "live_probe",
+        },
+      ],
+    });
+    const hybridOpenai = view({
+      ...openai,
+      has_api_key: true,
+      usable: true,
+      auth_status: { status: "authenticated", plan_label: "API Key" },
+      models_source: "hybrid",
+    });
+    const presetCodex = view({
+      ...codex,
+      models_source: "preset",
+    });
+
+    renderPanel({}, [presetCodex, hybridOpenai, liveOllama]);
+    await screen.findByText("プリセット");
+    expect(within(detail()).getByText("プリセット")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /OpenAI/ }));
+    expect(within(detail()).getByText("ライブ＋プリセット")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Ollama/ }));
+    expect(within(detail()).getByText("ライブ取得")).toBeTruthy();
+  });
+
+  it("CLI 更新の ok=false 時は role=alert で安全なローカライズエラーを出し、生の内部英語メッセージを露出しない", async () => {
+    const updatableCodex = view({
+      ...codex,
+      update_supported: true,
+      update_available: true,
+      latest_version: "v0.175.0",
+    });
+    renderPanel(
+      {
+        "provider.connections.update_cli": () => ({
+          provider_id: "acp:codex",
+          ok: false,
+          previous_version: "v0.174.0",
+          new_version: "v0.174.0",
+          command_display: "npm install -g @agentclientprotocol/codex-acp@latest",
+          message: "failed to spawn CLI update process",
+          provider: updatableCodex,
+        }),
+      },
+      [updatableCodex, openai],
+    );
+
+    const btn = await screen.findByRole("button", { name: "今すぐ更新" });
+    fireEvent.click(btn);
+    const alert = await within(detail()).findByRole("alert");
+    expect(alert.textContent).toContain("CLI の更新に失敗しました:");
+    expect(alert.textContent).not.toContain("failed to spawn");
+  });
+
+  it("CLI 更新の ok=true でバージョン未取得時も生 message を出さずローカライズ済み文言にフォールバックする", async () => {
+    const updatableCodex = view({
+      ...codex,
+      detected_version: undefined,
+      update_supported: true,
+    });
+    renderPanel(
+      {
+        "provider.connections.update_cli": () => ({
+          provider_id: "acp:codex",
+          ok: true,
+          command_display: "npm install -g @agentclientprotocol/codex-acp@latest",
+          message: "added 1 package in 2s",
+          provider: updatableCodex,
+        }),
+      },
+      [updatableCodex],
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "今すぐ更新" }));
+    const status = await within(detail()).findByRole("status");
+    expect(status.textContent).toBe("すでに最新バージョンです");
+    expect(status.textContent).not.toContain("added 1 package");
+  });
+
+  it("CLI 更新の RPC 失敗時は role=alert に安全な日本語エラーを表示する", async () => {
+    const updatableCodex = view({
+      ...codex,
+      update_supported: true,
+    });
+    renderPanel(
+      {
+        "provider.connections.update_cli": () => Promise.reject(new Error("internal_error: /srv/secret/cli")),
+      },
+      [updatableCodex],
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "今すぐ更新" }));
+    const alert = await within(detail()).findByRole("alert");
+    expect(alert.textContent).not.toContain("/srv/secret");
+    expect(alert.textContent).not.toBe("");
+  });
+
+  it("CLI 更新中にプロバイダー A → B → A と切り替えても更新中状態と完了通知を保持し二重実行を防ぐ", async () => {
+    const updatableCodex = view({
+      ...codex,
+      detected_version: "v0.174.0",
+      latest_version: "v0.175.0",
+      update_available: true,
+      update_supported: true,
+    });
+    const updatedCodex = view({
+      ...updatableCodex,
+      detected_version: "v0.175.0",
+      update_available: false,
+    });
+
+    let resolveUpdate!: () => void;
+    const { callsOf } = renderPanel(
+      {
+        "provider.connections.update_cli": () =>
+          new Promise((resolve) => {
+            resolveUpdate = () =>
+              resolve({
+                provider_id: "acp:codex",
+                ok: true,
+                previous_version: "v0.174.0",
+                new_version: "v0.175.0",
+                command_display: "npm install -g @agentclientprotocol/codex-acp@latest",
+                message: "ok",
+                provider: updatedCodex,
+              });
+          }),
+      },
+      [updatableCodex, openai],
+    );
+
+    const updateBtn = await screen.findByRole("button", { name: "今すぐ更新" });
+    fireEvent.click(updateBtn);
+    expect(within(detail()).getByRole("button", { name: "更新中…" })).toBeTruthy();
+    expect((within(detail()).getByRole("button", { name: "更新中…" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // A -> B へ切り替え
+    fireEvent.click(screen.getByRole("button", { name: /OpenAI/ }));
+    expect(detail().getAttribute("data-provider-id")).toBe("openai");
+
+    // B -> A へ戻っても「更新中…」かつ無効状態が維持され、クリックしても二重送信されない
+    fireEvent.click(screen.getByRole("button", { name: /Codex/ }));
+    const stillUpdatingBtn = within(detail()).getByRole("button", { name: "更新中…" }) as HTMLButtonElement;
+    expect(stillUpdatingBtn.disabled).toBe(true);
+    fireEvent.click(stillUpdatingBtn);
+    expect(callsOf("provider.connections.update_cli")).toHaveLength(1);
+
+    await act(async () => resolveUpdate());
+    expect(await within(detail()).findByText("CLI を更新しました（v0.174.0 → v0.175.0）")).toBeTruthy();
+  });
 });

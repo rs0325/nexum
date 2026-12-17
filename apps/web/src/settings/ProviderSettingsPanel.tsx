@@ -4,11 +4,23 @@ import { useTranslation } from "react-i18next";
 import { Icon, ModelIcon } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { useCore, useCoreState } from "../core-store";
-import { formatUserErrorMessage } from "../errors/formatUserError";
-import { providerStatus } from "./providerStatus";
+import { formatUserErrorMessage, isUnsafeInternalMessage } from "../errors/formatUserError";
+import { modelsSourceKey, providerStatus } from "./providerStatus";
 import "./provider-settings.css";
 
 type Translate = ReturnType<typeof useTranslation>["t"];
+type CliUpdateNotice = { ok: boolean; text: string };
+
+const UNSAFE_CLI_UPDATE_MESSAGE_RE =
+  /failed to spawn|cli update process|invalid home_dir|timed out after|enoent|eacces|exit status|broken pipe|command not found|permission denied|npm err/i;
+
+function sanitizeCliUpdateFailureMessage(raw: string, t: Translate): string {
+  const trimmed = raw.trim();
+  if (!trimmed || isUnsafeInternalMessage(trimmed) || UNSAFE_CLI_UPDATE_MESSAGE_RE.test(trimmed)) {
+    return t("error.generic");
+  }
+  return formatUserErrorMessage(trimmed, "error.generic");
+}
 
 function statusSummary(t: Translate, provider: ProviderConnectionView): string {
   const { key } = providerStatus(provider);
@@ -184,7 +196,17 @@ function ApiKeySection({ provider }: { provider: ProviderConnectionView }) {
   );
 }
 
-function ProviderDetail({ provider }: { provider: ProviderConnectionView }) {
+function ProviderDetail({
+  provider,
+  cliUpdating,
+  cliUpdateNotice,
+  onRunCliUpdate,
+}: {
+  provider: ProviderConnectionView;
+  cliUpdating: boolean;
+  cliUpdateNotice: CliUpdateNotice | null;
+  onRunCliUpdate: () => void;
+}) {
   const { t } = useTranslation();
   const { store } = useCore();
   const update = useAction();
@@ -220,6 +242,14 @@ function ProviderDetail({ provider }: { provider: ProviderConnectionView }) {
         <ModelIcon {...sourceProps(provider)} size={24} />
         <h3>{provider.display_name}</h3>
         {provider.detected_version && <span className="nx-prov-version mono">{provider.detected_version}</span>}
+        {provider.latest_version &&
+          (provider.update_available ? (
+            <span className="nx-prov-pill is-warn nx-prov-latest-badge" title={t("providerSettings.updateAvailable")}>
+              {t("providerSettings.latestVersion", { version: provider.latest_version })}
+            </span>
+          ) : provider.update_available === false ? (
+            <span className="nx-prov-pill is-ok nx-prov-latest-badge">{t("providerSettings.upToDate")}</span>
+          ) : null)}
         <button
           type="button"
           className="icon-button ghost"
@@ -239,7 +269,32 @@ function ProviderDetail({ provider }: { provider: ProviderConnectionView }) {
           <button type="button" className="button" disabled={test.pending} onClick={runTest}>
             {t("providerSettings.checkNow")}
           </button>
+          {provider.update_supported && (
+            <button
+              type="button"
+              className="button"
+              disabled={cliUpdating || !provider.enabled}
+              title={
+                provider.update_command_label
+                  ? t("providerSettings.updateCommandHint", { command: provider.update_command_label })
+                  : undefined
+              }
+              onClick={onRunCliUpdate}
+            >
+              {cliUpdating ? t("providerSettings.updating") : t("providerSettings.updateNow")}
+            </button>
+          )}
         </div>
+        {cliUpdateNotice &&
+          (cliUpdateNotice.ok ? (
+            <p className="nx-prov-note" role="status">
+              {cliUpdateNotice.text}
+            </p>
+          ) : (
+            <p className="form-error" role="alert">
+              {cliUpdateNotice.text}
+            </p>
+          ))}
         {statusMessage && <p className="nx-prov-note">{statusMessage}</p>}
         {auth.status === "unauthenticated" && provider.login_command_hint && (
           <div className="nx-prov-command">
@@ -347,7 +402,12 @@ function ProviderDetail({ provider }: { provider: ProviderConnectionView }) {
       )}
 
       <section className="nx-prov-section">
-        <h4>{t("providerSettings.modelsTitle")}</h4>
+        <div className="nx-prov-models-head">
+          <h4>{t("providerSettings.modelsTitle")}</h4>
+          {provider.models_source && (
+            <span className="nx-prov-source-badge">{t(modelsSourceKey(provider.models_source))}</span>
+          )}
+        </div>
         {!provider.usable ? (
           <p className="nx-prov-note">{t("providerSettings.modelsUnavailable")}</p>
         ) : provider.available_models.length === 0 ? (
@@ -384,6 +444,70 @@ export default function ProviderSettingsPanel() {
   const [toggling, setToggling] = useState<ReadonlySet<string>>(new Set());
   const togglingRef = useRef(new Set<string>());
   const [toggleError, setToggleError] = useState<string | null>(null);
+  const [cliUpdating, setCliUpdating] = useState<Record<string, boolean>>({});
+  const cliUpdatingRef = useRef<Record<string, boolean>>({});
+  const [cliUpdateNotices, setCliUpdateNotices] = useState<Record<string, CliUpdateNotice | undefined>>({});
+
+  const runCliUpdate = async (providerId: string) => {
+    if (cliUpdatingRef.current[providerId]) return;
+    cliUpdatingRef.current = { ...cliUpdatingRef.current, [providerId]: true };
+    setCliUpdating({ ...cliUpdatingRef.current });
+    setCliUpdateNotices((prev) => ({ ...prev, [providerId]: undefined }));
+    try {
+      const result = await store.updateProviderCli(providerId);
+      if (!result.ok) {
+        const safeMessage = sanitizeCliUpdateFailureMessage(result.message, t);
+        setCliUpdateNotices((prev) => ({
+          ...prev,
+          [providerId]: {
+            ok: false,
+            text: t("providerSettings.updateFailed", { message: safeMessage }),
+          },
+        }));
+        return;
+      }
+      if (result.previous_version && result.new_version && result.previous_version !== result.new_version) {
+        setCliUpdateNotices((prev) => ({
+          ...prev,
+          [providerId]: {
+            ok: true,
+            text: t("providerSettings.updateSucceeded", {
+              version: `${result.previous_version} → ${result.new_version}`,
+            }),
+          },
+        }));
+      } else if (result.new_version && !result.previous_version) {
+        setCliUpdateNotices((prev) => ({
+          ...prev,
+          [providerId]: {
+            ok: true,
+            text: t("providerSettings.updateSucceeded", { version: result.new_version }),
+          },
+        }));
+      } else {
+        setCliUpdateNotices((prev) => ({
+          ...prev,
+          [providerId]: {
+            ok: true,
+            text: t("providerSettings.updateNoChange"),
+          },
+        }));
+      }
+    } catch (err) {
+      setCliUpdateNotices((prev) => ({
+        ...prev,
+        [providerId]: {
+          ok: false,
+          text: formatUserErrorMessage(err),
+        },
+      }));
+    } finally {
+      const next = { ...cliUpdatingRef.current };
+      delete next[providerId];
+      cliUpdatingRef.current = next;
+      setCliUpdating(next);
+    }
+  };
 
   // 先行読込が失敗して空のまま確定していても、画面を開いた時点で 1 度だけ取り直す。
   const mountLoadChecked = useRef(false);
@@ -464,6 +588,24 @@ export default function ProviderSettingsPanel() {
                               {provider.detected_version && (
                                 <span className="nx-prov-version mono">{provider.detected_version}</span>
                               )}
+                              {provider.update_available === true && (
+                                <span
+                                  role="img"
+                                  className="nx-prov-update-indicator"
+                                  aria-label={
+                                    provider.latest_version
+                                      ? t("providerSettings.latestVersion", { version: provider.latest_version })
+                                      : t("providerSettings.updateAvailable")
+                                  }
+                                  title={
+                                    provider.latest_version
+                                      ? t("providerSettings.latestVersion", { version: provider.latest_version })
+                                      : t("providerSettings.updateAvailable")
+                                  }
+                                >
+                                  ↑
+                                </span>
+                              )}
                             </span>
                             <span className={`nx-prov-row-status is-${providerStatus(provider).tone}`}>
                               {statusSummary(t, provider)}
@@ -483,7 +625,15 @@ export default function ProviderSettingsPanel() {
               </section>
             ))}
           </nav>
-          {selected && <ProviderDetail key={selected.provider_id} provider={selected} />}
+          {selected && (
+            <ProviderDetail
+              key={selected.provider_id}
+              provider={selected}
+              cliUpdating={Boolean(cliUpdating[selected.provider_id])}
+              cliUpdateNotice={cliUpdateNotices[selected.provider_id] ?? null}
+              onRunCliUpdate={() => void runCliUpdate(selected.provider_id)}
+            />
+          )}
         </div>
       )}
     </div>
