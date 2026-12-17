@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode, type ComponentProps } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAppearanceSettings, resetAppearanceSettingsForTests } from "../appearance/appearanceStore";
 import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
 import i18n from "../i18n";
@@ -44,6 +44,11 @@ const WEB_TABS = [
 ];
 
 const openTab = (name: string) => fireEvent.click(screen.getByRole("tab", { name }));
+
+beforeEach(() => {
+  URL.createObjectURL = vi.fn(() => "blob:preview");
+  URL.revokeObjectURL = vi.fn();
+});
 
 afterEach(async () => {
   cleanup();
@@ -241,6 +246,102 @@ describe("SettingsModal", () => {
 
     fireEvent.click(screen.getByLabelText("Canvas ドット背景"));
     expect(getAppearanceSettings().canvasDotGrid).toBe(false);
+  });
+
+  it("画像を設定したスロットだけにプレビューを出し、ドラッグ・ホイール・キー・スライダー・プリセット・フィットで位置と拡大率を調整する", async () => {
+    renderModal({ initialTab: "appearance" });
+    fireEvent.click(screen.getByLabelText("ビュー別"));
+    expect(screen.queryByRole("group", { name: "Dock: 背景のプレビュー" })).toBeNull();
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("Dock: 画像を選択"), {
+        target: { files: [new File(["x"], "dock.png", { type: "image/png" })] },
+      });
+    });
+    expect(screen.queryByRole("group", { name: "Canvas: 背景のプレビュー" })).toBeNull();
+    const stage = screen.getByRole("group", { name: "Dock: 背景のプレビュー" });
+    await waitFor(() => expect(stage.querySelector<HTMLElement>(".view-bg-image")?.style.backgroundImage).toContain("blob:preview"));
+    expect(stage.textContent).toContain("100% · 50%, 50%");
+    const dock = () => getAppearanceSettings().slots.dock;
+    const reset = screen.getByRole("button", { name: "Dock: 位置・拡大を既定に戻す" }) as HTMLButtonElement;
+    expect(reset.disabled).toBe(true);
+
+    // 画面を覆う表示では右へドラッグすると左側が見える（位置が減る）。
+    fireEvent.pointerDown(stage, { button: 0, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(stage, { clientX: 124, clientY: 86.5 });
+    fireEvent.pointerUp(stage);
+    expect(dock()).toMatchObject({ positionX: 40, positionY: 60 });
+    fireEvent.pointerMove(stage, { clientX: 300, clientY: 300 });
+    expect(dock()).toMatchObject({ positionX: 40, positionY: 60 });
+
+    fireEvent.wheel(stage, { deltaY: 0 });
+    expect(dock().scale).toBe(1);
+    fireEvent.wheel(stage, { deltaY: -100 });
+    fireEvent.wheel(stage, { deltaY: -100 });
+    expect(dock().scale).toBe(1.2);
+    fireEvent.wheel(stage, { deltaY: 100 });
+    expect(dock().scale).toBe(1.1);
+    expect(stage.querySelector<HTMLElement>(".view-bg-image")!.style.transform).toBe("scale(1.1)");
+
+    // 修飾キー付きショートカットと IME 変換中は背景操作へ奪わない。
+    fireEvent.keyDown(stage, { key: "0", ctrlKey: true });
+    fireEvent.keyDown(stage, { key: "+", metaKey: true });
+    fireEvent.keyDown(stage, { key: "ArrowLeft", altKey: true });
+    fireEvent.keyDown(stage, { key: "ArrowRight", isComposing: true });
+    expect(dock()).toMatchObject({ positionX: 40, positionY: 60, scale: 1.1 });
+
+    // 右クリックは無視し、ドラッグ中の別ポインターで上書きされず lostpointercapture で終了する。
+    fireEvent.pointerDown(stage, { button: 2, pointerId: 2, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(stage, { pointerId: 2, clientX: 50, clientY: 50 });
+    expect(dock()).toMatchObject({ positionX: 40, positionY: 60 });
+    fireEvent.pointerDown(stage, { button: 0, pointerId: 3, clientX: 0, clientY: 0 });
+    fireEvent.pointerDown(stage, { button: 0, pointerId: 9, clientX: 0, clientY: 0 });
+    fireEvent.pointerUp(stage, { pointerId: 9 });
+    fireEvent.lostPointerCapture(stage, { pointerId: 3 });
+    fireEvent.pointerMove(stage, { pointerId: 3, clientX: 50, clientY: 50 });
+    expect(dock()).toMatchObject({ positionX: 40, positionY: 60 });
+
+    fireEvent.keyDown(stage, { key: "ArrowRight" });
+    fireEvent.keyDown(stage, { key: "ArrowUp", shiftKey: true });
+    fireEvent.keyDown(stage, { key: "+" });
+    expect(dock()).toMatchObject({ positionX: 45, positionY: 59, scale: 1.2 });
+    fireEvent.keyDown(stage, { key: "0" });
+    expect(dock()).toMatchObject({ positionX: 50, positionY: 50, scale: 1, fit: "cover" });
+
+    fireEvent.change(screen.getByLabelText("Dock: 拡大率"), { target: { value: "250" } });
+    fireEvent.change(screen.getByLabelText("Dock: 横位置"), { target: { value: "30" } });
+    fireEvent.change(screen.getByLabelText("Dock: 縦位置"), { target: { value: "70" } });
+    expect(dock()).toMatchObject({ positionX: 30, positionY: 70, scale: 2.5 });
+    expect(stage.textContent).toContain("250% · 30%, 70%");
+
+    const topRight = screen.getByRole("button", { name: "右上" });
+    expect(topRight.getAttribute("aria-pressed")).toBe("false");
+    expect(topRight.getAttribute("title")).toBe("右上");
+    fireEvent.click(topRight);
+    expect(dock()).toMatchObject({ positionX: 100, positionY: 0 });
+    expect(topRight.getAttribute("aria-pressed")).toBe("true");
+
+    const contain = screen.getByRole("button", { name: "画像全体を表示" });
+    fireEvent.click(contain);
+    expect(dock().fit).toBe("contain");
+    expect(contain.getAttribute("aria-pressed")).toBe("true");
+    // 拡大中（250%）の contain では画像を掴んで動かす向きになる。
+    fireEvent.click(screen.getByRole("button", { name: "中央" }));
+    fireEvent.pointerDown(stage, { button: 0, pointerId: 4, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(stage, { pointerId: 4, clientX: 24, clientY: 13.5 });
+    fireEvent.pointerCancel(stage, { pointerId: 4 });
+    expect(dock()).toMatchObject({ positionX: 40, positionY: 40 });
+    // 等倍（100%）の contain では枠内に収まるため画像自体をドラッグ方向へ動かす。
+    fireEvent.change(screen.getByLabelText("Dock: 拡大率"), { target: { value: "100" } });
+    fireEvent.click(screen.getByRole("button", { name: "中央" }));
+    fireEvent.pointerDown(stage, { button: 0, pointerId: 5, clientX: 0, clientY: 0 });
+    fireEvent.pointerMove(stage, { pointerId: 5, clientX: 24, clientY: 13.5 });
+    fireEvent.pointerUp(stage, { pointerId: 5 });
+    expect(dock()).toMatchObject({ positionX: 60, positionY: 60 });
+
+    expect(reset.disabled).toBe(false);
+    fireEvent.click(reset);
+    expect(dock()).toMatchObject({ hasImage: true, positionX: 50, positionY: 50, scale: 1, fit: "cover" });
+    expect(reset.disabled).toBe(true);
   });
 
   it("外観タブでカード不透明度を即時反映し、リセットで既定へ戻す", () => {

@@ -1,14 +1,23 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore, type CSSProperties } from "react";
 import brand from "virtual:nexum-brand";
 
 export type BackgroundMode = "none" | "unified" | "per_view";
 export type BackgroundView = "dock" | "canvas" | "inbox";
 export type BackgroundSlot = "unified" | BackgroundView;
+export type BackgroundFit = "cover" | "contain";
 
 export interface BackgroundSlotSettings {
   hasImage: boolean;
   /** 背景画像の不透明度（`0.0`〜`1.0`）。 */
   opacity: number;
+  /** 水平方向の表示位置（`0`〜`100` %、既定 `50`）。 */
+  positionX: number;
+  /** 垂直方向の表示位置（`0`〜`100` %、既定 `50`）。 */
+  positionY: number;
+  /** 拡大率（`0.5`〜`3.0`、既定 `1.0`）。 */
+  scale: number;
+  /** 表示フィット方式（既定 `"cover"`）。 */
+  fit: BackgroundFit;
   fileName?: string;
 }
 
@@ -26,6 +35,18 @@ export const BACKGROUND_SLOTS: readonly BackgroundSlot[] = ["unified", "dock", "
 export const BACKGROUND_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"] as const;
 export const MAX_BACKGROUND_IMAGE_BYTES = 15 * 1024 * 1024;
 export const DEFAULT_BACKGROUND_OPACITY = 0.22;
+export const DEFAULT_BACKGROUND_POSITION = 50;
+export const DEFAULT_BACKGROUND_SCALE = 1;
+export const MIN_BACKGROUND_SCALE = 0.5;
+export const MAX_BACKGROUND_SCALE = 3;
+export const DEFAULT_BACKGROUND_FIT: BackgroundFit = "cover";
+
+const DEFAULT_TRANSFORM = {
+  positionX: DEFAULT_BACKGROUND_POSITION,
+  positionY: DEFAULT_BACKGROUND_POSITION,
+  scale: DEFAULT_BACKGROUND_SCALE,
+  fit: DEFAULT_BACKGROUND_FIT,
+};
 
 const STORAGE_KEY = `${brand.cliName}.appearance.v1`;
 const DB_NAME = `${brand.cliName}-appearance-v1`;
@@ -40,17 +61,28 @@ export class BackgroundImageError extends Error {
   }
 }
 
+function emptySlot(opacity = DEFAULT_BACKGROUND_OPACITY): BackgroundSlotSettings {
+  return { hasImage: false, opacity, ...DEFAULT_TRANSFORM };
+}
+
 function defaultSlots(): Record<BackgroundSlot, BackgroundSlotSettings> {
-  return {
-    unified: { hasImage: false, opacity: DEFAULT_BACKGROUND_OPACITY },
-    dock: { hasImage: false, opacity: DEFAULT_BACKGROUND_OPACITY },
-    canvas: { hasImage: false, opacity: DEFAULT_BACKGROUND_OPACITY },
-    inbox: { hasImage: false, opacity: DEFAULT_BACKGROUND_OPACITY },
-  };
+  return { unified: emptySlot(), dock: emptySlot(), canvas: emptySlot(), inbox: emptySlot() };
+}
+
+function clamp(value: unknown, min: number, max: number, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
 }
 
 function clampOpacity(value: unknown, fallback = DEFAULT_BACKGROUND_OPACITY): number {
-  return typeof value === "number" && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : fallback;
+  return clamp(value, 0, 1, fallback);
+}
+
+function clampPosition(value: unknown): number {
+  return Math.round(clamp(value, 0, 100, DEFAULT_BACKGROUND_POSITION));
+}
+
+function clampScale(value: unknown): number {
+  return Math.round(clamp(value, MIN_BACKGROUND_SCALE, MAX_BACKGROUND_SCALE, DEFAULT_BACKGROUND_SCALE) * 100) / 100;
 }
 
 function getSafeStorage(): Storage | null {
@@ -86,6 +118,10 @@ function loadFromStorage(): AppearanceSettings {
       settings.slots[slot] = {
         hasImage: stored.hasImage === true,
         opacity: clampOpacity(stored.opacity),
+        positionX: clampPosition(stored.positionX),
+        positionY: clampPosition(stored.positionY),
+        scale: clampScale(stored.scale),
+        fit: stored.fit === "contain" ? "contain" : "cover",
         ...(typeof stored.fileName === "string" ? { fileName: stored.fileName } : {}),
       };
     }
@@ -128,10 +164,17 @@ function persist(next: AppearanceSettings): void {
   notify();
 }
 
+/** 画像を差し替え・削除したスロットは、前の画像に合わせた位置・拡大を引き継がず既定へ戻す。 */
 function setSlotImage(slot: BackgroundSlot, fileName: string | null): void {
-  const { opacity } = cachedSettings.slots[slot];
-  const next: BackgroundSlotSettings = fileName === null ? { hasImage: false, opacity } : { hasImage: true, opacity, fileName };
+  const next = emptySlot(cachedSettings.slots[slot].opacity);
+  if (fileName !== null) Object.assign(next, { hasImage: true, fileName });
   persist({ ...cachedSettings, slots: { ...cachedSettings.slots, [slot]: next } });
+}
+
+function updateSlot(slot: BackgroundSlot, patch: Partial<BackgroundSlotSettings>): void {
+  const current = cachedSettings.slots[slot];
+  if ((Object.keys(patch) as (keyof BackgroundSlotSettings)[]).every((key) => current[key] === patch[key])) return;
+  persist({ ...cachedSettings, slots: { ...cachedSettings.slots, [slot]: { ...current, ...patch } } });
 }
 
 function openDb(): Promise<IDBDatabase | null> {
@@ -196,9 +239,42 @@ export function setBackgroundMode(backgroundMode: BackgroundMode): void {
 }
 
 export function setBackgroundOpacity(slot: BackgroundSlot, opacity: number): void {
-  const next = clampOpacity(opacity);
-  if (cachedSettings.slots[slot].opacity === next) return;
-  persist({ ...cachedSettings, slots: { ...cachedSettings.slots, [slot]: { ...cachedSettings.slots[slot], opacity: next } } });
+  updateSlot(slot, { opacity: clampOpacity(opacity) });
+}
+
+/** 表示位置を `0`〜`100` の整数 % に丸めて保存する。 */
+export function setBackgroundPosition(slot: BackgroundSlot, positionX: number, positionY: number): void {
+  updateSlot(slot, { positionX: clampPosition(positionX), positionY: clampPosition(positionY) });
+}
+
+/** 拡大率を `0.5`〜`3.0`、小数 2 桁に丸めて保存する。 */
+export function setBackgroundScale(slot: BackgroundSlot, scale: number): void {
+  updateSlot(slot, { scale: clampScale(scale) });
+}
+
+export function setBackgroundFit(slot: BackgroundSlot, fit: BackgroundFit): void {
+  updateSlot(slot, { fit });
+}
+
+/** 位置・拡大率・フィットを既定へ戻す。画像と不透明度は保つ。 */
+export function resetBackgroundTransform(slot: BackgroundSlot): void {
+  updateSlot(slot, DEFAULT_TRANSFORM);
+}
+
+/** スロット設定から背景画像要素のインラインスタイルを作る。拡大は表示位置を原点にする。 */
+export function buildBackgroundImageStyle(
+  url: string,
+  slot: Pick<BackgroundSlotSettings, "opacity" | "positionX" | "positionY" | "scale" | "fit">,
+): CSSProperties {
+  const position = `${slot.positionX}% ${slot.positionY}%`;
+  return {
+    backgroundImage: `url("${url}")`,
+    opacity: slot.opacity,
+    backgroundSize: slot.fit,
+    backgroundPosition: position,
+    transformOrigin: position,
+    ...(slot.scale !== 1 ? { transform: `scale(${slot.scale})` } : {}),
+  };
 }
 
 export function setCanvasDotGrid(canvasDotGrid: boolean): void {
@@ -258,11 +334,12 @@ export function activeBackgroundSlot(settings: AppearanceSettings, view: Backgro
 }
 
 /**
- * ビューの背景画像の ObjectURL を返す。スロット・画像が変わるときとアンマウント時に古い URL を解放する。
- * 背景なしのときは IndexedDB を開かない。
+ * スロットの背景画像の ObjectURL を返す。スロット・画像が変わるときとアンマウント時に古い URL を解放する。
+ * `null` や画像未設定のスロットでは IndexedDB を開かない。
  */
-export function useViewBackgroundUrl(view: BackgroundView): string | null {
-  const slot = activeBackgroundSlot(useAppearanceSettings(), view);
+export function useSlotBackgroundUrl(target: BackgroundSlot | null): string | null {
+  const settings = useAppearanceSettings();
+  const slot = target && settings.slots[target].hasImage ? target : null;
   const revision = useSyncExternalStore(
     subscribe,
     () => (slot ? revisions[slot] : 0),
@@ -285,6 +362,11 @@ export function useViewBackgroundUrl(view: BackgroundView): string | null {
     };
   }, [slot, revision]);
   return slot ? url : null;
+}
+
+/** ビューに表示中のスロットの背景画像の ObjectURL を返す。背景なしのときは IndexedDB を開かない。 */
+export function useViewBackgroundUrl(view: BackgroundView): string | null {
+  return useSlotBackgroundUrl(activeBackgroundSlot(useAppearanceSettings(), view));
 }
 
 export function resetAppearanceSettingsForTests(): void {

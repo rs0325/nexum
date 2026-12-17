@@ -9,9 +9,7 @@
 .view-bg-image {
   position: absolute;
   inset: 0;
-  background-position: center;
   background-repeat: no-repeat;
-  background-size: cover;
 }
 
 /* 画像の上に薄い面を重ね、前面の文字の視認性を保つ。 */

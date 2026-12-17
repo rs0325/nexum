@@ -1,5 +1,5 @@
 import "./appearance.css";
-import { activeBackgroundSlot, useAppearanceSettings, useViewBackgroundUrl, type BackgroundView } from "./appearanceStore";
+import { activeBackgroundSlot, buildBackgroundImageStyle, useAppearanceSettings, useViewBackgroundUrl, type BackgroundView } from "./appearanceStore";
 
 /** ビューの最背面に置く背景画像。操作を受けず、画像未設定なら何も描画しない。 */
 export function ViewBackgroundLayer({ view }: { view: BackgroundView }) {
@@ -9,7 +9,7 @@ export function ViewBackgroundLayer({ view }: { view: BackgroundView }) {
   if (!url || !slot) return null;
   return (
     <div className="view-bg-layer" data-view={view} aria-hidden="true">
-      <div className="view-bg-image" style={{ backgroundImage: `url("${url}")`, opacity: settings.slots[slot].opacity }} />
+      <div className="view-bg-image" style={buildBackgroundImageStyle(url, settings.slots[slot])} />
     </div>
   );
 }
