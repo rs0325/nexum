@@ -70,6 +70,7 @@ impl OrchestratorError {
 struct ActiveSessionEntry {
     workspace_id: String,
     driver_id: String,
+    model_override: Option<String>,
     working_dir: String,
     worktree_path: Option<String>,
     is_detached_worker: bool,
@@ -1184,11 +1185,14 @@ impl SessionOrchestrator {
         all_idle
     }
 
-    /// セッション単位ロック下で `session.update` のワークツリー解除を反映する。
+    /// セッション単位ロック下で `session.update` を反映する。
     ///
-    /// 推論ターン実行中なら `Conflict` で拒否し、DB を更新した後に旧作業ディレクトリで起動済みの
-    /// アイドルランタイムを破棄する。次回 `send_turn` は更新後の実行先で再起動する。
-    pub async fn update_session_clearing_worktree(
+    /// メタデータのみの更新も同じロックで直列化する。ドライバー切替・モデル変更・ワークツリー解除は
+    /// 推論ターン実行中なら `Conflict` で拒否し、DB 更新後にアイドルランタイムを破棄して次回
+    /// `send_turn` で更新後の設定により再起動させる。ドライバー切替時はネイティブ再開待ちのフォーク
+    /// マークを外し、自身の会話があれば `self_handover_upto_seq_id` へ、初回ターン前なら親会話の
+    /// ハンドオーバーへ引き継ぎを切り替える。
+    pub async fn update_session_with_runtime_sync(
         &self,
         params: &SessionUpdateParams,
     ) -> Result<SessionSummary, OrchestratorError> {
@@ -1204,16 +1208,34 @@ impl SessionOrchestrator {
                 format!("session not found: {session_id}"),
             )
         };
-        let session = self
+        let existing = self
             .storage
             .get_session(session_id)
             .await
             .map_err(storage_err)?
             .ok_or_else(not_found)?;
-        if session.status == SessionStatus::Running || self.is_session_running(session_id).await {
+        let is_running =
+            existing.status == SessionStatus::Running || self.is_session_running(session_id).await;
+        let driver_changed = params
+            .driver_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|d| d != existing.driver_id);
+        let clearing_worktree = params.clear_worktree_path == Some(true);
+        let model_changed = params.update_model
+            && params
+                .model_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                != existing.model_override.as_deref();
+        if (driver_changed || clearing_worktree || model_changed) && is_running {
             return Err(OrchestratorError::new(
                 ErrorCode::Conflict,
-                format!("session {session_id} is running; stop it before clearing worktree"),
+                format!(
+                    "session {session_id} is running; stop it before switching driver, model or worktree"
+                ),
             ));
         }
 
@@ -1224,13 +1246,31 @@ impl SessionOrchestrator {
             .map_err(storage_err)?
             .ok_or_else(not_found)?;
 
-        let evicted = self.active_sessions.lock().await.remove(session_id);
-        if let Some(entry) = evicted {
-            shutdown_entry(&entry).await;
-            let _ = self
+        if driver_changed {
+            // ネイティブ再開待ちのフォークは新ドライバーで再開できないため、自身の会話が未発生なら
+            // 親会話のハンドオーバーへ切り替える。自身の会話があれば自己ハンドオーバーを優先する。
+            let was_pending_native_fork = self.pending_forks.lock().await.remove(session_id);
+            let own_handover = self
                 .storage
-                .bind_session_worker(session_id, None, unix_time_ms())
-                .await;
+                .get_session_self_handover_upto_seq(session_id)
+                .await
+                .map_err(storage_err)?;
+            let mut handover_forks = self.pending_handover_forks.lock().await;
+            if own_handover.is_some() {
+                handover_forks.remove(session_id);
+            } else if was_pending_native_fork && updated.parent_session_id.is_some() {
+                handover_forks.insert(session_id.to_owned());
+            }
+        }
+        if driver_changed || clearing_worktree || model_changed {
+            let evicted = self.active_sessions.lock().await.remove(session_id);
+            if let Some(entry) = evicted {
+                shutdown_entry(&entry).await;
+                let _ = self
+                    .storage
+                    .bind_session_worker(session_id, None, unix_time_ms())
+                    .await;
+            }
         }
         Ok(updated)
     }
@@ -1540,6 +1580,7 @@ impl SessionOrchestrator {
         let entry = Arc::new(ActiveSessionEntry {
             workspace_id: session.workspace_id.clone(),
             driver_id: session.driver_id.clone(),
+            model_override: session.model_override.clone(),
             working_dir,
             worktree_path: session.worktree_path.clone(),
             is_detached_worker: true,
@@ -1770,11 +1811,27 @@ impl SessionOrchestrator {
             ));
         }
 
-        {
-            let guard = self.active_sessions.lock().await;
-            if let Some(existing) = guard.get(&session.session_id) {
-                return Ok(Arc::clone(existing));
+        // DB 上のドライバー・モデルと食い違う待機中エントリは破棄し、更新後の設定で起動し直す。
+        let stale = {
+            let mut guard = self.active_sessions.lock().await;
+            match guard.get(&session.session_id) {
+                Some(existing)
+                    if (existing.driver_id == session.driver_id
+                        && existing.model_override == session.model_override)
+                        || existing.turn_in_progress.load(Ordering::Acquire) =>
+                {
+                    return Ok(Arc::clone(existing));
+                }
+                Some(_) => guard.remove(&session.session_id),
+                None => None,
             }
+        };
+        if let Some(entry) = stale {
+            shutdown_entry(&entry).await;
+            let _ = self
+                .storage
+                .bind_session_worker(&session.session_id, None, unix_time_ms())
+                .await;
         }
 
         let driver = self.drivers.get(&session.driver_id).ok_or_else(|| {
@@ -1922,6 +1979,7 @@ impl SessionOrchestrator {
             let entry = Arc::new(ActiveSessionEntry {
                 workspace_id: session.workspace_id.clone(),
                 driver_id: session.driver_id.clone(),
+                model_override: session.model_override.clone(),
                 working_dir,
                 worktree_path: session.worktree_path.clone(),
                 is_detached_worker: true,
@@ -1963,6 +2021,7 @@ impl SessionOrchestrator {
         let entry = Arc::new(ActiveSessionEntry {
             workspace_id: session.workspace_id.clone(),
             driver_id: session.driver_id.clone(),
+            model_override: session.model_override.clone(),
             working_dir,
             worktree_path: session.worktree_path.clone(),
             is_detached_worker: false,

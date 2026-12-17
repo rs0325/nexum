@@ -729,23 +729,110 @@ describe("AgentSessionPanel", () => {
     await waitFor(() =>
       expect(callsOf("session.update")[0]).toMatchObject({ session_id: "s1", update_model: true, model_override: "claude-opus-5-5" }),
     );
+    expect(callsOf("session.update")[0]).not.toHaveProperty("driver_id");
   });
 
-  it("claude-cli セッションでは Claude の利用可能モデルだけを出し、他プロバイダーのモデルとレールを出さない", async () => {
-    await mount("claude-cli");
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
-    await waitFor(() => expect(modelNames()).toEqual(["Opus 5.5", "Sonnet 5.5"]));
-    expect(document.querySelector(".nx-mp-rail")).toBeNull();
-    expect(document.querySelector(".nx-model-picker-popover.is-compact")).not.toBeNull();
-  });
-
-  it("内蔵ハーネスでは有効かつ利用可能なプロバイダーのモデルだけを出す", async () => {
-    await mount("nexum-harness");
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
-    await waitFor(() => expect(modelNames()).toEqual(["Harness Claude"]));
-    for (const hidden of ["Harness GPT", "Bedrock Claude", "Vertex Gemini", "Router Model", "Llama Local", "Opus 5.5"]) {
-      expect(screen.queryByText(hidden)).toBeNull();
+  it("既存セッションでも全ドライバーの有効かつ利用可能なプロバイダーのモデルをレール付きで出す", async () => {
+    for (const driverId of ["claude-cli", "nexum-harness"]) {
+      await mount(driverId);
+      fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+      await waitFor(() => expect(modelNames()).toEqual(["Opus 5.5", "Sonnet 5.5", "GPT Codex", "Harness Claude"]));
+      expect(document.querySelector(".nx-mp-rail")).not.toBeNull();
+      for (const hidden of ["Harness GPT", "Bedrock Claude", "Vertex Gemini", "Router Model", "Llama Local"]) {
+        expect(screen.queryByText(hidden)).toBeNull();
+      }
+      cleanup();
     }
+  });
+
+  it("同じモデル ID を複数ドライバーで区別し、別ドライバーの候補を選ぶとドライバーごと切り替える", async () => {
+    const sonnet = (providerId: string, driverId: string): ProviderConnectionView => ({
+      ...connection(providerId, driverId, []),
+      display_name: providerId === "claude-cli" ? "Claude Code CLI" : "AGY",
+      available_models: [
+        {
+          model_id: "claude-sonnet-4-6",
+          display_name: "Claude Sonnet 4.6",
+          provider_id: providerId,
+          driver_id: driverId,
+          supports_reasoning: true,
+          is_default: false,
+          source: "preset",
+        },
+      ],
+    });
+    const { callsOf } = await mount("claude-cli", {
+      overrides: { model_override: "claude-sonnet-4-6" },
+      handlers: {
+        "provider.connections.list": () => ({
+          providers: [sonnet("claude-cli", "claude-cli"), sonnet("acp:agy", "acp:agy")],
+          checked_at_ms: 1,
+        }),
+      },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /Claude Sonnet 4\.6/ }));
+    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(2));
+    const rows = screen.getAllByRole("option");
+    expect(rows.map((row) => row.querySelector(".nx-mp-provider-badge")?.textContent)).toEqual(["Claude Code CLI", "AGY"]);
+    expect(rows.map((row) => row.getAttribute("aria-selected"))).toEqual(["true", "false"]);
+
+    fireEvent.click(rows[1]);
+    await waitFor(() =>
+      expect(callsOf("session.update")[0]).toMatchObject({
+        session_id: "s1",
+        driver_id: "acp:agy",
+        update_model: true,
+        model_override: "claude-sonnet-4-6",
+      }),
+    );
+  });
+
+  it("プロバイダーを絞ってカスタムモデル ID を適用するとそのプロバイダーのドライバーへ切り替える", async () => {
+    const { callsOf } = await mount("claude-cli");
+    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "acp:codex" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "カスタムモデル ID" }), { target: { value: "gpt-custom" } });
+    fireEvent.click(screen.getByRole("button", { name: "適用" }));
+    await waitFor(() =>
+      expect(callsOf("session.update")[0]).toMatchObject({ driver_id: "acp:codex", update_model: true, model_override: "gpt-custom" }),
+    );
+  });
+
+  it("内蔵ハーネスで同じモデル ID を複数プロバイダーが出すとき、プロバイダー接頭辞で選択中を区別して保存する", async () => {
+    const providers = [
+      connection("gemini", "nexum-harness", ["Gemini Pro"]),
+      connection("vertex", "nexum-harness", ["Gemini Pro"]),
+    ];
+    const { callsOf } = await mount("nexum-harness", {
+      overrides: { model_override: "gemini::gemini-pro" },
+      handlers: { "provider.connections.list": () => ({ providers, checked_at_ms: 1 }) },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: /Gemini Pro/ }));
+    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(2));
+    const rows = screen.getAllByRole("option");
+    expect(rows.map((row) => row.querySelector(".nx-mp-provider-badge")?.textContent)).toEqual(["gemini", "vertex"]);
+    expect(rows.map((row) => row.getAttribute("aria-selected"))).toEqual(["true", "false"]);
+
+    fireEvent.click(rows[1]);
+    await waitFor(() =>
+      expect(callsOf("session.update")[0]).toMatchObject({ update_model: true, model_override: "vertex::gemini-pro" }),
+    );
+    expect(callsOf("session.update")[0]).not.toHaveProperty("driver_id");
+  });
+
+  it("ヘッダーの外部セッション ID はセッション情報に追従し、ドライバー切替で破棄されると消える", async () => {
+    const { emit } = await mount("claude-cli", {
+      overrides: { external_session_id: "native-1" },
+      events: [persisted(1, { kind: "external_session_bound", external_session_id: "native-1" })],
+    });
+    expect(await screen.findByText(/外部セッション native-1/)).toBeTruthy();
+    emit({ type: "session_updated", session: session("s1", "acp:codex") });
+    await waitFor(() => expect(screen.queryByText(/外部セッション/)).toBeNull());
+  });
+
+  it("実行中はモデルピッカーを無効化する", async () => {
+    await mount("claude-cli", { overrides: { status: "running" } });
+    expect((screen.getByRole("button", { name: "モデル" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("利用可能なモデルが 0 件なら空状態とプロバイダー設定を開くボタンを出す", async () => {

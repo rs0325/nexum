@@ -3553,6 +3553,7 @@ mod tests {
                     update_permission_mode: Some(true),
                     permission_mode: Some(PermissionMode::Plan),
                     clear_worktree_path: None,
+                    driver_id: None,
                 },
                 400,
             )
@@ -3577,6 +3578,7 @@ mod tests {
                     update_permission_mode: None,
                     permission_mode: None,
                     clear_worktree_path: None,
+                    driver_id: None,
                 },
                 500,
             )
