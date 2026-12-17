@@ -3,7 +3,7 @@ import type { WorktreeDiffResult } from "@nexum/rpc-types";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
-import { useCore } from "../core-store";
+import { useCore, useCoreState } from "../core-store";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import { HighlightedLine, useHighlightedLines } from "../syntax/syntaxHighlighter";
 import { parseUnifiedDiff, type DiffFile } from "./diffParser";
@@ -81,10 +81,22 @@ function DiffFileView({ file, anchorId }: { file: DiffFile; anchorId: string }) 
   );
 }
 
-/** worktree の Unstaged / Staged 差分をファイル統計と 2 列行番号付きで表示する Dock パネル。 */
-export default function DiffViewerPanel({ workspaceId, worktreePath }: { workspaceId: string; worktreePath?: string }) {
+/**
+ * worktree の Unstaged / Staged 差分をファイル統計と 2 列行番号付きで表示する Dock パネル。
+ * 読込失敗時は再試行と、ワークスペースのディレクトリ消失時は `onRebindWorkspace` による再指定を促す。
+ */
+export default function DiffViewerPanel({
+  workspaceId,
+  worktreePath,
+  onRebindWorkspace,
+}: {
+  workspaceId: string;
+  worktreePath?: string;
+  onRebindWorkspace?: (workspaceId: string) => void;
+}) {
   const { t } = useTranslation();
   const { store } = useCore();
+  const rootMissing = useCoreState((s) => s.workspaces[workspaceId]?.root_missing === true);
   const [staged, setStaged] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [result, setResult] = useState<WorktreeDiffResult | null>(null);
@@ -145,6 +157,17 @@ export default function DiffViewerPanel({ workspaceId, worktreePath }: { workspa
       {error ? (
         <div className="panel-placeholder" role="alert">
           <p className="mono">{t("diff.loadFailed", { message: error })}</p>
+          <div className="panel-placeholder-actions">
+            <button type="button" className="button" disabled={loading} onClick={() => setReloadKey((key) => key + 1)}>
+              <Icon name="refresh" />
+              {t("recovery.retryLoad")}
+            </button>
+            {rootMissing && onRebindWorkspace && (
+              <button type="button" className="button primary" onClick={() => onRebindWorkspace(workspaceId)}>
+                {t("recovery.rebindWorkspace")}
+              </button>
+            )}
+          </div>
         </div>
       ) : !result ? (
         <p className="panel-placeholder">{t("diff.loading")}</p>

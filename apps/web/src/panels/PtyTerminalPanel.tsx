@@ -8,6 +8,7 @@ import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { useCore, useCoreState } from "../core-store";
+import { comparable } from "../file-viewer/fileLinkParser";
 import { connectPtySocket, type PtySocket } from "../daemon-client/pty-socket";
 
 /** `--nx-*` トークンから端末配色を組み立てる。 */
@@ -38,6 +39,14 @@ type SocketState = { kind: "open" } | { kind: "exited"; exitCode?: number } | { 
  * 再接続より後に届いても、現在のソケット以外からの通知は無視する。
  * 再接続後の初回出力はスクロールバックのスナップショットなので、画面を初期化してから書き込む。
  */
+/** 再割り当てなどでワークスペースルート外になった旧 cwd は使わず、現在のルートで再起動する。 */
+function restartCwd(cwd: string, root: string | undefined): string {
+  if (root === undefined) return cwd;
+  const current = comparable(cwd);
+  const base = comparable(root);
+  return current === base || current.startsWith(`${base}/`) ? cwd : root;
+}
+
 export default function PtyTerminalPanel({
   ptyId,
   onRestarted,
@@ -50,12 +59,15 @@ export default function PtyTerminalPanel({
   const { t } = useTranslation();
   const { store, connection } = useCore();
   const pty = useCoreState((s) => s.ptys[ptyId]);
+  const workspace = useCoreState((s) => (pty ? s.workspaces[pty.info.workspace_id] : undefined));
+  const rootMissing = workspace?.root_missing === true;
   const hydrated = useCoreState((s) => s.hydrated);
   const config = useSyncExternalStore(connection.subscribe, () => connection.getSnapshot().config);
   const present = pty !== undefined;
   const containerRef = useRef<HTMLDivElement>(null);
   const [socketState, setSocketState] = useState<SocketState>({ kind: "open" });
   const action = useAction();
+  const reconnectRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     const container = containerRef.current;
@@ -100,16 +112,21 @@ export default function PtyTerminalPanel({
     terminal.onData((data) => socket.sendInput(data));
     terminal.onResize(({ cols, rows }) => socket.sendResize(cols, rows));
 
+    const reconnect = () => {
+      socket.close();
+      resetOnOutput = true;
+      socket = connect();
+      socket.sendResize(terminal.cols, terminal.rows);
+    };
+    reconnectRef.current = reconnect;
+
     let lastStatus = connection.getSnapshot().status;
     const unsubscribe = connection.subscribe(() => {
       const previous = lastStatus;
       lastStatus = connection.getSnapshot().status;
       if (lastStatus !== "connected" || (previous !== "reconnecting" && previous !== "connecting")) return;
       if (exited || store.getState().ptys[ptyId]?.exited) return;
-      socket.close();
-      resetOnOutput = true;
-      socket = connect();
-      socket.sendResize(terminal.cols, terminal.rows);
+      reconnect();
     });
 
     const refit = () => {
@@ -135,6 +152,7 @@ export default function PtyTerminalPanel({
       themeObserver.disconnect();
       socket.close();
       terminal.dispose();
+      reconnectRef.current = () => {};
     };
   }, [config, connection, store, ptyId, present]);
 
@@ -166,7 +184,7 @@ export default function PtyTerminalPanel({
     void action.run(async () => {
       const next = await store.createPty({
         workspace_id: pty.info.workspace_id,
-        cwd: pty.info.cwd,
+        cwd: restartCwd(pty.info.cwd, workspace?.root_path),
         shell: pty.info.shell,
         cols: pty.info.cols,
         rows: pty.info.rows,
@@ -182,11 +200,17 @@ export default function PtyTerminalPanel({
         <span className="tone-badge" data-tone={tone}>
           {statusLabel}
         </span>
+        {!exited && socketState.kind === "disconnected" && (
+          <button type="button" className="button" onClick={() => reconnectRef.current()}>
+            <Icon name="refresh" />
+            {t("recovery.reconnectTerminal")}
+          </button>
+        )}
         {exited && (
           <>
-            <button type="button" className="button" disabled={action.pending} onClick={restart}>
+            <button type="button" className="button" disabled={action.pending || rootMissing} onClick={restart}>
               <Icon name="refresh" />
-              {t("pty.restart")}
+              {t("recovery.restartTerminal")}
             </button>
             <button type="button" className="button" onClick={onClose}>
               <Icon name="x" />

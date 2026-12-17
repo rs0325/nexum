@@ -6,6 +6,7 @@ import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import { registerDockPanelExtension, unregisterDockPanelExtension } from "../extensions";
 import "../i18n";
+import type { SessionRecoveryShellActions } from "../panels/AgentSessionPanel";
 import type { DockOpenRequest, PaneActions } from "./dockTypes";
 import WorkspaceDockView, { type WorkspaceDockHandle } from "./WorkspaceDockView";
 
@@ -55,13 +56,16 @@ const sessionSummary = (id: string, workspaceId: string, updatedAtMs: number): S
   updated_at_ms: updatedAtMs,
 });
 
-async function setup(layout?: string) {
+async function setup(
+  layout?: string,
+  { w1 = {}, shellActions }: { w1?: Partial<WorkspaceRecord>; shellActions?: SessionRecoveryShellActions } = {},
+) {
   const calls: { method: string; params: unknown }[] = [];
   const rpc = (async (method: string, params?: unknown) => {
     calls.push({ method, params });
     switch (method) {
       case "workspace.list":
-        return { workspaces: [workspace("w1", layout), workspace("w2")] };
+        return { workspaces: [{ ...workspace("w1", layout), ...w1 }, workspace("w2")] };
       case "driver.list":
         return { drivers: [] };
       case "session.list":
@@ -104,6 +108,7 @@ async function setup(layout?: string) {
         onOpenHandled={onOpenHandled}
         onOpenInbox={vi.fn()}
         onLayoutSessionsChange={onLayoutSessionsChange}
+        sessionShellActions={shellActions}
       />
     </CoreProvider>
   );
@@ -512,5 +517,63 @@ describe("WorkspaceDockView", () => {
 
     view.switchWorkspace("w2");
     expect(last()).toEqual({ activeSessionId: null, openSessionIds: [] });
+  });
+
+  it("ディレクトリ消失中のワークスペースは回復バナーで再指定・再確認・登録解除を促す", async () => {
+    const openRebindWorkspace = vi.fn();
+    const shellActions = { openRebindWorkspace } as unknown as SessionRecoveryShellActions;
+    const { renderDock, calls } = await setup(undefined, { w1: { root_missing: true }, shellActions });
+    renderDock(null);
+
+    const banner = screen.getByRole("alert");
+    expect(banner.textContent).toContain("ワークスペースディレクトリが見つかりません");
+    expect(banner.textContent).toContain("/work/w1");
+    fireEvent.click(within(banner).getByRole("button", { name: "ディレクトリを再指定" }));
+    expect(openRebindWorkspace).toHaveBeenCalledWith("w1");
+
+    const listCalls = calls.filter((c) => c.method === "workspace.list").length;
+    await act(async () => {
+      fireEvent.click(within(banner).getByRole("button", { name: "再確認" }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(calls.filter((c) => c.method === "workspace.list")).toHaveLength(listCalls + 1);
+
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(within(banner).getByRole("button", { name: "ワークスペースを解除" }));
+    expect(confirm).toHaveBeenCalled();
+    expect(calls.some((c) => c.method === "workspace.delete")).toBe(false);
+    confirm.mockRestore();
+  });
+
+  it("ディレクトリが存在するワークスペースには回復バナーを出さない", async () => {
+    const { renderDock } = await setup();
+    renderDock(null);
+    expect(document.querySelector("[data-workspace-missing]")).toBeNull();
+  });
+
+  it("描画に失敗したパネルだけを回復画面へ置き換え、パネルを閉じられる", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    registerDockPanelExtension({
+      panelTypeId: "notes",
+      title: "Notes",
+      component: () => {
+        throw new Error("internal stack detail");
+      },
+    });
+    const { renderDock } = await setup();
+    const view = renderDock(sessionRequest("s1", 1));
+    act(() =>
+      view.request({ workspaceId: "w1", ref: { kind: "extension", panelTypeId: "notes", instanceId: "i1" }, nonce: 2, mode: "split-right" }),
+    );
+
+    const fallback = screen.getByRole("alert");
+    expect(fallback.textContent).toContain("このパネルの表示中に問題が発生しました");
+    expect(fallback.textContent).not.toContain("internal stack detail");
+    expect(screen.getByText("session:s1")).toBeTruthy();
+
+    fireEvent.click(within(fallback).getByRole("button", { name: "パネルを閉じる" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(panes()).toHaveLength(1);
+    vi.restoreAllMocks();
   });
 });

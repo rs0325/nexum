@@ -13,11 +13,11 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use nexum_contracts::{
-    DaemonEvent, ErrorCode, GithubSummaryParams, ProjectCreateParams, ProjectDeleteParams,
-    ProjectDeleteResult, ProjectListResult, ProjectRecord, ProjectReorderParams,
-    ProjectReorderResult, ProjectUpdateParams, PromptAttachmentInput, PromptAttachmentKind,
-    PtyDeleteParams, PtyDeleteResult, SessionDeleteParams, SessionDeleteResult,
-    SessionReorderParams, SessionReorderResult, SessionSetCompletedParams,
+    DaemonEvent, ErrorCode, ExecutionTarget, GithubSummaryParams, ProjectCreateParams,
+    ProjectDeleteParams, ProjectDeleteResult, ProjectListResult, ProjectRecord,
+    ProjectReorderParams, ProjectReorderResult, ProjectUpdateParams, PromptAttachmentInput,
+    PromptAttachmentKind, PtyDeleteParams, PtyDeleteResult, SessionDeleteParams,
+    SessionDeleteResult, SessionReorderParams, SessionReorderResult, SessionSetCompletedParams,
     SessionSetCompletedResult, SessionStageAttachmentParams, SessionUpdateParams, StagedAttachment,
     UsageSummaryParams, WorkspaceFileCandidate, WorkspaceListSkillsParams,
     WorkspaceListSkillsResult, WorkspaceReorderParams, WorkspaceReorderResult,
@@ -31,7 +31,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::orchestrator::path_is_within;
-use crate::rpc::RpcError;
+use crate::rpc::{RpcError, is_existing_dir, mark_root_missing};
 use crate::{AppState, auth};
 
 const MAX_ATTACHMENT_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -257,7 +257,7 @@ async fn handle_workspace_update(
     state: &Arc<AppState>,
     params: WorkspaceUpdateParams,
 ) -> Result<Value, RpcError> {
-    let updated = state
+    let mut updated = state
         .storage
         .update_workspace(
             &params.workspace_id,
@@ -272,6 +272,7 @@ async fn handle_workspace_update(
                 format!("workspace not found: {}", params.workspace_id),
             )
         })?;
+    mark_root_missing(&mut updated).await;
 
     let _ = state
         .events
@@ -289,10 +290,13 @@ async fn handle_workspace_reorder(
     state: &Arc<AppState>,
     params: WorkspaceReorderParams,
 ) -> Result<Value, RpcError> {
-    let workspaces = state
+    let mut workspaces = state
         .storage
         .reorder_workspaces(&params.workspace_ids, unix_time_ms())
         .await?;
+    for workspace in &mut workspaces {
+        mark_root_missing(workspace).await;
+    }
 
     let _ = state
         .events
@@ -624,16 +628,24 @@ async fn handle_session_update(
     state: &Arc<AppState>,
     params: SessionUpdateParams,
 ) -> Result<Value, RpcError> {
-    let updated = state
-        .storage
-        .update_session(&params, unix_time_ms())
-        .await?
-        .ok_or_else(|| {
-            RpcError::new(
-                ErrorCode::NotFound,
-                format!("session not found: {}", params.session_id),
-            )
-        })?;
+    let updated = if params.clear_worktree_path == Some(true) {
+        ensure_worktree_clearable(state, &params.session_id).await?;
+        state
+            .orchestrator
+            .update_session_clearing_worktree(&params)
+            .await?
+    } else {
+        state
+            .storage
+            .update_session(&params, unix_time_ms())
+            .await?
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("session not found: {}", params.session_id),
+                )
+            })?
+    };
 
     let _ = state
         .events
@@ -646,6 +658,52 @@ async fn handle_session_update(
         .await;
 
     to_json_value(updated)
+}
+
+/// ワークツリー解除の前提（ローカル実行・非 Scratch・ルート実在）を DB 更新前に検証する。
+async fn ensure_worktree_clearable(
+    state: &Arc<AppState>,
+    session_id: &str,
+) -> Result<(), RpcError> {
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("session not found: {session_id}"),
+            )
+        })?;
+    if !matches!(session.target, ExecutionTarget::Local { .. }) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "only local sessions can clear worktree binding",
+        ));
+    }
+    let workspace = state
+        .storage
+        .get_workspace(&session.workspace_id)
+        .await?
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("workspace not found: {}", session.workspace_id),
+            )
+        })?;
+    if workspace.is_scratch_workspace() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "scratch workspace sessions cannot clear worktree binding",
+        ));
+    }
+    if !is_existing_dir(&workspace.root_path).await {
+        return Err(RpcError::new(
+            ErrorCode::NotFound,
+            format!("workspace root is missing: {}", workspace.workspace_id),
+        ));
+    }
+    Ok(())
 }
 
 async fn handle_session_delete(

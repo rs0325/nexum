@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use nexum_contracts::{
-    ProjectRecord, ProjectUpdateParams, SessionOrderEntry, SessionReorderParams,
+    ExecutionTarget, ProjectRecord, ProjectUpdateParams, SessionOrderEntry, SessionReorderParams,
     SessionReorderScope, SessionSummary, SessionUpdateParams, WorkspaceRecord,
 };
 use sqlx::{FromRow, QueryBuilder, Sqlite};
@@ -498,7 +498,11 @@ impl SqliteStorage {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    /// セッションのタイトル・プロジェクト・モデル上書き・思考レベルを更新する。
+    /// セッションのタイトル・プロジェクト・モデル上書き・思考レベル・権限モードを更新する。
+    ///
+    /// `clear_worktree_path == Some(true)` のときはワークツリー紐づけを解除し、ローカル実行先を
+    /// 所属ワークスペースのルートへ戻す。全項目を検証してから単一の UPDATE で反映するため、
+    /// 検証エラー時は何も変更しない。
     pub async fn update_session(
         &self,
         params: &SessionUpdateParams,
@@ -562,14 +566,31 @@ impl SqliteStorage {
             existing.effective_permission_mode()
         };
 
+        let (next_target, next_worktree_path) = if params.clear_worktree_path == Some(true) {
+            let root_path: Option<String> =
+                sqlx::query_scalar("SELECT root_path FROM workspaces WHERE workspace_id = ?1")
+                    .bind(&existing.workspace_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            let Some(working_dir) = root_path else {
+                return Err(StorageError::NotFound(format!(
+                    "workspace not found: {}",
+                    existing.workspace_id
+                )));
+            };
+            (ExecutionTarget::Local { working_dir }, None)
+        } else {
+            (existing.target.clone(), existing.worktree_path.clone())
+        };
+
         let updated_at_i64 = u64_to_i64(updated_at_ms, "updated_at_ms")?;
 
         sqlx::query(
             "UPDATE sessions \
              SET title = ?1, project_id = ?2, project_sort_order = ?3, \
                  model_override = ?4, reasoning_effort = ?5, permission_mode = ?6, \
-                 updated_at_ms = ?7 \
-             WHERE session_id = ?8",
+                 target_json = ?7, worktree_path = ?8, updated_at_ms = ?9 \
+             WHERE session_id = ?10",
         )
         .bind(&next_title)
         .bind(&next_project_id)
@@ -577,6 +598,8 @@ impl SqliteStorage {
         .bind(&next_model_override)
         .bind(&next_reasoning_effort)
         .bind(next_permission_mode.as_str())
+        .bind(serde_json::to_string(&next_target)?)
+        .bind(&next_worktree_path)
         .bind(updated_at_i64)
         .bind(&params.session_id)
         .execute(&self.pool)

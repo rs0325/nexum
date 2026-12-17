@@ -15,7 +15,7 @@ pub mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -637,6 +637,138 @@ impl SqliteStorage {
         .await?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    /// 消失したワークスペースのルートパスを `new_root_path` へ単一トランザクションで再紐づけする。
+    ///
+    /// 配下のローカル実行セッションは `working_dir` を新ルート配下へ付け替え、
+    /// 付け替え先が存在しない場合は新ルートへ戻す。非 Git 化または実体が消えた
+    /// `worktree_path` は解除する。SSH リース先セッションは変更しない。
+    ///
+    /// 書込みロック中にファイルシステムへ触れないよう、ディレクトリの実在判定は呼び出し側が
+    /// 事前に行い `existing_dirs` で渡す。照合キーは [`rebased_working_dir`] の付け替え候補と
+    /// `worktree_path` の文字列そのもの。
+    ///
+    /// # 戻り値
+    /// 更新後のワークスペースと、変更したセッションの一覧。
+    ///
+    /// # エラー
+    /// - ワークスペースが存在しない場合は `StorageError::NotFound`
+    /// - 別ワークスペースが `new_root_path` を登録済みの場合は `StorageError::Conflict`
+    pub async fn rebind_workspace(
+        &self,
+        workspace_id: &str,
+        new_root_path: &str,
+        is_git_repo: bool,
+        new_name: Option<&str>,
+        existing_dirs: &HashSet<String>,
+        updated_at_ms: u64,
+    ) -> Result<(WorkspaceRecord, Vec<SessionSummary>), StorageError> {
+        let updated_at = u64_to_i64(updated_at_ms, "updated_at_ms")?;
+        let mut tx = self.pool.begin().await?;
+
+        let row: Option<WorkspaceRow> = sqlx::query_as(
+            "SELECT workspace_id, name, root_path, is_git_repo, dock_layout_json, sort_order, is_collapsed, is_scratch, created_at_ms, updated_at_ms \
+             FROM workspaces WHERE workspace_id = ?1",
+        )
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(StorageError::NotFound(format!(
+                "workspace not found: {workspace_id}"
+            )));
+        };
+        let mut workspace = WorkspaceRecord::try_from(row)?;
+
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT workspace_id FROM workspaces WHERE root_path = ?1 AND workspace_id <> ?2",
+        )
+        .bind(new_root_path)
+        .bind(workspace_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(owner) = owner {
+            return Err(StorageError::Conflict(format!(
+                "root_path is already registered by workspace {owner}"
+            )));
+        }
+
+        let old_root = std::mem::replace(&mut workspace.root_path, new_root_path.to_owned());
+        workspace.is_git_repo = is_git_repo;
+        if let Some(name) = new_name {
+            workspace.name = name.to_owned();
+        }
+        workspace.root_missing = None;
+        workspace.updated_at_ms = updated_at_ms;
+
+        sqlx::query(
+            "UPDATE workspaces SET root_path = ?1, is_git_repo = ?2, name = ?3, updated_at_ms = ?4 \
+             WHERE workspace_id = ?5",
+        )
+        .bind(&workspace.root_path)
+        .bind(i64::from(is_git_repo))
+        .bind(&workspace.name)
+        .bind(updated_at)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let rows: Vec<SessionRow> = sqlx::query_as(
+            "SELECT session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
+                    title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                    permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
+                    last_turn_started_at_ms, last_output_at_ms, harness_name, \
+                    harness_role, workflow_run_id, workflow_stage_id, last_error, \
+                    created_at_ms, updated_at_ms \
+             FROM sessions WHERE workspace_id = ?1",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut updated_sessions = Vec::new();
+        for row in rows {
+            let mut session = SessionSummary::try_from(row)?;
+            let ExecutionTarget::Local { working_dir } = &session.target else {
+                continue;
+            };
+            let stale_worktree = session
+                .worktree_path
+                .as_ref()
+                .is_some_and(|path| !is_git_repo || !existing_dirs.contains(path));
+            let candidate = rebased_working_dir(working_dir, &old_root, new_root_path);
+            let next_dir = if !stale_worktree && existing_dirs.contains(&candidate) {
+                candidate
+            } else {
+                new_root_path.to_owned()
+            };
+            if !stale_worktree && &next_dir == working_dir {
+                continue;
+            }
+            if stale_worktree {
+                session.worktree_path = None;
+            }
+            session.target = ExecutionTarget::Local {
+                working_dir: next_dir,
+            };
+            session.updated_at_ms = updated_at_ms;
+
+            sqlx::query(
+                "UPDATE sessions SET target_json = ?1, worktree_path = ?2, updated_at_ms = ?3 \
+                 WHERE session_id = ?4",
+            )
+            .bind(serde_json::to_string(&session.target)?)
+            .bind(&session.worktree_path)
+            .bind(updated_at)
+            .bind(&session.session_id)
+            .execute(&mut *tx)
+            .await?;
+            updated_sessions.push(session);
+        }
+
+        tx.commit().await?;
+        Ok((workspace, updated_sessions))
     }
 
     /// ワークスペースを削除する（配下の sessions / events / messages / FTS もカスケード削除）。
@@ -3014,6 +3146,55 @@ fn ensure_parent_dir(db_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// 旧ルート配下の作業ディレクトリを新ルート配下へ付け替えた候補パスを返す。
+///
+/// 旧ルート配下にない場合は `working_dir` をそのまま返し、ファイルシステムには触れない。
+/// Windows では `\\?\` 接頭辞と区切り文字の違いを吸収し、大文字小文字を区別せずに
+/// パス要素単位で比較する（`C:\a\b2` を `C:\a\b` 配下と判定しない）。
+pub fn rebased_working_dir(working_dir: &str, old_root: &str, new_root: &str) -> String {
+    match relative_components(working_dir, old_root, cfg!(windows)) {
+        Some(relative) if relative.is_empty() => new_root.to_owned(),
+        Some(relative) => {
+            let mut rebased = PathBuf::from(new_root);
+            rebased.extend(relative);
+            rebased.to_string_lossy().into_owned()
+        }
+        None => working_dir.to_owned(),
+    }
+}
+
+fn relative_components<'a>(path: &'a str, root: &str, windows: bool) -> Option<Vec<&'a str>> {
+    let path = path_components(path, windows);
+    let root = path_components(root, windows);
+    if path.len() < root.len() {
+        return None;
+    }
+    let matches = path.iter().zip(&root).all(|(a, b)| {
+        if windows {
+            a.to_lowercase() == b.to_lowercase()
+        } else {
+            a == b
+        }
+    });
+    matches.then(|| path[root.len()..].to_vec())
+}
+
+fn path_components(path: &str, windows: bool) -> Vec<&str> {
+    if !windows {
+        return path
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+    }
+    let path = path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| path.strip_prefix(r"\\?\"))
+        .unwrap_or(path);
+    path.split(['\\', '/'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect()
+}
+
 pub(crate) fn u64_to_i64(value: u64, field: &str) -> Result<i64, StorageError> {
     i64::try_from(value)
         .map_err(|_| StorageError::InvalidData(format!("{field} overflows i64: {value}")))
@@ -3406,5 +3587,274 @@ mod tests {
         assert_eq!(kept.permission_mode, Some(PermissionMode::Plan));
 
         storage.close().await;
+    }
+
+    fn rebind_test_workspace(id: &str, root: &str, is_git_repo: bool) -> WorkspaceRecord {
+        WorkspaceRecord {
+            workspace_id: id.to_owned(),
+            name: id.to_owned(),
+            root_path: root.to_owned(),
+            is_git_repo,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: Some(false),
+            root_missing: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        }
+    }
+
+    fn rebind_test_session(
+        id: &str,
+        workspace_id: &str,
+        target: ExecutionTarget,
+        worktree_path: Option<String>,
+    ) -> SessionSummary {
+        SessionSummary {
+            session_id: id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            driver_id: "mock".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: id.to_owned(),
+            status: SessionStatus::Idle,
+            target,
+            worktree_path,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        }
+    }
+
+    fn local(dir: &Path) -> ExecutionTarget {
+        ExecutionTarget::Local {
+            working_dir: dir.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_workspaceはセッション作業ディレクトリを付け替え消失ワークツリーを解除する() {
+        let storage = SqliteStorage::open_in_memory().await.expect("open memory");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let old_root = tmp.path().join("old-repo");
+        let new_root = tmp.path().join("new-repo");
+        fs::create_dir_all(new_root.join("src")).expect("create new root");
+        let live_worktree = tmp.path().join("live-wt");
+        fs::create_dir_all(&live_worktree).expect("create live worktree");
+        let new_root_str = new_root.to_string_lossy().into_owned();
+
+        storage
+            .create_workspace(&rebind_test_workspace(
+                "ws_rebind",
+                &old_root.to_string_lossy(),
+                true,
+            ))
+            .await
+            .expect("create ws");
+        let sessions = [
+            rebind_test_session("ses_root", "ws_rebind", local(&old_root), None),
+            rebind_test_session("ses_sub", "ws_rebind", local(&old_root.join("src")), None),
+            rebind_test_session(
+                "ses_gone_sub",
+                "ws_rebind",
+                local(&old_root.join("docs")),
+                None,
+            ),
+            rebind_test_session(
+                "ses_stale_wt",
+                "ws_rebind",
+                local(&tmp.path().join("gone-wt")),
+                Some(tmp.path().join("gone-wt").to_string_lossy().into_owned()),
+            ),
+            rebind_test_session(
+                "ses_live_wt",
+                "ws_rebind",
+                local(&live_worktree),
+                Some(live_worktree.to_string_lossy().into_owned()),
+            ),
+        ];
+        for session in &sessions {
+            storage
+                .create_session(session, &session.target, None, None)
+                .await
+                .expect("create session");
+        }
+
+        let existing_dirs: HashSet<String> = [
+            new_root_str.clone(),
+            new_root.join("src").to_string_lossy().into_owned(),
+            live_worktree.to_string_lossy().into_owned(),
+        ]
+        .into();
+        let (workspace, updated) = storage
+            .rebind_workspace(
+                "ws_rebind",
+                &new_root_str,
+                true,
+                Some("new-repo"),
+                &existing_dirs,
+                500,
+            )
+            .await
+            .expect("rebind");
+        assert_eq!(workspace.root_path, new_root_str);
+        assert_eq!(workspace.name, "new-repo");
+        assert!(workspace.is_git_repo);
+        assert_eq!(workspace.updated_at_ms, 500);
+        assert_eq!(
+            storage.get_workspace("ws_rebind").await.unwrap(),
+            Some(workspace.clone())
+        );
+
+        let mut updated_ids: Vec<_> = updated.iter().map(|s| s.session_id.as_str()).collect();
+        updated_ids.sort_unstable();
+        assert_eq!(
+            updated_ids,
+            ["ses_gone_sub", "ses_root", "ses_stale_wt", "ses_sub"]
+        );
+
+        let fetch = |id: &'static str| {
+            let storage = &storage;
+            async move { storage.get_session(id).await.unwrap().unwrap() }
+        };
+        assert_eq!(fetch("ses_root").await.target, local(&new_root));
+        assert_eq!(fetch("ses_sub").await.target, local(&new_root.join("src")));
+        assert_eq!(fetch("ses_gone_sub").await.target, local(&new_root));
+        let stale = fetch("ses_stale_wt").await;
+        assert_eq!(stale.target, local(&new_root));
+        assert_eq!(stale.worktree_path, None);
+        assert_eq!(stale.updated_at_ms, 500);
+        let live = fetch("ses_live_wt").await;
+        assert_eq!(live.target, local(&live_worktree));
+        assert!(live.worktree_path.is_some());
+        assert_eq!(live.updated_at_ms, 100);
+
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn rebind_workspaceは非git化でワークツリーを解除し重複パスと未登録を拒否する() {
+        let storage = SqliteStorage::open_in_memory().await.expect("open memory");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let live_worktree = tmp.path().join("live-wt");
+        fs::create_dir_all(&live_worktree).expect("create live worktree");
+        let plain = tmp.path().join("plain");
+        fs::create_dir_all(&plain).expect("create plain");
+
+        storage
+            .create_workspace(&rebind_test_workspace("ws_a", "/repos/a", true))
+            .await
+            .expect("create ws_a");
+        storage
+            .create_workspace(&rebind_test_workspace("ws_b", "/repos/b", true))
+            .await
+            .expect("create ws_b");
+        let session = rebind_test_session(
+            "ses_wt",
+            "ws_a",
+            local(&live_worktree),
+            Some(live_worktree.to_string_lossy().into_owned()),
+        );
+        storage
+            .create_session(&session, &session.target, None, None)
+            .await
+            .expect("create session");
+
+        let conflict = storage
+            .rebind_workspace("ws_a", "/repos/b", true, None, &HashSet::new(), 200)
+            .await
+            .expect_err("duplicate root must conflict");
+        assert!(matches!(conflict, StorageError::Conflict(_)));
+        assert_eq!(
+            storage
+                .get_workspace("ws_a")
+                .await
+                .unwrap()
+                .unwrap()
+                .root_path,
+            "/repos/a"
+        );
+
+        let missing = storage
+            .rebind_workspace("ws_none", "/repos/c", true, None, &HashSet::new(), 200)
+            .await
+            .expect_err("missing workspace");
+        assert!(matches!(missing, StorageError::NotFound(_)));
+
+        let plain_str = plain.to_string_lossy().into_owned();
+        let existing_dirs: HashSet<String> = [
+            plain_str.clone(),
+            live_worktree.to_string_lossy().into_owned(),
+        ]
+        .into();
+        let (workspace, updated) = storage
+            .rebind_workspace("ws_a", &plain_str, false, None, &existing_dirs, 300)
+            .await
+            .expect("rebind to non-git");
+        assert!(!workspace.is_git_repo);
+        assert_eq!(workspace.name, "ws_a");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].worktree_path, None);
+        assert_eq!(updated[0].target, local(&plain));
+
+        storage.close().await;
+    }
+
+    #[test]
+    fn windowsパスは接頭辞_区切り_大文字小文字を吸収して要素単位で付け替え元を判定する() {
+        let rel = |path, root| relative_components(path, root, true);
+        assert_eq!(
+            rel(r"C:\Repo\Src\lib", r"c:\repo"),
+            Some(vec!["Src", "lib"])
+        );
+        assert_eq!(rel(r"C:/Repo/src", r"C:\repo\"), Some(vec!["src"]));
+        assert_eq!(rel(r"\\?\C:\Repo\src", r"C:\REPO"), Some(vec!["src"]));
+        assert_eq!(rel(r"C:\Repo", r"\\?\c:\repo"), Some(vec![]));
+        assert_eq!(
+            rel(r"\\?\UNC\server\share\repo\a", r"\\Server\Share\Repo"),
+            Some(vec!["a"])
+        );
+        assert_eq!(rel(r"C:\a\b2", r"C:\a\b"), None);
+        assert_eq!(rel(r"C:\a\b2\c", r"C:\a\b"), None);
+        assert_eq!(rel(r"C:\a", r"C:\a\b"), None);
+        assert_eq!(rel(r"D:\a\b", r"C:\a\b"), None);
+    }
+
+    #[test]
+    fn unixパスは大文字小文字を区別し兄弟接頭辞を付け替え元と判定しない() {
+        let rel = |path, root| relative_components(path, root, false);
+        assert_eq!(rel("/a/b/c", "/a/b"), Some(vec!["c"]));
+        assert_eq!(rel("/a/b/", "/a/b"), Some(vec![]));
+        assert_eq!(rel("/a/b2", "/a/b"), None);
+        assert_eq!(rel("/a/B/c", "/a/b"), None);
+    }
+
+    #[test]
+    fn rebased_working_dirは新ルート配下へ付け替え配下外はそのまま返す() {
+        let old_root = std::env::temp_dir().join("nexum-old-root");
+        let new_root = std::env::temp_dir().join("nexum-new-root");
+        let old = old_root.to_string_lossy();
+        let new = new_root.to_string_lossy();
+        assert_eq!(
+            rebased_working_dir(&old_root.join("src").to_string_lossy(), &old, &new),
+            new_root.join("src").to_string_lossy()
+        );
+        assert_eq!(rebased_working_dir(&old, &old, &new), new);
+        let sibling = format!("{old}2");
+        assert_eq!(rebased_working_dir(&sibling, &old, &new), sibling);
     }
 }

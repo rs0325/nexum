@@ -568,6 +568,31 @@ describe("Sidebar v1.5", () => {
     expect(screen.queryByRole("menuitem", { name: "ワークスペースを削除" })).toBeNull();
   });
 
+  it("ディレクトリ消失中のワークスペースに警告バッジと再指定メニューを出し、Scratch には出さない", async () => {
+    const onRebindWorkspace = vi.fn();
+    const scratch = ws("w9", "nexum-scratch-1a2b", 2, { is_git_repo: false, is_scratch: true, root_missing: true });
+    await renderSidebar(
+      {
+        "workspace.list": () => ({ workspaces: [ws("w1", "alpha-repo", 0, { root_missing: true }), workspaces[1], scratch] }),
+      },
+      { onRebindWorkspace },
+    );
+
+    const badge = within(groupHeader("alpha-repo")).getByRole("img", { name: "消失" });
+    expect(badge.getAttribute("data-root-missing")).toBe("true");
+    expect(badge.getAttribute("title")).toBe("ワークスペースディレクトリが見つかりません");
+    expect(groupHeader("beta-svc").querySelector("[data-root-missing]")).toBeNull();
+    expect(groupHeader("ワークスペースなし").querySelector("[data-root-missing]")).toBeNull();
+
+    fireEvent.contextMenu(groupHeader("alpha-repo"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "ディレクトリを再指定…" }));
+    expect(onRebindWorkspace).toHaveBeenCalledWith("w1");
+
+    fireEvent.contextMenu(groupHeader("beta-svc"));
+    await screen.findByRole("menuitem", { name: "パスをコピー" });
+    expect(screen.queryByRole("menuitem", { name: "ディレクトリを再指定…" })).toBeNull();
+  });
+
   it("Scratch ボタンは onNewScratchSession を優先し、未指定ならワークスペースなしでセッションを作成する", async () => {
     const onNewScratchSession = vi.fn();
     await renderSidebar({}, { onNewScratchSession });

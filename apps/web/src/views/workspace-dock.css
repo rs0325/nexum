@@ -152,6 +152,27 @@
   font-size: 12px;
 }
 
+.nx-recovery-banner {
+  flex-wrap: wrap;
+  padding: var(--nx-space-2) var(--nx-space-3);
+}
+
+.nx-recovery-text {
+  display: flex;
+  flex: 1 1 240px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.nx-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-2);
+}
+
 /* Agent session panel */
 
 .agent-panel {

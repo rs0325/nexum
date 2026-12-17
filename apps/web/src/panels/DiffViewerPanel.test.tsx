@@ -1,6 +1,6 @@
 import type { WorktreeDiffParams, WorktreeDiffResult } from "@nexum/rpc-types";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import "../i18n";
@@ -222,5 +222,55 @@ describe("DiffViewerPanel", () => {
     expect(screen.getByRole("status").textContent).toBe(
       "差分が大きいため先頭 512.0 KiB までを表示しています（全体 3.0 MiB）。",
     );
+  });
+
+  it("読込失敗時は再試行で取り直し、ディレクトリ消失中はワークスペースの再指定を促す", async () => {
+    let fail = true;
+    let requests = 0;
+    const rpc = (async (method: string) => {
+      if (method === "workspace.list") {
+        return {
+          workspaces: [
+            {
+              workspace_id: "w1",
+              name: "w1",
+              root_path: "/gone",
+              is_git_repo: true,
+              sort_order: 0,
+              is_collapsed: false,
+              root_missing: true,
+              created_at_ms: 1,
+              updated_at_ms: 1,
+            },
+          ],
+        };
+      }
+      requests += 1;
+      if (fail) throw new Error("boom");
+      return result(false);
+    }) as RpcCaller;
+    const store = new CoreStore(rpc);
+    await store.refreshWorkspaces();
+    const onRebindWorkspace = vi.fn();
+    render(
+      <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
+        <DiffViewerPanel workspaceId="w1" onRebindWorkspace={onRebindWorkspace} />
+      </CoreProvider>,
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const alert = screen.getByRole("alert");
+    fireEvent.click(within(alert).getByRole("button", { name: "ディレクトリを再指定" }));
+    expect(onRebindWorkspace).toHaveBeenCalledWith("w1");
+
+    fail = false;
+    await act(async () => {
+      fireEvent.click(within(alert).getByRole("button", { name: "再読み込み" }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(requests).toBe(2);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

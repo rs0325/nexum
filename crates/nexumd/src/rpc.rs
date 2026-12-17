@@ -33,9 +33,9 @@ use nexum_contracts::{
     WorkflowEdge, WorkflowEdgeKind, WorkflowListParams, WorkflowListResult, WorkflowNode,
     WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult, WorkflowStatusParams,
     WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceDeleteResult,
-    WorkspaceListResult, WorkspaceRecord, WorkspaceUpdateLayoutParams, WorkspaceUpdateLayoutResult,
-    WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams, WorktreeListResult,
-    WorktreeRemoveParams, WorktreeRemoveResult, rpc_methods,
+    WorkspaceListResult, WorkspaceRebindParams, WorkspaceRecord, WorkspaceUpdateLayoutParams,
+    WorkspaceUpdateLayoutResult, WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams,
+    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, rpc_methods,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::secrets::{SecretStoreError, SecretString, validate_provider_id};
@@ -363,6 +363,11 @@ async fn dispatch_method_core(
         "workspace.list" => handle_workspace_list(state).await,
         "workspace.create" => handle_workspace_create(state, parse_params(params)?).await,
         "workspace.delete" => handle_workspace_delete(state, parse_params(params)?).await,
+        rpc_methods::WORKSPACE_REBIND => {
+            // リモート利用者にホストのローカルパスを付け替えさせない。
+            require_loopback(auth_ctx, rpc_methods::WORKSPACE_REBIND)?;
+            handle_workspace_rebind(state, parse_params(params)?).await
+        }
         "workspace.update_layout" => {
             handle_workspace_update_layout(state, parse_params(params)?).await
         }
@@ -515,8 +520,195 @@ async fn handle_system_process_terminate(
 }
 
 async fn handle_workspace_list(state: &Arc<AppState>) -> Result<Value, RpcError> {
-    let workspaces = state.storage.list_workspaces().await?;
+    let mut workspaces = state.storage.list_workspaces().await?;
+    for ws in &mut workspaces {
+        mark_root_missing(ws).await;
+    }
     to_json_value(WorkspaceListResult { workspaces })
+}
+
+/// ルートディレクトリが消失していれば `root_missing` を立て、存在すれば外す。
+/// Scratch は利用時に自動再作成されるため消失扱いにしない。
+pub(crate) async fn mark_root_missing(ws: &mut WorkspaceRecord) {
+    ws.root_missing =
+        (!ws.is_scratch_workspace() && !is_existing_dir(&ws.root_path).await).then_some(true);
+}
+
+pub(crate) async fn is_existing_dir(path: &str) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+}
+
+/// 消失したワークスペースのルートを既存ディレクトリへ付け替え、配下セッションの実行先も更新する。
+async fn handle_workspace_rebind(
+    state: &Arc<AppState>,
+    params: WorkspaceRebindParams,
+) -> Result<Value, RpcError> {
+    let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
+    if workspace.is_scratch_workspace() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "scratch workspace cannot be rebound",
+        ));
+    }
+
+    let canonical = validate_workspace_root(Path::new(&params.new_root_path))?;
+    let root_path_str = canonical.to_string_lossy().into_owned();
+    ensure_workspace_idle(state, &params.workspace_id, "rebinding").await?;
+    // 判定後に開始したターンを巻き込まないよう、アイドルなランタイムだけを破棄する。
+    if !state
+        .orchestrator
+        .shutdown_idle_workspace_sessions(&params.workspace_id)
+        .await
+    {
+        return Err(running_sessions_conflict(&params.workspace_id, "rebinding"));
+    }
+
+    let is_git_repo = state
+        .worktrees
+        .is_git_repository(&canonical)
+        .await
+        .unwrap_or(false);
+    let new_name = if params.update_name == Some(true) {
+        canonical
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+
+    let existing_dirs = collect_rebind_existing_dirs(state, &workspace, &root_path_str).await?;
+    let (rebound, sessions) = state
+        .storage
+        .rebind_workspace(
+            &params.workspace_id,
+            &root_path_str,
+            is_git_repo,
+            new_name.as_deref(),
+            &existing_dirs,
+            unix_time_ms(),
+        )
+        .await?;
+
+    // DB 更新までの間に旧ディレクトリで起動したアイドルランタイムも破棄し、次回ターンで新ルートから起動させる。
+    state
+        .orchestrator
+        .shutdown_idle_workspace_sessions(&params.workspace_id)
+        .await;
+
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::WorkspaceUpdated {
+                workspace: rebound.clone(),
+            },
+        )
+        .await;
+    for session in sessions {
+        let session_id = session.session_id.clone();
+        let _ = state
+            .events
+            .publish_daemon_event(
+                Some(&session_id),
+                DaemonEvent::SessionUpdated {
+                    session: Box::new(session),
+                },
+            )
+            .await;
+    }
+    state
+        .orchestrator
+        .sync_workspace_roots_to_active_workers()
+        .await;
+
+    to_json_value(rebound)
+}
+
+/// 再割り当て対象セッションの付け替え候補とワークツリーのうち、実在するディレクトリを
+/// SQLite の書込みトランザクション外で非同期に判定する。
+async fn collect_rebind_existing_dirs(
+    state: &Arc<AppState>,
+    workspace: &WorkspaceRecord,
+    new_root: &str,
+) -> Result<HashSet<String>, RpcError> {
+    let old_root = workspace.root_path.as_str();
+    let sessions = state
+        .storage
+        .list_sessions(Some(&workspace.workspace_id))
+        .await?;
+    let mut candidates = HashSet::new();
+    for session in sessions {
+        if let ExecutionTarget::Local { working_dir } = &session.target {
+            candidates.insert(nexum_storage::rebased_working_dir(
+                working_dir,
+                old_root,
+                new_root,
+            ));
+        }
+        if let Some(worktree) = session.worktree_path {
+            candidates.insert(worktree);
+        }
+    }
+    let mut existing = HashSet::new();
+    for candidate in candidates {
+        if is_existing_dir(&candidate).await {
+            existing.insert(candidate);
+        }
+    }
+    Ok(existing)
+}
+
+fn running_sessions_conflict(workspace_id: &str, action: &str) -> RpcError {
+    RpcError::new(
+        ErrorCode::Conflict,
+        format!("workspace {workspace_id} has running sessions; stop them before {action}"),
+    )
+}
+
+/// 稼働中セッション・ワークフロー・PTY があるワークスペースへの操作を拒否する。
+async fn ensure_workspace_idle(
+    state: &Arc<AppState>,
+    workspace_id: &str,
+    action: &str,
+) -> Result<(), RpcError> {
+    if state
+        .orchestrator
+        .has_running_session_in_workspace(workspace_id)
+        .await
+    {
+        return Err(running_sessions_conflict(workspace_id, action));
+    }
+    if state
+        .workflows
+        .has_active_workflow_in_workspace(workspace_id)
+        .await?
+    {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!(
+                "workspace {workspace_id} has active workflow runs; cancel them before {action}"
+            ),
+        ));
+    }
+    if state
+        .pty_manager
+        .list_ptys(Some(workspace_id))
+        .iter()
+        .any(|pty| pty.alive)
+    {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!(
+                "workspace {workspace_id} has active PTY terminals; close them before {action}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Scratch（ワークスペースなし）用の一時ワークスペース ID 定数。
@@ -679,48 +871,7 @@ async fn handle_workspace_delete(
         ));
     }
 
-    if state
-        .orchestrator
-        .has_running_session_in_workspace(&params.workspace_id)
-        .await
-    {
-        return Err(RpcError::new(
-            ErrorCode::Conflict,
-            format!(
-                "workspace {} has running sessions; stop them before deleting",
-                params.workspace_id
-            ),
-        ));
-    }
-
-    if state
-        .workflows
-        .has_active_workflow_in_workspace(&params.workspace_id)
-        .await?
-    {
-        return Err(RpcError::new(
-            ErrorCode::Conflict,
-            format!(
-                "workspace {} has active workflow runs; cancel them before deleting",
-                params.workspace_id
-            ),
-        ));
-    }
-
-    let has_alive_pty = state
-        .pty_manager
-        .list_ptys(Some(&params.workspace_id))
-        .iter()
-        .any(|pty| pty.alive);
-    if has_alive_pty {
-        return Err(RpcError::new(
-            ErrorCode::Conflict,
-            format!(
-                "workspace {} has active PTY terminals; close them before deleting",
-                params.workspace_id
-            ),
-        ));
-    }
+    ensure_workspace_idle(state, &params.workspace_id, "deleting").await?;
 
     state
         .orchestrator
@@ -838,10 +989,17 @@ async fn handle_worktree_list(
     params: WorktreeListParams,
 ) -> Result<Value, RpcError> {
     let workspace = get_workspace_or_not_found(state, &params.workspace_id).await?;
-    let worktrees = state
+    let listed = state
         .worktrees
         .list_worktrees(Path::new(&workspace.root_path))
         .await?;
+    // 外部で削除された（prunable な）ワークツリーは一覧から除き、UI に消失として扱わせる。
+    let mut worktrees = Vec::with_capacity(listed.len());
+    for worktree in listed {
+        if is_existing_dir(&worktree.path).await {
+            worktrees.push(worktree);
+        }
+    }
     to_json_value(WorktreeListResult { worktrees })
 }
 
