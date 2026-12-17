@@ -3976,18 +3976,81 @@ mod tests {
         ]));
     }
 
+    fn sample_claude_preset() -> ExternalAgentPreset {
+        ExternalAgentPreset {
+            id: "claude-cli".to_owned(),
+            display_name: "Claude Code CLI".to_owned(),
+            protocol: nexum_core::presets::DriverProtocol::ClaudeCli,
+            auth_layer: AuthLayer::PlanCli,
+            command: "claude".to_owned(),
+            args: Vec::new(),
+            supports_native_resume: true,
+            supports_fork_session: true,
+            home_dir_env: Some("CLAUDE_CONFIG_DIR".to_owned()),
+            default_home_dir: Some("~/.claude".to_owned()),
+            login_hint: Some("claude auth login".to_owned()),
+            version_fallback_command: None,
+            update_args: Some(vec!["update".to_owned()]),
+            npm_package: Some("@anthropic-ai/claude-code".to_owned()),
+            version_npm_package: None,
+            models_args: None,
+            models: Vec::new(),
+        }
+    }
+
+    fn sample_codex_preset() -> ExternalAgentPreset {
+        ExternalAgentPreset {
+            id: "acp:codex".to_owned(),
+            display_name: "Codex (ACP)".to_owned(),
+            protocol: nexum_core::presets::DriverProtocol::Acp,
+            auth_layer: AuthLayer::PlanCli,
+            command: "codex-acp".to_owned(),
+            args: Vec::new(),
+            supports_native_resume: true,
+            supports_fork_session: false,
+            home_dir_env: Some("CODEX_HOME".to_owned()),
+            default_home_dir: Some("~/.codex".to_owned()),
+            login_hint: Some("codex login".to_owned()),
+            version_fallback_command: Some("codex".to_owned()),
+            update_args: None,
+            npm_package: Some("@agentclientprotocol/codex-acp".to_owned()),
+            version_npm_package: Some("@openai/codex".to_owned()),
+            models_args: None,
+            models: Vec::new(),
+        }
+    }
+
+    fn sample_builtin_provider(
+        provider_id: &str,
+        adapter_kind: ProviderAdapterKind,
+        model_id: &str,
+        model_display_name: &str,
+    ) -> ProviderPresetDescriptor {
+        ProviderPresetDescriptor {
+            provider_id: provider_id.to_owned(),
+            display_name: provider_id.to_owned(),
+            adapter_kind,
+            auth_scheme: ProviderAuthScheme::KeyringApiKey,
+            default_endpoint: Some("https://api.example.invalid/v1".to_owned()),
+            models: vec![nexum_contracts::ProviderModelPreset {
+                model_id: model_id.to_owned(),
+                display_name: model_display_name.to_owned(),
+                context_window_tokens: 200_000,
+                input_cost_per_million_usd: None,
+                output_cost_per_million_usd: None,
+                supports_reasoning: true,
+            }],
+        }
+    }
+
     #[test]
     fn resolve_cli_update_plan_respects_priority_and_hides_abs_paths() {
-        let presets = load_builtin_external_agents();
-        let claude = presets
-            .iter()
-            .find(|p| p.id == "claude-cli")
-            .expect("claude");
-        let codex = presets.iter().find(|p| p.id == "acp:codex").expect("codex");
+        let claude = sample_claude_preset();
+        let codex = sample_codex_preset();
 
         // update_args 優先かつ command_display に絶対パスを含まない
         let plan = resolve_cli_update_plan(
-            claude,
+            &claude,
             Some(Path::new("/usr/local/bin/claude")),
             false,
             Some(Path::new("/usr/local/bin/npm")),
@@ -4000,7 +4063,7 @@ mod tests {
 
         // npm_package フォールバック（codex は update_args なし）
         let codex_plan =
-            resolve_cli_update_plan(codex, None, true, Some(Path::new("/usr/local/bin/npm")))
+            resolve_cli_update_plan(&codex, None, true, Some(Path::new("/usr/local/bin/npm")))
                 .expect("codex npm plan");
         assert_eq!(
             codex_plan.args,
@@ -4014,7 +4077,7 @@ mod tests {
 
         // 未導入かつフォールバックも未導入なら None
         assert!(
-            resolve_cli_update_plan(codex, None, false, Some(Path::new("/usr/local/bin/npm")))
+            resolve_cli_update_plan(&codex, None, false, Some(Path::new("/usr/local/bin/npm")))
                 .is_none()
         );
     }
@@ -4044,13 +4107,9 @@ mod tests {
 
     #[test]
     fn live_model_parsers_filter_and_merge_presets_correctly() {
-        let builtin = nexum_core::presets::load_builtin_providers();
-
         // OpenAI: 不要系除外 + プリセット維持 + Hybrid
-        let openai = builtin
-            .iter()
-            .find(|p| p.provider_id == "openai")
-            .expect("openai");
+        let openai =
+            sample_builtin_provider("openai", ProviderAdapterKind::OpenAi, "gpt-5.4", "GPT-5.4");
         let openai_json = serde_json::json!({
             "data": [
                 { "id": "gpt-5.5" },
@@ -4062,7 +4121,7 @@ mod tests {
             ]
         });
         let (openai_models, openai_src) =
-            parse_openai_models_json(openai, &openai_json).expect("openai parsed");
+            parse_openai_models_json(&openai, &openai_json).expect("openai parsed");
         assert_eq!(openai_src, ProviderModelsSource::Hybrid);
         let ids: Vec<&str> = openai_models.iter().map(|m| m.model_id.as_str()).collect();
         assert!(ids.contains(&"gpt-5.4"));
@@ -4073,25 +4132,29 @@ mod tests {
         assert!(!ids.contains(&"whisper-1"));
 
         // Anthropic
-        let anthropic = builtin
-            .iter()
-            .find(|p| p.provider_id == "anthropic")
-            .expect("anthropic");
+        let anthropic = sample_builtin_provider(
+            "anthropic",
+            ProviderAdapterKind::Anthropic,
+            "claude-sonnet-4-6",
+            "Claude Sonnet 4.6",
+        );
         let anthropic_json = serde_json::json!({
             "data": [
                 { "id": "claude-sonnet-4-7", "display_name": "Claude Sonnet 4.7" }
             ]
         });
         let (anth_models, anth_src) =
-            parse_anthropic_models_json(anthropic, &anthropic_json).expect("anthropic parsed");
+            parse_anthropic_models_json(&anthropic, &anthropic_json).expect("anthropic parsed");
         assert_eq!(anth_src, ProviderModelsSource::Hybrid);
         assert!(anth_models.iter().any(|m| m.model_id == "claude-sonnet-4-7" && m.display_name == "Claude Sonnet 4.7"));
 
         // Gemini: models/ 除去・generateContent 必須・embedding/imagen/veo 除外
-        let gemini = builtin
-            .iter()
-            .find(|p| p.provider_id == "gemini")
-            .expect("gemini");
+        let gemini = sample_builtin_provider(
+            "gemini",
+            ProviderAdapterKind::Gemini,
+            "gemini-2.5-pro",
+            "Gemini 2.5 Pro",
+        );
         let gemini_json = serde_json::json!({
             "models": [
                 {
@@ -4111,33 +4174,37 @@ mod tests {
             ]
         });
         let (gem_models, gem_src) =
-            parse_gemini_models_json(gemini, &gemini_json).expect("gemini parsed");
+            parse_gemini_models_json(&gemini, &gemini_json).expect("gemini parsed");
         assert_eq!(gem_src, ProviderModelsSource::Hybrid);
         assert!(gem_models.iter().any(|m| m.model_id == "gemini-3.0-pro"));
         assert!(!gem_models.iter().any(|m| m.model_id.contains("embedding")));
         assert!(!gem_models.iter().any(|m| m.model_id.contains("imagen")));
 
         // OpenRouter: 上限 80 件キャップ
-        let openrouter = builtin
-            .iter()
-            .find(|p| p.provider_id == "openrouter")
-            .expect("openrouter");
+        let openrouter = sample_builtin_provider(
+            "openrouter",
+            ProviderAdapterKind::OpenRouter,
+            "openai/gpt-4.1",
+            "OpenRouter: GPT-4.1",
+        );
         let or_data: Vec<Value> = (0..120)
             .map(|i| serde_json::json!({ "id": format!("vendor/model-{i}"), "name": format!("Model {i}") }))
             .collect();
         let (or_models, or_src) =
-            parse_openrouter_models_json(openrouter, &serde_json::json!({ "data": or_data }))
+            parse_openrouter_models_json(&openrouter, &serde_json::json!({ "data": or_data }))
                 .expect("openrouter parsed");
         assert_eq!(or_src, ProviderModelsSource::Hybrid);
         assert!(or_models.len() <= MAX_OPENROUTER_LIVE_MODELS + openrouter.models.len());
 
         // OpenAI-Compatible: ライブ取得時は placeholder custom-model ではなく Live を返す
-        let compat = builtin
-            .iter()
-            .find(|p| p.provider_id == "openai-compatible")
-            .expect("openai-compatible");
+        let compat = sample_builtin_provider(
+            "openai-compatible",
+            ProviderAdapterKind::OpenAiCompatible,
+            "custom-model",
+            "Custom Model",
+        );
         let (compat_models, compat_src) = parse_openai_compatible_models_json(
-            compat,
+            &compat,
             &serde_json::json!({ "data": [{ "id": "local-qwen-32b" }] }),
         )
         .expect("compat parsed");
@@ -4210,24 +4277,23 @@ mod tests {
 
     #[test]
     fn select_version_npm_package_prefers_primary_and_falls_back_to_version_pkg() {
-        let presets = load_builtin_external_agents();
-        let codex = presets.iter().find(|p| p.id == "acp:codex").expect("codex");
+        let codex = sample_codex_preset();
         // codex-acp が導入済みなら npm_package (@agentclientprotocol/codex-acp) を検査する
         assert_eq!(
-            select_version_npm_package(codex, true, false),
+            select_version_npm_package(&codex, true, false),
             Some("@agentclientprotocol/codex-acp")
         );
         assert_eq!(
-            select_version_npm_package(codex, true, true),
+            select_version_npm_package(&codex, true, true),
             Some("@agentclientprotocol/codex-acp")
         );
         // codex-acp 未導入かつ codex フォールバックのみ導入済みなら version_npm_package (@openai/codex)
         assert_eq!(
-            select_version_npm_package(codex, false, true),
+            select_version_npm_package(&codex, false, true),
             Some("@openai/codex")
         );
         // いずれも未導入なら None
-        assert_eq!(select_version_npm_package(codex, false, false), None);
+        assert_eq!(select_version_npm_package(&codex, false, false), None);
     }
 
     #[test]
@@ -4293,12 +4359,12 @@ mod tests {
 
     #[test]
     fn live_builtin_models_dispatches_on_adapter_kind_for_fork_providers() {
-        let mut custom_openai = nexum_core::presets::load_builtin_providers()
-            .into_iter()
-            .find(|p| p.provider_id == "openai")
-            .expect("openai preset");
-        custom_openai.provider_id = "acme-openai".to_owned();
-        custom_openai.adapter_kind = ProviderAdapterKind::OpenAi;
+        let custom_openai = sample_builtin_provider(
+            "acme-openai",
+            ProviderAdapterKind::OpenAi,
+            "gpt-5.4",
+            "GPT-5.4",
+        );
 
         assert_eq!(
             live_models_adapter_request_config(custom_openai.adapter_kind),
@@ -4330,8 +4396,10 @@ mod tests {
     async fn aux_caches_enforce_generation_epoch_key_fingerprint_and_single_provider_eviction() {
         let storage = SqliteStorage::open_in_memory().await.expect("open db");
         let secrets = Arc::new(nexum_core::secrets::InMemorySecretStore::new());
-        let service = ProviderConnectionService::new(storage, secrets, Vec::new(), HashMap::new())
-            .with_remote_registry_probes(false);
+        let mut service =
+            ProviderConnectionService::new(storage, secrets, Vec::new(), HashMap::new())
+                .with_remote_registry_probes(false);
+        service.external_presets = vec![sample_codex_preset()];
 
         let start_gen = service.current_cache_generation();
 
