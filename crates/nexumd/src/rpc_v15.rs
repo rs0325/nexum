@@ -26,6 +26,7 @@ use nexum_contracts::{
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_harness::config::HarnessRepository;
+use nexum_storage::validate_driver_id;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -628,24 +629,28 @@ async fn handle_session_update(
     state: &Arc<AppState>,
     params: SessionUpdateParams,
 ) -> Result<Value, RpcError> {
-    let updated = if params.clear_worktree_path == Some(true) {
+    if let Some(raw) = params.driver_id.as_deref() {
+        ensure_driver_switchable(state, &params.session_id, raw).await?;
+    }
+    if params.update_model
+        && params
+            .model_override
+            .as_deref()
+            .is_some_and(|m| m.chars().any(char::is_control))
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "model_override must not contain control characters",
+        ));
+    }
+
+    if params.clear_worktree_path == Some(true) {
         ensure_worktree_clearable(state, &params.session_id).await?;
-        state
-            .orchestrator
-            .update_session_clearing_worktree(&params)
-            .await?
-    } else {
-        state
-            .storage
-            .update_session(&params, unix_time_ms())
-            .await?
-            .ok_or_else(|| {
-                RpcError::new(
-                    ErrorCode::NotFound,
-                    format!("session not found: {}", params.session_id),
-                )
-            })?
-    };
+    }
+    let updated = state
+        .orchestrator
+        .update_session_with_runtime_sync(&params)
+        .await?;
 
     let _ = state
         .events
@@ -658,6 +663,48 @@ async fn handle_session_update(
         .await;
 
     to_json_value(updated)
+}
+
+/// ドライバー切替の前提（形式が正しい・切替元が `system` / 取込アーカイブ以外・登録済みかつ有効）を
+/// DB 更新前に検証する。現在と同じドライバーの指定は無効化済みでも何もしない更新として許可する。
+async fn ensure_driver_switchable(
+    state: &Arc<AppState>,
+    session_id: &str,
+    raw_driver_id: &str,
+) -> Result<(), RpcError> {
+    let driver_id = validate_driver_id(raw_driver_id)?;
+    let session = state
+        .storage
+        .get_session(session_id)
+        .await?
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("session not found: {session_id}"),
+            )
+        })?;
+    if session.driver_id == driver_id {
+        return Ok(());
+    }
+    if session.driver_id == "system" || session.driver_id.starts_with("import:") {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("{} sessions cannot switch drivers", session.driver_id),
+        ));
+    }
+    if state.drivers.get(driver_id).is_none() {
+        return Err(RpcError::new(
+            ErrorCode::DriverUnavailable,
+            format!("driver not registered: {driver_id}"),
+        ));
+    }
+    if !state.drivers.is_enabled(driver_id) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!("driver '{driver_id}' is disabled in provider connection settings"),
+        ));
+    }
+    Ok(())
 }
 
 /// ワークツリー解除の前提（ローカル実行・非 Scratch・ルート実在）を DB 更新前に検証する。

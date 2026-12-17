@@ -357,7 +357,7 @@ describe("ModelPickerPopover", () => {
 
     // モデル選択
     fireEvent.click(screen.getByRole("option", { name: /Gemini 2\.5 Pro/ }));
-    expect(onSelectModel).toHaveBeenCalledWith("gemini-2.5-pro");
+    expect(onSelectModel).toHaveBeenCalledWith("gemini-2.5-pro", expect.objectContaining({ id: "gemini-2.5-pro" }));
   });
 
   it("カスタムモデル ID の入力適用ができる", () => {

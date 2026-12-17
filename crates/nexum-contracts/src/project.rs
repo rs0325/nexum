@@ -219,6 +219,10 @@ pub struct SessionUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub clear_worktree_path: Option<bool>,
+    // 指定時、待機中セッションの実行ドライバーを切り替える（既存会話があれば Direct Self-Handover を自動設定）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub driver_id: Option<String>,
 }
 
 /// `session.delete` RPC パラメータ型。

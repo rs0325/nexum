@@ -18,8 +18,13 @@ export interface ModelPickerOption {
 export interface ModelPickerPopoverProps {
   options: ModelPickerOption[];
   selectedModelId?: string;
+  /** 指定時、同じモデル ID が複数ドライバーにあれば一致するドライバーの候補を選択中として扱う。 */
+  selectedDriverId?: string;
+  /** 指定時、同じドライバー内で同じモデル ID を複数プロバイダーが提供していれば一致するプロバイダーの候補を選択中として扱う。 */
+  selectedProviderId?: string;
   selectedReasoning?: ReasoningLevel;
-  onSelectModel: (modelId: string) => void;
+  /** 候補から選んだ場合は `option` に選択候補（ドライバー・プロバイダー）を渡す。 */
+  onSelectModel: (modelId: string, option?: ModelPickerOption) => void;
   onSelectReasoning?: (level: ReasoningLevel) => void;
   disabled?: boolean;
   defaultOpen?: boolean;
@@ -39,6 +44,8 @@ const REASONING_LEVELS: Array<{ value: ReasoningLevel; label: string; hint: stri
 
 type ProviderTabId = "all" | "favorites" | string;
 
+const optionKey = (opt: ModelPickerOption) => `${opt.driverId ?? ""}::${opt.providerId}::${opt.id}`;
+
 /**
  * 3 列構成（左：プロバイダアイコンレール / 中央：検索＆モデル一覧 / 右：推論レベル）の
  * モデルピッカーポップオーバー。プロバイダーが 1 つでお気に入りもなければレールを省いて 2 列にする。
@@ -46,6 +53,8 @@ type ProviderTabId = "all" | "favorites" | string;
 export function ModelPickerPopover({
   options,
   selectedModelId,
+  selectedDriverId,
+  selectedProviderId,
   selectedReasoning = "default",
   onSelectModel,
   onSelectReasoning,
@@ -62,9 +71,16 @@ export function ModelPickerPopover({
   const containerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  // 別ドライバーの同名モデルへ誤って帰属させないよう、ドライバー不一致時はドライバー未指定の候補だけを代替にする。
   const selectedOption = useMemo(
-    () => options.find((opt) => opt.id === selectedModelId),
-    [options, selectedModelId],
+    () =>
+      options.find(
+        (opt) =>
+          opt.id === selectedModelId &&
+          (!selectedDriverId || opt.driverId === selectedDriverId) &&
+          (!selectedProviderId || opt.providerId === selectedProviderId),
+      ) ?? (selectedDriverId ? options.find((opt) => opt.id === selectedModelId && !opt.driverId) : undefined),
+    [options, selectedModelId, selectedDriverId, selectedProviderId],
   );
 
   const hasFavorites = useMemo(() => options.some((opt) => opt.favorite), [options]);
@@ -90,6 +106,7 @@ export function ModelPickerPopover({
       ? selectedProvider
       : "all";
   const showRail = providers.length > 1 || hasFavorites;
+  const showProviderBadge = (activeProvider === "all" || activeProvider === "favorites") && providers.length > 1;
 
   const filteredModels = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -151,7 +168,7 @@ export function ModelPickerPopover({
         const target = filteredModels[index];
         if (target) {
           event.preventDefault();
-          onSelectModel(target.id);
+          onSelectModel(target.id, target);
           setOpen(false);
         }
       }
@@ -169,7 +186,18 @@ export function ModelPickerPopover({
     event.preventDefault();
     const trimmed = customModelId.trim();
     if (!trimmed) return;
-    onSelectModel(trimmed);
+    const activeProv = providers.find((p) => p.id === activeProvider);
+    if (activeProv) {
+      onSelectModel(trimmed, {
+        id: trimmed,
+        displayName: trimmed,
+        providerId: activeProv.id,
+        providerName: activeProv.label,
+        driverId: activeProv.driverId,
+      });
+    } else {
+      onSelectModel(trimmed);
+    }
     setCustomModelId("");
     setOpen(false);
   };
@@ -289,16 +317,16 @@ export function ModelPickerPopover({
                 <p className="nx-mp-empty muted">一致するモデルがありません</p>
               ) : (
                 filteredModels.map((opt, idx) => {
-                  const isSelected = opt.id === selectedModelId;
+                  const isSelected = opt === selectedOption;
                   return (
                     <button
-                      key={opt.id}
+                      key={optionKey(opt)}
                       type="button"
                       role="option"
                       aria-selected={isSelected}
                       className={isSelected ? "nx-mp-model-item is-selected" : "nx-mp-model-item"}
                       onClick={() => {
-                        onSelectModel(opt.id);
+                        onSelectModel(opt.id, opt);
                         setOpen(false);
                       }}
                     >
@@ -309,6 +337,9 @@ export function ModelPickerPopover({
                         size={16}
                       />
                       <span className="nx-mp-model-name">{opt.displayName}</span>
+                      {showProviderBadge && (
+                        <span className="nx-mp-provider-badge">{opt.providerName ?? opt.providerId}</span>
+                      )}
                       {idx < 8 && (
                         <span className="nx-mp-shortcut mono">Ctrl+{idx + 1}</span>
                       )}

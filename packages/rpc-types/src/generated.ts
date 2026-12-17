@@ -887,7 +887,7 @@ export type WorkspaceSkillItem = { name: string, description: string, source: st
 
 export type WorkspaceListSkillsResult = { skills: Array<WorkspaceSkillItem>, };
 
-export type SessionUpdateParams = { session_id: string, title?: string, update_project: boolean, project_id?: string, update_model: boolean, model_override?: string, update_reasoning_effort: boolean, reasoning_effort?: string, update_permission_mode?: boolean, permission_mode?: PermissionMode, clear_worktree_path?: boolean, };
+export type SessionUpdateParams = { session_id: string, title?: string, update_project: boolean, project_id?: string, update_model: boolean, model_override?: string, update_reasoning_effort: boolean, reasoning_effort?: string, update_permission_mode?: boolean, permission_mode?: PermissionMode, clear_worktree_path?: boolean, driver_id?: string, };
 
 export type SessionDeleteParams = { session_id: string, force_stop: boolean, };
 

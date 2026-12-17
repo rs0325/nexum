@@ -379,6 +379,20 @@
   white-space: nowrap;
 }
 
+.nx-mp-provider-badge {
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 6px;
+  border: 1px solid var(--nx-border);
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--nx-text-muted);
+}
+
 .nx-mp-shortcut {
   font-size: 10px;
   color: var(--nx-text-muted);

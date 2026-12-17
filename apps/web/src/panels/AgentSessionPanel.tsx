@@ -98,6 +98,20 @@ const NO_DRIVERS: DriverDescriptor[] = [];
 type RenderText = (text: string) => ReactNode;
 type PreviewImage = NonNullable<Parameters<typeof RichMessageView>[0]["previewImage"]>;
 
+const HARNESS_DRIVER_ID = "nexum-harness";
+
+/** 内蔵ハーネスの `provider_id::model_id` 形式のモデル上書きをプロバイダーとモデルへ分解する。 */
+function parseHarnessModelOverride(
+  driverId: string,
+  modelOverride: string | undefined,
+): { providerId?: string; modelId?: string } {
+  const separator = modelOverride?.indexOf("::") ?? -1;
+  if (driverId !== HARNESS_DRIVER_ID || !modelOverride || separator < 0) {
+    return { providerId: undefined, modelId: modelOverride };
+  }
+  return { providerId: modelOverride.slice(0, separator), modelId: modelOverride.slice(separator + 2) };
+}
+
 function newId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
@@ -949,17 +963,26 @@ export function AgentSessionPanel({
     [connection, workspaceId],
   );
 
-  // 自端末ではセッションのドライバーで有効かつ利用可能なプロバイダーのモデルだけを出す。
-  // ピアセッションは相手 PC の導入・認証状態を持たないため、同じドライバーのプロバイダーに絞るだけにする。
+  // 自端末では全ドライバーの有効かつ利用可能なプロバイダーのモデルを出し、別ドライバーの候補を選ぶと
+  // 待機中セッションのドライバーごと切り替える。ピアセッションは相手 PC の導入・認証状態を持たないため、
+  // 相手 PC で利用可能なドライバー（不明なら現在のドライバー）のプロバイダーに絞る。
   // 自端末で利用不可のプロバイダーはモデルを返さないため、ピアの内蔵ハーネスはプリセットのモデルで補う。
   const modelOptions = useMemo<ModelPickerOption[]>(() => {
     const driverId = session?.driver_id;
+    const peerDrivers = new Set(drivers.filter((d) => d.availability.available).map((d) => d.driver_id));
+    if (driverId) peerDrivers.add(driverId);
     const options: ModelPickerOption[] = [];
+    const seen = new Set<string>();
+    const push = (option: ModelPickerOption) => {
+      const key = `${option.driverId ?? ""}::${option.providerId}::${option.id}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      options.push(option);
+    };
     for (const provider of providerConnections) {
-      if (provider.driver_id !== driverId || (!isPeerSession && !(provider.enabled && provider.usable))) continue;
+      if (isPeerSession ? !peerDrivers.has(provider.driver_id) : !(provider.enabled && provider.usable)) continue;
       for (const model of provider.available_models) {
-        if (options.some((option) => option.id === model.model_id)) continue;
-        options.push({
+        push({
           id: model.model_id,
           displayName: model.display_name,
           providerId: provider.provider_id,
@@ -969,23 +992,22 @@ export function AgentSessionPanel({
         });
       }
     }
-    if (isPeerSession && driverId === "nexum-harness" && options.length === 0) {
+    if (isPeerSession && peerDrivers.has("nexum-harness") && !options.some((o) => o.driverId === "nexum-harness")) {
       for (const preset of providerPresets) {
         for (const model of preset.models) {
-          if (options.some((option) => option.id === model.model_id)) continue;
-          options.push({
+          push({
             id: model.model_id,
             displayName: model.display_name,
             providerId: preset.provider_id,
             providerName: preset.display_name,
-            driverId,
+            driverId: "nexum-harness",
             supportsReasoning: model.supports_reasoning,
           });
         }
       }
     }
     return options;
-  }, [providerConnections, providerPresets, isPeerSession, session?.driver_id]);
+  }, [providerConnections, providerPresets, isPeerSession, drivers, session?.driver_id]);
 
   const workspaceRoot = session?.worktree_path ?? session?.target.working_dir;
   const linkActions = useMemo<LinkActionContextValue | null>(() => {
@@ -1034,9 +1056,11 @@ export function AgentSessionPanel({
   const running = session.status === "running";
   const usage = timeline ? totalUsage(timeline) : null;
   const contextUsage = timeline ? latestContextUsage(timeline) : null;
+  const harnessModel = parseHarnessModelOverride(session.driver_id, session.model_override);
   const presetWindow = providerPresets
+    .filter((preset) => !harnessModel.providerId || preset.provider_id === harnessModel.providerId)
     .flatMap((preset) => preset.models)
-    .find((model) => model.model_id === session.model_override)?.context_window_tokens;
+    .find((model) => model.model_id === harnessModel.modelId)?.context_window_tokens;
   const contextLimit = resolveContextWindowTokens(session.model_override, session.driver_id, presetWindow);
   const contextIndicator = <ContextUsageIndicator usage={contextUsage} limit={contextLimit} total={usage} />;
   const modelEffort =
@@ -1097,16 +1121,25 @@ export function AgentSessionPanel({
 
   const queueItems = queue.map((item) => ({ ...item, attachments: item.attachments?.map(describeInput) }));
 
-  const selectModel = (modelId: string) =>
+  const selectModel = (modelId: string, option?: ModelPickerOption) => {
+    const nextDriverId = option?.driverId && option.driverId !== session.driver_id ? option.driverId : undefined;
+    // 内蔵ハーネスは同じモデル ID を複数プロバイダーが提供し得るため、プロバイダーを接頭辞で保持する。
+    const effectiveDriverId = option?.driverId ?? session.driver_id;
+    const modelOverride =
+      effectiveDriverId === HARNESS_DRIVER_ID && option?.providerId && modelId && !modelId.includes("::")
+        ? `${option.providerId}::${modelId}`
+        : modelId;
     void settingAction.run(() =>
       store.updateSession({
         session_id: sessionId,
+        ...(nextDriverId ? { driver_id: nextDriverId } : {}),
         update_project: false,
         update_model: true,
-        ...(modelId ? { model_override: modelId } : {}),
+        ...(modelOverride ? { model_override: modelOverride } : {}),
         update_reasoning_effort: false,
       }),
     );
+  };
   const selectReasoning = (level: ReasoningLevel) =>
     void settingAction.run(() =>
       store.updateSession({
@@ -1194,7 +1227,7 @@ export function AgentSessionPanel({
     >
       <header className="agent-header">
         <span className="tone-dot" data-tone={tone} />
-        <ModelIcon model={session.model_override} driverId={session.driver_id} size={18} />
+        <ModelIcon model={harnessModel.modelId} provider={harnessModel.providerId} driverId={session.driver_id} size={18} />
         <div className="agent-heading">
           <h2>{session.title}</h2>
           <span className="agent-sub mono">
@@ -1203,7 +1236,7 @@ export function AgentSessionPanel({
             {workspace?.is_scratch
               ? t("sidebar.noWorkspace")
               : (session.worktree_path ?? session.target.working_dir)}
-            {timeline?.externalSessionId && ` · ${t("agent.externalSession", { id: timeline.externalSessionId })}`}
+            {session.external_session_id && ` · ${t("agent.externalSession", { id: session.external_session_id })}`}
           </span>
         </div>
         {peerRecord && (
@@ -1399,11 +1432,13 @@ export function AgentSessionPanel({
         <div className="composer-actions">
           <ModelPickerPopover
             options={modelOptions}
-            selectedModelId={session.model_override}
+            selectedModelId={harnessModel.modelId}
+            selectedDriverId={session.driver_id}
+            selectedProviderId={harnessModel.providerId}
             selectedReasoning={normalizedEffort}
             onSelectModel={selectModel}
             onSelectReasoning={selectReasoning}
-            disabled={composerDisabled || settingAction.pending}
+            disabled={composerDisabled || running || settingAction.pending}
             fallbackDriverId={session.driver_id}
             onOpenProviderSettings={isPeerSession ? undefined : shellActions?.openProviderSettings}
           />

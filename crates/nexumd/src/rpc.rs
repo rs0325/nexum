@@ -1584,23 +1584,22 @@ async fn handle_session_send_turn(
             update_permission_mode: None,
             permission_mode: None,
             clear_worktree_path: None,
+            driver_id: None,
         };
-        if let Some(updated) = state
-            .storage
-            .update_session(&update_params, unix_time_ms())
-            .await?
-        {
-            let updated_session_id = updated.session_id.clone();
-            let _ = state
-                .events
-                .publish_daemon_event(
-                    Some(&updated_session_id),
-                    DaemonEvent::SessionUpdated {
-                        session: Box::new(updated),
-                    },
-                )
-                .await;
-        }
+        let updated = state
+            .orchestrator
+            .update_session_with_runtime_sync(&update_params)
+            .await?;
+        let updated_session_id = updated.session_id.clone();
+        let _ = state
+            .events
+            .publish_daemon_event(
+                Some(&updated_session_id),
+                DaemonEvent::SessionUpdated {
+                    session: Box::new(updated),
+                },
+            )
+            .await;
     }
 
     let result = state

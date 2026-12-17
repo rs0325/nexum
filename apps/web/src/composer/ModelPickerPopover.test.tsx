@@ -40,4 +40,102 @@ describe("ModelPickerPopover", () => {
     fireEvent.click(screen.getByRole("button", { name: "適用" }));
     expect(onSelectModel).toHaveBeenCalledWith("my-model");
   });
+
+  it("同じモデル ID が複数ドライバーにあっても両方を出し、選択中ドライバーの候補だけを強調して候補ごと通知する", () => {
+    const onSelectModel = vi.fn();
+    const options: ModelPickerOption[] = [
+      { ...option("claude-sonnet-4-6", "claude-code"), providerName: "Claude Code CLI", driverId: "claude-cli" },
+      { ...option("claude-sonnet-4-6", "agy"), providerName: "AGY", driverId: "acp:agy" },
+    ];
+    render(
+      <ModelPickerPopover
+        options={options}
+        selectedModelId="claude-sonnet-4-6"
+        selectedDriverId="claude-cli"
+        onSelectModel={onSelectModel}
+        defaultOpen
+      />,
+    );
+    const rows = screen.getAllByRole("option");
+    expect(rows).toHaveLength(2);
+    expect(rows.map((el) => el.querySelector(".nx-mp-provider-badge")?.textContent)).toEqual(["Claude Code CLI", "AGY"]);
+    expect(rows.map((el) => el.getAttribute("aria-selected"))).toEqual(["true", "false"]);
+
+    fireEvent.click(rows[1]);
+    expect(onSelectModel).toHaveBeenCalledWith("claude-sonnet-4-6", options[1]);
+  });
+
+  it("プロバイダー絞り込み中はバッジを省き、Ctrl+数字とカスタム ID もそのプロバイダーの候補として通知する", () => {
+    const onSelectModel = vi.fn();
+    const options: ModelPickerOption[] = [
+      { ...option("a-1", "anthropic"), driverId: "claude-cli" },
+      { ...option("o-1", "openai"), driverId: "nexum-harness" },
+    ];
+    render(<ModelPickerPopover options={options} onSelectModel={onSelectModel} defaultOpen />);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "1", ctrlKey: true });
+    expect(onSelectModel).toHaveBeenLastCalledWith("a-1", options[0]);
+
+    fireEvent.click(document.querySelector(".nx-model-picker-trigger")!);
+    fireEvent.click(screen.getByRole("tab", { name: "openai" }));
+    expect(document.querySelector(".nx-mp-provider-badge")).toBeNull();
+    fireEvent.change(screen.getByRole("textbox", { name: "カスタムモデル ID" }), { target: { value: " custom-x " } });
+    fireEvent.click(screen.getByRole("button", { name: "適用" }));
+    expect(onSelectModel).toHaveBeenLastCalledWith("custom-x", {
+      id: "custom-x",
+      displayName: "custom-x",
+      providerId: "openai",
+      providerName: "openai",
+      driverId: "nexum-harness",
+    });
+  });
+
+  it("選択中ドライバーに一致する候補がなければ、別ドライバーの同名モデルへアイコン・強調を帰属させない", () => {
+    const options: ModelPickerOption[] = [
+      { ...option("claude-sonnet-4-6", "agy"), providerName: "AGY", driverId: "acp:agy" },
+    ];
+    render(
+      <ModelPickerPopover
+        options={options}
+        selectedModelId="claude-sonnet-4-6"
+        selectedDriverId="claude-cli"
+        fallbackDriverId="claude-cli"
+        onSelectModel={vi.fn()}
+        defaultOpen
+      />,
+    );
+    const trigger = document.querySelector(".nx-model-picker-trigger")!;
+    expect(trigger.querySelector("[data-model-brand]")?.getAttribute("data-model-brand")).toBe("anthropic");
+    expect(screen.getByRole("option").getAttribute("aria-selected")).toBe("false");
+  });
+
+  it("同じドライバー内で同名モデルを複数プロバイダーが出すとき、選択中プロバイダーの候補だけを強調する", () => {
+    const options: ModelPickerOption[] = [
+      { ...option("gemini-2.5-pro", "gemini"), driverId: "nexum-harness" },
+      { ...option("gemini-2.5-pro", "vertex"), driverId: "nexum-harness" },
+    ];
+    render(
+      <ModelPickerPopover
+        options={options}
+        selectedModelId="gemini-2.5-pro"
+        selectedDriverId="nexum-harness"
+        selectedProviderId="vertex"
+        onSelectModel={vi.fn()}
+        defaultOpen
+      />,
+    );
+    expect(screen.getAllByRole("option").map((el) => el.getAttribute("aria-selected"))).toEqual(["false", "true"]);
+  });
+
+  it("お気に入りタブでも複数プロバイダーならプロバイダーバッジを出す", () => {
+    const options: ModelPickerOption[] = [
+      { ...option("a-1", "anthropic"), favorite: true },
+      { ...option("o-1", "openai"), favorite: true },
+    ];
+    render(<ModelPickerPopover options={options} onSelectModel={vi.fn()} defaultOpen />);
+    fireEvent.click(screen.getByRole("tab", { name: "お気に入り" }));
+    expect(Array.from(document.querySelectorAll(".nx-mp-provider-badge")).map((el) => el.textContent)).toEqual([
+      "anthropic",
+      "openai",
+    ]);
+  });
 });

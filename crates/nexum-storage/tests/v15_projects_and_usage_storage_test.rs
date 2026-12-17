@@ -259,6 +259,7 @@ async fn workspace_and_session_extensions_persist_all_v15_fields() {
                 update_permission_mode: None,
                 permission_mode: None,
                 clear_worktree_path: None,
+                driver_id: None,
             },
             300,
         )

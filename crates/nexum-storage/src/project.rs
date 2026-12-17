@@ -15,7 +15,12 @@ const MAX_PROJECT_DESCRIPTION_CHARS: usize = 1000;
 const MAX_WORKSPACE_NAME_CHARS: usize = 120;
 const MAX_SESSION_TITLE_CHARS: usize = 200;
 const MAX_REASONING_EFFORT_CHARS: usize = 32;
+const MAX_DRIVER_ID_CHARS: usize = 128;
 const REORDER_STEP: i64 = 1000;
+// ドライバー切替の判定に使う予約ドライバー ID（storage は harness クレートへ依存しないため値を直接持つ）。
+const SYSTEM_DRIVER_ID: &str = "system";
+const BUILTIN_HARNESS_DRIVER_ID: &str = "nexum-harness";
+const IMPORT_DRIVER_PREFIX: &str = "import:";
 
 /// プロジェクト名のバリデーション・正規化を行う。
 pub fn validate_project_name(raw: &str) -> Result<String, StorageError> {
@@ -103,6 +108,25 @@ fn validate_session_title(raw: &str) -> Result<String, StorageError> {
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+/// 切替先 `driver_id` をトリムし、空・制御文字・長さ超過・`system`・取込アーカイブ（`import:*`）を拒否する。
+pub fn validate_driver_id(raw: &str) -> Result<&str, StorageError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().count() > MAX_DRIVER_ID_CHARS
+    {
+        return Err(StorageError::InvalidData(format!(
+            "driver_id must be 1-{MAX_DRIVER_ID_CHARS} characters without control characters"
+        )));
+    }
+    if trimmed == SYSTEM_DRIVER_ID || trimmed.starts_with(IMPORT_DRIVER_PREFIX) {
+        return Err(StorageError::InvalidData(format!(
+            "sessions cannot switch to reserved driver: {trimmed}"
+        )));
+    }
+    Ok(trimmed)
 }
 
 /// `reasoning_effort` パラメータをトリム・文字種・文字数検証する。
@@ -498,11 +522,15 @@ impl SqliteStorage {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    /// セッションのタイトル・プロジェクト・モデル上書き・思考レベル・権限モードを更新する。
+    /// セッションのタイトル・プロジェクト・モデル上書き・思考レベル・権限モード・ドライバーを更新する。
     ///
     /// `clear_worktree_path == Some(true)` のときはワークツリー紐づけを解除し、ローカル実行先を
-    /// 所属ワークスペースのルートへ戻す。全項目を検証してから単一の UPDATE で反映するため、
-    /// 検証エラー時は何も変更しない。
+    /// 所属ワークスペースのルートへ戻す。`driver_id` が現在と異なる場合は旧ドライバー固有の
+    /// `external_session_id` を破棄し、内蔵ハーネス以外へ切り替えるときはハーネス名・ロールも外す。
+    /// 既存イベントがあれば `self_handover_upto_seq_id` を最大 `seq_id` に設定し、次ターンで
+    /// Direct Self-Handover により直近会話を引き継ぐ。不正な `driver_id`（[`validate_driver_id`]）、
+    /// `system` セッション・取込アーカイブ（`import:*`）からの切替は [`StorageError::InvalidData`]
+    /// を返す。全項目を検証してから単一の UPDATE で反映するため、検証エラー時は何も変更しない。
     pub async fn update_session(
         &self,
         params: &SessionUpdateParams,
@@ -583,13 +611,39 @@ impl SqliteStorage {
             (existing.target.clone(), existing.worktree_path.clone())
         };
 
+        let next_driver_id = match params.driver_id.as_deref() {
+            Some(raw) => validate_driver_id(raw)?,
+            None => existing.driver_id.as_str(),
+        };
+        let driver_changed = next_driver_id != existing.driver_id;
+        if driver_changed
+            && (existing.driver_id == SYSTEM_DRIVER_ID
+                || existing.driver_id.starts_with(IMPORT_DRIVER_PREFIX))
+        {
+            return Err(StorageError::InvalidData(format!(
+                "{} sessions cannot switch drivers",
+                existing.driver_id
+            )));
+        }
+        let clear_harness = driver_changed && next_driver_id != BUILTIN_HARNESS_DRIVER_ID;
+
         let updated_at_i64 = u64_to_i64(updated_at_ms, "updated_at_ms")?;
 
+        // ドライバー切替時の外部セッション破棄とハンドオーバー境界の設定は、
+        // 同一 UPDATE 内のサブクエリで評価して原子的に反映する。
         sqlx::query(
             "UPDATE sessions \
              SET title = ?1, project_id = ?2, project_sort_order = ?3, \
                  model_override = ?4, reasoning_effort = ?5, permission_mode = ?6, \
-                 target_json = ?7, worktree_path = ?8, updated_at_ms = ?9 \
+                 target_json = ?7, worktree_path = ?8, updated_at_ms = ?9, \
+                 driver_id = ?11, \
+                 external_session_id = CASE WHEN ?12 THEN NULL ELSE external_session_id END, \
+                 harness_name = CASE WHEN ?13 THEN NULL ELSE harness_name END, \
+                 harness_role = CASE WHEN ?13 THEN NULL ELSE harness_role END, \
+                 self_handover_upto_seq_id = CASE WHEN ?12 THEN \
+                     (SELECT MAX(seq_id) FROM session_events \
+                      WHERE session_id = ?10 AND seq_id > 0) \
+                     ELSE self_handover_upto_seq_id END \
              WHERE session_id = ?10",
         )
         .bind(&next_title)
@@ -602,6 +656,9 @@ impl SqliteStorage {
         .bind(&next_worktree_path)
         .bind(updated_at_i64)
         .bind(&params.session_id)
+        .bind(next_driver_id)
+        .bind(driver_changed)
+        .bind(clear_harness)
         .execute(&self.pool)
         .await?;
 
