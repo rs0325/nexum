@@ -138,4 +138,61 @@ describe("ModelPickerPopover", () => {
       "openai",
     ]);
   });
+
+  it("既定の推論レベルも Default ピルで常に示し、モデル未選択時は代替ラベルと無効理由を出す", () => {
+    const { rerender } = render(
+      <ModelPickerPopover options={[option("a-1", "anthropic")]} onSelectModel={vi.fn()} fallbackModelLabel="Claude Code（既定）" />,
+    );
+    const trigger = document.querySelector<HTMLButtonElement>(".nx-model-picker-trigger")!;
+    const pill = trigger.querySelector<HTMLElement>(".nx-model-picker-reasoning-pill")!;
+    expect(trigger.querySelector(".nx-model-picker-label")?.textContent).toBe("Claude Code（既定）");
+    expect(pill.textContent).toBe("Default");
+    expect(pill.classList.contains("is-default")).toBe(true);
+    expect(pill.dataset.reasoning).toBe("default");
+    expect(trigger.title).toBe("Claude Code（既定） · 思考レベル: Default");
+
+    rerender(
+      <ModelPickerPopover
+        options={[option("a-1", "anthropic")]}
+        selectedModelId="a-1"
+        selectedReasoning="extra"
+        onSelectModel={vi.fn()}
+        disabled
+        disabledTitle="実行中はモデルを変更できません"
+      />,
+    );
+    expect(pill.textContent).toBe("Extra");
+    expect(pill.classList.contains("is-default")).toBe(false);
+    expect(trigger.title).toBe("実行中はモデルを変更できません");
+  });
+
+  it("モデル未選択で代替ラベルもなければ汎用ラベルを出す", () => {
+    render(<ModelPickerPopover options={[]} onSelectModel={vi.fn()} />);
+    expect(document.querySelector(".nx-model-picker-label")?.textContent).toBe("モデル");
+  });
+
+  it("候補外の既知モデル ID は整形名で表示し、空白のみの ID は代替ラベルへ戻す", () => {
+    const { rerender } = render(
+      <ModelPickerPopover
+        options={[]}
+        selectedModelId="claude-opus-4-6"
+        selectedReasoning="medium"
+        onSelectModel={vi.fn()}
+        disabled
+      />,
+    );
+    const trigger = document.querySelector<HTMLButtonElement>(".nx-model-picker-trigger")!;
+    expect(trigger.querySelector(".nx-model-picker-label")?.textContent).toBe("Claude Opus 4.6");
+    expect(trigger.title).toBe("Claude Opus 4.6 · 思考レベル: Medium");
+
+    rerender(
+      <ModelPickerPopover
+        options={[]}
+        selectedModelId="   "
+        fallbackModelLabel="Claude Code（既定）"
+        onSelectModel={vi.fn()}
+      />,
+    );
+    expect(trigger.querySelector(".nx-model-picker-label")?.textContent).toBe("Claude Code（既定）");
+  });
 });

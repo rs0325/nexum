@@ -76,6 +76,9 @@ import { formatCombo, matchesKeybind, useKeybindStore } from "../keybindings/key
 import {
   computeContextUsagePercent,
   formatCompactTokenCount,
+  formatDriverFallbackName,
+  formatModelDisplayName,
+  formatReasoningEffort,
   formatSessionModelEffort,
   normalizeReasoningLevel,
   resolveContextWindowTokens,
@@ -1068,7 +1071,21 @@ export function AgentSessionPanel({
       ? formatSessionModelEffort(session.model_override, session.reasoning_effort)
       : "";
   const staging = attachments.some((item) => item.staging);
-  const driverName = drivers.find((driver) => driver.driver_id === session.driver_id)?.display_name ?? session.driver_id;
+  const driverName =
+    drivers.find((driver) => driver.driver_id === session.driver_id)?.display_name ??
+    formatDriverFallbackName(session.driver_id);
+  const selectedModelOption = modelOptions.find(
+    (option) =>
+      option.id === harnessModel.modelId &&
+      option.driverId === session.driver_id &&
+      (!harnessModel.providerId || option.providerId === harnessModel.providerId),
+  );
+  const fallbackModelLabel = t("agent.driverDefaultModel", { driver: driverName });
+  const trimmedModelOverride = session.model_override?.trim();
+  const currentModelLabel =
+    selectedModelOption?.displayName ??
+    (trimmedModelOverride ? formatModelDisplayName(trimmedModelOverride, session.driver_id) : fallbackModelLabel);
+  const currentEffortLabel = formatReasoningEffort(session.reasoning_effort, true);
 
   const submit = async () => {
     const text = prompt.trim();
@@ -1244,6 +1261,19 @@ export function AgentSessionPanel({
             <Icon name="server" /> {t("peerGroup.peerBadge", { name: peerRecord.peer_name })}
           </span>
         )}
+        <span
+          className="agent-model-badge"
+          data-model-effort-badge="true"
+          title={`${driverName} · ${currentModelLabel} · ${t("composer.reasoningEffort")}: ${currentEffortLabel}`}
+        >
+          <span className="agent-model-badge-name">{currentModelLabel}</span>
+          <span
+            className={normalizedEffort === "default" ? "agent-model-badge-effort is-default" : "agent-model-badge-effort"}
+            data-reasoning={normalizedEffort}
+          >
+            {currentEffortLabel}
+          </span>
+        </span>
         <SessionTiming running={running} startedAtMs={session.last_turn_started_at_ms} lastOutputAtMs={session.last_output_at_ms} />
         <span className="tone-badge" data-tone={tone}>
           {t(`sessionStatus.${tone}`)}
@@ -1441,6 +1471,8 @@ export function AgentSessionPanel({
             disabled={composerDisabled || running || settingAction.pending}
             fallbackDriverId={session.driver_id}
             onOpenProviderSettings={isPeerSession ? undefined : shellActions?.openProviderSettings}
+            fallbackModelLabel={fallbackModelLabel}
+            disabledTitle={running ? t("composer.modelLockedWhileRunning") : undefined}
           />
           <PermissionModePicker
             value={session.permission_mode ?? "approval_required"}

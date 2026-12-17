@@ -133,6 +133,7 @@
   "agent": {
     "notFound": "このセッションは存在しません。",
     "loading": "会話履歴を読み込んでいます…",
+    "driverDefaultModel": "{{driver}}（既定）",
     "loadFailed": "会話履歴を取得できませんでした: {{message}}",
     "retry": "再試行",
     "emptyTimeline": "まだメッセージはありません。最初のプロンプトを送信してください。",
@@ -1225,6 +1226,7 @@
     "resendPrompt": "再送信",
     "modelSelect": "モデル",
     "reasoningEffort": "思考レベル",
+    "modelLockedWhileRunning": "実行中はモデルを変更できません",
     "elapsedLabel": "経過 {{elapsed}}",
     "modeMarkdown": "Markdown",
     "modeRaw": "Raw",

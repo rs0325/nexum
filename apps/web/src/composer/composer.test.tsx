@@ -337,8 +337,13 @@ describe("ModelPickerPopover", () => {
       />,
     );
 
+    // トリガには選択中モデルと推論レベルを常に示す
+    const trigger = screen.getByRole("button", { name: /Claude Sonnet 4\.6/ });
+    expect(trigger.querySelector(".nx-model-picker-reasoning-pill")?.textContent).toBe("Medium");
+    expect(trigger.getAttribute("title")).toBe("Claude Sonnet 4.6 · 思考レベル: Medium");
+
     // トリガボタンからポップオーバーを開く
-    fireEvent.click(screen.getByRole("button", { name: /Claude Sonnet 4\.6/ }));
+    fireEvent.click(trigger);
     expect(screen.getByRole("dialog")).toBeTruthy();
 
     // プロバイダタブ (OpenAI) で絞り込み

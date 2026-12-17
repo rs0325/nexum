@@ -231,12 +231,14 @@
 .nx-model-picker {
   position: relative;
   display: inline-flex;
+  max-width: 100%;
 }
 
 .nx-model-picker-trigger {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
   padding: 4px 8px;
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-sm, 4px);
@@ -245,19 +247,38 @@
   font-size: 12px;
 }
 
+.nx-model-picker-trigger svg {
+  flex-shrink: 0;
+}
+
 .nx-model-picker-trigger svg:last-child {
   width: 12px;
   height: 12px;
   color: var(--nx-text-muted);
 }
 
+.nx-model-picker-label {
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .nx-model-picker-reasoning-pill {
+  flex-shrink: 0;
   padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--nx-accent) 35%, transparent);
   border-radius: var(--nx-radius-full, 999px);
   background: color-mix(in srgb, var(--nx-accent) 18%, transparent);
   color: var(--nx-accent);
   font-size: 10px;
-  text-transform: uppercase;
+}
+
+.nx-model-picker-reasoning-pill.is-default {
+  border-color: color-mix(in srgb, var(--nx-text-muted) 28%, transparent);
+  background: color-mix(in srgb, var(--nx-text-muted) 8%, transparent);
+  color: color-mix(in srgb, var(--nx-text) 72%, var(--nx-text-muted));
 }
 
 .nx-model-picker-popover {

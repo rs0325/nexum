@@ -686,6 +686,31 @@ describe("Sidebar v1.5", () => {
     expect(card("Refactor api").querySelector(".nx-sb-model")?.textContent).toBe("Codex");
   });
 
+  it("セッション行のモデル表示にドライバー・モデル・Effort（未指定は Default）のツールチップを出す", async () => {
+    await renderSidebar();
+    expect(card("Fix login").querySelector<HTMLElement>(".nx-sb-model")?.title).toBe("Claude Code · Claude Opus 4.6 · High");
+    expect(card("Refactor api").querySelector<HTMLElement>(".nx-sb-model")?.title).toBe("Codex · Codex（既定） · Default");
+  });
+
+  it("ピアセッションやドライバー未取得時も整形済みドライバー名・モデル・Effort をツールチップへ出す", async () => {
+    await renderSidebar(
+      { "driver.list": () => ({ drivers: [] }) },
+      {
+        peerGroup: peerStatus({
+          peer_sessions: [
+            {
+              peer_id: "peer-a",
+              peer_name: "Desk PC",
+              session: session("peer::peer-a::s9", "peer::peer-a::rw1", "Remote Codex", { driver_id: "acp:codex" }),
+            },
+          ],
+        }),
+      },
+    );
+    const peerCard = document.querySelector(".nx-sb-peer-session")!;
+    expect(peerCard.querySelector<HTMLElement>(".nx-sb-model")?.title).toBe("Codex (ACP) · Codex (ACP)（既定） · Default");
+  });
+
   it("行内のボタンやグリップからドラッグでき、他所の文字選択があっても並べ替える", async () => {
     const { sent } = await renderSidebar();
     vi.spyOn(window, "getSelection").mockReturnValue({ toString: () => "selected text" } as Selection);

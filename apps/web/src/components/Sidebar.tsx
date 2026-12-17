@@ -26,7 +26,12 @@ import { useTranslation } from "react-i18next";
 import { useCore, useCoreState } from "../core-store";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import type { RemoteToolTab } from "../modals/RemoteToolsModal";
-import { formatSessionModelEffort } from "../model-meta/modelMeta";
+import {
+  formatDriverFallbackName,
+  formatModelDisplayName,
+  formatReasoningEffort,
+  formatSessionModelEffort,
+} from "../model-meta/modelMeta";
 import type { DockPanelRef } from "../views/dockTypes";
 import { Collapsible } from "./Collapsible";
 import type { ContextMenuItem } from "./ContextMenu";
@@ -337,6 +342,7 @@ export function Sidebar({
   const timelines = useCoreState((s) => s.sessionTurns);
   const attentionItems = useCoreState((s) => s.attentionItems);
   const drivers = useCoreState((s) => s.drivers);
+  const peerDriversByPeer = useCoreState((s) => s.peerDriversByPeer);
   const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
   const groupMode = useCoreState((s) => s.sidebarGroupMode);
   const [query, setQuery] = useState("");
@@ -373,6 +379,21 @@ export function Sidebar({
 
   const projectById = useMemo(() => new Map(projects.map((p) => [p.project_id, p])), [projects]);
   const driverNames = useMemo(() => new Map(drivers.map((d) => [d.driver_id, d.display_name])), [drivers]);
+  const resolveDriverName = (driverId: string, peerId?: string) =>
+    (peerId ? peerDriversByPeer[peerId]?.find((d) => d.driver_id === driverId)?.display_name : undefined) ??
+    driverNames.get(driverId) ??
+    formatDriverFallbackName(driverId);
+  const sessionModelTitle = (
+    session: { driver_id: string; model_override?: string | null; reasoning_effort?: string | null },
+    peerId?: string,
+  ) => {
+    const driver = resolveDriverName(session.driver_id, peerId);
+    const trimmedModel = session.model_override?.trim();
+    const model = trimmedModel
+      ? formatModelDisplayName(trimmedModel, session.driver_id)
+      : t("agent.driverDefaultModel", { driver });
+    return `${driver} · ${model} · ${formatReasoningEffort(session.reasoning_effort, true)}`;
+  };
   const pendingBySession = useMemo(() => {
     const counts = new Map<string, number>();
     for (const item of Object.values(attentionItems)) {
@@ -917,12 +938,12 @@ export function Sidebar({
               </span>
               <span className="nx-sb-session-meta">
                 <ModelIcon model={session.model_override} driverId={session.driver_id} size={14} />
-                <span className="nx-sb-ellipsis nx-sb-model" title={driverNames.get(session.driver_id) ?? session.driver_id}>
+                <span className="nx-sb-ellipsis nx-sb-model" title={sessionModelTitle(session)}>
                   {formatSessionModelEffort(
                     session.model_override,
                     session.reasoning_effort,
                     session.driver_id,
-                    session.model_override ? undefined : driverNames.get(session.driver_id),
+                    session.model_override?.trim() ? undefined : resolveDriverName(session.driver_id),
                   )}
                 </span>
                 {groupMode === "project" && workspace && <span className="nx-sb-ws-badge">{workspaceName(workspace)}</span>}
@@ -1135,12 +1156,12 @@ export function Sidebar({
               </span>
               <span className="nx-sb-session-meta">
                 <ModelIcon model={session.model_override} driverId={session.driver_id} size={14} />
-                <span className="nx-sb-ellipsis nx-sb-model" title={driverNames.get(session.driver_id) ?? session.driver_id}>
+                <span className="nx-sb-ellipsis nx-sb-model" title={sessionModelTitle(session, peer_id)}>
                   {formatSessionModelEffort(
                     session.model_override,
                     session.reasoning_effort,
                     session.driver_id,
-                    session.model_override ? undefined : driverNames.get(session.driver_id),
+                    session.model_override?.trim() ? undefined : resolveDriverName(session.driver_id, peer_id),
                   )}
                 </span>
                 {workspaceLabel && <span className="nx-sb-ws-badge">{workspaceLabel}</span>}

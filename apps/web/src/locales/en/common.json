@@ -133,6 +133,7 @@
   "agent": {
     "notFound": "This session does not exist.",
     "loading": "Loading conversation history…",
+    "driverDefaultModel": "{{driver}} (Default)",
     "loadFailed": "Could not load conversation history: {{message}}",
     "retry": "Retry",
     "emptyTimeline": "No messages yet. Send the first prompt.",
@@ -1225,6 +1226,7 @@
     "resendPrompt": "Resend",
     "modelSelect": "Model",
     "reasoningEffort": "Reasoning effort",
+    "modelLockedWhileRunning": "Cannot change model while running",
     "elapsedLabel": "Elapsed {{elapsed}}",
     "modeMarkdown": "Markdown",
     "modeRaw": "Raw",
