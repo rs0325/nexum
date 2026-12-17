@@ -1,4 +1,11 @@
-import type { DriverDescriptor, PermissionMode, PromptAttachmentInput, SessionSendTurnParams } from "@nexum/rpc-types";
+import type {
+  DriverDescriptor,
+  ErrorCode,
+  PermissionMode,
+  PromptAttachmentInput,
+  SessionSendTurnParams,
+  WorkspaceRecord,
+} from "@nexum/rpc-types";
 import {
   lazy,
   memo,
@@ -38,7 +45,9 @@ import { Icon, ModelIcon } from "../components/icons";
 import { sessionTone } from "../components/sessionTone";
 import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
+import { DaemonRpcError, DaemonUnauthorizedError } from "../daemon-client/http";
 import { formatUserErrorMessage } from "../errors/formatUserError";
+import { samePath } from "../file-viewer/fileLinkParser";
 import {
   latestContextUsage,
   selectAnySession,
@@ -482,6 +491,64 @@ function SessionTiming({ running, startedAtMs, lastOutputAtMs }: { running: bool
   );
 }
 
+/** 失敗回復の導線（PC グループ設定・ワークスペースのディレクトリ再指定）を含むシェル操作。 */
+export interface SessionRecoveryShellActions extends SessionShellActions {
+  openPeerGroupSettings?: () => void;
+  openRebindWorkspace?: (workspaceId: string) => void;
+}
+
+const PROVIDER_ERROR_CODES = new Set<ErrorCode>([
+  "driver_unavailable",
+  "secret_not_configured",
+  "secret_store_unavailable",
+  "auth_boundary_violation",
+]);
+
+function failureCode(failure: unknown): ErrorCode | null {
+  if (failure instanceof DaemonUnauthorizedError) return "unauthorized";
+  return failure instanceof DaemonRpcError ? failure.rpcError.code : null;
+}
+
+/** ワークスペースのディレクトリ消失を知らせ、再指定・再確認・登録解除を促すバナー。 */
+export function WorkspaceMissingBanner({
+  workspace,
+  onRebind,
+}: {
+  workspace: WorkspaceRecord;
+  onRebind?: (workspaceId: string) => void;
+}) {
+  const { t } = useTranslation();
+  const { store } = useCore();
+  const action = useAction();
+  const remove = () => {
+    if (window.confirm(t("workspaces.deleteConfirm", { name: workspace.name }))) {
+      void action.run(() => store.deleteWorkspace(workspace.workspace_id));
+    }
+  };
+  return (
+    <div className="dock-banner nx-recovery-banner" role="alert" data-workspace-missing={workspace.workspace_id}>
+      <div className="nx-recovery-text">
+        <strong>{t("workspaceMissing.title")}</strong>
+        <span>{t("workspaceMissing.description", { path: workspace.root_path })}</span>
+        {action.error && <span className="form-error">{action.error}</span>}
+      </div>
+      <div className="nx-recovery-actions">
+        {onRebind && (
+          <button type="button" className="button primary" onClick={() => onRebind(workspace.workspace_id)}>
+            {t("workspaceMissing.rebindAction")}
+          </button>
+        )}
+        <button type="button" className="button" disabled={action.pending} onClick={() => void action.run(() => store.refreshWorkspaces())}>
+          {t("workspaceMissing.recheckAction")}
+        </button>
+        <button type="button" className="button" disabled={action.pending} onClick={remove}>
+          {t("workspaceMissing.removeAction")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** 分割ペインの「ペインを閉じる」。2 ペイン以上の時だけ描画する。 */
 export function PaneActionButtons({ actions }: { actions: PaneActions }) {
   const { t } = useTranslation();
@@ -566,7 +633,7 @@ export function AgentSessionPanel({
   sessionId: string;
   onTitle: (title: string) => void;
   paneActions?: PaneActions;
-  shellActions?: SessionShellActions;
+  shellActions?: SessionRecoveryShellActions;
 }) {
   const { t, i18n } = useTranslation();
   const { store, connection } = useCore();
@@ -592,6 +659,8 @@ export function AgentSessionPanel({
   const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
   const action = useAction();
   const settingAction = useAction();
+  const recoveryAction = useAction();
+  const worktreeAction = useAction();
   const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [browsingFolder, setBrowsingFolder] = useState(false);
@@ -941,6 +1010,11 @@ export function AgentSessionPanel({
       }),
     [shellActions, glossaryWorkspaceId, glossaryProjectId, glossarySessionId],
   );
+  // 元の失敗が変わった・解消した・別セッションへ切り替わった時点で回復操作のエラーを消す。
+  const latestFailure = action.failure ?? settingAction.failure;
+  useEffect(() => {
+    recoveryAction.clearError();
+  }, [latestFailure, sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!session) {
     const placeholder = <div className="panel-placeholder">{hydrated ? t("agent.notFound") : t("agent.loading")}</div>;
@@ -1056,11 +1130,61 @@ export function AgentSessionPanel({
       }),
     );
 
-  const actionFailure = action.failure ?? settingAction.failure;
+  const actionFailure = latestFailure;
   const error =
     attachError ??
     (actionFailure === null ? null : formatUserErrorMessage(actionFailure)) ??
     (voice.error ? formatUserErrorMessage(voice.error) : null);
+  const code = attachError === null ? failureCode(actionFailure) : null;
+  const localWorkspace = !isPeerSession && workspace && !workspace.is_scratch ? workspace : undefined;
+  const clearFailures = () => {
+    action.clearError();
+    settingAction.clearError();
+  };
+  const recoveryButtons =
+    code === null
+      ? []
+      : [
+          PROVIDER_ERROR_CODES.has(code) &&
+            !isPeerSession &&
+            shellActions?.openProviderSettings && {
+              label: "recovery.openProviderSettings",
+              onClick: shellActions.openProviderSettings,
+            },
+          code === "peer_unavailable" && {
+            label: "recovery.reconnectPeer",
+            onClick: () =>
+              void recoveryAction.run(() => store.reconnectPeerGroup()).then((ok) => ok && clearFailures()),
+          },
+          code === "peer_unavailable" &&
+            shellActions?.openPeerGroupSettings && {
+              label: "recovery.openPeerGroupSettings",
+              onClick: shellActions.openPeerGroupSettings,
+            },
+          (code === "not_found" || code === "path_denied") &&
+            localWorkspace &&
+            shellActions?.openRebindWorkspace && {
+              label: "recovery.rebindWorkspace",
+              onClick: () => shellActions.openRebindWorkspace?.(localWorkspace.workspace_id),
+            },
+          code === "unauthorized" && {
+            label: "recovery.reconnectDaemon",
+            onClick: () => {
+              clearFailures();
+              connection.reconnect();
+            },
+          },
+        ].filter((item) => item !== false && item !== undefined);
+  // ワークツリー一覧を取得済みで、紐づけ先が一覧に無い場合だけ消失と判断する。
+  const worktrees = workspace ? worktreesByWorkspace[workspace.workspace_id] : undefined;
+  const worktreeMissing =
+    session.target.kind === "local" &&
+    Boolean(session.worktree_path) &&
+    localWorkspace?.is_git_repo === true &&
+    localWorkspace.root_missing !== true &&
+    Array.isArray(worktrees) &&
+    worktrees.length > 0 &&
+    !worktrees.some((worktree) => samePath(worktree.path, session.worktree_path ?? ""));
   const voiceLabel = !voice.supported ? t("composer.voiceUnsupported") : t(voice.listening ? "composer.voiceStop" : "composer.voiceStart");
 
   return (
@@ -1103,6 +1227,25 @@ export function AgentSessionPanel({
         </button>
         {paneActions && <PaneActionButtons actions={paneActions} />}
       </header>
+      {worktreeMissing && (
+        <div className="dock-banner nx-recovery-banner" role="alert" data-worktree-missing="">
+          <div className="nx-recovery-text">
+            <strong>{t("worktreeMissing.title")}</strong>
+            <span>{t("worktreeMissing.description", { path: session.worktree_path })}</span>
+            {worktreeAction.error && <span className="form-error">{worktreeAction.error}</span>}
+          </div>
+          <div className="nx-recovery-actions">
+            <button
+              type="button"
+              className="button primary"
+              disabled={worktreeAction.pending || running}
+              onClick={() => void worktreeAction.run(() => store.clearSessionWorktree(sessionId))}
+            >
+              {t(worktreeAction.pending ? "worktreeMissing.resetting" : "worktreeMissing.resetAction")}
+            </button>
+          </div>
+        </div>
+      )}
 
       <LinkActionContext.Provider value={linkActions}>
         <div
@@ -1199,6 +1342,16 @@ export function AgentSessionPanel({
           <p className="form-error mono" role="alert">
             {error}
           </p>
+        )}
+        {recoveryButtons.length > 0 && (
+          <div className="nx-recovery-actions" data-recovery-code={code}>
+            {recoveryButtons.map((item) => (
+              <button key={item.label} type="button" className="button" disabled={recoveryAction.pending} onClick={item.onClick}>
+                {t(item.label)}
+              </button>
+            ))}
+            {recoveryAction.error && <span className="form-error">{recoveryAction.error}</span>}
+          </div>
         )}
         <AttachmentBar
           attachments={attachments}

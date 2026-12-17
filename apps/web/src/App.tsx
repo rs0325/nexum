@@ -21,6 +21,7 @@ import {
   type BackgroundView,
 } from "./appearance/appearanceStore";
 import { setComposerInputMode, usePromptSettings } from "./composer/promptSettingsStore";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Icon, type IconName } from "./components/icons";
 import { MobileNav } from "./components/MobileNav";
 import {
@@ -51,6 +52,7 @@ import {
   type KeybindScope,
 } from "./keybindings/keybindStore";
 import type { RemoteToolTab } from "./modals/RemoteToolsModal";
+import type { SessionRecoveryShellActions } from "./panels/AgentSessionPanel";
 import {
   activateView,
   closeAllViews,
@@ -74,7 +76,7 @@ import type { SettingsGlossaryRequest, SettingsTab } from "./settings/SettingsMo
 import type { SoundKind } from "./sound/soundSynth";
 import { applyTheme, storedTheme, type Theme } from "./theme";
 import { notifyUiReady, notifyWarmReady } from "./ui-ready";
-import type { DockOpenMode, DockOpenRequest, DockPanelRef, SessionShellActions } from "./views/dockTypes";
+import type { DockOpenMode, DockOpenRequest, DockPanelRef } from "./views/dockTypes";
 import type { DockLayoutSessions, WorkspaceDockHandle } from "./views/WorkspaceDockView";
 
 const Sidebar = lazy(() => import("./components/Sidebar"));
@@ -100,6 +102,7 @@ const RemoteToolsModal = lazy(() => import("./modals/RemoteToolsModal"));
 const FileViewerModal = lazy(() => import("./file-viewer/FileViewerModal"));
 const IntegratedBrowserModal = lazy(() => import("./browser/IntegratedBrowserModal"));
 const SelectionContextMenu = lazy(() => import("./components/SelectionContextMenu"));
+const WorkspaceRebindModal = lazy(() => import("./components/WorkspaceRebindModal"));
 
 /**
  * トップバー・サイドバー・モバイルナビ・キーバインドから開く遅延ロードのモーダル。
@@ -675,12 +678,14 @@ function Workbench({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [openSessionIds, setOpenSessionIds] = useState<string[]>([]);
   const [newSession, setNewSession] = useState<NewSessionRequest | null>(null);
+  const [rebindWorkspaceId, setRebindWorkspaceId] = useState<string | null>(null);
+  const rebindWorkspace = rebindWorkspaceId ? workspaces[rebindWorkspaceId] : undefined;
   // 自端末のワークスペースが無い状態で接続先 PC のセッションを開いたとき、Dock を載せるピアのワークスペース。
   const [peerDockWorkspaceId, setPeerDockWorkspaceId] = useState<string | null>(null);
   const dockWorkspaceId = activeId ?? (peerGroup?.group ? peerDockWorkspaceId : null);
   const { views, activeViewId, minimized } = useOpenViewsStore();
   // 終了確認・更新・設定等の別モーダル表示中はネイティブ子 WebView 含む OpenViews を一時非マウントし Z オーダー衝突を防ぐ。
-  const openViewSuppressed = overlayOpen || modal !== null || newSession !== null;
+  const openViewSuppressed = overlayOpen || modal !== null || newSession !== null || rebindWorkspace !== undefined;
   const openView = minimized || openViewSuppressed ? null : (views.find((view) => view.id === activeViewId) ?? null);
   const open = useCallback(
     (workspaceId: string, ref: DockPanelRef, mode?: DockOpenMode) => {
@@ -774,6 +779,7 @@ function Workbench({
     setNewSession(peerId ? { ...request, targetPeerId: peerId } : request);
   }, []);
   const openProviderSettings = useCallback(() => onModal({ kind: "settings", tab: "providers" }), [onModal]);
+  const openPeerGroupSettings = useCallback(() => onModal({ kind: "settings", tab: "peerGroup" }), [onModal]);
   const syncLayoutSessions = useCallback(({ activeSessionId: nextActive, openSessionIds: nextOpen }: DockLayoutSessions) => {
     setActiveSessionId(nextActive);
     setOpenSessionIds(nextOpen);
@@ -793,7 +799,7 @@ function Workbench({
     }),
     [views, activeViewId],
   );
-  const sessionShellActions = useMemo<SessionShellActions>(
+  const sessionShellActions = useMemo<SessionRecoveryShellActions>(
     () => ({
       openFile: (target, scope) => openFileView(target, scope),
       openUrl: (url) => openBrowserView({ kind: "url", url }),
@@ -801,8 +807,10 @@ function Workbench({
         openBrowserView({ kind: "local_html", workspaceId: scope.workspaceId, sessionId: scope.sessionId, path: target.path }),
       registerGlossaryTerm: onRegisterGlossaryTerm,
       openProviderSettings,
+      openPeerGroupSettings,
+      openRebindWorkspace: setRebindWorkspaceId,
     }),
-    [onRegisterGlossaryTerm, openProviderSettings],
+    [onRegisterGlossaryTerm, openProviderSettings, openPeerGroupSettings],
   );
 
   // keybindStore の全操作をここで一元的に振り分ける。`attention.*` / `fileViewer.*` は各画面が自前で判定する。
@@ -885,50 +893,53 @@ function Workbench({
     switch (modal?.kind) {
       case "settings": {
         const glossaryRequest = modal.glossaryRequest;
+        const settingsKey = `${modal.tab ?? ""}:${glossaryTab.tab}:${glossaryTab.term ?? ""}`;
         return (
-          <SettingsModal
-            key={`${modal.tab ?? ""}:${glossaryTab.tab}:${glossaryTab.term ?? ""}`}
-            onClose={closeModal}
-            initialTab={modal.tab}
-            initialGlossaryRequest={glossaryRequest}
-            theme={theme}
-            onThemeChange={onThemeChange}
-            composerInputMode={composerInputMode}
-            onComposerInputModeChange={setComposerInputMode}
-            renderKeybindingsTab={() => (
-              <Suspense fallback={null}>
-                <KeybindingsSettingsPanel />
-              </Suspense>
-            )}
-            renderGlossaryTab={() => (
-              <EmbeddedTab>
-                <GlossaryModal request={glossaryTab} onClose={noop} />
-              </EmbeddedTab>
-            )}
-            renderRemoteAccessTab={() => (
-              <EmbeddedTab>
-                <RemoteSettingsModal onClose={noop} />
-              </EmbeddedTab>
-            )}
-            renderImportTab={() => (
-              <EmbeddedTab>
-                <SessionImportModal onClose={noop} onOpenSession={openImported} />
-              </EmbeddedTab>
-            )}
-            renderAboutTab={() => (
-              <EmbeddedTab>
-                <AboutNoticesModal
-                  onClose={noop}
-                  onOpenUpdater={() => {
-                    onModal(null);
-                    onOpenUpdater();
-                  }}
-                />
-              </EmbeddedTab>
-            )}
-            onOpenImportedSession={openImported}
-            onOpenUpdater={onOpenUpdater}
-          />
+          <ErrorBoundary scope="panel" resetKey={settingsKey} dialogLabel={t("settings.title")} onClosePanel={closeModal}>
+            <SettingsModal
+              key={settingsKey}
+              onClose={closeModal}
+              initialTab={modal.tab}
+              initialGlossaryRequest={glossaryRequest}
+              theme={theme}
+              onThemeChange={onThemeChange}
+              composerInputMode={composerInputMode}
+              onComposerInputModeChange={setComposerInputMode}
+              renderKeybindingsTab={() => (
+                <Suspense fallback={null}>
+                  <KeybindingsSettingsPanel />
+                </Suspense>
+              )}
+              renderGlossaryTab={() => (
+                <EmbeddedTab>
+                  <GlossaryModal request={glossaryTab} onClose={noop} />
+                </EmbeddedTab>
+              )}
+              renderRemoteAccessTab={() => (
+                <EmbeddedTab>
+                  <RemoteSettingsModal onClose={noop} />
+                </EmbeddedTab>
+              )}
+              renderImportTab={() => (
+                <EmbeddedTab>
+                  <SessionImportModal onClose={noop} onOpenSession={openImported} />
+                </EmbeddedTab>
+              )}
+              renderAboutTab={() => (
+                <EmbeddedTab>
+                  <AboutNoticesModal
+                    onClose={noop}
+                    onOpenUpdater={() => {
+                      onModal(null);
+                      onOpenUpdater();
+                    }}
+                  />
+                </EmbeddedTab>
+              )}
+              onOpenImportedSession={openImported}
+              onOpenUpdater={onOpenUpdater}
+            />
+          </ErrorBoundary>
         );
       }
       case "harness":
@@ -989,9 +1000,10 @@ function Workbench({
               activeSessionId={activeSessionKey}
               openSessionIds={openSessionIds}
               peerGroup={peerGroup}
-              onManagePeerGroup={() => onModal({ kind: "settings", tab: "peerGroup" })}
+              onManagePeerGroup={openPeerGroupSettings}
               onNewPeerSession={(peerId) => setNewSession({ targetPeerId: peerId })}
               onOpenProviderSettings={openProviderSettings}
+              onRebindWorkspace={setRebindWorkspaceId}
             />
           </Suspense>
           <button
@@ -1090,6 +1102,11 @@ function Workbench({
         </Suspense>
       )}
       <Suspense fallback={null}>{renderModal()}</Suspense>
+      {rebindWorkspace && (
+        <Suspense fallback={null}>
+          <WorkspaceRebindModal workspace={rebindWorkspace} onClose={() => setRebindWorkspaceId(null)} />
+        </Suspense>
+      )}
       {openView?.kind === "file" && (
         <Suspense fallback={null}>
           <FileViewerModal
@@ -1358,132 +1375,134 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   return (
     <CoreProvider value={coreValue}>
       <CardOpacitySync />
-      <div className="shell" onContextMenu={onContextMenu}>
-        <header className="topbar" data-titlebar={windowBridge?.platform} onMouseDown={onTitlebarMouseDown}>
-          <div className="topbar-left">
-            {hydrated && (
-              <button
-                type="button"
-                className="icon-button ghost"
-                aria-label={t("header.toggleSidebar")}
-                title={shortcutTitle(t("header.toggleSidebar"), keybinds["pane.toggleLeft"])}
-                aria-pressed={sidebarOpen}
-                onClick={() => changeSidebarOpen(!sidebarOpen)}
-              >
-                <Icon name="sidebar" />
-              </button>
-            )}
-            <LogoMark />
-            <span className="brand-name">{brand.appName}</span>
-            <span className="badge mono">v{brand.version}</span>
-            {hydrated && <ViewSwitcher />}
-          </div>
-          <div className="topbar-drag-spacer" aria-hidden="true" />
-          <div className="topbar-actions">
-            <UpdatePill onOpen={() => setUpdateOpen(true)} />
-            <StatusPill status={snapshot.status} sync={sync} />
-            {workbenchReady && <HarnessButton onOpen={() => setModal({ kind: "harness" })} />}
-            {workbenchReady && (
-              <TopbarIconButton
-                icon="github"
-                label={t("githubModal.open")}
-                className="topbar-tool"
-                onClick={() => setModal({ kind: "github" })}
+      <ErrorBoundary scope="app" onResetConnection={() => connection.reconnect()}>
+        <div className="shell" onContextMenu={onContextMenu}>
+          <header className="topbar" data-titlebar={windowBridge?.platform} onMouseDown={onTitlebarMouseDown}>
+            <div className="topbar-left">
+              {hydrated && (
+                <button
+                  type="button"
+                  className="icon-button ghost"
+                  aria-label={t("header.toggleSidebar")}
+                  title={shortcutTitle(t("header.toggleSidebar"), keybinds["pane.toggleLeft"])}
+                  aria-pressed={sidebarOpen}
+                  onClick={() => changeSidebarOpen(!sidebarOpen)}
+                >
+                  <Icon name="sidebar" />
+                </button>
+              )}
+              <LogoMark />
+              <span className="brand-name">{brand.appName}</span>
+              <span className="badge mono">v{brand.version}</span>
+              {hydrated && <ViewSwitcher />}
+            </div>
+            <div className="topbar-drag-spacer" aria-hidden="true" />
+            <div className="topbar-actions">
+              <UpdatePill onOpen={() => setUpdateOpen(true)} />
+              <StatusPill status={snapshot.status} sync={sync} />
+              {workbenchReady && <HarnessButton onOpen={() => setModal({ kind: "harness" })} />}
+              {workbenchReady && (
+                <TopbarIconButton
+                  icon="github"
+                  label={t("githubModal.open")}
+                  className="topbar-tool"
+                  onClick={() => setModal({ kind: "github" })}
+                />
+              )}
+              {workbenchReady && (
+                <TopbarIconButton
+                  icon="barChart"
+                  label={t("usageModal.open")}
+                  className="topbar-tool"
+                  onClick={() => setModal({ kind: "usage" })}
+                />
+              )}
+              {!remoteGate && (hydrated || snapshot.status === "connected") && (
+                <TopbarIconButton
+                  icon="activity"
+                  label={t("resourceMonitor.open")}
+                  className="topbar-tool resource-monitor-button"
+                  onClick={() => setModal({ kind: "resources" })}
+                />
+              )}
+              {workbenchReady && (
+                <TopbarIconButton icon="settings" label={t("settings.openSettings")} onClick={() => setModal({ kind: "settings" })} />
+              )}
+              {workbenchReady && (
+                <button
+                  type="button"
+                  className="icon-button ghost"
+                  aria-label={t("rightPane.toggleRightPane")}
+                  title={shortcutTitle(t("rightPane.toggleRightPane"), keybinds["pane.toggleRight"])}
+                  aria-pressed={rightOpen}
+                  onClick={toggleRightPane}
+                >
+                  <Icon name="sidebarRight" />
+                  {minimizedViewCount > 0 && (
+                    <span className="nx-top-badge" role="status" aria-label={t("openViews.minimizedCountBadge", { count: minimizedViewCount })}>
+                      {minimizedViewCount}
+                    </span>
+                  )}
+                </button>
+              )}
+            </div>
+            {windowBridge && windowBridge.platform !== "macos" && <WindowControls bridge={windowBridge} />}
+          </header>
+          {remoteGate ? (
+            <Suspense fallback={<div className="panel-placeholder">{t("dock.loading")}</div>}>
+              <RemoteAuthGate
+                pairingToken={pendingPairing}
+                revoked={Boolean(snapshot.deviceRevoked)}
+                onAuthenticated={authenticated}
               />
-            )}
-            {workbenchReady && (
-              <TopbarIconButton
-                icon="barChart"
-                label={t("usageModal.open")}
-                className="topbar-tool"
-                onClick={() => setModal({ kind: "usage" })}
-              />
-            )}
-            {!remoteGate && (hydrated || snapshot.status === "connected") && (
-              <TopbarIconButton
-                icon="activity"
-                label={t("resourceMonitor.open")}
-                className="topbar-tool resource-monitor-button"
-                onClick={() => setModal({ kind: "resources" })}
-              />
-            )}
-            {workbenchReady && (
-              <TopbarIconButton icon="settings" label={t("settings.openSettings")} onClick={() => setModal({ kind: "settings" })} />
-            )}
-            {workbenchReady && (
-              <button
-                type="button"
-                className="icon-button ghost"
-                aria-label={t("rightPane.toggleRightPane")}
-                title={shortcutTitle(t("rightPane.toggleRightPane"), keybinds["pane.toggleRight"])}
-                aria-pressed={rightOpen}
-                onClick={toggleRightPane}
-              >
-                <Icon name="sidebarRight" />
-                {minimizedViewCount > 0 && (
-                  <span className="nx-top-badge" role="status" aria-label={t("openViews.minimizedCountBadge", { count: minimizedViewCount })}>
-                    {minimizedViewCount}
-                  </span>
-                )}
-              </button>
-            )}
-          </div>
-          {windowBridge && windowBridge.platform !== "macos" && <WindowControls bridge={windowBridge} />}
-        </header>
-        {remoteGate ? (
-          <Suspense fallback={<div className="panel-placeholder">{t("dock.loading")}</div>}>
-            <RemoteAuthGate
-              pairingToken={pendingPairing}
-              revoked={Boolean(snapshot.deviceRevoked)}
-              onAuthenticated={authenticated}
+            </Suspense>
+          ) : hydrated ? (
+            <Workbench
+              snapshot={snapshot}
+              sidebarOpen={sidebarOpen}
+              onSidebarOpenChange={changeSidebarOpen}
+              modal={modal}
+              onModal={setModal}
+              onOpenUpdater={() => setUpdateOpen(true)}
+              theme={theme}
+              onThemeChange={changeTheme}
+              onRegisterGlossaryTerm={registerGlossaryTerm}
+              initialAttentionId={attentionId}
+              onInitialAttentionConsumed={consumeAttention}
+              overlayOpen={closeConfirmOpen || updateOpen}
             />
-          </Suspense>
-        ) : hydrated ? (
-          <Workbench
-            snapshot={snapshot}
-            sidebarOpen={sidebarOpen}
-            onSidebarOpenChange={changeSidebarOpen}
-            modal={modal}
-            onModal={setModal}
-            onOpenUpdater={() => setUpdateOpen(true)}
-            theme={theme}
-            onThemeChange={changeTheme}
-            onRegisterGlossaryTerm={registerGlossaryTerm}
-            initialAttentionId={attentionId}
-            onInitialAttentionConsumed={consumeAttention}
-            overlayOpen={closeConfirmOpen || updateOpen}
-          />
-        ) : (
-          <StatusPage connection={connection} snapshot={snapshot} />
-        )}
-        {modal?.kind === "resources" && (
-          <Suspense fallback={null}>
-            <ResourceMonitorModal onClose={() => setModal(null)} />
-          </Suspense>
-        )}
-        {selectionMenu && (
-          <Suspense fallback={null}>
-            <SelectionContextMenu
-              x={selectionMenu.x}
-              y={selectionMenu.y}
-              text={selectionMenu.text}
-              glossary={selectionMenu.glossary}
-              onRegister={registerSelection}
-              onClose={closeSelectionMenu}
-            />
-          </Suspense>
-        )}
-        {closeConfirmOpen && (
-          <Suspense fallback={null}>
-            <CloseConfirmModal onClose={() => setCloseConfirmOpen(false)} />
-          </Suspense>
-        )}
-        {updateOpen && (
-          <Suspense fallback={null}>
-            <UpdateModal initialSnapshot={getUpdaterSnapshot()} onClose={() => setUpdateOpen(false)} />
-          </Suspense>
-        )}
-      </div>
+          ) : (
+            <StatusPage connection={connection} snapshot={snapshot} />
+          )}
+          {modal?.kind === "resources" && (
+            <Suspense fallback={null}>
+              <ResourceMonitorModal onClose={() => setModal(null)} />
+            </Suspense>
+          )}
+          {selectionMenu && (
+            <Suspense fallback={null}>
+              <SelectionContextMenu
+                x={selectionMenu.x}
+                y={selectionMenu.y}
+                text={selectionMenu.text}
+                glossary={selectionMenu.glossary}
+                onRegister={registerSelection}
+                onClose={closeSelectionMenu}
+              />
+            </Suspense>
+          )}
+          {closeConfirmOpen && (
+            <Suspense fallback={null}>
+              <CloseConfirmModal onClose={() => setCloseConfirmOpen(false)} />
+            </Suspense>
+          )}
+          {updateOpen && (
+            <Suspense fallback={null}>
+              <UpdateModal initialSnapshot={getUpdaterSnapshot()} onClose={() => setUpdateOpen(false)} />
+            </Suspense>
+          )}
+        </div>
+      </ErrorBoundary>
     </CoreProvider>
   );
 }

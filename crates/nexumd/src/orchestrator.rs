@@ -9,8 +9,8 @@ use std::time::Duration;
 use nexum_contracts::{
     AttentionDecision, AttentionItem, AttentionKind, AttentionStatus, DaemonEvent, DriverTurnInput,
     ErrorCode, ExecutionTarget, NormalizedAgentEvent, ProviderPresetDescriptor,
-    SessionCompactionRecord, SessionSendTurnResult, SessionStatus, StagedAttachment,
-    TurnStopReason, WorkflowEdge, WorkflowEdgeKind,
+    SessionCompactionRecord, SessionSendTurnResult, SessionStatus, SessionSummary,
+    SessionUpdateParams, StagedAttachment, TurnStopReason, WorkflowEdge, WorkflowEdgeKind,
 };
 use nexum_core::driver::{DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
@@ -1150,6 +1150,89 @@ impl SessionOrchestrator {
         for entry in entries {
             shutdown_entry(&entry).await;
         }
+    }
+
+    /// 指定ワークスペースのアイドルなライブハンドルだけを停止・破棄する。
+    ///
+    /// 判定と取り外しを `active_sessions` ロック下で一括に行い、並行して開始したターンを
+    /// 強制終了しない。推論ターン実行中のハンドルが残った場合は `false` を返す。
+    pub async fn shutdown_idle_workspace_sessions(&self, workspace_id: &str) -> bool {
+        let (entries, all_idle) = {
+            let mut guard = self.active_sessions.lock().await;
+            let mut all_idle = true;
+            let mut keys = Vec::new();
+            for (key, entry) in guard.iter() {
+                if entry.workspace_id != workspace_id {
+                    continue;
+                }
+                if entry.turn_in_progress.load(Ordering::Acquire) {
+                    all_idle = false;
+                } else {
+                    keys.push(key.clone());
+                }
+            }
+            let entries: Vec<Arc<ActiveSessionEntry>> = keys
+                .into_iter()
+                .filter_map(|key| guard.remove(&key))
+                .collect();
+            (entries, all_idle)
+        };
+
+        for entry in entries {
+            shutdown_entry(&entry).await;
+        }
+        all_idle
+    }
+
+    /// セッション単位ロック下で `session.update` のワークツリー解除を反映する。
+    ///
+    /// 推論ターン実行中なら `Conflict` で拒否し、DB を更新した後に旧作業ディレクトリで起動済みの
+    /// アイドルランタイムを破棄する。次回 `send_turn` は更新後の実行先で再起動する。
+    pub async fn update_session_clearing_worktree(
+        &self,
+        params: &SessionUpdateParams,
+    ) -> Result<SessionSummary, OrchestratorError> {
+        let session_id = params.session_id.as_str();
+        let lock = self.session_lock(session_id).await;
+        let _session_guard = lock.lock().await;
+
+        let storage_err =
+            |err: StorageError| OrchestratorError::new(err.error_code(), err.to_string());
+        let not_found = || {
+            OrchestratorError::new(
+                ErrorCode::NotFound,
+                format!("session not found: {session_id}"),
+            )
+        };
+        let session = self
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(storage_err)?
+            .ok_or_else(not_found)?;
+        if session.status == SessionStatus::Running || self.is_session_running(session_id).await {
+            return Err(OrchestratorError::new(
+                ErrorCode::Conflict,
+                format!("session {session_id} is running; stop it before clearing worktree"),
+            ));
+        }
+
+        let updated = self
+            .storage
+            .update_session(params, unix_time_ms())
+            .await
+            .map_err(storage_err)?
+            .ok_or_else(not_found)?;
+
+        let evicted = self.active_sessions.lock().await.remove(session_id);
+        if let Some(entry) = evicted {
+            shutdown_entry(&entry).await;
+            let _ = self
+                .storage
+                .bind_session_worker(session_id, None, unix_time_ms())
+                .await;
+        }
+        Ok(updated)
     }
 
     /// 稼働中の全ライブセッションおよびデタッチワーカーをタイムアウト保護付きでグレースフル終了する。

@@ -17,6 +17,7 @@ import {
 } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
+import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Icon } from "../components/icons";
 import {
   isPeerScopedId,
@@ -28,7 +29,12 @@ import {
   type CoreState,
 } from "../core-store";
 import { getDockPanelExtension } from "../extensions";
-import { AgentSessionPanel, PaneActionButtons } from "../panels/AgentSessionPanel";
+import {
+  AgentSessionPanel,
+  PaneActionButtons,
+  WorkspaceMissingBanner,
+  type SessionRecoveryShellActions,
+} from "../panels/AgentSessionPanel";
 import {
   dockPanelDescriptor,
   type DockOpenMode,
@@ -36,7 +42,6 @@ import {
   type DockPanelDescriptor,
   type DockPanelRef,
   type PaneActions,
-  type SessionShellActions,
 } from "./dockTypes";
 import {
   closePane,
@@ -119,10 +124,11 @@ interface PanelBodyProps {
   workspaceId: string;
   onOpenInbox: (attentionId: string) => void;
   onReplace: (panel: DockPanelDescriptor | null) => void;
+  onRebindWorkspace?: (workspaceId: string) => void;
 }
 
 /** セッション以外のパネル本体。 */
-function PanelBody({ panel, workspaceId, onOpenInbox, onReplace }: PanelBodyProps) {
+function PanelBody({ panel, workspaceId, onOpenInbox, onReplace, onRebindWorkspace }: PanelBodyProps) {
   const { t } = useTranslation();
   const ref = panel.ref;
   switch (ref.kind) {
@@ -141,7 +147,7 @@ function PanelBody({ panel, workspaceId, onOpenInbox, onReplace }: PanelBodyProp
     case "diff":
       return (
         <Suspense fallback={<div className="panel-placeholder">{t("diff.loading")}</div>}>
-          <DiffViewerPanel workspaceId={ref.workspaceId} worktreePath={ref.worktreePath} />
+          <DiffViewerPanel workspaceId={ref.workspaceId} worktreePath={ref.worktreePath} onRebindWorkspace={onRebindWorkspace} />
         </Suspense>
       );
     case "extension":
@@ -284,8 +290,8 @@ interface WorkspaceDockProps {
   onOpenInbox: (attentionId: string) => void;
   /** @deprecated 空ペインの案内撤去により使用しない。呼び出し側の互換のためだけに受け付ける。 */
   onRequestNewSession?: (workspaceId: string) => void;
-  /** セッションパネルのファイル・URL 参照と辞書登録の委譲先。 */
-  sessionShellActions?: SessionShellActions;
+  /** セッションパネルのファイル・URL 参照、辞書登録、失敗回復の委譲先。 */
+  sessionShellActions?: SessionRecoveryShellActions;
   /** アクティブペインのセッションと、全ペインで開いているセッション一覧が変わるたびに通知する。 */
   onLayoutSessionsChange?: (snapshot: DockLayoutSessions) => void;
   ref?: Ref<WorkspaceDockHandle>;
@@ -323,6 +329,11 @@ function WorkspaceDockInner({
   const [restored] = useState(() => parseWorkspaceLayout(store.getState().workspaces[workspaceId]?.dock_layout_json));
   const [layout, setLayout] = useState<WorkspaceSplitLayoutV2>(restored.layout);
   const [restoreFailed, setRestoreFailed] = useState(restored.issue === "invalid");
+  // ピアのワークスペースは自端末の一覧に無いため、消失表示の対象外になる。
+  const missingWorkspace = useCoreState((s) => {
+    const workspace = s.workspaces[workspaceId];
+    return workspace && !workspace.is_scratch && workspace.root_missing === true ? workspace : undefined;
+  });
   const rootRef = useRef<HTMLDivElement>(null);
 
   // 移行・修復したレイアウトは初回から保存し直す。
@@ -442,6 +453,9 @@ function WorkspaceDockInner({
           </button>
         </div>
       )}
+      {missingWorkspace && (
+        <WorkspaceMissingBanner workspace={missingWorkspace} onRebind={sessionShellActions?.openRebindWorkspace} />
+      )}
       <div ref={rootRef} className="nx-split-root" data-multi={multi}>
         {panes.map((pane) => {
           const actions = actionsFor(pane.paneId);
@@ -467,21 +481,31 @@ function WorkspaceDockInner({
             >
               {!pane.panel ? (
                 <EmptyCleanPane actions={actions} />
-              ) : pane.panel.ref.kind === "session" ? (
-                <AgentSessionPanel
-                  key={pane.panel.id}
-                  sessionId={pane.panel.ref.sessionId}
-                  onTitle={noop}
-                  paneActions={actions}
-                  shellActions={sessionShellActions}
-                />
               ) : (
-                <div key={pane.panel.id} className="nx-pane-frame" data-panel-id={pane.panel.id}>
-                  <PaneHeader panel={pane.panel} actions={actions} />
-                  <div className="nx-pane-body">
-                    <PanelBody panel={pane.panel} workspaceId={workspaceId} onOpenInbox={onOpenInbox} onReplace={replace} />
-                  </div>
-                </div>
+                <ErrorBoundary scope="panel" resetKey={pane.panel.id} onClosePanel={() => replace(null)}>
+                  {pane.panel.ref.kind === "session" ? (
+                    <AgentSessionPanel
+                      key={pane.panel.id}
+                      sessionId={pane.panel.ref.sessionId}
+                      onTitle={noop}
+                      paneActions={actions}
+                      shellActions={sessionShellActions}
+                    />
+                  ) : (
+                    <div key={pane.panel.id} className="nx-pane-frame" data-panel-id={pane.panel.id}>
+                      <PaneHeader panel={pane.panel} actions={actions} />
+                      <div className="nx-pane-body">
+                        <PanelBody
+                          panel={pane.panel}
+                          workspaceId={workspaceId}
+                          onOpenInbox={onOpenInbox}
+                          onReplace={replace}
+                          onRebindWorkspace={sessionShellActions?.openRebindWorkspace}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </ErrorBoundary>
               )}
             </div>
           );

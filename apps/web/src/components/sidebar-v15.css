@@ -453,6 +453,17 @@
   font-weight: 400;
 }
 
+.nx-sb-missing {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--nx-status-attention);
+  border-radius: var(--nx-radius-full);
+  color: var(--nx-status-attention);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
+}
+
 .nx-sb-running {
   flex: none;
   color: var(--nx-status-running);

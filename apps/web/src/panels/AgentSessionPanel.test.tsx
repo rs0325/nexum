@@ -5,8 +5,9 @@ import { getPromptSettings, resetPromptSettingsForTests } from "../composer/prom
 import { applyAgentEvent, emptyTimeline, latestContextUsage, type SessionTimeline } from "../core-store";
 import i18n from "../i18n";
 import { reloadKeybindsForTests, setKeybind, type KeyCombo } from "../keybindings/keybindStore";
+import { DaemonRpcError } from "../daemon-client/http";
 import type { PaneActions, SessionShellActions } from "../views/dockTypes";
-import { AgentSessionPanel, groupTurnParts, WorkProgressGroup } from "./AgentSessionPanel";
+import { AgentSessionPanel, groupTurnParts, type SessionRecoveryShellActions, WorkProgressGroup } from "./AgentSessionPanel";
 import { mountPanel } from "./remoteTestSupport";
 
 function session(id: string, driverId: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
@@ -107,7 +108,7 @@ async function mount(
     events?: PersistedSessionEvent[];
     handlers?: Record<string, (params: unknown) => unknown>;
     paneActions?: PaneActions;
-    shellActions?: SessionShellActions;
+    shellActions?: SessionRecoveryShellActions;
   } = {},
 ) {
   let current = session("s1", driverId, overrides);
@@ -1138,6 +1139,133 @@ describe("AgentSessionPanel", () => {
       return found;
     });
     expect(notices.map((n) => n.textContent)).toEqual([i18n.t("error.driver_unavailable"), i18n.t("error.generic")]);
+  });
+
+  it.each([
+    ["driver_unavailable", "recovery.openProviderSettings", "openProviderSettings"],
+    ["peer_unavailable", "recovery.openPeerGroupSettings", "openPeerGroupSettings"],
+    ["not_found", "recovery.rebindWorkspace", "openRebindWorkspace"],
+  ] as const)("送信失敗 %s ではエラー横に文脈に応じた復旧ボタンを出す", async (code, label, action) => {
+    const shellActions = {
+      openFile: vi.fn(),
+      openUrl: vi.fn(),
+      openLocalHtml: vi.fn(),
+      registerGlossaryTerm: vi.fn(),
+      openProviderSettings: vi.fn(),
+      openPeerGroupSettings: vi.fn(),
+      openRebindWorkspace: vi.fn(),
+    } satisfies SessionRecoveryShellActions;
+    const { prompt } = await mount("claude-cli", {
+      shellActions,
+      handlers: {
+        "session.send_turn": () => {
+          throw new DaemonRpcError({ code, message: "failed" });
+        },
+      },
+    });
+    fireEvent.change(prompt, { target: { value: "送信" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    const actions = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(`.nx-recovery-actions[data-recovery-code='${code}']`);
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(actions).getByRole("button", { name: i18n.t(label) }));
+    if (action === "openRebindWorkspace") expect(shellActions.openRebindWorkspace).toHaveBeenCalledWith("w1");
+    else expect(shellActions[action]).toHaveBeenCalled();
+  });
+
+  it("紐づけたワークツリーが一覧から消えたらバナーを出し、1 クリックでワークスペースルートへ戻す", async () => {
+    const { store, callsOf } = await mount("claude-cli", {
+      overrides: { worktree_path: "/w/.worktrees/gone", target: { kind: "local", working_dir: "/w/.worktrees/gone" } },
+      handlers: {
+        "workspace.list": () => ({
+          workspaces: [{ workspace_id: "w1", name: "repo", root_path: "/w", is_git_repo: true, created_at_ms: 1, updated_at_ms: 1 }],
+        }),
+        "worktree.list": () => ({ worktrees: [{ path: "/w", is_main: true, is_bare: false, is_detached: false }] }),
+        "session.update": () => session("s1", "claude-cli", { target: { kind: "local", working_dir: "/w" } }),
+      },
+    });
+    await act(() => store.refreshWorktrees("w1"));
+    const banner = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-worktree-missing]");
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(banner).getByRole("button", { name: i18n.t("worktreeMissing.resetAction") }));
+    await waitFor(() => expect(document.querySelector("[data-worktree-missing]")).toBeNull());
+    expect(callsOf("session.update")).toEqual([
+      { session_id: "s1", update_project: false, update_model: false, update_reasoning_effort: false, clear_worktree_path: true },
+    ]);
+  });
+
+  it("ワークツリーのパスは区切り文字とドライブの大小文字を無視して照合し、誤ってバナーを出さない", async () => {
+    const { store } = await mount("claude-cli", {
+      overrides: { worktree_path: "C:\\w\\.worktrees\\Feat", target: { kind: "local", working_dir: "C:\\w\\.worktrees\\Feat" } },
+      handlers: {
+        "workspace.list": () => ({
+          workspaces: [{ workspace_id: "w1", name: "repo", root_path: "C:\\w", is_git_repo: true, created_at_ms: 1, updated_at_ms: 1 }],
+        }),
+        "worktree.list": () => ({
+          worktrees: [
+            { path: "C:/w", is_main: true, is_bare: false, is_detached: false },
+            { path: "c:/w/.worktrees/Feat/", is_main: false, is_bare: false, is_detached: false },
+          ],
+        }),
+      },
+    });
+    await act(() => store.refreshWorktrees("w1"));
+    expect(store.getState().worktreesByWorkspace.w1).toHaveLength(2);
+    expect(document.querySelector("[data-worktree-missing]")).toBeNull();
+  });
+
+  it("ワークツリー一覧の取得前はバナーを出さない", async () => {
+    await mount("claude-cli", {
+      overrides: { worktree_path: "/w/.worktrees/gone", target: { kind: "local", working_dir: "/w/.worktrees/gone" } },
+      handlers: {
+        "workspace.list": () => ({
+          workspaces: [{ workspace_id: "w1", name: "repo", root_path: "/w", is_git_repo: true, created_at_ms: 1, updated_at_ms: 1 }],
+        }),
+      },
+    });
+    expect(document.querySelector("[data-worktree-missing]")).toBeNull();
+  });
+
+  it("元の送信失敗が解消すると回復操作のエラーも消える", async () => {
+    let sendFails = true;
+    const { prompt } = await mount("claude-cli", {
+      shellActions: {
+        openFile: vi.fn(),
+        openUrl: vi.fn(),
+        openLocalHtml: vi.fn(),
+        registerGlossaryTerm: vi.fn(),
+        openPeerGroupSettings: vi.fn(),
+      },
+      handlers: {
+        "session.send_turn": () => {
+          if (sendFails) throw new DaemonRpcError({ code: "peer_unavailable", message: "failed" });
+          return { session_id: "s1", turn_id: "t2" };
+        },
+        "peer_group.reconnect": () => {
+          throw new DaemonRpcError({ code: "peer_unavailable", message: "still down" });
+        },
+      },
+    });
+    fireEvent.change(prompt, { target: { value: "送信" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    const actions = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(".nx-recovery-actions[data-recovery-code='peer_unavailable']");
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(within(actions).getByRole("button", { name: i18n.t("recovery.reconnectPeer") }));
+    await waitFor(() => expect(actions.querySelector(".form-error")).toBeTruthy());
+
+    sendFails = false;
+    fireEvent.change(prompt, { target: { value: "再送" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    await waitFor(() => expect(document.querySelector(".nx-recovery-actions")).toBeNull());
+    expect(document.querySelector(".form-error")).toBeNull();
   });
 
   describe("RC2 アプリシェル配線", () => {

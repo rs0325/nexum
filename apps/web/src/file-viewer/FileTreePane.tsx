@@ -173,7 +173,10 @@ export function FileTreePane({
     if (state.error) {
       return (
         <div className="fv-tree-note fv-tree-error" role="alert" style={{ paddingLeft: depth * 14 + 8 }}>
-          {state.error}
+          {state.error}{" "}
+          <button type="button" className="button" onClick={() => load(path)}>
+            {t("recovery.retryLoad")}
+          </button>
         </div>
       );
     }

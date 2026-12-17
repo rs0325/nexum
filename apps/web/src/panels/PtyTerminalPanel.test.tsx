@@ -1,10 +1,10 @@
 import type { NexumBootstrapConfig } from "@nexum/rpc-types";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { ConnectionSnapshot, ConnectionStatus, DaemonConnection, RpcCaller } from "../daemon-client";
 import type { PtySocketHandlers } from "../daemon-client/pty-socket";
-import "../i18n";
+import i18n from "../i18n";
 import PtyTerminalPanel from "./PtyTerminalPanel";
 
 const mocks = vi.hoisted(() => ({
@@ -73,33 +73,54 @@ function fakeConnection(config: NexumBootstrapConfig) {
   };
 }
 
-async function renderPanel() {
-  const rpc = (async (method: string) =>
-    ({
-      "workspace.list": { workspaces: [] },
+const PTY = { pty_id: "p1", workspace_id: "w1", cwd: "/w", shell: "bash", cols: 80, rows: 24, alive: true, created_at_ms: 1 };
+
+async function renderPanel({ rootMissing = false, rootPath = "/w" } = {}) {
+  const calls: { method: string; params: unknown }[] = [];
+  const rpc = (async (method: string, params?: unknown) => {
+    calls.push({ method, params });
+    return {
+      "workspace.list": {
+        workspaces: [
+          {
+            workspace_id: "w1",
+            name: "w1",
+            root_path: rootPath,
+            is_git_repo: false,
+            sort_order: 0,
+            is_collapsed: false,
+            ...(rootMissing ? { root_missing: true } : {}),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+          },
+        ],
+      },
       "driver.list": { drivers: [] },
       "session.list": { sessions: [] },
       "attention.list": { items: [] },
-      "pty.list": {
-        ptys: [{ pty_id: "p1", workspace_id: "w1", cwd: "/w", shell: "bash", cols: 80, rows: 24, alive: true, created_at_ms: 1 }],
-      },
-    })[method]) as RpcCaller;
+      "pty.list": { ptys: [PTY] },
+      "worktree.list": { worktrees: [] },
+      "pty.create": { ...PTY, pty_id: "p2" },
+    }[method];
+  }) as RpcCaller;
   const store = new CoreStore(rpc);
   store.onEnvelope({ seq_id: 1, timestamp_ms: 1, event: { type: "connected", server_version: "0.2", current_seq_id: 1 } });
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   const connection = fakeConnection(configA);
+  const onRestarted = vi.fn();
   const view = render(
     <CoreProvider value={{ store, connection: connection as unknown as DaemonConnection }}>
-      <PtyTerminalPanel ptyId="p1" onRestarted={vi.fn()} onClose={vi.fn()} />
+      <PtyTerminalPanel ptyId="p1" onRestarted={onRestarted} onClose={vi.fn()} />
     </CoreProvider>,
   );
-  return { view, connection };
+  return { view, connection, calls, onRestarted };
 }
 
 describe("PtyTerminalPanel", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    await i18n.changeLanguage("ja");
     mocks.terminals.length = 0;
     mocks.sockets.length = 0;
     mocks.fit.mockReset();
@@ -192,5 +213,41 @@ describe("PtyTerminalPanel", () => {
     act(() => connection.setStatus("connecting"));
     act(() => connection.setStatus("connected"));
     expect(mocks.sockets).toHaveLength(1);
+  });
+
+  it("切断中は再接続ボタンで PTY WebSocket を張り直す", async () => {
+    await renderPanel();
+    expect(screen.queryByRole("button", { name: "ターミナルへ再接続" })).toBeNull();
+    act(() => mocks.sockets[0].handlers.onClose?.());
+
+    fireEvent.click(screen.getByRole("button", { name: "ターミナルへ再接続" }));
+    expect(mocks.sockets[0].close).toHaveBeenCalled();
+    expect(mocks.sockets).toHaveLength(2);
+    expect(mocks.terminals).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "ターミナルへ再接続" })).toBeNull();
+  });
+
+  it("終了後は同じ作業ディレクトリで新しいターミナルを起動する", async () => {
+    const { calls, onRestarted } = await renderPanel();
+    act(() => mocks.sockets[0].handlers.onExit(0));
+
+    fireEvent.click(screen.getByRole("button", { name: "ターミナルを再起動" }));
+    await vi.waitFor(() => expect(onRestarted).toHaveBeenCalledWith(expect.objectContaining({ pty_id: "p2" })));
+    expect(calls.find((c) => c.method === "pty.create")?.params).toMatchObject({ workspace_id: "w1", cwd: "/w" });
+  });
+
+  it("再割り当てでルート外になった旧作業ディレクトリではなく現在のルートで再起動する", async () => {
+    const { calls, onRestarted } = await renderPanel({ rootPath: "/moved" });
+    act(() => mocks.sockets[0].handlers.onExit(0));
+
+    fireEvent.click(screen.getByRole("button", { name: "ターミナルを再起動" }));
+    await vi.waitFor(() => expect(onRestarted).toHaveBeenCalled());
+    expect(calls.find((c) => c.method === "pty.create")?.params).toMatchObject({ workspace_id: "w1", cwd: "/moved" });
+  });
+
+  it("ワークスペースのディレクトリが消失している間はターミナルを再起動できない", async () => {
+    await renderPanel({ rootMissing: true });
+    act(() => mocks.sockets[0].handlers.onExit(1));
+    expect((screen.getByRole("button", { name: "ターミナルを再起動" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

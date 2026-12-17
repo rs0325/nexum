@@ -66,6 +66,8 @@ export interface SidebarProps {
   onNewPeerSession?: (peerId: string) => void;
   /** 自端末のプロバイダー設定を開く。新規セッション作成モーダルのドライバー段階に設定ボタンを出す。 */
   onOpenProviderSettings?: () => void;
+  /** ディレクトリが消失したワークスペースの再指定を開く。未指定ならメニューに再指定項目を出さない。 */
+  onRebindWorkspace?: (workspaceId: string) => void;
 }
 
 export type DropPosition = "before" | "after" | "inside";
@@ -307,6 +309,7 @@ interface SidebarGroup {
   branch?: string;
   path?: string;
   scratch?: boolean;
+  rootMissing?: boolean;
 }
 
 /** ワークスペース／プロジェクト別のグループ、横断検索、状態タブ、並べ替え、コンテキストメニューを備えた左サイドバー。 */
@@ -322,6 +325,7 @@ export function Sidebar({
   onManagePeerGroup,
   onNewPeerSession,
   onOpenProviderSettings,
+  onRebindWorkspace,
 }: SidebarProps) {
   const { t } = useTranslation();
   const { store } = useCore();
@@ -472,7 +476,11 @@ export function Sidebar({
             collapsed: workspace.is_collapsed,
             ...(scratch
               ? { scratch }
-              : { branch: worktreesByWorkspace[id]?.find((w) => w.is_main)?.branch, path: workspace.root_path }),
+              : {
+                  branch: worktreesByWorkspace[id]?.find((w) => w.is_main)?.branch,
+                  path: workspace.root_path,
+                  rootMissing: workspace.root_missing === true,
+                }),
           },
           sessions.filter((s) => s.workspace_id === id),
           "sort_order",
@@ -617,9 +625,21 @@ export function Sidebar({
     if (group.kind === "workspace") {
       const workspace = workspaces[group.id!];
       if (group.scratch) return [...common, ...order, collapse];
+      const rebind: ContextMenuItem[] =
+        group.rootMissing && onRebindWorkspace
+          ? [
+              {
+                id: "rebind",
+                label: t("workspaceMissing.rebindMenuItem"),
+                icon: "folderOpen",
+                onSelect: () => onRebindWorkspace(group.id!),
+              },
+            ]
+          : [];
       return [
         ...common,
         { id: "rename", label: t("sidebar.rename"), icon: "edit", onSelect: () => setRenaming({ kind: "workspace", id: group.id! }) },
+        ...rebind,
         ...order,
         collapse,
         ...glossaryItem({ scope: "workspace", workspace_id: group.id! }),
@@ -998,6 +1018,17 @@ export function Sidebar({
               <Monogram name={group.name} color={group.color} />
               <span className="nx-sb-group-name">{group.name}</span>
               {group.branch && <span className="nx-sb-branch mono">{group.branch}</span>}
+              {group.rootMissing && (
+                <span
+                  className="nx-sb-missing"
+                  data-root-missing="true"
+                  role="img"
+                  title={t("workspaceMissing.title")}
+                  aria-label={t("workspaceMissing.badge")}
+                >
+                  {t("workspaceMissing.badge")}
+                </span>
+              )}
             </button>
           )}
           {groupBusy && <span className="tone-dot" data-tone="running" />}
