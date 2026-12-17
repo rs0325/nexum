@@ -8,7 +8,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use nexum_contracts::{
     ErrorCode, JsonRpcResponse, ProviderAuthStatus, ProviderConnectionTestResult,
-    ProviderConnectionView, ProviderConnectionsListResult, UsageSummaryResult, rpc_methods,
+    ProviderConnectionView, ProviderConnectionsListResult, ProviderModelsSource,
+    UsageSummaryResult, rpc_methods,
 };
 use nexum_core::id::unix_time_ms;
 use nexum_core::secrets::InMemorySecretStore;
@@ -569,4 +570,142 @@ async fn provider_connection_update_validation_and_disabled_driver_gates() {
 
     daemon.request_shutdown();
     let _ = daemon.wait().await;
+}
+
+#[tokio::test]
+async fn live_openai_compatible_models_and_update_cli_guards() {
+    // 1. ローカル OpenAI-Compatible モックサーバー（/v1/models）を起動
+    let compat_router = Router::new().route(
+        "/v1/models",
+        get(|| async {
+            Json(json!({
+                "data": [
+                    { "id": "local-deepseek-r1" },
+                    { "id": "local-qwen3-coder" }
+                ]
+            }))
+        }),
+    );
+    let compat_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock compat");
+    let compat_addr = compat_listener.local_addr().expect("compat local_addr");
+    let compat_task = tokio::spawn(async move {
+        let _ = axum::serve(compat_listener, compat_router).await;
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    let mut options = DaemonOptions {
+        secret_store: Some(secret_store),
+        ..DaemonOptions::default()
+    };
+    options.provider_endpoint_overrides.insert(
+        "openai-compatible".to_owned(),
+        format!("http://127.0.0.1:{}/v1", compat_addr.port()),
+    );
+
+    let config = ServerConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        data_dir: tmp.path().join("daemon-data"),
+        heartbeat_interval: Duration::from_secs(30),
+    };
+    let daemon = start_daemon_with_options(config, Vec::new(), options)
+        .await
+        .expect("start daemon");
+    let http_url = format!("http://{}", daemon.addr);
+    let client = reqwest::Client::new();
+
+    // 2. API キー設定後に openai-compatible をテストするとライブモデル一覧 + models_source = Live を返す
+    let set_key = rpc_call(
+        &client,
+        &http_url,
+        &daemon.token,
+        rpc_methods::SECRET_SET_PROVIDER_KEY,
+        json!({
+            "provider_id": "openai-compatible",
+            "api_key": "local-test-token"
+        }),
+    )
+    .await;
+    assert!(set_key.error.is_none());
+
+    let test_resp = rpc_call(
+        &client,
+        &http_url,
+        &daemon.token,
+        rpc_methods::PROVIDER_CONNECTIONS_TEST,
+        json!({ "provider_id": "openai-compatible" }),
+    )
+    .await;
+    assert!(test_resp.error.is_none());
+    let test_res: ProviderConnectionTestResult =
+        serde_json::from_value(test_resp.result.expect("test result")).expect("decode");
+    assert!(test_res.ok);
+    assert_eq!(
+        test_res.provider.models_source,
+        Some(ProviderModelsSource::Live)
+    );
+    let ids: Vec<&str> = test_res
+        .provider
+        .available_models
+        .iter()
+        .map(|m| m.model_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["local-deepseek-r1", "local-qwen3-coder"]);
+
+    // 3. provider.connections.update_cli の不正対象拒否（未知 ID / 内蔵 API プロバイダー / 無効化済み CLI）
+    let unknown_resp = rpc_call(
+        &client,
+        &http_url,
+        &daemon.token,
+        rpc_methods::PROVIDER_CONNECTIONS_UPDATE_CLI,
+        json!({ "provider_id": "nonexistent-provider" }),
+    )
+    .await;
+    assert_eq!(
+        unknown_resp.error.expect("unknown err").code,
+        ErrorCode::NotFound
+    );
+
+    let builtin_resp = rpc_call(
+        &client,
+        &http_url,
+        &daemon.token,
+        rpc_methods::PROVIDER_CONNECTIONS_UPDATE_CLI,
+        json!({ "provider_id": "openai" }),
+    )
+    .await;
+    assert_eq!(
+        builtin_resp.error.expect("builtin err").code,
+        ErrorCode::InvalidParams
+    );
+
+    let disable_cli = rpc_call(
+        &client,
+        &http_url,
+        &daemon.token,
+        rpc_methods::PROVIDER_CONNECTIONS_UPDATE,
+        json!({ "provider_id": "claude-cli", "enabled": false }),
+    )
+    .await;
+    assert!(disable_cli.error.is_none());
+
+    let disabled_update = rpc_call(
+        &client,
+        &http_url,
+        &daemon.token,
+        rpc_methods::PROVIDER_CONNECTIONS_UPDATE_CLI,
+        json!({ "provider_id": "claude-cli" }),
+    )
+    .await;
+    assert_eq!(
+        disabled_update.error.expect("disabled err").code,
+        ErrorCode::InvalidParams
+    );
+
+    daemon.request_shutdown();
+    let _ = daemon.wait().await;
+    compat_task.abort();
 }

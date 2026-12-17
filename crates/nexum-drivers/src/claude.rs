@@ -1503,4 +1503,101 @@ mod tests {
                 .any(|a| a == "--permission-mode" || a.starts_with("--permission-mode="))
         );
     }
+
+    #[tokio::test]
+    async fn claude_stream_jsonパーサーが将来バージョンの未知イベントと追加フィールドを安全に無視する()
+     {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut state = TurnParseState::default();
+        let ext_id = Arc::new(RwLock::new(None));
+        let announced = Arc::new(Mutex::new(None));
+
+        let future_frames = [
+            serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "sess-future-1",
+                "future_protocol_version": "2027-01",
+                "unknown_nested": { "flag": true }
+            }),
+            serde_json::json!({
+                "type": "future_telemetry_event",
+                "metrics": [1, 2, 3]
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "future_block_event",
+                    "payload": "ignored"
+                }
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {
+                        "type": "future_citation_delta",
+                        "source": "doc-1"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "future_meta": "v99",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {
+                        "type": "text_delta",
+                        "text": "hello future",
+                        "extra_token_prob": 0.99
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "result",
+                "is_error": false,
+                "future_billing_tier": "max_v2",
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 45,
+                    "future_reasoning_tokens": 10
+                }
+            }),
+        ];
+
+        for frame in &future_frames {
+            process_stream_json_line(frame, "turn-1", &mut state, &tx, &ext_id, &announced).await;
+        }
+        drop(tx);
+
+        assert!(state.result_received);
+        assert!(!state.result_is_error);
+        assert!(state.streamed_text);
+        assert_eq!(
+            ext_id.read().expect("read ext_id").as_deref(),
+            Some("sess-future-1")
+        );
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            NormalizedAgentEvent::TextDelta { delta, .. } if delta == "hello future"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            NormalizedAgentEvent::UsageReported {
+                input_tokens: 120,
+                output_tokens: 45,
+                ..
+            }
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, NormalizedAgentEvent::SessionError { .. }))
+        );
+    }
 }

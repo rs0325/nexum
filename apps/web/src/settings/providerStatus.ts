@@ -1,4 +1,4 @@
-import type { ProviderConnectionView } from "@nexum/rpc-types";
+import type { ProviderConnectionView, ProviderModelsSource } from "@nexum/rpc-types";
 
 export type ProviderStatusTone = "ok" | "warn" | "off" | "error";
 
@@ -16,5 +16,17 @@ export function providerStatus(provider: ProviderConnectionView): { tone: Provid
       return { tone: "off", key: "disabled" };
     case "error":
       return { tone: "error", key: "error" };
+  }
+}
+
+/** モデル一覧の取得元に対応する `providerSettings.modelsSource*` の文言キーを返す。 */
+export function modelsSourceKey(source: ProviderModelsSource): string {
+  switch (source) {
+    case "live":
+      return "providerSettings.modelsSourceLive";
+    case "hybrid":
+      return "providerSettings.modelsSourceHybrid";
+    case "preset":
+      return "providerSettings.modelsSourcePreset";
   }
 }

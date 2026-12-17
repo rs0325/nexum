@@ -2359,4 +2359,57 @@ mod tests {
             Some("allow_once".to_owned())
         );
     }
+
+    #[tokio::test]
+    async fn acp前方互換パーサーが未知フィールド付きレスポンスと通知を安全に処理する() {
+        use agent_client_protocol::v1::schema::NewSessionResponse;
+
+        // 1. 将来バージョンの未知フィールドを含む NewSessionResponse を安全にデシリアライズできる
+        let future_new_session_json = serde_json::json!({
+            "sessionId": "acp-sess-future-1",
+            "futureCapabilities": { "multiModal": true },
+            "experimentalModels": ["model-future-1"]
+        });
+        let parsed_resp: NewSessionResponse = serde_json::from_value(future_new_session_json)
+            .expect("deserialize NewSessionResponse");
+        assert_eq!(parsed_resp.session_id.to_string(), "acp-sess-future-1");
+
+        // 2. 未知フィールドを含む agent_message_chunk 通知を処理し TextDelta を発火できる
+        let future_chunk_json = serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+                "type": "text",
+                "text": "acp future text",
+                "futureAnnotations": []
+            },
+            "futureTraceId": "trace-123"
+        });
+        let update: SessionUpdate =
+            serde_json::from_value(future_chunk_json).expect("deserialize SessionUpdate");
+
+        let (tx, mut rx) = mpsc::channel(8);
+        handle_session_update(update, Some("turn-acp-1"), &tx).await;
+
+        // 3. 補助的な通知（available_commands_update 等）もエラーなく無視される
+        let aux_update_json = serde_json::json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [],
+            "futureFlag": true
+        });
+        let aux_update: SessionUpdate =
+            serde_json::from_value(aux_update_json).expect("deserialize aux SessionUpdate");
+        handle_session_update(aux_update, Some("turn-acp-1"), &tx).await;
+        drop(tx);
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            NormalizedAgentEvent::TextDelta { turn_id, delta }
+                if turn_id == "turn-acp-1" && delta == "acp future text"
+        ));
+    }
 }

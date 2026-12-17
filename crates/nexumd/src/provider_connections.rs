@@ -5,22 +5,23 @@
 //! - 読み取り専用・無課金プローブのみを行い、平文トークン・API キー・メールアドレス等の PII を
 //!   ログ・RPC レスポンス・キャッシュへ一切含めない。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use nexum_contracts::{
-    AuthLayer, ErrorCode, ProviderAuthScheme, ProviderAuthStatus, ProviderCliUpdateParams,
-    ProviderConnectionConfig, ProviderConnectionKind, ProviderConnectionTestResult,
-    ProviderConnectionView, ProviderConnectionsListResult, ProviderModelDescriptor,
+    AuthLayer, DaemonEvent, ErrorCode, ProviderAdapterKind, ProviderAuthScheme, ProviderAuthStatus,
+    ProviderCliUpdateParams, ProviderCliUpdateResult, ProviderConnectionConfig,
+    ProviderConnectionKind, ProviderConnectionTestResult, ProviderConnectionView,
+    ProviderConnectionsListResult, ProviderModelDescriptor, ProviderModelsSource,
     ProviderPresetDescriptor,
 };
 use nexum_core::id::unix_time_ms;
@@ -28,6 +29,7 @@ use nexum_core::presets::{ExternalAgentPreset, load_builtin_external_agents};
 use nexum_core::secrets::SecretStore;
 use nexum_core::security::{
     is_strict_loopback_ip, sanitize_plan_cli_env, validate_provider_endpoint_url,
+    validate_resolved_ip_not_private,
 };
 use nexum_drivers::runtime_override::{apply_home_dir_env, current_home_dir};
 use nexum_drivers::{expand_tilde_path, find_executable};
@@ -36,6 +38,7 @@ use nexum_storage::SqliteStorage;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::RwLock;
@@ -43,15 +46,65 @@ use tokio::task::JoinSet;
 use url::{Host, Url};
 
 const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const CLI_MODELS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLI_UPDATE_TIMEOUT: Duration = Duration::from_secs(120);
 const CLI_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const OLLAMA_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_PROBE_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_CLI_UPDATE_OUTPUT_BYTES: usize = 16 * 1024;
+const MAX_CLI_UPDATE_MESSAGE_CHARS: usize = 400;
 const MAX_OLLAMA_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_NPM_REGISTRY_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_LIVE_MODELS_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_OPENROUTER_LIVE_MODELS: usize = 80;
 const CACHE_TTL_MS: u64 = 30_000;
+const LATEST_VERSION_CACHE_TTL_MS: u64 = 30 * 60 * 1_000;
+const LIVE_MODELS_CACHE_TTL_MS: u64 = 10 * 60 * 1_000;
+const NPM_REGISTRY_HOST: &str = "registry.npmjs.org";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+struct CachedLatestVersion {
+    version: Option<String>,
+    fetched_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedLiveModels {
+    models: Vec<ProviderModelDescriptor>,
+    source: ProviderModelsSource,
+    fetched_at_ms: u64,
+    fingerprint: String,
+}
+
+#[derive(Clone)]
+struct ProbeRuntime {
+    latest_version_cache: Arc<RwLock<HashMap<String, CachedLatestVersion>>>,
+    live_models_cache: Arc<RwLock<HashMap<String, CachedLiveModels>>>,
+    observed_driver_models: Arc<RwLock<HashMap<String, Vec<ProviderModelDescriptor>>>>,
+    cache_generation: Arc<AtomicU64>,
+    start_gen: u64,
+    bypass_aux_cache: bool,
+    remote_registry_probes_enabled: bool,
+}
+
+/// 同一プロバイダーへの CLI 更新同時実行を防止する RAII ロックガード。
+struct CliUpdateLockGuard {
+    updating: Arc<Mutex<HashSet<String>>>,
+    provider_id: String,
+}
+
+impl Drop for CliUpdateLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.updating.lock() {
+            guard.remove(&self.provider_id);
+        }
+    }
+}
 
 /// ライブ検出結果のキャッシュおよび単体/一括プローブを提供するサービス。
 pub struct ProviderConnectionService {
@@ -61,7 +114,12 @@ pub struct ProviderConnectionService {
     builtin_providers: Vec<ProviderPresetDescriptor>,
     runtime_endpoint_overrides: HashMap<String, String>,
     cache: RwLock<Option<ProviderConnectionsListResult>>,
-    cache_generation: AtomicU64,
+    cache_generation: Arc<AtomicU64>,
+    latest_version_cache: Arc<RwLock<HashMap<String, CachedLatestVersion>>>,
+    live_models_cache: Arc<RwLock<HashMap<String, CachedLiveModels>>>,
+    observed_driver_models: Arc<RwLock<HashMap<String, Vec<ProviderModelDescriptor>>>>,
+    updating_providers: Arc<Mutex<HashSet<String>>>,
+    remote_registry_probes_enabled: bool,
 }
 
 impl ProviderConnectionService {
@@ -79,8 +137,45 @@ impl ProviderConnectionService {
             builtin_providers,
             runtime_endpoint_overrides,
             cache: RwLock::new(None),
-            cache_generation: AtomicU64::new(0),
+            cache_generation: Arc::new(AtomicU64::new(0)),
+            latest_version_cache: Arc::new(RwLock::new(HashMap::new())),
+            live_models_cache: Arc::new(RwLock::new(HashMap::new())),
+            observed_driver_models: Arc::new(RwLock::new(HashMap::new())),
+            updating_providers: Arc::new(Mutex::new(HashSet::new())),
+            remote_registry_probes_enabled: true,
         }
+    }
+
+    /// テスト向けにリモート npm レジストリ照会（最新版チェック）の有効/無効を切り替える。
+    pub fn with_remote_registry_probes(mut self, enabled: bool) -> Self {
+        self.remote_registry_probes_enabled = enabled;
+        self
+    }
+
+    fn probe_runtime(&self, start_gen: u64, bypass_aux_cache: bool) -> ProbeRuntime {
+        ProbeRuntime {
+            latest_version_cache: Arc::clone(&self.latest_version_cache),
+            live_models_cache: Arc::clone(&self.live_models_cache),
+            observed_driver_models: Arc::clone(&self.observed_driver_models),
+            cache_generation: Arc::clone(&self.cache_generation),
+            start_gen,
+            bypass_aux_cache,
+            remote_registry_probes_enabled: self.remote_registry_probes_enabled,
+        }
+    }
+
+    /// ライブ ACP セッション等で観測されたドライバー利用可能モデルを記録し、次回以降のビューへ反映する。
+    pub async fn record_observed_driver_models(
+        &self,
+        driver_id: &str,
+        models: Vec<ProviderModelDescriptor>,
+    ) {
+        let trimmed = driver_id.trim();
+        if trimmed.is_empty() || models.is_empty() {
+            return;
+        }
+        let mut guard = self.observed_driver_models.write().await;
+        guard.insert(trimmed.to_owned(), models);
     }
 
     /// 指定 `provider_id` が外部 CLI または内蔵ハーネスプロバイダーとして定義済みか返す。
@@ -120,6 +215,9 @@ impl ProviderConnectionService {
         self.cache_generation.fetch_add(1, Ordering::AcqRel);
         let mut guard = self.cache.write().await;
         *guard = None;
+        self.latest_version_cache.write().await.clear();
+        self.live_models_cache.write().await.clear();
+        self.observed_driver_models.write().await.clear();
     }
 
     /// 現在のキャッシュ世代値を返す（テスト・検証用）。
@@ -192,13 +290,16 @@ impl ProviderConnectionService {
         let mut join_set: JoinSet<(usize, ProviderConnectionView)> = JoinSet::new();
         let mut index = 0usize;
 
+        let runtime = self.probe_runtime(start_gen, false);
+
         for preset in &self.external_presets {
             let idx = index;
             index += 1;
             let preset = preset.clone();
             let config = configs.get(&preset.id).cloned();
+            let rt = runtime.clone();
             join_set.spawn(async move {
-                let view = probe_external_agent(&preset, config.as_ref(), checked_at_ms).await;
+                let view = probe_external_agent(&preset, config.as_ref(), &rt, checked_at_ms).await;
                 (idx, view)
             });
         }
@@ -213,12 +314,14 @@ impl ProviderConnectionService {
                 .runtime_endpoint_overrides
                 .get(&preset.provider_id)
                 .cloned();
+            let rt = runtime.clone();
             join_set.spawn(async move {
                 let view = probe_builtin_provider(
                     &preset,
                     config.as_ref(),
                     secret_store.as_ref(),
                     runtime_ep.as_deref(),
+                    &rt,
                     checked_at_ms,
                 )
                 .await;
@@ -249,6 +352,7 @@ impl ProviderConnectionService {
 
     /// 単一プロバイダーを強制的にライブプローブし、結果を返す（未登録 ID は `None`）。
     pub async fn probe_single_provider(&self, provider_id: &str) -> Option<ProviderConnectionView> {
+        let start_gen = self.cache_generation.load(Ordering::Acquire);
         let checked_at_ms = unix_time_ms();
         let config = self
             .storage
@@ -257,8 +361,24 @@ impl ProviderConnectionService {
             .ok()
             .flatten();
 
+        // 明示的な単体プローブ（接続テスト・個別再読込・CLI 更新後）では対象エントリの補助キャッシュを破棄・バイパスする。
+        self.live_models_cache.write().await.remove(provider_id);
         if let Some(preset) = self.external_presets.iter().find(|p| p.id == provider_id) {
-            return Some(probe_external_agent(preset, config.as_ref(), checked_at_ms).await);
+            let mut latest_guard = self.latest_version_cache.write().await;
+            if let Some(pkg) = preset.npm_package.as_deref() {
+                latest_guard.remove(pkg);
+            }
+            if let Some(pkg) = preset.version_npm_package.as_deref() {
+                latest_guard.remove(pkg);
+            }
+        }
+
+        let runtime = self.probe_runtime(start_gen, true);
+
+        if let Some(preset) = self.external_presets.iter().find(|p| p.id == provider_id) {
+            return Some(
+                probe_external_agent(preset, config.as_ref(), &runtime, checked_at_ms).await,
+            );
         }
 
         if let Some(preset) = self
@@ -276,6 +396,7 @@ impl ProviderConnectionService {
                     config.as_ref(),
                     self.secret_store.as_ref(),
                     runtime_ep,
+                    &runtime,
                     checked_at_ms,
                 )
                 .await,
@@ -310,6 +431,164 @@ impl ProviderConnectionService {
         })
     }
 
+    /// 単一プロバイダーの外部 CLI を許可リスト方式で安全にアップデートする。
+    pub async fn update_provider_cli(
+        &self,
+        provider_id: &str,
+    ) -> Result<ProviderCliUpdateResult, (ErrorCode, String)> {
+        let Some(preset) = self.external_presets.iter().find(|p| p.id == provider_id) else {
+            if self
+                .builtin_providers
+                .iter()
+                .any(|p| p.provider_id == provider_id)
+            {
+                return Err((
+                    ErrorCode::InvalidParams,
+                    "CLI update is only supported for external plan CLI providers".to_owned(),
+                ));
+            }
+            return Err((
+                ErrorCode::NotFound,
+                format!("unknown provider_id: {provider_id}"),
+            ));
+        };
+
+        let _lock_guard = {
+            let mut guard = self.updating_providers.lock().map_err(|_| {
+                (
+                    ErrorCode::InternalError,
+                    "failed to acquire CLI update lock".to_owned(),
+                )
+            })?;
+            if !guard.insert(provider_id.to_owned()) {
+                return Err((
+                    ErrorCode::Conflict,
+                    "CLI update is already in progress".to_owned(),
+                ));
+            }
+            CliUpdateLockGuard {
+                updating: Arc::clone(&self.updating_providers),
+                provider_id: provider_id.to_owned(),
+            }
+        };
+
+        let config = self
+            .storage
+            .get_provider_connection(provider_id)
+            .await
+            .ok()
+            .flatten();
+        let enabled = config.as_ref().is_none_or(|c| c.enabled);
+        if !enabled {
+            return Err((
+                ErrorCode::InvalidParams,
+                "provider is disabled; enable it before updating CLI".to_owned(),
+            ));
+        }
+
+        let binary_path_override = config.as_ref().and_then(|c| c.binary_path.clone());
+        let home_dir_override = config.as_ref().and_then(|c| c.home_dir.clone());
+        let effective_command = binary_path_override
+            .as_deref()
+            .map(|raw| expand_tilde_path(raw).to_string_lossy().into_owned())
+            .unwrap_or_else(|| preset.command.clone());
+
+        let primary_cmd = effective_command.clone();
+        let fallback_cmd = preset.version_fallback_command.clone();
+        let need_npm = preset.npm_package.is_some();
+        let (resolved_primary, resolved_fallback, resolved_npm) =
+            tokio::task::spawn_blocking(move || {
+                let primary = find_executable(&primary_cmd);
+                let fallback = if primary.is_none() {
+                    fallback_cmd.as_deref().and_then(find_executable)
+                } else {
+                    None
+                };
+                let npm = if need_npm {
+                    find_executable("npm")
+                } else {
+                    None
+                };
+                (primary, fallback, npm)
+            })
+            .await
+            .unwrap_or((None, None, None));
+
+        let Some(plan) = resolve_cli_update_plan(
+            preset,
+            resolved_primary.as_deref(),
+            resolved_fallback.is_some(),
+            resolved_npm.as_deref(),
+        ) else {
+            return Err((
+                ErrorCode::InvalidParams,
+                "CLI update is not supported for this provider in the current environment"
+                    .to_owned(),
+            ));
+        };
+
+        let version_probe_cmd = resolved_primary
+            .as_ref()
+            .or(resolved_fallback.as_ref())
+            .map(|p| p.to_string_lossy().into_owned());
+        let previous_version = if let Some(bin) = version_probe_cmd.as_deref() {
+            probe_cli_version(
+                bin,
+                preset.home_dir_env.as_deref(),
+                home_dir_override.as_deref(),
+            )
+            .await
+        } else {
+            None
+        };
+
+        let (ok, raw_output) = execute_cli_update_command(
+            &plan,
+            preset.home_dir_env.as_deref(),
+            home_dir_override.as_deref(),
+        )
+        .await;
+
+        let sanitized_output = sanitize_cli_update_output(&raw_output);
+
+        // 更新完了後は全キャッシュを破棄して最新状態を再プローブする。
+        self.invalidate_cache().await;
+        let updated_view = self
+            .probe_single_provider(provider_id)
+            .await
+            .ok_or_else(|| {
+                (
+                    ErrorCode::InternalError,
+                    format!("failed to re-probe provider after update: {provider_id}"),
+                )
+            })?;
+
+        let new_version = updated_view.detected_version.clone();
+        let message = if ok {
+            if !sanitized_output.is_empty() {
+                sanitized_output
+            } else if let Some(ver) = new_version.as_deref() {
+                format!("CLI を更新しました（{ver}）")
+            } else {
+                "CLI の更新が完了しました".to_owned()
+            }
+        } else if !sanitized_output.is_empty() {
+            sanitized_output
+        } else {
+            "CLI の更新コマンドがエラーで終了しました".to_owned()
+        };
+
+        Ok(ProviderCliUpdateResult {
+            provider_id: provider_id.to_owned(),
+            ok,
+            previous_version,
+            new_version,
+            command_display: plan.command_display,
+            message,
+            provider: updated_view,
+        })
+    }
+
     async fn load_configs_map(&self) -> HashMap<String, ProviderConnectionConfig> {
         self.storage
             .list_provider_connections()
@@ -321,7 +600,7 @@ impl ProviderConnectionService {
     }
 }
 
-/// `provider.connections.update_cli` RPC ハンドラ（未有効化スタブ）。
+/// `provider.connections.update_cli` RPC ハンドラ。
 pub(crate) async fn handle_update_cli(
     state: &Arc<crate::AppState>,
     params: ProviderCliUpdateParams,
@@ -333,16 +612,25 @@ pub(crate) async fn handle_update_cli(
             "provider_id must not be empty",
         ));
     }
-    if !state.provider_connections.is_known_provider(provider_id) {
-        return Err(crate::rpc::RpcError::new(
-            ErrorCode::NotFound,
-            format!("unknown provider_id: {provider_id}"),
-        ));
-    }
-    Err(crate::rpc::RpcError::new(
-        ErrorCode::DriverUnavailable,
-        "provider CLI update is not enabled yet",
-    ))
+
+    let result = state
+        .provider_connections
+        .update_provider_cli(provider_id)
+        .await
+        .map_err(|(code, msg)| crate::rpc::RpcError::new(code, msg))?;
+
+    let _ = state
+        .events
+        .publish_daemon_event(
+            None,
+            DaemonEvent::ProviderConnectionsChanged {
+                checked_at_ms: result.provider.checked_at_ms,
+            },
+        )
+        .await;
+
+    serde_json::to_value(result)
+        .map_err(|err| crate::rpc::RpcError::new(ErrorCode::InternalError, err.to_string()))
 }
 
 /// リモート（`AuthContext::RemotePasskey` 等）へ返却するビューからホスト固有ローカルパス情報をマスクする。
@@ -426,6 +714,7 @@ fn summarize_test_message(view: &ProviderConnectionView) -> String {
 async fn probe_external_agent(
     preset: &ExternalAgentPreset,
     config: Option<&ProviderConnectionConfig>,
+    runtime: &ProbeRuntime,
     checked_at_ms: u64,
 ) -> ProviderConnectionView {
     let enabled = config.is_none_or(|c| c.enabled);
@@ -443,19 +732,26 @@ async fn probe_external_agent(
 
     let primary_cmd_for_blocking = effective_command.clone();
     let fallback_cmd_for_blocking = preset.version_fallback_command.clone();
-    let (resolved_primary, resolved_fallback) = tokio::task::spawn_blocking(move || {
-        let primary = find_executable(&primary_cmd_for_blocking);
-        let fallback = if primary.is_none() {
-            fallback_cmd_for_blocking
-                .as_deref()
-                .and_then(find_executable)
-        } else {
-            None
-        };
-        (primary, fallback)
-    })
-    .await
-    .unwrap_or((None, None));
+    let need_npm = enabled && preset.npm_package.is_some();
+    let (resolved_primary, resolved_fallback, resolved_npm) =
+        tokio::task::spawn_blocking(move || {
+            let primary = find_executable(&primary_cmd_for_blocking);
+            let fallback = if primary.is_none() {
+                fallback_cmd_for_blocking
+                    .as_deref()
+                    .and_then(find_executable)
+            } else {
+                None
+            };
+            let npm = if need_npm {
+                find_executable("npm")
+            } else {
+                None
+            };
+            (primary, fallback, npm)
+        })
+        .await
+        .unwrap_or((None, None, None));
 
     let installed = resolved_primary.is_some();
     let resolved_binary_path = resolved_primary
@@ -467,59 +763,100 @@ async fn probe_external_agent(
         .or(resolved_fallback.as_ref())
         .map(|p| p.to_string_lossy().into_owned());
 
-    let detected_version = if enabled && let Some(bin) = version_probe_cmd.as_deref() {
-        probe_cli_version(
-            bin,
-            preset.home_dir_env.as_deref(),
-            home_dir_override.as_deref(),
+    let version_npm_pkg =
+        select_version_npm_package(preset, installed, resolved_fallback.is_some());
+
+    let detected_version_fut = async {
+        if enabled && let Some(bin) = version_probe_cmd.as_deref() {
+            probe_cli_version(
+                bin,
+                preset.home_dir_env.as_deref(),
+                home_dir_override.as_deref(),
+            )
+            .await
+        } else {
+            None
+        }
+    };
+
+    let latest_version_fut = async {
+        if enabled
+            && (installed || resolved_fallback.is_some())
+            && runtime.remote_registry_probes_enabled
+            && let Some(pkg) = version_npm_pkg
+        {
+            fetch_latest_npm_version_cached(pkg, runtime, checked_at_ms).await
+        } else {
+            None
+        }
+    };
+
+    let auth_status_fut = async {
+        if !enabled {
+            ProviderAuthStatus::Disabled
+        } else if !installed {
+            let expected_command = if resolved_fallback.is_some()
+                && let Some(fallback) = preset.version_fallback_command.as_deref()
+            {
+                format!(
+                    "{effective_command} ({fallback} CLI は検出済みです。{effective_command} を導入するかカスタムバイナリパスを指定してください)"
+                )
+            } else {
+                effective_command.clone()
+            };
+            ProviderAuthStatus::NotInstalled { expected_command }
+        } else {
+            probe_external_cli_auth(
+                preset,
+                resolved_binary_path.as_deref(),
+                home_dir_override.as_deref(),
+            )
+            .await
+        }
+    };
+
+    let (detected_version, latest_version, auth_status) =
+        tokio::join!(detected_version_fut, latest_version_fut, auth_status_fut);
+
+    let update_available = match (detected_version.as_deref(), latest_version.as_deref()) {
+        (Some(cur), Some(lat)) => {
+            compare_version_strings(cur, lat).map(|ord| ord == std::cmp::Ordering::Less)
+        }
+        _ => None,
+    };
+
+    let update_plan = if enabled {
+        resolve_cli_update_plan(
+            preset,
+            resolved_primary.as_deref(),
+            resolved_fallback.is_some(),
+            resolved_npm.as_deref(),
         )
-        .await
     } else {
         None
     };
-
-    let auth_status = if !enabled {
-        ProviderAuthStatus::Disabled
-    } else if !installed {
-        let expected_command = if resolved_fallback.is_some()
-            && let Some(fallback) = preset.version_fallback_command.as_deref()
-        {
-            format!(
-                "{effective_command} ({fallback} CLI は検出済みです。{effective_command} を導入するかカスタムバイナリパスを指定してください)"
-            )
-        } else {
-            effective_command.clone()
-        };
-        ProviderAuthStatus::NotInstalled { expected_command }
+    let update_supported = enabled && update_plan.is_some();
+    let update_command_label = if update_supported {
+        update_plan.map(|p| p.command_display)
     } else {
-        probe_external_cli_auth(
-            preset,
-            resolved_binary_path.as_deref(),
-            home_dir_override.as_deref(),
-        )
-        .await
+        None
     };
 
     let usable =
         enabled && installed && matches!(auth_status, ProviderAuthStatus::Authenticated { .. });
 
-    let available_models = if usable {
-        preset
-            .models
-            .iter()
-            .map(|m| ProviderModelDescriptor {
-                model_id: m.model_id.clone(),
-                display_name: m.display_name.clone(),
-                provider_id: preset.id.clone(),
-                driver_id: preset.id.clone(),
-                supports_reasoning: m.supports_reasoning,
-                context_window_tokens: m.context_window_tokens,
-                is_default: m.is_default,
-                source: "driver_catalog".to_owned(),
-            })
-            .collect()
+    let (available_models, models_source) = if usable {
+        let (models, source) = resolve_external_agent_models(
+            preset,
+            resolved_binary_path.as_deref(),
+            home_dir_override.as_deref(),
+            runtime,
+            checked_at_ms,
+        )
+        .await;
+        (models, Some(source))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     ProviderConnectionView {
@@ -533,11 +870,11 @@ async fn probe_external_agent(
         usable,
         installed,
         detected_version,
-        latest_version: None,
-        update_available: None,
-        update_supported: false,
-        update_command_label: None,
-        models_source: None,
+        latest_version,
+        update_available,
+        update_supported,
+        update_command_label,
+        models_source,
         resolved_binary_path,
         default_command: Some(preset.command.clone()),
         binary_path_override,
@@ -560,6 +897,7 @@ async fn probe_builtin_provider(
     config: Option<&ProviderConnectionConfig>,
     secret_store: &dyn SecretStore,
     runtime_endpoint_override: Option<&str>,
+    runtime: &ProbeRuntime,
     checked_at_ms: u64,
 ) -> ProviderConnectionView {
     let enabled = config.is_none_or(|c| c.enabled);
@@ -579,35 +917,49 @@ async fn probe_builtin_provider(
         ProviderAuthScheme::NoneLocalOnly => ProviderConnectionKind::Local,
     };
 
-    let has_api_key = matches!(
+    let stored_api_key = if matches!(
         preset.auth_scheme,
         ProviderAuthScheme::KeyringApiKey | ProviderAuthScheme::CloudIam
-    ) && secret_store
-        .get_provider_key(&preset.provider_id)
-        .ok()
-        .flatten()
-        .is_some_and(|s| !s.is_empty());
+    ) {
+        secret_store
+            .get_provider_key(&preset.provider_id)
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let has_api_key = stored_api_key.is_some();
 
     let (installed, auth_status, live_models): (
         bool,
         ProviderAuthStatus,
-        Option<Vec<ProviderModelDescriptor>>,
+        Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)>,
     ) = if !enabled {
         (true, ProviderAuthStatus::Disabled, None)
     } else {
         match preset.auth_scheme {
             ProviderAuthScheme::KeyringApiKey => {
-                let status = if has_api_key {
-                    ProviderAuthStatus::Authenticated {
+                if let Some(api_key) = stored_api_key.as_ref() {
+                    let discovered = discover_live_builtin_models_cached(
+                        preset,
+                        effective_endpoint,
+                        api_key.expose_secret(),
+                        runtime,
+                        checked_at_ms,
+                    )
+                    .await;
+                    let status = ProviderAuthStatus::Authenticated {
                         plan_label: Some("API Key".to_owned()),
                         detail: None,
-                    }
+                    };
+                    (true, status, discovered)
                 } else {
-                    ProviderAuthStatus::Unauthenticated {
+                    let status = ProviderAuthStatus::Unauthenticated {
                         hint: "OS キーリングに API キーを登録してください".to_owned(),
-                    }
-                };
-                (true, status, None)
+                    };
+                    (true, status, None)
+                }
             }
             ProviderAuthScheme::NoneLocalOnly => {
                 // Ollama 等のローカルサーバーに対して /api/tags をライブ照会する
@@ -620,7 +972,7 @@ async fn probe_builtin_provider(
                                 plan_label: Some("Local".to_owned()),
                                 detail,
                             },
-                            Some(models),
+                            Some((models, ProviderModelsSource::Live)),
                         )
                     }
                     Err(message) => (false, ProviderAuthStatus::Error { message }, None),
@@ -662,28 +1014,17 @@ async fn probe_builtin_provider(
     let usable =
         enabled && installed && matches!(auth_status, ProviderAuthStatus::Authenticated { .. });
 
-    let available_models = if usable {
-        if let Some(models) = live_models {
-            models
+    let (available_models, models_source) = if usable {
+        if let Some((models, source)) = live_models {
+            (models, Some(source))
         } else {
-            preset
-                .models
-                .iter()
-                .enumerate()
-                .map(|(idx, m)| ProviderModelDescriptor {
-                    model_id: m.model_id.clone(),
-                    display_name: m.display_name.clone(),
-                    provider_id: preset.provider_id.clone(),
-                    driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
-                    supports_reasoning: m.supports_reasoning,
-                    context_window_tokens: u32::try_from(m.context_window_tokens).ok(),
-                    is_default: idx == 0,
-                    source: "preset".to_owned(),
-                })
-                .collect()
+            (
+                builtin_preset_models(preset),
+                Some(ProviderModelsSource::Preset),
+            )
         }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     ProviderConnectionView {
@@ -701,7 +1042,7 @@ async fn probe_builtin_provider(
         update_available: None,
         update_supported: false,
         update_command_label: None,
-        models_source: None,
+        models_source,
         resolved_binary_path: None,
         default_command: None,
         binary_path_override: None,
@@ -719,9 +1060,51 @@ async fn probe_builtin_provider(
     }
 }
 
+fn builtin_preset_models(preset: &ProviderPresetDescriptor) -> Vec<ProviderModelDescriptor> {
+    preset
+        .models
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| ProviderModelDescriptor {
+            model_id: m.model_id.clone(),
+            display_name: m.display_name.clone(),
+            provider_id: preset.provider_id.clone(),
+            driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+            supports_reasoning: m.supports_reasoning,
+            context_window_tokens: u32::try_from(m.context_window_tokens).ok(),
+            is_default: idx == 0,
+            source: "preset".to_owned(),
+        })
+        .collect()
+}
+
 // -----------------------------------------------------------------------------
 // 外部 CLI バイナリ解決・バージョン抽出・認証プローブ（非 PII・読み取り専用）
 // -----------------------------------------------------------------------------
+
+/// パイプを途中で閉じずに EOF まで読み切り、先頭 `max_bytes` のみ保持する。
+///
+/// 出力の多い子プロセスが `SIGPIPE` / `ERROR_BROKEN_PIPE` で異常終了するのを防ぐ。
+async fn drain_stream_bounded<R>(mut stream: R, max_bytes: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::with_capacity(max_bytes.min(8 * 1024));
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let remaining = max_bytes - buf.len();
+                    let to_copy = n.min(remaining);
+                    buf.extend_from_slice(&chunk[..to_copy]);
+                }
+            }
+        }
+    }
+    buf
+}
 
 async fn run_cli_probe(
     binary: &str,
@@ -729,6 +1112,25 @@ async fn run_cli_probe(
     home_dir_env: Option<&str>,
     home_dir_override: Option<&str>,
 ) -> Option<(bool, String)> {
+    run_cli_probe_with_timeout(
+        binary,
+        args,
+        home_dir_env,
+        home_dir_override,
+        CLI_PROBE_TIMEOUT,
+        MAX_PROBE_OUTPUT_BYTES,
+    )
+    .await
+}
+
+async fn run_cli_probe_split_streams(
+    binary: &str,
+    args: &[&str],
+    home_dir_env: Option<&str>,
+    home_dir_override: Option<&str>,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Option<(bool, String, String)> {
     let mut cmd = Command::new(binary);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -749,27 +1151,19 @@ async fn run_cli_probe(
     let stderr = child.stderr.take();
 
     let mut out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout {
-            let _ = s
-                .take(MAX_PROBE_OUTPUT_BYTES as u64)
-                .read_to_end(&mut buf)
-                .await;
+        match stdout {
+            Some(s) => drain_stream_bounded(s, max_output_bytes).await,
+            None => Vec::new(),
         }
-        buf
     });
     let mut err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(s) = stderr {
-            let _ = s
-                .take(MAX_PROBE_OUTPUT_BYTES as u64)
-                .read_to_end(&mut buf)
-                .await;
+        match stderr {
+            Some(s) => drain_stream_bounded(s, max_output_bytes).await,
+            None => Vec::new(),
         }
-        buf
     });
 
-    let status = match tokio::time::timeout(CLI_PROBE_TIMEOUT, child.wait()).await {
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => status,
         _ => {
             let _ = child.kill().await;
@@ -794,14 +1188,43 @@ async fn run_cli_probe(
             Vec::new()
         }
     };
-    let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    if !stderr_bytes.is_empty() {
+
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    Some((status.success(), stdout_text, stderr_text))
+}
+
+async fn run_cli_probe_with_timeout(
+    binary: &str,
+    args: &[&str],
+    home_dir_env: Option<&str>,
+    home_dir_override: Option<&str>,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Option<(bool, String)> {
+    let (ok, mut combined, stderr_text) = run_cli_probe_split_streams(
+        binary,
+        args,
+        home_dir_env,
+        home_dir_override,
+        timeout,
+        max_output_bytes,
+    )
+    .await?;
+    if !stderr_text.is_empty() {
         if !combined.is_empty() {
             combined.push('\n');
         }
-        combined.push_str(&String::from_utf8_lossy(&stderr_bytes));
+        combined.push_str(&stderr_text);
     }
-    Some((status.success(), combined))
+    if combined.len() > max_output_bytes {
+        let mut end = max_output_bytes;
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        combined.truncate(end);
+    }
+    Some((ok, combined))
 }
 
 async fn probe_cli_version(
@@ -814,13 +1237,30 @@ async fn probe_cli_version(
     extract_semver(&output)
 }
 
-/// 出力テキストから最初の semver（例: `v0.174.0`）を抽出する。
+fn is_valid_semver_prerelease(pre: &str) -> bool {
+    !pre.is_empty()
+        && pre.split('.').all(|ident| {
+            !ident.is_empty()
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// 出力テキストから最初の semver（例: `v0.174.0`, `v1.4.2-beta.1`）を抽出する（`+build` は除外し `-prerelease` は保持）。
 pub(crate) fn extract_semver(text: &str) -> Option<String> {
     for token in text.split(|c: char| {
         c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\'')
     }) {
-        let stripped = token.strip_prefix('v').unwrap_or(token);
-        let core = stripped.split(['-', '+']).next().unwrap_or("");
+        let stripped = token
+            .strip_prefix('v')
+            .or_else(|| token.strip_prefix('V'))
+            .unwrap_or(token);
+        let without_build = stripped.split('+').next().unwrap_or("");
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (without_build, None),
+        };
         let mut parts = core.split('.');
         let (Some(maj), Some(min), Some(pat), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -834,6 +1274,11 @@ pub(crate) fn extract_semver(text: &str) -> Option<String> {
             && min.bytes().all(|b| b.is_ascii_digit())
             && pat.bytes().all(|b| b.is_ascii_digit())
         {
+            if let Some(prerelease) = pre
+                && is_valid_semver_prerelease(prerelease)
+            {
+                return Some(format!("v{core}-{prerelease}"));
+            }
             return Some(format!("v{core}"));
         }
     }
@@ -1444,6 +1889,1639 @@ fn probe_cloud_iam_auth(provider_id: &str) -> ProviderAuthStatus {
     }
 }
 
+// -----------------------------------------------------------------------------
+// 動的最新版チェック・SemVer 比較・SSRF 防御付きライブモデル取得・安全 CLI 更新
+// -----------------------------------------------------------------------------
+
+/// 外部 CLI の最新版チェック対象 npm パッケージを選定する。
+///
+/// プライマリバイナリ（例: `codex-acp`）が導入済みの場合は `preset.npm_package` を優先し、
+/// 未導入かつフォールバックバイナリ（例: `codex`）のみ導入済みの場合に `preset.version_npm_package` へフォールバックする。
+pub(crate) fn select_version_npm_package(
+    preset: &ExternalAgentPreset,
+    primary_installed: bool,
+    fallback_installed: bool,
+) -> Option<&str> {
+    if primary_installed {
+        preset
+            .npm_package
+            .as_deref()
+            .or(preset.version_npm_package.as_deref())
+    } else if fallback_installed {
+        preset
+            .version_npm_package
+            .as_deref()
+            .or(preset.npm_package.as_deref())
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrereleaseIdent {
+    Numeric(u64),
+    AlphaNum(String),
+}
+
+impl Ord for PrereleaseIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNum(_)) => Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PrereleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PrereleaseIdent>,
+}
+
+impl Ord for ParsedSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let core_ord =
+            (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch));
+        if core_ord != Ordering::Equal {
+            return core_ord;
+        }
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (false, true) => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            (false, false) => {
+                for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                    let ord = a.cmp(b);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                self.prerelease.len().cmp(&other.prerelease.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for ParsedSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let without_build = stripped.split('+').next().unwrap_or("");
+    let (core, pre_raw) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let maj = parts.next()?;
+    let min = parts.next()?;
+    let pat_opt = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let pat = pat_opt.unwrap_or("0");
+    if maj.is_empty() || min.is_empty() || pat.is_empty() {
+        return None;
+    }
+    let major = maj.parse::<u64>().ok()?;
+    let minor = min.parse::<u64>().ok()?;
+    let patch = pat.parse::<u64>().ok()?;
+
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre_raw {
+        if !is_valid_semver_prerelease(pre) {
+            return None;
+        }
+        for ident in pre.split('.') {
+            if ident.bytes().all(|b| b.is_ascii_digit()) {
+                let num = ident.parse::<u64>().ok()?;
+                prerelease.push(PrereleaseIdent::Numeric(num));
+            } else {
+                prerelease.push(PrereleaseIdent::AlphaNum(ident.to_owned()));
+            }
+        }
+    }
+
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+/// 2 つのバージョン文字列を SemVer 2.0.0 規約（プレリリース優先度含む）で大小比較する。
+///
+/// 先頭の `v`/`V`・2 桁表記（例: `1.6` → `1.6.0`）・ビルドメタデータ（`+build`）も寛容に扱う。
+pub(crate) fn compare_version_strings(current: &str, latest: &str) -> Option<std::cmp::Ordering> {
+    let cur = parse_semver(current)?;
+    let lat = parse_semver(latest)?;
+    Some(cur.cmp(&lat))
+}
+
+/// npm パッケージ名が厳格な許可パターン `^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$` に適合するか検証する。
+pub(crate) fn is_valid_npm_package_name(pkg: &str) -> bool {
+    if pkg.is_empty() || pkg.len() > 214 || pkg.contains("..") {
+        return false;
+    }
+    let is_segment = |seg: &str| -> bool {
+        let bytes = seg.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return false;
+        };
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+            return false;
+        }
+        bytes.iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    };
+
+    if let Some(rest) = pkg.strip_prefix('@') {
+        let Some((scope, name)) = rest.split_once('/') else {
+            return false;
+        };
+        if name.contains('/') {
+            return false;
+        }
+        is_segment(scope) && is_segment(name)
+    } else {
+        if pkg.contains('/') {
+            return false;
+        }
+        is_segment(pkg)
+    }
+}
+
+/// `update_args` が安全な ASCII サブコマンド引数配列か検証する（最大 4 個、シェルメタ文字不可）。
+pub(crate) fn is_valid_update_args(args: &[String]) -> bool {
+    if args.is_empty() || args.len() > 4 {
+        return false;
+    }
+    args.iter().all(|arg| {
+        !arg.is_empty()
+            && arg.len() <= 64
+            && arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// `registry.npmjs.org` の最新版取得 URL を構築する（HTTPS 固定・ホスト厳格一致）。
+pub(crate) fn build_npm_registry_latest_url(pkg: &str) -> Result<Url, String> {
+    if !is_valid_npm_package_name(pkg) {
+        return Err(format!("invalid npm package name: {pkg}"));
+    }
+    let raw = format!("https://{NPM_REGISTRY_HOST}/{pkg}/latest");
+    let parsed = Url::parse(&raw).map_err(|err| format!("invalid npm registry url: {err}"))?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some(NPM_REGISTRY_HOST) {
+        return Err("npm registry URL host/scheme mismatch".to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("npm registry URL must not have query or fragment".to_owned());
+    }
+    Ok(parsed)
+}
+
+async fn store_latest_version_if_generation_matches(
+    cache: &Arc<RwLock<HashMap<String, CachedLatestVersion>>>,
+    cache_generation: &AtomicU64,
+    start_gen: u64,
+    pkg: &str,
+    version: Option<String>,
+    now_ms: u64,
+) -> bool {
+    let mut guard = cache.write().await;
+    if cache_generation.load(Ordering::Acquire) == start_gen {
+        guard.insert(
+            pkg.to_owned(),
+            CachedLatestVersion {
+                version,
+                fetched_at_ms: now_ms,
+            },
+        );
+        true
+    } else {
+        false
+    }
+}
+
+async fn fetch_latest_npm_version_cached(
+    pkg: &str,
+    runtime: &ProbeRuntime,
+    now_ms: u64,
+) -> Option<String> {
+    if !is_valid_npm_package_name(pkg) {
+        return None;
+    }
+    if !runtime.bypass_aux_cache {
+        let guard = runtime.latest_version_cache.read().await;
+        if let Some(entry) = guard.get(pkg)
+            && now_ms.saturating_sub(entry.fetched_at_ms) < LATEST_VERSION_CACHE_TTL_MS
+        {
+            return entry.version.clone();
+        }
+    }
+
+    let version = fetch_latest_npm_version(pkg).await;
+    // 成功時かつキャッシュ世代一致時のみ 30 分キャッシュし、オフライン・一時障害時は次回の明示更新で再試行できるようにする。
+    if version.is_some() {
+        let _ = store_latest_version_if_generation_matches(
+            &runtime.latest_version_cache,
+            &runtime.cache_generation,
+            runtime.start_gen,
+            pkg,
+            version.clone(),
+            now_ms,
+        )
+        .await;
+    }
+    version
+}
+
+async fn fetch_latest_npm_version(pkg: &str) -> Option<String> {
+    let url = build_npm_registry_latest_url(pkg).ok()?;
+    let json = fetch_bounded_json_ssrf_safe(
+        &url,
+        false,
+        &[("accept", "application/json")],
+        REMOTE_PROBE_TIMEOUT,
+        MAX_NPM_REGISTRY_RESPONSE_BYTES,
+    )
+    .await
+    .ok()?;
+    json.get("version")
+        .and_then(Value::as_str)
+        .and_then(extract_semver)
+}
+
+fn is_blocked_lan_endpoint_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_this_network = octets[0] == 0; // 0.0.0.0/8
+    // Alibaba Cloud メタデータエンドポイント（100.100.100.200）のみ遮断し、
+    // その他の 100.64.0.0/10（Tailscale 等）は openai-compatible 用に維持する。
+    let is_alibaba_imds = octets == [100, 100, 100, 200];
+    is_this_network
+        || is_alibaba_imds
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
+fn is_blocked_lan_endpoint_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_lan_endpoint_ipv4(v4);
+    }
+    let segments = ip.segments();
+    if segments[0..6] == [0, 0, 0, 0, 0, 0] && (segments[6] != 0 || segments[7] > 1) {
+        let v4 = Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            (segments[6] & 0xff) as u8,
+            (segments[7] >> 8) as u8,
+            (segments[7] & 0xff) as u8,
+        );
+        return is_blocked_lan_endpoint_ipv4(v4);
+    }
+    let is_link_local = (segments[0] & 0xffc0) == 0xfe80; // fe80::/10
+    let is_aws_imds_v6 = segments[0] == 0xfd00 && segments[1] == 0x0ec2; // fd00:ec2::/32
+    let is_nat64_well_known =
+        segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0];
+    let is_nat64_local = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
+    let is_ipv4_translated =
+        segments[0..4] == [0, 0, 0, 0] && segments[4] == 0xffff && segments[5] == 0;
+
+    ip.is_unspecified()
+        || ip.is_multicast()
+        || is_link_local
+        || is_aws_imds_v6
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_ipv4_translated
+}
+
+pub(crate) fn is_blocked_lan_endpoint_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_lan_endpoint_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_lan_endpoint_ipv6(v6),
+    }
+}
+
+/// DNS 固定・リダイレクト禁止・応答サイズ上限付きの SSRF 防御 HTTP JSON フェッチャ。
+async fn fetch_bounded_json_ssrf_safe(
+    url: &Url,
+    allow_private_lan: bool,
+    headers: &[(&str, &str)],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Value, String> {
+    let validated =
+        validate_provider_endpoint_url(url.as_str(), false).map_err(|err| err.to_string())?;
+    if !allow_private_lan && validated.scheme() != "https" {
+        return Err(format!(
+            "HTTPS is required for remote endpoint (got '{}')",
+            validated.scheme()
+        ));
+    }
+
+    let port = validated.port_or_known_default().unwrap_or(443);
+    let host_for_lookup = match validated.host() {
+        Some(Host::Domain(domain)) => domain.trim_end_matches('.').to_owned(),
+        Some(Host::Ipv4(v4)) => v4.to_string(),
+        Some(Host::Ipv6(v6)) => v6.to_string(),
+        None => return Err("endpoint URL must contain a host".to_owned()),
+    };
+
+    let resolved_addrs: Vec<SocketAddr> = tokio::net::lookup_host((host_for_lookup.as_str(), port))
+        .await
+        .map_err(|err| format!("failed to resolve host: {err}"))?
+        .collect();
+    if resolved_addrs.is_empty() {
+        return Err("host resolved to no IP addresses".to_owned());
+    }
+
+    for addr in &resolved_addrs {
+        if allow_private_lan {
+            if is_blocked_lan_endpoint_ip(addr.ip()) {
+                return Err(format!(
+                    "SSRF blocked: metadata/reserved IP is not allowed ({})",
+                    addr.ip()
+                ));
+            }
+        } else {
+            validate_resolved_ip_not_private(addr.ip()).map_err(|err| err.to_string())?;
+        }
+    }
+
+    let mut client_builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(Policy::none());
+    if allow_private_lan {
+        client_builder = client_builder.no_proxy();
+    }
+    if let Some(Host::Domain(domain)) = validated.host() {
+        client_builder = client_builder.resolve_to_addrs(domain, &resolved_addrs);
+    }
+    let client = client_builder
+        .build()
+        .map_err(|err| format!("failed to build HTTP client: {err}"))?;
+
+    let mut req = client.get(validated);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|err| format!("HTTP request failed: {err}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP error status {}", resp.status()));
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| format!("failed to read HTTP response: {err}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("HTTP response exceeded {max_bytes} byte limit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice(&body).map_err(|err| format!("invalid JSON response: {err}"))
+}
+
+pub(crate) fn build_provider_models_url(base_endpoint: &str) -> Result<Url, String> {
+    let mut parsed =
+        validate_provider_endpoint_url(base_endpoint, false).map_err(|err| err.to_string())?;
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    let models_path = if trimmed_path.ends_with("/models") {
+        trimmed_path.to_owned()
+    } else {
+        format!("{trimmed_path}/models")
+    };
+    parsed.set_path(&models_path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed)
+}
+
+/// API キー原値を一切含まないライブモデルキャッシュ用フィンガープリントを生成する。
+pub(crate) fn build_live_models_cache_fingerprint(
+    endpoint: &str,
+    api_key: &str,
+    cache_gen: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nexum-live-models-v1:");
+    hasher.update(api_key.as_bytes());
+    let key_digest = hex::encode(hasher.finalize());
+    format!("{}|key:{key_digest}|gen:{cache_gen}", endpoint.trim())
+}
+
+async fn store_live_models_if_generation_matches(
+    cache: &Arc<RwLock<HashMap<String, CachedLiveModels>>>,
+    cache_generation: &AtomicU64,
+    start_gen: u64,
+    provider_id: &str,
+    entry: CachedLiveModels,
+) -> bool {
+    let mut guard = cache.write().await;
+    if cache_generation.load(Ordering::Acquire) == start_gen {
+        guard.insert(provider_id.to_owned(), entry);
+        true
+    } else {
+        false
+    }
+}
+
+async fn discover_live_builtin_models_cached(
+    preset: &ProviderPresetDescriptor,
+    effective_endpoint: Option<&str>,
+    api_key: &str,
+    runtime: &ProbeRuntime,
+    now_ms: u64,
+) -> Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)> {
+    let endpoint = effective_endpoint?;
+    let fingerprint = build_live_models_cache_fingerprint(endpoint, api_key, runtime.start_gen);
+    if !runtime.bypass_aux_cache {
+        let guard = runtime.live_models_cache.read().await;
+        if let Some(entry) = guard.get(&preset.provider_id)
+            && entry.fingerprint == fingerprint
+            && now_ms.saturating_sub(entry.fetched_at_ms) < LIVE_MODELS_CACHE_TTL_MS
+        {
+            return Some((entry.models.clone(), entry.source));
+        }
+    }
+
+    let discovered = discover_live_builtin_models(preset, endpoint, api_key).await?;
+    let _ = store_live_models_if_generation_matches(
+        &runtime.live_models_cache,
+        &runtime.cache_generation,
+        runtime.start_gen,
+        &preset.provider_id,
+        CachedLiveModels {
+            models: discovered.0.clone(),
+            source: discovered.1,
+            fetched_at_ms: now_ms,
+            fingerprint,
+        },
+    )
+    .await;
+    Some(discovered)
+}
+
+fn live_models_adapter_request_config(adapter_kind: ProviderAdapterKind) -> Option<bool> {
+    match adapter_kind {
+        ProviderAdapterKind::OpenAi
+        | ProviderAdapterKind::Anthropic
+        | ProviderAdapterKind::Gemini
+        | ProviderAdapterKind::OpenRouter => Some(false),
+        ProviderAdapterKind::OpenAiCompatible => Some(true),
+        ProviderAdapterKind::Ollama
+        | ProviderAdapterKind::Bedrock
+        | ProviderAdapterKind::Vertex => None,
+    }
+}
+
+pub(crate) fn parse_live_builtin_models_by_adapter(
+    preset: &ProviderPresetDescriptor,
+    json: &Value,
+) -> Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)> {
+    match preset.adapter_kind {
+        ProviderAdapterKind::OpenAi => parse_openai_models_json(preset, json),
+        ProviderAdapterKind::Anthropic => parse_anthropic_models_json(preset, json),
+        ProviderAdapterKind::Gemini => parse_gemini_models_json(preset, json),
+        ProviderAdapterKind::OpenRouter => parse_openrouter_models_json(preset, json),
+        ProviderAdapterKind::OpenAiCompatible => parse_openai_compatible_models_json(preset, json),
+        ProviderAdapterKind::Ollama
+        | ProviderAdapterKind::Bedrock
+        | ProviderAdapterKind::Vertex => None,
+    }
+}
+
+async fn discover_live_builtin_models(
+    preset: &ProviderPresetDescriptor,
+    effective_endpoint: &str,
+    api_key: &str,
+) -> Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)> {
+    let allow_private_lan = live_models_adapter_request_config(preset.adapter_kind)?;
+    let url = build_provider_models_url(effective_endpoint).ok()?;
+    let bearer = format!("Bearer {api_key}");
+
+    let headers: Vec<(&str, &str)> = match preset.adapter_kind {
+        ProviderAdapterKind::OpenAi
+        | ProviderAdapterKind::OpenRouter
+        | ProviderAdapterKind::OpenAiCompatible => vec![
+            ("authorization", bearer.as_str()),
+            ("accept", "application/json"),
+        ],
+        ProviderAdapterKind::Anthropic => vec![
+            ("x-api-key", api_key),
+            ("anthropic-version", "2023-06-01"),
+            ("accept", "application/json"),
+        ],
+        ProviderAdapterKind::Gemini => {
+            vec![("x-goog-api-key", api_key), ("accept", "application/json")]
+        }
+        ProviderAdapterKind::Ollama
+        | ProviderAdapterKind::Bedrock
+        | ProviderAdapterKind::Vertex => {
+            return None;
+        }
+    };
+
+    let json = fetch_bounded_json_ssrf_safe(
+        &url,
+        allow_private_lan,
+        &headers,
+        REMOTE_PROBE_TIMEOUT,
+        MAX_LIVE_MODELS_RESPONSE_BYTES,
+    )
+    .await
+    .ok()?;
+
+    parse_live_builtin_models_by_adapter(preset, &json)
+}
+
+fn derive_model_display_name(model_id: &str) -> String {
+    let cleaned = model_id.rsplit('/').next().unwrap_or(model_id).trim();
+    if cleaned.is_empty() {
+        return model_id.to_owned();
+    }
+    cleaned
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "gpt" => "GPT".to_owned(),
+            "claude" => "Claude".to_owned(),
+            "gemini" => "Gemini".to_owned(),
+            "pro" => "Pro".to_owned(),
+            "flash" => "Flash".to_owned(),
+            "mini" => "mini".to_owned(),
+            "nano" => "nano".to_owned(),
+            "codex" => "Codex".to_owned(),
+            "sonnet" => "Sonnet".to_owned(),
+            "opus" => "Opus".to_owned(),
+            "haiku" => "Haiku".to_owned(),
+            _ => part.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_relevant_openai_model(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    let allowed_prefix = ["gpt-", "o1", "o3", "o4", "chatgpt-"]
+        .iter()
+        .any(|p| lower.starts_with(p));
+    if !allowed_prefix {
+        return false;
+    }
+    let excluded = [
+        "embedding",
+        "tts",
+        "whisper",
+        "dall-e",
+        "moderation",
+        "audio",
+        "realtime",
+        "transcribe",
+        "search-preview",
+        "instruct",
+        "babbage",
+        "davinci",
+    ];
+    !excluded.iter().any(|bad| lower.contains(bad))
+}
+
+fn merge_builtin_live_models(
+    preset: &ProviderPresetDescriptor,
+    live_entries: Vec<(String, Option<String>, Option<u32>)>,
+) -> Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)> {
+    if live_entries.is_empty() {
+        return None;
+    }
+    let mut merged = builtin_preset_models(preset);
+    let mut seen: HashSet<String> = merged.iter().map(|m| m.model_id.clone()).collect();
+
+    for (model_id, display_name_opt, ctx_opt) in live_entries {
+        if model_id.trim().is_empty() || !seen.insert(model_id.clone()) {
+            continue;
+        }
+        let lower = model_id.to_ascii_lowercase();
+        let supports_reasoning = lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+            || lower.contains("thinking")
+            || lower.contains("reasoner");
+        merged.push(ProviderModelDescriptor {
+            display_name: display_name_opt
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| derive_model_display_name(&model_id)),
+            model_id,
+            provider_id: preset.provider_id.clone(),
+            driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+            supports_reasoning,
+            context_window_tokens: ctx_opt,
+            is_default: false,
+            source: "live_probe".to_owned(),
+        });
+    }
+
+    Some((merged, ProviderModelsSource::Hybrid))
+}
+
+pub(crate) fn parse_openai_models_json(
+    preset: &ProviderPresetDescriptor,
+    json: &Value,
+) -> Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)> {
+    let data = json.get("data")?.as_array()?;
+    let mut live: Vec<(String, Option<String>, Option<u32>)> = data
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && is_relevant_openai_model(id))
+        .map(|id| (id.to_owned(), None, None))
+        .collect();
+    live.sort_by(|a, b| a.0.cmp(&b.0));
+    merge_builtin_live_models(preset, live)
+}
+
+pub(crate) fn parse_anthropic_models_json(
+    preset: &ProviderPresetDescriptor,
+    json: &Value,
+) -> Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)> {
+    let data = json.get("data")?.as_array()?;
+    let live: Vec<(String, Option<String>, Option<u32>)> = data
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id")?.as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let display = item
+                .get("display_name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned());
+            Some((id.to_owned(), display, None))
+        })
+        .collect();
+    merge_builtin_live_models(preset, live)
+}
+
+pub(crate) fn parse_gemini_models_json(
+    preset: &ProviderPresetDescriptor,
+    json: &Value,
+) -> Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)> {
+    let models = json.get("models")?.as_array()?;
+    let live: Vec<(String, Option<String>, Option<u32>)> = models
+        .iter()
+        .filter_map(|item| {
+            let methods = item.get("supportedGenerationMethods")?.as_array()?;
+            let supports_gen = methods
+                .iter()
+                .any(|m| m.as_str() == Some("generateContent"));
+            if !supports_gen {
+                return None;
+            }
+            let raw_name = item.get("name")?.as_str()?.trim();
+            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
+            if id.is_empty() {
+                return None;
+            }
+            let lower = id.to_ascii_lowercase();
+            if ["embedding", "aqa", "imagen", "veo"]
+                .iter()
+                .any(|bad| lower.contains(bad))
+            {
+                return None;
+            }
+            let display = item
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned());
+            let ctx = item
+                .get("inputTokenLimit")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            Some((id.to_owned(), display, ctx))
+        })
+        .collect();
+    merge_builtin_live_models(preset, live)
+}
+
+pub(crate) fn parse_openrouter_models_json(
+    preset: &ProviderPresetDescriptor,
+    json: &Value,
+) -> Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)> {
+    let data = json.get("data")?.as_array()?;
+    let preset_ids: HashSet<&str> = preset.models.iter().map(|m| m.model_id.as_str()).collect();
+
+    let mut priority_entries = Vec::new();
+    let mut other_entries = Vec::new();
+    for item in data {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() {
+            continue;
+        }
+        let display = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned());
+        let ctx = item
+            .get("context_length")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let entry = (id.to_owned(), display, ctx);
+        if preset_ids.contains(id) {
+            priority_entries.push(entry);
+        } else {
+            other_entries.push(entry);
+        }
+    }
+
+    priority_entries.extend(other_entries);
+    priority_entries.truncate(MAX_OPENROUTER_LIVE_MODELS);
+    merge_builtin_live_models(preset, priority_entries)
+}
+
+pub(crate) fn parse_openai_compatible_models_json(
+    preset: &ProviderPresetDescriptor,
+    json: &Value,
+) -> Option<(Vec<ProviderModelDescriptor>, ProviderModelsSource)> {
+    let data = json.get("data")?.as_array()?;
+    let mut seen = HashSet::new();
+    let mut live_models = Vec::new();
+    for item in data {
+        let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let is_default = live_models.is_empty();
+        live_models.push(ProviderModelDescriptor {
+            model_id: id.to_owned(),
+            display_name: id.to_owned(),
+            provider_id: preset.provider_id.clone(),
+            driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+            supports_reasoning: false,
+            context_window_tokens: None,
+            is_default,
+            source: "live_probe".to_owned(),
+        });
+    }
+    if live_models.is_empty() {
+        None
+    } else {
+        Some((live_models, ProviderModelsSource::Live))
+    }
+}
+
+fn is_iso_timestamp_like(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 10
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_valid_cli_model_id(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 128 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    // 末尾が `:` や `.` のラベル・文末トークンを除外
+    if matches!(bytes[bytes.len() - 1], b':' | b'.') {
+        return false;
+    }
+    // URL・純粋数値・SemVer・ISO 日時を除外
+    if token.contains("://")
+        || bytes.iter().all(u8::is_ascii_digit)
+        || parse_semver(token).is_some()
+        || is_iso_timestamp_like(token)
+    {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+    {
+        return false;
+    }
+    // 一般的な英語単語（"Fetching", "Available" 等）を誤検知しないよう、
+    // 区切り記号または数字を 1 文字以上含む識別子に限定する。
+    bytes
+        .iter()
+        .any(|&b| b.is_ascii_digit() || matches!(b, b'-' | b'/' | b'.' | b':'))
+}
+
+fn is_prose_continuation(rest_after_token: &str) -> bool {
+    // タブ区切り・複数スペース区切りの表形式は説明付きモデル行として許可する。
+    if rest_after_token.starts_with('\t') || rest_after_token.starts_with("  ") {
+        return false;
+    }
+    let trimmed = rest_after_token.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with('(')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('—')
+    {
+        return false;
+    }
+    // 単一スペースの後に通常の散文（動詞・前置詞など）が続く行はログ・注意文として除外する。
+    true
+}
+
+/// 外部 CLI のモデル一覧出力（`stdout` のみ、例: `agy models`, `opencode models`）から有効なモデル ID を抽出する。
+pub(crate) fn parse_cli_models_output(output: &str) -> Vec<String> {
+    let cleaned = strip_ansi_escape_codes(output);
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if [
+            "fetching",
+            "available",
+            "loading",
+            "error:",
+            "warning:",
+            "deprecationwarning:",
+            "note:",
+            "tip:",
+            "info:",
+            "provider:",
+            "default:",
+            "usage:",
+            "models:",
+            "---",
+            "===",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        {
+            continue;
+        }
+
+        let (is_bullet, effective_line) = if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+        {
+            (true, rest.trim_start())
+        } else {
+            (false, line)
+        };
+
+        let Some(candidate) = effective_line.split_whitespace().next() else {
+            continue;
+        };
+        if !is_valid_cli_model_id(candidate) {
+            continue;
+        }
+        let rest = &effective_line[candidate.len()..];
+        if !is_bullet && !rest.is_empty() && is_prose_continuation(rest) {
+            continue;
+        }
+        if seen.insert(candidate.to_owned()) {
+            results.push(candidate.to_owned());
+        }
+    }
+
+    results
+}
+
+async fn resolve_external_agent_models(
+    preset: &ExternalAgentPreset,
+    resolved_binary: Option<&str>,
+    home_dir_override: Option<&str>,
+    runtime: &ProbeRuntime,
+    now_ms: u64,
+) -> (Vec<ProviderModelDescriptor>, ProviderModelsSource) {
+    let mut models: Vec<ProviderModelDescriptor> = preset
+        .models
+        .iter()
+        .map(|m| ProviderModelDescriptor {
+            model_id: m.model_id.clone(),
+            display_name: m.display_name.clone(),
+            provider_id: preset.id.clone(),
+            driver_id: preset.id.clone(),
+            supports_reasoning: m.supports_reasoning,
+            context_window_tokens: m.context_window_tokens,
+            is_default: m.is_default,
+            source: "driver_catalog".to_owned(),
+        })
+        .collect();
+    let had_presets = !models.is_empty();
+    let mut has_live = false;
+
+    if let (Some(args), Some(bin)) = (preset.models_args.as_ref(), resolved_binary)
+        && is_valid_update_args(args)
+    {
+        let fingerprint = format!(
+            "{bin}|{}|gen:{}",
+            home_dir_override.unwrap_or(""),
+            runtime.start_gen
+        );
+        let cached = if runtime.bypass_aux_cache {
+            None
+        } else {
+            let guard = runtime.live_models_cache.read().await;
+            guard.get(&preset.id).and_then(|entry| {
+                if entry.fingerprint == fingerprint
+                    && now_ms.saturating_sub(entry.fetched_at_ms) < LIVE_MODELS_CACHE_TTL_MS
+                {
+                    Some(entry.models.clone())
+                } else {
+                    None
+                }
+            })
+        };
+
+        let cli_discovered = if let Some(cached_models) = cached {
+            cached_models
+        } else {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            // モデル一覧プローブは stderr の警告・ログ混入を防ぐため stdout のみ解析する。
+            let probed = match run_cli_probe_split_streams(
+                bin,
+                &arg_refs,
+                preset.home_dir_env.as_deref(),
+                home_dir_override,
+                CLI_MODELS_PROBE_TIMEOUT,
+                MAX_PROBE_OUTPUT_BYTES,
+            )
+            .await
+            {
+                Some((true, stdout_only, _stderr)) => {
+                    let ids = parse_cli_models_output(&stdout_only);
+                    ids.into_iter()
+                        .map(|id| ProviderModelDescriptor {
+                            display_name: derive_model_display_name(&id),
+                            model_id: id,
+                            provider_id: preset.id.clone(),
+                            driver_id: preset.id.clone(),
+                            supports_reasoning: false,
+                            context_window_tokens: None,
+                            is_default: false,
+                            source: "live_probe".to_owned(),
+                        })
+                        .collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            };
+            if !probed.is_empty() {
+                let _ = store_live_models_if_generation_matches(
+                    &runtime.live_models_cache,
+                    &runtime.cache_generation,
+                    runtime.start_gen,
+                    &preset.id,
+                    CachedLiveModels {
+                        models: probed.clone(),
+                        source: if had_presets {
+                            ProviderModelsSource::Hybrid
+                        } else {
+                            ProviderModelsSource::Live
+                        },
+                        fetched_at_ms: now_ms,
+                        fingerprint,
+                    },
+                )
+                .await;
+            }
+            probed
+        };
+
+        if !cli_discovered.is_empty() {
+            has_live = true;
+            let mut seen: HashSet<String> = models.iter().map(|m| m.model_id.clone()).collect();
+            for item in cli_discovered {
+                if seen.insert(item.model_id.clone()) {
+                    models.push(item);
+                }
+            }
+        }
+    }
+
+    let observed = {
+        let guard = runtime.observed_driver_models.read().await;
+        guard.get(&preset.id).cloned().unwrap_or_default()
+    };
+    if !observed.is_empty() {
+        has_live = true;
+        let mut seen: HashSet<String> = models.iter().map(|m| m.model_id.clone()).collect();
+        for item in observed {
+            if seen.insert(item.model_id.clone()) {
+                models.push(item);
+            }
+        }
+    }
+
+    if !models.is_empty() && !models.iter().any(|m| m.is_default) {
+        models[0].is_default = true;
+    }
+
+    let source = match (has_live, had_presets) {
+        (true, true) => ProviderModelsSource::Hybrid,
+        (true, false) => ProviderModelsSource::Live,
+        (false, _) => ProviderModelsSource::Preset,
+    };
+    (models, source)
+}
+
+/// 許可リスト方式で解決された CLI 更新コマンド計画（シェル補間一切なし）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CliUpdatePlan {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub command_display: String,
+    pub apply_home_dir_env: bool,
+}
+
+/// 外部 CLI プリセットと解決済みバイナリから安全な CLI 更新計画を構築する。
+pub(crate) fn resolve_cli_update_plan(
+    preset: &ExternalAgentPreset,
+    resolved_primary: Option<&Path>,
+    version_fallback_installed: bool,
+    resolved_npm: Option<&Path>,
+) -> Option<CliUpdatePlan> {
+    if let (Some(update_args), Some(primary_bin)) = (preset.update_args.as_ref(), resolved_primary)
+        && is_valid_update_args(update_args)
+    {
+        return Some(CliUpdatePlan {
+            program: primary_bin.to_path_buf(),
+            args: update_args.clone(),
+            command_display: format!("{} {}", preset.command, update_args.join(" ")),
+            apply_home_dir_env: true,
+        });
+    }
+
+    if let (Some(npm_pkg), Some(npm_bin)) = (preset.npm_package.as_deref(), resolved_npm)
+        && (resolved_primary.is_some() || version_fallback_installed)
+        && is_valid_npm_package_name(npm_pkg)
+    {
+        let pkg_spec = format!("{npm_pkg}@latest");
+        return Some(CliUpdatePlan {
+            program: npm_bin.to_path_buf(),
+            args: vec!["install".to_owned(), "-g".to_owned(), pkg_spec.clone()],
+            command_display: format!("npm install -g {pkg_spec}"),
+            apply_home_dir_env: false,
+        });
+    }
+
+    None
+}
+
+async fn execute_cli_update_command(
+    plan: &CliUpdatePlan,
+    home_dir_env: Option<&str>,
+    home_dir_override: Option<&str>,
+) -> (bool, String) {
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    sanitize_plan_cli_env(&mut cmd);
+    if plan.apply_home_dir_env
+        && apply_home_dir_env(&mut cmd, home_dir_env, home_dir_override).is_err()
+    {
+        return (false, "invalid home_dir override".to_owned());
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return (false, "failed to spawn CLI update process".to_owned());
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let mut out_task = tokio::spawn(async move {
+        match stdout {
+            Some(s) => drain_stream_bounded(s, MAX_CLI_UPDATE_OUTPUT_BYTES).await,
+            None => Vec::new(),
+        }
+    });
+    let mut err_task = tokio::spawn(async move {
+        match stderr {
+            Some(s) => drain_stream_bounded(s, MAX_CLI_UPDATE_OUTPUT_BYTES).await,
+            None => Vec::new(),
+        }
+    });
+
+    let status = match tokio::time::timeout(CLI_UPDATE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(_)) => {
+            out_task.abort();
+            err_task.abort();
+            return (false, "CLI update process failed".to_owned());
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            return (false, "CLI update timed out after 120 seconds".to_owned());
+        }
+    };
+
+    let stdout_bytes = match tokio::time::timeout(CLI_PIPE_DRAIN_TIMEOUT, &mut out_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            out_task.abort();
+            Vec::new()
+        }
+    };
+    let stderr_bytes = match tokio::time::timeout(CLI_PIPE_DRAIN_TIMEOUT, &mut err_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            err_task.abort();
+            Vec::new()
+        }
+    };
+
+    let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    if !stderr_bytes.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(&stderr_bytes));
+    }
+    if combined.len() > MAX_CLI_UPDATE_OUTPUT_BYTES {
+        let mut end = MAX_CLI_UPDATE_OUTPUT_BYTES;
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        combined.truncate(end);
+    }
+
+    (status.success(), combined)
+}
+
+fn strip_ansi_escape_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if !c.is_control() || matches!(c, '\n' | '\r' | '\t') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if let Some(rel) = input[i..].find("://") {
+            let scheme_end = i + rel + 3;
+            out.push_str(&input[i..scheme_end]);
+            let rest = &input[scheme_end..];
+            let span_len = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '/' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')
+                })
+                .unwrap_or(rest.len());
+            let authority = &rest[..span_len];
+            if let Some(at_pos) = authority.rfind('@') {
+                out.push_str("[redacted]@");
+                out.push_str(&authority[at_pos + 1..]);
+            } else {
+                out.push_str(authority);
+            }
+            i = scheme_end + span_len;
+        } else {
+            out.push_str(&input[i..]);
+            break;
+        }
+    }
+    out
+}
+
+fn is_path_delimiter(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')
+}
+
+fn is_preceded_by_boundary(s: &str, idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    s[..idx]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_ascii_alphanumeric())
+}
+
+fn consume_windows_path(rest: &str, closing_quote: Option<char>) -> usize {
+    if let Some(q) = closing_quote {
+        return rest.find([q, '\n', '\r']).unwrap_or(rest.len());
+    }
+    let bytes = rest.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() {
+        let ch = rest[end..].chars().next().unwrap_or('\0');
+        if matches!(
+            ch,
+            '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | '\n' | '\r'
+        ) {
+            break;
+        }
+        if ch.is_whitespace() {
+            if ch != ' ' {
+                break;
+            }
+            // Windows ユーザーディレクトリ等の空白（例: `C:\Users\John Doe\AppData\...`）を
+            // 後続に `\` または `/` が出現する場合のみ継続消費する。
+            let ahead = &rest[end + 1..];
+            let delim_pos = ahead
+                .find(|c: char| {
+                    matches!(
+                        c,
+                        '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';' | '\n' | '\r'
+                    )
+                })
+                .unwrap_or(ahead.len());
+            let segment = &ahead[..delim_pos];
+            if let Some(sep_pos) = segment.find(['\\', '/'])
+                && segment[..sep_pos].matches(' ').count() <= 2
+            {
+                end += 1 + sep_pos + 1;
+                continue;
+            }
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    end
+}
+
+fn redact_local_abs_paths(input: &str) -> String {
+    const UNIX_ROOTS: &[&str] = &[
+        "/Users/", "/home/", "/tmp/", "/var/", "/opt/", "/usr/", "/etc/",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &input[i..];
+
+        // 1. file:///... URI
+        if rest.len() >= 8
+            && rest[..8].eq_ignore_ascii_case("file:///")
+            && is_preceded_by_boundary(input, i)
+        {
+            let prev_quote = if i > 0 {
+                input[..i]
+                    .chars()
+                    .next_back()
+                    .filter(|c| matches!(c, '"' | '\''))
+            } else {
+                None
+            };
+            let after_scheme = &rest[8..];
+            let consumed = if after_scheme.len() >= 3
+                && after_scheme.as_bytes()[0].is_ascii_alphabetic()
+                && after_scheme.as_bytes()[1] == b':'
+                && matches!(after_scheme.as_bytes()[2], b'/' | b'\\')
+            {
+                8 + consume_windows_path(after_scheme, prev_quote)
+            } else {
+                rest.find(is_path_delimiter).unwrap_or(rest.len())
+            };
+            out.push_str("[PATH]");
+            i += consumed;
+            continue;
+        }
+
+        // 2. Windows ドライブ絶対パス（例: `C:\Users\John Doe\...`, `USERPROFILE=C:\Users\...`）
+        if rest.len() >= 3
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && is_preceded_by_boundary(input, i)
+        {
+            let prev_quote = if i > 0 {
+                input[..i]
+                    .chars()
+                    .next_back()
+                    .filter(|c| matches!(c, '"' | '\''))
+            } else {
+                None
+            };
+            let consumed = consume_windows_path(rest, prev_quote);
+            out.push_str("[PATH]");
+            i += consumed;
+            continue;
+        }
+
+        // 3. Windows UNC パス（例: `\\server\share\path`）
+        if rest.len() >= 5
+            && bytes[i] == b'\\'
+            && bytes[i + 1] == b'\\'
+            && bytes[i + 2].is_ascii_alphanumeric()
+            && (i == 0 || bytes[i - 1] != b'\\')
+            && is_preceded_by_boundary(input, i)
+        {
+            let end = rest.find(is_path_delimiter).unwrap_or(rest.len());
+            if rest[2..end].contains('\\') {
+                out.push_str("[PATH]");
+                i += end;
+                continue;
+            }
+        }
+
+        // 4. Unix 絶対パス（例: `--prefix=/Users/...`, `HOME=/home/...`, `/tmp/...`）
+        if bytes[i] == b'/'
+            && is_preceded_by_boundary(input, i)
+            && UNIX_ROOTS.iter().any(|root| rest.starts_with(root))
+        {
+            let end = rest.find(is_path_delimiter).unwrap_or(rest.len());
+            out.push_str("[PATH]");
+            i += end;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn consume_secret_value(rest: &str) -> usize {
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return 0;
+    };
+    if matches!(first, '"' | '\'') {
+        let mut idx = first.len_utf8();
+        for c in chars {
+            idx += c.len_utf8();
+            if c == first || c == '\n' || c == '\r' {
+                break;
+            }
+        }
+        return idx;
+    }
+    rest.find(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>')
+    })
+    .unwrap_or(rest.len())
+}
+
+fn redact_secrets_in_text(input: &str) -> String {
+    const JSON_SECRET_KEYS: &[&str] = &[
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "api_key",
+        "apikey",
+        "token",
+        "secret",
+        "password",
+    ];
+    const HEADER_SECRET_KEYS: &[&str] = &["x-goog-api-key", "x-api-key"];
+    const KV_SECRET_KEYS: &[&str] = &[
+        ":_authtoken=",
+        "access_token=",
+        "refresh_token=",
+        "auth_token=",
+        "api_key=",
+        "apikey=",
+        "token=",
+        "secret=",
+        "password=",
+    ];
+    const INLINE_SECRET_PREFIXES: &[&str] = &[
+        "github_pat_",
+        "sk-",
+        "npm_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "AIza",
+        "AKIA",
+        "ASIA",
+    ];
+
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &input[i..];
+
+        // 1. JSON 形式の機密キー（例: `"Authorization": "Bearer secret"`, `"x-api-key": "secret"`, `"token": "abc"`）
+        if matches!(bytes[i], b'"' | b'\'') {
+            let quote = bytes[i] as char;
+            if let Some(close_rel) = rest[1..].find(quote) {
+                let key = &rest[1..1 + close_rel];
+                let key_lower = key.to_ascii_lowercase();
+                if JSON_SECRET_KEYS.contains(&key_lower.as_str()) {
+                    let after_key = &rest[1 + close_rel + 1..];
+                    let ws_before_colon = after_key.len() - after_key.trim_start().len();
+                    let at_colon = &after_key[ws_before_colon..];
+                    if let Some(after_colon) = at_colon.strip_prefix(':') {
+                        let ws_after_colon = after_colon.len() - after_colon.trim_start().len();
+                        let val_slice = &after_colon[ws_after_colon..];
+                        let val_len = consume_secret_value(val_slice);
+                        if val_len > 0 {
+                            let prefix_len =
+                                1 + close_rel + 1 + ws_before_colon + 1 + ws_after_colon;
+                            out.push_str(&rest[..prefix_len]);
+                            if val_slice.starts_with('"') {
+                                out.push_str("\"[REDACTED]\"");
+                            } else if val_slice.starts_with('\'') {
+                                out.push_str("'[REDACTED]'");
+                            } else {
+                                out.push_str("[REDACTED]");
+                            }
+                            i += prefix_len + val_len;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Bearer <token>
+        if rest.len() >= 7
+            && rest[..6].eq_ignore_ascii_case("bearer")
+            && rest.as_bytes()[6].is_ascii_whitespace()
+            && is_preceded_by_boundary(input, i)
+        {
+            let after_bearer = &rest[6..];
+            let ws_len = after_bearer.len() - after_bearer.trim_start().len();
+            let val_slice = &after_bearer[ws_len..];
+            let val_len = consume_secret_value(val_slice);
+            if val_len > 0 {
+                out.push_str(&rest[..6 + ws_len]);
+                out.push_str("[REDACTED]");
+                i += 6 + ws_len + val_len;
+                continue;
+            }
+        }
+
+        // 3. x-api-key[:= ]<token> / x-goog-api-key[:= ]<token>
+        if is_preceded_by_boundary(input, i)
+            && let Some(hdr) = HEADER_SECRET_KEYS.iter().find(|h| {
+                rest.len() > h.len()
+                    && rest[..h.len()].eq_ignore_ascii_case(h)
+                    && matches!(rest.as_bytes()[h.len()], b':' | b'=' | b' ')
+            })
+        {
+            let after_hdr = &rest[hdr.len()..];
+            let sep_len = if matches!(after_hdr.as_bytes()[0], b':' | b'=') {
+                1
+            } else {
+                0
+            };
+            let after_sep = &after_hdr[sep_len..];
+            let ws_len = after_sep.len() - after_sep.trim_start().len();
+            let val_slice = &after_sep[ws_len..];
+            let val_len = consume_secret_value(val_slice);
+            if val_len > 0 {
+                out.push_str(&rest[..hdr.len() + sep_len + ws_len]);
+                out.push_str("[REDACTED]");
+                i += hdr.len() + sep_len + ws_len + val_len;
+                continue;
+            }
+        }
+
+        // 4. key=value 形式（例: `:_authToken=...`, `API_KEY=...`, `TOKEN=...`, `SECRET=...`）
+        if let Some(kv) = KV_SECRET_KEYS.iter().find(|k| {
+            rest.len() >= k.len()
+                && rest[..k.len()].eq_ignore_ascii_case(k)
+                && (k.starts_with(':')
+                    || is_preceded_by_boundary(input, i)
+                    || input[..i].ends_with('_'))
+        }) {
+            let val_slice = &rest[kv.len()..];
+            let val_len = consume_secret_value(val_slice);
+            if val_len > 0 {
+                out.push_str("[REDACTED]");
+                i += kv.len() + val_len;
+                continue;
+            }
+        }
+
+        // 5. インライン秘密プレフィックス（`sk-`, `npm_`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `github_pat_`, `AIza`, `AKIA`, `ASIA`）
+        if is_preceded_by_boundary(input, i)
+            && let Some(pfx) = INLINE_SECRET_PREFIXES
+                .iter()
+                .find(|p| rest.starts_with(*p) && rest.len() > p.len())
+        {
+            let tok_len = rest
+                .find(|c: char| {
+                    !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/'))
+                })
+                .unwrap_or(rest.len());
+            if tok_len > pfx.len() {
+                out.push_str("[REDACTED]");
+                i += tok_len;
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// CLI 更新コマンドの出力から ANSI 制御文字・URL 認証情報・秘密トークン・ローカル絶対パスを除去し、400 文字以内に要約する。
+pub(crate) fn sanitize_cli_update_output(raw: &str) -> String {
+    let stripped = strip_ansi_escape_codes(raw);
+    let no_userinfo = redact_url_userinfo(&stripped);
+    let no_paths = redact_local_abs_paths(&no_userinfo);
+    let no_secrets = redact_secrets_in_text(&no_paths);
+
+    let joined = no_secrets.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= MAX_CLI_UPDATE_MESSAGE_CHARS {
+        return joined;
+    }
+    let truncated: String = joined
+        .chars()
+        .take(MAX_CLI_UPDATE_MESSAGE_CHARS.saturating_sub(1))
+        .collect();
+    format!("{truncated}…")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1517,8 +3595,12 @@ mod tests {
             Some("v2.1.15".to_owned())
         );
         assert_eq!(
-            extract_semver("gemini-cli 1.4.2-beta.1"),
-            Some("v1.4.2".to_owned())
+            extract_semver("gemini-cli 1.4.2-beta.1+build.99"),
+            Some("v1.4.2-beta.1".to_owned())
+        );
+        assert_eq!(
+            extract_semver("codex 0.174.0-alpha.1"),
+            Some("v0.174.0-alpha.1".to_owned())
         );
         assert_eq!(extract_semver("no version here"), None);
     }
@@ -1794,5 +3876,642 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn compare_version_strings_handles_prefixes_and_prereleases() {
+        use std::cmp::Ordering;
+        assert_eq!(
+            compare_version_strings("v0.174.0", "0.175.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_version_strings("V2.1.15", "v2.1.15"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_version_strings("2.2.0", "v2.1.99"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            compare_version_strings("v1.4.2-beta.1", "1.4.3+build.9"),
+            Some(Ordering::Less)
+        );
+        // SemVer 2.0.0 プレリリース優先度・2桁バージョン互換
+        assert_eq!(
+            compare_version_strings("0.174.0-alpha.1", "0.174.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_version_strings("v2.1.337", "v2.1.351"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_version_strings("v1.9.0", "v1.10.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_version_strings("1.0.0-alpha.2", "1.0.0-alpha.10"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_version_strings("1.0.0-rc.1", "1.0.0"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_version_strings("1.6", "1.6.0"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_version_strings("1.6", "1.6.1"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(compare_version_strings("invalid", "1.0.0"), None);
+    }
+
+    #[test]
+    fn npm_package_and_update_args_validation_blocks_injection() {
+        assert!(is_valid_npm_package_name("@openai/codex"));
+        assert!(is_valid_npm_package_name("@anthropic-ai/claude-code"));
+        assert!(is_valid_npm_package_name("@google/gemini-cli"));
+        assert!(is_valid_npm_package_name("simple-pkg_1.0"));
+
+        for bad_pkg in [
+            "",
+            "-flag",
+            "@scope/../evil",
+            "@scope/pkg;rm -rf /",
+            "@scope/pkg && whoami",
+            "UPPERCASE",
+            "@scope/a/b",
+            "pkg with space",
+        ] {
+            assert!(
+                !is_valid_npm_package_name(bad_pkg),
+                "expected invalid npm package: {bad_pkg}"
+            );
+            assert!(build_npm_registry_latest_url(bad_pkg).is_err());
+        }
+
+        let url = build_npm_registry_latest_url("@openai/codex").expect("valid npm url");
+        assert_eq!(
+            url.as_str(),
+            "https://registry.npmjs.org/@openai/codex/latest"
+        );
+
+        assert!(is_valid_update_args(&["update".to_owned()]));
+        assert!(is_valid_update_args(&[
+            "self-update".to_owned(),
+            "now".to_owned()
+        ]));
+        assert!(!is_valid_update_args(&[]));
+        assert!(!is_valid_update_args(&["update;whoami".to_owned()]));
+        assert!(!is_valid_update_args(&["update && id".to_owned()]));
+        assert!(!is_valid_update_args(&[
+            "a".to_owned(),
+            "b".to_owned(),
+            "c".to_owned(),
+            "d".to_owned(),
+            "e".to_owned(),
+        ]));
+    }
+
+    #[test]
+    fn resolve_cli_update_plan_respects_priority_and_hides_abs_paths() {
+        let presets = load_builtin_external_agents();
+        let claude = presets
+            .iter()
+            .find(|p| p.id == "claude-cli")
+            .expect("claude");
+        let codex = presets.iter().find(|p| p.id == "acp:codex").expect("codex");
+
+        // update_args 優先かつ command_display に絶対パスを含まない
+        let plan = resolve_cli_update_plan(
+            claude,
+            Some(Path::new("/usr/local/bin/claude")),
+            false,
+            Some(Path::new("/usr/local/bin/npm")),
+        )
+        .expect("claude update plan");
+        assert_eq!(plan.args, vec!["update"]);
+        assert_eq!(plan.command_display, "claude update");
+        assert!(!plan.command_display.contains("/usr/local/bin"));
+        assert!(plan.apply_home_dir_env);
+
+        // npm_package フォールバック（codex は update_args なし）
+        let codex_plan =
+            resolve_cli_update_plan(codex, None, true, Some(Path::new("/usr/local/bin/npm")))
+                .expect("codex npm plan");
+        assert_eq!(
+            codex_plan.args,
+            vec!["install", "-g", "@agentclientprotocol/codex-acp@latest"]
+        );
+        assert_eq!(
+            codex_plan.command_display,
+            "npm install -g @agentclientprotocol/codex-acp@latest"
+        );
+        assert!(!codex_plan.apply_home_dir_env);
+
+        // 未導入かつフォールバックも未導入なら None
+        assert!(
+            resolve_cli_update_plan(codex, None, false, Some(Path::new("/usr/local/bin/npm")))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn sanitize_cli_update_output_redacts_secrets_ansi_paths_and_caps_length() {
+        let raw = "\x1b[32mUpdated\x1b[0m using Bearer secret_tok_123 sk-proj-abc123 npm_xyz987 ghp_tok123 AIzaSyFakeKey x-api-key: mysecret token=abc C:\\Users\\example\\bin\\cli /Users/example/.local/bin/cli";
+        let sanitized = sanitize_cli_update_output(raw);
+        assert!(!sanitized.contains("\x1b"));
+        assert!(!sanitized.contains("secret_tok_123"));
+        assert!(!sanitized.contains("sk-proj-abc123"));
+        assert!(!sanitized.contains("npm_xyz987"));
+        assert!(!sanitized.contains("ghp_tok123"));
+        assert!(!sanitized.contains("AIzaSyFakeKey"));
+        assert!(!sanitized.contains("mysecret"));
+        assert!(!sanitized.contains("token=abc"));
+        assert!(!sanitized.contains("C:\\Users"));
+        assert!(!sanitized.contains("/Users/example"));
+        assert!(sanitized.contains("[REDACTED]"));
+        assert!(sanitized.contains("[PATH]"));
+
+        let long = "a".repeat(600);
+        let capped = sanitize_cli_update_output(&long);
+        assert_eq!(capped.chars().count(), MAX_CLI_UPDATE_MESSAGE_CHARS);
+        assert!(capped.ends_with('…'));
+    }
+
+    #[test]
+    fn live_model_parsers_filter_and_merge_presets_correctly() {
+        let builtin = nexum_core::presets::load_builtin_providers();
+
+        // OpenAI: 不要系除外 + プリセット維持 + Hybrid
+        let openai = builtin
+            .iter()
+            .find(|p| p.provider_id == "openai")
+            .expect("openai");
+        let openai_json = serde_json::json!({
+            "data": [
+                { "id": "gpt-5.5" },
+                { "id": "text-embedding-3-large" },
+                { "id": "gpt-4o-realtime-preview" },
+                { "id": "o4-mini" },
+                { "id": "whisper-1" },
+                { "id": "dall-e-3" }
+            ]
+        });
+        let (openai_models, openai_src) =
+            parse_openai_models_json(openai, &openai_json).expect("openai parsed");
+        assert_eq!(openai_src, ProviderModelsSource::Hybrid);
+        let ids: Vec<&str> = openai_models.iter().map(|m| m.model_id.as_str()).collect();
+        assert!(ids.contains(&"gpt-5.4"));
+        assert!(ids.contains(&"gpt-5.5"));
+        assert!(ids.contains(&"o4-mini"));
+        assert!(!ids.contains(&"text-embedding-3-large"));
+        assert!(!ids.contains(&"gpt-4o-realtime-preview"));
+        assert!(!ids.contains(&"whisper-1"));
+
+        // Anthropic
+        let anthropic = builtin
+            .iter()
+            .find(|p| p.provider_id == "anthropic")
+            .expect("anthropic");
+        let anthropic_json = serde_json::json!({
+            "data": [
+                { "id": "claude-sonnet-4-7", "display_name": "Claude Sonnet 4.7" }
+            ]
+        });
+        let (anth_models, anth_src) =
+            parse_anthropic_models_json(anthropic, &anthropic_json).expect("anthropic parsed");
+        assert_eq!(anth_src, ProviderModelsSource::Hybrid);
+        assert!(anth_models.iter().any(|m| m.model_id == "claude-sonnet-4-7" && m.display_name == "Claude Sonnet 4.7"));
+
+        // Gemini: models/ 除去・generateContent 必須・embedding/imagen/veo 除外
+        let gemini = builtin
+            .iter()
+            .find(|p| p.provider_id == "gemini")
+            .expect("gemini");
+        let gemini_json = serde_json::json!({
+            "models": [
+                {
+                    "name": "models/gemini-3.0-pro",
+                    "displayName": "Gemini 3.0 Pro",
+                    "supportedGenerationMethods": ["generateContent"],
+                    "inputTokenLimit": 2000000
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "supportedGenerationMethods": ["embedContent"]
+                },
+                {
+                    "name": "models/imagen-3.0",
+                    "supportedGenerationMethods": ["generateContent"]
+                }
+            ]
+        });
+        let (gem_models, gem_src) =
+            parse_gemini_models_json(gemini, &gemini_json).expect("gemini parsed");
+        assert_eq!(gem_src, ProviderModelsSource::Hybrid);
+        assert!(gem_models.iter().any(|m| m.model_id == "gemini-3.0-pro"));
+        assert!(!gem_models.iter().any(|m| m.model_id.contains("embedding")));
+        assert!(!gem_models.iter().any(|m| m.model_id.contains("imagen")));
+
+        // OpenRouter: 上限 80 件キャップ
+        let openrouter = builtin
+            .iter()
+            .find(|p| p.provider_id == "openrouter")
+            .expect("openrouter");
+        let or_data: Vec<Value> = (0..120)
+            .map(|i| serde_json::json!({ "id": format!("vendor/model-{i}"), "name": format!("Model {i}") }))
+            .collect();
+        let (or_models, or_src) =
+            parse_openrouter_models_json(openrouter, &serde_json::json!({ "data": or_data }))
+                .expect("openrouter parsed");
+        assert_eq!(or_src, ProviderModelsSource::Hybrid);
+        assert!(or_models.len() <= MAX_OPENROUTER_LIVE_MODELS + openrouter.models.len());
+
+        // OpenAI-Compatible: ライブ取得時は placeholder custom-model ではなく Live を返す
+        let compat = builtin
+            .iter()
+            .find(|p| p.provider_id == "openai-compatible")
+            .expect("openai-compatible");
+        let (compat_models, compat_src) = parse_openai_compatible_models_json(
+            compat,
+            &serde_json::json!({ "data": [{ "id": "local-qwen-32b" }] }),
+        )
+        .expect("compat parsed");
+        assert_eq!(compat_src, ProviderModelsSource::Live);
+        assert_eq!(compat_models.len(), 1);
+        assert_eq!(compat_models[0].model_id, "local-qwen-32b");
+    }
+
+    #[test]
+    fn cli_models_output_parser_skips_headers_and_extracts_valid_ids() {
+        let output = concat!(
+            "\x1b[1mAvailable models:\x1b[0m\n",
+            "Fetching models...\n",
+            "---\n",
+            "Note: experimental list\n",
+            "Tip: run login first\n",
+            "Info: using default profile\n",
+            "Warning: slow network\n",
+            "DeprecationWarning: old flag\n",
+            "Provider: custom-provider\n",
+            "Default: auto\n",
+            "https://example.invalid/docs/models\n",
+            "12345\n",
+            "v0.1.2\n",
+            "1.2.3\n",
+            "2026-12-17T10:00:00Z\n",
+            "foo-bar:\n",
+            "foo-bar.\n",
+            "gpt-4 is deprecated and will be removed soon\n",
+            "gemini-2.5-pro   (default)\n",
+            "- anthropic/claude-sonnet-4-6\n",
+            "Error: partial warning\n",
+            "plainword\n"
+        );
+        let ids = parse_cli_models_output(output);
+        assert_eq!(ids, vec!["gemini-2.5-pro", "anthropic/claude-sonnet-4-6"]);
+    }
+
+    #[test]
+    fn lan_ssrf_policy_allows_local_lan_and_blocks_cloud_metadata() {
+        assert!(!is_blocked_lan_endpoint_ip(IpAddr::V4(Ipv4Addr::new(
+            127, 0, 0, 1
+        ))));
+        assert!(!is_blocked_lan_endpoint_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 20
+        ))));
+        // Tailscale 等 100.64.0.0/10 は許可しつつ Alibaba Cloud IMDS (100.100.100.200) は遮断
+        assert!(!is_blocked_lan_endpoint_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 64, 0, 1
+        ))));
+        assert!(is_blocked_lan_endpoint_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 100, 100, 200
+        ))));
+        assert!(is_blocked_lan_endpoint_ip(
+            "::ffff:100.100.100.200".parse::<IpAddr>().expect("v6")
+        ));
+        assert!(is_blocked_lan_endpoint_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
+        assert!(is_blocked_lan_endpoint_ip(IpAddr::V4(Ipv4Addr::new(
+            0, 0, 0, 0
+        ))));
+        assert!(is_blocked_lan_endpoint_ip(
+            "fd00:ec2::254".parse::<IpAddr>().expect("v6")
+        ));
+        assert!(is_blocked_lan_endpoint_ip(
+            "fe80::1".parse::<IpAddr>().expect("v6")
+        ));
+    }
+
+    #[test]
+    fn select_version_npm_package_prefers_primary_and_falls_back_to_version_pkg() {
+        let presets = load_builtin_external_agents();
+        let codex = presets.iter().find(|p| p.id == "acp:codex").expect("codex");
+        // codex-acp が導入済みなら npm_package (@agentclientprotocol/codex-acp) を検査する
+        assert_eq!(
+            select_version_npm_package(codex, true, false),
+            Some("@agentclientprotocol/codex-acp")
+        );
+        assert_eq!(
+            select_version_npm_package(codex, true, true),
+            Some("@agentclientprotocol/codex-acp")
+        );
+        // codex-acp 未導入かつ codex フォールバックのみ導入済みなら version_npm_package (@openai/codex)
+        assert_eq!(
+            select_version_npm_package(codex, false, true),
+            Some("@openai/codex")
+        );
+        // いずれも未導入なら None
+        assert_eq!(select_version_npm_package(codex, false, false), None);
+    }
+
+    #[test]
+    fn sanitize_cli_update_output_redacts_urls_json_headers_inline_secrets_and_all_paths() {
+        let raw = concat!(
+            "fetch https://user:superpass@registry.example.invalid/pkg ",
+            r#"{"Authorization": "Bearer json_secret_1", "x-api-key": "json_key_2", "x-goog-api-key": "json_goog_3", "token": "json_tok_4", "api_key": "json_api_5"} "#,
+            "x-goog-api-key=inline_goog_6 ",
+            "//registry.example.invalid/:_authToken=npm_auth_7 ",
+            "MY_API_KEY=env_key_8 NPM_TOKEN=env_tok_9 APP_SECRET=env_sec_10 ",
+            "ghu_user11 ghs_srv12 github_pat_13_abc AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE ",
+            "file:///C:/Users/example/pkg ",
+            "--prefix=/Users/example/.npm-global ",
+            "HOME=/home/example ",
+            "USERPROFILE=C:\\Users\\example ",
+            "[C:\\Users\\John Doe\\AppData\\Roaming\\npm] ",
+            "\\\\fileserver\\share\\tools ",
+            "/tmp/build-123 /var/log/npm.log ok"
+        );
+        let sanitized = sanitize_cli_update_output(raw);
+
+        assert!(
+            sanitized.contains("https://[redacted]@registry.example.invalid/pkg"),
+            "userinfo not redacted: {sanitized}"
+        );
+        for leaked in [
+            "superpass",
+            "json_secret_1",
+            "json_key_2",
+            "json_goog_3",
+            "json_tok_4",
+            "json_api_5",
+            "inline_goog_6",
+            "npm_auth_7",
+            "env_key_8",
+            "env_tok_9",
+            "env_sec_10",
+            "ghu_user11",
+            "ghs_srv12",
+            "github_pat_13_abc",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ASIAIOSFODNN7EXAMPLE",
+            "file:///C:",
+            "/Users/example",
+            "/home/example",
+            "C:\\Users\\example",
+            "John Doe",
+            "AppData",
+            "\\\\fileserver",
+            "/tmp/build-123",
+            "/var/log/npm.log",
+        ] {
+            assert!(
+                !sanitized.contains(leaked),
+                "sensitive fragment `{leaked}` leaked in: {sanitized}"
+            );
+        }
+        assert!(
+            sanitized.ends_with("ok"),
+            "trailing safe text preserved: {sanitized}"
+        );
+    }
+
+    #[test]
+    fn live_builtin_models_dispatches_on_adapter_kind_for_fork_providers() {
+        let mut custom_openai = nexum_core::presets::load_builtin_providers()
+            .into_iter()
+            .find(|p| p.provider_id == "openai")
+            .expect("openai preset");
+        custom_openai.provider_id = "acme-openai".to_owned();
+        custom_openai.adapter_kind = ProviderAdapterKind::OpenAi;
+
+        assert_eq!(
+            live_models_adapter_request_config(custom_openai.adapter_kind),
+            Some(false)
+        );
+        let (models, src) = parse_live_builtin_models_by_adapter(
+            &custom_openai,
+            &serde_json::json!({ "data": [{ "id": "gpt-5.5" }] }),
+        )
+        .expect("fork openai adapter should parse live models");
+        assert_eq!(src, ProviderModelsSource::Hybrid);
+        assert!(
+            models
+                .iter()
+                .any(|m| m.model_id == "gpt-5.5" && m.provider_id == "acme-openai")
+        );
+
+        assert_eq!(
+            live_models_adapter_request_config(ProviderAdapterKind::OpenAiCompatible),
+            Some(true)
+        );
+        assert_eq!(
+            live_models_adapter_request_config(ProviderAdapterKind::Bedrock),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn aux_caches_enforce_generation_epoch_key_fingerprint_and_single_provider_eviction() {
+        let storage = SqliteStorage::open_in_memory().await.expect("open db");
+        let secrets = Arc::new(nexum_core::secrets::InMemorySecretStore::new());
+        let service = ProviderConnectionService::new(storage, secrets, Vec::new(), HashMap::new())
+            .with_remote_registry_probes(false);
+
+        let start_gen = service.current_cache_generation();
+
+        // 1. API キー指紋は生キーを含まず、キーローテーションで必ず変化する
+        let fp1 = build_live_models_cache_fingerprint(
+            "https://api.example.invalid/v1",
+            "sk-first-secret",
+            start_gen,
+        );
+        let fp2 = build_live_models_cache_fingerprint(
+            "https://api.example.invalid/v1",
+            "sk-second-secret",
+            start_gen,
+        );
+        assert_ne!(fp1, fp2);
+        assert!(!fp1.contains("sk-first-secret"));
+        assert!(!fp2.contains("sk-second-secret"));
+
+        // 2. invalidate_cache 後に古い start_gen の書き込みは latest_version_cache / live_models_cache ともに拒否される
+        service.invalidate_cache().await;
+        let stale_latest = store_latest_version_if_generation_matches(
+            &service.latest_version_cache,
+            &service.cache_generation,
+            start_gen,
+            "@openai/codex",
+            Some("v9.9.9".to_owned()),
+            1000,
+        )
+        .await;
+        assert!(!stale_latest);
+        assert!(service.latest_version_cache.read().await.is_empty());
+
+        let stale_models = store_live_models_if_generation_matches(
+            &service.live_models_cache,
+            &service.cache_generation,
+            start_gen,
+            "openai",
+            CachedLiveModels {
+                models: Vec::new(),
+                source: ProviderModelsSource::Live,
+                fetched_at_ms: 1000,
+                fingerprint: fp1,
+            },
+        )
+        .await;
+        assert!(!stale_models);
+        assert!(service.live_models_cache.read().await.is_empty());
+
+        // 3. 現行世代での書き込み後に probe_single_provider が対象エントリを破棄することを確認
+        let cur_gen = service.current_cache_generation();
+        assert!(
+            store_latest_version_if_generation_matches(
+                &service.latest_version_cache,
+                &service.cache_generation,
+                cur_gen,
+                "@agentclientprotocol/codex-acp",
+                Some("v0.9.0".to_owned()),
+                2000,
+            )
+            .await
+        );
+        assert!(
+            store_live_models_if_generation_matches(
+                &service.live_models_cache,
+                &service.cache_generation,
+                cur_gen,
+                "acp:codex",
+                CachedLiveModels {
+                    models: Vec::new(),
+                    source: ProviderModelsSource::Live,
+                    fetched_at_ms: 2000,
+                    fingerprint: "fp".to_owned(),
+                },
+            )
+            .await
+        );
+        let _ = service.probe_single_provider("acp:codex").await;
+        assert!(
+            !service
+                .latest_version_cache
+                .read()
+                .await
+                .contains_key("@agentclientprotocol/codex-acp")
+        );
+        assert!(
+            !service
+                .live_models_cache
+                .read()
+                .await
+                .contains_key("acp:codex")
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_cache_clears_observed_driver_models() {
+        let storage = SqliteStorage::open_in_memory().await.expect("open db");
+        let secrets = Arc::new(nexum_core::secrets::InMemorySecretStore::new());
+        let service = ProviderConnectionService::new(storage, secrets, Vec::new(), HashMap::new())
+            .with_remote_registry_probes(false);
+
+        service
+            .record_observed_driver_models(
+                "acp:codex",
+                vec![ProviderModelDescriptor {
+                    model_id: "gpt-5.4".to_owned(),
+                    display_name: "GPT-5.4".to_owned(),
+                    provider_id: "acp:codex".to_owned(),
+                    driver_id: "acp:codex".to_owned(),
+                    supports_reasoning: true,
+                    context_window_tokens: None,
+                    is_default: true,
+                    source: "live_session".to_owned(),
+                }],
+            )
+            .await;
+        assert!(
+            service
+                .observed_driver_models
+                .read()
+                .await
+                .contains_key("acp:codex")
+        );
+
+        service.invalidate_cache().await;
+        assert!(service.observed_driver_models.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn verbose_subprocess_drains_without_broken_pipe_and_caps_output() {
+        #[cfg(windows)]
+        let (bin, args): (&str, Vec<&str>) = (
+            "cmd",
+            vec![
+                "/C",
+                "for /L %i in (1,1,200) do @echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            ],
+        );
+        #[cfg(unix)]
+        let (bin, args): (&str, Vec<&str>) = (
+            "sh",
+            vec![
+                "-c",
+                "i=0; while [ $i -lt 200 ]; do printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n'; i=$((i+1)); done",
+            ],
+        );
+
+        let max_bytes = 256usize;
+        let (ok, output) =
+            run_cli_probe_with_timeout(bin, &args, None, None, Duration::from_secs(10), max_bytes)
+                .await
+                .expect("verbose subprocess should complete");
+        assert!(ok, "subprocess should not fail with SIGPIPE / broken pipe");
+        assert_eq!(output.len(), max_bytes);
+        assert!(output.starts_with("AAAA"));
+    }
+
+    #[tokio::test]
+    async fn cli_update_lock_returns_conflict_when_already_running() {
+        let storage = SqliteStorage::open_in_memory().await.expect("open db");
+        let secrets = Arc::new(nexum_core::secrets::InMemorySecretStore::new());
+        let service = ProviderConnectionService::new(storage, secrets, Vec::new(), HashMap::new())
+            .with_remote_registry_probes(false);
+
+        // ロックを手動で保持して同時実行競合を検証
+        service
+            .updating_providers
+            .lock()
+            .expect("lock")
+            .insert("claude-cli".to_owned());
+
+        let err = service
+            .update_provider_cli("claude-cli")
+            .await
+            .expect_err("expected conflict");
+        assert_eq!(err.0, ErrorCode::Conflict);
+
+        service
+            .updating_providers
+            .lock()
+            .expect("lock")
+            .remove("claude-cli");
     }
 }

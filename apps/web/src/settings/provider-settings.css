@@ -148,6 +148,42 @@
   font-weight: 400;
 }
 
+.nx-prov-update-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  border-radius: var(--nx-radius-full);
+  background: color-mix(in srgb, var(--nx-status-attention) 18%, transparent);
+  color: var(--nx-status-attention);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.nx-prov-latest-badge {
+  font-size: 11px;
+}
+
+.nx-prov-models-head {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-2);
+}
+
+.nx-prov-models-head h4 {
+  margin: 0;
+}
+
+.nx-prov-source-badge {
+  padding: 1px 6px;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-full);
+  color: var(--nx-text-muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+
 .nx-prov-switch {
   position: relative;
   flex: none;
