@@ -1408,7 +1408,19 @@
     "urlHint": "http:// または https:// で始まる URL",
     "modelsTitle": "利用可能なモデル",
     "modelsUnavailable": "有効化・認証後に利用可能なモデルが表示されます",
-    "modelsEmpty": "利用可能なモデルが見つかりません。"
+    "modelsEmpty": "利用可能なモデルが見つかりません。",
+    "updateNow": "今すぐ更新",
+    "updating": "更新中…",
+    "updateAvailable": "アップデート利用可能",
+    "latestVersion": "最新版: {{version}}",
+    "upToDate": "最新です",
+    "updateCommandHint": "実行コマンド: {{command}}",
+    "updateSucceeded": "CLI を更新しました（{{version}}）",
+    "updateNoChange": "すでに最新バージョンです",
+    "updateFailed": "CLI の更新に失敗しました: {{message}}",
+    "modelsSourceLive": "ライブ取得",
+    "modelsSourcePreset": "プリセット",
+    "modelsSourceHybrid": "ライブ＋プリセット"
   },
   "sessionCreate": {
     "stepWorkspace": "ワークスペース",
@@ -1782,5 +1794,52 @@
     "leaveConfirmButton": "退出する",
     "sessionCreatePeerHeader": "実行先 PC: {{name}}",
     "inboxPeerBadge": "PC: {{name}}"
+  },
+  "workspaceMissing": {
+    "badge": "消失",
+    "title": "ワークスペースディレクトリが見つかりません",
+    "description": "登録されているディレクトリ（{{path}}）が削除または移動されました。移動先のディレクトリを再指定するか、ワークスペースを解除してください。",
+    "rebindAction": "ディレクトリを再指定",
+    "recheckAction": "再確認",
+    "removeAction": "ワークスペースを解除",
+    "rebindMenuItem": "ディレクトリを再指定…",
+    "modalTitle": "ワークスペースのディレクトリを再指定",
+    "modalDescription": "移動先または新しいローカルディレクトリを指定すると、既存のセッション履歴を保持したまま紐づけを更新します。",
+    "previousPathLabel": "これまでのパス",
+    "newPathLabel": "新しいディレクトリパス",
+    "newPathPlaceholder": "/path/to/repository",
+    "browseButton": "参照…",
+    "updateNameLabel": "新しいフォルダ名に合わせてワークスペース名も更新する",
+    "submit": "再指定を適用",
+    "submitting": "更新中…",
+    "cancel": "キャンセル",
+    "conflictHint": "指定されたディレクトリはすでに別のワークスペースとして登録されています。",
+    "rebindSuccess": "ワークスペースのディレクトリを再指定しました。"
+  },
+  "worktreeMissing": {
+    "title": "紐づけられたワークツリーが見つかりません",
+    "description": "このセッションの作業ディレクトリ（{{path}}）は削除または移動されています。ワークスペースルートへ戻して再開できます。",
+    "resetAction": "ワークスペースルートへ戻す",
+    "resetting": "解除中…"
+  },
+  "errorBoundary": {
+    "appTitle": "画面の表示中に問題が発生しました",
+    "appBody": "予期しないエラーにより画面を表示できませんでした。再試行するか、アプリを再読み込みしてください。",
+    "panelTitle": "このパネルの表示中に問題が発生しました",
+    "panelBody": "パネル内で予期しないエラーが発生しました。再試行するか、パネルを閉じてください。",
+    "retry": "再試行",
+    "closePanel": "パネルを閉じる",
+    "reload": "再読み込み",
+    "resetConnection": "接続をリセット"
+  },
+  "recovery": {
+    "openProviderSettings": "プロバイダー設定を開く",
+    "openPeerGroupSettings": "PC グループ設定を開く",
+    "reconnectPeer": "PC へ再接続",
+    "rebindWorkspace": "ディレクトリを再指定",
+    "reconnectDaemon": "デーモンへ再接続",
+    "retryLoad": "再読み込み",
+    "reconnectTerminal": "ターミナルへ再接続",
+    "restartTerminal": "ターミナルを再起動"
   }
 }

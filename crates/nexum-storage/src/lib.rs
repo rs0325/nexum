@@ -2280,6 +2280,7 @@ impl TryFrom<WorkspaceRow> for WorkspaceRecord {
             sort_order: row.sort_order,
             is_collapsed: row.is_collapsed != 0,
             is_scratch: Some(row.is_scratch != 0),
+            root_missing: None,
             created_at_ms: i64_to_u64(row.created_at_ms, "workspaces.created_at_ms")?,
             updated_at_ms: i64_to_u64(row.updated_at_ms, "workspaces.updated_at_ms")?,
         })
@@ -3152,6 +3153,7 @@ mod tests {
             sort_order: 0,
             is_collapsed: false,
             is_scratch: None,
+            root_missing: None,
             created_at_ms: 100,
             updated_at_ms: 100,
         };
@@ -3264,6 +3266,7 @@ mod tests {
             sort_order: 0,
             is_collapsed: false,
             is_scratch: Some(false),
+            root_missing: None,
             created_at_ms: 100,
             updated_at_ms: 100,
         };
@@ -3288,6 +3291,7 @@ mod tests {
             sort_order: 0,
             is_collapsed: false,
             is_scratch: Some(true),
+            root_missing: None,
             created_at_ms: 200,
             updated_at_ms: 200,
         };
@@ -3367,6 +3371,7 @@ mod tests {
                     reasoning_effort: None,
                     update_permission_mode: Some(true),
                     permission_mode: Some(PermissionMode::Plan),
+                    clear_worktree_path: None,
                 },
                 400,
             )
@@ -3390,6 +3395,7 @@ mod tests {
                     reasoning_effort: None,
                     update_permission_mode: None,
                     permission_mode: None,
+                    clear_worktree_path: None,
                 },
                 500,
             )

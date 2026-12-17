@@ -45,6 +45,7 @@ import type {
   ProjectRecord,
   ProjectUpdateParams,
   PromptAttachmentInput,
+  ProviderCliUpdateResult,
   ProviderConnectionTestResult,
   ProviderConnectionUpdateParams,
   ProviderConnectionView,
@@ -78,6 +79,7 @@ import type {
   WorkflowRunDetail,
   WorkflowRunParams,
   WorkspaceCreateParams,
+  WorkspaceRebindParams,
   WorkspaceRecord,
   WorkspaceUpdateParams,
   WorktreeCreateParams,
@@ -1331,6 +1333,65 @@ export class CoreStore implements SyncHandler {
     return workspace;
   }
 
+  /** `workspace.list` を再取得し、消失フラグ等を含む最新ワークスペース一覧を反映する。 */
+  async refreshWorkspaces(): Promise<WorkspaceRecord[]> {
+    const result = await this.latest("workspace.list", () => this.rpc("workspace.list"));
+    if (!result) return this.state.workspaceOrder.map((id) => this.state.workspaces[id]).filter(Boolean);
+    const list = result.workspaces;
+    const incomingIds = new Set(list.map((w) => w.workspace_id));
+    let next = this.state;
+    for (const existingId of Object.keys(next.workspaces)) {
+      if (!incomingIds.has(existingId)) {
+        next = this.removeWorkspace(next, existingId);
+      }
+    }
+    const workspaces = Object.fromEntries(list.map((w) => [w.workspace_id, w]));
+    const workspaceOrder = list.map((w) => w.workspace_id);
+    const active = next.activeWorkspaceId;
+    this.set({
+      ...next,
+      workspaces,
+      workspaceOrder,
+      activeWorkspaceId: active && workspaces[active] ? active : (workspaceOrder[0] ?? null),
+    });
+    return list;
+  }
+
+  /** 消失したワークスペースのルートパスを新しいディレクトリへ再紐づけし、関連セッション・ワークツリーを更新する。 */
+  async rebindWorkspace(params: WorkspaceRebindParams): Promise<WorkspaceRecord> {
+    const generation = this.syncGeneration;
+    const workspace = await this.rpc("workspace.rebind", params);
+    if (generation !== this.syncGeneration) return workspace;
+    this.listTokens.delete(`worktree.list:${workspace.workspace_id}`);
+    this.set(upsertWorkspace(this.state, workspace));
+    if (!workspace.is_git_repo) {
+      this.patch({ worktreesByWorkspace: omit(this.state.worktreesByWorkspace, workspace.workspace_id) });
+    }
+    const { sessions } = await this.rpc("session.list", {
+      workspace_id: workspace.workspace_id,
+      include_completed: true,
+    }).catch(() => ({ sessions: [] as SessionSummary[] }));
+    if (generation !== this.syncGeneration) return workspace;
+    const currentWorkspace = this.state.workspaces[workspace.workspace_id];
+    if (!currentWorkspace || currentWorkspace.updated_at_ms > workspace.updated_at_ms) {
+      return workspace;
+    }
+    if (sessions.length > 0) {
+      let next = this.state;
+      for (const session of sessions) {
+        next = upsertSession(next, session);
+      }
+      this.set(next);
+    }
+    if (!currentWorkspace.is_git_repo) {
+      this.listTokens.delete(`worktree.list:${currentWorkspace.workspace_id}`);
+      this.patch({ worktreesByWorkspace: omit(this.state.worktreesByWorkspace, currentWorkspace.workspace_id) });
+    } else if (!currentWorkspace.is_scratch) {
+      void this.refreshWorktrees(currentWorkspace.workspace_id).catch(() => {});
+    }
+    return workspace;
+  }
+
   async reorderWorkspaces(workspaceIds: string[]): Promise<void> {
     const { workspaces } = await this.rpc("workspace.reorder", { workspace_ids: workspaceIds });
     this.set(applyWorkspaceOrder(this.state, workspaces));
@@ -1378,7 +1439,8 @@ export class CoreStore implements SyncHandler {
     const result = await this.latest(`worktree.list:${workspaceId}`, () =>
       this.rpc("worktree.list", { workspace_id: workspaceId }),
     );
-    if (!result || !selectAnyWorkspace(this.state, workspaceId)) return;
+    const latestWorkspace = selectAnyWorkspace(this.state, workspaceId);
+    if (!result || !latestWorkspace?.is_git_repo || latestWorkspace.is_scratch) return;
     const { worktrees } = result;
     this.patch({ worktreesByWorkspace: { ...this.state.worktreesByWorkspace, [workspaceId]: worktrees } });
   }
@@ -1484,6 +1546,21 @@ export class CoreStore implements SyncHandler {
   /** タイトル・プロジェクト・モデル・推論レベル・権限モードを更新する。 */
   async updateSession(params: SessionUpdateParams): Promise<SessionSummary> {
     const session = await this.rpc("session.update", params);
+    this.set(upsertSession(this.state, session));
+    return session;
+  }
+
+  /** 消失したワークツリー紐づけを解除し、作業ディレクトリをワークスペースルートへ戻す。 */
+  async clearSessionWorktree(sessionId: string): Promise<SessionSummary> {
+    const generation = this.syncGeneration;
+    const session = await this.rpc("session.update", {
+      session_id: sessionId,
+      update_project: false,
+      update_model: false,
+      update_reasoning_effort: false,
+      clear_worktree_path: true,
+    });
+    if (generation !== this.syncGeneration) return session;
     this.set(upsertSession(this.state, session));
     return session;
   }
@@ -1815,6 +1892,17 @@ export class CoreStore implements SyncHandler {
     const generation = this.syncGeneration;
     const result = await this.rpc("provider.connections.test", { provider_id: providerId });
     if (generation === this.syncGeneration) this.upsertProviderConnection(result.provider);
+    return result;
+  }
+
+  async updateProviderCli(providerId: string): Promise<ProviderCliUpdateResult> {
+    const generation = this.syncGeneration;
+    const result = await this.rpc("provider.connections.update_cli", { provider_id: providerId });
+    if (generation === this.syncGeneration) {
+      const wasLoaded = this.state.providerConnectionsLoaded;
+      this.upsertProviderConnection(result.provider);
+      if (!wasLoaded) void this.loadProviderConnections().catch(() => {});
+    }
     return result;
   }
 

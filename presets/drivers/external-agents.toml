@@ -14,6 +14,8 @@ home_dir_env = "CODEX_HOME"
 default_home_dir = "~/.codex"
 login_hint = "codex login"
 version_fallback_command = "codex"
+npm_package = "@agentclientprotocol/codex-acp"
+version_npm_package = "@openai/codex"
 
 [[drivers.models]]
 model_id = "gpt-5.4"
@@ -62,6 +64,7 @@ supports_fork_session = false
 home_dir_env = "GEMINI_CLI_HOME"
 default_home_dir = "~/.gemini"
 login_hint = "gemini"
+npm_package = "@google/gemini-cli"
 
 [[drivers.models]]
 model_id = "gemini-2.5-pro"
@@ -89,6 +92,8 @@ supports_fork_session = false
 home_dir_env = "OPENCODE_CONFIG_DIR"
 default_home_dir = "~/.config/opencode"
 login_hint = "opencode auth login"
+update_args = ["upgrade"]
+models_args = ["models"]
 
 [[drivers]]
 id = "acp:agy"
@@ -102,6 +107,8 @@ supports_fork_session = false
 home_dir_env = "AGY_HOME"
 default_home_dir = "~/.agy"
 login_hint = "agy login"
+update_args = ["update"]
+models_args = ["models"]
 
 [[drivers.models]]
 model_id = "gemini-2.5-pro"
@@ -144,6 +151,8 @@ supports_fork_session = true
 home_dir_env = "CLAUDE_CONFIG_DIR"
 default_home_dir = "~/.claude"
 login_hint = "claude auth login"
+update_args = ["update"]
+npm_package = "@anthropic-ai/claude-code"
 
 [[drivers.models]]
 model_id = "claude-opus-4-6"

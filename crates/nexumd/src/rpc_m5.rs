@@ -1051,6 +1051,7 @@ async fn resolve_or_create_import_workspace(
         sort_order: 0,
         is_collapsed: false,
         is_scratch: None,
+        root_missing: None,
         created_at_ms: now,
         updated_at_ms: now,
     };

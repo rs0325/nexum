@@ -41,6 +41,7 @@ fn sample_workspace(id: &str, root_path: &str, ts: u64) -> WorkspaceRecord {
         sort_order: 0,
         is_collapsed: false,
         is_scratch: Some(false),
+        root_missing: None,
         created_at_ms: ts,
         updated_at_ms: ts,
     }

@@ -110,6 +110,8 @@ import type {
   ProjectReorderParams,
   ProjectReorderResult,
   ProjectUpdateParams,
+  ProviderCliUpdateParams,
+  ProviderCliUpdateResult,
   ProviderConnectionsListResult,
   ProviderConnectionsRefreshParams,
   ProviderConnectionTestParams,
@@ -172,6 +174,7 @@ import type {
   WorkspaceListResult,
   WorkspaceListSkillsParams,
   WorkspaceListSkillsResult,
+  WorkspaceRebindParams,
   WorkspaceRecord,
   WorkspaceReorderParams,
   WorkspaceReorderResult,
@@ -329,6 +332,7 @@ export interface RpcMethods {
   "project.delete": [ProjectDeleteParams, ProjectDeleteResult];
   "project.reorder": [ProjectReorderParams, ProjectReorderResult];
   "workspace.update": [WorkspaceUpdateParams, WorkspaceRecord];
+  "workspace.rebind": [WorkspaceRebindParams, WorkspaceRecord];
   "workspace.reorder": [WorkspaceReorderParams, WorkspaceReorderResult];
   "workspace.search_files": [WorkspaceSearchFilesParams, WorkspaceSearchFilesResult];
   "workspace.list_skills": [WorkspaceListSkillsParams, WorkspaceListSkillsResult];
@@ -352,6 +356,7 @@ export interface RpcMethods {
   "provider.connections.refresh": [ProviderConnectionsRefreshParams | undefined, ProviderConnectionsListResult];
   "provider.connections.update": [ProviderConnectionUpdateParams, ProviderConnectionView];
   "provider.connections.test": [ProviderConnectionTestParams, ProviderConnectionTestResult];
+  "provider.connections.update_cli": [ProviderCliUpdateParams, ProviderCliUpdateResult];
 }
 
 export type RpcMethod = keyof RpcMethods;

@@ -669,6 +669,7 @@ async fn セッション原子的インポートがfts5検索と重複拒否と�
             sort_order: 0,
             is_collapsed: false,
             is_scratch: None,
+            root_missing: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         })
@@ -958,6 +959,7 @@ async fn migration_0008_自己引継ぎ水位カーソルとseq上限付き末�
             sort_order: 0,
             is_collapsed: false,
             is_scratch: None,
+            root_missing: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         })

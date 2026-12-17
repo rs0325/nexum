@@ -412,6 +412,7 @@ impl SqliteStorage {
             sort_order: existing.sort_order,
             is_collapsed: next_collapsed,
             is_scratch: existing.is_scratch,
+            root_missing: existing.root_missing,
             created_at_ms: existing.created_at_ms,
             updated_at_ms,
         }))

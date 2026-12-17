@@ -46,11 +46,13 @@ export type DriverDescriptor = { driver_id: string, display_name: string, capabi
 
 export type DriverListResult = { drivers: Array<DriverDescriptor>, };
 
-export type WorkspaceRecord = { workspace_id: string, name: string, root_path: string, is_git_repo: boolean, dock_layout_json?: string, sort_order: number, is_collapsed: boolean, is_scratch?: boolean, created_at_ms: number, updated_at_ms: number, };
+export type WorkspaceRecord = { workspace_id: string, name: string, root_path: string, is_git_repo: boolean, dock_layout_json?: string, sort_order: number, is_collapsed: boolean, is_scratch?: boolean, root_missing?: boolean, created_at_ms: number, updated_at_ms: number, };
 
 export type WorkspaceListResult = { workspaces: Array<WorkspaceRecord>, };
 
 export type WorkspaceCreateParams = { name?: string, root_path: string, is_scratch?: boolean, };
+
+export type WorkspaceRebindParams = { workspace_id: string, new_root_path: string, update_name?: boolean, };
 
 export type WorkspaceDeleteParams = { workspace_id: string, };
 
@@ -885,7 +887,7 @@ export type WorkspaceSkillItem = { name: string, description: string, source: st
 
 export type WorkspaceListSkillsResult = { skills: Array<WorkspaceSkillItem>, };
 
-export type SessionUpdateParams = { session_id: string, title?: string, update_project: boolean, project_id?: string, update_model: boolean, model_override?: string, update_reasoning_effort: boolean, reasoning_effort?: string, update_permission_mode?: boolean, permission_mode?: PermissionMode, };
+export type SessionUpdateParams = { session_id: string, title?: string, update_project: boolean, project_id?: string, update_model: boolean, model_override?: string, update_reasoning_effort: boolean, reasoning_effort?: string, update_permission_mode?: boolean, permission_mode?: PermissionMode, clear_worktree_path?: boolean, };
 
 export type SessionDeleteParams = { session_id: string, force_stop: boolean, };
 
@@ -999,13 +1001,15 @@ export type PeerGroupLeaveResult = { left: boolean, };
 
 export type ProviderConnectionKind = "plan_cli" | "api_key" | "cloud_iam" | "local";
 
+export type ProviderModelsSource = "live" | "preset" | "hybrid";
+
 export type ProviderAuthStatus = { "status": "authenticated", plan_label?: string, detail?: string, } | { "status": "unauthenticated", hint: string, } | { "status": "not_installed", expected_command: string, } | { "status": "disabled" } | { "status": "error", message: string, };
 
 export type ProviderConnectionConfig = { provider_id: string, enabled: boolean, display_name?: string, binary_path?: string, home_dir?: string, usage_access_enabled: boolean, endpoint_override?: string, updated_at_ms: number, };
 
 export type ProviderModelDescriptor = { model_id: string, display_name: string, provider_id: string, driver_id: string, supports_reasoning: boolean, context_window_tokens?: number, is_default: boolean, source: string, };
 
-export type ProviderConnectionView = { provider_id: string, driver_id: string, kind: ProviderConnectionKind, auth_layer: AuthLayer, default_display_name: string, display_name: string, enabled: boolean, usable: boolean, installed: boolean, detected_version?: string, resolved_binary_path?: string, default_command?: string, binary_path_override?: string, home_dir_env_name?: string, home_dir_override?: string, default_home_dir?: string, usage_access_enabled: boolean, has_api_key: boolean, default_endpoint?: string, endpoint_override?: string, auth_status: ProviderAuthStatus, login_command_hint?: string, available_models: Array<ProviderModelDescriptor>, checked_at_ms: number, };
+export type ProviderConnectionView = { provider_id: string, driver_id: string, kind: ProviderConnectionKind, auth_layer: AuthLayer, default_display_name: string, display_name: string, enabled: boolean, usable: boolean, installed: boolean, detected_version?: string, latest_version?: string, update_available?: boolean, update_supported: boolean, update_command_label?: string, models_source?: ProviderModelsSource, resolved_binary_path?: string, default_command?: string, binary_path_override?: string, home_dir_env_name?: string, home_dir_override?: string, default_home_dir?: string, usage_access_enabled: boolean, has_api_key: boolean, default_endpoint?: string, endpoint_override?: string, auth_status: ProviderAuthStatus, login_command_hint?: string, available_models: Array<ProviderModelDescriptor>, checked_at_ms: number, };
 
 export type ProviderConnectionsListResult = { providers: Array<ProviderConnectionView>, checked_at_ms: number, };
 
@@ -1016,3 +1020,7 @@ export type ProviderConnectionUpdateParams = { provider_id: string, enabled?: bo
 export type ProviderConnectionTestParams = { provider_id: string, };
 
 export type ProviderConnectionTestResult = { provider: ProviderConnectionView, ok: boolean, message: string, };
+
+export type ProviderCliUpdateParams = { provider_id: string, };
+
+export type ProviderCliUpdateResult = { provider_id: string, ok: boolean, previous_version?: string, new_version?: string, command_display: string, message: string, provider: ProviderConnectionView, };
