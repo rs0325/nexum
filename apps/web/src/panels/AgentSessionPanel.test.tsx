@@ -1180,5 +1180,26 @@ describe("AgentSessionPanel", () => {
       fireEvent.click(document.querySelector("a.rm-link") as HTMLAnchorElement);
       expect(shellActions.openUrl).toHaveBeenCalledWith("https://example.com/docs");
     });
+
+    it("引き継ぎセッションの前回モデルと外部ツール由来 Effort（xhigh 等）をモデルピッカーへ初期表示し、send_turn へ extra として正規化送信する", async () => {
+      const { prompt, callsOf } = await mount("acp:codex", {
+        overrides: {
+          model_override: "gpt-5.4",
+          reasoning_effort: "xhigh",
+        },
+      });
+      const trigger = document.querySelector(".nx-model-picker-trigger") as HTMLButtonElement | null;
+      expect(trigger).toBeTruthy();
+      expect(trigger?.textContent).toContain("gpt-5.4");
+      expect(trigger?.textContent?.toLowerCase()).toContain("extra");
+
+      fireEvent.change(prompt, { target: { value: "正規化確認" } });
+      fireEvent.keyDown(prompt, { key: "Enter" });
+      await waitFor(() =>
+        expect(callsOf("session.send_turn")).toEqual([
+          { session_id: "s1", prompt: "正規化確認", reasoning_effort: "extra" },
+        ]),
+      );
+    });
   });
 });

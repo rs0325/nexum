@@ -68,6 +68,7 @@ import {
   computeContextUsagePercent,
   formatCompactTokenCount,
   formatSessionModelEffort,
+  normalizeReasoningLevel,
   resolveContextWindowTokens,
 } from "../model-meta/modelMeta";
 import { RichMessageView } from "../rich-message";
@@ -672,7 +673,8 @@ export function AgentSessionPanel({
     },
   });
 
-  const reasoningEffort = session?.reasoning_effort;
+  const normalizedEffort = normalizeReasoningLevel(session?.reasoning_effort);
+  const reasoningEffort = normalizedEffort === "default" ? undefined : normalizedEffort;
   const sendOptions = useCallback(
     (inputs: PromptAttachmentInput[] | undefined): Pick<SessionSendTurnParams, "attachments" | "reasoning_effort"> => ({
       ...(inputs && inputs.length > 0 ? { attachments: inputs } : {}),
@@ -1245,7 +1247,7 @@ export function AgentSessionPanel({
           <ModelPickerPopover
             options={modelOptions}
             selectedModelId={session.model_override}
-            selectedReasoning={(session.reasoning_effort as ReasoningLevel | undefined) ?? "default"}
+            selectedReasoning={normalizedEffort}
             onSelectModel={selectModel}
             onSelectReasoning={selectReasoning}
             disabled={composerDisabled || settingAction.pending}

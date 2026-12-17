@@ -13,10 +13,10 @@ use serde_json::Value;
 use crate::common::{
     DEFAULT_MAX_DISCOVER_DEPTH, FAST_SCAN_BYTES, MAX_DISCOVER_FILES, MAX_TITLE_CHARS,
     MAX_TOOL_PREVIEW_CHARS, PER_SOURCE_DISCOVER_CAP, build_conversation, dedup_paths,
-    extract_non_empty_str, extract_text_from_value, make_source_session_key,
-    normalize_display_hint, parse_jsonl_tolerant, parse_timestamp_ms, read_file_head_and_tail,
-    read_verified_file, sanitize_upstream_session_id, truncate_chars, value_to_preview,
-    walk_regular_files,
+    extract_non_empty_str, extract_normalized_effort, extract_sanitized_model,
+    extract_text_from_value, make_source_session_key, normalize_display_hint, parse_jsonl_tolerant,
+    parse_timestamp_ms, read_file_head_and_tail, read_verified_file, sanitize_upstream_session_id,
+    truncate_chars, value_to_preview, walk_regular_files,
 };
 
 /// Claude Code 用 Layer 2 ネイティブ再開ドライバー ID。
@@ -299,70 +299,62 @@ impl ClaudeCodeImporter {
             tool_results,
         }
     }
-}
-
-impl SessionImporter for ClaudeCodeImporter {
-    fn source_kind(&self) -> ImportSourceKind {
-        ImportSourceKind::ClaudeCode
+    fn is_synthetic_model(model: &str) -> bool {
+        let lower = model.trim().to_ascii_lowercase();
+        lower == "<synthetic>" || (lower.starts_with('<') && lower.ends_with('>'))
     }
 
-    fn display_name(&self) -> &'static str {
-        "Claude Code"
-    }
-
-    fn default_native_driver_id(&self) -> Option<&'static str> {
-        Some(CLAUDE_CODE_NATIVE_DRIVER_ID)
-    }
-
-    fn discover(&self, search_roots: &[PathBuf]) -> Vec<DiscoveredSourceFile> {
-        let ctx = DiscoverContext {
-            explicit_roots: search_roots.to_vec(),
-            registered_workspace_roots: Vec::new(),
-            per_source_limit: MAX_DISCOVER_FILES,
-        };
-        self.discover_candidates(&ctx)
-            .into_iter()
-            .map(|c| c.file)
-            .collect()
-    }
-
-    fn discover_candidates(&self, ctx: &DiscoverContext) -> Vec<DiscoveredSessionCandidate> {
-        let limit = if ctx.per_source_limit == 0 {
-            PER_SOURCE_DISCOVER_CAP
-        } else {
-            ctx.per_source_limit.min(MAX_DISCOVER_FILES)
-        };
-        let roots = if ctx.explicit_roots.is_empty() {
-            Self::default_roots()
-        } else {
-            ctx.explicit_roots.clone()
-        };
-
-        let mut seen_keys = HashSet::new();
-        let mut discovered = Vec::new();
-        for root in roots {
-            for path in walk_regular_files(&root, DEFAULT_MAX_DISCOVER_DEPTH) {
-                if discovered.len() >= limit {
-                    return discovered;
-                }
-                if !Self::is_candidate_file(&path) {
-                    continue;
-                }
-                if let Some(cand) = self.fast_scan_candidate(&path)
-                    && seen_keys.insert(cand.file.source_session_key.clone())
-                {
-                    discovered.push(cand);
-                }
-            }
+    fn extract_model_and_effort_from_record(
+        obj: &serde_json::Map<String, Value>,
+        model_hint: &mut Option<String>,
+        reasoning_effort_hint: &mut Option<String>,
+    ) {
+        let message_obj = obj.get("message").and_then(Value::as_object);
+        let candidate_model = message_obj
+            .and_then(|m| extract_sanitized_model(m, &["model"]))
+            .or_else(|| extract_sanitized_model(obj, &["model"]));
+        if let Some(m) = candidate_model
+            && !Self::is_synthetic_model(&m)
+        {
+            *model_hint = Some(m);
         }
-        discovered
+
+        const EFFORT_KEYS: &[&str] = &[
+            "effort",
+            "reasoning_effort",
+            "reasoningEffort",
+            "thinkingEffort",
+            "thinking_effort",
+            "thinkingLevel",
+            "thinking_level",
+        ];
+        let candidate_effort = extract_normalized_effort(obj, EFFORT_KEYS)
+            .or_else(|| {
+                obj.get("thinking")
+                    .and_then(Value::as_object)
+                    .and_then(|t| extract_normalized_effort(t, &["level", "effort"]))
+            })
+            .or_else(|| {
+                message_obj.and_then(|m| {
+                    extract_normalized_effort(m, EFFORT_KEYS).or_else(|| {
+                        m.get("thinking")
+                            .and_then(Value::as_object)
+                            .and_then(|t| extract_normalized_effort(t, &["level", "effort"]))
+                    })
+                })
+            });
+        if let Some(e) = candidate_effort {
+            *reasoning_effort_hint = Some(e);
+        }
     }
 
-    fn parse_file(&self, path: &Path) -> Result<ImportedConversation, ImportError> {
+    fn parse_bundle_internal(&self, path: &Path) -> Result<ImportedSessionBundle, ImportError> {
         let (canonical, content, digest) = read_verified_file(path)?;
         let mut upstream_id: Option<String> = None;
         let mut cwd_hint: Option<String> = None;
         let mut title: Option<String> = None;
+        let mut model_hint: Option<String> = None;
+        let mut reasoning_effort_hint: Option<String> = None;
         let mut turns: Vec<ImportedTurn> = Vec::new();
         let mut saw_other = false;
 
@@ -374,6 +366,11 @@ impl SessionImporter for ClaudeCodeImporter {
                 saw_other = true;
                 return;
             }
+            Self::extract_model_and_effort_from_record(
+                obj,
+                &mut model_hint,
+                &mut reasoning_effort_hint,
+            );
             if title.is_none() && obj.get("type").and_then(Value::as_str) == Some("summary") {
                 title = extract_non_empty_str(obj, &["summary", "title"]);
             }
@@ -469,7 +466,7 @@ impl SessionImporter for ClaudeCodeImporter {
             ));
         }
 
-        build_conversation(
+        let conversation = build_conversation(
             self.source_kind(),
             &canonical,
             digest,
@@ -479,7 +476,76 @@ impl SessionImporter for ClaudeCodeImporter {
             self.default_native_driver_id(),
             turns,
             skipped_lines,
-        )
+        )?;
+        Ok(ImportedSessionBundle {
+            conversation,
+            worktree_path_hint: None,
+            source_provider_hint: Some(CLAUDE_CODE_NATIVE_DRIVER_ID.to_owned()),
+            model_hint,
+            reasoning_effort_hint,
+        })
+    }
+}
+
+impl SessionImporter for ClaudeCodeImporter {
+    fn source_kind(&self) -> ImportSourceKind {
+        ImportSourceKind::ClaudeCode
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Claude Code"
+    }
+
+    fn default_native_driver_id(&self) -> Option<&'static str> {
+        Some(CLAUDE_CODE_NATIVE_DRIVER_ID)
+    }
+
+    fn discover(&self, search_roots: &[PathBuf]) -> Vec<DiscoveredSourceFile> {
+        let ctx = DiscoverContext {
+            explicit_roots: search_roots.to_vec(),
+            registered_workspace_roots: Vec::new(),
+            per_source_limit: MAX_DISCOVER_FILES,
+        };
+        self.discover_candidates(&ctx)
+            .into_iter()
+            .map(|c| c.file)
+            .collect()
+    }
+
+    fn discover_candidates(&self, ctx: &DiscoverContext) -> Vec<DiscoveredSessionCandidate> {
+        let limit = if ctx.per_source_limit == 0 {
+            PER_SOURCE_DISCOVER_CAP
+        } else {
+            ctx.per_source_limit.min(MAX_DISCOVER_FILES)
+        };
+        let roots = if ctx.explicit_roots.is_empty() {
+            Self::default_roots()
+        } else {
+            ctx.explicit_roots.clone()
+        };
+
+        let mut seen_keys = HashSet::new();
+        let mut discovered = Vec::new();
+        for root in roots {
+            for path in walk_regular_files(&root, DEFAULT_MAX_DISCOVER_DEPTH) {
+                if discovered.len() >= limit {
+                    return discovered;
+                }
+                if !Self::is_candidate_file(&path) {
+                    continue;
+                }
+                if let Some(cand) = self.fast_scan_candidate(&path)
+                    && seen_keys.insert(cand.file.source_session_key.clone())
+                {
+                    discovered.push(cand);
+                }
+            }
+        }
+        discovered
+    }
+
+    fn parse_file(&self, path: &Path) -> Result<ImportedConversation, ImportError> {
+        Ok(self.parse_bundle_internal(path)?.conversation)
     }
 
     fn parse_session(
@@ -487,20 +553,15 @@ impl SessionImporter for ClaudeCodeImporter {
         path: &Path,
         source_session_key: Option<&str>,
     ) -> Result<ImportedSessionBundle, ImportError> {
-        let conversation = self.parse_file(path)?;
+        let bundle = self.parse_bundle_internal(path)?;
         if let Some(expected_key) = source_session_key.map(str::trim).filter(|s| !s.is_empty())
-            && conversation.source_session_key != expected_key
+            && bundle.conversation.source_session_key != expected_key
         {
             return Err(ImportError::ParseFailed(format!(
                 "requested source_session_key '{expected_key}' did not match '{}'",
-                conversation.source_session_key
+                bundle.conversation.source_session_key
             )));
         }
-        Ok(ImportedSessionBundle {
-            conversation,
-            worktree_path_hint: None,
-            source_provider_hint: Some(CLAUDE_CODE_NATIVE_DRIVER_ID.to_owned()),
-            model_hint: None,
-        })
+        Ok(bundle)
     }
 }

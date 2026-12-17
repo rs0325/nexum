@@ -12,10 +12,11 @@ use serde_json::Value;
 
 use crate::common::{
     DEFAULT_MAX_DISCOVER_DEPTH, FAST_SCAN_BYTES, MAX_DISCOVER_FILES, MAX_TITLE_CHARS,
-    PER_SOURCE_DISCOVER_CAP, build_conversation, dedup_paths, extract_text_from_value,
-    make_source_session_key, normalize_display_hint, parse_jsonl_tolerant, parse_timestamp_ms,
-    read_file_head_and_tail, read_verified_file, sanitize_upstream_session_id, truncate_chars,
-    value_to_preview, walk_regular_files,
+    PER_SOURCE_DISCOVER_CAP, build_conversation, dedup_paths, extract_normalized_effort,
+    extract_sanitized_model, extract_text_from_value, make_source_session_key,
+    normalize_display_hint, parse_jsonl_tolerant, parse_timestamp_ms, read_file_head_and_tail,
+    read_verified_file, sanitize_upstream_session_id, truncate_chars, value_to_preview,
+    walk_regular_files,
 };
 
 /// Codex 用 Layer 2 ネイティブ再開ドライバー ID。
@@ -89,7 +90,14 @@ impl CodexImporter {
                     saw_codex_meta = true;
                 }
             }
-            Self::parse_value(&val, &mut upstream_id, &mut cwd_hint, &mut turns);
+            Self::parse_value(
+                &val,
+                &mut upstream_id,
+                &mut cwd_hint,
+                &mut None,
+                &mut None,
+                &mut turns,
+            );
         });
 
         if saw_other {
@@ -243,10 +251,51 @@ impl CodexImporter {
         }
     }
 
+    fn extract_model_and_effort_from_codex_obj(
+        obj: &serde_json::Map<String, Value>,
+        model_hint: &mut Option<String>,
+        reasoning_effort_hint: &mut Option<String>,
+    ) {
+        if let Some(m) = extract_sanitized_model(obj, &["model", "model_id", "modelId"]) {
+            *model_hint = Some(m);
+        } else if let Some(m) = obj
+            .get("collaboration_mode")
+            .and_then(|cm| cm.get("settings"))
+            .and_then(Value::as_object)
+            .and_then(|s| extract_sanitized_model(s, &["model", "model_id"]))
+        {
+            *model_hint = Some(m);
+        }
+
+        if let Some(e) =
+            extract_normalized_effort(obj, &["effort", "reasoning_effort", "reasoningEffort"])
+                .or_else(|| {
+                    obj.get("collaboration_mode")
+                        .and_then(|cm| cm.get("settings"))
+                        .and_then(Value::as_object)
+                        .and_then(|s| {
+                            extract_normalized_effort(
+                                s,
+                                &["reasoning_effort", "effort", "reasoningEffort"],
+                            )
+                        })
+                })
+                .or_else(|| {
+                    obj.get("reasoning")
+                        .and_then(Value::as_object)
+                        .and_then(|r| extract_normalized_effort(r, &["effort", "level"]))
+                })
+        {
+            *reasoning_effort_hint = Some(e);
+        }
+    }
+
     fn parse_value(
         val: &Value,
         upstream_id: &mut Option<String>,
         cwd_hint: &mut Option<String>,
+        model_hint: &mut Option<String>,
+        reasoning_effort_hint: &mut Option<String>,
         turns: &mut Vec<ImportedTurn>,
     ) {
         let obj = match val.as_object() {
@@ -259,6 +308,18 @@ impl CodexImporter {
 
         match line_type {
             "session_meta" => {
+                Self::extract_model_and_effort_from_codex_obj(
+                    obj,
+                    model_hint,
+                    reasoning_effort_hint,
+                );
+                if let Some(p) = payload {
+                    Self::extract_model_and_effort_from_codex_obj(
+                        p,
+                        model_hint,
+                        reasoning_effort_hint,
+                    );
+                }
                 if upstream_id.is_none() {
                     *upstream_id = payload
                         .and_then(|p| p.get("id"))
@@ -280,6 +341,18 @@ impl CodexImporter {
                 }
             }
             "turn_context" => {
+                Self::extract_model_and_effort_from_codex_obj(
+                    obj,
+                    model_hint,
+                    reasoning_effort_hint,
+                );
+                if let Some(p) = payload {
+                    Self::extract_model_and_effort_from_codex_obj(
+                        p,
+                        model_hint,
+                        reasoning_effort_hint,
+                    );
+                }
                 if cwd_hint.is_none() {
                     *cwd_hint = payload
                         .and_then(|p| p.get("cwd"))
@@ -292,6 +365,13 @@ impl CodexImporter {
             }
             "response_item" | "event_msg" => {
                 let target = payload.unwrap_or(obj);
+                if line_type == "event_msg" {
+                    Self::extract_model_and_effort_from_codex_obj(
+                        target,
+                        model_hint,
+                        reasoning_effort_hint,
+                    );
+                }
                 let inner_type = target.get("type").and_then(Value::as_str).unwrap_or("");
 
                 if inner_type == "function_call" {
@@ -492,6 +572,57 @@ impl CodexImporter {
             }
         }
     }
+    fn parse_bundle_internal(&self, path: &Path) -> Result<ImportedSessionBundle, ImportError> {
+        let (canonical, content, digest) = read_verified_file(path)?;
+        let mut upstream_id: Option<String> = None;
+        let mut cwd_hint: Option<String> = None;
+        let mut model_hint: Option<String> = None;
+        let mut reasoning_effort_hint: Option<String> = None;
+        let mut turns: Vec<ImportedTurn> = Vec::new();
+        let mut saw_other = false;
+
+        let skipped_lines = parse_jsonl_tolerant(&content, |_, val| {
+            if let Some(obj) = val.as_object()
+                && Self::is_other_tool_line(obj)
+            {
+                saw_other = true;
+                return;
+            }
+            Self::parse_value(
+                &val,
+                &mut upstream_id,
+                &mut cwd_hint,
+                &mut model_hint,
+                &mut reasoning_effort_hint,
+                &mut turns,
+            );
+        });
+
+        if saw_other {
+            return Err(ImportError::UnsupportedFormat(
+                "JSONL document matches another tool format".to_owned(),
+            ));
+        }
+
+        let conversation = build_conversation(
+            self.source_kind(),
+            &canonical,
+            digest,
+            None,
+            cwd_hint,
+            upstream_id,
+            self.default_native_driver_id(),
+            turns,
+            skipped_lines,
+        )?;
+        Ok(ImportedSessionBundle {
+            conversation,
+            worktree_path_hint: None,
+            source_provider_hint: Some(CODEX_NATIVE_DRIVER_ID.to_owned()),
+            model_hint,
+            reasoning_effort_hint,
+        })
+    }
 }
 
 impl SessionImporter for CodexImporter {
@@ -552,39 +683,7 @@ impl SessionImporter for CodexImporter {
     }
 
     fn parse_file(&self, path: &Path) -> Result<ImportedConversation, ImportError> {
-        let (canonical, content, digest) = read_verified_file(path)?;
-        let mut upstream_id: Option<String> = None;
-        let mut cwd_hint: Option<String> = None;
-        let mut turns: Vec<ImportedTurn> = Vec::new();
-        let mut saw_other = false;
-
-        let skipped_lines = parse_jsonl_tolerant(&content, |_, val| {
-            if let Some(obj) = val.as_object()
-                && Self::is_other_tool_line(obj)
-            {
-                saw_other = true;
-                return;
-            }
-            Self::parse_value(&val, &mut upstream_id, &mut cwd_hint, &mut turns);
-        });
-
-        if saw_other {
-            return Err(ImportError::UnsupportedFormat(
-                "JSONL document matches another tool format".to_owned(),
-            ));
-        }
-
-        build_conversation(
-            self.source_kind(),
-            &canonical,
-            digest,
-            None,
-            cwd_hint,
-            upstream_id,
-            self.default_native_driver_id(),
-            turns,
-            skipped_lines,
-        )
+        Ok(self.parse_bundle_internal(path)?.conversation)
     }
 
     fn parse_session(
@@ -592,20 +691,15 @@ impl SessionImporter for CodexImporter {
         path: &Path,
         source_session_key: Option<&str>,
     ) -> Result<ImportedSessionBundle, ImportError> {
-        let conversation = self.parse_file(path)?;
+        let bundle = self.parse_bundle_internal(path)?;
         if let Some(expected_key) = source_session_key.map(str::trim).filter(|s| !s.is_empty())
-            && conversation.source_session_key != expected_key
+            && bundle.conversation.source_session_key != expected_key
         {
             return Err(ImportError::ParseFailed(format!(
                 "requested source_session_key '{expected_key}' did not match '{}'",
-                conversation.source_session_key
+                bundle.conversation.source_session_key
             )));
         }
-        Ok(ImportedSessionBundle {
-            conversation,
-            worktree_path_hint: None,
-            source_provider_hint: Some(CODEX_NATIVE_DRIVER_ID.to_owned()),
-            model_hint: None,
-        })
+        Ok(bundle)
     }
 }

@@ -20,7 +20,11 @@ use nexum_contracts::{
     RemotePairingStartParams, SessionForkParams, SessionStatus, SessionSummary, WorkspaceRecord,
 };
 use nexum_core::id::{new_id, unix_time_ms};
-use nexum_core::importer::{DiscoverContext, ImportError, ImportedSessionBundle};
+use nexum_core::importer::{
+    DiscoverContext, ImportError, ImportedSessionBundle, normalize_reasoning_effort_hint,
+    sanitize_model_hint,
+};
+use nexum_core::presets::load_builtin_external_agents;
 use nexum_core::security::{mask_webhook_url, validate_confined_workdir, validate_workspace_root};
 use nexum_drivers::worktree::GitTopology;
 use nexum_harness::config::HarnessRepository;
@@ -1142,13 +1146,213 @@ fn is_loopback_endpoint(endpoint: &str) -> bool {
         })
 }
 
+/// 指定プロバイダが接続設定で無効化されているかを判定する。
+fn is_provider_disabled(state: &Arc<AppState>, provider_id: &str) -> bool {
+    state
+        .disabled_providers
+        .read()
+        .map(|guard| guard.contains(provider_id))
+        .unwrap_or(false)
+}
+
+/// `state.provider_endpoint_overrides` → ハーネス `primary.endpoint` → プリセット既定の優先順で実効エンドポイントを解決する。
+fn effective_provider_endpoint(
+    state: &Arc<AppState>,
+    provider: &nexum_contracts::ProviderPresetDescriptor,
+    primary_endpoint: Option<&str>,
+) -> Option<String> {
+    let override_ep = state
+        .provider_endpoint_overrides
+        .read()
+        .ok()
+        .and_then(|guard| guard.get(&provider.provider_id).cloned())
+        .filter(|s| !s.trim().is_empty());
+    override_ep
+        .or_else(|| {
+            primary_endpoint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            provider
+                .default_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// 指定プロバイダが内蔵ハーネスから実行可能（有効化済みかつキー設定済み、または `default` ハーネス `primary` で明示指定されたループバック `NoneLocalOnly`）かを判定する。
+fn is_harness_provider_usable(
+    state: &Arc<AppState>,
+    workspace_root: &str,
+    provider: &nexum_contracts::ProviderPresetDescriptor,
+) -> bool {
+    if is_provider_disabled(state, &provider.provider_id) {
+        return false;
+    }
+    match provider.auth_scheme {
+        ProviderAuthScheme::KeyringApiKey | ProviderAuthScheme::CloudIam => {
+            has_non_empty_provider_key(state, &provider.provider_id)
+        }
+        ProviderAuthScheme::NoneLocalOnly => {
+            let Ok(loaded) =
+                HarnessRepository::new(Some(PathBuf::from(workspace_root))).get("default")
+            else {
+                return false;
+            };
+            let primary = &loaded.config.models.primary;
+            if primary.provider_id != provider.provider_id {
+                return false;
+            }
+            effective_provider_endpoint(state, provider, primary.endpoint.as_deref())
+                .as_deref()
+                .is_some_and(is_loopback_endpoint)
+        }
+    }
+}
+
+/// モデルヒントが設定済み内蔵ハーネスプロバイダで実行可能なら `provider_id::model_id` 形式で返す。
+fn resolve_harness_model_hint(
+    state: &Arc<AppState>,
+    workspace_root: &str,
+    model_id: &str,
+) -> Option<String> {
+    let sanitized = sanitize_model_hint(model_id)?;
+    if let Some((provider_id, inner_model)) = sanitized.split_once("::") {
+        let provider_id = provider_id.trim();
+        let inner_model = sanitize_model_hint(inner_model.trim())?;
+        if provider_id.is_empty() || is_provider_disabled(state, provider_id) {
+            return None;
+        }
+        let provider = state
+            .providers
+            .iter()
+            .find(|p| p.provider_id == provider_id)?;
+        return is_harness_provider_usable(state, workspace_root, provider)
+            .then(|| format!("{provider_id}::{inner_model}"));
+    }
+
+    for provider in &state.providers {
+        if !is_harness_provider_usable(state, workspace_root, provider) {
+            continue;
+        }
+        if let Some(matched) = provider
+            .models
+            .iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(&sanitized))
+        {
+            return Some(format!("{}::{}", provider.provider_id, matched.model_id));
+        }
+    }
+    None
+}
+
+/// プレフィックスを剥がした裸のモデル ID が指定ドライバーのモデル体系に適合するかを判定する。
+fn matches_bare_model_for_driver(bare_model: &str, driver_id: &str) -> bool {
+    if load_builtin_external_agents()
+        .iter()
+        .find(|preset| preset.id == driver_id)
+        .is_some_and(|preset| {
+            preset
+                .models
+                .iter()
+                .any(|m| m.model_id.eq_ignore_ascii_case(bare_model))
+        })
+    {
+        return true;
+    }
+
+    let lower = bare_model.to_ascii_lowercase();
+    match driver_id {
+        "acp:codex" => {
+            lower.starts_with("gpt-")
+                || matches!(lower.as_str(), "o1" | "o3" | "o4")
+                || lower.starts_with("o1-")
+                || lower.starts_with("o3-")
+                || lower.starts_with("o4-")
+                || lower.starts_with("codex")
+        }
+        "claude-cli" => {
+            lower.starts_with("claude-") || matches!(lower.as_str(), "opus" | "sonnet" | "haiku")
+        }
+        "acp:gemini" => lower.starts_with("gemini-"),
+        "acp:agy" => {
+            lower.starts_with("gemini-")
+                || lower.starts_with("claude-")
+                || lower.starts_with("gpt-")
+                || lower.starts_with("antigravity")
+        }
+        _ => false,
+    }
+}
+
+/// ターゲットドライバー向けにモデル ID を検証・正規化して返す（非互換・未設定・無効化時は `None`）。
+fn adapt_model_for_driver(
+    state: &Arc<AppState>,
+    workspace_root: &str,
+    model_id: &str,
+    driver_id: &str,
+) -> Option<String> {
+    let sanitized = sanitize_model_hint(model_id)?;
+
+    if driver_id == BUILTIN_HARNESS_DRIVER_ID {
+        return resolve_harness_model_hint(state, workspace_root, &sanitized);
+    }
+
+    if driver_id == "acp:opencode" {
+        return Some(sanitized);
+    }
+
+    let is_prefix_allowed = |prefix: &str| -> bool {
+        match driver_id {
+            "acp:codex" => matches!(prefix, "openai" | "codex"),
+            "claude-cli" => matches!(prefix, "anthropic" | "claude"),
+            "acp:gemini" => matches!(prefix, "gemini" | "google"),
+            "acp:agy" => matches!(
+                prefix,
+                "gemini" | "google" | "anthropic" | "claude" | "openai"
+            ),
+            _ => false,
+        }
+    };
+
+    if let Some((prefix, inner)) = sanitized.split_once("::") {
+        let prefix_lower = prefix.trim().to_ascii_lowercase();
+        let inner_sanitized = sanitize_model_hint(inner.trim())?;
+        if is_prefix_allowed(&prefix_lower)
+            && matches_bare_model_for_driver(&inner_sanitized, driver_id)
+        {
+            return Some(inner_sanitized);
+        }
+        return None;
+    }
+
+    if let Some((prefix, inner)) = sanitized.split_once('/') {
+        let prefix_lower = prefix.trim().to_ascii_lowercase();
+        if let Some(inner_sanitized) = sanitize_model_hint(inner.trim())
+            && is_prefix_allowed(&prefix_lower)
+            && matches_bare_model_for_driver(&inner_sanitized, driver_id)
+        {
+            return Some(inner_sanitized);
+        }
+        return None;
+    }
+
+    matches_bare_model_for_driver(&sanitized, driver_id).then_some(sanitized)
+}
+
 /// 内蔵ハーネスが「明示設定済み API キー」または「default ハーネスのループバック NoneLocalOnly」を
-/// 満たす場合のみ `Some(model_override)` を返す（未設定時は絶対に `None`）。
+/// 満たす場合のみ `Some(model_override)` を返す（未設定・無効化時は絶対に `None`）。
 fn resolve_configured_harness_override(
     state: &Arc<AppState>,
     workspace_root: &str,
 ) -> Option<Option<String>> {
-    if !state.drivers.contains(BUILTIN_HARNESS_DRIVER_ID) {
+    if !state.drivers.is_enabled(BUILTIN_HARNESS_DRIVER_ID)
+        || !state.drivers.contains(BUILTIN_HARNESS_DRIVER_ID)
+    {
         return None;
     }
 
@@ -1159,32 +1363,20 @@ fn resolve_configured_harness_override(
             .providers
             .iter()
             .find(|p| p.provider_id == primary.provider_id)
+            && is_harness_provider_usable(state, workspace_root, provider)
         {
-            match provider.auth_scheme {
-                ProviderAuthScheme::KeyringApiKey | ProviderAuthScheme::CloudIam => {
-                    if has_non_empty_provider_key(state, &provider.provider_id) {
-                        return Some(None);
-                    }
-                }
-                ProviderAuthScheme::NoneLocalOnly => {
-                    let endpoint = primary
-                        .endpoint
-                        .as_deref()
-                        .or(provider.default_endpoint.as_deref());
-                    if endpoint.is_some_and(is_loopback_endpoint) {
-                        return Some(None);
-                    }
-                }
-            }
+            return Some(None);
         }
     }
 
     // 2. 他プロバイダに明示登録された API キーがあればその既定モデルで選択
     for provider in &state.providers {
-        if matches!(
-            provider.auth_scheme,
-            ProviderAuthScheme::KeyringApiKey | ProviderAuthScheme::CloudIam
-        ) && has_non_empty_provider_key(state, &provider.provider_id)
+        if !is_provider_disabled(state, &provider.provider_id)
+            && matches!(
+                provider.auth_scheme,
+                ProviderAuthScheme::KeyringApiKey | ProviderAuthScheme::CloudIam
+            )
+            && has_non_empty_provider_key(state, &provider.provider_id)
         {
             let Some(first_model) = provider.models.first() else {
                 continue;
@@ -1205,6 +1397,7 @@ struct ContinuationSelection {
     external_session_id: Option<String>,
     native_resume_driver_id: Option<String>,
     model_override: Option<String>,
+    reasoning_effort: Option<String>,
     enable_self_handover: bool,
 }
 
@@ -1216,8 +1409,25 @@ async fn select_import_continuation(
     has_messages: bool,
 ) -> ContinuationSelection {
     let conversation = &bundle.conversation;
+    let sanitized_model = bundle.model_hint.as_deref().and_then(sanitize_model_hint);
+    let inherited_effort = bundle
+        .reasoning_effort_hint
+        .as_deref()
+        .and_then(normalize_reasoning_effort_hint);
+    let mapped_source_driver = bundle
+        .source_provider_hint
+        .as_deref()
+        .and_then(map_provider_hint_to_driver_id);
 
-    // Mode A: NativeResume（対応ドライバー登録済みかつ check_availability().available == true）
+    let inherit_model_for_plan_cli = |driver_id: &str| -> Option<String> {
+        let model = sanitized_model.as_deref()?;
+        adapt_model_for_driver(state, workspace_root, model, driver_id).or_else(|| {
+            (mapped_source_driver == Some(driver_id) && !model.contains("::"))
+                .then(|| model.to_owned())
+        })
+    };
+
+    // Mode A: NativeResume（対応ドライバー有効化済み・登録済みかつ check_availability().available == true）
     if params.bind_native_resume.unwrap_or(true)
         && conversation.native_resume_supported
         && let Some(native_drv_id) = conversation.native_resume_driver_id.as_deref()
@@ -1226,23 +1436,29 @@ async fn select_import_continuation(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+        && state.drivers.is_enabled(native_drv_id)
         && let Some(driver) = state.drivers.get(native_drv_id)
         && driver.check_availability().await.available
     {
+        let model_override = sanitized_model.as_deref().and_then(|model| {
+            adapt_model_for_driver(state, workspace_root, model, native_drv_id)
+                .or_else(|| (!model.contains("::")).then(|| model.to_owned()))
+        });
         return ContinuationSelection {
             continuation_mode: ImportContinuationMode::NativeResume,
             driver_id: native_drv_id.to_owned(),
             external_session_id: Some(upstream_id.to_owned()),
             native_resume_driver_id: Some(native_drv_id.to_owned()),
-            model_override: None,
+            model_override,
+            reasoning_effort: inherited_effort,
             enable_self_handover: false,
         };
     }
 
     // Mode B: DirectHandover（認証二層境界を厳守した決定論的ドライバー選定）
     // 1. 元プロバイダ親和の PlanCli
-    if let Some(hint) = bundle.source_provider_hint.as_deref()
-        && let Some(preferred_id) = map_provider_hint_to_driver_id(hint)
+    if let Some(preferred_id) = mapped_source_driver
+        && state.drivers.is_enabled(preferred_id)
         && let Some(driver) = state.drivers.get(preferred_id)
         && driver.capabilities().auth_layer == AuthLayer::PlanCli
         && driver.check_availability().await.available
@@ -1252,7 +1468,8 @@ async fn select_import_continuation(
             driver_id: preferred_id.to_owned(),
             external_session_id: None,
             native_resume_driver_id: None,
-            model_override: None,
+            model_override: inherit_model_for_plan_cli(preferred_id),
+            reasoning_effort: inherited_effort,
             enable_self_handover: has_messages,
         };
     }
@@ -1260,61 +1477,93 @@ async fn select_import_continuation(
     // 2. 他の利用可能な PlanCli（既定優先順 → 登録順の残り）
     let descriptors = state.drivers.list_descriptors().await;
     for priority_id in PLAN_CLI_PRIORITY {
-        if let Some(desc) = descriptors.iter().find(|d| d.driver_id == *priority_id)
+        if state.drivers.is_enabled(priority_id)
+            && let Some(desc) = descriptors.iter().find(|d| d.driver_id == *priority_id)
             && desc.capabilities.auth_layer == AuthLayer::PlanCli
             && desc.availability.available
         {
+            let model_override = inherit_model_for_plan_cli(&desc.driver_id);
             return ContinuationSelection {
                 continuation_mode: ImportContinuationMode::DirectHandover,
                 driver_id: desc.driver_id.clone(),
                 external_session_id: None,
                 native_resume_driver_id: None,
-                model_override: None,
+                model_override,
+                reasoning_effort: inherited_effort,
                 enable_self_handover: has_messages,
             };
         }
     }
-    if let Some(desc) = descriptors
-        .iter()
-        .find(|d| d.capabilities.auth_layer == AuthLayer::PlanCli && d.availability.available)
-    {
+    if let Some(desc) = descriptors.iter().find(|d| {
+        state.drivers.is_enabled(&d.driver_id)
+            && d.capabilities.auth_layer == AuthLayer::PlanCli
+            && d.availability.available
+    }) {
+        let model_override = inherit_model_for_plan_cli(&desc.driver_id);
         return ContinuationSelection {
             continuation_mode: ImportContinuationMode::DirectHandover,
             driver_id: desc.driver_id.clone(),
             external_session_id: None,
             native_resume_driver_id: None,
-            model_override: None,
+            model_override,
+            reasoning_effort: inherited_effort,
             enable_self_handover: has_messages,
         };
     }
 
     // 3. API キー設定済み（またはループバック NoneLocalOnly 設定済み）の nexum-harness
-    if let Some(model_override) = resolve_configured_harness_override(state, workspace_root) {
-        return ContinuationSelection {
-            continuation_mode: ImportContinuationMode::DirectHandover,
-            driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
-            external_session_id: None,
-            native_resume_driver_id: None,
-            model_override,
-            enable_self_handover: has_messages,
-        };
+    if state.drivers.is_enabled(BUILTIN_HARNESS_DRIVER_ID)
+        && state.drivers.contains(BUILTIN_HARNESS_DRIVER_ID)
+    {
+        if let Some(resolved_hint) = sanitized_model.as_deref().and_then(|m| {
+            adapt_model_for_driver(state, workspace_root, m, BUILTIN_HARNESS_DRIVER_ID)
+        }) {
+            return ContinuationSelection {
+                continuation_mode: ImportContinuationMode::DirectHandover,
+                driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+                external_session_id: None,
+                native_resume_driver_id: None,
+                model_override: Some(resolved_hint),
+                reasoning_effort: inherited_effort,
+                enable_self_handover: has_messages,
+            };
+        }
+        if let Some(model_override) = resolve_configured_harness_override(state, workspace_root) {
+            return ContinuationSelection {
+                continuation_mode: ImportContinuationMode::DirectHandover,
+                driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+                external_session_id: None,
+                native_resume_driver_id: None,
+                model_override,
+                reasoning_effort: inherited_effort,
+                enable_self_handover: has_messages,
+            };
+        }
     }
 
     // 4. 拡張 ApiKeyOrIam ドライバー（nexum-harness 以外）またはテスト用 Mock ドライバー
     if let Some(desc) = descriptors.iter().find(|d| {
         d.driver_id != BUILTIN_HARNESS_DRIVER_ID
+            && state.drivers.is_enabled(&d.driver_id)
             && matches!(
                 d.capabilities.auth_layer,
                 AuthLayer::ApiKeyOrIam | AuthLayer::Mock
             )
             && d.availability.available
     }) {
+        let model_override = sanitized_model.as_deref().and_then(|m| {
+            adapt_model_for_driver(state, workspace_root, m, &desc.driver_id).or_else(|| {
+                (mapped_source_driver == Some(desc.driver_id.as_str()) && !m.contains("::"))
+                    .then(|| m.to_owned())
+            })
+        });
         return ContinuationSelection {
             continuation_mode: ImportContinuationMode::DirectHandover,
             driver_id: desc.driver_id.clone(),
             external_session_id: None,
             native_resume_driver_id: None,
-            model_override: None,
+            model_override,
+            reasoning_effort: inherited_effort,
             enable_self_handover: has_messages,
         };
     }
@@ -1325,7 +1574,8 @@ async fn select_import_continuation(
         driver_id: format!("import:{}", conversation.source_kind.as_str()),
         external_session_id: None,
         native_resume_driver_id: None,
-        model_override: None,
+        model_override: sanitized_model,
+        reasoning_effort: inherited_effort,
         enable_self_handover: false,
     }
 }
@@ -1421,7 +1671,7 @@ async fn handle_import_execute(
         },
         worktree_path: resolved_ws.worktree_path,
         model_override: selection.model_override,
-        reasoning_effort: None,
+        reasoning_effort: selection.reasoning_effort,
         permission_mode: None,
         project_id: None,
         sort_order: 0,
@@ -1586,6 +1836,85 @@ async fn handle_session_fork(
         None
     };
 
+    let effective_model_override = match params.model_override.as_deref() {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "model_override must not contain control characters",
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                source.model_override.as_deref().and_then(|source_model| {
+                    let sanitized = sanitize_model_hint(source_model)?;
+                    if params.target_driver_id == source.driver_id {
+                        Some(sanitized)
+                    } else {
+                        adapt_model_for_driver(
+                            state,
+                            &workspace.root_path,
+                            &sanitized,
+                            &params.target_driver_id,
+                        )
+                    }
+                })
+            } else {
+                let Some(sanitized) = sanitize_model_hint(trimmed) else {
+                    return Err(RpcError::new(
+                        ErrorCode::InvalidParams,
+                        "invalid model_override: must be non-empty, <= 128 bytes, not start with '-', and contain only safe characters",
+                    ));
+                };
+                Some(sanitized)
+            }
+        }
+        None => source.model_override.as_deref().and_then(|source_model| {
+            let sanitized = sanitize_model_hint(source_model)?;
+            if params.target_driver_id == source.driver_id {
+                Some(sanitized)
+            } else {
+                adapt_model_for_driver(
+                    state,
+                    &workspace.root_path,
+                    &sanitized,
+                    &params.target_driver_id,
+                )
+            }
+        }),
+    };
+
+    let effective_reasoning_effort = match params.reasoning_effort.as_deref() {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    "reasoning_effort must not contain control characters",
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || matches!(
+                    trimmed.to_ascii_lowercase().as_str(),
+                    "default" | "auto" | "none"
+                )
+            {
+                None
+            } else if let Some(norm) = normalize_reasoning_effort_hint(trimmed) {
+                Some(norm)
+            } else {
+                return Err(RpcError::new(
+                    ErrorCode::InvalidParams,
+                    format!("unsupported reasoning_effort: {trimmed}"),
+                ));
+            }
+        }
+        None => source
+            .reasoning_effort
+            .as_deref()
+            .and_then(normalize_reasoning_effort_hint),
+    };
+
     let title = params
         .title
         .as_deref()
@@ -1610,8 +1939,8 @@ async fn handle_session_fork(
         status: SessionStatus::Idle,
         target: target.clone(),
         worktree_path: validated_worktree,
-        model_override: params.model_override.clone(),
-        reasoning_effort: None,
+        model_override: effective_model_override.clone(),
+        reasoning_effort: effective_reasoning_effort,
         permission_mode: None,
         project_id: None,
         sort_order: 0,
@@ -1634,7 +1963,7 @@ async fn handle_session_fork(
             &summary,
             &target,
             Some(&source.session_id),
-            params.model_override.as_deref(),
+            effective_model_override.as_deref(),
         )
         .await?;
 

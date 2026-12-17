@@ -668,6 +668,9 @@ pub struct SessionForkParams {
     pub model_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub use_native_fork_if_supported: Option<bool>,
 }
 

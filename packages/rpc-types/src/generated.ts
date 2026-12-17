@@ -556,7 +556,7 @@ export type ImportedSessionRecord = { import_id: string, session_id: string, wor
 
 export type ImportExecuteResult = { import_record: ImportedSessionRecord, session: SessionSummary, workspace: WorkspaceRecord, workspace_created: boolean, continuation_mode: ImportContinuationMode, };
 
-export type SessionForkParams = { source_session_id: string, target_driver_id: string, title?: string, worktree_path?: string, model_override?: string, use_native_fork_if_supported?: boolean, };
+export type SessionForkParams = { source_session_id: string, target_driver_id: string, title?: string, worktree_path?: string, model_override?: string, reasoning_effort?: string, use_native_fork_if_supported?: boolean, };
 
 export type RemoteAuthStatusResponse = { authenticated: boolean, auth_mode: RemoteAuthMode, device_id?: string, has_registered_passkeys: boolean, };
 

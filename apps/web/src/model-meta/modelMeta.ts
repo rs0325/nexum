@@ -87,14 +87,46 @@ const DRIVER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   mock: "Mock",
 };
 
-const EFFORT_LABELS: Readonly<Record<string, string>> = {
+const EFFORT_LABELS: Readonly<Record<"low" | "medium" | "high" | "extra", string>> = {
   low: "Low",
   medium: "Medium",
   high: "High",
   extra: "Extra",
-  xhigh: "Extra",
-  max: "Extra",
 };
+
+/**
+ * 推論レベル（Effort）文字列を UI ピッカー標準値（`"default" | "low" | "medium" | "high" | "extra"`）へ正規化する。
+ * 外部ツール由来の `xhigh` / `max` / `ultra` / `ultrathink` / `minimal` 等も統一表現へ写像する。
+ */
+export function normalizeReasoningLevel(
+  effort: string | null | undefined,
+): "default" | "low" | "medium" | "high" | "extra" {
+  if (!effort) return "default";
+  const normalized = effort.trim().toLowerCase();
+  switch (normalized) {
+    case "low":
+    case "minimal":
+    case "min":
+      return "low";
+    case "medium":
+    case "med":
+    case "normal":
+    case "balanced":
+      return "medium";
+    case "high":
+      return "high";
+    case "extra":
+    case "xhigh":
+    case "extra_high":
+    case "extra-high":
+    case "max":
+    case "ultra":
+    case "ultrathink":
+      return "extra";
+    default:
+      return "default";
+  }
+}
 
 /**
  * `provider::model` や OpenRouter/Bedrock 接頭辞（`anthropic/`, `openai/`, `anthropic.` 等）を取り除き、
@@ -121,10 +153,9 @@ function extractModelCoreId(rawModel: string): string {
 
 /** 推論レベル（Effort）文字列を統一表示ラベル（`Low` / `Medium` / `High` / `Extra`）へ整形する。 */
 export function formatReasoningEffort(effort: string | null | undefined): string | null {
-  if (!effort) return null;
-  const normalized = effort.trim().toLowerCase();
-  if (!normalized) return null;
-  return EFFORT_LABELS[normalized] ?? null;
+  const level = normalizeReasoningLevel(effort);
+  if (level === "default") return null;
+  return EFFORT_LABELS[level];
 }
 
 /** ドライバー ID を人間可読な表示名へ整形する。 */

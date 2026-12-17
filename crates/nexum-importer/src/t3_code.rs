@@ -22,11 +22,11 @@ use sqlx::sqlite::SqlitePool;
 use crate::common::{
     DEFAULT_MAX_DISCOVER_DEPTH, MAX_DISCOVER_FILES, MAX_TOOL_PREVIEW_CHARS,
     PER_SOURCE_DISCOVER_CAP, ParsedDoc, build_conversation, build_discovered_file, dedup_paths,
-    derive_title, extract_non_empty_str, extract_text_from_value, is_blocked_db_path,
-    is_sqlite_extension, normalize_display_hint, parse_jsonl_tolerant, parse_timestamp_ms,
-    read_verified_file, sanitize_upstream_session_id, strip_source_key_prefix, strip_utf8_bom,
-    truncate_chars, turns_to_normalized_events, value_to_preview, walk_regular_files,
-    walk_sqlite_files,
+    derive_title, extract_effort_from_options_value, extract_non_empty_str,
+    extract_sanitized_model, extract_text_from_value, is_blocked_db_path, is_sqlite_extension,
+    normalize_display_hint, parse_jsonl_tolerant, parse_timestamp_ms, read_verified_file,
+    sanitize_upstream_session_id, strip_source_key_prefix, strip_utf8_bom, truncate_chars,
+    turns_to_normalized_events, value_to_preview, walk_regular_files, walk_sqlite_files,
 };
 use crate::sqlite_snapshot::{list_tables, table_columns, with_sqlite_snapshot};
 
@@ -51,6 +51,7 @@ struct T3ThreadMeta {
     provider_raw: Option<String>,
     provider_thread_id: Option<String>,
     model_hint: Option<String>,
+    reasoning_effort_hint: Option<String>,
     updated_at_ms: Option<u64>,
 }
 
@@ -147,6 +148,7 @@ struct V2ThreadPayloadMeta {
     worktree_path: Option<String>,
     workspace_root: Option<String>,
     model: Option<String>,
+    reasoning_effort: Option<String>,
     provider: Option<String>,
     provider_instance_id: Option<String>,
 }
@@ -158,16 +160,45 @@ struct V2ProviderThreadInfo {
     native_session_id: Option<String>,
 }
 
-fn extract_provider_and_model_from_json(raw_json: &str) -> (Option<String>, Option<String>) {
+fn extract_model_and_effort_from_obj(
+    obj: &serde_json::Map<String, Value>,
+) -> (Option<String>, Option<String>) {
+    let model_sel = obj
+        .get("modelSelection")
+        .or_else(|| obj.get("model_selection"))
+        .and_then(Value::as_object);
+
+    let model = model_sel
+        .and_then(|ms| extract_sanitized_model(ms, &["model", "modelId", "model_id"]))
+        .or_else(|| extract_sanitized_model(obj, &["model", "modelId", "model_id"]));
+
+    let effort = model_sel
+        .and_then(|ms| {
+            ms.get("options")
+                .and_then(extract_effort_from_options_value)
+                .or_else(|| extract_effort_from_options_value(&Value::Object(ms.clone())))
+        })
+        .or_else(|| {
+            obj.get("options")
+                .and_then(extract_effort_from_options_value)
+        })
+        .or_else(|| extract_effort_from_options_value(&Value::Object(obj.clone())));
+
+    (model, effort)
+}
+
+fn extract_provider_and_model_from_json(
+    raw_json: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
     let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
-        return (None, None);
+        return (None, None, None);
     };
     let Some(obj) = val.as_object() else {
-        return (None, None);
+        return (None, None, None);
     };
     let provider = extract_non_empty_str(obj, &["provider", "driverKind", "driver_kind", "agent"]);
-    let model = extract_non_empty_str(obj, &["model", "modelId", "model_id"]);
-    (provider, model)
+    let (model, effort) = extract_model_and_effort_from_obj(obj);
+    (provider, model, effort)
 }
 
 fn parse_v2_thread_payload(raw_json: &str) -> V2ThreadPayloadMeta {
@@ -195,9 +226,7 @@ fn parse_v2_thread_payload(raw_json: &str) -> V2ThreadPayloadMeta {
         .or_else(|| obj.get("model_selection"))
         .and_then(Value::as_object);
 
-    let model = model_sel
-        .and_then(|ms| extract_non_empty_str(ms, &["model", "modelId", "model_id"]))
-        .or_else(|| extract_non_empty_str(obj, &["model", "modelId", "model_id"]));
+    let (model, reasoning_effort) = extract_model_and_effort_from_obj(obj);
 
     let provider = model_sel
         .and_then(|ms| {
@@ -231,6 +260,7 @@ fn parse_v2_thread_payload(raw_json: &str) -> V2ThreadPayloadMeta {
         worktree_path,
         workspace_root,
         model,
+        reasoning_effort,
         provider,
         provider_instance_id,
     }
@@ -499,6 +529,15 @@ impl T3CodeImporter {
             .or_else(|| thread.get("turns"))
             .and_then(Value::as_array);
 
+        let (mut model_hint, mut reasoning_effort_hint) = extract_model_and_effort_from_obj(obj);
+        let (thread_model, thread_effort) = extract_model_and_effort_from_obj(thread);
+        if thread_model.is_some() {
+            model_hint = thread_model;
+        }
+        if thread_effort.is_some() {
+            reasoning_effort_hint = thread_effort;
+        }
+
         let mut turns = Vec::new();
         if let Some(arr) = items {
             if !has_thread
@@ -520,6 +559,13 @@ impl T3CodeImporter {
             }
             for item in arr {
                 if let Some(item_obj) = item.as_object() {
+                    let (m, e) = extract_model_and_effort_from_obj(item_obj);
+                    if m.is_some() {
+                        model_hint = m;
+                    }
+                    if e.is_some() {
+                        reasoning_effort_hint = e;
+                    }
                     Self::push_turn_obj(item_obj, &mut turns);
                 }
             }
@@ -529,6 +575,8 @@ impl T3CodeImporter {
             upstream_id,
             cwd_hint,
             title,
+            model_hint,
+            reasoning_effort_hint,
             turns,
             skipped_lines: 0,
         })
@@ -538,6 +586,8 @@ impl T3CodeImporter {
         let mut upstream_id: Option<String> = None;
         let mut cwd_hint: Option<String> = None;
         let mut title: Option<String> = None;
+        let mut model_hint: Option<String> = None;
+        let mut reasoning_effort_hint: Option<String> = None;
         let mut turns = Vec::new();
         let mut is_other_tool = false;
 
@@ -557,6 +607,13 @@ impl T3CodeImporter {
             {
                 is_other_tool = true;
                 return;
+            }
+            let (m, e) = extract_model_and_effort_from_obj(obj);
+            if m.is_some() {
+                model_hint = m;
+            }
+            if e.is_some() {
+                reasoning_effort_hint = e;
             }
             let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
             if matches!(kind, "thread_meta" | "meta" | "header") {
@@ -613,6 +670,8 @@ impl T3CodeImporter {
             upstream_id,
             cwd_hint,
             title,
+            model_hint,
+            reasoning_effort_hint,
             turns,
             skipped_lines,
         })
@@ -1077,10 +1136,11 @@ impl T3CodeImporter {
                 .or(payload_meta.workspace_root)
                 .or_else(|| worktree_path_hint.clone());
 
-            let (json_prov, json_model) = read_opt_string(&row, "mjson")
+            let (json_prov, json_model, json_effort) = read_opt_string(&row, "mjson")
                 .map(|raw| extract_provider_and_model_from_json(&raw))
-                .unwrap_or((None, None));
+                .unwrap_or((None, None, None));
             let model_hint = json_model.or(payload_meta.model);
+            let reasoning_effort_hint = json_effort.or(payload_meta.reasoning_effort);
 
             let active_pt_id = read_opt_string(&row, "ext");
             let v1_sess = v1_sessions.get(&thread_id);
@@ -1120,6 +1180,7 @@ impl T3CodeImporter {
                 provider_raw,
                 provider_thread_id,
                 model_hint,
+                reasoning_effort_hint,
                 updated_at_ms,
             });
         }
@@ -1131,7 +1192,15 @@ impl T3CodeImporter {
         tables: &HashSet<String>,
         schema: T3SchemaVersion,
         thread_id: &str,
-    ) -> Result<(Vec<ImportedTurn>, Option<String>), ImportError> {
+    ) -> Result<
+        (
+            Vec<ImportedTurn>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+        ImportError,
+    > {
         let msg_table = match schema {
             T3SchemaVersion::V2 => "orchestration_v2_projection_messages",
             T3SchemaVersion::V1 => "projection_thread_messages",
@@ -1188,10 +1257,21 @@ impl T3CodeImporter {
                     })?;
 
                 let mut turns = Vec::new();
+                let mut latest_model: Option<String> = None;
+                let mut latest_effort: Option<String> = None;
                 for row in rows {
                     let payload_val = read_opt_string(&row, "pjson")
                         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
                     let payload_obj = payload_val.as_ref().and_then(Value::as_object);
+                    if let Some(o) = payload_obj {
+                        let (m, e) = extract_model_and_effort_from_obj(o);
+                        if m.is_some() {
+                            latest_model = m;
+                        }
+                        if e.is_some() {
+                            latest_effort = e;
+                        }
+                    }
 
                     let Some(role_raw) = read_opt_string(&row, "role").or_else(|| {
                         payload_obj.and_then(|o| extract_non_empty_str(o, &["role", "author"]))
@@ -1379,7 +1459,7 @@ impl T3CodeImporter {
                 }
 
                 if !turns.is_empty() {
-                    return Ok((turns, None));
+                    return Ok((turns, None, latest_model, latest_effort));
                 }
             }
         }
@@ -1389,16 +1469,24 @@ impl T3CodeImporter {
             return Self::query_v2_events_fallback(pool, thread_id).await;
         }
 
-        Ok((Vec::new(), None))
+        Ok((Vec::new(), None, None, None))
     }
 
     async fn query_v2_events_fallback(
         pool: &SqlitePool,
         thread_id: &str,
-    ) -> Result<(Vec<ImportedTurn>, Option<String>), ImportError> {
+    ) -> Result<
+        (
+            Vec<ImportedTurn>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+        ImportError,
+    > {
         let cols = table_columns(pool, "orchestration_v2_events").await?;
         let Some(tid_col) = first_col(&cols, &["thread_id", "stream_id", "aggregate_id"]) else {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, None, None));
         };
         let payload_col = first_col(&cols, &["payload_json", "payload", "data"]);
         let type_col = first_col(&cols, &["event_type", "type", "kind"]);
@@ -1406,7 +1494,7 @@ impl T3CodeImporter {
         let seq_col = first_col(&cols, &["seq", "sequence"]);
 
         let Some(payload_col) = payload_col else {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), None, None, None));
         };
 
         let type_expr = type_col
@@ -1433,6 +1521,8 @@ impl T3CodeImporter {
 
         let mut turns = Vec::new();
         let mut discovered_ext_id: Option<String> = None;
+        let mut latest_model: Option<String> = None;
+        let mut latest_effort: Option<String> = None;
 
         for row in rows {
             let etype = read_opt_string(&row, "etype").unwrap_or_default();
@@ -1445,6 +1535,14 @@ impl T3CodeImporter {
             let Some(obj) = val.as_object() else {
                 continue;
             };
+
+            let (m, e) = extract_model_and_effort_from_obj(obj);
+            if m.is_some() {
+                latest_model = m;
+            }
+            if e.is_some() {
+                latest_effort = e;
+            }
 
             if discovered_ext_id.is_none() {
                 discovered_ext_id = extract_non_empty_str(
@@ -1460,6 +1558,13 @@ impl T3CodeImporter {
 
             let ts = read_opt_timestamp_ms(&row, "ts");
             if let Some(msg) = obj.get("message").and_then(Value::as_object) {
+                let (msg_m, msg_e) = extract_model_and_effort_from_obj(msg);
+                if msg_m.is_some() {
+                    latest_model = msg_m;
+                }
+                if msg_e.is_some() {
+                    latest_effort = msg_e;
+                }
                 Self::push_turn_obj(msg, &mut turns);
                 if let Some(last) = turns.last_mut()
                     && last.timestamp_ms.is_none()
@@ -1531,7 +1636,7 @@ impl T3CodeImporter {
             }
         }
 
-        Ok((turns, discovered_ext_id))
+        Ok((turns, discovered_ext_id, latest_model, latest_effort))
     }
 
     fn discover_sqlite_db(
@@ -1620,7 +1725,7 @@ impl T3CodeImporter {
                 }));
             };
 
-            let (turns, fallback_ext_id) =
+            let (turns, fallback_ext_id, msg_model, msg_effort) =
                 Self::query_thread_messages(&pool, &tables, schema, &thread.thread_id).await?;
             if turns.is_empty() {
                 return Err(ImportError::ParseFailed(format!(
@@ -1669,16 +1774,19 @@ impl T3CodeImporter {
                 skipped_lines: 0,
             };
 
+            // スレッド単位の model_selection_json（現在選択中のモデル・Effort 正本）を優先し、
+            // スレッド側に未設定の項目のみメッセージ／イベント履歴の最新値で補完する。
             Ok(ImportedSessionBundle {
                 conversation,
                 worktree_path_hint: thread.worktree_path_hint,
                 source_provider_hint,
-                model_hint: thread.model_hint,
+                model_hint: thread.model_hint.or(msg_model),
+                reasoning_effort_hint: thread.reasoning_effort_hint.or(msg_effort),
             })
         })
     }
 
-    fn parse_text_export(&self, path: &Path) -> Result<ImportedConversation, ImportError> {
+    fn parse_text_export_bundle(&self, path: &Path) -> Result<ImportedSessionBundle, ImportError> {
         let (canonical, content, digest) = read_verified_file(path)?;
         let ext = canonical
             .extension()
@@ -1692,7 +1800,7 @@ impl T3CodeImporter {
         };
 
         // エクスポート JSON/JSONL は常に native_resume_driver_id = None -> native_resume_supported = false
-        build_conversation(
+        let conversation = build_conversation(
             self.source_kind(),
             &canonical,
             digest,
@@ -1702,7 +1810,18 @@ impl T3CodeImporter {
             None,
             doc.turns,
             doc.skipped_lines,
-        )
+        )?;
+        Ok(ImportedSessionBundle {
+            conversation,
+            worktree_path_hint: None,
+            source_provider_hint: None,
+            model_hint: doc.model_hint,
+            reasoning_effort_hint: doc.reasoning_effort_hint,
+        })
+    }
+
+    fn parse_text_export(&self, path: &Path) -> Result<ImportedConversation, ImportError> {
+        Ok(self.parse_text_export_bundle(path)?.conversation)
     }
 }
 
@@ -1827,20 +1946,15 @@ impl SessionImporter for T3CodeImporter {
         if is_sqlite_extension(path) {
             return Self::parse_sqlite_session(path, source_session_key);
         }
-        let conversation = self.parse_text_export(path)?;
+        let bundle = self.parse_text_export_bundle(path)?;
         if let Some(expected_key) = source_session_key.map(str::trim).filter(|s| !s.is_empty())
-            && conversation.source_session_key != expected_key
+            && bundle.conversation.source_session_key != expected_key
         {
             return Err(ImportError::ParseFailed(format!(
                 "requested source_session_key '{expected_key}' did not match '{}'",
-                conversation.source_session_key
+                bundle.conversation.source_session_key
             )));
         }
-        Ok(ImportedSessionBundle {
-            conversation,
-            worktree_path_hint: None,
-            source_provider_hint: None,
-            model_hint: None,
-        })
+        Ok(bundle)
     }
 }
