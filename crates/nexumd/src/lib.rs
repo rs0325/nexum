@@ -486,10 +486,11 @@ pub async fn start_daemon_with_options(
     // 4. イベントバス・シークレットストア・M4 コンポーネント・内蔵ハーネス・ドライバーレジストリ・オーケストレータ・ワークフロー・PTY/Worktree マネージャを初期化する。
     let events = EventBus::new(storage.clone(), max_seq_id);
     let providers = load_builtin_providers();
-    let secret_store: Arc<dyn SecretStore> = options
-        .secret_store
-        .clone()
-        .unwrap_or_else(|| Arc::new(OsKeyringSecretStore::from_brand()));
+    let secret_store: Arc<dyn SecretStore> = options.secret_store.clone().unwrap_or_else(|| {
+        Arc::new(
+            OsKeyringSecretStore::from_brand().with_fallback_dir(config.data_dir.join("secrets")),
+        )
+    });
 
     let owner_daemon_id = match options
         .owner_daemon_id
