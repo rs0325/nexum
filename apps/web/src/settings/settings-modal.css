@@ -208,6 +208,115 @@
   cursor: pointer;
 }
 
+.settings-bg-transform {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+}
+
+.settings-bg-stage {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  max-width: 420px;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-bg);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.settings-bg-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.settings-bg-stage:focus-visible {
+  outline: 2px solid var(--nx-accent);
+  outline-offset: 2px;
+}
+
+/* 実際の背景レイヤーと同じ面を重ね、見え方を一致させる。 */
+.settings-bg-stage::after {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--nx-bg) 18%, transparent),
+    color-mix(in srgb, var(--nx-bg) 34%, transparent)
+  );
+  content: "";
+  pointer-events: none;
+}
+
+.settings-bg-hud {
+  position: absolute;
+  right: var(--nx-space-2);
+  bottom: var(--nx-space-2);
+  z-index: 1;
+  padding: 2px var(--nx-space-2);
+  border-radius: var(--nx-radius-full);
+  background: color-mix(in srgb, var(--nx-bg) 72%, transparent);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+.settings-bg-hint {
+  margin: 0;
+  font-size: 12px;
+}
+
+.settings-bg-fit {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--nx-space-1);
+}
+
+.settings-bg-fit .button[aria-pressed="true"] {
+  border-color: var(--nx-accent);
+  background: var(--nx-accent-soft);
+}
+
+.settings-bg-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-3);
+}
+
+.settings-bg-sliders {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+  min-width: 0;
+}
+
+.settings-bg-anchors {
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(3, 22px);
+  gap: 4px;
+}
+
+.settings-bg-anchors button {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-sm);
+  background: var(--nx-surface);
+}
+
+.settings-bg-anchors button:hover {
+  background: var(--nx-surface-hover);
+}
+
+.settings-bg-anchors button[aria-pressed="true"] {
+  border-color: var(--nx-accent);
+  background: var(--nx-accent);
+}
+
 .settings-error {
   color: var(--nx-status-error);
   font-size: 12px;

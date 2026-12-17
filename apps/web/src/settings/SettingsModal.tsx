@@ -27,6 +27,7 @@ import { updateSoundSettings, useSoundSettings } from "../sound/soundSettingsSto
 import { testPlaySound, type SoundKind } from "../sound/soundSynth";
 import { applyTheme, type Theme } from "../theme";
 import { FailureNotice } from "../views/RemotePwaShared";
+import { BackgroundPreviewControl } from "./BackgroundPreviewControl";
 
 export type SettingsTab =
   | "general"
@@ -188,6 +189,7 @@ function BackgroundSlotEditor({ slot }: { slot: BackgroundSlot }) {
           onChange={(e) => setBackgroundOpacity(slot, Number(e.target.value) / 100)}
         />
       </label>
+      {settings.hasImage && <BackgroundPreviewControl slot={slot} label={label} />}
       {action.failure instanceof BackgroundImageError ? (
         <p className="settings-error" role="alert">
           {t(`settings.bgError.${action.failure.code}`, {

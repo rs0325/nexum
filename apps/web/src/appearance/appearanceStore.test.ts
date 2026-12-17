@@ -6,22 +6,29 @@ import {
   BackgroundImageError,
   DEFAULT_BACKGROUND_OPACITY,
   MAX_BACKGROUND_IMAGE_BYTES,
+  buildBackgroundImageStyle,
   getAppearanceSettings,
   loadBackgroundBlob,
   removeBackgroundImage,
   resetAppearanceSettingsForTests,
+  resetBackgroundTransform,
   resetCardOpacities,
   setAssistantCardOpacity,
   saveBackgroundImage,
+  setBackgroundFit,
   setBackgroundMode,
   setBackgroundOpacity,
+  setBackgroundPosition,
+  setBackgroundScale,
   setCanvasDotGrid,
   setPromptCardOpacity,
+  useSlotBackgroundUrl,
   useViewBackgroundUrl,
 } from "./appearanceStore";
 import { ViewBackgroundLayer } from "./ViewBackgroundLayer";
 
 const STORAGE_KEY = `${brand.cliName}.appearance.v1`;
+const DEFAULT_TRANSFORM = { positionX: 50, positionY: 50, scale: 1, fit: "cover" };
 
 function image(name = "bg.png", type = "image/png"): File {
   return new File(["image"], name, { type });
@@ -111,8 +118,8 @@ describe("appearanceStore", () => {
     const settings = getAppearanceSettings();
     expect(settings.backgroundMode).toBe("per_view");
     expect(settings.canvasDotGrid).toBe(false);
-    expect(settings.slots.dock).toEqual({ hasImage: true, opacity: 1, fileName: "dock.webp" });
-    expect(settings.slots.canvas).toEqual({ hasImage: false, opacity: DEFAULT_BACKGROUND_OPACITY });
+    expect(settings.slots.dock).toEqual({ hasImage: true, opacity: 1, ...DEFAULT_TRANSFORM, fileName: "dock.webp" });
+    expect(settings.slots.canvas).toEqual({ hasImage: false, opacity: DEFAULT_BACKGROUND_OPACITY, ...DEFAULT_TRANSFORM });
 
     localStorage.setItem(STORAGE_KEY, "{broken");
     resetAppearanceSettingsForTests();
@@ -160,6 +167,72 @@ describe("appearanceStore", () => {
     expect(document.documentElement.style.getPropertyValue("--nx-prompt-card-opacity")).toBe("0.5");
   });
 
+  it("位置・拡大率のない旧保存データ・不正値・範囲外の値を既定へ戻すか丸めて読み込む", () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        slots: {
+          dock: { hasImage: true, opacity: 0.5, positionX: -20, positionY: 140, scale: 9, fit: "contain" },
+          canvas: { hasImage: true, opacity: 0.5, positionX: "x", positionY: null, scale: 0.1, fit: "stretch" },
+        },
+      }),
+    );
+    resetAppearanceSettingsForTests();
+    const { slots } = getAppearanceSettings();
+    expect(slots.dock).toMatchObject({ positionX: 0, positionY: 100, scale: 3, fit: "contain" });
+    expect(slots.canvas).toMatchObject({ positionX: 50, positionY: 50, scale: 0.5, fit: "cover" });
+    expect(slots.inbox).toMatchObject(DEFAULT_TRANSFORM);
+  });
+
+  it("位置・拡大率・フィットを丸めて保存し、変化しない更新は書き込まず、リセットで不透明度を保って既定へ戻す", () => {
+    setBackgroundOpacity("dock", 0.6);
+    setBackgroundPosition("dock", 12.6, 140);
+    setBackgroundScale("dock", 1.234);
+    setBackgroundFit("dock", "contain");
+    expect(getAppearanceSettings().slots.dock).toMatchObject({ opacity: 0.6, positionX: 13, positionY: 100, scale: 1.23, fit: "contain" });
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).slots.dock).toMatchObject({ positionX: 13, scale: 1.23, fit: "contain" });
+
+    setBackgroundScale("dock", 0.1);
+    expect(getAppearanceSettings().slots.dock.scale).toBe(0.5);
+    setBackgroundScale("dock", 7);
+    expect(getAppearanceSettings().slots.dock.scale).toBe(3);
+
+    const before = getAppearanceSettings();
+    setBackgroundPosition("dock", 13, 100);
+    setBackgroundFit("dock", "contain");
+    expect(getAppearanceSettings()).toBe(before);
+
+    resetBackgroundTransform("dock");
+    expect(getAppearanceSettings().slots.dock).toMatchObject({ opacity: 0.6, ...DEFAULT_TRANSFORM });
+    const reset = getAppearanceSettings();
+    resetBackgroundTransform("dock");
+    expect(getAppearanceSettings()).toBe(reset);
+  });
+
+  it("画像の差し替え・削除では位置・拡大率を既定へ戻し、不透明度は保つ", async () => {
+    await saveBackgroundImage("canvas", image("one.png"));
+    setBackgroundOpacity("canvas", 0.4);
+    setBackgroundPosition("canvas", 10, 20);
+    setBackgroundScale("canvas", 2);
+    await saveBackgroundImage("canvas", image("two.png"));
+    expect(getAppearanceSettings().slots.canvas).toEqual({ hasImage: true, opacity: 0.4, ...DEFAULT_TRANSFORM, fileName: "two.png" });
+    setBackgroundFit("canvas", "contain");
+    await removeBackgroundImage("canvas");
+    expect(getAppearanceSettings().slots.canvas).toEqual({ hasImage: false, opacity: 0.4, ...DEFAULT_TRANSFORM });
+  });
+
+  it("buildBackgroundImageStyle は位置を原点に拡大し、等倍では transform を付けない", () => {
+    expect(buildBackgroundImageStyle("blob:x", { opacity: 0.3, positionX: 20, positionY: 80, scale: 1.5, fit: "contain" })).toEqual({
+      backgroundImage: 'url("blob:x")',
+      opacity: 0.3,
+      backgroundSize: "contain",
+      backgroundPosition: "20% 80%",
+      transformOrigin: "20% 80%",
+      transform: "scale(1.5)",
+    });
+    expect(buildBackgroundImageStyle("blob:x", { opacity: 1, ...DEFAULT_TRANSFORM, fit: "cover" })).not.toHaveProperty("transform");
+  });
+
   it("許可外の MIME と 15 MiB 超の画像を拒否する", async () => {
     await expect(saveBackgroundImage("dock", image("a.svg", "image/svg+xml"))).rejects.toMatchObject({ code: "unsupported_type" });
     const huge = image("big.png");
@@ -182,7 +255,7 @@ describe("appearanceStore", () => {
 
     await removeBackgroundImage("inbox");
     expect(idb.data.has("inbox")).toBe(false);
-    expect(getAppearanceSettings().slots.inbox).toEqual({ hasImage: false, opacity: DEFAULT_BACKGROUND_OPACITY });
+    expect(getAppearanceSettings().slots.inbox).toEqual({ hasImage: false, opacity: DEFAULT_BACKGROUND_OPACITY, ...DEFAULT_TRANSFORM });
   });
 
   it("IndexedDB が使えない・例外を投げるときはメモリへ保持する", async () => {
@@ -237,6 +310,24 @@ describe("appearanceStore", () => {
     expect(revoked).toEqual(["blob:test/1", "blob:test/2", "blob:test/3"]);
   });
 
+  it("useSlotBackgroundUrl は画像未設定・null のスロットで IndexedDB を開かず、画像があればモードに関係なく読み込む", async () => {
+    const idb = fakeIndexedDb();
+    vi.stubGlobal("indexedDB", idb);
+    const { result, rerender } = renderHook(({ slot }) => useSlotBackgroundUrl(slot), {
+      initialProps: { slot: "dock" as "dock" | null },
+    });
+    expect(result.current).toBeNull();
+    expect(idb.open).not.toHaveBeenCalled();
+    await act(async () => {
+      await saveBackgroundImage("dock", image());
+    });
+    expect(getAppearanceSettings().backgroundMode).toBe("none");
+    expect(result.current).toBe("blob:test/1");
+    rerender({ slot: null });
+    expect(result.current).toBeNull();
+    expect(revoked).toEqual(["blob:test/1"]);
+  });
+
   it("ViewBackgroundLayer はスロットの不透明度で操作を受けない背面レイヤーを描画する", async () => {
     const { container } = render(createElement(ViewBackgroundLayer, { view: "dock" }));
     expect(container.querySelector(".view-bg-layer")).toBeNull();
@@ -251,5 +342,35 @@ describe("appearanceStore", () => {
     const img = layer.querySelector<HTMLElement>(".view-bg-image")!;
     expect(img.style.opacity).toBe("0.4");
     expect(img.style.backgroundImage).toContain(urls[0]);
+    expect(img.style.backgroundSize).toBe("cover");
+    expect(img.style.backgroundPosition).toBe("50% 50%");
+    expect(img.style.transform).toBe("");
+
+    act(() => {
+      setBackgroundPosition("dock", 0, 100);
+      setBackgroundScale("dock", 2);
+      setBackgroundFit("dock", "contain");
+    });
+    expect(img.style.backgroundSize).toBe("contain");
+    expect(img.style.backgroundPosition).toBe("0% 100%");
+    expect(img.style.transformOrigin).toBe("0% 100%");
+    expect(img.style.transform).toBe("scale(2)");
+  });
+
+  it("localStorage の小数 position / 過剰精度 scale も読込時に丸めて正規化する", () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        backgroundMode: "unified",
+        slots: { unified: { hasImage: true, opacity: 0.5, positionX: 12.6, positionY: 87.4, scale: 1.2345, fit: "contain" } },
+      }),
+    );
+    resetAppearanceSettingsForTests();
+    expect(getAppearanceSettings().slots.unified).toMatchObject({
+      positionX: 13,
+      positionY: 87,
+      scale: 1.23,
+      fit: "contain",
+    });
   });
 });
