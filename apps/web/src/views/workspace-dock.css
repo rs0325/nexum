@@ -185,19 +185,25 @@
 .agent-header {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--nx-space-2);
+  gap: var(--nx-space-1) var(--nx-space-2);
   min-height: 40px;
   padding: var(--nx-space-1) var(--nx-space-3);
   border-bottom: 1px solid var(--nx-border);
   background: var(--nx-surface);
 }
 
+.agent-header > .button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .agent-heading {
   display: flex;
-  flex: 1;
+  flex: 1 1 140px;
   flex-direction: column;
-  min-width: 0;
+  min-width: 80px;
 }
 
 .agent-heading h2,
@@ -210,6 +216,44 @@
 .agent-sub {
   color: var(--nx-text-muted);
   font-size: 11px;
+}
+
+.agent-model-badge {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--nx-space-1, 4px);
+  min-width: 0;
+  max-width: 260px;
+  padding: 0 2px 0 var(--nx-space-2);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-full);
+  background: var(--nx-surface);
+  color: var(--nx-text);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.agent-model-badge-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-model-badge-effort {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: var(--nx-radius-full);
+  background: color-mix(in srgb, var(--nx-accent) 18%, transparent);
+  color: var(--nx-accent);
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.agent-model-badge-effort.is-default {
+  background: color-mix(in srgb, var(--nx-text-muted) 8%, transparent);
+  color: color-mix(in srgb, var(--nx-text) 72%, var(--nx-text-muted));
 }
 
 .timeline {

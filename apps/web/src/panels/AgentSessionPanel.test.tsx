@@ -93,6 +93,7 @@ const CONNECTIONS = [
   connection("ollama", "nexum-harness", ["Llama Local"], { kind: "local", usable: false }),
 ];
 
+const modelTrigger = () => document.querySelector<HTMLButtonElement>(".nx-model-picker-trigger")!;
 const modelNames = () => screen.queryAllByRole("option").map((option) => option.querySelector(".nx-mp-model-name")?.textContent);
 
 async function mount(
@@ -427,7 +428,7 @@ describe("AgentSessionPanel", () => {
   it("下書き入力中にモデルピッカーでカスタムモデル ID を適用しても送信しない", async () => {
     const { prompt, callsOf } = await mount("claude-cli");
     fireEvent.change(prompt, { target: { value: "まだ送らない" } });
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    fireEvent.click(modelTrigger());
     fireEvent.change(await screen.findByRole("textbox", { name: "カスタムモデル ID" }), { target: { value: "my-model" } });
     fireEvent.click(screen.getByRole("button", { name: "適用" }));
     await waitFor(() => expect(callsOf("session.update")[0]).toMatchObject({ update_model: true, model_override: "my-model" }));
@@ -620,7 +621,7 @@ describe("AgentSessionPanel", () => {
       },
       <AgentSessionPanel sessionId={id} onTitle={() => {}} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    fireEvent.click(modelTrigger());
     await waitFor(() => expect(modelNames()).toEqual(["Opus 5.5"]));
   });
 
@@ -642,7 +643,7 @@ describe("AgentSessionPanel", () => {
         shellActions={{ openFile: vi.fn(), openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    fireEvent.click(modelTrigger());
     await waitFor(() => expect(modelNames()).toEqual(["Opus 5.5"]));
   });
 
@@ -663,7 +664,7 @@ describe("AgentSessionPanel", () => {
         shellActions={{ openFile: vi.fn(), openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings: vi.fn() }}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    fireEvent.click(modelTrigger());
     expect(await screen.findByText("利用可能なモデルがありません。プロバイダーを有効化・認証してください。")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "プロバイダー設定を開く" })).toBeNull();
   });
@@ -724,7 +725,7 @@ describe("AgentSessionPanel", () => {
   it("モデルピッカーでモデルと推論レベルを選ぶと session.update で保存する", async () => {
     const { callsOf } = await mount("claude-cli");
     await waitFor(() => expect(callsOf("harness.list")).toEqual([{ workspace_id: "w1" }]));
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    fireEvent.click(modelTrigger());
     fireEvent.click(await screen.findByRole("option", { name: /Opus 5.5/ }));
     await waitFor(() =>
       expect(callsOf("session.update")[0]).toMatchObject({ session_id: "s1", update_model: true, model_override: "claude-opus-5-5" }),
@@ -735,7 +736,7 @@ describe("AgentSessionPanel", () => {
   it("既存セッションでも全ドライバーの有効かつ利用可能なプロバイダーのモデルをレール付きで出す", async () => {
     for (const driverId of ["claude-cli", "nexum-harness"]) {
       await mount(driverId);
-      fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+      fireEvent.click(modelTrigger());
       await waitFor(() => expect(modelNames()).toEqual(["Opus 5.5", "Sonnet 5.5", "GPT Codex", "Harness Claude"]));
       expect(document.querySelector(".nx-mp-rail")).not.toBeNull();
       for (const hidden of ["Harness GPT", "Bedrock Claude", "Vertex Gemini", "Router Model", "Llama Local"]) {
@@ -789,7 +790,7 @@ describe("AgentSessionPanel", () => {
 
   it("プロバイダーを絞ってカスタムモデル ID を適用するとそのプロバイダーのドライバーへ切り替える", async () => {
     const { callsOf } = await mount("claude-cli");
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    fireEvent.click(modelTrigger());
     fireEvent.click(await screen.findByRole("tab", { name: "acp:codex" }));
     fireEvent.change(screen.getByRole("textbox", { name: "カスタムモデル ID" }), { target: { value: "gpt-custom" } });
     fireEvent.click(screen.getByRole("button", { name: "適用" }));
@@ -832,7 +833,8 @@ describe("AgentSessionPanel", () => {
 
   it("実行中はモデルピッカーを無効化する", async () => {
     await mount("claude-cli", { overrides: { status: "running" } });
-    expect((screen.getByRole("button", { name: "モデル" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(modelTrigger().disabled).toBe(true);
+    expect(modelTrigger().title).toBe("実行中はモデルを変更できません");
   });
 
   it("利用可能なモデルが 0 件なら空状態とプロバイダー設定を開くボタンを出す", async () => {
@@ -846,7 +848,7 @@ describe("AgentSessionPanel", () => {
       },
       shellActions: { openFile: vi.fn(), openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings },
     });
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    fireEvent.click(modelTrigger());
     expect(await screen.findByText("利用可能なモデルがありません。プロバイダーを有効化・認証してください。")).toBeTruthy();
     expect(screen.getByRole("textbox", { name: "カスタムモデル ID" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "プロバイダー設定を開く" }));
@@ -884,7 +886,7 @@ describe("AgentSessionPanel", () => {
     expect(callsOf("provider.connections.list")).toHaveLength(1);
     providers = [connection("acp:codex", "acp:codex", ["GPT Codex"])];
     emit({ type: "provider_connections_changed", checked_at_ms: 2 });
-    fireEvent.click(screen.getByRole("button", { name: "モデル" }));
+    fireEvent.click(modelTrigger());
     await waitFor(() => expect(modelNames()).toEqual(["GPT Codex"]));
   });
 
@@ -1094,6 +1096,39 @@ describe("AgentSessionPanel", () => {
   it("ヘッダにモデル表示名と推論レベルを表示する", async () => {
     await mount("claude-cli", { overrides: { model_override: "claude-opus-4-6", reasoning_effort: "high" } });
     expect(document.querySelector(".agent-sub")!.textContent).toContain("Claude Code · Claude Opus 4.6 · High");
+    const badge = document.querySelector<HTMLElement>(".agent-header [data-model-effort-badge]")!;
+    expect(badge.querySelector(".agent-model-badge-name")!.textContent).toBe("Claude Opus 4.6");
+    const effort = badge.querySelector<HTMLElement>(".agent-model-badge-effort")!;
+    expect(effort.textContent).toBe("High");
+    expect(effort.dataset.reasoning).toBe("high");
+    expect(badge.title).toBe("Claude Code · Claude Opus 4.6 · 思考レベル: High");
+    const trigger = document.querySelector<HTMLElement>(".nx-model-picker-trigger")!;
+    expect(trigger.querySelector(".nx-model-picker-label")!.textContent).toBe("Claude Opus 4.6");
+  });
+
+  it("内蔵ハーネスの provider::model 接頭辞や停止済みセッションでもヘッダとピッカーが整合する", async () => {
+    await mount("nexum-harness", {
+      overrides: { status: "stopped", model_override: "vertex::gemini-2.5-pro", reasoning_effort: "low" },
+    });
+    const badge = document.querySelector<HTMLElement>(".agent-header [data-model-effort-badge]")!;
+    expect(badge.querySelector(".agent-model-badge-name")!.textContent).toBe("Gemini 2.5 Pro");
+    expect(badge.querySelector(".agent-model-badge-effort")!.textContent).toBe("Low");
+    const trigger = document.querySelector<HTMLButtonElement>(".nx-model-picker-trigger")!;
+    expect(trigger.disabled).toBe(true);
+    expect(trigger.querySelector(".nx-model-picker-label")!.textContent).toBe("Gemini 2.5 Pro");
+    expect(trigger.title).toBe("Gemini 2.5 Pro · 思考レベル: Low");
+  });
+
+  it("モデル・推論レベル未指定でもヘッダとピッカーにドライバー既定と Default を常に示す", async () => {
+    await mount("claude-cli");
+    const badge = document.querySelector<HTMLElement>(".agent-header [data-model-effort-badge]")!;
+    expect(badge.querySelector(".agent-model-badge-name")!.textContent).toBe("Claude Code（既定）");
+    const effort = badge.querySelector<HTMLElement>(".agent-model-badge-effort")!;
+    expect(effort.textContent).toBe("Default");
+    expect(effort.classList.contains("is-default")).toBe(true);
+    const trigger = document.querySelector<HTMLElement>(".nx-model-picker-trigger")!;
+    expect(trigger.querySelector(".nx-model-picker-label")!.textContent).toBe("Claude Code（既定）");
+    expect(trigger.querySelector(".nx-model-picker-reasoning-pill")!.textContent).toBe("Default");
   });
 
   it("アクセス権ピッカーで 5 段階を表示し、選択すると session.update で即時保存する", async () => {
@@ -1406,7 +1441,7 @@ describe("AgentSessionPanel", () => {
       });
       const trigger = document.querySelector(".nx-model-picker-trigger") as HTMLButtonElement | null;
       expect(trigger).toBeTruthy();
-      expect(trigger?.textContent).toContain("gpt-5.4");
+      expect(trigger?.textContent).toContain("GPT-5.4");
       expect(trigger?.textContent?.toLowerCase()).toContain("extra");
 
       fireEvent.change(prompt, { target: { value: "正規化確認" } });

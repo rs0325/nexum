@@ -151,10 +151,15 @@ function extractModelCoreId(rawModel: string): string {
   return core;
 }
 
-/** 推論レベル（Effort）文字列を統一表示ラベル（`Low` / `Medium` / `High` / `Extra`）へ整形する。 */
-export function formatReasoningEffort(effort: string | null | undefined): string | null {
+/**
+ * 推論レベル（Effort）文字列を統一表示ラベル（`Low` / `Medium` / `High` / `Extra`）へ整形する。
+ * 既定レベル（空・未知値を含む）は `null`、`includeDefault` 指定時は `Default` を返す。
+ */
+export function formatReasoningEffort(effort: string | null | undefined, includeDefault: true): string;
+export function formatReasoningEffort(effort: string | null | undefined, includeDefault?: boolean): string | null;
+export function formatReasoningEffort(effort: string | null | undefined, includeDefault = false): string | null {
   const level = normalizeReasoningLevel(effort);
-  if (level === "default") return null;
+  if (level === "default") return includeDefault ? "Default" : null;
   return EFFORT_LABELS[level];
 }
 

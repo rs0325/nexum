@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon, ModelIcon, resolveModelBrand } from "../components/icons";
+import { formatModelDisplayName } from "../model-meta/modelMeta";
 import "./composer.css";
 
 export type ReasoningLevel = "default" | "low" | "medium" | "high" | "extra";
@@ -32,6 +33,10 @@ export interface ModelPickerPopoverProps {
   fallbackDriverId?: string;
   /** 指定時、利用可能なモデルが 0 件ならプロバイダー設定を開く導線を出す。 */
   onOpenProviderSettings?: () => void;
+  /** モデル未選択時にトリガーへ表示するラベル（例: ドライバーの既定モデル）。 */
+  fallbackModelLabel?: string;
+  /** 無効時にトリガーのツールチップへ示す理由。 */
+  disabledTitle?: string;
 }
 
 const REASONING_LEVELS: Array<{ value: ReasoningLevel; label: string; hint: string }> = [
@@ -62,6 +67,8 @@ export function ModelPickerPopover({
   defaultOpen = false,
   fallbackDriverId,
   onOpenProviderSettings,
+  fallbackModelLabel,
+  disabledTitle,
 }: ModelPickerPopoverProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(defaultOpen);
@@ -202,7 +209,13 @@ export function ModelPickerPopover({
     setOpen(false);
   };
 
-  const triggerLabel = selectedOption?.displayName ?? selectedModelId ?? t("composer.modelSelect");
+  const trimmedSelectedModelId = selectedModelId?.trim();
+  const formattedSelectedModel = trimmedSelectedModelId ? formatModelDisplayName(trimmedSelectedModelId) : "";
+  const triggerLabel =
+    selectedOption?.displayName ?? (formattedSelectedModel || fallbackModelLabel || t("composer.modelSelect"));
+  const reasoningLabel = REASONING_LEVELS.find((level) => level.value === selectedReasoning)?.label ?? selectedReasoning;
+  const triggerTitle =
+    disabled && disabledTitle ? disabledTitle : `${triggerLabel} · ${t("composer.reasoningEffort")}: ${reasoningLabel}`;
   const triggerDriverId = selectedOption?.driverId ?? fallbackDriverId;
   const triggerBrand = resolveModelBrand({
     model: selectedModelId,
@@ -218,6 +231,7 @@ export function ModelPickerPopover({
         disabled={disabled}
         aria-haspopup="dialog"
         aria-expanded={open}
+        title={triggerTitle}
         onClick={() => setOpen((prev) => !prev)}
       >
         <ModelIcon
@@ -227,9 +241,14 @@ export function ModelPickerPopover({
           size={16}
         />
         <span className="nx-model-picker-label">{triggerLabel}</span>
-        {selectedReasoning !== "default" && (
-          <span className="nx-model-picker-reasoning-pill">{selectedReasoning}</span>
-        )}
+        <span
+          className={
+            selectedReasoning === "default" ? "nx-model-picker-reasoning-pill is-default" : "nx-model-picker-reasoning-pill"
+          }
+          data-reasoning={selectedReasoning}
+        >
+          {reasoningLabel}
+        </span>
         <Icon name={open ? "chevronUp" : "chevronDown"} />
       </button>
 

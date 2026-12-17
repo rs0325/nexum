@@ -28,6 +28,16 @@ describe("modelMeta", () => {
       expect(formatReasoningEffort("   ")).toBeNull();
       expect(formatReasoningEffort("custom")).toBeNull();
     });
+
+    it("includeDefault 指定時は既定レベルを Default と表示する", () => {
+      expect(formatReasoningEffort(undefined, true)).toBe("Default");
+      expect(formatReasoningEffort("default", true)).toBe("Default");
+      expect(formatReasoningEffort("DEFAULT", true)).toBe("Default");
+      expect(formatReasoningEffort("   ", true)).toBe("Default");
+      expect(formatReasoningEffort("custom", true)).toBe("Default");
+      expect(formatReasoningEffort("xhigh", true)).toBe("Extra");
+      expect(formatReasoningEffort("high", true)).toBe("High");
+    });
   });
 
   describe("normalizeReasoningLevel", () => {
