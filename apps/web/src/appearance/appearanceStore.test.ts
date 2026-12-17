@@ -359,7 +359,7 @@ describe("appearanceStore", () => {
 
   it("localStorage の小数 position / 過剰精度 scale も読込時に丸めて正規化する", () => {
     localStorage.setItem(
-      "nexum.appearance.v1",
+      STORAGE_KEY,
       JSON.stringify({
         backgroundMode: "unified",
         slots: { unified: { hasImage: true, opacity: 0.5, positionX: 12.6, positionY: 87.4, scale: 1.2345, fit: "contain" } },
