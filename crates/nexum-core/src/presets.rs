@@ -56,6 +56,18 @@ pub struct ExternalAgentPreset {
     pub login_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_fallback_command: Option<String>,
+    /// ネイティブ CLI セルフアップデート用サブコマンド引数（例: `["update"]` / `["upgrade"]`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_args: Option<Vec<String>>,
+    /// 最新版チェックおよび許可リスト済み `npm install -g <pkg>@latest` 用公式 npm パッケージ名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npm_package: Option<String>,
+    /// `version_fallback_command` 利用時の最新版チェック用公式 npm パッケージ名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_npm_package: Option<String>,
+    /// 読み取り専用 CLI サブコマンドでライブモデル一覧を取得する際の引数（例: `["models"]`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_args: Option<Vec<String>>,
     #[serde(default)]
     pub models: Vec<ExternalAgentModelPreset>,
 }
@@ -233,12 +245,38 @@ mod tests {
         assert_eq!(codex.default_home_dir.as_deref(), Some("~/.codex"));
         assert_eq!(codex.login_hint.as_deref(), Some("codex login"));
         assert_eq!(codex.version_fallback_command.as_deref(), Some("codex"));
+        assert_eq!(codex.update_args, None);
+        assert_eq!(
+            codex.npm_package.as_deref(),
+            Some("@agentclientprotocol/codex-acp")
+        );
+        assert_eq!(codex.version_npm_package.as_deref(), Some("@openai/codex"));
+        assert_eq!(codex.models_args, None);
         assert!(
             codex
                 .models
                 .iter()
                 .any(|m| m.model_id == "gpt-5.4" && m.is_default)
         );
+
+        let gemini = presets.iter().find(|p| p.id == "acp:gemini").unwrap();
+        assert_eq!(gemini.npm_package.as_deref(), Some("@google/gemini-cli"));
+        assert_eq!(gemini.update_args, None);
+        assert_eq!(gemini.models_args, None);
+
+        let opencode = presets.iter().find(|p| p.id == "acp:opencode").unwrap();
+        assert_eq!(
+            opencode.update_args.as_deref(),
+            Some(&["upgrade".to_owned()][..])
+        );
+        assert_eq!(
+            opencode.models_args.as_deref(),
+            Some(&["models".to_owned()][..])
+        );
+
+        let agy = presets.iter().find(|p| p.id == "acp:agy").unwrap();
+        assert_eq!(agy.update_args.as_deref(), Some(&["update".to_owned()][..]));
+        assert_eq!(agy.models_args.as_deref(), Some(&["models".to_owned()][..]));
 
         let claude = presets.iter().find(|p| p.id == "claude-cli").unwrap();
         assert_eq!(claude.protocol, DriverProtocol::ClaudeCli);
@@ -248,6 +286,15 @@ mod tests {
         assert_eq!(claude.home_dir_env.as_deref(), Some("CLAUDE_CONFIG_DIR"));
         assert_eq!(claude.default_home_dir.as_deref(), Some("~/.claude"));
         assert_eq!(claude.login_hint.as_deref(), Some("claude auth login"));
+        assert_eq!(
+            claude.update_args.as_deref(),
+            Some(&["update".to_owned()][..])
+        );
+        assert_eq!(
+            claude.npm_package.as_deref(),
+            Some("@anthropic-ai/claude-code")
+        );
+        assert_eq!(claude.models_args, None);
         assert!(
             claude
                 .models
@@ -297,5 +344,23 @@ mod tests {
         let wf = harness.workflow.expect("default harness includes workflow");
         assert_eq!(wf.id, "standard_pipeline");
         assert_eq!(wf.stages.len(), 5);
+    }
+
+    #[test]
+    fn 最小構成のexternal_agents_tomlでも後方互換で読み込める() {
+        let minimal = r#"
+[[drivers]]
+id = "acp:minimal"
+display_name = "Minimal ACP"
+protocol = "acp"
+auth_layer = "plan_cli"
+command = "minimal-acp"
+"#;
+        let parsed = parse_external_agents_toml(minimal).expect("minimal toml must parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].update_args, None);
+        assert_eq!(parsed[0].npm_package, None);
+        assert_eq!(parsed[0].version_npm_package, None);
+        assert_eq!(parsed[0].models_args, None);
     }
 }

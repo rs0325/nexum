@@ -1408,7 +1408,19 @@
     "urlHint": "URL starting with http:// or https://",
     "modelsTitle": "Available models",
     "modelsUnavailable": "Available models appear after the provider is enabled and authenticated",
-    "modelsEmpty": "No available models found."
+    "modelsEmpty": "No available models found.",
+    "updateNow": "Update now",
+    "updating": "Updating…",
+    "updateAvailable": "Update available",
+    "latestVersion": "Latest: {{version}}",
+    "upToDate": "Up to date",
+    "updateCommandHint": "Command: {{command}}",
+    "updateSucceeded": "Updated CLI ({{version}})",
+    "updateNoChange": "Already on the latest version",
+    "updateFailed": "Failed to update CLI: {{message}}",
+    "modelsSourceLive": "Live",
+    "modelsSourcePreset": "Preset",
+    "modelsSourceHybrid": "Live + Preset"
   },
   "sessionCreate": {
     "stepWorkspace": "Workspace",
@@ -1782,5 +1794,52 @@
     "leaveConfirmButton": "Leave",
     "sessionCreatePeerHeader": "Target PC: {{name}}",
     "inboxPeerBadge": "PC: {{name}}"
+  },
+  "workspaceMissing": {
+    "badge": "Missing",
+    "title": "Workspace directory not found",
+    "description": "The registered directory ({{path}}) was deleted or moved. Rebind it to a new directory or remove this workspace.",
+    "rebindAction": "Rebind directory",
+    "recheckAction": "Recheck",
+    "removeAction": "Remove workspace",
+    "rebindMenuItem": "Rebind directory…",
+    "modalTitle": "Rebind workspace directory",
+    "modalDescription": "Select the moved or replacement local directory to update this workspace while preserving existing session history.",
+    "previousPathLabel": "Previous path",
+    "newPathLabel": "New directory path",
+    "newPathPlaceholder": "/path/to/repository",
+    "browseButton": "Browse…",
+    "updateNameLabel": "Also update the workspace name to match the new folder",
+    "submit": "Apply rebind",
+    "submitting": "Updating…",
+    "cancel": "Cancel",
+    "conflictHint": "The selected directory is already registered as another workspace.",
+    "rebindSuccess": "Workspace directory rebound."
+  },
+  "worktreeMissing": {
+    "title": "Linked worktree not found",
+    "description": "This session's working directory ({{path}}) was deleted or moved. Reset it to the workspace root to continue.",
+    "resetAction": "Reset to workspace root",
+    "resetting": "Resetting…"
+  },
+  "errorBoundary": {
+    "appTitle": "Something went wrong",
+    "appBody": "An unexpected error prevented this view from rendering. Retry or reload the app.",
+    "panelTitle": "This panel encountered an error",
+    "panelBody": "An unexpected error occurred in this panel. Retry or close the panel.",
+    "retry": "Retry",
+    "closePanel": "Close panel",
+    "reload": "Reload",
+    "resetConnection": "Reset connection"
+  },
+  "recovery": {
+    "openProviderSettings": "Open provider settings",
+    "openPeerGroupSettings": "Open PC Group settings",
+    "reconnectPeer": "Reconnect PC",
+    "rebindWorkspace": "Rebind directory",
+    "reconnectDaemon": "Reconnect daemon",
+    "retryLoad": "Retry",
+    "reconnectTerminal": "Reconnect terminal",
+    "restartTerminal": "Restart terminal"
   }
 }

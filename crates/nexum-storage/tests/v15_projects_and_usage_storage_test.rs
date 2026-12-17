@@ -23,6 +23,7 @@ fn make_workspace(id: &str, name: &str, root_path: &str, ts: u64) -> WorkspaceRe
         sort_order: 0,
         is_collapsed: false,
         is_scratch: None,
+        root_missing: None,
         created_at_ms: ts,
         updated_at_ms: ts,
     }
@@ -257,6 +258,7 @@ async fn workspace_and_session_extensions_persist_all_v15_fields() {
                 reasoning_effort: Some("high".to_owned()),
                 update_permission_mode: None,
                 permission_mode: None,
+                clear_worktree_path: None,
             },
             300,
         )

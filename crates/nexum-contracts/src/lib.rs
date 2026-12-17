@@ -289,6 +289,10 @@ pub struct WorkspaceRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub is_scratch: Option<bool>,
+    // ワークスペースの `root_path` がローカルディスク上で消失（削除・移動）しているかどうか。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub root_missing: Option<bool>,
     #[ts(type = "number")]
     pub created_at_ms: u64,
     #[ts(type = "number")]
@@ -319,6 +323,16 @@ pub struct WorkspaceCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub is_scratch: Option<bool>,
+}
+
+/// `workspace.rebind` RPC パラメータ型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WorkspaceRebindParams {
+    pub workspace_id: String,
+    pub new_root_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_name: Option<bool>,
 }
 
 /// `workspace.delete` RPC パラメータ型。
@@ -1570,6 +1584,7 @@ pub fn render_typescript_definitions() -> String {
         WorkspaceRecord::decl(&config),
         WorkspaceListResult::decl(&config),
         WorkspaceCreateParams::decl(&config),
+        WorkspaceRebindParams::decl(&config),
         WorkspaceDeleteParams::decl(&config),
         WorkspaceDeleteResult::decl(&config),
         WorkspaceUpdateLayoutParams::decl(&config),
@@ -1945,6 +1960,7 @@ pub fn render_typescript_definitions() -> String {
         PeerGroupRevokeMemberParams::decl(&config),
         PeerGroupLeaveResult::decl(&config),
         ProviderConnectionKind::decl(&config),
+        ProviderModelsSource::decl(&config),
         ProviderAuthStatus::decl(&config),
         ProviderConnectionConfig::decl(&config),
         ProviderModelDescriptor::decl(&config),
@@ -1954,6 +1970,8 @@ pub fn render_typescript_definitions() -> String {
         ProviderConnectionUpdateParams::decl(&config),
         ProviderConnectionTestParams::decl(&config),
         ProviderConnectionTestResult::decl(&config),
+        ProviderCliUpdateParams::decl(&config),
+        ProviderCliUpdateResult::decl(&config),
     ];
 
     let mut out = String::new();

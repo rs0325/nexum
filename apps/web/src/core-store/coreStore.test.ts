@@ -2073,6 +2073,7 @@ describe("CoreStore v1.6: プロバイダー接続", () => {
     enabled: true,
     usable: true,
     installed: true,
+    update_supported: false,
     usage_access_enabled: false,
     has_api_key: false,
     auth_status: { status: "authenticated" },
@@ -2197,5 +2198,178 @@ describe("CoreStore v1.6: プロバイダー接続", () => {
     await store.deleteProviderKey("openai");
     expect(store.getState().providerConnections[0]).toMatchObject({ has_api_key: false, usable: false });
     expect(JSON.stringify(store.getState())).not.toContain("sk-test-secret");
+  });
+
+  it("updateProviderCli は結果をプロバイダー一覧へ反映し、未読込時は一覧取得も補完する", async () => {
+    const updatedView = conn("claude-cli", {
+      detected_version: "2.1.0",
+      latest_version: "2.1.0",
+      update_available: false,
+      update_supported: true,
+    });
+    const { store, calls } = await liveStore(1, {
+      "provider.connections.list": () => ({ providers: [updatedView, conn("acp:codex")], checked_at_ms: 40 }),
+      "provider.connections.update_cli": () => ({
+        provider_id: "claude-cli",
+        ok: true,
+        previous_version: "2.0.0",
+        new_version: "2.1.0",
+        command_display: "claude update",
+        message: "updated",
+        provider: updatedView,
+      }),
+    });
+
+    const result = await store.updateProviderCli("claude-cli");
+    expect(result.ok).toBe(true);
+    expect(calls.find((c) => c.method === "provider.connections.update_cli")?.params).toEqual({
+      provider_id: "claude-cli",
+    });
+    await flush();
+    expect(calls.filter((c) => c.method === "provider.connections.list")).toHaveLength(1);
+    expect(store.getState().providerConnections.find((p) => p.provider_id === "claude-cli")?.detected_version).toBe("2.1.0");
+  });
+});
+
+describe("CoreStore v1.6: ワークスペース消失回復・ワークツリー解除", () => {
+  it("refreshWorkspaces は workspace.list で一覧と順序を同期し、切断をまたぐ古い応答は破棄する", async () => {
+    const delayed = deferred<{ workspaces: WorkspaceRecord[] }>();
+    let useDelayed = false;
+    const missingWs: WorkspaceRecord = { ...workspace, root_missing: true };
+    const { store } = await liveStore(1, {
+      "workspace.list": () => (useDelayed ? delayed.promise : { workspaces: [missingWs] }),
+    });
+
+    const refreshed = await store.refreshWorkspaces();
+    expect(refreshed[0]?.root_missing).toBe(true);
+    expect(store.getState().workspaces[workspace.workspace_id]?.root_missing).toBe(true);
+
+    useDelayed = true;
+    const stale = store.refreshWorkspaces();
+    store.onDisconnected();
+    delayed.resolve({ workspaces: [] });
+    await stale;
+    expect(store.getState().workspaceOrder).toEqual([workspace.workspace_id]);
+  });
+
+  it("rebindWorkspace は再紐づけ後にセッション一覧とワークツリーを更新する", async () => {
+    const reboundWs: WorkspaceRecord = {
+      ...workspace,
+      root_path: "/repos/moved-repo",
+      root_missing: false,
+      is_git_repo: true,
+    };
+    const reboundSession: SessionSummary = {
+      ...session,
+      target: { kind: "local", working_dir: "/repos/moved-repo" },
+    };
+    const { store, calls } = await liveStore(1, {
+      "workspace.rebind": () => reboundWs,
+      "session.list": () => ({ sessions: [reboundSession] }),
+      "worktree.list": () => ({
+        worktrees: [{ path: "/repos/moved-repo", branch: "main", is_main: true, is_bare: false, is_detached: false }],
+      }),
+    });
+    calls.length = 0;
+
+    const result = await store.rebindWorkspace({
+      workspace_id: workspace.workspace_id,
+      new_root_path: "/repos/moved-repo",
+      update_name: true,
+    });
+    await flush();
+
+    expect(result.root_path).toBe("/repos/moved-repo");
+    expect(calls.find((c) => c.method === "workspace.rebind")?.params).toEqual({
+      workspace_id: workspace.workspace_id,
+      new_root_path: "/repos/moved-repo",
+      update_name: true,
+    });
+    expect(store.getState().workspaces[workspace.workspace_id]?.root_path).toBe("/repos/moved-repo");
+    expect(store.getState().sessions[session.session_id]?.target).toEqual({
+      kind: "local",
+      working_dir: "/repos/moved-repo",
+    });
+    expect(store.getState().worktreesByWorkspace[workspace.workspace_id]?.[0]?.path).toBe("/repos/moved-repo");
+  });
+
+  it("clearSessionWorktree は clear_worktree_path: true を送りセッション状態を更新する", async () => {
+    const clearedSession: SessionSummary = { ...session, worktree_path: undefined };
+    const { store, calls } = await liveStore(1, {
+      "session.update": () => clearedSession,
+    });
+    calls.length = 0;
+
+    const updated = await store.clearSessionWorktree(session.session_id);
+    expect(updated.worktree_path).toBeUndefined();
+    expect(calls.find((c) => c.method === "session.update")?.params).toEqual({
+      session_id: session.session_id,
+      update_project: false,
+      update_model: false,
+      update_reasoning_effort: false,
+      clear_worktree_path: true,
+    });
+  });
+
+  it("refreshWorkspaces は消えたワークスペースの関連状態を掃除し、並行リクエストの古い応答を破棄する", async () => {
+    const slow = deferred<{ workspaces: WorkspaceRecord[] }>();
+    const fast = deferred<{ workspaces: WorkspaceRecord[] }>();
+    let callCount = 0;
+    const { store } = await liveStore(1, {
+      "workspace.list": () => (++callCount === 1 ? slow.promise : fast.promise),
+    });
+
+    const first = store.refreshWorkspaces();
+    const second = store.refreshWorkspaces();
+    fast.resolve({ workspaces: [] });
+    await second;
+    expect(store.getState().workspaceOrder).toEqual([]);
+    expect(store.getState().sessions[session.session_id]).toBeUndefined();
+    expect(store.getState().worktreesByWorkspace[workspace.workspace_id]).toBeUndefined();
+
+    // 先に開始して遅れて返った応答は破棄される
+    slow.resolve({ workspaces: [workspace] });
+    await first;
+    expect(store.getState().workspaceOrder).toEqual([]);
+  });
+
+  it("rebindWorkspace は非 Git 化時に進行中 worktree.list を無効化し古い worktree 再書込を防ぐ", async () => {
+    const pendingWt = deferred<{ worktrees: { path: string; branch: string; is_main: boolean; is_bare: boolean; is_detached: boolean }[] }>();
+    const nonGitWs: WorkspaceRecord = {
+      ...workspace,
+      root_path: "/repos/plain-dir",
+      is_git_repo: false,
+      root_missing: false,
+      updated_at_ms: workspace.updated_at_ms + 10,
+    };
+    const { store } = await liveStore(1, {
+      "worktree.list": () => pendingWt.promise,
+      "workspace.rebind": () => nonGitWs,
+      "session.list": () => ({ sessions: [] }),
+    });
+
+    const staleWt = store.refreshWorktrees(workspace.workspace_id);
+    await store.rebindWorkspace({ workspace_id: workspace.workspace_id, new_root_path: "/repos/plain-dir" });
+    pendingWt.resolve({
+      worktrees: [{ path: "/repos/old-git", branch: "main", is_main: true, is_bare: false, is_detached: false }],
+    });
+    await staleWt;
+
+    expect(store.getState().workspaces[workspace.workspace_id]?.is_git_repo).toBe(false);
+    expect(store.getState().worktreesByWorkspace[workspace.workspace_id]).toBeUndefined();
+  });
+
+  it("clearSessionWorktree は切断をまたぐ古い応答を破棄する", async () => {
+    const delayed = deferred<SessionSummary>();
+    const { store } = await liveStore(1, {
+      "session.update": () => delayed.promise,
+    });
+
+    const stale = store.clearSessionWorktree(session.session_id);
+    store.onDisconnected();
+    delayed.resolve({ ...session, title: "古い更新", worktree_path: undefined });
+    await stale;
+
+    expect(store.getState().sessions[session.session_id]?.title).toBe(session.title);
   });
 });

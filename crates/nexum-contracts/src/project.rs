@@ -13,6 +13,7 @@ pub mod rpc_methods {
     pub const PROJECT_DELETE: &str = "project.delete";
     pub const PROJECT_REORDER: &str = "project.reorder";
     pub const WORKSPACE_UPDATE: &str = "workspace.update";
+    pub const WORKSPACE_REBIND: &str = "workspace.rebind";
     pub const WORKSPACE_REORDER: &str = "workspace.reorder";
     pub const WORKSPACE_SEARCH_FILES: &str = "workspace.search_files";
     pub const WORKSPACE_LIST_SKILLS: &str = "workspace.list_skills";
@@ -214,6 +215,10 @@ pub struct SessionUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub permission_mode: Option<PermissionMode>,
+    // `true` のとき、消失したワークツリー紐づけを解除して作業ディレクトリをワークスペースルートへ戻す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub clear_worktree_path: Option<bool>,
 }
 
 /// `session.delete` RPC パラメータ型。

@@ -18,6 +18,7 @@ function view(overrides: Partial<ProviderConnectionView> & Pick<ProviderConnecti
     enabled: true,
     usable: true,
     installed: true,
+    update_supported: false,
     usage_access_enabled: false,
     has_api_key: false,
     auth_status: { status: "authenticated" },

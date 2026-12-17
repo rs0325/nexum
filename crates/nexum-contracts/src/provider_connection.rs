@@ -11,6 +11,16 @@ pub mod rpc_methods {
     pub const PROVIDER_CONNECTIONS_REFRESH: &str = "provider.connections.refresh";
     pub const PROVIDER_CONNECTIONS_UPDATE: &str = "provider.connections.update";
     pub const PROVIDER_CONNECTIONS_TEST: &str = "provider.connections.test";
+    pub const PROVIDER_CONNECTIONS_UPDATE_CLI: &str = "provider.connections.update_cli";
+}
+
+/// プロバイダーのモデル一覧取得元。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderModelsSource {
+    Live,
+    Preset,
+    Hybrid,
 }
 
 /// プロバイダー接続の種別。
@@ -104,6 +114,25 @@ pub struct ProviderConnectionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub detected_version: Option<String>,
+    // 利用可能な最新バージョン（オフライン時や未対応時は `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latest_version: Option<String>,
+    // 検出バージョンより新しいバージョンが利用可能かどうか。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_available: Option<bool>,
+    // このアプリ内から安全な CLI アップデートを実行できるかどうか。
+    #[serde(default)]
+    pub update_supported: bool,
+    // 実行予定のアップデートコマンド表示用プレビュー（例: `claude update`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_command_label: Option<String>,
+    // `available_models` の取得元。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub models_source: Option<ProviderModelsSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub resolved_binary_path: Option<String>,
@@ -206,6 +235,34 @@ pub struct ProviderConnectionTestResult {
     pub message: String,
 }
 
+/// `provider.connections.update_cli` RPC パラメータ型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderCliUpdateParams {
+    pub provider_id: String,
+}
+
+/// `provider.connections.update_cli` RPC 結果型。
+///
+/// セキュリティ契約:
+/// - `message` にはプロキシ認証情報・npm トークン・ローカルユーザー絶対パスなどの秘密情報や
+///   PII を含めないこと（長さ上限付きでサニタイズ済みの要約のみを格納する）。
+/// - `command_display` にはローカルの絶対バイナリパスを含めず、安全な表示用コマンドプレビュー
+///   （例: `claude update`）のみを格納する。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderCliUpdateResult {
+    pub provider_id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub new_version: Option<String>,
+    pub command_display: String,
+    pub message: String,
+    pub provider: ProviderConnectionView,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +286,10 @@ mod tests {
             rpc_methods::PROVIDER_CONNECTIONS_TEST,
             "provider.connections.test"
         );
+        assert_eq!(
+            rpc_methods::PROVIDER_CONNECTIONS_UPDATE_CLI,
+            "provider.connections.update_cli"
+        );
 
         let view = ProviderConnectionView {
             provider_id: "acp:codex".to_owned(),
@@ -241,6 +302,13 @@ mod tests {
             usable: true,
             installed: true,
             detected_version: Some("v0.174.0".to_owned()),
+            latest_version: Some("v0.175.0".to_owned()),
+            update_available: Some(true),
+            update_supported: true,
+            update_command_label: Some(
+                "npm install -g @agentclientprotocol/codex-acp@latest".to_owned(),
+            ),
+            models_source: Some(ProviderModelsSource::Hybrid),
             resolved_binary_path: Some("/usr/local/bin/codex-acp".to_owned()),
             default_command: Some("codex-acp".to_owned()),
             binary_path_override: None,
@@ -278,6 +346,7 @@ mod tests {
         assert!(!ts.contains("bigint"), "TS definitions must not use bigint");
         for name in [
             "ProviderConnectionKind",
+            "ProviderModelsSource",
             "ProviderAuthStatus",
             "ProviderConnectionConfig",
             "ProviderModelDescriptor",
@@ -287,6 +356,8 @@ mod tests {
             "ProviderConnectionUpdateParams",
             "ProviderConnectionTestParams",
             "ProviderConnectionTestResult",
+            "ProviderCliUpdateParams",
+            "ProviderCliUpdateResult",
         ] {
             assert!(
                 ts.contains(&format!("export type {name} =")),
@@ -294,5 +365,61 @@ mod tests {
             );
         }
         assert!(ts.contains("\"provider_connections_changed\""));
+    }
+
+    #[test]
+    fn provider_cli_update_and_legacy_json_compat() {
+        let legacy_view_json = serde_json::json!({
+            "provider_id": "claude-cli",
+            "driver_id": "claude-cli",
+            "kind": "plan_cli",
+            "auth_layer": "plan_cli",
+            "default_display_name": "Claude Code CLI",
+            "display_name": "Claude Code CLI",
+            "enabled": true,
+            "usable": true,
+            "installed": true,
+            "usage_access_enabled": true,
+            "has_api_key": false,
+            "auth_status": { "status": "authenticated" },
+            "available_models": [],
+            "checked_at_ms": 1_700_000_000_000u64
+        });
+        let view: ProviderConnectionView =
+            serde_json::from_value(legacy_view_json).expect("legacy view must deserialize");
+        assert_eq!(view.latest_version, None);
+        assert_eq!(view.update_available, None);
+        assert!(!view.update_supported);
+        assert_eq!(view.update_command_label, None);
+        assert_eq!(view.models_source, None);
+
+        let params = ProviderCliUpdateParams {
+            provider_id: "claude-cli".to_owned(),
+        };
+        let params_roundtrip: ProviderCliUpdateParams =
+            serde_json::from_str(&serde_json::to_string(&params).unwrap()).unwrap();
+        assert_eq!(params_roundtrip, params);
+
+        let result = ProviderCliUpdateResult {
+            provider_id: "claude-cli".to_owned(),
+            ok: true,
+            previous_version: Some("v2.1.337".to_owned()),
+            new_version: Some("v2.1.351".to_owned()),
+            command_display: "claude update".to_owned(),
+            message: "Updated to v2.1.351".to_owned(),
+            provider: view,
+        };
+        let result_roundtrip: ProviderCliUpdateResult =
+            serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap();
+        assert_eq!(result_roundtrip, result);
+
+        let rebind = crate::WorkspaceRebindParams {
+            workspace_id: "ws_1".to_owned(),
+            new_root_path: "/repos/new-dir".to_owned(),
+            update_name: Some(true),
+        };
+        let rebind_roundtrip: crate::WorkspaceRebindParams =
+            serde_json::from_str(&serde_json::to_string(&rebind).unwrap()).unwrap();
+        assert_eq!(rebind_roundtrip, rebind);
     }
 }

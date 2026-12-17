@@ -18,9 +18,10 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use nexum_contracts::{
-    AuthLayer, ProviderAuthScheme, ProviderAuthStatus, ProviderConnectionConfig,
-    ProviderConnectionKind, ProviderConnectionTestResult, ProviderConnectionView,
-    ProviderConnectionsListResult, ProviderModelDescriptor, ProviderPresetDescriptor,
+    AuthLayer, ErrorCode, ProviderAuthScheme, ProviderAuthStatus, ProviderCliUpdateParams,
+    ProviderConnectionConfig, ProviderConnectionKind, ProviderConnectionTestResult,
+    ProviderConnectionView, ProviderConnectionsListResult, ProviderModelDescriptor,
+    ProviderPresetDescriptor,
 };
 use nexum_core::id::unix_time_ms;
 use nexum_core::presets::{ExternalAgentPreset, load_builtin_external_agents};
@@ -320,11 +321,37 @@ impl ProviderConnectionService {
     }
 }
 
+/// `provider.connections.update_cli` RPC ハンドラ（未有効化スタブ）。
+pub(crate) async fn handle_update_cli(
+    state: &Arc<crate::AppState>,
+    params: ProviderCliUpdateParams,
+) -> Result<serde_json::Value, crate::rpc::RpcError> {
+    let provider_id = params.provider_id.trim();
+    if provider_id.is_empty() {
+        return Err(crate::rpc::RpcError::new(
+            ErrorCode::InvalidParams,
+            "provider_id must not be empty",
+        ));
+    }
+    if !state.provider_connections.is_known_provider(provider_id) {
+        return Err(crate::rpc::RpcError::new(
+            ErrorCode::NotFound,
+            format!("unknown provider_id: {provider_id}"),
+        ));
+    }
+    Err(crate::rpc::RpcError::new(
+        ErrorCode::DriverUnavailable,
+        "provider CLI update is not enabled yet",
+    ))
+}
+
 /// リモート（`AuthContext::RemotePasskey` 等）へ返却するビューからホスト固有ローカルパス情報をマスクする。
 pub fn redact_view_for_remote(view: &mut ProviderConnectionView) {
     view.resolved_binary_path = None;
     view.binary_path_override = None;
     view.home_dir_override = None;
+    view.update_supported = false;
+    view.update_command_label = None;
 
     match &mut view.auth_status {
         ProviderAuthStatus::NotInstalled { expected_command } => {
@@ -506,6 +533,11 @@ async fn probe_external_agent(
         usable,
         installed,
         detected_version,
+        latest_version: None,
+        update_available: None,
+        update_supported: false,
+        update_command_label: None,
+        models_source: None,
         resolved_binary_path,
         default_command: Some(preset.command.clone()),
         binary_path_override,
@@ -665,6 +697,11 @@ async fn probe_builtin_provider(
         usable,
         installed,
         detected_version: None,
+        latest_version: None,
+        update_available: None,
+        update_supported: false,
+        update_command_label: None,
+        models_source: None,
         resolved_binary_path: None,
         default_command: None,
         binary_path_override: None,
@@ -1568,6 +1605,13 @@ mod tests {
                     usable: false,
                     installed: false,
                     detected_version: None,
+                    latest_version: Some("v0.175.0".to_owned()),
+                    update_available: Some(true),
+                    update_supported: true,
+                    update_command_label: Some(
+                        "npm install -g @agentclientprotocol/codex-acp@latest".to_owned(),
+                    ),
+                    models_source: None,
                     resolved_binary_path: Some("/Users/alice/.local/bin/codex-acp".to_owned()),
                     default_command: Some("codex-acp".to_owned()),
                     binary_path_override: Some("/Users/alice/custom/codex-acp".to_owned()),
@@ -1596,6 +1640,11 @@ mod tests {
                     usable: false,
                     installed: false,
                     detected_version: None,
+                    latest_version: None,
+                    update_available: None,
+                    update_supported: false,
+                    update_command_label: None,
+                    models_source: None,
                     resolved_binary_path: None,
                     default_command: None,
                     binary_path_override: None,
@@ -1623,6 +1672,8 @@ mod tests {
         assert!(codex.resolved_binary_path.is_none());
         assert!(codex.binary_path_override.is_none());
         assert!(codex.home_dir_override.is_none());
+        assert!(!codex.update_supported);
+        assert!(codex.update_command_label.is_none());
         assert_eq!(
             codex.auth_status,
             ProviderAuthStatus::NotInstalled {

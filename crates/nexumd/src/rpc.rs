@@ -404,6 +404,10 @@ async fn dispatch_method_core(
             require_loopback(auth_ctx, rpc_methods::PROVIDER_CONNECTIONS_TEST)?;
             handle_provider_connection_test(state, parse_params(params)?).await
         }
+        rpc_methods::PROVIDER_CONNECTIONS_UPDATE_CLI => {
+            require_loopback(auth_ctx, rpc_methods::PROVIDER_CONNECTIONS_UPDATE_CLI)?;
+            crate::provider_connections::handle_update_cli(state, parse_params(params)?).await
+        }
 
         // セッション管理
         "session.list" => handle_session_list(state, parse_optional_params(params)?).await,
@@ -565,6 +569,7 @@ pub async fn ensure_scratch_workspace(state: &AppState) -> Result<WorkspaceRecor
         sort_order: -1,
         is_collapsed: false,
         is_scratch: Some(true),
+        root_missing: None,
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -639,6 +644,7 @@ async fn handle_workspace_create(
         sort_order: 0,
         is_collapsed: false,
         is_scratch: params.is_scratch,
+        root_missing: None,
         created_at_ms: now,
         updated_at_ms: now,
     };
@@ -1419,6 +1425,7 @@ async fn handle_session_send_turn(
             reasoning_effort: Some(effort),
             update_permission_mode: None,
             permission_mode: None,
+            clear_worktree_path: None,
         };
         if let Some(updated) = state
             .storage
@@ -2453,6 +2460,7 @@ mod tests {
             rpc_methods::PROVIDER_CONNECTIONS_REFRESH,
             rpc_methods::PROVIDER_CONNECTIONS_UPDATE,
             rpc_methods::PROVIDER_CONNECTIONS_TEST,
+            rpc_methods::PROVIDER_CONNECTIONS_UPDATE_CLI,
         ] {
             let err = require_loopback(&remote, method).expect_err("remote must be denied");
             assert_eq!(err.code, ErrorCode::PermissionDenied);
