@@ -10,7 +10,7 @@ Nexum is an open-source (pure MIT licensed) AI agent workbench that lets you man
 
 You can switch between the official CLIs of Claude Code, Codex, Gemini CLI, Antigravity, and OpenCode, as well as Nexum's built-in harness, all from the same screen. Approval requests and questions are gathered in one place, and you can keep working from multiple PCs or your smartphone.
 
-## What You Can Do
+## Key Features
 
 - **Run multiple agents in parallel**
   View and operate several sessions at once in up to four split panes. Separate work branches with Git worktrees, or start a conversation right away with a "No workspace (Scratch)" session that does not need a folder.
