@@ -1579,18 +1579,11 @@
     "remainingPercent": "{{percent}}% 残り",
     "resetsIn": "リセットまで {{time}}",
     "resetsAt": "リセット: {{time}}",
-    "observedWindowNote": "CLI 定額枠（残枠非公開）· 実測集計",
+    "observedWindowNote": "直近枠の実消費トークン数（公式残枠 API 未提供）",
     "noQuotaWindows": "表示できる上限枠データはまだありません。",
     "noBreakdownData": "この期間の使用量データはありません。",
     "usedLabel": "使用",
-    "officialTelemetryNote": "公式 CLI テレメトリより取得",
-    "estimatedLimitNote": "設定された上限値に基づく推定",
-    "editLimits": "上限を編集",
-    "limitTokens5h": "5 時間枠の上限トークン数",
-    "limitTokensWeekly": "週間枠の上限トークン数",
-    "saveLimits": "上限を保存",
-    "resetLimits": "既定に戻す",
-    "limitsEditorTitle": "利用枠の上限設定"
+    "officialTelemetryNote": "公式 CLI テレメトリより取得"
   },
   "githubModal": {
     "title": "GitHub",

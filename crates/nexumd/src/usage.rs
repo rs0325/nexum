@@ -4,28 +4,35 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nexum_contracts::{
     AuthLayer, BudgetGaugeItem, DriverDescriptor, HarnessConfig, ProviderAuthScheme,
     ProviderPresetDescriptor, ProviderQuotaNote, QuotaNoteKind, QuotaWindowMeasureKind,
     QuotaWindowSourceKind, SessionBudgetGauge, SessionUsageBreakdown, UsageDailyPoint,
-    UsageDailyProviderCell, UsageModelBreakdown, UsagePeriod, UsagePeriodSummary,
-    UsageProviderBreakdown, UsageQuotaWindow, UsageSummaryParams, UsageSummaryResult,
-    UsageWindowTotals,
+    UsageDailyProviderCell, UsageMetricsBucket, UsageModelBreakdown, UsagePeriod,
+    UsagePeriodSummary, UsageProviderBreakdown, UsageQuotaWindow, UsageSummaryParams,
+    UsageSummaryResult, UsageWindowTotals,
 };
 use nexum_core::id::unix_time_ms;
+use nexum_core::security::sanitize_plan_cli_env;
+use nexum_drivers::runtime_override::apply_home_dir_env;
+use nexum_drivers::{expand_tilde_path, find_executable};
 use nexum_harness::config::HarnessRepository;
 use nexum_harness::dag::BUILTIN_HARNESS_DRIVER_ID;
 use nexum_harness::llm::resolve_model_route;
 use nexum_storage::{
     RollingDriverUsageRow, USAGE_MS_PER_DAY, USAGE_MS_PER_HOUR, UsageBucketGranularity,
-    UsageWindowQueryResult, add_period_summary, aggregate_session_periods, clamp_tz_offset_minutes,
-    lookup_model_pricing, split_model_override,
+    UsageWindowBucketRow, UsageWindowQueryResult, UsageWindowSessionRef, add_period_summary,
+    aggregate_session_periods, clamp_tz_offset_minutes, lookup_model_pricing, split_model_override,
 };
+use serde::Deserialize;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 
 use crate::AppState;
 use crate::rpc::RpcError;
@@ -37,6 +44,20 @@ const MS_PER_DAY: u64 = USAGE_MS_PER_DAY;
 const ROLLING_5H_MS: u64 = 5 * MS_PER_HOUR;
 const ROLLING_7D_MS: u64 = 7 * MS_PER_DAY;
 const MAX_ALL_TIME_SERIES_DAYS: i64 = 365;
+const MAX_FILES_PER_PROVIDER: usize = 200;
+const MAX_TAIL_BYTES_PER_FILE: u64 = 16 * 1024 * 1024;
+const MAX_TOTAL_BYTES_PER_PROVIDER: u64 = 64 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EXTERNAL_SCAN_LOOKBACK_MS: u64 = 90 * MS_PER_DAY;
+const EXTERNAL_SCAN_CACHE_TTL_MS: u64 = 15_000;
+const EXTERNAL_SCAN_CACHE_MAX_ENTRIES: usize = 32;
+const AGY_QUOTA_CACHE_TTL_MS: u64 = 60_000;
+const AGY_QUOTA_CACHE_MAX_ENTRIES: usize = 16;
+const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const AGY_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const AGY_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 100 万トークンあたりの API 参考単価（USD）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,6 +143,7 @@ pub(crate) async fn build_usage_summary(
         .map(|_| UsagePeriodSummary::default());
     let mut active_session: Option<SessionUsageBreakdown> = None;
     let mut candidate_sessions: Vec<SessionUsageBreakdown> = Vec::with_capacity(rows.len());
+    let mut sessions_with_usage: HashSet<String> = HashSet::new();
 
     for row in rows {
         let auth_layer = driver_auth_map
@@ -173,6 +195,14 @@ pub(crate) async fn build_usage_summary(
         };
 
         let periods = aggregate_session_periods(&row, today_start_ms, month_start_ms, pricing);
+        if periods.all_time.input_tokens > 0
+            || periods.all_time.output_tokens > 0
+            || periods.all_time.cached_input_tokens > 0
+            || periods.all_time.cache_creation_input_tokens > 0
+            || periods.all_time.estimated_cost_usd > 0.0
+        {
+            sessions_with_usage.insert(row.session_id.clone());
+        }
         add_period_summary(&mut global, &periods);
         if let (Some(target_ws), Some(ws_bucket)) =
             (params.workspace_id.as_deref(), workspace_summary.as_mut())
@@ -258,7 +288,7 @@ pub(crate) async fn build_usage_summary(
         month_start_ms,
     );
 
-    let window_query = state
+    let mut window_query = state
         .storage
         .query_usage_window_rows(
             window_spec.query_start_ms,
@@ -267,6 +297,125 @@ pub(crate) async fn build_usage_summary(
             window_spec.granularity,
         )
         .await?;
+
+    let mut rolling_5h = state
+        .storage
+        .query_rolling_usage_by_driver(captured_at_ms.saturating_sub(ROLLING_5H_MS), captured_at_ms)
+        .await?;
+    let mut rolling_7d = state
+        .storage
+        .query_rolling_usage_by_driver(captured_at_ms.saturating_sub(ROLLING_7D_MS), captured_at_ms)
+        .await?;
+
+    // Nexum DB で既に UsageReported を記録済みの外部セッション UUID を抽出し、二重計上を防ぐ。
+    let known_external_session_ids: HashSet<String> = state
+        .storage
+        .list_sessions(None)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| sessions_with_usage.contains(&s.session_id))
+        .filter_map(|s| s.external_session_id)
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+
+    let scan_since_ms = compute_external_scan_since_ms(captured_at_ms, window_spec.query_start_ms);
+
+    let claude_conn = state
+        .storage
+        .get_provider_connection("claude-cli")
+        .await
+        .ok()
+        .flatten();
+    let claude_usage_enabled = claude_conn.as_ref().is_none_or(|c| c.usage_access_enabled);
+    let claude_home_override = claude_conn.and_then(|c| c.home_dir);
+
+    let codex_conn = state
+        .storage
+        .get_provider_connection("acp:codex")
+        .await
+        .ok()
+        .flatten();
+    let codex_usage_enabled = codex_conn.as_ref().is_none_or(|c| c.usage_access_enabled);
+    let codex_home_override = codex_conn.and_then(|c| c.home_dir);
+
+    let agy_conn = state
+        .storage
+        .get_provider_connection("acp:agy")
+        .await
+        .ok()
+        .flatten();
+    let agy_enabled = agy_conn
+        .as_ref()
+        .is_none_or(|c| c.enabled && c.usage_access_enabled);
+    let agy_binary_override = agy_conn.as_ref().and_then(|c| c.binary_path.clone());
+    let agy_home_override = agy_conn.and_then(|c| c.home_dir);
+
+    let claude_scan_fut = async {
+        if !claude_usage_enabled {
+            return Arc::new(Vec::new());
+        }
+        let dirs = resolve_claude_projects_dirs(claude_home_override.as_deref());
+        scan_claude_local_usage_cached(dirs, scan_since_ms, captured_at_ms).await
+    };
+
+    let codex_scan_fut = async {
+        if !codex_usage_enabled {
+            return (Arc::new(Vec::new()), None);
+        }
+        let dirs = resolve_codex_sessions_dirs(codex_home_override.as_deref());
+        scan_codex_local_usage_cached(dirs, scan_since_ms, captured_at_ms).await
+    };
+
+    let agy_probe_fut = async {
+        if !agy_enabled {
+            return None;
+        }
+        probe_agy_quota_windows_cached(
+            agy_binary_override.as_deref(),
+            agy_home_override.as_deref(),
+            captured_at_ms,
+        )
+        .await
+    };
+
+    let (claude_raw_events, (codex_raw_events, codex_telemetry), agy_telemetry) =
+        tokio::join!(claude_scan_fut, codex_scan_fut, agy_probe_fut);
+
+    let external_events: Vec<&ExternalUsageEvent> = claude_raw_events
+        .iter()
+        .chain(codex_raw_events.iter())
+        .filter(|ev| !known_external_session_ids.contains(&ev.session_id))
+        .collect();
+
+    merge_external_events_into_rolling(
+        &mut rolling_5h,
+        &external_events,
+        captured_at_ms.saturating_sub(ROLLING_5H_MS),
+        captured_at_ms,
+    );
+    merge_external_events_into_rolling(
+        &mut rolling_7d,
+        &external_events,
+        captured_at_ms.saturating_sub(ROLLING_7D_MS),
+        captured_at_ms,
+    );
+
+    if !external_events.is_empty() {
+        merge_external_events_into_global(
+            &mut global,
+            &external_events,
+            today_start_ms,
+            month_start_ms,
+            &state.providers,
+        );
+        merge_external_events_into_window_query(
+            &mut window_query,
+            &external_events,
+            window_spec,
+            tz_offset_minutes,
+        );
+    }
 
     let aggregation = aggregate_window_metrics(
         &window_query,
@@ -287,41 +436,6 @@ pub(crate) async fn build_usage_summary(
         },
     );
 
-    let rolling_5h = state
-        .storage
-        .query_rolling_usage_by_driver(captured_at_ms.saturating_sub(ROLLING_5H_MS), captured_at_ms)
-        .await?;
-    let rolling_7d = state
-        .storage
-        .query_rolling_usage_by_driver(captured_at_ms.saturating_sub(ROLLING_7D_MS), captured_at_ms)
-        .await?;
-
-    let codex_conn = state
-        .storage
-        .get_provider_connection("acp:codex")
-        .await
-        .ok()
-        .flatten();
-    let codex_usage_enabled = codex_conn.as_ref().is_none_or(|c| c.usage_access_enabled);
-    let codex_home_override = codex_conn.and_then(|c| c.home_dir);
-
-    let codex_telemetry = if codex_usage_enabled {
-        tokio::task::spawn_blocking(move || {
-            let dirs = if let Some(raw_home) = codex_home_override.as_deref() {
-                // home_dir 上書き時は指定ディレクトリのみをスキャンし、個人 ~/.codex/sessions との混在を防ぐ。
-                vec![nexum_drivers::expand_tilde_path(raw_home).join("sessions")]
-            } else {
-                default_codex_sessions_dirs()
-            };
-            read_codex_local_telemetry_from_dirs(&dirs, captured_at_ms)
-        })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
-
     let quota_windows = build_quota_windows(
         captured_at_ms,
         active_session.as_ref(),
@@ -330,6 +444,7 @@ pub(crate) async fn build_usage_summary(
         &rolling_5h,
         &rolling_7d,
         codex_telemetry.as_ref(),
+        agy_telemetry.as_deref(),
     );
 
     let cache_savings_microdollars = aggregation.window_totals.cache_savings_microdollars;
@@ -1487,26 +1602,1741 @@ where
     }
 }
 
+/// 外部 CLI ローカルログから抽出した正規化使用量イベント。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalUsageEvent {
+    pub(crate) driver_id: String,
+    pub(crate) session_id: String,
+    pub(crate) model_id: String,
+    pub(crate) timestamp_ms: u64,
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) cached_input_tokens: u64,
+    pub(crate) cache_creation_input_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExternalScanCacheKey {
+    provider_id: &'static str,
+    effective_dirs: Vec<PathBuf>,
+    scan_since_bucket_min: u64,
+}
+
+struct ExternalScanCacheEntry {
+    fetched_at_ms: u64,
+    events: Arc<Vec<ExternalUsageEvent>>,
+    codex_telemetry: Option<CodexLocalTelemetry>,
+}
+
+static EXTERNAL_SCAN_CACHE: OnceLock<Mutex<HashMap<ExternalScanCacheKey, ExternalScanCacheEntry>>> =
+    OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AgyQuotaCacheKey {
+    binary_override: Option<String>,
+    home_dir: Option<String>,
+}
+
+struct AgyQuotaCacheEntry {
+    fetched_at_ms: u64,
+    windows: Option<Vec<UsageQuotaWindow>>,
+}
+
+static AGY_QUOTA_CACHE: OnceLock<Mutex<HashMap<AgyQuotaCacheKey, AgyQuotaCacheEntry>>> =
+    OnceLock::new();
+
+fn external_scan_cache() -> &'static Mutex<HashMap<ExternalScanCacheKey, ExternalScanCacheEntry>> {
+    EXTERNAL_SCAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn agy_quota_cache() -> &'static Mutex<HashMap<AgyQuotaCacheKey, AgyQuotaCacheEntry>> {
+    AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 外部 CLI ログ走査の開始時刻を算出する（`min(period_start_ms, now - 7d)`、最大 90 日前まで）。
+fn compute_external_scan_since_ms(now_ms: u64, period_start_ms: u64) -> u64 {
+    let ninety_days_ago = now_ms.saturating_sub(MAX_EXTERNAL_SCAN_LOOKBACK_MS);
+    let seven_days_ago = now_ms.saturating_sub(ROLLING_7D_MS);
+    period_start_ms.min(seven_days_ago).max(ninety_days_ago)
+}
+
+fn parse_ascii_digits<T: std::str::FromStr>(slice: &str) -> Option<T> {
+    if slice.is_empty() || !slice.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    slice.parse().ok()
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// RFC3339 日時文字列を UTC Unix ミリ秒へ軽量変換する（外部クレート非依存）。
+pub(crate) fn parse_rfc3339_to_epoch_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year: i64 = parse_ascii_digits(s.get(0..4)?)?;
+    let month: u32 = parse_ascii_digits(s.get(5..7)?)?;
+    let day: u32 = parse_ascii_digits(s.get(8..10)?)?;
+    let hour: i64 = parse_ascii_digits(s.get(11..13)?)?;
+    let minute: i64 = parse_ascii_digits(s.get(14..16)?)?;
+    let raw_second: i64 = parse_ascii_digits(s.get(17..19)?)?;
+
+    let max_day = days_in_month(year, month);
+    if !(1970..=9999).contains(&year)
+        || max_day == 0
+        || !(1..=max_day).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&raw_second)
+    {
+        return None;
+    }
+    let second = raw_second.min(59);
+
+    let mut idx = 19usize;
+    let mut millis: i64 = 0;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        let mut scale = 100i64;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            if scale > 0 {
+                millis += i64::from(bytes[idx] - b'0') * scale;
+                scale /= 10;
+            }
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+
+    let tz_str = s.get(idx..)?;
+    let tz_offset_secs: i64 = if tz_str == "Z" || tz_str == "z" {
+        0
+    } else {
+        let rest = tz_str
+            .strip_prefix('+')
+            .or_else(|| tz_str.strip_prefix('-'))?;
+        let sign: i64 = if tz_str.starts_with('-') { -1 } else { 1 };
+        let (tz_h, tz_m) = if rest.len() == 5 && rest.as_bytes()[2] == b':' {
+            (
+                parse_ascii_digits::<i64>(rest.get(0..2)?)?,
+                parse_ascii_digits::<i64>(rest.get(3..5)?)?,
+            )
+        } else if rest.len() == 4 {
+            (
+                parse_ascii_digits::<i64>(rest.get(0..2)?)?,
+                parse_ascii_digits::<i64>(rest.get(2..4)?)?,
+            )
+        } else {
+            return None;
+        };
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    };
+
+    let days = days_from_civil(year, month, day);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?
+        .checked_sub(tz_offset_secs)?;
+    let total_ms = total_secs.checked_mul(1_000)?.checked_add(millis)?;
+    u64::try_from(total_ms).ok()
+}
+
+fn system_time_to_epoch_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn parse_timestamp_value_ms(val: &serde_json::Value) -> Option<u64> {
+    if let Some(s) = val.as_str() {
+        parse_rfc3339_to_epoch_ms(s)
+    } else {
+        normalize_epoch_to_ms(val)
+    }
+}
+
+/// シンボリックリンクをスキップしつつ、更新時刻フィルタ付きで `.jsonl` ファイルを新しい順に収集する。
+fn collect_jsonl_files_bounded(
+    roots: &[PathBuf],
+    max_depth: usize,
+    min_mtime_ms: u64,
+    prefix_filter: Option<&str>,
+    max_files: usize,
+) -> Vec<(SystemTime, PathBuf)> {
+    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut scanned_dirs = 0usize;
+    let mut scanned_entries = 0usize;
+    const MAX_WALK_DIRS: usize = 1024;
+    const MAX_WALK_ENTRIES: usize = 8192;
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        dir: &Path,
+        depth: usize,
+        max_depth: usize,
+        min_mtime_ms: u64,
+        prefix_filter: Option<&str>,
+        scanned_dirs: &mut usize,
+        scanned_entries: &mut usize,
+        out: &mut Vec<(SystemTime, PathBuf)>,
+    ) {
+        if depth > max_depth
+            || *scanned_dirs >= MAX_WALK_DIRS
+            || *scanned_entries >= MAX_WALK_ENTRIES
+        {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+        *scanned_dirs += 1;
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<std::fs::DirEntry> = read_dir.flatten().collect();
+        entries.sort_by_key(|a| std::cmp::Reverse(a.file_name()));
+
+        for entry in entries {
+            if *scanned_dirs >= MAX_WALK_DIRS || *scanned_entries >= MAX_WALK_ENTRIES {
+                break;
+            }
+            *scanned_entries += 1;
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                walk(
+                    &path,
+                    depth + 1,
+                    max_depth,
+                    min_mtime_ms,
+                    prefix_filter,
+                    scanned_dirs,
+                    scanned_entries,
+                    out,
+                );
+            } else if file_type.is_file() {
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !name.ends_with(".jsonl") {
+                    continue;
+                }
+                if let Some(prefix) = prefix_filter
+                    && !name.starts_with(prefix)
+                {
+                    continue;
+                }
+                let Ok(fmeta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if fmeta.file_type().is_symlink() {
+                    continue;
+                }
+                let modified = fmeta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if system_time_to_epoch_ms(modified) >= min_mtime_ms {
+                    out.push((modified, path));
+                }
+            }
+        }
+    }
+
+    for root in roots {
+        walk(
+            root,
+            0,
+            max_depth,
+            min_mtime_ms,
+            prefix_filter,
+            &mut scanned_dirs,
+            &mut scanned_entries,
+            &mut candidates,
+        );
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.truncate(max_files);
+    candidates
+}
+
+fn discard_until_newline<R: BufRead>(reader: &mut R) -> std::io::Result<u64> {
+    let mut discarded = 0u64;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            reader.consume(take);
+            discarded = discarded.saturating_add(take as u64);
+            break;
+        }
+        let len = buf.len();
+        reader.consume(len);
+        discarded = discarded.saturating_add(len as u64);
+    }
+    Ok(discarded)
+}
+
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_line_bytes: usize,
+) -> std::io::Result<(u64, bool)> {
+    out.clear();
+    let mut consumed = 0u64;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok((consumed, false));
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_line_bytes {
+                reader.consume(take);
+                consumed = consumed.saturating_add(take as u64);
+                out.clear();
+                return Ok((consumed, true));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            consumed = consumed.saturating_add(take as u64);
+            return Ok((consumed, false));
+        }
+        let len = buf.len();
+        if out.len().saturating_add(len) > max_line_bytes {
+            reader.consume(len);
+            consumed = consumed.saturating_add(len as u64);
+            out.clear();
+            let rest = discard_until_newline(reader)?;
+            consumed = consumed.saturating_add(rest);
+            return Ok((consumed, true));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(len);
+        consumed = consumed.saturating_add(len as u64);
+    }
+}
+
+/// ファイルを末尾最大 `max_file_bytes`・総上限 `remaining_total_bytes` 内で安全にストリーム行読込する。
+/// 途中シークした場合は先頭の途切れ行をゼロアロケーションで破棄し、`MAX_LINE_BYTES` 超の単一行もスキップする。
+/// 戻り値は `(sought_mid_file, bytes_read)`。
+fn stream_jsonl_lines_bounded<F>(
+    path: &Path,
+    max_file_bytes: u64,
+    remaining_total_bytes: &mut u64,
+    on_line: F,
+) -> (bool, u64)
+where
+    F: FnMut(bool, usize, &str),
+{
+    stream_jsonl_lines_bounded_with_line_cap(
+        path,
+        max_file_bytes,
+        MAX_LINE_BYTES,
+        remaining_total_bytes,
+        on_line,
+    )
+}
+
+fn stream_jsonl_lines_bounded_with_line_cap<F>(
+    path: &Path,
+    max_file_bytes: u64,
+    max_line_bytes: usize,
+    remaining_total_bytes: &mut u64,
+    mut on_line: F,
+) -> (bool, u64)
+where
+    F: FnMut(bool, usize, &str),
+{
+    if *remaining_total_bytes == 0 || max_file_bytes == 0 || max_line_bytes == 0 {
+        return (false, 0);
+    }
+    let Ok(sym_meta) = std::fs::symlink_metadata(path) else {
+        return (false, 0);
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return (false, 0);
+    }
+    let Ok(mut file) = File::open(path) else {
+        return (false, 0);
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return (false, 0);
+    };
+    if len == 0 {
+        return (false, 0);
+    }
+
+    let allowed = len.min(max_file_bytes).min(*remaining_total_bytes);
+    if allowed == 0 {
+        return (false, 0);
+    }
+    let sought_mid_file = len > allowed;
+    if sought_mid_file && file.seek(SeekFrom::Start(len - allowed)).is_err() {
+        return (false, 0);
+    }
+
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(allowed));
+    let mut raw_buf = Vec::with_capacity(4096);
+    let mut bytes_read = 0u64;
+
+    if sought_mid_file {
+        match discard_until_newline(&mut reader) {
+            Ok(n) => {
+                bytes_read = bytes_read.saturating_add(n);
+            }
+            Err(_) => {
+                *remaining_total_bytes = remaining_total_bytes.saturating_sub(bytes_read);
+                return (true, bytes_read);
+            }
+        }
+    }
+
+    let mut line_idx = 0usize;
+    loop {
+        match read_line_capped(&mut reader, &mut raw_buf, max_line_bytes) {
+            Ok((0, _)) | Err(_) => break,
+            Ok((n, exceeded)) => {
+                bytes_read = bytes_read.saturating_add(n);
+                if !exceeded {
+                    let line_str = String::from_utf8_lossy(&raw_buf);
+                    let trimmed = line_str.trim();
+                    if !trimmed.is_empty() && trimmed.starts_with('{') {
+                        on_line(sought_mid_file, line_idx, trimmed);
+                    }
+                }
+                line_idx = line_idx.saturating_add(1);
+            }
+        }
+    }
+
+    *remaining_total_bytes = remaining_total_bytes.saturating_sub(bytes_read);
+    (sought_mid_file, bytes_read)
+}
+
+/// Claude Code の `projects/` ディレクトリ一覧を解決する。
+fn resolve_claude_projects_dirs(home_dir_override: Option<&str>) -> Vec<PathBuf> {
+    if let Some(raw_home) = home_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+        // home_dir 上書き時は指定ディレクトリのみをスキャンし、個人 ~/.claude/projects との混在を防ぐ。
+        return vec![expand_tilde_path(raw_home).join("projects")];
+    }
+    if let Ok(cfg_dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+        let trimmed = cfg_dir.trim();
+        if !trimmed.is_empty() {
+            return vec![expand_tilde_path(trimmed).join("projects")];
+        }
+    }
+    nexum_drivers::runtime_override::current_home_dir()
+        .map(|home| vec![home.join(".claude").join("projects")])
+        .unwrap_or_default()
+}
+
+/// Codex CLI の `sessions/` ディレクトリ一覧を解決する。
+fn resolve_codex_sessions_dirs(home_dir_override: Option<&str>) -> Vec<PathBuf> {
+    if let Some(raw_home) = home_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+        // home_dir 上書き時は指定ディレクトリのみをスキャンし、個人 ~/.codex/sessions との混在を防ぐ。
+        return vec![expand_tilde_path(raw_home).join("sessions")];
+    }
+    default_codex_sessions_dirs()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawTimestamp {
+    Str(String),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Other(serde::de::IgnoredAny),
+}
+
+impl RawTimestamp {
+    fn to_epoch_ms(&self) -> Option<u64> {
+        match self {
+            Self::Str(s) => parse_rfc3339_to_epoch_ms(s),
+            Self::U64(u) => normalize_epoch_u64_to_ms(*u),
+            Self::I64(i) => u64::try_from(*i).ok().and_then(normalize_epoch_u64_to_ms),
+            Self::F64(f) => {
+                if !f.is_finite() || *f <= 0.0 {
+                    None
+                } else {
+                    normalize_epoch_u64_to_ms(f.round() as u64)
+                }
+            }
+            Self::Other(_) => None,
+        }
+    }
+}
+
+fn deserialize_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AnyVal {
+        F64(f64),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<AnyVal>::deserialize(deserializer)? {
+        Some(AnyVal::F64(v)) => Some(v),
+        _ => None,
+    })
+}
+
+fn deserialize_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AnyVal {
+        U64(u64),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Option::<AnyVal>::deserialize(deserializer)? {
+        Some(AnyVal::U64(v)) => Some(v),
+        _ => None,
+    })
+}
+
+#[derive(Deserialize)]
+struct ClaudeUsageFields {
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    cache_creation_input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessageFields {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    usage: Option<ClaudeUsageFields>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeLogLine {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(rename = "sessionId", default)]
+    session_id: Option<String>,
+    #[serde(rename = "requestId", default)]
+    request_id: Option<String>,
+    #[serde(default)]
+    timestamp: Option<RawTimestamp>,
+    #[serde(default)]
+    message: Option<ClaudeMessageFields>,
+}
+
+#[derive(Deserialize)]
+struct CodexRawTokenUsage {
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    cached_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    cache_write_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    reasoning_output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    total_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CodexTokenCountInfo {
+    #[serde(default)]
+    total_token_usage: Option<CodexRawTokenUsage>,
+    #[serde(default)]
+    last_token_usage: Option<CodexRawTokenUsage>,
+}
+
+#[derive(Deserialize)]
+struct CodexCollaborationSettings {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CodexCollaborationMode {
+    #[serde(default)]
+    settings: Option<CodexCollaborationSettings>,
+}
+
+#[derive(Deserialize)]
+struct CodexRawRateLimitWindow {
+    #[serde(default, deserialize_with = "deserialize_opt_f64")]
+    used_percent: Option<f64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64")]
+    window_minutes: Option<u64>,
+    #[serde(default)]
+    resets_at: Option<RawTimestamp>,
+}
+
+#[derive(Deserialize)]
+struct CodexRateLimitsPayload {
+    #[serde(default)]
+    primary: Option<CodexRawRateLimitWindow>,
+    #[serde(default)]
+    secondary: Option<CodexRawRateLimitWindow>,
+}
+
+#[derive(Deserialize)]
+struct CodexPayloadFields {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    collaboration_mode: Option<CodexCollaborationMode>,
+    #[serde(default)]
+    info: Option<CodexTokenCountInfo>,
+    #[serde(default)]
+    rate_limits: Option<CodexRateLimitsPayload>,
+}
+
+#[derive(Deserialize)]
+struct CodexLogLine {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    timestamp: Option<RawTimestamp>,
+    #[serde(default)]
+    payload: Option<CodexPayloadFields>,
+}
+
+fn is_ascii_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Codex `rollout-...-<uuid>.jsonl` ファイル名から末尾 UUID を抽出する（なければ stem 全体）。
+fn extract_codex_fallback_session_id(path: &Path) -> String {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return "codex-local".to_owned();
+    };
+    if stem.len() == 36 && is_ascii_uuid(stem) {
+        return stem.to_owned();
+    }
+    if stem.len() > 37 {
+        let split_idx = stem.len() - 36;
+        if stem.as_bytes().get(split_idx - 1) == Some(&b'-')
+            && let Some(candidate) = stem.get(split_idx..)
+            && is_ascii_uuid(candidate)
+        {
+            return candidate.to_owned();
+        }
+    }
+    stem.to_owned()
+}
+
+/// Claude Code ローカル `.jsonl` 群から正規化使用量イベントを抽出する（ストリーミング重複を排除）。
+pub(crate) fn scan_claude_projects_dirs(
+    dirs: &[PathBuf],
+    scan_since_ms: u64,
+) -> Vec<ExternalUsageEvent> {
+    scan_claude_projects_dirs_with_limits(
+        dirs,
+        scan_since_ms,
+        MAX_FILES_PER_PROVIDER,
+        MAX_TAIL_BYTES_PER_FILE,
+        MAX_TOTAL_BYTES_PER_PROVIDER,
+    )
+}
+
+fn scan_claude_projects_dirs_with_limits(
+    dirs: &[PathBuf],
+    scan_since_ms: u64,
+    max_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Vec<ExternalUsageEvent> {
+    let files = collect_jsonl_files_bounded(dirs, 4, scan_since_ms, None, max_files);
+    let mut remaining_total_bytes = max_total_bytes;
+    let mut deduped: HashMap<(String, String), ExternalUsageEvent> = HashMap::new();
+
+    for (file_idx, (modified, path)) in files.into_iter().enumerate() {
+        if remaining_total_bytes == 0 {
+            break;
+        }
+        let fallback_ts_ms = system_time_to_epoch_ms(modified);
+        let fallback_session_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("claude-local")
+            .to_owned();
+
+        stream_jsonl_lines_bounded(
+            &path,
+            max_file_bytes,
+            &mut remaining_total_bytes,
+            |_sought_mid_file, line_idx, line| {
+                if !line.contains("\"assistant\"") || !line.contains("\"usage\"") {
+                    return;
+                }
+                let Ok(parsed) = serde_json::from_str::<ClaudeLogLine>(line) else {
+                    return;
+                };
+                if parsed.kind.as_deref() != Some("assistant") {
+                    return;
+                }
+                let Some(message) = parsed.message else {
+                    return;
+                };
+                let Some(usage) = message.usage else {
+                    return;
+                };
+
+                let input_tokens = usage.input_tokens.unwrap_or(0);
+                let output_tokens = usage.output_tokens.unwrap_or(0);
+                let cached_input_tokens = usage.cache_read_input_tokens.unwrap_or(0);
+                let cache_creation_input_tokens = usage.cache_creation_input_tokens.unwrap_or(0);
+                let total = input_tokens
+                    .saturating_add(output_tokens)
+                    .saturating_add(cached_input_tokens)
+                    .saturating_add(cache_creation_input_tokens);
+                if total == 0 {
+                    return;
+                }
+
+                let session_id = parsed
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| fallback_session_id.clone());
+
+                let timestamp_ms = parsed
+                    .timestamp
+                    .as_ref()
+                    .and_then(RawTimestamp::to_epoch_ms)
+                    .unwrap_or(fallback_ts_ms);
+                if timestamp_ms < scan_since_ms {
+                    return;
+                }
+
+                let model_id = message
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("claude")
+                    .to_owned();
+
+                let msg_key = message
+                    .id
+                    .as_deref()
+                    .or(parsed.request_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("f{file_idx}:line:{line_idx}"));
+
+                let candidate = ExternalUsageEvent {
+                    driver_id: "claude-cli".to_owned(),
+                    session_id: session_id.clone(),
+                    model_id,
+                    timestamp_ms,
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    cache_creation_input_tokens,
+                };
+
+                let key = (session_id, msg_key);
+                match deduped.get_mut(&key) {
+                    Some(existing) => {
+                        let existing_total = existing
+                            .input_tokens
+                            .saturating_add(existing.output_tokens)
+                            .saturating_add(existing.cached_input_tokens)
+                            .saturating_add(existing.cache_creation_input_tokens);
+                        if total > existing_total
+                            || (total == existing_total && timestamp_ms > existing.timestamp_ms)
+                        {
+                            *existing = candidate;
+                        }
+                    }
+                    None => {
+                        deduped.insert(key, candidate);
+                    }
+                }
+            },
+        );
+    }
+
+    deduped.into_values().collect()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CodexTokenCounts {
+    input_tokens: u64,
+    cached_input_tokens: u64,
+    cache_creation_input_tokens: u64,
+    output_tokens: u64,
+}
+
+impl CodexTokenCounts {
+    fn sum(self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cached_input_tokens)
+            .saturating_add(self.cache_creation_input_tokens)
+            .saturating_add(self.output_tokens)
+    }
+
+    fn saturating_delta(self, prev: Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_sub(prev.input_tokens),
+            cached_input_tokens: self
+                .cached_input_tokens
+                .saturating_sub(prev.cached_input_tokens),
+            cache_creation_input_tokens: self
+                .cache_creation_input_tokens
+                .saturating_sub(prev.cache_creation_input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(prev.output_tokens),
+        }
+    }
+}
+
+fn parse_codex_token_counts(raw: &CodexRawTokenUsage) -> CodexTokenCounts {
+    let mut input_tokens = raw.input_tokens.unwrap_or(0);
+    let cached_input_tokens = raw.cached_input_tokens.unwrap_or(0);
+    let cache_creation_input_tokens = raw
+        .cache_write_input_tokens
+        .or(raw.cache_creation_input_tokens)
+        .unwrap_or(0);
+    let raw_output = raw.output_tokens.unwrap_or(0);
+    let reasoning_output = raw.reasoning_output_tokens.unwrap_or(0);
+    let output_tokens = if raw_output > 0 {
+        raw_output
+    } else {
+        reasoning_output
+    };
+
+    let detailed_sum = input_tokens
+        .saturating_add(cached_input_tokens)
+        .saturating_add(cache_creation_input_tokens)
+        .saturating_add(output_tokens);
+    if detailed_sum == 0 {
+        let total_tokens = raw.total_tokens.unwrap_or(0);
+        if total_tokens > 0 {
+            // Codex v0.174+ のように内訳が 0 で total_tokens のみ非ゼロのログを input_tokens に計上する。
+            input_tokens = total_tokens;
+        }
+    }
+
+    CodexTokenCounts {
+        input_tokens,
+        cached_input_tokens,
+        cache_creation_input_tokens,
+        output_tokens,
+    }
+}
+
+/// Codex CLI ローカル `rollout-*.jsonl` 群から実トークン使用量と最新レートリミットを同時抽出する。
+pub(crate) fn scan_codex_sessions_dirs(
+    dirs: &[PathBuf],
+    scan_since_ms: u64,
+    now_ms: u64,
+) -> (Vec<ExternalUsageEvent>, Option<CodexLocalTelemetry>) {
+    scan_codex_sessions_dirs_with_limits(
+        dirs,
+        scan_since_ms,
+        now_ms,
+        MAX_FILES_PER_PROVIDER,
+        MAX_TAIL_BYTES_PER_FILE,
+        MAX_TOTAL_BYTES_PER_PROVIDER,
+    )
+}
+
+fn scan_codex_sessions_dirs_with_limits(
+    dirs: &[PathBuf],
+    scan_since_ms: u64,
+    now_ms: u64,
+    max_files: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> (Vec<ExternalUsageEvent>, Option<CodexLocalTelemetry>) {
+    let files = collect_jsonl_files_bounded(
+        dirs,
+        CODEX_MAX_SCAN_DEPTH,
+        scan_since_ms,
+        Some("rollout-"),
+        max_files,
+    );
+    let telemetry = read_codex_local_telemetry_from_files(&files, now_ms);
+    let mut remaining_total_bytes = max_total_bytes;
+    let mut events = Vec::new();
+
+    for (modified, path) in files {
+        if remaining_total_bytes == 0 {
+            break;
+        }
+        let fallback_ts_ms = system_time_to_epoch_ms(modified);
+        let fallback_session_id = extract_codex_fallback_session_id(&path);
+
+        let mut session_id = fallback_session_id;
+        let mut current_model = "codex".to_owned();
+        let mut prev_total: Option<CodexTokenCounts> = None;
+        let mut file_events: Vec<ExternalUsageEvent> = Vec::new();
+
+        let _ = stream_jsonl_lines_bounded(
+            &path,
+            max_file_bytes,
+            &mut remaining_total_bytes,
+            |sought_mid_file, _line_idx, line| {
+                if !line.contains("\"token_count\"")
+                    && !line.contains("\"session_meta\"")
+                    && !line.contains("\"turn_context\"")
+                {
+                    return;
+                }
+                let Ok(parsed) = serde_json::from_str::<CodexLogLine>(line) else {
+                    return;
+                };
+                let Some(kind) = parsed.kind.as_deref() else {
+                    return;
+                };
+                match kind {
+                    "session_meta" => {
+                        if let Some(payload) = parsed.payload {
+                            if let Some(id) = payload
+                                .id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                session_id = id.to_owned();
+                            }
+                            if let Some(m) = payload
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                current_model = m.to_owned();
+                            }
+                        }
+                    }
+                    "turn_context" => {
+                        if let Some(payload) = parsed.payload
+                            && let Some(m) = payload
+                                .model
+                                .as_deref()
+                                .or_else(|| {
+                                    payload
+                                        .collaboration_mode
+                                        .as_ref()
+                                        .and_then(|c| c.settings.as_ref())
+                                        .and_then(|s| s.model.as_deref())
+                                })
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            current_model = m.to_owned();
+                        }
+                    }
+                    "event_msg" => {
+                        let Some(payload) = parsed.payload else {
+                            return;
+                        };
+                        if payload.kind.as_deref() != Some("token_count") {
+                            return;
+                        }
+                        let Some(info) = payload.info else {
+                            return;
+                        };
+                        let timestamp_ms = parsed
+                            .timestamp
+                            .as_ref()
+                            .and_then(RawTimestamp::to_epoch_ms)
+                            .unwrap_or(fallback_ts_ms);
+
+                        let delta = if let Some(total_raw) = info.total_token_usage.as_ref() {
+                            let cur = parse_codex_token_counts(total_raw);
+                            if cur.sum() == 0 {
+                                return;
+                            }
+                            match prev_total {
+                                Some(prev) => {
+                                    let d = cur.saturating_delta(prev);
+                                    if d.sum() == 0 {
+                                        return;
+                                    }
+                                    prev_total = Some(cur);
+                                    d
+                                }
+                                None => {
+                                    prev_total = Some(cur);
+                                    if sought_mid_file {
+                                        info.last_token_usage
+                                            .as_ref()
+                                            .map(parse_codex_token_counts)
+                                            .filter(|c| c.sum() > 0)
+                                            .unwrap_or(cur)
+                                    } else {
+                                        cur
+                                    }
+                                }
+                            }
+                        } else if let Some(last_raw) = info.last_token_usage.as_ref() {
+                            let c = parse_codex_token_counts(last_raw);
+                            if c.sum() == 0 {
+                                return;
+                            }
+                            c
+                        } else {
+                            return;
+                        };
+
+                        if timestamp_ms >= scan_since_ms {
+                            file_events.push(ExternalUsageEvent {
+                                driver_id: "acp:codex".to_owned(),
+                                session_id: session_id.clone(),
+                                model_id: current_model.clone(),
+                                timestamp_ms,
+                                input_tokens: delta.input_tokens,
+                                output_tokens: delta.output_tokens,
+                                cached_input_tokens: delta.cached_input_tokens,
+                                cache_creation_input_tokens: delta.cache_creation_input_tokens,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        );
+
+        // session_meta がファイル中盤で出現した場合も同一セッション ID へ揃える。
+        for ev in &mut file_events {
+            ev.session_id = session_id.clone();
+        }
+        events.extend(file_events);
+    }
+
+    (events, telemetry)
+}
+
+async fn scan_claude_local_usage_cached(
+    dirs: Vec<PathBuf>,
+    scan_since_ms: u64,
+    now_ms: u64,
+) -> Arc<Vec<ExternalUsageEvent>> {
+    if dirs.is_empty() {
+        return Arc::new(Vec::new());
+    }
+    let key = ExternalScanCacheKey {
+        provider_id: "claude-cli",
+        effective_dirs: dirs.clone(),
+        scan_since_bucket_min: scan_since_ms / 60_000,
+    };
+    if let Ok(guard) = external_scan_cache().lock()
+        && let Some(entry) = guard.get(&key)
+        && now_ms.saturating_sub(entry.fetched_at_ms) < EXTERNAL_SCAN_CACHE_TTL_MS
+    {
+        return Arc::clone(&entry.events);
+    }
+
+    let events =
+        tokio::task::spawn_blocking(move || scan_claude_projects_dirs(&dirs, scan_since_ms))
+            .await
+            .unwrap_or_default();
+    let arc_events = Arc::new(events);
+
+    if let Ok(mut guard) = external_scan_cache().lock() {
+        if guard.len() >= EXTERNAL_SCAN_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            ExternalScanCacheEntry {
+                fetched_at_ms: now_ms,
+                events: Arc::clone(&arc_events),
+                codex_telemetry: None,
+            },
+        );
+    }
+    arc_events
+}
+
+async fn scan_codex_local_usage_cached(
+    dirs: Vec<PathBuf>,
+    scan_since_ms: u64,
+    now_ms: u64,
+) -> (Arc<Vec<ExternalUsageEvent>>, Option<CodexLocalTelemetry>) {
+    if dirs.is_empty() {
+        return (Arc::new(Vec::new()), None);
+    }
+    let key = ExternalScanCacheKey {
+        provider_id: "acp:codex",
+        effective_dirs: dirs.clone(),
+        scan_since_bucket_min: scan_since_ms / 60_000,
+    };
+    if let Ok(guard) = external_scan_cache().lock()
+        && let Some(entry) = guard.get(&key)
+        && now_ms.saturating_sub(entry.fetched_at_ms) < EXTERNAL_SCAN_CACHE_TTL_MS
+    {
+        return (Arc::clone(&entry.events), entry.codex_telemetry);
+    }
+
+    let (events, telemetry) =
+        tokio::task::spawn_blocking(move || scan_codex_sessions_dirs(&dirs, scan_since_ms, now_ms))
+            .await
+            .unwrap_or_default();
+    let arc_events = Arc::new(events);
+
+    if let Ok(mut guard) = external_scan_cache().lock() {
+        if guard.len() >= EXTERNAL_SCAN_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            ExternalScanCacheEntry {
+                fetched_at_ms: now_ms,
+                events: Arc::clone(&arc_events),
+                codex_telemetry: telemetry,
+            },
+        );
+    }
+    (arc_events, telemetry)
+}
+
+async fn drain_pipe_bounded<R>(mut stream: R, max_bytes: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let remaining = max_bytes - out.len();
+                    out.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `agy usage --json` の出力を柔軟に解析し、Antigravity 公式クォータ枠へ変換する。
+pub(crate) fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<Vec<UsageQuotaWindow>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+
+    fn human_window_label(key: &str) -> String {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "five_hour" | "5h" | "primary" => "セッション (5h)".to_owned(),
+            "session" => "セッション".to_owned(),
+            "weekly" | "seven_day" | "7d" | "secondary" => "週間 (7d)".to_owned(),
+            "daily" | "24h" => "日次 (24h)".to_owned(),
+            other if !other.is_empty() => key.trim().to_owned(),
+            _ => "利用枠".to_owned(),
+        }
+    }
+
+    fn parse_one_window(
+        fallback_key: &str,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        now_ms: u64,
+    ) -> Option<UsageQuotaWindow> {
+        let used_percent = obj
+            .get("used_percent")
+            .or_else(|| obj.get("usedPercent"))
+            .or_else(|| obj.get("percent_used"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.clamp(0.0, 100.0))
+            .or_else(|| {
+                obj.get("utilization")
+                    .or_else(|| obj.get("usage_ratio"))
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| {
+                        let pct = if v <= 1.0 { v * 100.0 } else { v };
+                        pct.clamp(0.0, 100.0)
+                    })
+            })
+            .or_else(|| {
+                obj.get("remaining_percent")
+                    .or_else(|| obj.get("remainingPercent"))
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| (100.0 - v).clamp(0.0, 100.0))
+            })
+            .or_else(|| {
+                obj.get("remaining_fraction")
+                    .or_else(|| obj.get("remainingFraction"))
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| {
+                        let rem = if v <= 1.0 { v * 100.0 } else { v };
+                        (100.0 - rem).clamp(0.0, 100.0)
+                    })
+            })
+            .or_else(|| {
+                let used = obj.get("used").and_then(serde_json::Value::as_f64)?;
+                let limit = obj
+                    .get("limit")
+                    .or_else(|| obj.get("quota"))
+                    .and_then(serde_json::Value::as_f64)?;
+                if limit.is_finite() && limit > 0.0 && used.is_finite() && used >= 0.0 {
+                    Some(used_percent_from_used_limit(used, limit))
+                } else {
+                    None
+                }
+            })?;
+
+        let raw_id = obj
+            .get("window_id")
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("bucket"))
+            .or_else(|| obj.get("model"))
+            .or_else(|| obj.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_key);
+        let window_id = if raw_id.is_empty() {
+            "quota".to_owned()
+        } else {
+            raw_id.to_owned()
+        };
+
+        let window_label = obj
+            .get("label")
+            .or_else(|| obj.get("display_name"))
+            .or_else(|| obj.get("displayName"))
+            .or_else(|| obj.get("name"))
+            .or_else(|| obj.get("model"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| human_window_label(&window_id));
+
+        let resets_at_ms = obj
+            .get("resets_at")
+            .or_else(|| obj.get("resetsAt"))
+            .or_else(|| obj.get("reset_at"))
+            .or_else(|| obj.get("resetAt"))
+            .or_else(|| obj.get("reset_time"))
+            .or_else(|| obj.get("resetTime"))
+            .and_then(parse_timestamp_value_ms)
+            .filter(|&ts| ts > now_ms);
+
+        Some(UsageQuotaWindow {
+            provider_id: "acp:agy".to_owned(),
+            provider_display_name: "Antigravity".to_owned(),
+            window_id,
+            window_label,
+            measure_kind: QuotaWindowMeasureKind::ExactLimit,
+            remaining_percent: Some((100.0 - used_percent).clamp(0.0, 100.0)),
+            used_percent: Some(used_percent),
+            source_kind: Some(QuotaWindowSourceKind::OfficialTelemetry),
+            used_value: used_percent.round() as u64,
+            limit_value: Some(100),
+            value_unit: "percent".to_owned(),
+            resets_at_ms,
+        })
+    }
+
+    fn push_unique(
+        windows: &mut Vec<UsageQuotaWindow>,
+        seen_window_ids: &mut HashSet<String>,
+        win: UsageQuotaWindow,
+    ) {
+        if seen_window_ids.insert(win.window_id.clone()) {
+            windows.push(win);
+        }
+    }
+
+    let mut windows = Vec::new();
+    let mut seen_window_ids: HashSet<String> = HashSet::new();
+    let collect_array = |arr: &[serde_json::Value],
+                         windows: &mut Vec<UsageQuotaWindow>,
+                         seen_window_ids: &mut HashSet<String>| {
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(obj) = item.as_object()
+                && let Some(win) = parse_one_window(&format!("quota_{idx}"), obj, now_ms)
+            {
+                push_unique(windows, seen_window_ids, win);
+            }
+        }
+    };
+
+    if let Some(arr) = val.as_array() {
+        collect_array(arr, &mut windows, &mut seen_window_ids);
+    } else if let Some(root) = val.as_object() {
+        for list_key in ["windows", "quotas", "buckets", "models", "usage"] {
+            if let Some(arr) = root.get(list_key).and_then(serde_json::Value::as_array) {
+                collect_array(arr, &mut windows, &mut seen_window_ids);
+                if !windows.is_empty() {
+                    break;
+                }
+            }
+        }
+        if windows.is_empty() {
+            let named_keys = [
+                "five_hour",
+                "session",
+                "primary",
+                "weekly",
+                "seven_day",
+                "secondary",
+                "daily",
+            ];
+            for key in named_keys {
+                if let Some(obj) = root.get(key).and_then(serde_json::Value::as_object)
+                    && let Some(win) = parse_one_window(key, obj, now_ms)
+                {
+                    push_unique(&mut windows, &mut seen_window_ids, win);
+                }
+            }
+            if windows.is_empty() {
+                for container_key in ["usage", "quotas", "rate_limits"] {
+                    if let Some(sub) = root
+                        .get(container_key)
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        for key in named_keys {
+                            if let Some(obj) = sub.get(key).and_then(serde_json::Value::as_object)
+                                && let Some(win) = parse_one_window(key, obj, now_ms)
+                            {
+                                push_unique(&mut windows, &mut seen_window_ids, win);
+                            }
+                        }
+                        if !windows.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if windows.is_empty() {
+        None
+    } else {
+        Some(windows)
+    }
+}
+
+async fn probe_agy_quota_windows_cached(
+    binary_override: Option<&str>,
+    home_dir_override: Option<&str>,
+    now_ms: u64,
+) -> Option<Vec<UsageQuotaWindow>> {
+    let binary_override_norm = binary_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let home_norm = home_dir_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let cache_key = AgyQuotaCacheKey {
+        binary_override: binary_override_norm.clone(),
+        home_dir: home_norm.clone(),
+    };
+    if let Ok(guard) = agy_quota_cache().lock()
+        && let Some(entry) = guard.get(&cache_key)
+        && now_ms.saturating_sub(entry.fetched_at_ms) < AGY_QUOTA_CACHE_TTL_MS
+    {
+        return entry.windows.clone();
+    }
+
+    let resolved_bin = tokio::task::spawn_blocking(move || {
+        let candidate = match binary_override_norm {
+            Some(raw_bin) => expand_tilde_path(&raw_bin).to_string_lossy().into_owned(),
+            None => "agy".to_owned(),
+        };
+        find_executable(&candidate).map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let probed = match resolved_bin {
+        Some(bin) => run_agy_usage_probe(&bin, home_norm.as_deref(), now_ms).await,
+        None => None,
+    };
+
+    if let Ok(mut guard) = agy_quota_cache().lock() {
+        if guard.len() >= AGY_QUOTA_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(
+            cache_key,
+            AgyQuotaCacheEntry {
+                fetched_at_ms: now_ms,
+                windows: probed.clone(),
+            },
+        );
+    }
+    probed
+}
+
+async fn run_agy_usage_probe(
+    binary: &str,
+    home_dir_override: Option<&str>,
+    now_ms: u64,
+) -> Option<Vec<UsageQuotaWindow>> {
+    let mut cmd = Command::new(binary);
+    cmd.args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    sanitize_plan_cli_env(&mut cmd);
+    if apply_home_dir_env(&mut cmd, Some("AGY_HOME"), home_dir_override).is_err() {
+        return None;
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let mut out_task = tokio::spawn(async move {
+        match stdout {
+            Some(s) => drain_pipe_bounded(s, AGY_MAX_OUTPUT_BYTES).await,
+            None => Vec::new(),
+        }
+    });
+    let mut err_task = tokio::spawn(async move {
+        match stderr {
+            Some(s) => drain_pipe_bounded(s, AGY_MAX_OUTPUT_BYTES).await,
+            None => Vec::new(),
+        }
+    });
+
+    let status = match tokio::time::timeout(AGY_PROBE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            return None;
+        }
+    };
+
+    let stdout_bytes = match tokio::time::timeout(AGY_PIPE_DRAIN_TIMEOUT, &mut out_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            out_task.abort();
+            Vec::new()
+        }
+    };
+    let _ = tokio::time::timeout(AGY_PIPE_DRAIN_TIMEOUT, &mut err_task).await;
+    err_task.abort();
+
+    if !status.success() {
+        return None;
+    }
+    let stdout_text = String::from_utf8_lossy(&stdout_bytes);
+    parse_agy_usage_json(&stdout_text, now_ms)
+}
+
+fn merge_external_events_into_rolling(
+    rolling: &mut Vec<RollingDriverUsageRow>,
+    events: &[&ExternalUsageEvent],
+    window_start_ms: u64,
+    window_end_ms: u64,
+) {
+    let mut index_by_driver: HashMap<String, usize> = rolling
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.driver_id.clone(), i))
+        .collect();
+    let mut seen_sessions: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for ev in events {
+        if ev.timestamp_ms < window_start_ms || ev.timestamp_ms > window_end_ms {
+            continue;
+        }
+        let idx = if let Some(&i) = index_by_driver.get(&ev.driver_id) {
+            i
+        } else {
+            let i = rolling.len();
+            rolling.push(RollingDriverUsageRow {
+                driver_id: ev.driver_id.clone(),
+                session_count: 0,
+                event_count: 0,
+                turn_count: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                reported_cost_microdollars: 0,
+                oldest_event_at_ms: None,
+            });
+            index_by_driver.insert(ev.driver_id.clone(), i);
+            i
+        };
+        let row = &mut rolling[idx];
+        if seen_sessions
+            .entry(ev.driver_id.clone())
+            .or_default()
+            .insert(ev.session_id.clone())
+        {
+            row.session_count = row.session_count.saturating_add(1);
+        }
+        row.event_count = row.event_count.saturating_add(1);
+        row.turn_count = row.turn_count.saturating_add(1);
+        row.input_tokens = row.input_tokens.saturating_add(ev.input_tokens);
+        row.output_tokens = row.output_tokens.saturating_add(ev.output_tokens);
+        row.cached_input_tokens = row
+            .cached_input_tokens
+            .saturating_add(ev.cached_input_tokens);
+        row.cache_creation_input_tokens = row
+            .cache_creation_input_tokens
+            .saturating_add(ev.cache_creation_input_tokens);
+        row.oldest_event_at_ms = Some(
+            row.oldest_event_at_ms
+                .map(|cur| cur.min(ev.timestamp_ms))
+                .unwrap_or(ev.timestamp_ms),
+        );
+    }
+}
+
+fn add_external_event_to_bucket(
+    bucket: &mut UsageMetricsBucket,
+    ev: &ExternalUsageEvent,
+    pricing: Option<ModelPricingRates>,
+) {
+    let exclusive_cache = is_exclusive_cache_input(&ev.driver_id, Some(&ev.model_id));
+    let (uncached_input, processed) = compute_processed_tokens(
+        ev.input_tokens,
+        ev.cached_input_tokens,
+        ev.cache_creation_input_tokens,
+        ev.output_tokens,
+        exclusive_cache,
+    );
+    bucket.turn_count = bucket.turn_count.saturating_add(1);
+    bucket.input_tokens = bucket.input_tokens.saturating_add(ev.input_tokens);
+    bucket.output_tokens = bucket.output_tokens.saturating_add(ev.output_tokens);
+    bucket.cached_input_tokens = bucket
+        .cached_input_tokens
+        .saturating_add(ev.cached_input_tokens);
+    bucket.cache_creation_input_tokens = bucket
+        .cache_creation_input_tokens
+        .saturating_add(ev.cache_creation_input_tokens);
+    if let Some(rates) = pricing {
+        let micro = tokens_rate_to_microdollars(uncached_input, rates.input_per_million_usd)
+            .saturating_add(tokens_rate_to_microdollars(
+                ev.cached_input_tokens,
+                rates.cache_read_per_million_usd,
+            ))
+            .saturating_add(tokens_rate_to_microdollars(
+                ev.cache_creation_input_tokens,
+                rates.cache_write_per_million_usd,
+            ))
+            .saturating_add(tokens_rate_to_microdollars(
+                ev.output_tokens,
+                rates.output_per_million_usd,
+            ));
+        bucket.estimated_cost_usd += (micro as f64) / 1_000_000.0;
+    } else {
+        bucket.unpriced_tokens = bucket.unpriced_tokens.saturating_add(processed);
+    }
+}
+
+fn merge_external_events_into_global(
+    global: &mut UsagePeriodSummary,
+    events: &[&ExternalUsageEvent],
+    today_start_ms: u64,
+    month_start_ms: u64,
+    providers: &[ProviderPresetDescriptor],
+) {
+    for ev in events {
+        let pricing = resolve_model_pricing(providers, None, &ev.model_id);
+        add_external_event_to_bucket(&mut global.all_time, ev, pricing);
+        if ev.timestamp_ms >= month_start_ms {
+            add_external_event_to_bucket(&mut global.this_month, ev, pricing);
+        }
+        if ev.timestamp_ms >= today_start_ms {
+            add_external_event_to_bucket(&mut global.today, ev, pricing);
+        }
+    }
+}
+
+fn merge_external_events_into_window_query(
+    query: &mut UsageWindowQueryResult,
+    events: &[&ExternalUsageEvent],
+    spec: PeriodWindowSpec,
+    tz_offset_minutes: i32,
+) {
+    let mut row_map: HashMap<(i64, String, String), UsageWindowBucketRow> = HashMap::new();
+    let mut seen_sessions: HashSet<(String, String, String)> = HashSet::new();
+
+    for ev in events {
+        if ev.timestamp_ms < spec.query_start_ms || ev.timestamp_ms > spec.query_end_ms {
+            continue;
+        }
+        let bucket_index =
+            utc_to_local_bucket_index(ev.timestamp_ms, tz_offset_minutes, spec.granularity);
+        let bucket_start_ms =
+            local_bucket_start_utc_ms(bucket_index, tz_offset_minutes, spec.granularity);
+
+        if seen_sessions.insert((
+            ev.driver_id.clone(),
+            ev.session_id.clone(),
+            ev.model_id.clone(),
+        )) {
+            query.sessions.push(UsageWindowSessionRef {
+                session_id: format!("ext:{}:{}", ev.driver_id, ev.session_id),
+                workspace_id: String::new(),
+                driver_id: ev.driver_id.clone(),
+                model_override: Some(ev.model_id.clone()),
+                harness_name: None,
+                harness_role: None,
+            });
+        }
+
+        let key = (bucket_index, ev.driver_id.clone(), ev.model_id.clone());
+        let row = row_map.entry(key).or_insert_with(|| UsageWindowBucketRow {
+            bucket_index,
+            bucket_start_ms,
+            workspace_id: String::new(),
+            driver_id: ev.driver_id.clone(),
+            model_override: Some(ev.model_id.clone()),
+            harness_name: None,
+            harness_role: None,
+            event_count: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            reported_cost_microdollars: 0,
+            reported_cost_event_count: 0,
+            unreported_input_tokens: 0,
+            unreported_output_tokens: 0,
+            unreported_cached_input_tokens: 0,
+            unreported_cache_creation_input_tokens: 0,
+        });
+        row.event_count = row.event_count.saturating_add(1);
+        row.input_tokens = row.input_tokens.saturating_add(ev.input_tokens);
+        row.output_tokens = row.output_tokens.saturating_add(ev.output_tokens);
+        row.cached_input_tokens = row
+            .cached_input_tokens
+            .saturating_add(ev.cached_input_tokens);
+        row.cache_creation_input_tokens = row
+            .cache_creation_input_tokens
+            .saturating_add(ev.cache_creation_input_tokens);
+        row.unreported_input_tokens = row.unreported_input_tokens.saturating_add(ev.input_tokens);
+        row.unreported_output_tokens = row
+            .unreported_output_tokens
+            .saturating_add(ev.output_tokens);
+        row.unreported_cached_input_tokens = row
+            .unreported_cached_input_tokens
+            .saturating_add(ev.cached_input_tokens);
+        row.unreported_cache_creation_input_tokens = row
+            .unreported_cache_creation_input_tokens
+            .saturating_add(ev.cache_creation_input_tokens);
+
+        query.turn_count = query.turn_count.saturating_add(1);
+    }
+
+    query.rows.extend(row_map.into_values());
+}
+
 const CODEX_TAIL_MAX_BYTES: u64 = 64 * 1024;
-const CODEX_MAX_SCAN_FILES: usize = 256;
-const CODEX_MAX_SCAN_DIRS: usize = 512;
 const CODEX_MAX_SCAN_DEPTH: usize = 4;
 const CODEX_MAX_CANDIDATE_FILES: usize = 8;
 
 /// Codex CLI ローカルセッションログから抽出した単一クォータ枠。
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct CodexRateLimitWindow {
-    used_percent: f64,
+pub(crate) struct CodexRateLimitWindow {
+    pub(crate) used_percent: f64,
     #[allow(dead_code)]
-    window_minutes: Option<u64>,
-    resets_at_ms: Option<u64>,
+    pub(crate) window_minutes: Option<u64>,
+    pub(crate) resets_at_ms: Option<u64>,
 }
 
 /// Codex CLI ローカルセッションログから抽出した最新レートリミット情報。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct CodexLocalTelemetry {
-    primary: Option<CodexRateLimitWindow>,
-    secondary: Option<CodexRateLimitWindow>,
+pub(crate) struct CodexLocalTelemetry {
+    pub(crate) primary: Option<CodexRateLimitWindow>,
+    pub(crate) secondary: Option<CodexRateLimitWindow>,
 }
 
 fn used_percent_from_used_limit(used: f64, limit: f64) -> f64 {
@@ -1544,36 +3374,14 @@ fn default_codex_sessions_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// 指定ディレクトリ群の最新 `rollout-*.jsonl` 末尾（最大 64 KiB、読み取り専用）から
+/// 収集済み `rollout-*.jsonl` の最新候補末尾（最大 64 KiB、読み取り専用）から
 /// Codex CLI の最新 `event_msg` (`payload.type == "token_count"`) レートリミットを抽出する。
-fn read_codex_local_telemetry_from_dirs(
-    dirs: &[PathBuf],
+fn read_codex_local_telemetry_from_files(
+    files: &[(SystemTime, PathBuf)],
     now_ms: u64,
 ) -> Option<CodexLocalTelemetry> {
-    let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
-    let mut scanned_files = 0usize;
-    let mut scanned_dirs = 0usize;
-
-    for root in dirs {
-        if scanned_files >= CODEX_MAX_SCAN_FILES || scanned_dirs >= CODEX_MAX_SCAN_DIRS {
-            break;
-        }
-        if !root.is_dir() {
-            continue;
-        }
-        collect_codex_rollout_files(
-            root,
-            0,
-            &mut scanned_files,
-            &mut scanned_dirs,
-            &mut candidates,
-        );
-    }
-
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-
-    for (_, path) in candidates.into_iter().take(CODEX_MAX_CANDIDATE_FILES) {
-        if let Some(bytes) = read_file_tail_readonly(&path, CODEX_TAIL_MAX_BYTES)
+    for (_, path) in files.iter().take(CODEX_MAX_CANDIDATE_FILES) {
+        if let Some(bytes) = read_file_tail_readonly(path, CODEX_TAIL_MAX_BYTES)
             && let Some(telemetry) = parse_codex_rate_limits_from_tail(&bytes, now_ms)
         {
             return Some(telemetry);
@@ -1582,55 +3390,26 @@ fn read_codex_local_telemetry_from_dirs(
     None
 }
 
-fn collect_codex_rollout_files(
-    dir: &Path,
-    depth: usize,
-    scanned_files: &mut usize,
-    scanned_dirs: &mut usize,
-    out: &mut Vec<(SystemTime, PathBuf)>,
-) {
-    if depth > CODEX_MAX_SCAN_DEPTH
-        || *scanned_files >= CODEX_MAX_SCAN_FILES
-        || *scanned_dirs >= CODEX_MAX_SCAN_DIRS
-    {
-        return;
-    }
-    *scanned_dirs += 1;
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<std::fs::DirEntry> = read_dir.flatten().collect();
-    // 最新の YYYY/MM/DD/rollout-*.jsonl を優先走査するため各階層でエントリ名降順ソートする。
-    entries.sort_by_key(|a| std::cmp::Reverse(a.file_name()));
-
-    for entry in entries {
-        if *scanned_files >= CODEX_MAX_SCAN_FILES || *scanned_dirs >= CODEX_MAX_SCAN_DIRS {
-            break;
-        }
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_dir() {
-            collect_codex_rollout_files(&path, depth + 1, scanned_files, scanned_dirs, out);
-        } else if file_type.is_file() {
-            *scanned_files += 1;
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if name.starts_with("rollout-") && name.ends_with(".jsonl") {
-                let modified = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                out.push((modified, path));
-            }
-        }
-    }
+#[cfg(test)]
+fn read_codex_local_telemetry_from_dirs(
+    dirs: &[PathBuf],
+    now_ms: u64,
+) -> Option<CodexLocalTelemetry> {
+    let files = collect_jsonl_files_bounded(
+        dirs,
+        CODEX_MAX_SCAN_DEPTH,
+        0,
+        Some("rollout-"),
+        CODEX_MAX_CANDIDATE_FILES,
+    );
+    read_codex_local_telemetry_from_files(&files, now_ms)
 }
 
 fn read_file_tail_readonly(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let sym_meta = std::fs::symlink_metadata(path).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     if len == 0 {
@@ -1654,6 +3433,18 @@ fn read_file_tail_readonly(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+fn normalize_epoch_u64_to_ms(val: u64) -> Option<u64> {
+    if val == 0 {
+        return None;
+    }
+    // 10^10 未満は Unix 秒（西暦 2286 年まで）、それ以上は Unix ミリ秒として正規化する。
+    if val < 10_000_000_000 {
+        Some(val.saturating_mul(1_000))
+    } else {
+        Some(val)
+    }
+}
+
 fn normalize_epoch_to_ms(raw: &serde_json::Value) -> Option<u64> {
     let val = if let Some(u) = raw.as_u64() {
         u
@@ -1666,31 +3457,20 @@ fn normalize_epoch_to_ms(raw: &serde_json::Value) -> Option<u64> {
         }
         f.round() as u64
     };
-    if val == 0 {
-        return None;
-    }
-    // 10^10 未満は Unix 秒（西暦 2286 年まで）、それ以上は Unix ミリ秒として正規化する。
-    if val < 10_000_000_000 {
-        Some(val.saturating_mul(1_000))
-    } else {
-        Some(val)
-    }
+    normalize_epoch_u64_to_ms(val)
 }
 
-fn parse_codex_rate_limit_window(
-    val: &serde_json::Value,
+fn parse_codex_rate_limit_window_raw(
+    raw: &CodexRawRateLimitWindow,
     now_ms: u64,
 ) -> Option<CodexRateLimitWindow> {
-    let obj = val.as_object()?;
-    let raw_used = obj.get("used_percent")?.as_f64()?;
+    let raw_used = raw.used_percent?;
     if !raw_used.is_finite() || raw_used < 0.0 {
         return None;
     }
     let used_percent = raw_used.clamp(0.0, 100.0);
-    let window_minutes = obj
-        .get("window_minutes")
-        .and_then(serde_json::Value::as_u64);
-    let resets_at_ms = obj.get("resets_at").and_then(normalize_epoch_to_ms);
+    let window_minutes = raw.window_minutes;
+    let resets_at_ms = raw.resets_at.as_ref().and_then(RawTimestamp::to_epoch_ms);
     if let Some(resets) = resets_at_ms
         && resets <= now_ms
     {
@@ -1703,37 +3483,45 @@ fn parse_codex_rate_limit_window(
     })
 }
 
+#[cfg(test)]
+fn parse_codex_rate_limit_window(
+    val: &serde_json::Value,
+    now_ms: u64,
+) -> Option<CodexRateLimitWindow> {
+    let raw: CodexRawRateLimitWindow = serde_json::from_value(val.clone()).ok()?;
+    parse_codex_rate_limit_window_raw(&raw, now_ms)
+}
+
 fn parse_codex_rate_limits_from_tail(bytes: &[u8], now_ms: u64) -> Option<CodexLocalTelemetry> {
     let text = String::from_utf8_lossy(bytes);
     for line in text.lines().rev() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.starts_with('{') {
+        if trimmed.is_empty() || !trimmed.starts_with('{') || !trimmed.contains("\"rate_limits\"") {
             continue;
         }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        let Ok(parsed) = serde_json::from_str::<CodexLogLine>(trimmed) else {
             continue;
         };
-        if val.get("type").and_then(serde_json::Value::as_str) != Some("event_msg") {
+        if parsed.kind.as_deref() != Some("event_msg") {
             continue;
         }
-        let Some(payload) = val.get("payload").and_then(serde_json::Value::as_object) else {
+        let Some(payload) = parsed.payload else {
             continue;
         };
-        if payload.get("type").and_then(serde_json::Value::as_str) != Some("token_count") {
+        if payload.kind.as_deref() != Some("token_count") {
             continue;
         }
-        let Some(rate_limits) = payload
-            .get("rate_limits")
-            .and_then(serde_json::Value::as_object)
-        else {
+        let Some(rate_limits) = payload.rate_limits else {
             continue;
         };
         let primary = rate_limits
-            .get("primary")
-            .and_then(|v| parse_codex_rate_limit_window(v, now_ms));
+            .primary
+            .as_ref()
+            .and_then(|v| parse_codex_rate_limit_window_raw(v, now_ms));
         let secondary = rate_limits
-            .get("secondary")
-            .and_then(|v| parse_codex_rate_limit_window(v, now_ms));
+            .secondary
+            .as_ref()
+            .and_then(|v| parse_codex_rate_limit_window_raw(v, now_ms));
         if primary.is_some() || secondary.is_some() {
             return Some(CodexLocalTelemetry { primary, secondary });
         }
@@ -1743,13 +3531,14 @@ fn parse_codex_rate_limits_from_tail(bytes: &[u8], now_ms: u64) -> Option<CodexL
 
 #[allow(clippy::too_many_arguments)]
 fn build_quota_windows(
-    captured_at_ms: u64,
+    _captured_at_ms: u64,
     active_session: Option<&SessionUsageBreakdown>,
     driver_descriptors: &[DriverDescriptor],
     driver_display_map: &HashMap<String, String>,
     rolling_5h: &[RollingDriverUsageRow],
     rolling_7d: &[RollingDriverUsageRow],
     codex_telemetry: Option<&CodexLocalTelemetry>,
+    agy_telemetry: Option<&[UsageQuotaWindow]>,
 ) -> Vec<UsageQuotaWindow> {
     let mut windows = Vec::new();
 
@@ -1813,7 +3602,7 @@ fn build_quota_windows(
         }
     }
 
-    // 2. 外部定額 CLI ドライバーの 5h / 週間枠（Codex 公式ローカルテレメトリ優先・その他は観測フォールバック）
+    // 2. 外部定額 CLI ドライバーの 5h / 週間枠（Codex / Antigravity 公式テレメトリ優先・その他は観測フォールバック）
     let rolling_5h_map: HashMap<&str, &RollingDriverUsageRow> = rolling_5h
         .iter()
         .map(|r| (r.driver_id.as_str(), r))
@@ -1836,13 +3625,42 @@ fn build_quota_windows(
                 .find(|d| d.driver_id == r.driver_id)
                 .map(|d| d.capabilities.auth_layer == AuthLayer::Mock)
                 .unwrap_or(false);
-            if !is_mock {
+            let exclusive_cache = is_exclusive_cache_input(&r.driver_id, None);
+            let (_, processed_7d) = compute_processed_tokens(
+                r.input_tokens,
+                r.cached_input_tokens,
+                r.cache_creation_input_tokens,
+                r.output_tokens,
+                exclusive_cache,
+            );
+            if !is_mock && processed_7d > 0 {
                 cli_driver_ids.insert(r.driver_id.clone());
             }
         }
     }
+    if codex_telemetry.is_some() && !cli_driver_ids.iter().any(|id| is_codex_driver_id(id)) {
+        let codex_id = driver_descriptors
+            .iter()
+            .find(|d| is_codex_driver_id(&d.driver_id))
+            .map(|d| d.driver_id.clone())
+            .unwrap_or_else(|| "acp:codex".to_owned());
+        cli_driver_ids.insert(codex_id);
+    }
+
+    let has_agy_official = agy_telemetry.is_some_and(|w| !w.is_empty());
+    if let Some(agy_windows) = agy_telemetry.filter(|w| !w.is_empty()) {
+        for win in agy_windows {
+            let mut adjusted = win.clone();
+            adjusted.provider_display_name =
+                format_provider_display_name(&win.provider_id, driver_display_map);
+            windows.push(adjusted);
+        }
+    }
 
     for driver_id in cli_driver_ids {
+        if has_agy_official && (driver_id == "acp:agy" || driver_id == "antigravity") {
+            continue;
+        }
         let display_name = format_provider_display_name(&driver_id, driver_display_map);
         let exclusive_cache = is_exclusive_cache_input(&driver_id, None);
         let is_codex = is_codex_driver_id(&driver_id);
@@ -1856,13 +3674,15 @@ fn build_quota_windows(
                     row.output_tokens,
                     exclusive_cache,
                 );
-                let resets = row
-                    .oldest_event_at_ms
-                    .map(|t| t.saturating_add(ROLLING_5H_MS))
-                    .unwrap_or_else(|| captured_at_ms.saturating_add(ROLLING_5H_MS));
+                let resets = if processed > 0 {
+                    row.oldest_event_at_ms
+                        .map(|t| t.saturating_add(ROLLING_5H_MS))
+                } else {
+                    None
+                };
                 (processed, resets)
             }
-            None => (0, captured_at_ms.saturating_add(ROLLING_5H_MS)),
+            None => (0, None),
         };
 
         let (used_7d, resets_7d) = match rolling_7d_map.get(driver_id.as_str()) {
@@ -1874,13 +3694,15 @@ fn build_quota_windows(
                     row.output_tokens,
                     exclusive_cache,
                 );
-                let resets = row
-                    .oldest_event_at_ms
-                    .map(|t| t.saturating_add(ROLLING_7D_MS))
-                    .unwrap_or_else(|| captured_at_ms.saturating_add(ROLLING_7D_MS));
+                let resets = if processed > 0 {
+                    row.oldest_event_at_ms
+                        .map(|t| t.saturating_add(ROLLING_7D_MS))
+                } else {
+                    None
+                };
                 (processed, resets)
             }
-            None => (0, captured_at_ms.saturating_add(ROLLING_7D_MS)),
+            None => (0, None),
         };
 
         let primary_win = if is_codex {
@@ -1894,14 +3716,14 @@ fn build_quota_windows(
                 Some(win.used_percent),
                 Some((100.0 - win.used_percent).clamp(0.0, 100.0)),
                 Some(QuotaWindowSourceKind::OfficialTelemetry),
-                win.resets_at_ms.or(Some(resets_5h)),
+                win.resets_at_ms.or(resets_5h),
             ),
             None => (
                 QuotaWindowMeasureKind::ObservedWindowOnly,
                 None,
                 None,
                 Some(QuotaWindowSourceKind::ObservedFallback),
-                Some(resets_5h),
+                resets_5h,
             ),
         };
 
@@ -1931,14 +3753,14 @@ fn build_quota_windows(
                 Some(win.used_percent),
                 Some((100.0 - win.used_percent).clamp(0.0, 100.0)),
                 Some(QuotaWindowSourceKind::OfficialTelemetry),
-                win.resets_at_ms.or(Some(resets_7d)),
+                win.resets_at_ms.or(resets_7d),
             ),
             None => (
                 QuotaWindowMeasureKind::ObservedWindowOnly,
                 None,
                 None,
                 Some(QuotaWindowSourceKind::ObservedFallback),
-                Some(resets_7d),
+                resets_7d,
             ),
         };
 
@@ -2324,6 +4146,7 @@ mod tests {
             &rolling_5h,
             &rolling_7d,
             None,
+            None,
         );
 
         let harness_cost = windows
@@ -2402,7 +4225,8 @@ mod tests {
             claude_5h.source_kind,
             Some(QuotaWindowSourceKind::ObservedFallback)
         );
-        assert!(claude_5h.resets_at_ms.is_some());
+        assert_eq!(claude_5h.used_value, 0);
+        assert_eq!(claude_5h.resets_at_ms, None);
     }
 
     #[test]
@@ -2457,6 +4281,7 @@ mod tests {
             &display_map,
             &[],
             &[],
+            None,
             None,
         );
 
@@ -2579,6 +4404,7 @@ mod tests {
             &[],
             &[],
             Some(&telemetry),
+            None,
         );
 
         let codex_5h = windows
@@ -2840,5 +4666,401 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn rfc3339_parser_handles_utc_offsets_and_millis() {
+        let base_day = (days_from_civil(2026, 12, 17) as u64) * MS_PER_DAY;
+        assert_eq!(
+            parse_rfc3339_to_epoch_ms("2026-12-17T00:00:00Z"),
+            Some(base_day)
+        );
+        assert_eq!(
+            parse_rfc3339_to_epoch_ms("2026-12-17T00:00:00.25Z"),
+            Some(base_day + 250)
+        );
+        assert_eq!(
+            parse_rfc3339_to_epoch_ms("2026-12-17T09:00:00.123456+09:00"),
+            Some(base_day + 123)
+        );
+        assert_eq!(
+            parse_rfc3339_to_epoch_ms("2026-12-16T19:00:00-05:00"),
+            Some(base_day)
+        );
+        assert_eq!(parse_rfc3339_to_epoch_ms("not-a-timestamp"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2026-13-01T00:00:00Z"), None);
+        // うるう年・月末日・ASCII 数字厳格検証
+        assert_eq!(
+            parse_rfc3339_to_epoch_ms("2024-02-29T00:00:00Z"),
+            Some((days_from_civil(2024, 2, 29) as u64) * MS_PER_DAY)
+        );
+        assert_eq!(
+            parse_rfc3339_to_epoch_ms("2000-02-29T00:00:00Z"),
+            Some((days_from_civil(2000, 2, 29) as u64) * MS_PER_DAY)
+        );
+        assert_eq!(parse_rfc3339_to_epoch_ms("2026-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2100-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2026-04-31T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2026-+1-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2026-12-+1T00:00:00Z"), None);
+    }
+
+    #[test]
+    fn agy_usage_json_parser_supports_multiple_shapes_and_fails_soft() {
+        let now_ms = (days_from_civil(2026, 12, 17) as u64) * MS_PER_DAY;
+        let future_iso = "2026-12-17T05:00:00Z";
+        let future_ms = now_ms + 5 * MS_PER_HOUR;
+
+        // 1. トップレベル配列（utilization 0..1 正規化 + RFC3339 resets_at）
+        let arr_json = format!(
+            r#"[{{"id":"five_hour","label":"5h Quota","utilization":0.42,"resets_at":"{future_iso}"}}]"#
+        );
+        let parsed = parse_agy_usage_json(&arr_json, now_ms).expect("array parsed");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].provider_id, "acp:agy");
+        assert_eq!(parsed[0].measure_kind, QuotaWindowMeasureKind::ExactLimit);
+        assert_eq!(
+            parsed[0].source_kind,
+            Some(QuotaWindowSourceKind::OfficialTelemetry)
+        );
+        assert!((parsed[0].used_percent.expect("used") - 42.0).abs() < 1e-6);
+        assert!((parsed[0].remaining_percent.expect("rem") - 58.0).abs() < 1e-6);
+        assert_eq!(parsed[0].resets_at_ms, Some(future_ms));
+
+        // 2. quotas ラッパー（remaining_percent からの逆算）
+        let quotas_json = format!(
+            r#"{{"quotas":[{{"model":"gemini-3-pro","remaining_percent":75.0,"resetsAt":{future_ms}}}]}}"#
+        );
+        let parsed2 = parse_agy_usage_json(&quotas_json, now_ms).expect("quotas parsed");
+        assert_eq!(parsed2.len(), 1);
+        assert_eq!(parsed2[0].window_label, "gemini-3-pro");
+        assert!((parsed2[0].used_percent.expect("used") - 25.0).abs() < 1e-6);
+        assert_eq!(parsed2[0].resets_at_ms, Some(future_ms));
+
+        // 3. 名前付きオブジェクト（five_hour / weekly）
+        let named_json = format!(
+            r#"{{"five_hour":{{"used_percent":18.5,"resets_at":"{future_iso}"}},"weekly":{{"used":30,"limit":100}}}}"#
+        );
+        let parsed3 = parse_agy_usage_json(&named_json, now_ms).expect("named parsed");
+        assert_eq!(parsed3.len(), 2);
+        assert!((parsed3[0].used_percent.expect("5h") - 18.5).abs() < 1e-6);
+        assert!((parsed3[1].used_percent.expect("weekly") - 30.0).abs() < 1e-6);
+
+        // 4. 未認証メッセージや空 JSON は None へフェイルソフト
+        assert!(parse_agy_usage_json("Please sign in to Antigravity", now_ms).is_none());
+        assert!(parse_agy_usage_json("{}", now_ms).is_none());
+        assert!(parse_agy_usage_json("", now_ms).is_none());
+    }
+
+    #[test]
+    fn claude_scanner_deduplicates_streaming_chunks_and_respects_tail_cap() {
+        let now_ms = unix_time_ms();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "nexum-claude-scan-test-{}-{}",
+            std::process::id(),
+            now_ms
+        ));
+        let proj_dir = tmp_root.join("project-a");
+        std::fs::create_dir_all(&proj_dir).expect("create project dir");
+        let file_path = proj_dir.join("session-1.jsonl");
+
+        // 同一 message.id のストリーミング中間チャンク 3 件（最大値のみ 1 回計上されるべき）
+        let lines = [
+            r#"{"type":"user","sessionId":"ext-s1","timestamp":"2026-12-17T10:00:00Z","message":{"role":"user","content":"hi"}}"#,
+            r#"{"type":"assistant","sessionId":"ext-s1","timestamp":"2026-12-17T10:00:01Z","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":500,"cache_creation_input_tokens":50}}}"#,
+            r#"{"type":"assistant","sessionId":"ext-s1","timestamp":"2026-12-17T10:00:02Z","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":80,"cache_read_input_tokens":500,"cache_creation_input_tokens":50}}}"#,
+            r#"{"type":"assistant","sessionId":"ext-s1","timestamp":"2026-12-17T10:00:03Z","message":{"id":"msg_1","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"output_tokens":200,"cache_read_input_tokens":500,"cache_creation_input_tokens":50}}}"#,
+        ];
+        std::fs::write(&file_path, lines.join("\n")).expect("write claude jsonl");
+
+        let events = scan_claude_projects_dirs(std::slice::from_ref(&tmp_root), 0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].driver_id, "claude-cli");
+        assert_eq!(events[0].session_id, "ext-s1");
+        assert_eq!(events[0].model_id, "claude-sonnet-4-5");
+        assert_eq!(events[0].input_tokens, 100);
+        assert_eq!(events[0].output_tokens, 200);
+        assert_eq!(events[0].cached_input_tokens, 500);
+        assert_eq!(events[0].cache_creation_input_tokens, 50);
+
+        // 大容量ファイルで末尾上限（1 KiB）を超過しても先頭途切れ行を捨てて末尾イベントを安全に抽出する
+        let big_path = proj_dir.join("session-big.jsonl");
+        let mut big = String::new();
+        for i in 0..40 {
+            big.push_str(&format!(
+                r#"{{"type":"assistant","sessionId":"ext-big","timestamp":"2026-12-17T10:00:00Z","message":{{"id":"old_{i}","model":"claude-sonnet-4-5","usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#
+            ));
+            big.push('\n');
+        }
+        big.push_str(r#"{"type":"assistant","sessionId":"ext-big","timestamp":"2026-12-17T10:05:00Z","message":{"id":"tail_msg","model":"claude-sonnet-4-5","usage":{"input_tokens":777,"output_tokens":333}}}"#);
+        big.push('\n');
+        std::fs::write(&big_path, big.as_bytes()).expect("write big claude jsonl");
+
+        let tail_events = scan_claude_projects_dirs_with_limits(
+            std::slice::from_ref(&tmp_root),
+            0,
+            MAX_FILES_PER_PROVIDER,
+            1024,
+            MAX_TOTAL_BYTES_PER_PROVIDER,
+        );
+        assert!(
+            tail_events.iter().any(|e| e.session_id == "ext-big"
+                && e.input_tokens == 777
+                && e.output_tokens == 333)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn codex_scanner_handles_total_tokens_only_and_unavailable_driver_visibility() {
+        let now_ms = (days_from_civil(2026, 12, 17) as u64) * MS_PER_DAY + 12 * MS_PER_HOUR;
+        let future_sec = (now_ms + 3 * MS_PER_HOUR) / 1_000;
+        let tmp_root = std::env::temp_dir().join(format!(
+            "nexum-codex-tokens-test-{}-{}",
+            std::process::id(),
+            unix_time_ms()
+        ));
+        let day_dir = tmp_root.join("2026").join("12").join("17");
+        std::fs::create_dir_all(&day_dir).expect("create day dir");
+        let rollout_path = day_dir.join("rollout-2026-12-17T10-00-00.jsonl");
+
+        // Codex v0.174+ の total_tokens のみ非ゼロ行 + 重複スナップショット + 増分行
+        let lines = [
+            r#"{"type":"session_meta","payload":{"id":"codex-ext-1","model":"gpt-5.4"}}"#
+                .to_owned(),
+            format!(
+                r#"{{"type":"event_msg","timestamp":"2026-12-17T10:00:00Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":51390}}}},"rate_limits":{{"primary":{{"used_percent":14.0,"resets_at":{future_sec}}}}}}}}}"#
+            ),
+            // 同一 total_tokens の重複通知（二重計上されてはならない）
+            r#"{"type":"event_msg","timestamp":"2026-12-17T10:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":51390}}}}"#.to_owned(),
+            // 次ターンの増分（+10,000）
+            r#"{"type":"event_msg","timestamp":"2026-12-17T11:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":61390}}}}"#.to_owned(),
+        ];
+        std::fs::write(&rollout_path, lines.join("\n")).expect("write codex rollout");
+
+        let (events, telemetry) =
+            scan_codex_sessions_dirs(std::slice::from_ref(&tmp_root), 0, now_ms);
+        assert_eq!(events.len(), 2);
+        let total_in: u64 = events.iter().map(|e| e.input_tokens).sum();
+        assert_eq!(total_in, 61_390);
+        assert_eq!(events[0].model_id, "gpt-5.4");
+        assert!(telemetry.and_then(|t| t.primary).is_some());
+
+        // codex-acp が unavailable でもテレメトリまたは実トークンがあれば quota_windows に表示される
+        let drivers = vec![make_cli_driver("acp:codex", "Codex", false)];
+        let display_map = HashMap::new();
+        let mut rolling_5h = Vec::new();
+        let mut rolling_7d = Vec::new();
+        let event_refs: Vec<&ExternalUsageEvent> = events.iter().collect();
+        merge_external_events_into_rolling(
+            &mut rolling_5h,
+            &event_refs,
+            now_ms.saturating_sub(ROLLING_5H_MS),
+            now_ms,
+        );
+        merge_external_events_into_rolling(
+            &mut rolling_7d,
+            &event_refs,
+            now_ms.saturating_sub(ROLLING_7D_MS),
+            now_ms,
+        );
+
+        let windows = build_quota_windows(
+            now_ms,
+            None,
+            &drivers,
+            &display_map,
+            &rolling_5h,
+            &rolling_7d,
+            telemetry.as_ref(),
+            None,
+        );
+        let codex_5h = windows
+            .iter()
+            .find(|w| w.provider_id == "acp:codex" && w.window_id == "5h")
+            .expect("codex 5h visible even when driver unavailable");
+        assert_eq!(codex_5h.used_value, 61_390);
+        assert_eq!(codex_5h.measure_kind, QuotaWindowMeasureKind::ExactLimit);
+        assert!((codex_5h.used_percent.expect("pct") - 14.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn codex_mid_file_tail_seek_extracts_trailing_uuid_from_rollout_filename() {
+        let now_ms = (days_from_civil(2026, 12, 17) as u64) * MS_PER_DAY + 12 * MS_PER_HOUR;
+        let uuid = "0194f123-4567-789a-bcde-f0123456789a";
+        let tmp_root = std::env::temp_dir().join(format!(
+            "nexum-codex-uuid-tail-{}-{}",
+            std::process::id(),
+            unix_time_ms()
+        ));
+        let day_dir = tmp_root.join("2026").join("12").join("17");
+        std::fs::create_dir_all(&day_dir).expect("create day dir");
+        let rollout_path = day_dir.join(format!("rollout-2026-12-17T12-00-00-{uuid}.jsonl"));
+
+        // 先頭に session_meta と大量のパディングを置き、途中シークで session_meta が飛ばされる状況を再現
+        let mut content = String::new();
+        content.push_str(&format!(
+            r#"{{"type":"session_meta","payload":{{"id":"{uuid}","model":"gpt-5.4"}}}}"#
+        ));
+        content.push('\n');
+        for i in 0..40 {
+            content.push_str(&format!(
+                r#"{{"type":"response_item","payload":{{"index":{i},"text":"{}"}}}}"#,
+                "padding-data-".repeat(8)
+            ));
+            content.push('\n');
+        }
+        content.push_str(
+            r#"{"type":"event_msg","timestamp":"2026-12-17T11:30:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"output_tokens":1000},"last_token_usage":{"input_tokens":500,"output_tokens":100}}}}"#,
+        );
+        content.push('\n');
+        std::fs::write(&rollout_path, content.as_bytes()).expect("write rollout");
+
+        let (events, _) = scan_codex_sessions_dirs_with_limits(
+            std::slice::from_ref(&tmp_root),
+            0,
+            now_ms,
+            MAX_FILES_PER_PROVIDER,
+            1024,
+            MAX_TOTAL_BYTES_PER_PROVIDER,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].session_id, uuid);
+        assert_eq!(events[0].input_tokens, 500);
+        assert_eq!(events[0].output_tokens, 100);
+
+        // フォールバック抽出の境界ケース
+        assert_eq!(
+            extract_codex_fallback_session_id(Path::new(
+                "rollout-2026-12-17T12-00-00-0194f123-4567-789a-bcde-f0123456789a.jsonl"
+            )),
+            uuid
+        );
+        assert_eq!(
+            extract_codex_fallback_session_id(Path::new("rollout-2026-12-17T12-00-00.jsonl")),
+            "rollout-2026-12-17T12-00-00"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn stream_jsonl_skips_oversized_line_without_stalling() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nexum-stream-cap-test-{}-{}",
+            std::process::id(),
+            unix_time_ms()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let path = tmp_dir.join("mixed.jsonl");
+
+        let oversized = format!(r#"{{"big":"{}"}}"#, "A".repeat(2048));
+        let normal = r#"{"ok":true}"#;
+        std::fs::write(&path, format!("{oversized}\n{normal}\n")).expect("write mixed jsonl");
+
+        let mut remaining = 1024 * 1024u64;
+        let mut seen = Vec::new();
+        stream_jsonl_lines_bounded_with_line_cap(
+            &path,
+            1024 * 1024,
+            256,
+            &mut remaining,
+            |_, _, l| {
+                seen.push(l.to_owned());
+            },
+        );
+        assert_eq!(seen, vec![normal.to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn claude_fallback_dedup_key_is_file_scoped_for_shared_session_id() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "nexum-claude-filescope-test-{}-{}",
+            std::process::id(),
+            unix_time_ms()
+        ));
+        let proj_dir = tmp_root.join("project-sub");
+        std::fs::create_dir_all(&proj_dir).expect("create project dir");
+
+        // message.id / requestId が無く同一 sessionId を共有する 2 ファイル（親 + サブエージェント想定）
+        let line_a = r#"{"type":"assistant","sessionId":"shared-sess","timestamp":"2026-12-17T10:00:00Z","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":111,"output_tokens":22}}}"#;
+        let line_b = r#"{"type":"assistant","sessionId":"shared-sess","timestamp":"2026-12-17T10:01:00Z","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":333,"output_tokens":44}}}"#;
+        std::fs::write(proj_dir.join("parent.jsonl"), format!("{line_a}\n")).expect("write a");
+        std::fs::write(proj_dir.join("subagent.jsonl"), format!("{line_b}\n")).expect("write b");
+
+        let events = scan_claude_projects_dirs(std::slice::from_ref(&tmp_root), 0);
+        assert_eq!(events.len(), 2);
+        let total_in: u64 = events.iter().map(|e| e.input_tokens).sum();
+        assert_eq!(total_in, 444);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn quota_windows_never_fabricate_resets_at_and_apply_agy_display_map_and_dedup() {
+        let now_ms = (days_from_civil(2026, 12, 17) as u64) * MS_PER_DAY + 12 * MS_PER_HOUR;
+        let future_iso = "2026-12-17T17:00:00Z";
+
+        // 1. oldest_event_at_ms が None の場合は processed > 0 でも resets_at_ms を捏造しない
+        let drivers = vec![make_cli_driver("claude-cli", "Claude", true)];
+        let rolling_row = RollingDriverUsageRow {
+            driver_id: "claude-cli".to_owned(),
+            session_count: 1,
+            event_count: 1,
+            turn_count: 1,
+            input_tokens: 500,
+            output_tokens: 100,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            reported_cost_microdollars: 0,
+            oldest_event_at_ms: None,
+        };
+        let mut display_map = HashMap::new();
+        display_map.insert("acp:agy".to_owned(), "Custom Fork Agy".to_owned());
+
+        // 2. parse_agy_usage_json は最初の非空配列キーで停止し、重複 window_id も排除する
+        let dup_json = format!(
+            r#"{{"windows":[{{"id":"five_hour","used_percent":20.0,"resets_at":"{future_iso}"}},{{"id":"five_hour","used_percent":99.0}}],"quotas":[{{"id":"extra","used_percent":50.0}}]}}"#
+        );
+        let agy_windows = parse_agy_usage_json(&dup_json, now_ms).expect("agy parsed");
+        assert_eq!(agy_windows.len(), 1);
+        assert_eq!(agy_windows[0].window_id, "five_hour");
+        assert!((agy_windows[0].used_percent.expect("pct") - 20.0).abs() < 1e-6);
+
+        let windows = build_quota_windows(
+            now_ms,
+            None,
+            &drivers,
+            &display_map,
+            std::slice::from_ref(&rolling_row),
+            std::slice::from_ref(&rolling_row),
+            None,
+            Some(&agy_windows),
+        );
+
+        let agy_win = windows
+            .iter()
+            .find(|w| w.provider_id == "acp:agy" && w.window_id == "five_hour")
+            .expect("agy window");
+        assert_eq!(agy_win.provider_display_name, "Custom Fork Agy");
+
+        let claude_5h = windows
+            .iter()
+            .find(|w| w.provider_id == "claude-cli" && w.window_id == "5h")
+            .expect("claude 5h");
+        assert_eq!(claude_5h.used_value, 600);
+        assert_eq!(claude_5h.resets_at_ms, None);
+
+        let claude_7d = windows
+            .iter()
+            .find(|w| w.provider_id == "claude-cli" && w.window_id == "weekly")
+            .expect("claude weekly");
+        assert_eq!(claude_7d.used_value, 600);
+        assert_eq!(claude_7d.resets_at_ms, None);
     }
 }

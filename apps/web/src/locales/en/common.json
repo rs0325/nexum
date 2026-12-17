@@ -1579,18 +1579,11 @@
     "remainingPercent": "{{percent}}% remaining",
     "resetsIn": "Resets in {{time}}",
     "resetsAt": "Resets: {{time}}",
-    "observedWindowNote": "CLI plan window (limit not exposed) · observed usage",
+    "observedWindowNote": "Observed token usage in window (official quota API unavailable)",
     "noQuotaWindows": "No limit window data available yet.",
     "noBreakdownData": "No usage data for this period.",
     "usedLabel": "used",
-    "officialTelemetryNote": "From official CLI telemetry",
-    "estimatedLimitNote": "Estimated from configured limits",
-    "editLimits": "Edit limits",
-    "limitTokens5h": "5-hour window token limit",
-    "limitTokensWeekly": "Weekly window token limit",
-    "saveLimits": "Save limits",
-    "resetLimits": "Reset to defaults",
-    "limitsEditorTitle": "Quota limit settings"
+    "officialTelemetryNote": "From official CLI telemetry"
   },
   "githubModal": {
     "title": "GitHub",

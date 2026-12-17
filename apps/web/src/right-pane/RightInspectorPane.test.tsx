@@ -918,6 +918,63 @@ describe("UsageQuotaTab", () => {
     expect(screen.queryByText("222")).toBeNull();
   });
 
+  it("quota_windows に公式 % 枠と観測トークン枠を誠実に描画し、編集 UI や偽の % を出さない", async () => {
+    const withWindows: UsageSummaryResult = {
+      ...usageResult(),
+      quota_windows: [
+        {
+          provider_id: "acp:codex",
+          provider_display_name: "Codex",
+          window_id: "5h",
+          window_label: "セッション (5h)",
+          measure_kind: "exact_limit",
+          used_percent: 32,
+          remaining_percent: 68,
+          source_kind: "official_telemetry",
+          used_value: 51_390,
+          value_unit: "tokens",
+          resets_at_ms: NOW + 90 * 60_000,
+        },
+        {
+          provider_id: "claude-cli",
+          provider_display_name: "Claude",
+          window_id: "5h",
+          window_label: "セッション (5h)",
+          measure_kind: "observed_window_only",
+          source_kind: "observed_fallback",
+          used_value: 250_000,
+          value_unit: "tokens",
+          resets_at_ms: NOW + 2 * 3_600_000,
+        },
+        {
+          provider_id: "acp:gemini",
+          provider_display_name: "Gemini",
+          window_id: "5h",
+          window_label: "セッション (5h)",
+          measure_kind: "observed_window_only",
+          source_kind: "observed_fallback",
+          used_value: 0,
+          value_unit: "tokens",
+        },
+      ],
+    };
+    const rpc = vi.fn(async () => withWindows);
+    const { container } = render(<UsageQuotaTab workspace={workspace} activeSessionId="s-active" rpc={rpc as unknown as RpcCaller} />);
+    await waitFor(() => expect(container.querySelector('[data-chart="quota-windows"]')).not.toBeNull());
+    const section = container.querySelector('[data-chart="quota-windows"]') as HTMLElement;
+    expect(within(section).getByText("Codex · セッション (5h)")).toBeTruthy();
+    expect(within(section).getByRole("progressbar", { name: "Codex セッション (5h)" }).getAttribute("aria-valuenow")).toBe("32");
+    expect(within(section).getByText(/32% 使用/)).toBeTruthy();
+    const claudeRow = section.querySelector('[data-quota-window="claude-cli:5h"]') as HTMLElement;
+    expect(claudeRow).not.toBeNull();
+    expect(within(claudeRow).queryByRole("progressbar")).toBeNull();
+    expect(claudeRow.textContent).toContain("250k トークン");
+    expect(claudeRow.textContent).not.toContain("%");
+    // 0 消費かつ公式 % なしの枠はコンパクト表示から除外される
+    expect(section.querySelector('[data-quota-window="acp:gemini:5h"]')).toBeNull();
+    expect(screen.queryByText("上限を編集")).toBeNull();
+  });
+
   it("gaugeLevel と periodStarts の境界", () => {
     expect(gaugeLevel(0.79)).toBe("ok");
     expect(gaugeLevel(0.8)).toBe("warn");

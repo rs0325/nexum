@@ -4,6 +4,7 @@ import type {
   SessionSummary,
   UsageMetricsBucket,
   UsagePeriodSummary,
+  UsageQuotaWindow,
   UsageSummaryResult,
   WorkspaceRecord,
 } from "@nexum/rpc-types";
@@ -90,6 +91,36 @@ export function safeRatio(value: number, max: number): number {
 
 function formatUsd(value: number): string {
   return `$${value.toFixed(value > 0 && value < 0.01 ? 4 : 2)}`;
+}
+
+function compactWindowPercent(item: UsageQuotaWindow): number | null {
+  if (item.used_percent !== undefined && Number.isFinite(item.used_percent)) {
+    return Math.max(0, Math.min(100, item.used_percent));
+  }
+  if (item.remaining_percent !== undefined && Number.isFinite(item.remaining_percent)) {
+    return Math.max(0, Math.min(100, 100 - item.remaining_percent));
+  }
+  if (
+    item.measure_kind === "exact_limit" &&
+    item.limit_value !== undefined &&
+    Number.isFinite(item.limit_value) &&
+    item.limit_value > 0
+  ) {
+    return safeRatio(item.used_value, item.limit_value) * 100;
+  }
+  return null;
+}
+
+function compactResetTime(ms: number, language: string): string | null {
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const minutes = Math.ceil(ms / 60_000);
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const rest = minutes % 60;
+  const [d, h, m, sep] = language.startsWith("ja") ? ["日", "時間", "分", ""] : ["d", "h", "m", " "];
+  if (days > 0) return `${days}${d}${sep}${hours}${h}`;
+  if (hours > 0) return `${hours}${h}${sep}${rest}${m}`;
+  return `${rest}${m}`;
 }
 
 /** 円弧で比率を示すリングゲージ。`ratio` は 1 を超えてもよく、円弧は 100% で頭打ちにする。 */
@@ -353,6 +384,11 @@ export function UsageQuotaTab({
   const activeRecord = activeSessionId ? sessionsById.get(activeSessionId) : undefined;
   const topSessions = summary?.top_sessions ?? [];
   const maxSessionTokens = Math.max(0, ...topSessions.map((item) => totalTokens(item.metrics)));
+  const visibleQuotaWindows = (summary?.quota_windows ?? []).filter((item) => {
+    if (item.window_id === "context_window") return false;
+    return compactWindowPercent(item) !== null || item.used_value > 0;
+  });
+  const capturedNow = summary?.captured_at_ms || Date.now();
 
   return (
     <>
@@ -472,6 +508,59 @@ export function UsageQuotaTab({
             )}
           </div>
           {gauge?.limits_configured && <span className="nx-ri-row-sub mono">{gauge.harness_name}</span>}
+        </section>
+      )}
+      {visibleQuotaWindows.length > 0 && (
+        <section className="nx-usage-card" data-chart="quota-windows">
+          <h3>
+            {t("usageModal.tabLimits")} <span className="nx-ri-pill">{visibleQuotaWindows.length}</span>
+          </h3>
+          <ul className="nx-ri-list">
+            {visibleQuotaWindows.map((item) => {
+              const percent = compactWindowPercent(item);
+              const remaining = item.resets_at_ms !== undefined ? compactResetTime(item.resets_at_ms - capturedNow, i18n.language) : null;
+              return (
+                <li
+                  key={`${item.provider_id}:${item.window_id}`}
+                  className="nx-ri-row"
+                  data-quota-window={`${item.provider_id}:${item.window_id}`}
+                  data-measure={item.measure_kind}
+                >
+                  <span className="nx-ri-row-icon">
+                    <ModelIcon driverId={item.provider_id} provider={item.provider_id} size={16} />
+                  </span>
+                  <div className="nx-ri-row-main">
+                    <span className="nx-ri-row-title">
+                      {item.provider_display_name} · {item.window_label}
+                    </span>
+                    {percent !== null && (
+                      <svg
+                        viewBox="0 0 100 6"
+                        preserveAspectRatio="none"
+                        className="nx-usage-hbar"
+                        role="progressbar"
+                        aria-label={`${item.provider_display_name} ${item.window_label}`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.round(percent)}
+                      >
+                        <rect className="nx-usage-track" x="0" y="0" width="100" height="6" />
+                        <rect className="nx-usage-hbar-value" x="0" y="0" width={percent} height="6" />
+                      </svg>
+                    )}
+                    <span className="nx-ri-row-sub mono">
+                      {percent !== null
+                        ? `${Math.round(percent)}% ${t("usageModal.usedLabel")}`
+                        : item.value_unit === "tokens"
+                          ? `${formatCompactTokenCount(item.used_value)} ${t("usageModal.tokensUnit")}`
+                          : `${tokens(item.used_value)} ${item.value_unit}`}
+                      {remaining && ` · ↻ ${t("usageModal.resetsIn", { time: remaining })}`}
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         </section>
       )}
       <section className="nx-usage-card">
