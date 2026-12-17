@@ -997,6 +997,13 @@ fn probe_gemini_auth_in_dir(home_dir: &Path, login_hint: &str) -> ProviderAuthSt
     }
 }
 
+fn is_non_empty_regular_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0
+}
+
 fn probe_agy_auth_in_dir(
     home_dir: &Path,
     has_override: bool,
@@ -1018,6 +1025,16 @@ fn probe_agy_auth_in_dir(
             {
                 return ProviderAuthStatus::Authenticated {
                     plan_label: Some("Antigravity".to_owned()),
+                    detail: None,
+                };
+            }
+        }
+        // ファイル中身や PII は一切読まず、シンボリックリンク除外の通常ファイルかつ非空であることのみを検査する。
+        for filename in ["antigravity_state.pbtxt", "conversation_summaries.db"] {
+            let path = dir.join(filename);
+            if is_non_empty_regular_file(&path) {
+                return ProviderAuthStatus::Authenticated {
+                    plan_label: Some("Google Account".to_owned()),
                     detail: None,
                 };
             }
@@ -1642,5 +1659,89 @@ mod tests {
             true,
             "Logged in as Pro user"
         ));
+    }
+
+    #[test]
+    fn agy_auth_probe_detects_non_empty_state_files_and_preserves_override_isolation() {
+        let hint = "agy login";
+
+        // 1. 空ディレクトリかつ has_override = true は既定 ~/.gemini/antigravity へフォールバックせず Unauthenticated。
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            probe_agy_auth_in_dir(empty_dir.path(), true, hint),
+            ProviderAuthStatus::Unauthenticated {
+                hint: hint.to_owned(),
+            }
+        );
+
+        // 2. 0 バイト空ファイルは Unauthenticated 扱い。
+        std::fs::write(empty_dir.path().join("antigravity_state.pbtxt"), b"").expect("write empty");
+        std::fs::write(empty_dir.path().join("conversation_summaries.db"), b"")
+            .expect("write empty");
+        assert_eq!(
+            probe_agy_auth_in_dir(empty_dir.path(), true, hint),
+            ProviderAuthStatus::Unauthenticated {
+                hint: hint.to_owned(),
+            }
+        );
+
+        // 3. 非空の antigravity_state.pbtxt で Authenticated("Google Account")。
+        let state_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(state_dir.path().join("antigravity_state.pbtxt"), b"ok")
+            .expect("write state");
+        assert_eq!(
+            probe_agy_auth_in_dir(state_dir.path(), true, hint),
+            ProviderAuthStatus::Authenticated {
+                plan_label: Some("Google Account".to_owned()),
+                detail: None,
+            }
+        );
+
+        // 4. 非空の conversation_summaries.db で Authenticated("Google Account")。
+        let db_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            db_dir.path().join("conversation_summaries.db"),
+            b"SQLite format 3\0",
+        )
+        .expect("write db");
+        assert_eq!(
+            probe_agy_auth_in_dir(db_dir.path(), true, hint),
+            ProviderAuthStatus::Authenticated {
+                plan_label: Some("Google Account".to_owned()),
+                detail: None,
+            }
+        );
+
+        // 5. 同名ディレクトリは通常ファイルではないため Unauthenticated 扱い（全 3OS）。
+        let dir_as_file = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir_as_file.path().join("antigravity_state.pbtxt"))
+            .expect("create dir with state filename");
+        assert_eq!(
+            probe_agy_auth_in_dir(dir_as_file.path(), true, hint),
+            ProviderAuthStatus::Unauthenticated {
+                hint: hint.to_owned(),
+            }
+        );
+
+        // 6. Unix 環境ではシンボリックリンク経由の状態ファイルを Unauthenticated 扱いとする。
+        #[cfg(unix)]
+        {
+            let target_dir = tempfile::tempdir().expect("tempdir");
+            let target_file = target_dir.path().join("real_state.pbtxt");
+            std::fs::write(&target_file, b"ok").expect("write target");
+
+            let symlink_dir = tempfile::tempdir().expect("tempdir");
+            std::os::unix::fs::symlink(
+                &target_file,
+                symlink_dir.path().join("antigravity_state.pbtxt"),
+            )
+            .expect("create symlink");
+            assert_eq!(
+                probe_agy_auth_in_dir(symlink_dir.path(), true, hint),
+                ProviderAuthStatus::Unauthenticated {
+                    hint: hint.to_owned(),
+                }
+            );
+        }
     }
 }
