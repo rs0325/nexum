@@ -225,19 +225,104 @@ function ThoughtCard({ text }: { text: string }) {
   );
 }
 
+/** セッション全体の一括開閉指示。`version` が変わったときだけ各メッセージの個別状態を上書きする。 */
+interface CollapseCommand {
+  sessionId: string;
+  open: boolean;
+  version: number;
+}
+
+const INITIAL_COLLAPSE: CollapseCommand = { sessionId: "", open: true, version: 0 };
+const WHITESPACE_CHAR = /\s/;
+
+/** Unicode コードポイント単位で先頭 `maxChars` 文字の 1 行要約を作る（サロゲートペア分割と長文全走査を避ける）。 */
+function toOneLinePreview(text: string, maxChars = 140): string {
+  let out = "";
+  let count = 0;
+  let pendingSpace = false;
+  let truncated = false;
+  for (const ch of text) {
+    if (WHITESPACE_CHAR.test(ch)) {
+      if (count > 0) pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace) {
+      if (count >= maxChars) {
+        truncated = true;
+        break;
+      }
+      out += " ";
+      count += 1;
+      pendingSpace = false;
+    }
+    if (count >= maxChars) {
+      truncated = true;
+      break;
+    }
+    out += ch;
+    count += 1;
+  }
+  return truncated ? `${out}…` : out;
+}
+
+/**
+ * 個別の開閉状態。マウント後に出た一括指示だけをその値へ揃え、以後は再び個別に切り替えられる。
+ * 一括で折りたたんだ後に届いた新しいターンは開いたまま表示する。
+ */
+function useCollapseState(command: CollapseCommand | undefined) {
+  const [open, setOpen] = useState(true);
+  const appliedVersion = useRef(command?.version ?? 0);
+  useEffect(() => {
+    if (!command || command.version === appliedVersion.current) return;
+    appliedVersion.current = command.version;
+    setOpen(command.open);
+  }, [command]);
+  return [open, setOpen] as const;
+}
+
 /** 送信済みのユーザープロンプト。原文のコピーと、コンポーザへ戻して編集・再送信する操作を持つ。 */
-function UserMessage({ text, editDisabled, onEdit }: { text: string; editDisabled: boolean; onEdit: (text: string) => void }) {
+function UserMessage({
+  text,
+  editDisabled,
+  onEdit,
+  collapseCommand,
+}: {
+  text: string;
+  editDisabled: boolean;
+  onEdit: (text: string) => void;
+  collapseCommand?: CollapseCommand;
+}) {
   const { t } = useTranslation();
+  const [open, setOpen] = useCollapseState(collapseCommand);
+  const bodyId = useId();
   const [copied, setCopied] = useState<boolean | null>(null);
   useEffect(() => {
     if (copied === null) return;
     const timer = setTimeout(() => setCopied(null), 1500);
     return () => clearTimeout(timer);
   }, [copied]);
+  const preview = open ? "" : toOneLinePreview(text);
+  const previewId = `${bodyId}-preview`;
   return (
-    <div className="message" data-role="user">
+    <div className="message" data-role="user" data-collapsed={open ? undefined : "true"}>
       <div className="message-header">
-        <span className="message-role">{t("agent.you")}</span>
+        <button
+          type="button"
+          className="message-toggle"
+          aria-expanded={open}
+          aria-controls={bodyId}
+          aria-label={t(open ? "agent.collapseMessage" : "agent.expandMessage", { role: t("agent.you") })}
+          aria-describedby={preview ? previewId : undefined}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <CollapseChevron open={open} />
+          <span className="message-role">{t("agent.you")}</span>
+          {preview && (
+            <span id={previewId} className="message-preview">
+              {preview}
+            </span>
+          )}
+        </button>
         <div className="message-actions">
           {copied !== null && (
             <span className="message-feedback" role="status">
@@ -265,7 +350,9 @@ function UserMessage({ text, editDisabled, onEdit }: { text: string; editDisable
           </button>
         </div>
       </div>
-      <div className="message-body">{text}</div>
+      <Collapsible open={open} id={bodyId}>
+        <div className="message-body">{text}</div>
+      </Collapsible>
     </div>
   );
 }
@@ -389,6 +476,114 @@ interface TurnProps {
   previewImage: PreviewImage;
   editDisabled: boolean;
   onEditPrompt: (text: string) => void;
+  /** 一括開閉の指示。ストリーミング中の再描画を避けるため、一括操作時だけ参照を変える。 */
+  collapseCommand?: CollapseCommand;
+}
+
+/** アシスタント応答カード。実際に応答が始まってからマウントし、一括折りたたみ後の新規応答は開いたまま出す。 */
+function AssistantMessage({
+  turn,
+  runningStartedAtMs,
+  annotation,
+  renderText,
+  previewImage,
+  collapseCommand,
+}: Omit<TurnProps, "editDisabled" | "onEditPrompt">) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useCollapseState(collapseCommand);
+  const bodyId = useId();
+  const previewId = `${bodyId}-preview`;
+  const segments = groupTurnParts(turn.parts);
+  let preview = "";
+  if (!open) {
+    const firstText = segments.find((segment) => segment.kind === "text" && /\S/.test(segment.text));
+    if (firstText?.kind === "text") {
+      preview = toOneLinePreview(firstText.text);
+    } else if (
+      !turn.running &&
+      !segments.some((segment) => segment.kind === "work" && segment.parts.some((part) => part.kind === "thought")) &&
+      turn.stopReason
+    ) {
+      preview = t(`agent.stopReason.${turn.stopReason}`);
+    } else {
+      preview = t("agent.thinking");
+    }
+  }
+  return (
+    <div className="message" data-role="assistant" data-collapsed={open ? undefined : "true"}>
+      <div className="message-header">
+        <button
+          type="button"
+          className="message-toggle"
+          aria-expanded={open}
+          aria-controls={bodyId}
+          aria-label={t(open ? "agent.collapseMessage" : "agent.expandMessage", {
+            role: t("agent.assistant"),
+          })}
+          aria-describedby={preview ? previewId : undefined}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <CollapseChevron open={open} />
+          <span className="message-role">
+            {t("agent.assistant")}
+            {turn.running && <span className="tone-dot" data-tone="running" />}
+          </span>
+          {preview && (
+            <span id={previewId} className="message-preview">
+              {preview}
+            </span>
+          )}
+        </button>
+      </div>
+      <Collapsible open={open} id={bodyId} innerClassName="message-sections">
+        {segments.map((segment, position) => {
+          if (segment.kind === "text") {
+            return (
+              <RichMessageView
+                key={segment.index}
+                text={segment.text}
+                running={turn.running}
+                renderText={annotation ? renderText : undefined}
+                previewImage={previewImage}
+              />
+            );
+          }
+          const last = position === segments.length - 1;
+          return (
+            <WorkProgressGroup
+              key={segment.index}
+              parts={segment.parts}
+              toolCalls={turn.toolCalls}
+              live={turn.running && last}
+              fallbackStartedAtMs={(position === 0 ? turn.startedAtMs : undefined) ?? (last ? runningStartedAtMs : undefined)}
+              fallbackFinishedAtMs={last ? turn.finishedAtMs : undefined}
+            />
+          );
+        })}
+        {(turn.usage || turn.stopReason) && (
+          <footer className="turn-meta">
+            {turn.stopReason && <span>{t(`agent.stopReason.${turn.stopReason}`)}</span>}
+            {turn.usage && (
+              <span className="mono">
+                {t("agent.usage", { input: turn.usage.inputTokens, output: turn.usage.outputTokens })}
+              </span>
+            )}
+          </footer>
+        )}
+      </Collapsible>
+      {/* 要対応・リース待ちは操作が必要なため、折りたたみ中も隠さない。 */}
+      {turn.attention.map((item) => (
+        <p key={item.attentionId} className="inline-notice" data-tone="attention">
+          {t("agent.attention", { reason: item.title ?? item.reason })}
+        </p>
+      ))}
+      {turn.leases.map((lease, index) => (
+        <p key={index} className="inline-notice" data-tone="lease-wait">
+          {t("agent.lease", { target: lease.targetId, user: lease.osUser, scope: lease.scope })}
+        </p>
+      ))}
+    </div>
+  );
 }
 
 /** 完了済みターンは `TurnView` の参照が変わらないため、ストリーミング中も再描画・再注釈しない。 */
@@ -400,65 +595,27 @@ const Turn = memo(function Turn({
   previewImage,
   editDisabled,
   onEditPrompt,
+  collapseCommand,
 }: TurnProps) {
-  const { t } = useTranslation();
-  const segments = groupTurnParts(turn.parts);
   return (
     <article className="turn">
       {turn.userMessage !== undefined && (
-        <UserMessage text={turn.userMessage} editDisabled={editDisabled} onEdit={onEditPrompt} />
+        <UserMessage
+          text={turn.userMessage}
+          editDisabled={editDisabled}
+          onEdit={onEditPrompt}
+          collapseCommand={collapseCommand}
+        />
       )}
       {(turn.parts.length > 0 || turn.running) && (
-        <div className="message" data-role="assistant">
-          <span className="message-role">
-            {t("agent.assistant")}
-            {turn.running && <span className="tone-dot" data-tone="running" />}
-          </span>
-          {segments.map((segment, position) => {
-            if (segment.kind === "text") {
-              return (
-                <RichMessageView
-                  key={segment.index}
-                  text={segment.text}
-                  running={turn.running}
-                  renderText={annotation ? renderText : undefined}
-                  previewImage={previewImage}
-                />
-              );
-            }
-            const last = position === segments.length - 1;
-            return (
-              <WorkProgressGroup
-                key={segment.index}
-                parts={segment.parts}
-                toolCalls={turn.toolCalls}
-                live={turn.running && last}
-                fallbackStartedAtMs={(position === 0 ? turn.startedAtMs : undefined) ?? (last ? runningStartedAtMs : undefined)}
-                fallbackFinishedAtMs={last ? turn.finishedAtMs : undefined}
-              />
-            );
-          })}
-          {turn.attention.map((item) => (
-            <p key={item.attentionId} className="inline-notice" data-tone="attention">
-              {t("agent.attention", { reason: item.title ?? item.reason })}
-            </p>
-          ))}
-          {turn.leases.map((lease, index) => (
-            <p key={index} className="inline-notice" data-tone="lease-wait">
-              {t("agent.lease", { target: lease.targetId, user: lease.osUser, scope: lease.scope })}
-            </p>
-          ))}
-          {(turn.usage || turn.stopReason) && (
-            <footer className="turn-meta">
-              {turn.stopReason && <span>{t(`agent.stopReason.${turn.stopReason}`)}</span>}
-              {turn.usage && (
-                <span className="mono">
-                  {t("agent.usage", { input: turn.usage.inputTokens, output: turn.usage.outputTokens })}
-                </span>
-              )}
-            </footer>
-          )}
-        </div>
+        <AssistantMessage
+          turn={turn}
+          runningStartedAtMs={runningStartedAtMs}
+          annotation={annotation}
+          renderText={renderText}
+          previewImage={previewImage}
+          collapseCommand={collapseCommand}
+        />
       )}
     </article>
   );
@@ -715,6 +872,11 @@ export function AgentSessionPanel({
   useEffect(() => {
     if (present) void store.ensureSessionEvents(sessionId);
   }, [store, sessionId, present]);
+
+  const [collapseCommand, setCollapseCommand] = useState(INITIAL_COLLAPSE);
+  const activeCollapseCommand = collapseCommand.sessionId === sessionId ? collapseCommand : INITIAL_COLLAPSE;
+  const hasTurns = Boolean(timeline?.items.some((item) => item.type === "turn"));
+  const allCollapsed = activeCollapseCommand.version > 0 && !activeCollapseCommand.open;
 
   // モデル候補はプロバイダー接続のライブ検査結果から作る。未取得なら 1 度だけ読み込む。
   useEffect(() => {
@@ -1279,6 +1441,23 @@ export function AgentSessionPanel({
           {t(`sessionStatus.${tone}`)}
         </span>
         {contextIndicator}
+        {hasTurns && (
+          <button
+            type="button"
+            className="icon-button ghost agent-collapse-all"
+            data-collapsed={allCollapsed ? "true" : undefined}
+            aria-label={t(allCollapsed ? "agent.expandAll" : "agent.collapseAll")}
+            title={t(allCollapsed ? "agent.expandAll" : "agent.collapseAll")}
+            onClick={() =>
+              setCollapseCommand((prev) => {
+                const wasCollapsed = prev.sessionId === sessionId && prev.version > 0 && !prev.open;
+                return { sessionId, open: wasCollapsed, version: prev.version + 1 };
+              })
+            }
+          >
+            <Icon name={allCollapsed ? "chevronDown" : "chevronUp"} />
+          </button>
+        )}
         <button
           type="button"
           className="button"
@@ -1341,7 +1520,7 @@ export function AgentSessionPanel({
             timeline.items.map((item) =>
               item.type === "turn" ? (
                 <Turn
-                  key={item.turnId}
+                  key={`${sessionId}:${item.turnId}`}
                   turn={timeline.turns[item.turnId]}
                   runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
                   annotation={annotation}
@@ -1349,6 +1528,7 @@ export function AgentSessionPanel({
                   previewImage={previewImage}
                   editDisabled={composerDisabled}
                   onEditPrompt={editPrompt}
+                  collapseCommand={activeCollapseCommand}
                 />
               ) : (
                 <Notice key={`notice:${item.seqId}`} notice={item.notice} />
