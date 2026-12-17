@@ -13,9 +13,10 @@ use serde_json::Value;
 use crate::common::{
     DEFAULT_MAX_DISCOVER_DEPTH, FAST_SCAN_BYTES, MAX_DISCOVER_FILES, MAX_TITLE_CHARS,
     PER_SOURCE_DISCOVER_CAP, ParsedDoc, build_conversation, build_discovered_file, dedup_paths,
-    extract_text_from_value, make_source_session_key, normalize_display_hint, parse_jsonl_tolerant,
-    parse_timestamp_ms, read_file_head_and_tail, read_verified_file, sanitize_upstream_session_id,
-    strip_utf8_bom, truncate_chars, value_to_preview, walk_regular_files,
+    extract_normalized_effort, extract_sanitized_model, extract_text_from_value,
+    make_source_session_key, normalize_display_hint, parse_jsonl_tolerant, parse_timestamp_ms,
+    read_file_head_and_tail, read_verified_file, sanitize_upstream_session_id, strip_utf8_bom,
+    truncate_chars, value_to_preview, walk_regular_files,
 };
 
 /// Gemini CLI 用 Layer 2 ネイティブ再開ドライバー ID。
@@ -235,6 +236,43 @@ impl GeminiCliImporter {
         })
     }
 
+    fn update_model_and_effort(
+        obj: &serde_json::Map<String, Value>,
+        model_hint: &mut Option<String>,
+        reasoning_effort_hint: &mut Option<String>,
+    ) {
+        if let Some(m) = extract_sanitized_model(obj, &["model", "modelName", "model_name"]) {
+            *model_hint = Some(m);
+        }
+        const EFFORT_KEYS: &[&str] = &[
+            "thinkingLevel",
+            "thinking_level",
+            "reasoningEffort",
+            "reasoning_effort",
+            "effort",
+            "thought_level",
+            "thoughtLevel",
+        ];
+        const THINKING_CONFIG_EFFORT_KEYS: &[&str] = &[
+            "thinkingLevel",
+            "thinking_level",
+            "reasoningEffort",
+            "reasoning_effort",
+            "effort",
+            "thought_level",
+            "thoughtLevel",
+            "level",
+        ];
+        if let Some(e) = extract_normalized_effort(obj, EFFORT_KEYS).or_else(|| {
+            obj.get("thinkingConfig")
+                .or_else(|| obj.get("thinking_config"))
+                .and_then(Value::as_object)
+                .and_then(|tc| extract_normalized_effort(tc, THINKING_CONFIG_EFFORT_KEYS))
+        }) {
+            *reasoning_effort_hint = Some(e);
+        }
+    }
+
     fn parse_json_doc(content: &str) -> Result<ParsedDoc, ImportError> {
         let root: Value = serde_json::from_str(strip_utf8_bom(content))
             .map_err(|err| ImportError::ParseFailed(format!("invalid Gemini JSON: {err}")))?;
@@ -295,9 +333,14 @@ impl GeminiCliImporter {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
+        let mut model_hint: Option<String> = None;
+        let mut reasoning_effort_hint: Option<String> = None;
+        Self::update_model_and_effort(obj, &mut model_hint, &mut reasoning_effort_hint);
+
         let mut turns = Vec::new();
         for msg in messages {
             if let Some(msg_obj) = msg.as_object() {
+                Self::update_model_and_effort(msg_obj, &mut model_hint, &mut reasoning_effort_hint);
                 Self::push_message_obj(msg_obj, &mut turns);
             }
         }
@@ -306,6 +349,8 @@ impl GeminiCliImporter {
             upstream_id,
             cwd_hint,
             title,
+            model_hint,
+            reasoning_effort_hint,
             turns,
             skipped_lines: 0,
         })
@@ -315,6 +360,8 @@ impl GeminiCliImporter {
         let mut upstream_id: Option<String> = None;
         let mut cwd_hint: Option<String> = None;
         let mut title: Option<String> = None;
+        let mut model_hint: Option<String> = None;
+        let mut reasoning_effort_hint: Option<String> = None;
         let mut turns = Vec::new();
         let mut is_t3_export = false;
 
@@ -332,6 +379,7 @@ impl GeminiCliImporter {
                 is_t3_export = true;
                 return;
             }
+            Self::update_model_and_effort(obj, &mut model_hint, &mut reasoning_effort_hint);
             if upstream_id.is_none() {
                 upstream_id = obj
                     .get("sessionId")
@@ -381,6 +429,8 @@ impl GeminiCliImporter {
             upstream_id,
             cwd_hint,
             title,
+            model_hint,
+            reasoning_effort_hint,
             turns,
             skipped_lines,
         })
@@ -452,6 +502,38 @@ impl GeminiCliImporter {
             estimated_turn_count: Some(conv.turns.len() as u32),
         })
     }
+    fn parse_bundle_internal(&self, path: &Path) -> Result<ImportedSessionBundle, ImportError> {
+        let (canonical, content, digest) = read_verified_file(path)?;
+        let ext = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        let doc = if ext.as_deref() == Some("jsonl") {
+            Self::parse_jsonl_doc(&content)?
+        } else {
+            Self::parse_json_doc(&content)?
+        };
+
+        let conversation = build_conversation(
+            self.source_kind(),
+            &canonical,
+            digest,
+            doc.title.as_deref(),
+            doc.cwd_hint,
+            doc.upstream_id,
+            self.default_native_driver_id(),
+            doc.turns,
+            doc.skipped_lines,
+        )?;
+        Ok(ImportedSessionBundle {
+            conversation,
+            worktree_path_hint: None,
+            source_provider_hint: Some(GEMINI_CLI_NATIVE_DRIVER_ID.to_owned()),
+            model_hint: doc.model_hint,
+            reasoning_effort_hint: doc.reasoning_effort_hint,
+        })
+    }
 }
 
 impl SessionImporter for GeminiCliImporter {
@@ -513,29 +595,7 @@ impl SessionImporter for GeminiCliImporter {
     }
 
     fn parse_file(&self, path: &Path) -> Result<ImportedConversation, ImportError> {
-        let (canonical, content, digest) = read_verified_file(path)?;
-        let ext = canonical
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
-
-        let doc = if ext.as_deref() == Some("jsonl") {
-            Self::parse_jsonl_doc(&content)?
-        } else {
-            Self::parse_json_doc(&content)?
-        };
-
-        build_conversation(
-            self.source_kind(),
-            &canonical,
-            digest,
-            doc.title.as_deref(),
-            doc.cwd_hint,
-            doc.upstream_id,
-            self.default_native_driver_id(),
-            doc.turns,
-            doc.skipped_lines,
-        )
+        Ok(self.parse_bundle_internal(path)?.conversation)
     }
 
     fn parse_session(
@@ -543,20 +603,15 @@ impl SessionImporter for GeminiCliImporter {
         path: &Path,
         source_session_key: Option<&str>,
     ) -> Result<ImportedSessionBundle, ImportError> {
-        let conversation = self.parse_file(path)?;
+        let bundle = self.parse_bundle_internal(path)?;
         if let Some(expected_key) = source_session_key.map(str::trim).filter(|s| !s.is_empty())
-            && conversation.source_session_key != expected_key
+            && bundle.conversation.source_session_key != expected_key
         {
             return Err(ImportError::ParseFailed(format!(
                 "requested source_session_key '{expected_key}' did not match '{}'",
-                conversation.source_session_key
+                bundle.conversation.source_session_key
             )));
         }
-        Ok(ImportedSessionBundle {
-            conversation,
-            worktree_path_hint: None,
-            source_provider_hint: Some(GEMINI_CLI_NATIVE_DRIVER_ID.to_owned()),
-            model_hint: None,
-        })
+        Ok(bundle)
     }
 }

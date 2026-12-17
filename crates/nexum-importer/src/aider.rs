@@ -484,6 +484,7 @@ impl SessionImporter for AiderImporter {
             worktree_path_hint: None,
             source_provider_hint: None,
             model_hint: None,
+            reasoning_effort_hint: None,
         })
     }
 }

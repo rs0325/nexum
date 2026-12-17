@@ -6,6 +6,7 @@ import {
   formatModelDisplayName,
   formatReasoningEffort,
   formatSessionModelEffort,
+  normalizeReasoningLevel,
   resolveContextWindowTokens,
 } from "./modelMeta";
 
@@ -26,6 +27,34 @@ describe("modelMeta", () => {
       expect(formatReasoningEffort("")).toBeNull();
       expect(formatReasoningEffort("   ")).toBeNull();
       expect(formatReasoningEffort("custom")).toBeNull();
+    });
+  });
+
+  describe("normalizeReasoningLevel", () => {
+    it("外部ツール由来のエイリアスをピッカー標準値へ正規化する", () => {
+      expect(normalizeReasoningLevel("minimal")).toBe("low");
+      expect(normalizeReasoningLevel("min")).toBe("low");
+      expect(normalizeReasoningLevel("low")).toBe("low");
+      expect(normalizeReasoningLevel("med")).toBe("medium");
+      expect(normalizeReasoningLevel("balanced")).toBe("medium");
+      expect(normalizeReasoningLevel("normal")).toBe("medium");
+      expect(normalizeReasoningLevel("HIGH")).toBe("high");
+      expect(normalizeReasoningLevel("xhigh")).toBe("extra");
+      expect(normalizeReasoningLevel("extra_high")).toBe("extra");
+      expect(normalizeReasoningLevel("extra-high")).toBe("extra");
+      expect(normalizeReasoningLevel("max")).toBe("extra");
+      expect(normalizeReasoningLevel("ultra")).toBe("extra");
+      expect(normalizeReasoningLevel("ultrathink")).toBe("extra");
+    });
+
+    it("未指定・既定値・未知値は default を返す", () => {
+      expect(normalizeReasoningLevel(null)).toBe("default");
+      expect(normalizeReasoningLevel(undefined)).toBe("default");
+      expect(normalizeReasoningLevel("")).toBe("default");
+      expect(normalizeReasoningLevel("default")).toBe("default");
+      expect(normalizeReasoningLevel("auto")).toBe("default");
+      expect(normalizeReasoningLevel("none")).toBe("default");
+      expect(normalizeReasoningLevel("unknown")).toBe("default");
     });
   });
 

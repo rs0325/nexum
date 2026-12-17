@@ -15,10 +15,12 @@ use sqlx::sqlite::SqlitePool;
 
 use crate::common::{
     DEFAULT_MAX_DISCOVER_DEPTH, MAX_DISCOVER_FILES, PER_SOURCE_DISCOVER_CAP, build_conversation,
-    build_discovered_file, dedup_paths, default_home_dir, derive_title, extract_text_from_value,
-    is_sqlite_extension, normalize_display_hint, parse_timestamp_ms, read_verified_file,
-    sanitize_upstream_session_id, strip_source_key_prefix, strip_utf8_bom, truncate_chars,
-    turns_to_normalized_events, value_to_preview, walk_regular_files, walk_sqlite_files,
+    build_discovered_file, dedup_paths, default_home_dir, derive_title,
+    extract_effort_from_options_value, extract_normalized_effort, extract_sanitized_model,
+    extract_text_from_value, is_sqlite_extension, normalize_display_hint, parse_timestamp_ms,
+    read_verified_file, sanitize_upstream_session_id, strip_source_key_prefix, strip_utf8_bom,
+    truncate_chars, turns_to_normalized_events, value_to_preview, walk_regular_files,
+    walk_sqlite_files,
 };
 use crate::sqlite_snapshot::{list_tables, table_columns, with_sqlite_snapshot};
 
@@ -36,6 +38,8 @@ struct OpenCodeSessionRow {
     id: String,
     title: Option<String>,
     cwd_hint: Option<String>,
+    model_hint: Option<String>,
+    reasoning_effort_hint: Option<String>,
     updated_at_ms: Option<u64>,
 }
 
@@ -251,6 +255,39 @@ impl OpenCodeImporter {
         map
     }
 
+    fn update_model_and_effort(
+        obj: &serde_json::Map<String, Value>,
+        model_hint: &mut Option<String>,
+        reasoning_effort_hint: &mut Option<String>,
+    ) {
+        let model_obj = obj.get("model").and_then(Value::as_object);
+        let candidate_model = extract_sanitized_model(obj, &["modelID", "model_id", "model"])
+            .or_else(|| {
+                model_obj.and_then(|m| extract_sanitized_model(m, &["modelID", "model_id", "id"]))
+            });
+        if let Some(m) = candidate_model {
+            *model_hint = Some(m);
+        }
+
+        const EFFORT_KEYS: &[&str] = &[
+            "variant",
+            "reasoningEffort",
+            "reasoning_effort",
+            "effort",
+            "thought_level",
+            "thinkingLevel",
+        ];
+        let candidate_effort = extract_normalized_effort(obj, EFFORT_KEYS)
+            .or_else(|| model_obj.and_then(|m| extract_normalized_effort(m, EFFORT_KEYS)))
+            .or_else(|| {
+                obj.get("options")
+                    .and_then(extract_effort_from_options_value)
+            });
+        if let Some(e) = candidate_effort {
+            *reasoning_effort_hint = Some(e);
+        }
+    }
+
     async fn query_sessions(
         pool: &SqlitePool,
         tables: &HashSet<String>,
@@ -269,6 +306,7 @@ impl OpenCodeImporter {
         let title_col = first_col(&cols, &["title", "name"]);
         let dir_col = first_col(&cols, &["directory", "cwd", "worktree"]);
         let pid_col = first_col(&cols, &["project_id"]);
+        let data_col = first_col(&cols, &["data", "payload"]);
         let upd_col = first_col(&cols, &["time_updated", "updated_at", "updated_at_ms"]);
         let crt_col = first_col(&cols, &["time_created", "created_at", "created_at_ms"]);
         let del_col = first_col(&cols, &["time_archived", "deleted_at"]);
@@ -296,10 +334,11 @@ impl OpenCodeImporter {
         };
 
         let sql = format!(
-            "SELECT \"{id_col}\" AS sid, {}, {}, {}, {}, {} FROM \"session\"{where_sql}{order_sql} LIMIT {}",
+            "SELECT \"{id_col}\" AS sid, {}, {}, {}, {}, {}, {} FROM \"session\"{where_sql}{order_sql} LIMIT {}",
             opt_col(title_col, "title"),
             opt_col(dir_col, "dir"),
             opt_col(pid_col, "pid"),
+            opt_col(data_col, "sdata"),
             opt_col(upd_col, "upd"),
             opt_col(crt_col, "crt"),
             limit.max(1)
@@ -327,12 +366,22 @@ impl OpenCodeImporter {
             let pid = read_opt_string(&row, "pid");
             let cwd_hint = read_opt_string(&row, "dir")
                 .or_else(|| pid.as_deref().and_then(|p| projects.get(p).cloned()));
+            let mut model_hint: Option<String> = None;
+            let mut reasoning_effort_hint: Option<String> = None;
+            if let Some(raw_data) = read_opt_string(&row, "sdata")
+                && let Ok(val) = serde_json::from_str::<Value>(&raw_data)
+                && let Some(obj) = val.as_object()
+            {
+                Self::update_model_and_effort(obj, &mut model_hint, &mut reasoning_effort_hint);
+            }
             let updated_at_ms =
                 read_opt_timestamp_ms(&row, "upd").or_else(|| read_opt_timestamp_ms(&row, "crt"));
             sessions.push(OpenCodeSessionRow {
                 id,
                 title,
                 cwd_hint,
+                model_hint,
+                reasoning_effort_hint,
                 updated_at_ms,
             });
         }
@@ -343,7 +392,7 @@ impl OpenCodeImporter {
         pool: &SqlitePool,
         tables: &HashSet<String>,
         session_id: &str,
-    ) -> Result<Vec<ImportedTurn>, ImportError> {
+    ) -> Result<(Vec<ImportedTurn>, Option<String>, Option<String>), ImportError> {
         if !tables.contains("message") {
             return Err(ImportError::UnsupportedFormat(
                 "OpenCode SQLite database missing 'message' table".to_owned(),
@@ -470,11 +519,16 @@ impl OpenCodeImporter {
             })?;
 
         let mut turns = Vec::new();
+        let mut latest_model: Option<String> = None;
+        let mut latest_effort: Option<String> = None;
         for row in rows {
             let mid = read_opt_string(&row, "mid");
             let data_val =
                 read_opt_string(&row, "mdata").and_then(|s| serde_json::from_str::<Value>(&s).ok());
             let data_obj = data_val.as_ref().and_then(Value::as_object);
+            if let Some(o) = data_obj {
+                Self::update_model_and_effort(o, &mut latest_model, &mut latest_effort);
+            }
 
             let role_raw = read_opt_string(&row, "mrole").or_else(|| {
                 data_obj
@@ -565,7 +619,7 @@ impl OpenCodeImporter {
             }
         }
 
-        Ok(turns)
+        Ok((turns, latest_model, latest_effort))
     }
 
     fn discover_sqlite_db(
@@ -634,7 +688,8 @@ impl OpenCodeImporter {
                 }));
             };
 
-            let turns = Self::query_session_turns(&pool, &tables, &sess.id).await?;
+            let (turns, msg_model, msg_effort) =
+                Self::query_session_turns(&pool, &tables, &sess.id).await?;
             if turns.is_empty() {
                 return Err(ImportError::ParseFailed(format!(
                     "no valid conversation turns found in OpenCode session '{}'",
@@ -671,12 +726,13 @@ impl OpenCodeImporter {
                 },
                 worktree_path_hint: None,
                 source_provider_hint: Some(OPENCODE_NATIVE_DRIVER_ID.to_owned()),
-                model_hint: None,
+                model_hint: msg_model.or(sess.model_hint),
+                reasoning_effort_hint: msg_effort.or(sess.reasoning_effort_hint),
             })
         })
     }
 
-    fn parse_legacy_json(&self, path: &Path) -> Result<ImportedConversation, ImportError> {
+    fn parse_legacy_json_bundle(&self, path: &Path) -> Result<ImportedSessionBundle, ImportError> {
         let (canonical, content, digest) = read_verified_file(path)?;
         let root: Value = serde_json::from_str(strip_utf8_bom(&content))
             .map_err(|err| ImportError::ParseFailed(format!("invalid OpenCode JSON: {err}")))?;
@@ -737,6 +793,11 @@ impl OpenCodeImporter {
             ));
         }
 
+        let mut model_hint: Option<String> = None;
+        let mut reasoning_effort_hint: Option<String> = None;
+        Self::update_model_and_effort(obj, &mut model_hint, &mut reasoning_effort_hint);
+        Self::update_model_and_effort(info, &mut model_hint, &mut reasoning_effort_hint);
+
         let mut turns = Vec::new();
         for msg in messages {
             let Some(msg_obj) = msg.as_object() else {
@@ -746,6 +807,8 @@ impl OpenCodeImporter {
                 .get("info")
                 .and_then(Value::as_object)
                 .unwrap_or(msg_obj);
+            Self::update_model_and_effort(msg_obj, &mut model_hint, &mut reasoning_effort_hint);
+            Self::update_model_and_effort(msg_info, &mut model_hint, &mut reasoning_effort_hint);
             let Some(role_raw) = msg_info
                 .get("role")
                 .or_else(|| msg_obj.get("role"))
@@ -823,7 +886,7 @@ impl OpenCodeImporter {
             }
         }
 
-        build_conversation(
+        let conversation = build_conversation(
             self.source_kind(),
             &canonical,
             digest,
@@ -833,7 +896,18 @@ impl OpenCodeImporter {
             self.default_native_driver_id(),
             turns,
             0,
-        )
+        )?;
+        Ok(ImportedSessionBundle {
+            conversation,
+            worktree_path_hint: None,
+            source_provider_hint: Some(OPENCODE_NATIVE_DRIVER_ID.to_owned()),
+            model_hint,
+            reasoning_effort_hint,
+        })
+    }
+
+    fn parse_legacy_json(&self, path: &Path) -> Result<ImportedConversation, ImportError> {
+        Ok(self.parse_legacy_json_bundle(path)?.conversation)
     }
 }
 
@@ -956,20 +1030,15 @@ impl SessionImporter for OpenCodeImporter {
         if is_sqlite_extension(path) {
             return Self::parse_sqlite_session(path, source_session_key);
         }
-        let conversation = self.parse_legacy_json(path)?;
+        let bundle = self.parse_legacy_json_bundle(path)?;
         if let Some(expected_key) = source_session_key.map(str::trim).filter(|s| !s.is_empty())
-            && conversation.source_session_key != expected_key
+            && bundle.conversation.source_session_key != expected_key
         {
             return Err(ImportError::ParseFailed(format!(
                 "requested source_session_key '{expected_key}' did not match '{}'",
-                conversation.source_session_key
+                bundle.conversation.source_session_key
             )));
         }
-        Ok(ImportedSessionBundle {
-            conversation,
-            worktree_path_hint: None,
-            source_provider_hint: Some(OPENCODE_NATIVE_DRIVER_ID.to_owned()),
-            model_hint: None,
-        })
+        Ok(bundle)
     }
 }

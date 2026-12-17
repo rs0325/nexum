@@ -16,7 +16,8 @@ use serde_json::Value;
 
 use crate::common::{
     DEFAULT_MAX_DISCOVER_DEPTH, FAST_SCAN_BYTES, MAX_DISCOVER_FILES, MAX_TITLE_CHARS,
-    PER_SOURCE_DISCOVER_CAP, build_conversation, dedup_paths, extract_non_empty_str,
+    PER_SOURCE_DISCOVER_CAP, build_conversation, dedup_paths, extract_effort_from_options_value,
+    extract_non_empty_str, extract_normalized_effort, extract_sanitized_model,
     extract_text_from_value, make_source_session_key, normalize_display_hint, parse_jsonl_tolerant,
     parse_timestamp_ms, read_file_head_and_tail, read_verified_file, sanitize_upstream_session_id,
     truncate_chars, value_to_preview, walk_regular_files,
@@ -237,13 +238,47 @@ impl AntigravityImporter {
         }
     }
 
+    fn update_model_and_effort(
+        obj: &serde_json::Map<String, Value>,
+        model_hint: &mut Option<String>,
+        reasoning_effort_hint: &mut Option<String>,
+    ) {
+        if let Some(m) = extract_sanitized_model(
+            obj,
+            &["model", "modelName", "model_name", "modelId", "model_id"],
+        ) {
+            *model_hint = Some(m);
+        }
+        const EFFORT_KEYS: &[&str] = &[
+            "thought_level",
+            "thoughtLevel",
+            "effort",
+            "reasoningEffort",
+            "reasoning_effort",
+            "thinkingLevel",
+            "thinking_level",
+        ];
+        if let Some(e) = extract_normalized_effort(obj, EFFORT_KEYS).or_else(|| {
+            obj.get("options")
+                .and_then(extract_effort_from_options_value)
+        }) {
+            *reasoning_effort_hint = Some(e);
+        }
+        if let Some(meta) = obj.get("metadata").and_then(Value::as_object) {
+            Self::update_model_and_effort(meta, model_hint, reasoning_effort_hint);
+        }
+    }
+
     fn push_entry(
         obj: &serde_json::Map<String, Value>,
         upstream_id: &mut Option<String>,
         cwd_hint: &mut Option<String>,
         title: &mut Option<String>,
+        model_hint: &mut Option<String>,
+        reasoning_effort_hint: &mut Option<String>,
         turns: &mut Vec<ImportedTurn>,
     ) {
+        Self::update_model_and_effort(obj, model_hint, reasoning_effort_hint);
         if upstream_id.is_none() {
             *upstream_id =
                 extract_non_empty_str(obj, &["conversation_id", "conversationId", "cascade_id"]);
@@ -491,6 +526,65 @@ impl AntigravityImporter {
             estimated_turn_count: None,
         })
     }
+    fn parse_bundle_internal(&self, path: &Path) -> Result<ImportedSessionBundle, ImportError> {
+        let (canonical, content, digest) = read_verified_file(path)?;
+        let is_named_transcript = Self::is_transcript_filename(&canonical);
+
+        let mut upstream_id = extract_conversation_id_from_path(&canonical);
+        let mut cwd_hint: Option<String> = None;
+        let mut title: Option<String> = None;
+        let mut model_hint: Option<String> = None;
+        let mut reasoning_effort_hint: Option<String> = None;
+        let mut turns = Vec::new();
+        let mut saw_agy_sig = is_named_transcript;
+        let mut saw_other_sig = false;
+
+        let skipped_lines = parse_jsonl_tolerant(&content, |_, val| {
+            let Some(obj) = val.as_object() else {
+                return;
+            };
+            if Self::has_agy_signature(obj) {
+                saw_agy_sig = true;
+            }
+            if Self::is_other_tool_signature(obj) {
+                saw_other_sig = true;
+            }
+            Self::push_entry(
+                obj,
+                &mut upstream_id,
+                &mut cwd_hint,
+                &mut title,
+                &mut model_hint,
+                &mut reasoning_effort_hint,
+                &mut turns,
+            );
+        });
+
+        if !saw_agy_sig || saw_other_sig {
+            return Err(ImportError::UnsupportedFormat(
+                "JSONL document does not match Antigravity transcript format".to_owned(),
+            ));
+        }
+
+        let conversation = build_conversation(
+            self.source_kind(),
+            &canonical,
+            digest,
+            title.as_deref(),
+            cwd_hint,
+            upstream_id,
+            self.default_native_driver_id(),
+            turns,
+            skipped_lines,
+        )?;
+        Ok(ImportedSessionBundle {
+            conversation,
+            worktree_path_hint: None,
+            source_provider_hint: Some(ANTIGRAVITY_NATIVE_DRIVER_ID.to_owned()),
+            model_hint,
+            reasoning_effort_hint,
+        })
+    }
 }
 
 impl SessionImporter for AntigravityImporter {
@@ -579,46 +673,7 @@ impl SessionImporter for AntigravityImporter {
     }
 
     fn parse_file(&self, path: &Path) -> Result<ImportedConversation, ImportError> {
-        let (canonical, content, digest) = read_verified_file(path)?;
-        let is_named_transcript = Self::is_transcript_filename(&canonical);
-
-        let mut upstream_id = extract_conversation_id_from_path(&canonical);
-        let mut cwd_hint: Option<String> = None;
-        let mut title: Option<String> = None;
-        let mut turns = Vec::new();
-        let mut saw_agy_sig = is_named_transcript;
-        let mut saw_other_sig = false;
-
-        let skipped_lines = parse_jsonl_tolerant(&content, |_, val| {
-            let Some(obj) = val.as_object() else {
-                return;
-            };
-            if Self::has_agy_signature(obj) {
-                saw_agy_sig = true;
-            }
-            if Self::is_other_tool_signature(obj) {
-                saw_other_sig = true;
-            }
-            Self::push_entry(obj, &mut upstream_id, &mut cwd_hint, &mut title, &mut turns);
-        });
-
-        if !saw_agy_sig || saw_other_sig {
-            return Err(ImportError::UnsupportedFormat(
-                "JSONL document does not match Antigravity transcript format".to_owned(),
-            ));
-        }
-
-        build_conversation(
-            self.source_kind(),
-            &canonical,
-            digest,
-            title.as_deref(),
-            cwd_hint,
-            upstream_id,
-            self.default_native_driver_id(),
-            turns,
-            skipped_lines,
-        )
+        Ok(self.parse_bundle_internal(path)?.conversation)
     }
 
     fn parse_session(
@@ -626,20 +681,15 @@ impl SessionImporter for AntigravityImporter {
         path: &Path,
         source_session_key: Option<&str>,
     ) -> Result<ImportedSessionBundle, ImportError> {
-        let conversation = self.parse_file(path)?;
+        let bundle = self.parse_bundle_internal(path)?;
         if let Some(expected_key) = source_session_key.map(str::trim).filter(|s| !s.is_empty())
-            && conversation.source_session_key != expected_key
+            && bundle.conversation.source_session_key != expected_key
         {
             return Err(ImportError::ParseFailed(format!(
                 "requested source_session_key '{expected_key}' did not match '{}'",
-                conversation.source_session_key
+                bundle.conversation.source_session_key
             )));
         }
-        Ok(ImportedSessionBundle {
-            conversation,
-            worktree_path_hint: None,
-            source_provider_hint: Some(ANTIGRAVITY_NATIVE_DRIVER_ID.to_owned()),
-            model_hint: None,
-        })
+        Ok(bundle)
     }
 }

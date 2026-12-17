@@ -1727,6 +1727,8 @@ impl SqliteStorage {
 
         let status = session_status_to_str(session.status);
         let target_json = serde_json::to_string(&session.target)?;
+        let validated_reasoning_effort =
+            crate::validate_reasoning_effort(session.reasoning_effort.as_deref())?;
         let session_created = u64_to_i64(session.created_at_ms, "session.created_at_ms")?;
         let session_updated = u64_to_i64(session.updated_at_ms, "session.updated_at_ms")?;
         let imported_at = u64_to_i64(rec.imported_at_ms, "imported_session.imported_at_ms")?;
@@ -1740,10 +1742,10 @@ impl SqliteStorage {
         sqlx::query(
             "INSERT INTO sessions \
              (session_id, workspace_id, driver_id, external_session_id, parent_session_id, title, \
-              status, target_json, worktree_path, model_override, harness_name, harness_role, \
-              workflow_run_id, workflow_stage_id, last_error, self_handover_upto_seq_id, \
-              created_at_ms, updated_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+              status, target_json, worktree_path, model_override, reasoning_effort, harness_name, \
+              harness_role, workflow_run_id, workflow_stage_id, last_error, \
+              self_handover_upto_seq_id, created_at_ms, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )
         .bind(&session.session_id)
         .bind(&session.workspace_id)
@@ -1755,6 +1757,7 @@ impl SqliteStorage {
         .bind(target_json)
         .bind(&session.worktree_path)
         .bind(&session.model_override)
+        .bind(&validated_reasoning_effort)
         .bind(&session.harness_name)
         .bind(&session.harness_role)
         .bind(&session.workflow_run_id)
@@ -1837,7 +1840,9 @@ impl SqliteStorage {
 
         tx.commit().await?;
 
-        Ok((rec.clone(), session.clone()))
+        let mut persisted_session = session.clone();
+        persisted_session.reasoning_effort = validated_reasoning_effort;
+        Ok((rec.clone(), persisted_session))
     }
 
     /// セッションの自己引継ぎ待機カーソル（`self_handover_upto_seq_id`）を取得する。

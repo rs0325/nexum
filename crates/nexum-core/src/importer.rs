@@ -148,6 +148,59 @@ pub struct ImportedSessionBundle {
     pub worktree_path_hint: Option<String>,
     pub source_provider_hint: Option<String>,
     pub model_hint: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort_hint: Option<String>,
+}
+
+/// 推論レベル（Effort）の最大許容文字数。
+const MAX_REASONING_EFFORT_HINT_CHARS: usize = 32;
+
+/// モデルヒントの最大許容バイト長。
+const MAX_MODEL_HINT_BYTES: usize = 128;
+
+/// 外部ツール由来の推論レベル（Effort）文字列を Nexum 標準値（`low` / `medium` / `high` / `extra`）へ正規化する。
+///
+/// 制御文字・長さ超過・既定指定（`default` / `auto` / `none`）・未知値は安全に `None` として扱う。
+pub fn normalize_reasoning_effort_hint(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_REASONING_EFFORT_HINT_CHARS {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "low" | "minimal" | "min" => Some("low".to_owned()),
+        "medium" | "med" | "normal" | "balanced" => Some("medium".to_owned()),
+        "high" => Some("high".to_owned()),
+        "extra" | "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" | "ultrathink" => {
+            Some("extra".to_owned())
+        }
+        "default" | "auto" | "none" | "" => None,
+        _ => None,
+    }
+}
+
+/// 外部ツール由来のモデル ID ヒントをサニタイズする（CLI オプション注入・制御文字・シェルメタ文字・長さ超過を拒否）。
+pub fn sanitize_model_hint(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_MODEL_HINT_BYTES
+        || trimmed.starts_with('-')
+        || !trimmed.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '.' | '_' | ':' | '/' | '@' | '+' | '-' | '[' | ']' | '(' | ')'
+                )
+        })
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// 読み取り専用セッションインポーター契約。
@@ -208,6 +261,136 @@ pub trait SessionImporter: Send + Sync {
             worktree_path_hint: None,
             source_provider_hint: None,
             model_hint: None,
+            reasoning_effort_hint: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_reasoning_effort_hint, sanitize_model_hint};
+
+    #[test]
+    fn normalize_reasoning_effort_maps_aliases_and_rejects_invalid() {
+        assert_eq!(
+            normalize_reasoning_effort_hint("low").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_hint(" MINIMAL ").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_hint("min").as_deref(),
+            Some("low")
+        );
+
+        assert_eq!(
+            normalize_reasoning_effort_hint("medium").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_hint("med").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_hint("normal").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            normalize_reasoning_effort_hint("Balanced").as_deref(),
+            Some("medium")
+        );
+
+        assert_eq!(
+            normalize_reasoning_effort_hint("HIGH").as_deref(),
+            Some("high")
+        );
+
+        for extra in [
+            "extra",
+            "xhigh",
+            "XHIGH",
+            "extra_high",
+            "extra-high",
+            "max",
+            "ultra",
+            "ultrathink",
+        ] {
+            assert_eq!(
+                normalize_reasoning_effort_hint(extra).as_deref(),
+                Some("extra"),
+                "expected 'extra' for {extra}"
+            );
+        }
+
+        for none_case in [
+            "",
+            "   ",
+            "default",
+            "auto",
+            "none",
+            "unknown-level",
+            "high\n",
+            "high\u{0000}",
+        ] {
+            assert_eq!(
+                normalize_reasoning_effort_hint(none_case),
+                None,
+                "expected None for {none_case:?}"
+            );
+        }
+
+        let too_long = "a".repeat(33);
+        assert_eq!(normalize_reasoning_effort_hint(&too_long), None);
+    }
+
+    #[test]
+    fn sanitize_model_hint_accepts_valid_and_rejects_unsafe() {
+        assert_eq!(sanitize_model_hint(" gpt-5.4 ").as_deref(), Some("gpt-5.4"));
+        assert_eq!(
+            sanitize_model_hint("claude-opus-4-6[1m]").as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
+        assert_eq!(
+            sanitize_model_hint("openai::gpt-5.3-codex").as_deref(),
+            Some("openai::gpt-5.3-codex")
+        );
+        assert_eq!(
+            sanitize_model_hint("openrouter/anthropic/claude-sonnet-4.5").as_deref(),
+            Some("openrouter/anthropic/claude-sonnet-4.5")
+        );
+
+        assert_eq!(sanitize_model_hint(""), None);
+        assert_eq!(sanitize_model_hint("   "), None);
+        assert_eq!(sanitize_model_hint("-model"), None);
+        assert_eq!(sanitize_model_hint("--model=evil"), None);
+        assert_eq!(sanitize_model_hint("gpt-5.4 extra"), None);
+        assert_eq!(sanitize_model_hint("gpt-5.4\n"), None);
+        assert_eq!(sanitize_model_hint("gpt-5.4\u{0000}"), None);
+        for unsafe_meta in [
+            "%OPENAI_API_KEY%&calc",
+            "gpt-5.4|whoami",
+            "gpt-5.4;rm",
+            "$(whoami)",
+            "`whoami`",
+            "gpt\"5.4",
+            "gpt'5.4",
+            "gpt<5.4>",
+            "gpt\\5.4",
+            "gpt!5.4",
+            "gpt^5.4",
+            "gpt*5.4",
+            "gpt?5.4",
+            "gpt{5.4}",
+        ] {
+            assert_eq!(
+                sanitize_model_hint(unsafe_meta),
+                None,
+                "expected None for {unsafe_meta:?}"
+            );
+        }
+        let too_long = "m".repeat(129);
+        assert_eq!(sanitize_model_hint(&too_long), None);
     }
 }

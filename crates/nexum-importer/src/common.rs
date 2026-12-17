@@ -9,6 +9,7 @@ use std::time::UNIX_EPOCH;
 use nexum_contracts::{ImportSourceKind, NormalizedAgentEvent, TurnStopReason};
 use nexum_core::importer::{
     DiscoveredSourceFile, ImportError, ImportedConversation, ImportedRole, ImportedTurn,
+    normalize_reasoning_effort_hint, sanitize_model_hint,
 };
 use nexum_core::security::{
     MAX_IMPORT_FILE_BYTES, MAX_IMPORT_SQLITE_DIRECT_BYTES, SecurityError,
@@ -931,6 +932,8 @@ pub struct ParsedDoc {
     pub upstream_id: Option<String>,
     pub cwd_hint: Option<String>,
     pub title: Option<String>,
+    pub model_hint: Option<String>,
+    pub reasoning_effort_hint: Option<String>,
     pub turns: Vec<ImportedTurn>,
     pub skipped_lines: u32,
 }
@@ -1160,6 +1163,92 @@ pub fn extract_non_empty_str(
         }
     }
     None
+}
+
+/// JSON オブジェクトから最初に有効な（サニタイズ済み）モデル ID ヒントを抽出する。
+pub fn extract_sanitized_model(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<String> {
+    for key in keys {
+        if let Some(raw) = obj.get(*key).and_then(Value::as_str)
+            && let Some(model) = sanitize_model_hint(raw)
+        {
+            return Some(model);
+        }
+    }
+    None
+}
+
+/// JSON オブジェクトから最初に有効な（正規化済み）推論レベル（Effort）を抽出する。
+pub fn extract_normalized_effort(
+    obj: &serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<String> {
+    for key in keys {
+        if let Some(raw) = obj.get(*key).and_then(Value::as_str)
+            && let Some(effort) = normalize_reasoning_effort_hint(raw)
+        {
+            return Some(effort);
+        }
+    }
+    None
+}
+
+/// `options` フィールド（オブジェクト形式および `[{id, value}]` 配列形式の双方）から推論レベルを抽出する。
+pub fn extract_effort_from_options_value(val: &Value) -> Option<String> {
+    const EFFORT_KEYS: &[&str] = &[
+        "reasoningEffort",
+        "reasoning_effort",
+        "effort",
+        "thought_level",
+        "thoughtLevel",
+        "thinkingLevel",
+        "thinking_level",
+        "thinkingEffort",
+        "thinking_effort",
+        "variant",
+    ];
+    match val {
+        Value::Object(map) => {
+            if let Some(e) = extract_normalized_effort(map, EFFORT_KEYS) {
+                return Some(e);
+            }
+            if let Some(nested) = map.get("reasoning").and_then(Value::as_object)
+                && let Some(e) = extract_normalized_effort(nested, &["effort", "level"])
+            {
+                return Some(e);
+            }
+            if let Some(nested) = map.get("thinking").and_then(Value::as_object)
+                && let Some(e) = extract_normalized_effort(nested, &["level", "effort"])
+            {
+                return Some(e);
+            }
+            None
+        }
+        Value::Array(items) => {
+            let mut latest: Option<String> = None;
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let Some(id) = extract_non_empty_str(obj, &["id", "key", "name"]) else {
+                    continue;
+                };
+                let id_matches = EFFORT_KEYS.iter().any(|k| k.eq_ignore_ascii_case(&id));
+                if !id_matches {
+                    continue;
+                }
+                if let Some(raw_val) = obj.get("value").and_then(Value::as_str)
+                    && let Some(effort) = normalize_reasoning_effort_hint(raw_val)
+                {
+                    latest = Some(effort);
+                }
+            }
+            latest
+        }
+        _ => None,
+    }
 }
 
 /// `source_session_key` から `"<source_kind>:"` 接頭辞を剥がした生 ID 部分を返す。
