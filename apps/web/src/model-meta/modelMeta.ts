@@ -3,6 +3,8 @@
  * セッションヘッダ・サイドバー・右ペインサブエージェント・Workflow Canvas・使用量モーダルで一貫利用する。
  */
 
+import type { ProviderConnectionView } from "@nexum/rpc-types";
+
 interface KnownModelSpec {
   /** 正規化済みモデル ID（小文字・プロバイダ接頭辞除去済み）に対する前方/完全一致パターン。 */
   pattern: RegExp;
@@ -86,6 +88,45 @@ const DRIVER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   "nexum-harness": "Nexum Harness",
   mock: "Mock",
 };
+
+const CLAUDE_FAMILY_PATTERN =
+  /^claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:[.-](\d{1,2}))?(?:-(?:latest|\d{8}|\d{4}-\d{2}-\d{2}|1m|2m)|\[(?:1m|2m)\]|\((?:1m|2m)\)|:(?:1m|2m))*$/;
+const GPT_FAMILY_PATTERN = /^gpt-(\d+(?:\.\d+)?)(?:-([a-z][a-z0-9-]*))?$/;
+const GEMINI_FAMILY_PATTERN = /^gemini-(\d+(?:\.\d+)?)-([a-z][a-z0-9-]*)$/;
+const DATE_SUFFIX_PATTERN = /-(?:\d{8}|\d{4}-\d{2}-\d{2}|latest)$/;
+const LOWERCASE_MODEL_TOKENS = new Set(["mini", "nano"]);
+
+function titleCaseModelTokens(rest: string): string {
+  return rest
+    .split("-")
+    .filter(Boolean)
+    .map((token) => (LOWERCASE_MODEL_TOKENS.has(token) ? token : token.charAt(0).toUpperCase() + token.slice(1)))
+    .join(" ");
+}
+
+/** 既知表に無い新しい Claude / GPT / Gemini 系列のモデル ID を命名規則から整形する（該当なしは `null`）。 */
+function formatModelByFamilyPattern(lower: string): string | null {
+  const claude = CLAUDE_FAMILY_PATTERN.exec(lower);
+  if (claude) {
+    const [, family, major, minor] = claude;
+    const version = minor ? `${major}.${minor}` : major;
+    const base = `Claude ${family.charAt(0).toUpperCase()}${family.slice(1)} ${version}`;
+    if (HAS_2M_TAG.test(lower)) return `${base} (2M)`;
+    return HAS_1M_TAG.test(lower) ? `${base} (1M)` : base;
+  }
+  const stripped = lower.replace(DATE_SUFFIX_PATTERN, "");
+  const gpt = GPT_FAMILY_PATTERN.exec(stripped);
+  if (gpt) {
+    const [, version, rest] = gpt;
+    return rest ? `GPT-${version} ${titleCaseModelTokens(rest)}` : `GPT-${version}`;
+  }
+  const gemini = GEMINI_FAMILY_PATTERN.exec(stripped);
+  if (gemini) {
+    const [, version, rest] = gemini;
+    return `Gemini ${version} ${titleCaseModelTokens(rest)}`;
+  }
+  return null;
+}
 
 const EFFORT_LABELS: Readonly<Record<"low" | "medium" | "high" | "extra", string>> = {
   low: "Low",
@@ -204,7 +245,7 @@ export function formatModelDisplayName(
     }
   }
 
-  return core;
+  return formatModelByFamilyPattern(lower) ?? core;
 }
 
 /**
@@ -223,6 +264,99 @@ export function formatSessionModelEffort(
     return `${modelLabel} · ${effortLabel}`;
   }
   return modelLabel || effortLabel || "";
+}
+
+const HARNESS_DRIVER_ID = "nexum-harness";
+const HARNESS_PROVIDER_KINDS: ReadonlySet<ProviderConnectionView["kind"]> = new Set(["api_key", "cloud_iam", "local"]);
+
+export interface EffectiveSessionModelEffortInput {
+  driverId: string;
+  modelOverride?: string | null;
+  reasoningEffort?: string | null;
+  providerConnections: readonly ProviderConnectionView[];
+  /** プロバイダー既定値が不明な場合のモデル表示（例: `Claude Code CLI（既定）`）。 */
+  driverDefaultFallbackLabel: string;
+}
+
+export interface EffectiveSessionModelEffort {
+  modelDisplayName: string;
+  /** 実際に使われるモデル ID（明示指定はその ID、既定時は解決できた既定モデル ID、不明時は `null`）。 */
+  effectiveModelId: string | null;
+  providerId: string | null;
+  contextWindowTokens: number | null;
+  isDefaultModel: boolean;
+  effortLabel: string;
+  isDefaultEffort: boolean;
+  /** 推論レベル既定時に実際に適用される具体レベルの表示（不明時は `null`）。 */
+  defaultEffortLabel: string | null;
+}
+
+function findSessionProvider(
+  driverId: string,
+  modelOverride: string | undefined,
+  providers: readonly ProviderConnectionView[],
+): ProviderConnectionView | undefined {
+  if (driverId !== HARNESS_DRIVER_ID) {
+    return providers.find((p) => p.driver_id === driverId) ?? providers.find((p) => p.provider_id === driverId);
+  }
+  const separator = modelOverride?.indexOf("::") ?? -1;
+  if (modelOverride && separator >= 0) {
+    const providerId = modelOverride.slice(0, separator);
+    return providers.find((p) => p.provider_id === providerId);
+  }
+  return (
+    providers.find((p) => p.enabled && p.usable && HARNESS_PROVIDER_KINDS.has(p.kind)) ??
+    providers.find((p) => p.driver_id === HARNESS_DRIVER_ID && p.default_model_id)
+  );
+}
+
+/**
+ * セッションのモデル上書き・推論レベルとプロバイダー接続の既定値から、実際に適用される
+ * モデル表示名と推論レベル表示を解決する。未指定時は CLI 設定等から検出された既定値を具体名で返す。
+ */
+export function resolveEffectiveSessionModelEffort({
+  driverId,
+  modelOverride,
+  reasoningEffort,
+  providerConnections,
+  driverDefaultFallbackLabel,
+}: EffectiveSessionModelEffortInput): EffectiveSessionModelEffort {
+  const trimmed = modelOverride?.trim() || undefined;
+  const provider = findSessionProvider(driverId, trimmed, providerConnections);
+  const models = provider?.available_models ?? [];
+
+  let modelId: string | null;
+  let isDefaultModel: boolean;
+  if (trimmed) {
+    const separator = driverId === HARNESS_DRIVER_ID ? trimmed.indexOf("::") : -1;
+    modelId = separator >= 0 ? trimmed.slice(separator + 2) : trimmed;
+    isDefaultModel = false;
+  } else {
+    modelId =
+      provider?.default_model_id ?? models.find((m) => m.is_default)?.model_id ?? models[0]?.model_id ?? null;
+    isDefaultModel = true;
+  }
+  const descriptor = modelId ? models.find((m) => m.model_id === modelId) : undefined;
+  // 表示名を持たないカタログ項目は ID がそのまま入るため、命名規則で整形する。
+  const rawDescriptorName = descriptor?.display_name?.trim();
+  const descriptorName = rawDescriptorName && rawDescriptorName !== modelId ? rawDescriptorName : undefined;
+  const modelDisplayName = modelId
+    ? descriptorName || formatModelDisplayName(modelId, driverId)
+    : driverDefaultFallbackLabel;
+
+  const explicitEffort = formatReasoningEffort(reasoningEffort);
+  const defaultEffort = formatReasoningEffort(provider?.default_reasoning_effort);
+
+  return {
+    modelDisplayName,
+    effectiveModelId: modelId,
+    providerId: provider?.provider_id ?? null,
+    contextWindowTokens: descriptor?.context_window_tokens ?? null,
+    isDefaultModel,
+    effortLabel: explicitEffort ?? defaultEffort ?? formatReasoningEffort(null, true),
+    isDefaultEffort: explicitEffort === null,
+    defaultEffortLabel: defaultEffort,
+  };
 }
 
 /**

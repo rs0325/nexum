@@ -28,9 +28,7 @@ import { formatUserErrorMessage } from "../errors/formatUserError";
 import type { RemoteToolTab } from "../modals/RemoteToolsModal";
 import {
   formatDriverFallbackName,
-  formatModelDisplayName,
-  formatReasoningEffort,
-  formatSessionModelEffort,
+  resolveEffectiveSessionModelEffort,
 } from "../model-meta/modelMeta";
 import type { DockPanelRef } from "../views/dockTypes";
 import { Collapsible } from "./Collapsible";
@@ -345,6 +343,7 @@ export function Sidebar({
   const peerDriversByPeer = useCoreState((s) => s.peerDriversByPeer);
   const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
   const groupMode = useCoreState((s) => s.sidebarGroupMode);
+  const providerConnections = useCoreState((s) => s.providerConnections);
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<StatusTab>("active");
   const [addingWorkspace, setAddingWorkspace] = useState(false);
@@ -383,16 +382,35 @@ export function Sidebar({
     (peerId ? peerDriversByPeer[peerId]?.find((d) => d.driver_id === driverId)?.display_name : undefined) ??
     driverNames.get(driverId) ??
     formatDriverFallbackName(driverId);
-  const sessionModelTitle = (
+  /** 一覧行の表示・ツールチップ・アイコン判定用に、実際に適用されるモデルと推論レベルを解決する。 */
+  const sessionModelMeta = (
     session: { driver_id: string; model_override?: string | null; reasoning_effort?: string | null },
     peerId?: string,
   ) => {
     const driver = resolveDriverName(session.driver_id, peerId);
-    const trimmedModel = session.model_override?.trim();
-    const model = trimmedModel
-      ? formatModelDisplayName(trimmedModel, session.driver_id)
-      : t("agent.driverDefaultModel", { driver });
-    return `${driver} · ${model} · ${formatReasoningEffort(session.reasoning_effort, true)}`;
+    // ピアのセッションはピア側 CLI の設定で動くため、ローカルの既定値を当てはめない。
+    const effective = resolveEffectiveSessionModelEffort({
+      driverId: session.driver_id,
+      modelOverride: session.model_override,
+      reasoningEffort: session.reasoning_effort,
+      providerConnections: peerId ? [] : providerConnections,
+      driverDefaultFallbackLabel: driver,
+    });
+    const effortText = effective.isDefaultEffort ? effective.defaultEffortLabel : effective.effortLabel;
+    const modelTitle = !effective.effectiveModelId
+      ? t("agent.driverDefaultModel", { driver })
+      : effective.isDefaultModel
+        ? t("agent.resolvedDefault", { value: effective.modelDisplayName })
+        : effective.modelDisplayName;
+    const effortTitle =
+      effective.isDefaultEffort && effective.defaultEffortLabel
+        ? t("agent.resolvedDefault", { value: effective.effortLabel })
+        : effective.effortLabel;
+    return {
+      label: effortText ? `${effective.modelDisplayName} · ${effortText}` : effective.modelDisplayName,
+      title: `${driver} · ${modelTitle} · ${effortTitle}`,
+      modelId: effective.effectiveModelId ?? undefined,
+    };
   };
   const pendingBySession = useMemo(() => {
     const counts = new Map<string, number>();
@@ -889,6 +907,7 @@ export function Sidebar({
 
   const renderSession = (group: SidebarGroup, session: SessionSummary) => {
     const tone = sessionTone(session, timelines[session.session_id]);
+    const modelMeta = sessionModelMeta(session);
     const pending = pendingBySession.get(session.session_id) ?? 0;
     const workspace = workspaces[session.workspace_id];
     const project = session.project_id ? projectById.get(session.project_id) : undefined;
@@ -937,14 +956,9 @@ export function Sidebar({
                 <span className="nx-sb-session-title-text">{session.title}</span>
               </span>
               <span className="nx-sb-session-meta">
-                <ModelIcon model={session.model_override} driverId={session.driver_id} size={14} />
-                <span className="nx-sb-ellipsis nx-sb-model" title={sessionModelTitle(session)}>
-                  {formatSessionModelEffort(
-                    session.model_override,
-                    session.reasoning_effort,
-                    session.driver_id,
-                    session.model_override?.trim() ? undefined : resolveDriverName(session.driver_id),
-                  )}
+                <ModelIcon model={modelMeta.modelId} driverId={session.driver_id} size={14} />
+                <span className="nx-sb-ellipsis nx-sb-model" title={modelMeta.title}>
+                  {modelMeta.label}
                 </span>
                 {groupMode === "project" && workspace && <span className="nx-sb-ws-badge">{workspaceName(workspace)}</span>}
                 {branch && (
@@ -1126,6 +1140,7 @@ export function Sidebar({
 
   const renderPeerSession = ({ peer_id, session }: PeerSessionRecord) => {
     const tone = sessionTone(session, timelines[session.session_id]);
+    const modelMeta = sessionModelMeta(session, peer_id);
     const pending = peerPending.get(session.session_id) ?? 0;
     const workspaceLabel = peerWorkspaceNames.get(`${peer_id}:${session.workspace_id}`);
     const lastActivity = session.last_output_at_ms ?? session.updated_at_ms;
@@ -1155,14 +1170,9 @@ export function Sidebar({
                 <span className="nx-sb-session-title-text">{session.title}</span>
               </span>
               <span className="nx-sb-session-meta">
-                <ModelIcon model={session.model_override} driverId={session.driver_id} size={14} />
-                <span className="nx-sb-ellipsis nx-sb-model" title={sessionModelTitle(session, peer_id)}>
-                  {formatSessionModelEffort(
-                    session.model_override,
-                    session.reasoning_effort,
-                    session.driver_id,
-                    session.model_override?.trim() ? undefined : resolveDriverName(session.driver_id, peer_id),
-                  )}
+                <ModelIcon model={modelMeta.modelId} driverId={session.driver_id} size={14} />
+                <span className="nx-sb-ellipsis nx-sb-model" title={modelMeta.title}>
+                  {modelMeta.label}
                 </span>
                 {workspaceLabel && <span className="nx-sb-ws-badge">{workspaceLabel}</span>}
                 <span className="nx-sb-spacer" />

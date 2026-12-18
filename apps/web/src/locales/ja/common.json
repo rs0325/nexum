@@ -134,6 +134,7 @@
     "notFound": "このセッションは存在しません。",
     "loading": "会話履歴を読み込んでいます…",
     "driverDefaultModel": "{{driver}}（既定）",
+    "resolvedDefault": "{{value}}（既定）",
     "loadFailed": "会話履歴を取得できませんでした: {{message}}",
     "retry": "再試行",
     "emptyTimeline": "まだメッセージはありません。最初のプロンプトを送信してください。",

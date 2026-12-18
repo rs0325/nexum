@@ -195,4 +195,32 @@ describe("ModelPickerPopover", () => {
     );
     expect(trigger.querySelector(".nx-model-picker-label")?.textContent).toBe("Claude Code（既定）");
   });
+
+  it("既定の推論レベルが判明していればピルと Default 項目に具体レベルを示し、既定スタイルは保つ", () => {
+    const onSelectReasoning = vi.fn();
+    render(
+      <ModelPickerPopover
+        options={[option("claude-opus-5-5", "claude-cli")]}
+        onSelectModel={vi.fn()}
+        onSelectReasoning={onSelectReasoning}
+        fallbackModelLabel="Claude Opus 5.5"
+        defaultReasoningLabel="Medium"
+      />,
+    );
+    const trigger = document.querySelector<HTMLButtonElement>(".nx-model-picker-trigger")!;
+    const pill = trigger.querySelector<HTMLElement>(".nx-model-picker-reasoning-pill")!;
+    expect(trigger.querySelector(".nx-model-picker-label")?.textContent).toBe("Claude Opus 5.5");
+    expect(pill.textContent).toBe("Medium");
+    expect(pill.classList.contains("is-default")).toBe(true);
+    expect(pill.dataset.reasoning).toBe("default");
+    expect(trigger.title).toBe("Claude Opus 5.5 · 思考レベル: Medium");
+
+    fireEvent.click(trigger);
+    const radios = screen.getAllByRole("radio");
+    expect(radios[0].querySelector(".nx-mp-reasoning-label")?.textContent).toBe("Default (Medium)");
+    expect(radios[0].getAttribute("aria-checked")).toBe("true");
+    expect(radios[2].querySelector(".nx-mp-reasoning-label")?.textContent).toBe("Medium");
+    fireEvent.click(radios[0]);
+    expect(onSelectReasoning).toHaveBeenCalledWith("default");
+  });
 });

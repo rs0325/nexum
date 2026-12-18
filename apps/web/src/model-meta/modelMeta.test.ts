@@ -1,3 +1,4 @@
+import type { ProviderConnectionView } from "@nexum/rpc-types";
 import { describe, expect, it } from "vitest";
 import {
   computeContextUsagePercent,
@@ -8,6 +9,7 @@ import {
   formatSessionModelEffort,
   normalizeReasoningLevel,
   resolveContextWindowTokens,
+  resolveEffectiveSessionModelEffort,
 } from "./modelMeta";
 
 describe("modelMeta", () => {
@@ -104,13 +106,27 @@ describe("modelMeta", () => {
       expect(formatDriverFallbackName("custom-driver")).toBe("custom-driver");
     });
 
-    it("未知マイナー版・派生バリアントを別の既知モデル名へ誤吸収しない", () => {
-      expect(formatModelDisplayName("gpt-5.5")).toBe("gpt-5.5");
-      expect(formatModelDisplayName("gpt-5.4-mini")).toBe("gpt-5.4-mini");
-      expect(formatModelDisplayName("gpt-5.2-codex")).toBe("gpt-5.2-codex");
-      expect(formatModelDisplayName("claude-opus-4-7")).toBe("claude-opus-4-7");
-      expect(formatModelDisplayName("claude-sonnet-4-7")).toBe("claude-sonnet-4-7");
+    it("未知マイナー版・派生バリアントを別の既知モデル名へ誤吸収せず命名規則から整形する", () => {
+      expect(formatModelDisplayName("gpt-5.5")).toBe("GPT-5.5");
+      expect(formatModelDisplayName("gpt-5.4-mini")).toBe("GPT-5.4 mini");
+      expect(formatModelDisplayName("gpt-5.2-codex")).toBe("GPT-5.2 Codex");
+      expect(formatModelDisplayName("claude-opus-4-7")).toBe("Claude Opus 4.7");
+      expect(formatModelDisplayName("claude-sonnet-4-7")).toBe("Claude Sonnet 4.7");
       expect(formatModelDisplayName("o3-deep-research")).toBe("o3-deep-research");
+    });
+
+    it("新しい Claude / GPT / Gemini 系列をファミリー命名規則で整形する", () => {
+      expect(formatModelDisplayName("claude-opus-5-5")).toBe("Claude Opus 5.5");
+      expect(formatModelDisplayName("claude-fable-5.2-latest")).toBe("Claude Fable 5.2");
+      expect(formatModelDisplayName("claude-sonnet-5-5[1m]")).toBe("Claude Sonnet 5.5 (1M)");
+      expect(formatModelDisplayName("claude-haiku-5-5-2m")).toBe("Claude Haiku 5.5 (2M)");
+      expect(formatModelDisplayName("claude-opus-5-20270101")).toBe("Claude Opus 5");
+      expect(formatModelDisplayName("claude-opus-5-5:1m")).toBe("Claude Opus 5.5 (1M)");
+      expect(formatModelDisplayName("gpt-6-luna")).toBe("GPT-6 Luna");
+      expect(formatModelDisplayName("gpt-6.3-astra")).toBe("GPT-6.3 Astra");
+      expect(formatModelDisplayName("openai::gpt-6.1-nano-2026-05-01")).toBe("GPT-6.1 nano");
+      expect(formatModelDisplayName("gemini-3.0-pro")).toBe("Gemini 3.0 Pro");
+      expect(formatModelDisplayName("gemini-3-flash-preview")).toBe("Gemini 3 Flash Preview");
     });
 
     it("未知モデルは元 ID をそのまま表示し、プリセット表示名があれば優先する", () => {
@@ -172,6 +188,135 @@ describe("modelMeta", () => {
       expect(computeContextUsagePercent(10_000, Number.POSITIVE_INFINITY)).toBeNull();
       expect(computeContextUsagePercent(Number.NaN, 200_000)).toBeNull();
       expect(computeContextUsagePercent(null, 200_000)).toBeNull();
+    });
+  });
+
+  describe("resolveEffectiveSessionModelEffort", () => {
+    const provider = (overrides: Partial<ProviderConnectionView>): ProviderConnectionView => ({
+      provider_id: "claude-cli",
+      driver_id: "claude-cli",
+      kind: "plan_cli",
+      auth_layer: "plan_cli",
+      default_display_name: "Claude Code CLI",
+      display_name: "Claude Code CLI",
+      enabled: true,
+      usable: true,
+      installed: true,
+      update_supported: false,
+      usage_access_enabled: true,
+      has_api_key: false,
+      auth_status: { status: "authenticated" },
+      available_models: [
+        {
+          model_id: "claude-opus-5-5",
+          display_name: "Claude Opus 5.5",
+          provider_id: "claude-cli",
+          driver_id: "claude-cli",
+          supports_reasoning: true,
+          context_window_tokens: 1_000_000,
+          is_default: true,
+          source: "live_probe",
+        },
+      ],
+      checked_at_ms: 0,
+      ...overrides,
+    });
+    const base = { driverId: "claude-cli", driverDefaultFallbackLabel: "Claude Code CLI（既定）" };
+
+    it("未指定時は CLI 既定モデルと既定推論レベルを具体名で返す", () => {
+      const resolved = resolveEffectiveSessionModelEffort({
+        ...base,
+        providerConnections: [provider({ default_model_id: "claude-opus-5-5", default_reasoning_effort: "medium" })],
+      });
+      expect(resolved).toEqual({
+        modelDisplayName: "Claude Opus 5.5",
+        effectiveModelId: "claude-opus-5-5",
+        providerId: "claude-cli",
+        contextWindowTokens: 1_000_000,
+        isDefaultModel: true,
+        effortLabel: "Medium",
+        isDefaultEffort: true,
+        defaultEffortLabel: "Medium",
+      });
+    });
+
+    it("明示指定はプロバイダー既定より優先し、カタログ外モデルは命名規則で整形する", () => {
+      const resolved = resolveEffectiveSessionModelEffort({
+        ...base,
+        modelOverride: " claude-sonnet-5-5 ",
+        reasoningEffort: "xhigh",
+        providerConnections: [provider({ default_reasoning_effort: "medium" })],
+      });
+      expect(resolved.modelDisplayName).toBe("Claude Sonnet 5.5");
+      expect(resolved.effectiveModelId).toBe("claude-sonnet-5-5");
+      expect(resolved.isDefaultModel).toBe(false);
+      expect(resolved.effortLabel).toBe("Extra");
+      expect(resolved.isDefaultEffort).toBe(false);
+      expect(resolved.defaultEffortLabel).toBe("Medium");
+    });
+
+    it("表示名が ID のままのカタログ項目は命名規則で整形する", () => {
+      const resolved = resolveEffectiveSessionModelEffort({
+        ...base,
+        providerConnections: [
+          provider({
+            default_model_id: "claude-fable-5-2",
+            available_models: [
+              {
+                model_id: "claude-fable-5-2",
+                display_name: "claude-fable-5-2",
+                provider_id: "claude-cli",
+                driver_id: "claude-cli",
+                supports_reasoning: true,
+                is_default: true,
+                source: "live_probe",
+              },
+            ],
+          }),
+        ],
+      });
+      expect(resolved.modelDisplayName).toBe("Claude Fable 5.2");
+    });
+
+    it("プロバイダー情報が無ければドライバー既定ラベルと Default へフォールバックする", () => {
+      const resolved = resolveEffectiveSessionModelEffort({ ...base, providerConnections: [] });
+      expect(resolved.modelDisplayName).toBe("Claude Code CLI（既定）");
+      expect(resolved.effectiveModelId).toBeNull();
+      expect(resolved.effortLabel).toBe("Default");
+      expect(resolved.isDefaultEffort).toBe(true);
+    });
+
+    it("内蔵ハーネスは provider::model のプロバイダー、未指定時は利用可能な API プロバイダーを参照する", () => {
+      const openai = provider({
+        provider_id: "openai",
+        driver_id: "nexum-harness",
+        kind: "api_key",
+        default_model_id: "gpt-5.4",
+        available_models: [],
+      });
+      const anthropic = provider({
+        provider_id: "anthropic",
+        driver_id: "nexum-harness",
+        kind: "api_key",
+        available_models: [],
+        default_model_id: "claude-opus-4-6",
+      });
+      const explicit = resolveEffectiveSessionModelEffort({
+        driverId: "nexum-harness",
+        modelOverride: "anthropic::claude-sonnet-4-6",
+        providerConnections: [openai, anthropic],
+        driverDefaultFallbackLabel: "Harness",
+      });
+      expect(explicit.providerId).toBe("anthropic");
+      expect(explicit.effectiveModelId).toBe("claude-sonnet-4-6");
+      expect(explicit.modelDisplayName).toBe("Claude Sonnet 4.6");
+      const fallback = resolveEffectiveSessionModelEffort({
+        driverId: "nexum-harness",
+        providerConnections: [provider({}), openai, anthropic],
+        driverDefaultFallbackLabel: "Harness",
+      });
+      expect(fallback.providerId).toBe("openai");
+      expect(fallback.modelDisplayName).toBe("GPT-5.4");
     });
   });
 

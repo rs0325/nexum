@@ -165,6 +165,14 @@ pub struct ProviderConnectionView {
     pub login_command_hint: Option<String>,
     #[serde(default)]
     pub available_models: Vec<ProviderModelDescriptor>,
+    // CLI 設定やカタログから解決された実際の既定モデル ID（未指定セッション実行時の既定値）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_model_id: Option<String>,
+    // CLI 設定やカタログから解決された実際の既定推論レベル（`"low" | "medium" | "high" | "extra"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_reasoning_effort: Option<String>,
     #[ts(type = "number")]
     pub checked_at_ms: u64,
 }
@@ -334,6 +342,8 @@ mod tests {
                 is_default: true,
                 source: "driver_catalog".to_owned(),
             }],
+            default_model_id: Some("gpt-5.4".to_owned()),
+            default_reasoning_effort: Some("medium".to_owned()),
             checked_at_ms: 1_700_000_000_000,
         };
 
@@ -392,6 +402,8 @@ mod tests {
         assert!(!view.update_supported);
         assert_eq!(view.update_command_label, None);
         assert_eq!(view.models_source, None);
+        assert_eq!(view.default_model_id, None);
+        assert_eq!(view.default_reasoning_effort, None);
 
         let params = ProviderCliUpdateParams {
             provider_id: "claude-cli".to_owned(),

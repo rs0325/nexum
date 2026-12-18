@@ -3,6 +3,7 @@ import type {
   PeerGroupStatusResult,
   PeerMemberSummary,
   ProjectRecord,
+  ProviderConnectionView,
   SessionSummary,
   WorkspaceRecord,
   WsServerEnvelope,
@@ -690,6 +691,35 @@ describe("Sidebar v1.5", () => {
     await renderSidebar();
     expect(card("Fix login").querySelector<HTMLElement>(".nx-sb-model")?.title).toBe("Claude Code · Claude Opus 4.6 · High");
     expect(card("Refactor api").querySelector<HTMLElement>(".nx-sb-model")?.title).toBe("Codex · Codex（既定） · Default");
+  });
+
+  it("プロバイダー接続の既定値が判明していれば、モデル未指定の行に具体的な既定モデルと推論レベルを示す", async () => {
+    const codex: ProviderConnectionView = {
+      provider_id: "codex",
+      driver_id: "codex",
+      kind: "plan_cli",
+      auth_layer: "plan_cli",
+      default_display_name: "Codex",
+      display_name: "Codex",
+      enabled: true,
+      usable: true,
+      installed: true,
+      update_supported: false,
+      usage_access_enabled: true,
+      has_api_key: false,
+      auth_status: { status: "authenticated" },
+      available_models: [],
+      default_model_id: "gpt-6-luna",
+      default_reasoning_effort: "medium",
+      checked_at_ms: 1,
+    };
+    const { store } = await renderSidebar({ "provider.connections.list": () => ({ providers: [codex], checked_at_ms: 1 }) });
+    await act(() => store.loadProviderConnections());
+    const model = card("Refactor api").querySelector<HTMLElement>(".nx-sb-model")!;
+    expect(model.textContent).toBe("GPT-6 Luna · Medium");
+    expect(model.title).toBe("Codex · GPT-6 Luna（既定） · Medium（既定）");
+    expect(card("Refactor api").querySelector("[data-model-brand]")?.getAttribute("data-model-brand")).toBe("openai");
+    expect(card("Fix login").querySelector(".nx-sb-model")?.textContent).toBe("Claude Opus 4.6 · High");
   });
 
   it("ピアセッションやドライバー未取得時も整形済みドライバー名・モデル・Effort をツールチップへ出す", async () => {

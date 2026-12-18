@@ -205,7 +205,7 @@ describe("AgentSessionPanel", () => {
     });
     const header = document.querySelector<HTMLElement>(".agent-header")!;
     expect(header.querySelector("svg")).toBeTruthy();
-    expect(header.textContent).toContain("Claude Code · claude-opus-5-5");
+    expect(header.textContent).toContain("Claude Code · Claude Opus 5.5");
     expect(header.querySelector('[data-timing="running"]')!.textContent).toMatch(/^実行中 01:0\d$/);
     const lastOutput = header.querySelector<HTMLElement>('[data-timing="last-output"]')!;
     expect(lastOutput.textContent).toMatch(/^最終出力 00:0\d前$/);
@@ -1311,8 +1311,8 @@ describe("AgentSessionPanel", () => {
     expect(trigger.title).toBe("Gemini 2.5 Pro · 思考レベル: Low");
   });
 
-  it("モデル・推論レベル未指定でもヘッダとピッカーにドライバー既定と Default を常に示す", async () => {
-    await mount("claude-cli");
+  it("モデル・推論レベル未指定で既定値が不明ならヘッダとピッカーにドライバー既定と Default を常に示す", async () => {
+    await mount("claude-cli", { handlers: { "provider.connections.list": () => ({ providers: [], checked_at_ms: 1 }) } });
     const badge = document.querySelector<HTMLElement>(".agent-header [data-model-effort-badge]")!;
     expect(badge.querySelector(".agent-model-badge-name")!.textContent).toBe("Claude Code（既定）");
     const effort = badge.querySelector<HTMLElement>(".agent-model-badge-effort")!;
@@ -1321,6 +1321,26 @@ describe("AgentSessionPanel", () => {
     const trigger = document.querySelector<HTMLElement>(".nx-model-picker-trigger")!;
     expect(trigger.querySelector(".nx-model-picker-label")!.textContent).toBe("Claude Code（既定）");
     expect(trigger.querySelector(".nx-model-picker-reasoning-pill")!.textContent).toBe("Default");
+  });
+
+  it("モデル・推論レベル未指定でも CLI の既定モデルと既定推論レベルを具体名で示す", async () => {
+    const claude = connection("claude-cli", "claude-cli", ["Opus 5.5", "Sonnet 5.5"], {
+      default_model_id: "claude-sonnet-5-5",
+      default_reasoning_effort: "medium",
+    });
+    await mount("claude-cli", {
+      handlers: { "provider.connections.list": () => ({ providers: [claude, ...CONNECTIONS.slice(1)], checked_at_ms: 1 }) },
+    });
+    const badge = document.querySelector<HTMLElement>(".agent-header [data-model-effort-badge]")!;
+    await waitFor(() => expect(badge.querySelector(".agent-model-badge-name")!.textContent).toBe("Sonnet 5.5"));
+    const effort = badge.querySelector<HTMLElement>(".agent-model-badge-effort")!;
+    expect(effort.textContent).toBe("Medium");
+    expect(effort.classList.contains("is-default")).toBe(true);
+    expect(effort.dataset.reasoning).toBe("default");
+    expect(badge.title).toBe("Claude Code · Sonnet 5.5（既定） · 思考レベル: Medium（既定）");
+    const trigger = modelTrigger();
+    expect(trigger.querySelector(".nx-model-picker-label")!.textContent).toBe("Sonnet 5.5");
+    expect(trigger.querySelector(".nx-model-picker-reasoning-pill")!.textContent).toBe("Medium");
   });
 
   it("アクセス権ピッカーで 5 段階を表示し、選択すると session.update で即時保存する", async () => {
