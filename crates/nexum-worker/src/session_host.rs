@@ -21,6 +21,7 @@ use nexum_core::presets::{DriverProtocol, load_builtin_external_agents, load_bui
 use nexum_core::secrets::{InMemorySecretStore, SecretStore, SecretString};
 use nexum_drivers::acp::AcpDriver;
 use nexum_drivers::claude::ClaudeCliDriver;
+use nexum_drivers::codex_app_server::CodexAppServerDriver;
 use nexum_drivers::mock::MockDriver;
 use nexum_harness::dag::BUILTIN_HARNESS_DRIVER_ID;
 use nexum_harness::driver::{CompactionRecorder, NexumHarnessDriver, WorkspaceRootResolver};
@@ -479,6 +480,7 @@ pub async fn run_session_host(
     let mut drivers: HashMap<String, Arc<dyn AgentDriver>> = HashMap::new();
     let mut acp_drivers: HashMap<String, Arc<AcpDriver>> = HashMap::new();
     let mut claude_drivers: HashMap<String, Arc<ClaudeCliDriver>> = HashMap::new();
+    let mut codex_drivers: HashMap<String, Arc<CodexAppServerDriver>> = HashMap::new();
     for preset in load_builtin_external_agents() {
         let driver: Arc<dyn AgentDriver> = match preset.protocol {
             DriverProtocol::Acp => {
@@ -489,6 +491,11 @@ pub async fn run_session_host(
             DriverProtocol::ClaudeCli => {
                 let d = Arc::new(ClaudeCliDriver::from_preset(preset));
                 claude_drivers.insert(d.driver_id().to_owned(), Arc::clone(&d));
+                d
+            }
+            DriverProtocol::CodexAppServer => {
+                let d = Arc::new(CodexAppServerDriver::from_preset(preset));
+                codex_drivers.insert(d.driver_id().to_owned(), Arc::clone(&d));
                 d
             }
         };
@@ -837,6 +844,10 @@ pub async fn run_session_host(
                                                         claude_drivers.get(&driver_id)
                                                     {
                                                         claude.apply_runtime_override(ov);
+                                                    } else if let Some(codex) =
+                                                        codex_drivers.get(&driver_id)
+                                                    {
+                                                        codex.apply_runtime_override(ov);
                                                     }
                                                 }
                                                 driver.start_session(spec, tx).await

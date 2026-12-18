@@ -3,19 +3,17 @@
 
 [[drivers]]
 id = "acp:codex"
-display_name = "Codex (ACP)"
-protocol = "acp"
+display_name = "Codex"
+protocol = "codex_app_server"
 auth_layer = "plan_cli"
-command = "codex-acp"
-args = []
+command = "codex"
+args = ["app-server"]
 supports_native_resume = true
 supports_fork_session = false
 home_dir_env = "CODEX_HOME"
 default_home_dir = "~/.codex"
 login_hint = "codex login"
-version_fallback_command = "codex"
-npm_package = "@agentclientprotocol/codex-acp"
-version_npm_package = "@openai/codex"
+npm_package = "@openai/codex"
 
 [[drivers.models]]
 model_id = "gpt-5.4"

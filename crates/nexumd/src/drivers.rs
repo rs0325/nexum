@@ -9,11 +9,13 @@ use nexum_core::presets::{DriverProtocol, load_builtin_external_agents};
 use nexum_drivers::DriverRuntimeOverride;
 use nexum_drivers::acp::AcpDriver;
 use nexum_drivers::claude::ClaudeCliDriver;
+use nexum_drivers::codex_app_server::CodexAppServerDriver;
 
 #[derive(Clone)]
 enum OverrideTarget {
     Acp(Arc<AcpDriver>),
     Claude(Arc<ClaudeCliDriver>),
+    CodexAppServer(Arc<CodexAppServerDriver>),
 }
 
 #[derive(Clone)]
@@ -56,6 +58,15 @@ impl DriverRegistry {
                     registry.register_entry(RegisteredDriver {
                         driver,
                         override_target: Some(OverrideTarget::Claude(concrete)),
+                        default_home_dir_env,
+                    });
+                }
+                DriverProtocol::CodexAppServer => {
+                    let concrete = Arc::new(CodexAppServerDriver::from_preset(preset));
+                    let driver: Arc<dyn AgentDriver> = concrete.clone();
+                    registry.register_entry(RegisteredDriver {
+                        driver,
+                        override_target: Some(OverrideTarget::CodexAppServer(concrete)),
                         default_home_dir_env,
                     });
                 }
@@ -127,6 +138,9 @@ impl DriverRegistry {
                 OverrideTarget::Acp(acp) => acp.apply_runtime_override(override_cfg.clone()),
                 OverrideTarget::Claude(claude) => {
                     claude.apply_runtime_override(override_cfg.clone())
+                }
+                OverrideTarget::CodexAppServer(codex) => {
+                    codex.apply_runtime_override(override_cfg.clone())
                 }
             }
         }

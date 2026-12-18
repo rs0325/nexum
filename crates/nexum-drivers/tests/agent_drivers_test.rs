@@ -20,6 +20,7 @@ use nexum_core::id::new_id;
 use nexum_core::presets::{DriverProtocol, load_builtin_external_agents};
 use nexum_drivers::acp::AcpDriver;
 use nexum_drivers::claude::ClaudeCliDriver;
+use nexum_drivers::codex_app_server::CodexAppServerDriver;
 use nexum_drivers::mock::{MockDriver, MockDriverConfig};
 use tokio::sync::mpsc;
 
@@ -851,6 +852,11 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
             }
             DriverProtocol::ClaudeCli => {
                 let d = ClaudeCliDriver::from_preset(preset.clone());
+                assert_eq!(d.driver_id(), preset.id);
+                assert_eq!(d.capabilities().auth_layer, AuthLayer::PlanCli);
+            }
+            DriverProtocol::CodexAppServer => {
+                let d = CodexAppServerDriver::from_preset(preset.clone());
                 assert_eq!(d.driver_id(), preset.id);
                 assert_eq!(d.capabilities().auth_layer, AuthLayer::PlanCli);
             }
