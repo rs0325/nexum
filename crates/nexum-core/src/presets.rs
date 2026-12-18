@@ -19,6 +19,7 @@ const HARNESS_COMPACTION_PROMPT_MD: &str =
 pub enum DriverProtocol {
     Acp,
     ClaudeCli,
+    CodexAppServer,
 }
 
 /// 外部エージェント専用モデルカタログのプリセット定義。
@@ -238,19 +239,17 @@ mod tests {
         );
 
         let codex = presets.iter().find(|p| p.id == "acp:codex").unwrap();
-        assert_eq!(codex.protocol, DriverProtocol::Acp);
-        assert_eq!(codex.command, "codex-acp");
-        assert!(codex.args.is_empty());
+        assert_eq!(codex.display_name, "Codex");
+        assert_eq!(codex.protocol, DriverProtocol::CodexAppServer);
+        assert_eq!(codex.command, "codex");
+        assert_eq!(codex.args, vec!["app-server".to_owned()]);
         assert_eq!(codex.home_dir_env.as_deref(), Some("CODEX_HOME"));
         assert_eq!(codex.default_home_dir.as_deref(), Some("~/.codex"));
         assert_eq!(codex.login_hint.as_deref(), Some("codex login"));
-        assert_eq!(codex.version_fallback_command.as_deref(), Some("codex"));
+        assert_eq!(codex.version_fallback_command, None);
         assert_eq!(codex.update_args, None);
-        assert_eq!(
-            codex.npm_package.as_deref(),
-            Some("@agentclientprotocol/codex-acp")
-        );
-        assert_eq!(codex.version_npm_package.as_deref(), Some("@openai/codex"));
+        assert_eq!(codex.npm_package.as_deref(), Some("@openai/codex"));
+        assert_eq!(codex.version_npm_package, None);
         assert_eq!(codex.models_args, None);
         assert!(
             codex

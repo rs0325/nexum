@@ -4,6 +4,7 @@
 
 pub mod acp;
 pub mod claude;
+pub mod codex_app_server;
 pub mod mock;
 pub mod pty;
 pub mod runtime_override;

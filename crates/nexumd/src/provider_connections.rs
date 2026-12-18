@@ -3384,7 +3384,9 @@ fn is_claude_cli_preset(preset: &ExternalAgentPreset) -> bool {
 }
 
 fn is_codex_cli_preset(preset: &ExternalAgentPreset) -> bool {
-    preset.id == "acp:codex" || preset.home_dir_env.as_deref() == Some("CODEX_HOME")
+    preset.protocol == nexum_core::presets::DriverProtocol::CodexAppServer
+        || preset.id == "acp:codex"
+        || preset.home_dir_env.as_deref() == Some("CODEX_HOME")
 }
 
 /// プリセット種別に応じて CLI のローカル設定・モデルカタログを読み取る（秘密情報ファイルは読まない）。
@@ -5588,7 +5590,7 @@ mod tests {
                 &service.latest_version_cache,
                 &service.cache_generation,
                 cur_gen,
-                "@agentclientprotocol/codex-acp",
+                "@openai/codex",
                 Some("v0.9.0".to_owned()),
                 2000,
             )
@@ -5615,7 +5617,7 @@ mod tests {
                 .latest_version_cache
                 .read()
                 .await
-                .contains_key("@agentclientprotocol/codex-acp")
+                .contains_key("@openai/codex")
         );
         assert!(
             !service
@@ -6058,5 +6060,43 @@ mod tests {
             derive_model_display_name("oモデル-テスト"),
             "Oモデル テスト"
         );
+    }
+
+    #[test]
+    fn codex_app_server_protocol_preset_is_recognized_and_resolves_npm_update() {
+        let preset = ExternalAgentPreset {
+            id: "custom:codex-native".to_owned(),
+            display_name: "Codex Native".to_owned(),
+            protocol: nexum_core::presets::DriverProtocol::CodexAppServer,
+            auth_layer: AuthLayer::PlanCli,
+            command: "codex".to_owned(),
+            args: vec!["app-server".to_owned()],
+            supports_native_resume: true,
+            supports_fork_session: false,
+            home_dir_env: None,
+            default_home_dir: None,
+            login_hint: Some("codex login".to_owned()),
+            version_fallback_command: None,
+            update_args: None,
+            npm_package: Some("@openai/codex".to_owned()),
+            version_npm_package: None,
+            models_args: None,
+            models: Vec::new(),
+        };
+
+        assert!(is_codex_cli_preset(&preset));
+        assert!(!is_claude_cli_preset(&preset));
+        assert_eq!(
+            select_version_npm_package(&preset, true, false),
+            Some("@openai/codex")
+        );
+
+        let fake_codex = PathBuf::from("/usr/local/bin/codex");
+        let fake_npm = PathBuf::from("/usr/local/bin/npm");
+        let plan = resolve_cli_update_plan(&preset, Some(&fake_codex), false, Some(&fake_npm))
+            .expect("npm update plan for CodexAppServer");
+        assert_eq!(plan.args, vec!["install", "-g", "@openai/codex@latest"]);
+        assert_eq!(plan.command_display, "npm install -g @openai/codex@latest");
+        assert!(resolve_cli_update_plan(&preset, None, false, Some(&fake_npm)).is_none());
     }
 }
