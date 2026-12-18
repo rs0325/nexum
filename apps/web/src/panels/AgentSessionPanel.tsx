@@ -78,10 +78,10 @@ import {
   formatCompactTokenCount,
   formatDriverFallbackName,
   formatModelDisplayName,
-  formatReasoningEffort,
   formatSessionModelEffort,
   normalizeReasoningLevel,
   resolveContextWindowTokens,
+  resolveEffectiveSessionModelEffort,
 } from "../model-meta/modelMeta";
 import { RichMessageView } from "../rich-message";
 import { copyToClipboard } from "../rich-message/clipboardFormatters";
@@ -1147,9 +1147,13 @@ export function AgentSessionPanel({
     for (const provider of providerConnections) {
       if (isPeerSession ? !peerDrivers.has(provider.driver_id) : !(provider.enabled && provider.usable)) continue;
       for (const model of provider.available_models) {
+        const rawName = model.display_name.trim();
         push({
           id: model.model_id,
-          displayName: model.display_name,
+          displayName:
+            rawName && rawName !== model.model_id
+              ? rawName
+              : formatModelDisplayName(model.model_id, provider.driver_id),
           providerId: provider.provider_id,
           providerName: provider.display_name,
           driverId: provider.driver_id,
@@ -1222,32 +1226,50 @@ export function AgentSessionPanel({
   const usage = timeline ? totalUsage(timeline) : null;
   const contextUsage = timeline ? latestContextUsage(timeline) : null;
   const harnessModel = parseHarnessModelOverride(session.driver_id, session.model_override);
+  const driverName =
+    drivers.find((driver) => driver.driver_id === session.driver_id)?.display_name ??
+    formatDriverFallbackName(session.driver_id);
+  const trimmedModelOverride = session.model_override?.trim();
+  // ピアのセッションはピア側 CLI の設定で動くため、ローカルの既定値を当てはめない。
+  const effective = resolveEffectiveSessionModelEffort({
+    driverId: session.driver_id,
+    modelOverride: session.model_override,
+    reasoningEffort: session.reasoning_effort,
+    providerConnections: isPeerSession ? [] : providerConnections,
+    driverDefaultFallbackLabel: t("agent.driverDefaultModel", { driver: driverName }),
+  });
   const presetWindow = providerPresets
     .filter((preset) => !harnessModel.providerId || preset.provider_id === harnessModel.providerId)
     .flatMap((preset) => preset.models)
     .find((model) => model.model_id === harnessModel.modelId)?.context_window_tokens;
-  const contextLimit = resolveContextWindowTokens(session.model_override, session.driver_id, presetWindow);
+  const contextLimit = trimmedModelOverride
+    ? resolveContextWindowTokens(session.model_override, session.driver_id, presetWindow)
+    : resolveContextWindowTokens(effective.effectiveModelId, session.driver_id, effective.contextWindowTokens);
   const contextIndicator = <ContextUsageIndicator usage={contextUsage} limit={contextLimit} total={usage} />;
   const modelEffort =
     session.model_override || session.reasoning_effort
       ? formatSessionModelEffort(session.model_override, session.reasoning_effort)
       : "";
   const staging = attachments.some((item) => item.staging);
-  const driverName =
-    drivers.find((driver) => driver.driver_id === session.driver_id)?.display_name ??
-    formatDriverFallbackName(session.driver_id);
   const selectedModelOption = modelOptions.find(
     (option) =>
       option.id === harnessModel.modelId &&
       option.driverId === session.driver_id &&
       (!harnessModel.providerId || option.providerId === harnessModel.providerId),
   );
-  const fallbackModelLabel = t("agent.driverDefaultModel", { driver: driverName });
-  const trimmedModelOverride = session.model_override?.trim();
-  const currentModelLabel =
-    selectedModelOption?.displayName ??
-    (trimmedModelOverride ? formatModelDisplayName(trimmedModelOverride, session.driver_id) : fallbackModelLabel);
-  const currentEffortLabel = formatReasoningEffort(session.reasoning_effort, true);
+  const currentModelLabel = selectedModelOption?.displayName ?? effective.modelDisplayName;
+  const modelTitle =
+    effective.isDefaultModel && effective.effectiveModelId
+      ? t("agent.resolvedDefault", { value: currentModelLabel })
+      : currentModelLabel;
+  const effortTitle =
+    effective.isDefaultEffort && effective.defaultEffortLabel
+      ? t("agent.resolvedDefault", { value: effective.effortLabel })
+      : effective.effortLabel;
+  const headerModelId = harnessModel.modelId ?? effective.effectiveModelId ?? undefined;
+  const headerProviderId =
+    harnessModel.providerId ??
+    (!trimmedModelOverride && session.driver_id === HARNESS_DRIVER_ID ? effective.providerId ?? undefined : undefined);
 
   const submit = async () => {
     const text = prompt.trim();
@@ -1406,7 +1428,7 @@ export function AgentSessionPanel({
     >
       <header className="agent-header">
         <span className="tone-dot" data-tone={tone} />
-        <ModelIcon model={harnessModel.modelId} provider={harnessModel.providerId} driverId={session.driver_id} size={18} />
+        <ModelIcon model={headerModelId} provider={headerProviderId} driverId={session.driver_id} size={18} />
         <div className="agent-heading">
           <h2>{session.title}</h2>
           <span className="agent-sub mono">
@@ -1426,14 +1448,14 @@ export function AgentSessionPanel({
         <span
           className="agent-model-badge"
           data-model-effort-badge="true"
-          title={`${driverName} · ${currentModelLabel} · ${t("composer.reasoningEffort")}: ${currentEffortLabel}`}
+          title={`${driverName} · ${modelTitle} · ${t("composer.reasoningEffort")}: ${effortTitle}`}
         >
           <span className="agent-model-badge-name">{currentModelLabel}</span>
           <span
             className={normalizedEffort === "default" ? "agent-model-badge-effort is-default" : "agent-model-badge-effort"}
             data-reasoning={normalizedEffort}
           >
-            {currentEffortLabel}
+            {effective.effortLabel}
           </span>
         </span>
         <SessionTiming running={running} startedAtMs={session.last_turn_started_at_ms} lastOutputAtMs={session.last_output_at_ms} />
@@ -1650,8 +1672,11 @@ export function AgentSessionPanel({
             onSelectReasoning={selectReasoning}
             disabled={composerDisabled || running || settingAction.pending}
             fallbackDriverId={session.driver_id}
+            fallbackModelId={effective.effectiveModelId ?? undefined}
+            fallbackProviderId={headerProviderId}
             onOpenProviderSettings={isPeerSession ? undefined : shellActions?.openProviderSettings}
-            fallbackModelLabel={fallbackModelLabel}
+            fallbackModelLabel={effective.modelDisplayName}
+            defaultReasoningLabel={effective.defaultEffortLabel ?? undefined}
             disabledTitle={running ? t("composer.modelLockedWhileRunning") : undefined}
           />
           <PermissionModePicker

@@ -31,10 +31,16 @@ export interface ModelPickerPopoverProps {
   defaultOpen?: boolean;
   /** 選択中モデルが候補外のとき、トリガーのアイコン判定に使うドライバー ID。 */
   fallbackDriverId?: string;
+  /** モデル未選択時にトリガーのアイコン判定へ使う解決済み既定モデル ID。 */
+  fallbackModelId?: string;
+  /** モデル未選択時にトリガーのアイコン判定へ使う解決済み既定プロバイダー ID。 */
+  fallbackProviderId?: string;
   /** 指定時、利用可能なモデルが 0 件ならプロバイダー設定を開く導線を出す。 */
   onOpenProviderSettings?: () => void;
   /** モデル未選択時にトリガーへ表示するラベル（例: ドライバーの既定モデル）。 */
   fallbackModelLabel?: string;
+  /** 推論レベル `default` が実際に解決される具体レベルの表示（例: `Medium`）。 */
+  defaultReasoningLabel?: string;
   /** 無効時にトリガーのツールチップへ示す理由。 */
   disabledTitle?: string;
 }
@@ -66,8 +72,11 @@ export function ModelPickerPopover({
   disabled = false,
   defaultOpen = false,
   fallbackDriverId,
+  fallbackModelId,
+  fallbackProviderId,
   onOpenProviderSettings,
   fallbackModelLabel,
+  defaultReasoningLabel,
   disabledTitle,
 }: ModelPickerPopoverProps) {
   const { t } = useTranslation();
@@ -213,13 +222,17 @@ export function ModelPickerPopover({
   const formattedSelectedModel = trimmedSelectedModelId ? formatModelDisplayName(trimmedSelectedModelId) : "";
   const triggerLabel =
     selectedOption?.displayName ?? (formattedSelectedModel || fallbackModelLabel || t("composer.modelSelect"));
-  const reasoningLabel = REASONING_LEVELS.find((level) => level.value === selectedReasoning)?.label ?? selectedReasoning;
+  const reasoningLabel =
+    (selectedReasoning === "default" && defaultReasoningLabel) ||
+    (REASONING_LEVELS.find((level) => level.value === selectedReasoning)?.label ?? selectedReasoning);
   const triggerTitle =
     disabled && disabledTitle ? disabledTitle : `${triggerLabel} · ${t("composer.reasoningEffort")}: ${reasoningLabel}`;
   const triggerDriverId = selectedOption?.driverId ?? fallbackDriverId;
+  const triggerModelId = selectedModelId ?? fallbackModelId;
+  const triggerProviderId = selectedOption?.providerId ?? fallbackProviderId;
   const triggerBrand = resolveModelBrand({
-    model: selectedModelId,
-    provider: selectedOption?.providerId,
+    model: triggerModelId,
+    provider: triggerProviderId,
     driverId: triggerDriverId,
   });
 
@@ -235,8 +248,8 @@ export function ModelPickerPopover({
         onClick={() => setOpen((prev) => !prev)}
       >
         <ModelIcon
-          model={selectedModelId}
-          provider={selectedOption?.providerId ?? triggerBrand}
+          model={triggerModelId}
+          provider={triggerProviderId ?? triggerBrand}
           driverId={triggerDriverId}
           size={16}
         />
@@ -406,7 +419,11 @@ export function ModelPickerPopover({
                   className={checked ? "nx-mp-reasoning-item is-selected" : "nx-mp-reasoning-item"}
                   onClick={() => onSelectReasoning?.(level.value)}
                 >
-                  <span className="nx-mp-reasoning-label">{level.label}</span>
+                  <span className="nx-mp-reasoning-label">
+                    {level.value === "default" && defaultReasoningLabel
+                      ? `${level.label} (${defaultReasoningLabel})`
+                      : level.label}
+                  </span>
                   <span className="nx-mp-reasoning-hint muted">{level.hint}</span>
                 </button>
               );

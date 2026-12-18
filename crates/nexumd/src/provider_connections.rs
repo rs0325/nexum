@@ -640,6 +640,20 @@ pub fn redact_view_for_remote(view: &mut ProviderConnectionView) {
     view.home_dir_override = None;
     view.update_supported = false;
     view.update_command_label = None;
+    if view
+        .default_model_id
+        .as_deref()
+        .is_some_and(looks_like_local_path)
+    {
+        view.default_model_id = None;
+    }
+    if view
+        .default_reasoning_effort
+        .as_deref()
+        .is_some_and(looks_like_local_path)
+    {
+        view.default_reasoning_effort = None;
+    }
 
     match &mut view.auth_status {
         ProviderAuthStatus::NotInstalled { expected_command } => {
@@ -667,15 +681,30 @@ pub fn redact_list_result_for_remote(result: &mut ProviderConnectionsListResult)
     }
 }
 
+fn has_windows_drive_prefix(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+fn looks_like_local_path(value: &str) -> bool {
+    value.starts_with(['/', '~', '.'])
+        || value.contains('\\')
+        || has_windows_drive_prefix(value)
+        || contains_local_path_hint(value)
+}
+
 fn contains_local_path_hint(message: &str) -> bool {
-    message.contains(":\\")
-        || message.contains("/Users/")
-        || message.contains("/home/")
-        || message.contains("/usr/")
-        || message.contains("/opt/")
-        || message.contains("/var/")
-        || message.contains("/etc/")
-        || message.contains("\\\\")
+    let lower = message.to_ascii_lowercase();
+    lower.contains(":\\")
+        || lower.contains(":/")
+        || lower.contains("file:")
+        || lower.contains("/users/")
+        || lower.contains("/home/")
+        || lower.contains("/usr/")
+        || lower.contains("/opt/")
+        || lower.contains("/var/")
+        || lower.contains("/etc/")
+        || lower.contains("\\\\")
 }
 
 fn summarize_test_message(view: &ProviderConnectionView) -> String {
@@ -845,8 +874,8 @@ async fn probe_external_agent(
     let usable =
         enabled && installed && matches!(auth_status, ProviderAuthStatus::Authenticated { .. });
 
-    let (available_models, models_source) = if usable {
-        let (models, source) = resolve_external_agent_models(
+    let (available_models, models_source, default_model_id, default_reasoning_effort) = if usable {
+        let (mut models, mut source) = resolve_external_agent_models(
             preset,
             resolved_binary_path.as_deref(),
             home_dir_override.as_deref(),
@@ -854,9 +883,18 @@ async fn probe_external_agent(
             checked_at_ms,
         )
         .await;
-        (models, Some(source))
+        let preset_for_blocking = preset.clone();
+        let home_for_blocking = home_dir_override.clone();
+        let local_defaults = tokio::task::spawn_blocking(move || {
+            discover_cli_local_defaults(&preset_for_blocking, home_for_blocking.as_deref())
+        })
+        .await
+        .unwrap_or_default();
+        let (model_id, effort) =
+            apply_cli_local_defaults(preset, &mut models, &mut source, local_defaults);
+        (models, Some(source), model_id, effort)
     } else {
-        (Vec::new(), None)
+        (Vec::new(), None, None, None)
     };
 
     ProviderConnectionView {
@@ -888,6 +926,8 @@ async fn probe_external_agent(
         auth_status,
         login_command_hint: preset.login_hint.clone(),
         available_models,
+        default_model_id,
+        default_reasoning_effort,
         checked_at_ms,
     }
 }
@@ -1026,6 +1066,8 @@ async fn probe_builtin_provider(
     } else {
         (Vec::new(), None)
     };
+    let default_model_id = fallback_default_model_id(&available_models);
+    let default_reasoning_effort = None;
 
     ProviderConnectionView {
         provider_id: preset.provider_id.clone(),
@@ -1056,6 +1098,8 @@ async fn probe_builtin_provider(
         auth_status,
         login_command_hint: None,
         available_models,
+        default_model_id,
+        default_reasoning_effort,
         checked_at_ms,
     }
 }
@@ -2725,8 +2769,10 @@ fn is_valid_cli_model_id(token: &str) -> bool {
     if matches!(bytes[bytes.len() - 1], b':' | b'.') {
         return false;
     }
-    // URL・純粋数値・SemVer・ISO 日時を除外
+    // URL・ローカルパス・純粋数値・SemVer・ISO 日時を除外
     if token.contains("://")
+        || has_windows_drive_prefix(token)
+        || looks_like_local_path(token)
         || bytes.iter().all(u8::is_ascii_digit)
         || parse_semver(token).is_some()
         || is_iso_timestamp_like(token)
@@ -2964,6 +3010,445 @@ async fn resolve_external_agent_models(
         (false, _) => ProviderModelsSource::Preset,
     };
     (models, source)
+}
+
+// -----------------------------------------------------------------------------
+// 外部 CLI のローカル設定・モデルカタログからの既定モデル／推論レベル検出（読み取り専用）
+// -----------------------------------------------------------------------------
+
+const MAX_CLI_CATALOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CLI_CONFIG_FILE_BYTES: u64 = 512 * 1024;
+const MAX_CLI_CATALOG_FILES: usize = 16;
+const MAX_CLI_CATALOG_DIR_ENTRIES: usize = 256;
+
+/// CLI のローカル設定・キャッシュから検出した既定値とモデルカタログ。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CliLocalDefaults {
+    model_id: Option<String>,
+    reasoning_effort: Option<String>,
+    models: Vec<ProviderModelDescriptor>,
+    // モデル ID ごとのカタログ既定推論レベル（正規化済み）。
+    model_efforts: HashMap<String, String>,
+}
+
+/// CLI 設定の推論レベル表記を `"low" | "medium" | "high" | "extra"` へ正規化する。
+pub(crate) fn normalize_cli_reasoning_effort(raw: &str) -> Option<String> {
+    let level = match raw.trim().to_ascii_lowercase().as_str() {
+        "low" | "minimal" => "low",
+        "medium" | "med" | "standard" | "normal" => "medium",
+        "high" => "high",
+        "extra" | "xhigh" | "max" | "very_high" => "extra",
+        _ => return None,
+    };
+    Some(level.to_owned())
+}
+
+/// シンボリックリンク・非通常ファイル・上限超過を拒否してローカル設定ファイルを読み取る。
+fn read_local_config_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_local_config_json(path: &Path, max_bytes: u64) -> Option<Value> {
+    serde_json::from_slice(&read_local_config_bytes(path, max_bytes)?).ok()
+}
+
+fn json_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn sanitize_cli_model_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    is_valid_cli_model_id(trimmed).then(|| trimmed.to_owned())
+}
+
+fn cli_catalog_model(
+    preset: &ExternalAgentPreset,
+    model_id: String,
+    display_name: String,
+) -> ProviderModelDescriptor {
+    ProviderModelDescriptor {
+        model_id,
+        display_name,
+        provider_id: preset.id.clone(),
+        driver_id: preset.id.clone(),
+        supports_reasoning: true,
+        context_window_tokens: None,
+        is_default: false,
+        source: "live_probe".to_owned(),
+    }
+}
+
+fn is_claude_cli_preset(preset: &ExternalAgentPreset) -> bool {
+    preset.protocol == nexum_core::presets::DriverProtocol::ClaudeCli || preset.id == "claude-cli"
+}
+
+fn is_codex_cli_preset(preset: &ExternalAgentPreset) -> bool {
+    preset.id == "acp:codex" || preset.home_dir_env.as_deref() == Some("CODEX_HOME")
+}
+
+/// プリセット種別に応じて CLI のローカル設定・モデルカタログを読み取る（秘密情報ファイルは読まない）。
+fn discover_cli_local_defaults(
+    preset: &ExternalAgentPreset,
+    home_dir_override: Option<&str>,
+) -> CliLocalDefaults {
+    let Some(home) = resolve_agent_home_dir(
+        home_dir_override,
+        preset.home_dir_env.as_deref(),
+        preset.default_home_dir.as_deref(),
+    ) else {
+        return CliLocalDefaults::default();
+    };
+    if is_claude_cli_preset(preset) {
+        discover_claude_cli_defaults(preset, &home)
+    } else if is_codex_cli_preset(preset) {
+        discover_codex_cli_defaults(preset, &home)
+    } else {
+        discover_generic_cli_defaults(&home)
+    }
+}
+
+fn newest_claude_catalog(home: &Path) -> Option<Value> {
+    let cache_dir = home.join("cache");
+    let cache_meta = std::fs::symlink_metadata(&cache_dir).ok()?;
+    if cache_meta.file_type().is_symlink() || !cache_meta.is_dir() {
+        return None;
+    }
+    let dir = cache_dir.join("model-catalog");
+    let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+        .ok()?
+        .take(MAX_CLI_CATALOG_DIR_ENTRIES)
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with("-cc.json"))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            Some((meta.modified().ok()?, path))
+        })
+        .collect();
+    candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    candidates
+        .into_iter()
+        .take(MAX_CLI_CATALOG_FILES)
+        .find_map(|(_, path)| read_local_config_json(&path, MAX_CLI_CATALOG_FILE_BYTES))
+}
+
+fn discover_claude_cli_defaults(preset: &ExternalAgentPreset, home: &Path) -> CliLocalDefaults {
+    let settings = read_local_config_json(&home.join("settings.json"), MAX_CLI_CONFIG_FILE_BYTES);
+    let catalog_root = newest_claude_catalog(home);
+    let catalog = catalog_root
+        .as_ref()
+        .map(|root| root.get("catalog").unwrap_or(root));
+    let config = catalog.and_then(|c| c.get("config"));
+    let state = catalog.and_then(|c| c.get("state"));
+
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in config
+        .and_then(|c| c.get("models"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = json_str(entry, "id").and_then(sanitize_cli_model_id) else {
+            continue;
+        };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let display_name = match json_str(entry, "name") {
+            Some(name)
+                if id.starts_with("claude-")
+                    && !name.to_ascii_lowercase().starts_with("claude") =>
+            {
+                format!("Claude {name}")
+            }
+            Some(name) => name.to_owned(),
+            None => id.clone(),
+        };
+        models.push(cli_catalog_model(preset, id, display_name));
+    }
+
+    let resolve_model = |raw: &str| {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let (base, ctx_suffix) = if lower.ends_with("[1m]") {
+            (&trimmed[..trimmed.len() - 4], Some("[1m]"))
+        } else if lower.ends_with("[2m]") {
+            (&trimmed[..trimmed.len() - 4], Some("[2m]"))
+        } else {
+            (trimmed, None)
+        };
+        let alias_target = config
+            .and_then(|c| c.get("provider_alias_targets"))
+            .and_then(|targets| targets.get(base.to_ascii_lowercase()))
+            .and_then(|target| json_str(target, "default"));
+        let resolved = sanitize_cli_model_id(alias_target.unwrap_or(base))?;
+        Some(match ctx_suffix {
+            Some(suffix) => format!("{resolved}{suffix}"),
+            None => resolved,
+        })
+    };
+    let model_id = settings
+        .as_ref()
+        .and_then(|s| json_str(s, "model"))
+        .and_then(resolve_model)
+        .or_else(|| {
+            state
+                .and_then(|s| json_str(s, "model"))
+                .and_then(resolve_model)
+        });
+
+    let reasoning_effort = settings
+        .as_ref()
+        .and_then(|s| json_str(s, "effortLevel").or_else(|| json_str(s, "effort")))
+        .or_else(|| {
+            state
+                .and_then(|s| s.get("thinking"))
+                .and_then(|t| json_str(t, "effort"))
+        })
+        .and_then(normalize_cli_reasoning_effort);
+
+    CliLocalDefaults {
+        model_id,
+        reasoning_effort,
+        models,
+        model_efforts: HashMap::new(),
+    }
+}
+
+/// TOML の最初のテーブル見出しより前にあるトップレベル文字列キーだけを取り出す。
+fn parse_toml_top_level_string(content: &str, key: &str) -> Option<String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            break;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() != key {
+            continue;
+        }
+        let rhs = rhs.trim();
+        let parsed = if let Some(inner) = rhs.strip_prefix("\"\"\"") {
+            let end = inner.find("\"\"\"")?;
+            inner[..end].to_owned()
+        } else if let Some(inner) = rhs.strip_prefix("'''") {
+            let end = inner.find("'''")?;
+            inner[..end].to_owned()
+        } else if let Some(inner) = rhs.strip_prefix('\'') {
+            let end = inner.find('\'')?;
+            inner[..end].to_owned()
+        } else {
+            let inner = rhs.strip_prefix('"')?;
+            let mut out = String::new();
+            let mut chars = inner.chars();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next()? {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        't' => out.push('\t'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        other => out.push(other),
+                    }
+                } else if ch == '"' {
+                    closed = true;
+                    break;
+                } else {
+                    out.push(ch);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            out
+        };
+        let value = parsed.trim();
+        return (!value.is_empty()).then(|| value.to_owned());
+    }
+    None
+}
+
+fn discover_codex_cli_defaults(preset: &ExternalAgentPreset, home: &Path) -> CliLocalDefaults {
+    let config = read_local_config_bytes(&home.join("config.toml"), MAX_CLI_CONFIG_FILE_BYTES)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let model_id =
+        parse_toml_top_level_string(&config, "model").and_then(|m| sanitize_cli_model_id(&m));
+    let reasoning_effort = parse_toml_top_level_string(&config, "model_reasoning_effort")
+        .and_then(|e| normalize_cli_reasoning_effort(&e));
+
+    let cache = read_local_config_json(&home.join("models_cache.json"), MAX_CLI_CATALOG_FILE_BYTES);
+    let mut models = Vec::new();
+    let mut model_efforts = HashMap::new();
+    let mut seen = HashSet::new();
+    for entry in cache
+        .as_ref()
+        .and_then(|c| c.get("models"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(slug) = json_str(entry, "slug").and_then(sanitize_cli_model_id) else {
+            continue;
+        };
+        let hidden = json_str(entry, "visibility") == Some("hide");
+        if (hidden && model_id.as_deref() != Some(slug.as_str())) || !seen.insert(slug.clone()) {
+            continue;
+        }
+        let default_level = json_str(entry, "default_reasoning_level");
+        let has_levels = entry
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+            .is_some_and(|levels| !levels.is_empty());
+        if let Some(level) = default_level.and_then(normalize_cli_reasoning_effort) {
+            model_efforts.insert(slug.clone(), level);
+        }
+        let display_name =
+            json_str(entry, "display_name").map_or_else(|| slug.clone(), str::to_owned);
+        let mut model = cli_catalog_model(preset, slug, display_name);
+        model.supports_reasoning = default_level.is_some() || has_levels;
+        model.context_window_tokens = entry
+            .get("context_window")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        models.push(model);
+    }
+
+    CliLocalDefaults {
+        model_id,
+        reasoning_effort,
+        models,
+        model_efforts,
+    }
+}
+
+fn discover_generic_cli_defaults(home: &Path) -> CliLocalDefaults {
+    for name in ["settings.json", "opencode.json", "config.json"] {
+        let Some(json) = read_local_config_json(&home.join(name), MAX_CLI_CONFIG_FILE_BYTES) else {
+            continue;
+        };
+        let model_id = json_str(&json, "model")
+            .or_else(|| json.get("model").and_then(|m| json_str(m, "name")))
+            .and_then(sanitize_cli_model_id);
+        let reasoning_effort = json_str(&json, "reasoning_effort")
+            .or_else(|| json_str(&json, "effortLevel"))
+            .and_then(normalize_cli_reasoning_effort);
+        if model_id.is_none() && reasoning_effort.is_none() {
+            continue;
+        }
+        return CliLocalDefaults {
+            model_id,
+            reasoning_effort,
+            ..CliLocalDefaults::default()
+        };
+    }
+    CliLocalDefaults::default()
+}
+
+/// 検出カタログをモデル一覧の先頭へ統合し、既定モデル・既定推論レベルを確定する。
+fn apply_cli_local_defaults(
+    preset: &ExternalAgentPreset,
+    models: &mut Vec<ProviderModelDescriptor>,
+    source: &mut ProviderModelsSource,
+    defaults: CliLocalDefaults,
+) -> (Option<String>, Option<String>) {
+    let CliLocalDefaults {
+        model_id,
+        reasoning_effort,
+        models: mut discovered,
+        model_efforts,
+    } = defaults;
+
+    let had_existing = !models.is_empty();
+    let mut added_live = false;
+
+    if !discovered.is_empty() {
+        added_live = true;
+        let existing_windows: HashMap<String, u32> = models
+            .iter()
+            .filter_map(|m| m.context_window_tokens.map(|w| (m.model_id.clone(), w)))
+            .collect();
+        for item in &mut discovered {
+            if item.context_window_tokens.is_none() {
+                item.context_window_tokens = existing_windows.get(&item.model_id).copied();
+            }
+        }
+        let ids: HashSet<String> = discovered.iter().map(|m| m.model_id.clone()).collect();
+        let rest = std::mem::take(models)
+            .into_iter()
+            .filter(|m| !ids.contains(&m.model_id));
+        *models = discovered.into_iter().chain(rest).collect();
+    }
+
+    if let Some(id) = model_id.as_deref() {
+        if !models.iter().any(|m| m.model_id == id) {
+            models.insert(0, cli_catalog_model(preset, id.to_owned(), id.to_owned()));
+            added_live = true;
+        }
+        for model in models.iter_mut() {
+            model.is_default = model.model_id == id;
+        }
+    } else if !models.is_empty() {
+        let default_idx = models.iter().position(|m| m.is_default).unwrap_or(0);
+        for (idx, model) in models.iter_mut().enumerate() {
+            model.is_default = idx == default_idx;
+        }
+    }
+
+    if added_live {
+        *source = match *source {
+            ProviderModelsSource::Preset if !had_existing => ProviderModelsSource::Live,
+            ProviderModelsSource::Preset => ProviderModelsSource::Hybrid,
+            other => other,
+        };
+    }
+
+    let default_model_id = model_id.or_else(|| fallback_default_model_id(models));
+    let default_reasoning_effort = reasoning_effort.or_else(|| {
+        default_model_id
+            .as_ref()
+            .and_then(|id| model_efforts.get(id).cloned())
+    });
+    (default_model_id, default_reasoning_effort)
+}
+
+fn fallback_default_model_id(models: &[ProviderModelDescriptor]) -> Option<String> {
+    models
+        .iter()
+        .find(|m| m.is_default)
+        .or_else(|| models.first())
+        .map(|m| m.model_id.clone())
 }
 
 /// 許可リスト方式で解決された CLI 更新コマンド計画（シェル補間一切なし）。
@@ -3709,6 +4194,8 @@ mod tests {
                     },
                     login_command_hint: Some("codex login".to_owned()),
                     available_models: Vec::new(),
+                    default_model_id: None,
+                    default_reasoning_effort: None,
                     checked_at_ms: 1_700_000_000_000,
                 },
                 ProviderConnectionView {
@@ -3742,6 +4229,8 @@ mod tests {
                     },
                     login_command_hint: None,
                     available_models: Vec::new(),
+                    default_model_id: None,
+                    default_reasoning_effort: None,
                     checked_at_ms: 1_700_000_000_000,
                 },
             ],
@@ -4018,6 +4507,338 @@ mod tests {
             models_args: None,
             models: Vec::new(),
         }
+    }
+
+    fn preset_model(preset: &ExternalAgentPreset, id: &str) -> ProviderModelDescriptor {
+        ProviderModelDescriptor {
+            model_id: id.to_owned(),
+            display_name: id.to_owned(),
+            provider_id: preset.id.clone(),
+            driver_id: preset.id.clone(),
+            supports_reasoning: false,
+            context_window_tokens: None,
+            is_default: false,
+            source: "driver_catalog".to_owned(),
+        }
+    }
+
+    #[test]
+    fn normalize_cli_reasoning_effort_maps_aliases() {
+        assert_eq!(
+            normalize_cli_reasoning_effort(" Minimal ").as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            normalize_cli_reasoning_effort("standard").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            normalize_cli_reasoning_effort("HIGH").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            normalize_cli_reasoning_effort("xhigh").as_deref(),
+            Some("extra")
+        );
+        for ignored in ["default", "auto", "off", "", "ultra"] {
+            assert_eq!(normalize_cli_reasoning_effort(ignored), None, "{ignored}");
+        }
+    }
+
+    #[test]
+    fn claude_cli_defaults_resolve_alias_and_merge_catalog() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"model":"opus","effortLevel":"medium"}"#,
+        )
+        .unwrap();
+        let catalog_dir = home.join("cache").join("model-catalog");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        std::fs::write(
+            catalog_dir.join("first-party-cc.json"),
+            r#"{"catalog":{
+                "config":{
+                    "models":[
+                        {"id":"claude-opus-9-1","name":"Opus 9.1"},
+                        {"id":"claude-sonnet-9-0","name":"Claude Sonnet 9"},
+                        {"id":"claude-opus-9-1","name":"duplicate"}
+                    ],
+                    "provider_alias_targets":{"opus":{"default":"claude-opus-9-1"}}
+                },
+                "state":{"model":"claude-sonnet-9-0","thinking":{"effort":"high"}}
+            }}"#,
+        )
+        .unwrap();
+        std::fs::write(home.join(".credentials.json"), "secret-should-not-be-read").unwrap();
+
+        let preset = sample_claude_preset();
+        let home_str = home.to_string_lossy().into_owned();
+        let defaults = discover_cli_local_defaults(&preset, Some(&home_str));
+        assert_eq!(defaults.model_id.as_deref(), Some("claude-opus-9-1"));
+        assert_eq!(defaults.reasoning_effort.as_deref(), Some("medium"));
+        let names: Vec<&str> = defaults
+            .models
+            .iter()
+            .map(|m| m.display_name.as_str())
+            .collect();
+        assert_eq!(names, ["Claude Opus 9.1", "Claude Sonnet 9"]);
+
+        let mut models = vec![preset_model(&preset, "claude-legacy-1")];
+        models[0].is_default = true;
+        let mut source = ProviderModelsSource::Preset;
+        let (model_id, effort) =
+            apply_cli_local_defaults(&preset, &mut models, &mut source, defaults);
+        assert_eq!(model_id.as_deref(), Some("claude-opus-9-1"));
+        assert_eq!(effort.as_deref(), Some("medium"));
+        assert_eq!(source, ProviderModelsSource::Hybrid);
+        assert_eq!(models[0].model_id, "claude-opus-9-1");
+        assert_eq!(models[2].model_id, "claude-legacy-1");
+        let defaults_marked: Vec<&str> = models
+            .iter()
+            .filter(|m| m.is_default)
+            .map(|m| m.model_id.as_str())
+            .collect();
+        assert_eq!(defaults_marked, ["claude-opus-9-1"]);
+        assert!(models[0].supports_reasoning);
+        assert_eq!(models[0].source, "live_probe");
+    }
+
+    #[test]
+    fn claude_cli_defaults_fall_back_to_catalog_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        std::fs::write(home.join("settings.json"), r#"{"model":"default"}"#).unwrap();
+        let catalog_dir = home.join("cache").join("model-catalog");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        std::fs::write(
+            catalog_dir.join("x-cc.json"),
+            r#"{"catalog":{"config":{"models":[]},"state":{"thinking":{"effort":"xhigh"}}}}"#,
+        )
+        .unwrap();
+        let preset = sample_claude_preset();
+        let home_str = home.to_string_lossy().into_owned();
+        let defaults = discover_cli_local_defaults(&preset, Some(&home_str));
+        assert_eq!(
+            defaults.model_id, None,
+            "bare alias must not become a model id"
+        );
+        assert_eq!(defaults.reasoning_effort.as_deref(), Some("extra"));
+
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"model":"default","effort":"low"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            catalog_dir.join("x-cc.json"),
+            r#"{"catalog":{"state":{"model":"claude-haiku-9-0"}}}"#,
+        )
+        .unwrap();
+        let defaults = discover_cli_local_defaults(&preset, Some(&home_str));
+        assert_eq!(defaults.model_id.as_deref(), Some("claude-haiku-9-0"));
+        assert_eq!(defaults.reasoning_effort.as_deref(), Some("low"));
+
+        let mut models = Vec::new();
+        let mut source = ProviderModelsSource::Preset;
+        let (model_id, _) = apply_cli_local_defaults(&preset, &mut models, &mut source, defaults);
+        assert_eq!(model_id.as_deref(), Some("claude-haiku-9-0"));
+        assert_eq!(models.len(), 1);
+        assert!(models[0].is_default);
+        assert_eq!(source, ProviderModelsSource::Live);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_local_defaults_reject_symlinked_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside.json");
+        std::fs::write(&outside, r#"{"model":"claude-opus-9-1"}"#).unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("settings.json")).unwrap();
+        let preset = sample_claude_preset();
+        let home_str = home.to_string_lossy().into_owned();
+        let defaults = discover_cli_local_defaults(&preset, Some(&home_str));
+        assert_eq!(defaults.model_id, None);
+    }
+
+    #[test]
+    fn cli_local_config_reader_rejects_directories_and_oversized_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert!(read_local_config_bytes(tmp.path(), MAX_CLI_CONFIG_FILE_BYTES).is_none());
+        let big = tmp.path().join("big.json");
+        std::fs::write(&big, vec![b' '; 2048]).unwrap();
+        assert!(read_local_config_bytes(&big, 1024).is_none());
+        assert!(read_local_config_bytes(&big, 4096).is_some());
+    }
+
+    #[test]
+    fn codex_cli_defaults_parse_top_level_config_and_models_cache() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        std::fs::write(
+            home.join("config.toml"),
+            "# comment\nmodel = \"gpt-9-secret\" # pinned\nmodel_reasoning_effort = 'xhigh'\n\n[projects.\"repo\"]\nmodel = \"gpt-other\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("models_cache.json"),
+            r#"{"models":[
+                {"slug":"gpt-9","display_name":"GPT-9","default_reasoning_level":"medium","context_window":400000,"visibility":"list"},
+                {"slug":"gpt-9-secret","display_name":"GPT-9 Secret","supported_reasoning_levels":[{"effort":"low"}],"visibility":"hide"},
+                {"slug":"gpt-9-hidden","display_name":"Hidden","visibility":"hide"}
+            ]}"#,
+        )
+        .unwrap();
+        std::fs::write(home.join("auth.json"), "tok_should_never_be_read").unwrap();
+
+        let preset = sample_codex_preset();
+        let home_str = home.to_string_lossy().into_owned();
+        let defaults = discover_cli_local_defaults(&preset, Some(&home_str));
+        assert_eq!(defaults.model_id.as_deref(), Some("gpt-9-secret"));
+        assert_eq!(defaults.reasoning_effort.as_deref(), Some("extra"));
+        let ids: Vec<&str> = defaults
+            .models
+            .iter()
+            .map(|m| m.model_id.as_str())
+            .collect();
+        assert_eq!(ids, ["gpt-9", "gpt-9-secret"]);
+        assert_eq!(defaults.models[0].context_window_tokens, Some(400_000));
+        assert!(defaults.models[1].supports_reasoning);
+
+        let mut models = Vec::new();
+        let mut source = ProviderModelsSource::Preset;
+        let (model_id, effort) =
+            apply_cli_local_defaults(&preset, &mut models, &mut source, defaults);
+        assert_eq!(model_id.as_deref(), Some("gpt-9-secret"));
+        assert_eq!(effort.as_deref(), Some("extra"));
+        assert_eq!(source, ProviderModelsSource::Live);
+        assert!(models.iter().filter(|m| m.is_default).count() == 1);
+    }
+
+    #[test]
+    fn codex_cli_effort_falls_back_to_default_model_reasoning_level() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        std::fs::write(home.join("config.toml"), "model = \"gpt-9\"\n").unwrap();
+        std::fs::write(
+            home.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-9","default_reasoning_level":"high"}]}"#,
+        )
+        .unwrap();
+        let preset = sample_codex_preset();
+        let home_str = home.to_string_lossy().into_owned();
+        let defaults = discover_cli_local_defaults(&preset, Some(&home_str));
+        assert_eq!(defaults.reasoning_effort, None);
+        let mut models = Vec::new();
+        let mut source = ProviderModelsSource::Preset;
+        let (model_id, effort) =
+            apply_cli_local_defaults(&preset, &mut models, &mut source, defaults);
+        assert_eq!(model_id.as_deref(), Some("gpt-9"));
+        assert_eq!(effort.as_deref(), Some("high"));
+        assert_eq!(models[0].display_name, "gpt-9");
+    }
+
+    #[test]
+    fn toml_top_level_parser_ignores_tables_and_other_keys() {
+        let content = "model_provider = \"x\"\n[profiles.a]\nmodel = \"gpt-in-table\"\n";
+        assert_eq!(parse_toml_top_level_string(content, "model"), None);
+        assert_eq!(
+            parse_toml_top_level_string("model = 'gpt-9'", "model").as_deref(),
+            Some("gpt-9")
+        );
+        assert_eq!(parse_toml_top_level_string("model = gpt-9", "model"), None);
+    }
+
+    #[test]
+    fn generic_cli_defaults_read_settings_model_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path();
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"model":{"name":"gemini-9.0-pro"},"reasoning_effort":"high"}"#,
+        )
+        .unwrap();
+        let mut preset = sample_codex_preset();
+        preset.id = "acp:gemini".to_owned();
+        preset.home_dir_env = Some("GEMINI_CLI_HOME".to_owned());
+        let home_str = home.to_string_lossy().into_owned();
+        let defaults = discover_cli_local_defaults(&preset, Some(&home_str));
+        assert_eq!(defaults.model_id.as_deref(), Some("gemini-9.0-pro"));
+        assert_eq!(defaults.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn cli_defaults_fall_back_to_preset_default_model() {
+        let preset = sample_codex_preset();
+        let mut models = vec![preset_model(&preset, "a-1"), preset_model(&preset, "b-2")];
+        models[1].is_default = true;
+        let mut source = ProviderModelsSource::Preset;
+        let (model_id, effort) = apply_cli_local_defaults(
+            &preset,
+            &mut models,
+            &mut source,
+            CliLocalDefaults::default(),
+        );
+        assert_eq!(model_id.as_deref(), Some("b-2"));
+        assert_eq!(effort, None);
+        assert_eq!(
+            fallback_default_model_id(&models[..1]).as_deref(),
+            Some("a-1")
+        );
+        assert_eq!(fallback_default_model_id(&[]), None);
+    }
+
+    #[test]
+    fn remote_redaction_drops_path_like_default_model() {
+        let mut view = ProviderConnectionView {
+            provider_id: "acp:opencode".to_owned(),
+            driver_id: "acp:opencode".to_owned(),
+            kind: ProviderConnectionKind::PlanCli,
+            auth_layer: AuthLayer::PlanCli,
+            default_display_name: "OpenCode".to_owned(),
+            display_name: "OpenCode".to_owned(),
+            enabled: true,
+            usable: true,
+            installed: true,
+            detected_version: None,
+            latest_version: None,
+            update_available: None,
+            update_supported: false,
+            update_command_label: None,
+            models_source: None,
+            resolved_binary_path: None,
+            default_command: None,
+            binary_path_override: None,
+            home_dir_env_name: None,
+            home_dir_override: None,
+            default_home_dir: None,
+            usage_access_enabled: true,
+            has_api_key: false,
+            default_endpoint: None,
+            endpoint_override: None,
+            auth_status: ProviderAuthStatus::Authenticated {
+                plan_label: None,
+                detail: None,
+            },
+            login_command_hint: None,
+            available_models: Vec::new(),
+            default_model_id: Some("/opt/models/local.gguf".to_owned()),
+            default_reasoning_effort: Some("medium".to_owned()),
+            checked_at_ms: 0,
+        };
+        redact_view_for_remote(&mut view);
+        assert_eq!(view.default_model_id, None);
+        assert_eq!(view.default_reasoning_effort.as_deref(), Some("medium"));
+
+        view.default_model_id = Some("anthropic/claude-sonnet-9".to_owned());
+        redact_view_for_remote(&mut view);
+        assert_eq!(
+            view.default_model_id.as_deref(),
+            Some("anthropic/claude-sonnet-9")
+        );
     }
 
     fn sample_builtin_provider(
@@ -4581,5 +5402,96 @@ mod tests {
             .lock()
             .expect("lock")
             .remove("claude-cli");
+    }
+
+    #[test]
+    fn cli_local_defaults_handle_claude_1m_suffix_toml_bom_and_windows_path_redaction() {
+        // 1. Windows スラッシュ付きドライブパスはモデル ID・リモート表示の両方で拒否・除去される
+        assert!(!is_valid_cli_model_id("D:/private/model.gguf"));
+        assert!(!is_valid_cli_model_id("c:/users/demo/local.gguf"));
+        assert!(looks_like_local_path("D:/private/model.gguf"));
+        assert!(looks_like_local_path("file:///tmp/model"));
+        assert!(is_valid_cli_model_id("anthropic/claude-opus-5-5"));
+        assert!(is_valid_cli_model_id("qwen2.5-coder:14b"));
+        assert!(!looks_like_local_path("anthropic/claude-opus-5-5"));
+        assert!(!looks_like_local_path("qwen2.5-coder:14b"));
+
+        // 2. TOML パーサー: UTF-8 BOM / CRLF / エスケープ引用符 / 引用符内 # / [[table]] 境界
+        let toml_bom = "\u{feff}model = \"gpt-6-luna\" # inline\r\nmodel_reasoning_effort = 'high'\r\n[[projects]]\r\nmodel = \"ignored\"\r\n";
+        assert_eq!(
+            parse_toml_top_level_string(toml_bom, "model").as_deref(),
+            Some("gpt-6-luna")
+        );
+        assert_eq!(
+            parse_toml_top_level_string(toml_bom, "model_reasoning_effort").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            parse_toml_top_level_string("model = \"a\\\"b#c\"\n", "model").as_deref(),
+            Some("a\"b#c")
+        );
+        assert_eq!(
+            parse_toml_top_level_string("model = \"\"\"gpt-6-triple\"\"\"\n", "model").as_deref(),
+            Some("gpt-6-triple")
+        );
+
+        // 3. Claude Code の [1m] サフィックス解決（具体 ID・エイリアス双方）とプレフィックス重複防止
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let catalog_dir = tmp.path().join("cache").join("model-catalog");
+        std::fs::create_dir_all(&catalog_dir).expect("mkdir");
+        std::fs::write(
+            catalog_dir.join("sample-cc.json"),
+            r#"{"catalog":{"config":{"models":[{"id":"claude-opus-9-1","name":"Claude Opus 9.1"},{"id":"claude-sonnet-9-1","name":"Sonnet 9.1"}],"provider_alias_targets":{"opus":{"default":"claude-opus-9-1"}}}}}"#,
+        )
+        .expect("write catalog");
+        std::fs::write(
+            tmp.path().join("settings.json"),
+            r#"{"model":"opus[1m]","effortLevel":"xhigh"}"#,
+        )
+        .expect("write settings");
+        let claude_preset = sample_claude_preset();
+        let discovered = discover_claude_cli_defaults(&claude_preset, tmp.path());
+        assert_eq!(discovered.model_id.as_deref(), Some("claude-opus-9-1[1m]"));
+        assert_eq!(discovered.reasoning_effort.as_deref(), Some("extra"));
+        assert_eq!(discovered.models[0].display_name, "Claude Opus 9.1");
+        assert_eq!(discovered.models[1].display_name, "Claude Sonnet 9.1");
+
+        // 4. Generic CLI の Effort のみ指定も保持する
+        let generic_tmp = tempfile::tempdir().expect("generic tempdir");
+        std::fs::write(
+            generic_tmp.path().join("settings.json"),
+            r#"{"effortLevel":"high"}"#,
+        )
+        .expect("write generic");
+        let generic = discover_generic_cli_defaults(generic_tmp.path());
+        assert_eq!(generic.model_id, None);
+        assert_eq!(generic.reasoning_effort.as_deref(), Some("high"));
+
+        // 5. apply_cli_local_defaults: preset の context_window_tokens 引継ぎと models_source 更新・単一既定正規化
+        let mut models = vec![ProviderModelDescriptor {
+            model_id: "claude-opus-4-6".to_owned(),
+            display_name: "Claude Opus 4.6".to_owned(),
+            provider_id: claude_preset.id.clone(),
+            driver_id: claude_preset.id.clone(),
+            supports_reasoning: true,
+            context_window_tokens: Some(200_000),
+            is_default: true,
+            source: "driver_catalog".to_owned(),
+        }];
+        let mut src = ProviderModelsSource::Preset;
+        let (def_id, _) = apply_cli_local_defaults(
+            &claude_preset,
+            &mut models,
+            &mut src,
+            CliLocalDefaults {
+                model_id: Some("claude-opus-9-1[1m]".to_owned()),
+                reasoning_effort: None,
+                models: vec![],
+                model_efforts: HashMap::new(),
+            },
+        );
+        assert_eq!(def_id.as_deref(), Some("claude-opus-9-1[1m]"));
+        assert_eq!(src, ProviderModelsSource::Hybrid);
+        assert_eq!(models.iter().filter(|m| m.is_default).count(), 1);
     }
 }

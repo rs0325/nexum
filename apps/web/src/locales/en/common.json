@@ -134,6 +134,7 @@
     "notFound": "This session does not exist.",
     "loading": "Loading conversation history…",
     "driverDefaultModel": "{{driver}} (Default)",
+    "resolvedDefault": "{{value}} (default)",
     "loadFailed": "Could not load conversation history: {{message}}",
     "retry": "Retry",
     "emptyTimeline": "No messages yet. Send the first prompt.",
