@@ -4039,6 +4039,7 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             .expect("deserialize legacy UsageSummaryParams");
         assert_eq!(legacy_params.period, None);
         assert_eq!(legacy_params.tz_offset_minutes, None);
+        assert_eq!(legacy_params.force_refresh, None);
 
         let legacy_result: UsageSummaryResult = serde_json::from_str(
             r#"{
@@ -4066,6 +4067,7 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             month_start_ms: None,
             period: Some(UsagePeriod::Last7d),
             tz_offset_minutes: Some(-540),
+            force_refresh: Some(true),
         };
         let decoded_params: UsageSummaryParams = serde_json::from_str(
             &serde_json::to_string(&params).expect("serialize UsageSummaryParams"),

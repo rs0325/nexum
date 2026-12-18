@@ -50,11 +50,15 @@ const MAX_TAIL_BYTES_PER_FILE: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_BYTES_PER_PROVIDER: u64 = 64 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EXTERNAL_SCAN_LOOKBACK_MS: u64 = 90 * MS_PER_DAY;
-const EXTERNAL_SCAN_CACHE_TTL_MS: u64 = 15_000;
+const EXTERNAL_SCAN_CACHE_TTL_MS: u64 = 30_000;
+const EXTERNAL_SCAN_STALE_TTL_MS: u64 = 5 * 60_000;
 const EXTERNAL_SCAN_CACHE_MAX_ENTRIES: usize = 32;
 const AGY_QUOTA_CACHE_TTL_OK_MS: u64 = 60_000;
 const AGY_QUOTA_CACHE_TTL_ERR_MS: u64 = 60_000;
 const AGY_QUOTA_CACHE_MAX_ENTRIES: usize = 16;
+const QUOTA_PROBE_STALE_TTL_MS: u64 = 15 * 60_000;
+const COLD_USAGE_PROBE_WAIT_MS: u64 = 450;
+const STARTUP_USAGE_WARMUP_DELAY: Duration = Duration::from_secs(2);
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const AGY_PROBE_MIN_FALLBACK_BUDGET: Duration = Duration::from_millis(100);
 const AGY_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -368,12 +372,14 @@ pub(crate) async fn build_usage_summary(
     let agy_binary_override = agy_conn.as_ref().and_then(|c| c.binary_path.clone());
     let agy_home_override = agy_conn.and_then(|c| c.home_dir);
 
+    let force_refresh = params.force_refresh.unwrap_or(false);
+
     let claude_scan_fut = async {
         if !claude_usage_enabled {
             return Arc::new(Vec::new());
         }
         let dirs = resolve_claude_projects_dirs(claude_home_override.as_deref());
-        scan_claude_local_usage_cached(dirs, scan_since_ms, captured_at_ms).await
+        scan_claude_local_usage_cached(dirs, scan_since_ms, captured_at_ms, force_refresh).await
     };
 
     let codex_scan_fut = async {
@@ -381,7 +387,7 @@ pub(crate) async fn build_usage_summary(
             return (Arc::new(Vec::new()), None);
         }
         let dirs = resolve_codex_sessions_dirs(codex_home_override.as_deref());
-        scan_codex_local_usage_cached(dirs, scan_since_ms, captured_at_ms).await
+        scan_codex_local_usage_cached(dirs, scan_since_ms, captured_at_ms, force_refresh).await
     };
 
     let allow_remote_probe = state.allow_remote_usage_probe && remote_quota_probe_allowed();
@@ -394,6 +400,7 @@ pub(crate) async fn build_usage_summary(
             agy_binary_override.as_deref(),
             agy_home_override.as_deref(),
             captured_at_ms,
+            force_refresh,
         )
         .await
     };
@@ -402,14 +409,24 @@ pub(crate) async fn build_usage_summary(
         if !claude_usage_enabled || !allow_remote_probe {
             return None;
         }
-        fetch_claude_oauth_quota_cached(claude_home_override.as_deref(), captured_at_ms).await
+        fetch_claude_oauth_quota_cached(
+            claude_home_override.as_deref(),
+            captured_at_ms,
+            force_refresh,
+        )
+        .await
     };
 
     let codex_quota_fut = async {
         if !codex_usage_enabled || !allow_remote_probe {
             return None;
         }
-        fetch_codex_wham_quota_cached(codex_home_override.as_deref(), captured_at_ms).await
+        fetch_codex_wham_quota_cached(
+            codex_home_override.as_deref(),
+            captured_at_ms,
+            force_refresh,
+        )
+        .await
     };
 
     let (
@@ -1706,6 +1723,256 @@ fn agy_quota_fetch_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn claude_local_scan_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn codex_local_scan_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// SWR キャッシュ参照結果。
+enum CacheLookup<T> {
+    Fresh(T),
+    Stale(T),
+    Miss,
+}
+
+/// キー単位でバックグラウンド再検証タスクの多重起動を抑止するインフライト管理。
+struct KeyedInFlight<K: Eq + std::hash::Hash + Clone + 'static> {
+    active: Mutex<HashSet<K>>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone + 'static> KeyedInFlight<K> {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn try_acquire(&'static self, key: K) -> Option<KeyedInFlightGuard<K>> {
+        let mut guard = self.active.lock().ok()?;
+        if guard.insert(key.clone()) {
+            Some(KeyedInFlightGuard {
+                registry: self,
+                key,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+struct KeyedInFlightGuard<K: Eq + std::hash::Hash + Clone + 'static> {
+    registry: &'static KeyedInFlight<K>,
+    key: K,
+}
+
+impl<K: Eq + std::hash::Hash + Clone + 'static> Drop for KeyedInFlightGuard<K> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.registry.active.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+fn external_scan_in_flight() -> &'static KeyedInFlight<ExternalScanCacheKey> {
+    static IN_FLIGHT: OnceLock<KeyedInFlight<ExternalScanCacheKey>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(KeyedInFlight::new)
+}
+
+fn agy_quota_in_flight() -> &'static KeyedInFlight<AgyQuotaCacheKey> {
+    static IN_FLIGHT: OnceLock<KeyedInFlight<AgyQuotaCacheKey>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(KeyedInFlight::new)
+}
+
+fn oauth_quota_in_flight() -> &'static KeyedInFlight<(&'static str, String)> {
+    static IN_FLIGHT: OnceLock<KeyedInFlight<(&'static str, String)>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(KeyedInFlight::new)
+}
+
+/// 外部ログ走査キャッシュを SWR 判定で参照する。
+/// 要求範囲を包含する（`scan_since_bucket_min` が同じかより古い）全エントリの中から最新のものを返す。
+fn lookup_external_scan_cache(
+    key: &ExternalScanCacheKey,
+    now_ms: u64,
+) -> CacheLookup<(Arc<Vec<ExternalUsageEvent>>, Option<CodexLocalTelemetry>)> {
+    let Ok(guard) = external_scan_cache().lock() else {
+        return CacheLookup::Miss;
+    };
+    let best = guard
+        .iter()
+        .filter(|(k, _)| {
+            k.provider_id == key.provider_id
+                && k.effective_dirs == key.effective_dirs
+                && k.scan_since_bucket_min <= key.scan_since_bucket_min
+        })
+        .max_by_key(|(_, entry)| entry.fetched_at_ms)
+        .map(|(_, entry)| entry);
+    let Some(entry) = best else {
+        return CacheLookup::Miss;
+    };
+    let age_ms = now_ms.saturating_sub(entry.fetched_at_ms);
+    if age_ms < EXTERNAL_SCAN_CACHE_TTL_MS {
+        CacheLookup::Fresh((Arc::clone(&entry.events), entry.codex_telemetry))
+    } else if age_ms < EXTERNAL_SCAN_STALE_TTL_MS {
+        CacheLookup::Stale((Arc::clone(&entry.events), entry.codex_telemetry))
+    } else {
+        CacheLookup::Miss
+    }
+}
+
+/// デーモン起動直後に外部ログ走査・公式クォータキャッシュをバックグラウンド予熱する。
+pub(crate) fn spawn_usage_warmup(
+    state: Arc<AppState>,
+    shutdown_rx: tokio::sync::watch::Receiver<Option<crate::ShutdownMode>>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_cancellable_warmup(
+        shutdown_rx,
+        STARTUP_USAGE_WARMUP_DELAY,
+        move || async move {
+            warm_usage_caches(&state).await;
+        },
+    )
+}
+
+fn spawn_cancellable_warmup<F, Fut>(
+    mut shutdown_rx: tokio::sync::watch::Receiver<Option<crate::ShutdownMode>>,
+    delay: Duration,
+    work: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        if shutdown_rx.borrow().is_some() {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown_rx.changed() => {
+                return;
+            }
+        }
+        if shutdown_rx.borrow().is_some() {
+            return;
+        }
+        tokio::select! {
+            _ = work() => {}
+            _ = shutdown_rx.changed() => {}
+        }
+    })
+}
+
+async fn warm_usage_caches(state: &Arc<AppState>) {
+    let now_ms = unix_time_ms();
+    // 90 日分を 1 度予熱しておけば、24h / 7d / 30d / 90d のどの期間でも即座にヒットする。
+    let scan_since_ms = now_ms.saturating_sub(MAX_EXTERNAL_SCAN_LOOKBACK_MS);
+
+    let claude_conn = state
+        .storage
+        .get_provider_connection("claude-cli")
+        .await
+        .ok()
+        .flatten();
+    let claude_usage_enabled = claude_conn.as_ref().is_none_or(|c| c.usage_access_enabled);
+    let claude_home_override = claude_conn.and_then(|c| c.home_dir);
+
+    let codex_conn = state
+        .storage
+        .get_provider_connection("acp:codex")
+        .await
+        .ok()
+        .flatten();
+    let codex_usage_enabled = codex_conn.as_ref().is_none_or(|c| c.usage_access_enabled);
+    let codex_home_override = codex_conn.and_then(|c| c.home_dir);
+
+    let agy_conn = state
+        .storage
+        .get_provider_connection("acp:agy")
+        .await
+        .ok()
+        .flatten();
+    let agy_enabled = agy_conn
+        .as_ref()
+        .is_none_or(|c| c.enabled && c.usage_access_enabled);
+    let agy_binary_override = agy_conn.as_ref().and_then(|c| c.binary_path.clone());
+    let agy_home_override = agy_conn.and_then(|c| c.home_dir);
+
+    let allow_remote_probe = state.allow_remote_usage_probe && remote_quota_probe_allowed();
+
+    let claude_scan_fut = async {
+        if !claude_usage_enabled {
+            return;
+        }
+        let dirs = resolve_claude_projects_dirs(claude_home_override.as_deref());
+        if dirs.is_empty() {
+            return;
+        }
+        let key = ExternalScanCacheKey {
+            provider_id: "claude-cli",
+            effective_dirs: dirs.clone(),
+            scan_since_bucket_min: scan_since_ms / 60_000,
+        };
+        let _ = refresh_claude_local_usage(key, dirs, scan_since_ms, now_ms, false).await;
+    };
+
+    let codex_scan_fut = async {
+        if !codex_usage_enabled {
+            return;
+        }
+        let dirs = resolve_codex_sessions_dirs(codex_home_override.as_deref());
+        if dirs.is_empty() {
+            return;
+        }
+        let key = ExternalScanCacheKey {
+            provider_id: "acp:codex",
+            effective_dirs: dirs.clone(),
+            scan_since_bucket_min: scan_since_ms / 60_000,
+        };
+        let _ = refresh_codex_local_usage(key, dirs, scan_since_ms, now_ms, false).await;
+    };
+
+    let agy_probe_fut = async {
+        if !agy_enabled || !allow_remote_probe {
+            return;
+        }
+        let _ = probe_agy_quota_windows_cached(
+            agy_binary_override.as_deref(),
+            agy_home_override.as_deref(),
+            now_ms,
+            false,
+        )
+        .await;
+    };
+
+    let claude_quota_fut = async {
+        if !claude_usage_enabled || !allow_remote_probe {
+            return;
+        }
+        let _ =
+            fetch_claude_oauth_quota_cached(claude_home_override.as_deref(), now_ms, false).await;
+    };
+
+    let codex_quota_fut = async {
+        if !codex_usage_enabled || !allow_remote_probe {
+            return;
+        }
+        let _ = fetch_codex_wham_quota_cached(codex_home_override.as_deref(), now_ms, false).await;
+    };
+
+    tokio::join!(
+        claude_scan_fut,
+        codex_scan_fut,
+        agy_probe_fut,
+        claude_quota_fut,
+        codex_quota_fut
+    );
+}
+
 /// 外部 CLI ログ走査の開始時刻を算出する（`min(period_start_ms, now - 7d)`、最大 90 日前まで）。
 fn compute_external_scan_since_ms(now_ms: u64, period_start_ms: u64) -> u64 {
     let ninety_days_ago = now_ms.saturating_sub(MAX_EXTERNAL_SCAN_LOOKBACK_MS);
@@ -2739,24 +3006,18 @@ fn scan_codex_sessions_dirs_with_limits(
     (events, telemetry)
 }
 
-async fn scan_claude_local_usage_cached(
+async fn refresh_claude_local_usage(
+    key: ExternalScanCacheKey,
     dirs: Vec<PathBuf>,
     scan_since_ms: u64,
     now_ms: u64,
+    force_refresh: bool,
 ) -> Arc<Vec<ExternalUsageEvent>> {
-    if dirs.is_empty() {
-        return Arc::new(Vec::new());
-    }
-    let key = ExternalScanCacheKey {
-        provider_id: "claude-cli",
-        effective_dirs: dirs.clone(),
-        scan_since_bucket_min: scan_since_ms / 60_000,
-    };
-    if let Ok(guard) = external_scan_cache().lock()
-        && let Some(entry) = guard.get(&key)
-        && now_ms.saturating_sub(entry.fetched_at_ms) < EXTERNAL_SCAN_CACHE_TTL_MS
+    let _singleflight = claude_local_scan_lock().lock().await;
+    if !force_refresh
+        && let CacheLookup::Fresh((events, _)) = lookup_external_scan_cache(&key, now_ms)
     {
-        return Arc::clone(&entry.events);
+        return events;
     }
 
     let events =
@@ -2781,24 +3042,64 @@ async fn scan_claude_local_usage_cached(
     arc_events
 }
 
-async fn scan_codex_local_usage_cached(
+async fn scan_claude_local_usage_cached(
     dirs: Vec<PathBuf>,
     scan_since_ms: u64,
     now_ms: u64,
-) -> (Arc<Vec<ExternalUsageEvent>>, Option<CodexLocalTelemetry>) {
+    force_refresh: bool,
+) -> Arc<Vec<ExternalUsageEvent>> {
     if dirs.is_empty() {
-        return (Arc::new(Vec::new()), None);
+        return Arc::new(Vec::new());
     }
     let key = ExternalScanCacheKey {
-        provider_id: "acp:codex",
+        provider_id: "claude-cli",
         effective_dirs: dirs.clone(),
         scan_since_bucket_min: scan_since_ms / 60_000,
     };
-    if let Ok(guard) = external_scan_cache().lock()
-        && let Some(entry) = guard.get(&key)
-        && now_ms.saturating_sub(entry.fetched_at_ms) < EXTERNAL_SCAN_CACHE_TTL_MS
-    {
-        return (Arc::clone(&entry.events), entry.codex_telemetry);
+
+    if !force_refresh {
+        match lookup_external_scan_cache(&key, now_ms) {
+            CacheLookup::Fresh((events, _)) => return events,
+            CacheLookup::Stale((events, _)) => {
+                if let Some(guard) = external_scan_in_flight().try_acquire(key.clone()) {
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let _ = refresh_claude_local_usage(key, dirs, scan_since_ms, now_ms, false)
+                            .await;
+                    });
+                }
+                return events;
+            }
+            CacheLookup::Miss => {
+                let handle = tokio::spawn(async move {
+                    refresh_claude_local_usage(key, dirs, scan_since_ms, now_ms, false).await
+                });
+                return match tokio::time::timeout(
+                    Duration::from_millis(COLD_USAGE_PROBE_WAIT_MS),
+                    handle,
+                )
+                .await
+                {
+                    Ok(Ok(events)) => events,
+                    _ => Arc::new(Vec::new()),
+                };
+            }
+        }
+    }
+
+    refresh_claude_local_usage(key, dirs, scan_since_ms, now_ms, true).await
+}
+
+async fn refresh_codex_local_usage(
+    key: ExternalScanCacheKey,
+    dirs: Vec<PathBuf>,
+    scan_since_ms: u64,
+    now_ms: u64,
+    force_refresh: bool,
+) -> (Arc<Vec<ExternalUsageEvent>>, Option<CodexLocalTelemetry>) {
+    let _singleflight = codex_local_scan_lock().lock().await;
+    if !force_refresh && let CacheLookup::Fresh(cached) = lookup_external_scan_cache(&key, now_ms) {
+        return cached;
     }
 
     let (events, telemetry) =
@@ -2821,6 +3122,54 @@ async fn scan_codex_local_usage_cached(
         );
     }
     (arc_events, telemetry)
+}
+
+async fn scan_codex_local_usage_cached(
+    dirs: Vec<PathBuf>,
+    scan_since_ms: u64,
+    now_ms: u64,
+    force_refresh: bool,
+) -> (Arc<Vec<ExternalUsageEvent>>, Option<CodexLocalTelemetry>) {
+    if dirs.is_empty() {
+        return (Arc::new(Vec::new()), None);
+    }
+    let key = ExternalScanCacheKey {
+        provider_id: "acp:codex",
+        effective_dirs: dirs.clone(),
+        scan_since_bucket_min: scan_since_ms / 60_000,
+    };
+
+    if !force_refresh {
+        match lookup_external_scan_cache(&key, now_ms) {
+            CacheLookup::Fresh(cached) => return cached,
+            CacheLookup::Stale(cached) => {
+                if let Some(guard) = external_scan_in_flight().try_acquire(key.clone()) {
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let _ = refresh_codex_local_usage(key, dirs, scan_since_ms, now_ms, false)
+                            .await;
+                    });
+                }
+                return cached;
+            }
+            CacheLookup::Miss => {
+                let handle = tokio::spawn(async move {
+                    refresh_codex_local_usage(key, dirs, scan_since_ms, now_ms, false).await
+                });
+                return match tokio::time::timeout(
+                    Duration::from_millis(COLD_USAGE_PROBE_WAIT_MS),
+                    handle,
+                )
+                .await
+                {
+                    Ok(Ok(result)) => result,
+                    _ => (Arc::new(Vec::new()), None),
+                };
+            }
+        }
+    }
+
+    refresh_codex_local_usage(key, dirs, scan_since_ms, now_ms, true).await
 }
 
 async fn drain_pipe_bounded<R>(mut stream: R, max_bytes: usize) -> Vec<u8>
@@ -3319,45 +3668,25 @@ enum AgyProbeOutcome {
     TimedOutOrSpawnFailed,
 }
 
-async fn probe_agy_quota_windows_cached(
-    binary_override: Option<&str>,
-    home_dir_override: Option<&str>,
+async fn refresh_agy_quota_windows(
+    cache_key: AgyQuotaCacheKey,
+    binary_override_norm: Option<String>,
+    home_norm: Option<String>,
     now_ms: u64,
+    force_refresh: bool,
 ) -> Option<Vec<UsageQuotaWindow>> {
-    let binary_override_norm = binary_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let home_norm = home_dir_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let cache_key = AgyQuotaCacheKey {
-        binary_override: binary_override_norm.clone(),
-        home_dir: home_norm.clone(),
-    };
-
-    // ロック取得前の高速パス: 有効なキャッシュがあれば即座に返す（MutexGuard は .await 前に解放）。
-    let cached_hit = agy_quota_cache().lock().ok().and_then(|guard| {
-        guard
-            .get(&cache_key)
-            .filter(|entry| now_ms.saturating_sub(entry.fetched_at_ms) < entry.ttl_ms)
-            .map(|entry| entry.windows.clone())
-    });
-    if let Some(windows) = cached_hit {
-        return windows;
-    }
-
     let _singleflight = agy_quota_fetch_lock().lock().await;
 
-    let cached_hit_after_lock = agy_quota_cache().lock().ok().and_then(|guard| {
-        guard
-            .get(&cache_key)
-            .filter(|entry| now_ms.saturating_sub(entry.fetched_at_ms) < entry.ttl_ms)
-            .map(|entry| entry.windows.clone())
-    });
-    if let Some(windows) = cached_hit_after_lock {
-        return windows;
+    if !force_refresh {
+        let cached_hit_after_lock = agy_quota_cache().lock().ok().and_then(|guard| {
+            guard
+                .get(&cache_key)
+                .filter(|entry| now_ms.saturating_sub(entry.fetched_at_ms) < entry.ttl_ms)
+                .map(|entry| entry.windows.clone())
+        });
+        if let Some(windows) = cached_hit_after_lock {
+            return windows;
+        }
     }
 
     let resolved_bin = tokio::task::spawn_blocking(move || {
@@ -3395,6 +3724,90 @@ async fn probe_agy_quota_windows_cached(
         );
     }
     probed
+}
+
+async fn probe_agy_quota_windows_cached(
+    binary_override: Option<&str>,
+    home_dir_override: Option<&str>,
+    now_ms: u64,
+    force_refresh: bool,
+) -> Option<Vec<UsageQuotaWindow>> {
+    let binary_override_norm = binary_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let home_norm = home_dir_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let cache_key = AgyQuotaCacheKey {
+        binary_override: binary_override_norm.clone(),
+        home_dir: home_norm.clone(),
+    };
+
+    if !force_refresh {
+        // ロック取得前の高速 SWR パス（MutexGuard は .await 前に解放）。
+        let lookup = agy_quota_cache()
+            .lock()
+            .ok()
+            .map(|guard| {
+                let Some(entry) = guard.get(&cache_key) else {
+                    return CacheLookup::Miss;
+                };
+                let age_ms = now_ms.saturating_sub(entry.fetched_at_ms);
+                if age_ms < entry.ttl_ms {
+                    CacheLookup::Fresh(entry.windows.clone())
+                } else if age_ms < QUOTA_PROBE_STALE_TTL_MS && entry.windows.is_some() {
+                    CacheLookup::Stale(entry.windows.clone())
+                } else {
+                    CacheLookup::Miss
+                }
+            })
+            .unwrap_or(CacheLookup::Miss);
+
+        match lookup {
+            CacheLookup::Fresh(windows) => return windows,
+            CacheLookup::Stale(windows) => {
+                if let Some(guard) = agy_quota_in_flight().try_acquire(cache_key.clone()) {
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let _ = refresh_agy_quota_windows(
+                            cache_key,
+                            binary_override_norm,
+                            home_norm,
+                            now_ms,
+                            false,
+                        )
+                        .await;
+                    });
+                }
+                return windows;
+            }
+            CacheLookup::Miss => {
+                let handle = tokio::spawn(async move {
+                    refresh_agy_quota_windows(
+                        cache_key,
+                        binary_override_norm,
+                        home_norm,
+                        now_ms,
+                        false,
+                    )
+                    .await
+                });
+                return match tokio::time::timeout(
+                    Duration::from_millis(COLD_USAGE_PROBE_WAIT_MS),
+                    handle,
+                )
+                .await
+                {
+                    Ok(Ok(windows)) => windows,
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    refresh_agy_quota_windows(cache_key, binary_override_norm, home_norm, now_ms, true).await
 }
 
 async fn run_agy_usage_probe(
@@ -3991,6 +4404,7 @@ struct OAuthQuotaCacheEntry {
     inserted_at_ms: u64,
     expires_at_ms: u64,
     telemetry: Option<PlanQuotaTelemetry>,
+    rate_limited: bool,
 }
 
 #[derive(Debug)]
@@ -4016,12 +4430,68 @@ impl OAuthQuotaCache {
         }
     }
 
+    /// `force_refresh == false` のときは TTL 内の全エントリを返し、
+    /// `force_refresh == true` のときでも 429 `Retry-After` バックオフ中はキャッシュ（`None`）を返す。
+    fn get_for_refresh(
+        &self,
+        key: &OAuthQuotaCacheKey,
+        now_ms: u64,
+        force_refresh: bool,
+    ) -> Option<Option<PlanQuotaTelemetry>> {
+        let entry = self.entries.get(key)?;
+        if now_ms < entry.expires_at_ms && (!force_refresh || entry.rate_limited) {
+            Some(entry.telemetry)
+        } else {
+            None
+        }
+    }
+
+    /// `(provider, home_override)` に対応する最新エントリを SWR 判定で参照する。
+    /// 期限切れの負キャッシュ（`None`）は `Stale` として返さず `Miss` 扱いにして再プローブする。
+    fn lookup_latest_for_home(
+        &self,
+        provider: &'static str,
+        home_override: &str,
+        now_ms: u64,
+        stale_window_ms: u64,
+    ) -> CacheLookup<Option<PlanQuotaTelemetry>> {
+        let Some(entry) = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.provider == provider && k.home_override == home_override)
+            .max_by_key(|(_, entry)| entry.inserted_at_ms)
+            .map(|(_, entry)| entry)
+        else {
+            return CacheLookup::Miss;
+        };
+        if now_ms < entry.expires_at_ms {
+            CacheLookup::Fresh(entry.telemetry)
+        } else if now_ms.saturating_sub(entry.inserted_at_ms) < stale_window_ms
+            && entry.telemetry.is_some()
+        {
+            CacheLookup::Stale(entry.telemetry)
+        } else {
+            CacheLookup::Miss
+        }
+    }
+
     fn insert(
         &mut self,
         key: OAuthQuotaCacheKey,
         telemetry: Option<PlanQuotaTelemetry>,
         now_ms: u64,
         ttl_ms: u64,
+    ) {
+        self.insert_with_rate_limit(key, telemetry, now_ms, ttl_ms, false);
+    }
+
+    fn insert_with_rate_limit(
+        &mut self,
+        key: OAuthQuotaCacheKey,
+        telemetry: Option<PlanQuotaTelemetry>,
+        now_ms: u64,
+        ttl_ms: u64,
+        rate_limited: bool,
     ) {
         if !self.entries.contains_key(&key)
             && self.entries.len() >= self.max_entries
@@ -4039,6 +4509,7 @@ impl OAuthQuotaCache {
                 inserted_at_ms: now_ms,
                 expires_at_ms: now_ms.saturating_add(ttl_ms),
                 telemetry,
+                rate_limited,
             },
         );
     }
@@ -4321,23 +4792,21 @@ async fn fetch_codex_wham_quota_from_url(
     }
 }
 
-async fn fetch_claude_oauth_quota_cached(
-    home_dir_override: Option<&str>,
+async fn refresh_claude_oauth_quota(
+    home_norm: Option<String>,
     now_ms: u64,
+    force_refresh: bool,
 ) -> Option<PlanQuotaTelemetry> {
     let _singleflight = claude_oauth_fetch_lock().lock().await;
 
-    let home_norm = home_dir_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
     let home_key = home_norm.clone().unwrap_or_default();
     let missing_key = OAuthQuotaCacheKey {
         provider: "claude",
         home_override: home_key.clone(),
         token_sha256: MISSING_CREDENTIAL_CACHE_SENTINEL.to_owned(),
     };
-    if let Ok(guard) = oauth_quota_cache().lock()
+    if !force_refresh
+        && let Ok(guard) = oauth_quota_cache().lock()
         && let Some(cached) = guard.get(&missing_key, now_ms)
     {
         return cached;
@@ -4362,41 +4831,90 @@ async fn fetch_claude_oauth_quota_cached(
         token_sha256: hash_token_for_cache(&cred.access_token),
     };
     if let Ok(guard) = oauth_quota_cache().lock()
-        && let Some(cached) = guard.get(&cache_key, now_ms)
+        && let Some(cached) = guard.get_for_refresh(&cache_key, now_ms, force_refresh)
     {
         return cached;
     }
 
     let outcome =
         fetch_claude_oauth_quota_from_url(CLAUDE_OAUTH_USAGE_URL, &cred.access_token, now_ms).await;
-    let (result, ttl_ms) = match outcome {
-        OAuthFetchOutcome::Ok(telemetry) => (Some(telemetry), OAUTH_QUOTA_CACHE_TTL_OK_MS),
-        OAuthFetchOutcome::RateLimited { retry_after_ms } => (None, retry_after_ms),
-        OAuthFetchOutcome::Failed => (None, OAUTH_QUOTA_CACHE_TTL_ERR_MS),
+    let (result, ttl_ms, rate_limited) = match outcome {
+        OAuthFetchOutcome::Ok(telemetry) => (Some(telemetry), OAUTH_QUOTA_CACHE_TTL_OK_MS, false),
+        OAuthFetchOutcome::RateLimited { retry_after_ms } => (None, retry_after_ms, true),
+        OAuthFetchOutcome::Failed => (None, OAUTH_QUOTA_CACHE_TTL_ERR_MS, false),
     };
     if let Ok(mut guard) = oauth_quota_cache().lock() {
-        guard.insert(cache_key, result, now_ms, ttl_ms);
+        guard.insert_with_rate_limit(cache_key, result, now_ms, ttl_ms, rate_limited);
     }
     result
 }
 
-async fn fetch_codex_wham_quota_cached(
+async fn fetch_claude_oauth_quota_cached(
     home_dir_override: Option<&str>,
     now_ms: u64,
+    force_refresh: bool,
 ) -> Option<PlanQuotaTelemetry> {
-    let _singleflight = codex_oauth_fetch_lock().lock().await;
-
     let home_norm = home_dir_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let home_key = home_norm.clone().unwrap_or_default();
+
+    if !force_refresh {
+        let lookup = oauth_quota_cache()
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard.lookup_latest_for_home("claude", &home_key, now_ms, QUOTA_PROBE_STALE_TTL_MS)
+            })
+            .unwrap_or(CacheLookup::Miss);
+
+        match lookup {
+            CacheLookup::Fresh(cached) => return cached,
+            CacheLookup::Stale(cached) => {
+                if let Some(guard) = oauth_quota_in_flight().try_acquire(("claude", home_key)) {
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let _ = refresh_claude_oauth_quota(home_norm, now_ms, false).await;
+                    });
+                }
+                return cached;
+            }
+            CacheLookup::Miss => {
+                let handle = tokio::spawn(async move {
+                    refresh_claude_oauth_quota(home_norm, now_ms, false).await
+                });
+                return match tokio::time::timeout(
+                    Duration::from_millis(COLD_USAGE_PROBE_WAIT_MS),
+                    handle,
+                )
+                .await
+                {
+                    Ok(Ok(result)) => result,
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    refresh_claude_oauth_quota(home_norm, now_ms, true).await
+}
+
+async fn refresh_codex_wham_quota(
+    home_norm: Option<String>,
+    now_ms: u64,
+    force_refresh: bool,
+) -> Option<PlanQuotaTelemetry> {
+    let _singleflight = codex_oauth_fetch_lock().lock().await;
+
     let home_key = home_norm.clone().unwrap_or_default();
     let missing_key = OAuthQuotaCacheKey {
         provider: "codex",
         home_override: home_key.clone(),
         token_sha256: MISSING_CREDENTIAL_CACHE_SENTINEL.to_owned(),
     };
-    if let Ok(guard) = oauth_quota_cache().lock()
+    if !force_refresh
+        && let Ok(guard) = oauth_quota_cache().lock()
         && let Some(cached) = guard.get(&missing_key, now_ms)
     {
         return cached;
@@ -4421,21 +4939,72 @@ async fn fetch_codex_wham_quota_cached(
         token_sha256: hash_token_for_cache(&cred.access_token),
     };
     if let Ok(guard) = oauth_quota_cache().lock()
-        && let Some(cached) = guard.get(&cache_key, now_ms)
+        && let Some(cached) = guard.get_for_refresh(&cache_key, now_ms, force_refresh)
     {
         return cached;
     }
 
     let outcome = fetch_codex_wham_quota_from_url(CODEX_WHAM_USAGE_URL, &cred, now_ms).await;
-    let (result, ttl_ms) = match outcome {
-        OAuthFetchOutcome::Ok(telemetry) => (Some(telemetry), OAUTH_QUOTA_CACHE_TTL_OK_MS),
-        OAuthFetchOutcome::RateLimited { retry_after_ms } => (None, retry_after_ms),
-        OAuthFetchOutcome::Failed => (None, OAUTH_QUOTA_CACHE_TTL_ERR_MS),
+    let (result, ttl_ms, rate_limited) = match outcome {
+        OAuthFetchOutcome::Ok(telemetry) => (Some(telemetry), OAUTH_QUOTA_CACHE_TTL_OK_MS, false),
+        OAuthFetchOutcome::RateLimited { retry_after_ms } => (None, retry_after_ms, true),
+        OAuthFetchOutcome::Failed => (None, OAUTH_QUOTA_CACHE_TTL_ERR_MS, false),
     };
     if let Ok(mut guard) = oauth_quota_cache().lock() {
-        guard.insert(cache_key, result, now_ms, ttl_ms);
+        guard.insert_with_rate_limit(cache_key, result, now_ms, ttl_ms, rate_limited);
     }
     result
+}
+
+async fn fetch_codex_wham_quota_cached(
+    home_dir_override: Option<&str>,
+    now_ms: u64,
+    force_refresh: bool,
+) -> Option<PlanQuotaTelemetry> {
+    let home_norm = home_dir_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let home_key = home_norm.clone().unwrap_or_default();
+
+    if !force_refresh {
+        let lookup = oauth_quota_cache()
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard.lookup_latest_for_home("codex", &home_key, now_ms, QUOTA_PROBE_STALE_TTL_MS)
+            })
+            .unwrap_or(CacheLookup::Miss);
+
+        match lookup {
+            CacheLookup::Fresh(cached) => return cached,
+            CacheLookup::Stale(cached) => {
+                if let Some(guard) = oauth_quota_in_flight().try_acquire(("codex", home_key)) {
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let _ = refresh_codex_wham_quota(home_norm, now_ms, false).await;
+                    });
+                }
+                return cached;
+            }
+            CacheLookup::Miss => {
+                let handle = tokio::spawn(async move {
+                    refresh_codex_wham_quota(home_norm, now_ms, false).await
+                });
+                return match tokio::time::timeout(
+                    Duration::from_millis(COLD_USAGE_PROBE_WAIT_MS),
+                    handle,
+                )
+                .await
+                {
+                    Ok(Ok(result)) => result,
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    refresh_codex_wham_quota(home_norm, now_ms, true).await
 }
 
 /// 標準の Codex CLI セッションログディレクトリ一覧を返す（`$CODEX_HOME/sessions`, `~/.codex/sessions`）。
@@ -6905,12 +7474,14 @@ mod tests {
             probe_agy_quota_windows_cached(
                 Some(missing_bin),
                 Some("/nonexistent-agy-home"),
-                now_ms
+                now_ms,
+                false
             ),
             probe_agy_quota_windows_cached(
                 Some(missing_bin),
                 Some("/nonexistent-agy-home"),
-                now_ms
+                now_ms,
+                false
             ),
         );
         assert!(r1.is_none());
@@ -6926,5 +7497,456 @@ mod tests {
             .get(&key)
             .map(|entry| (entry.fetched_at_ms, entry.ttl_ms, entry.windows.is_none()));
         assert_eq!(cached, Some((now_ms, AGY_QUOTA_CACHE_TTL_ERR_MS, true)));
+    }
+
+    #[tokio::test]
+    async fn external_scan_swr_returns_stale_immediately_and_force_refresh_bypasses_cache() {
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let proj_dir = tmp_dir.path().join("proj-swr-256");
+        std::fs::create_dir_all(&proj_dir).expect("create proj dir");
+
+        let base_ms = unix_time_ms();
+        let scan_since_ms = 0u64;
+        let file_path = proj_dir.join("session-swr.jsonl");
+        let line1 = r#"{"type":"assistant","sessionId":"swr-s1","timestamp":"2027-01-17T06:00:00.000Z","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":100,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
+        std::fs::write(&file_path, format!("{line1}\n")).expect("write initial jsonl");
+
+        // 1. コールド初回取得: ローカル小ディレクトリなので 450ms 予算内に同期完了する
+        let first = scan_claude_local_usage_cached(
+            vec![tmp_dir.path().to_path_buf()],
+            scan_since_ms,
+            base_ms,
+            false,
+        )
+        .await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].input_tokens, 100);
+
+        // ファイルを更新してもソフト TTL（30s）内は Fresh ヒットで旧値を即座に返す
+        let line2 = r#"{"type":"assistant","sessionId":"swr-s1","timestamp":"2027-01-17T06:01:00.000Z","message":{"id":"m2","model":"claude-sonnet-4-6","usage":{"input_tokens":250,"output_tokens":75,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
+        std::fs::write(&file_path, format!("{line1}\n{line2}\n")).expect("append jsonl");
+
+        let fresh = scan_claude_local_usage_cached(
+            vec![tmp_dir.path().to_path_buf()],
+            scan_since_ms,
+            base_ms + EXTERNAL_SCAN_CACHE_TTL_MS - 1,
+            false,
+        )
+        .await;
+        assert_eq!(fresh.len(), 1);
+
+        // 2. ソフト TTL 超過・Stale 窓（5 分）内: Stale 値を即座に返しつつバックグラウンドで再検証する
+        let stale_now = base_ms + EXTERNAL_SCAN_CACHE_TTL_MS + 1_000;
+        let stale_ret = scan_claude_local_usage_cached(
+            vec![tmp_dir.path().to_path_buf()],
+            scan_since_ms,
+            stale_now,
+            false,
+        )
+        .await;
+        assert_eq!(stale_ret.len(), 1);
+
+        // バックグラウンド再検証の完了を待つと、次回参照では最新 2 件が Fresh ヒットする
+        let mut refreshed = false;
+        for _ in 0..40 {
+            let next = scan_claude_local_usage_cached(
+                vec![tmp_dir.path().to_path_buf()],
+                scan_since_ms,
+                stale_now + 100,
+                false,
+            )
+            .await;
+            if next.len() == 2 {
+                refreshed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(refreshed, "background SWR refresh should update cache");
+
+        // 3. force_refresh = true は Fresh キャッシュをバイパスして最新ファイルを即時取得する
+        let line3 = r#"{"type":"assistant","sessionId":"swr-s1","timestamp":"2027-01-17T06:02:00.000Z","message":{"id":"m3","model":"claude-sonnet-4-6","usage":{"input_tokens":300,"output_tokens":90,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#;
+        std::fs::write(&file_path, format!("{line1}\n{line2}\n{line3}\n"))
+            .expect("append third line");
+
+        let forced = scan_claude_local_usage_cached(
+            vec![tmp_dir.path().to_path_buf()],
+            scan_since_ms,
+            stale_now + 200,
+            true,
+        )
+        .await;
+        assert_eq!(forced.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn agy_and_oauth_quota_caches_support_swr_stale_lookup_and_force_refresh() {
+        let base_ms = 1_800_600_000_000u64;
+        let missing_bin = "nonexistent-agy-swr-test-bin-256";
+        let key = AgyQuotaCacheKey {
+            binary_override: Some(missing_bin.to_owned()),
+            home_dir: Some("/nonexistent-agy-swr-home".to_owned()),
+        };
+        let stale_window = UsageQuotaWindow {
+            provider_id: "acp:agy".to_owned(),
+            provider_display_name: "AGY (ACP)".to_owned(),
+            window_id: "gemini-5h".to_owned(),
+            window_label: "Gemini · 5h".to_owned(),
+            measure_kind: QuotaWindowMeasureKind::ExactLimit,
+            remaining_percent: Some(80.0),
+            used_percent: Some(20.0),
+            source_kind: Some(QuotaWindowSourceKind::OfficialTelemetry),
+            used_value: 20,
+            limit_value: Some(100),
+            value_unit: "percent".to_owned(),
+            resets_at_ms: None,
+        };
+        {
+            let mut guard = agy_quota_cache().lock().expect("lock agy cache");
+            guard.insert(
+                key.clone(),
+                AgyQuotaCacheEntry {
+                    fetched_at_ms: base_ms,
+                    ttl_ms: AGY_QUOTA_CACHE_TTL_OK_MS,
+                    windows: Some(vec![stale_window.clone()]),
+                },
+            );
+        }
+
+        // 1. ソフト TTL 超過かつ Stale 窓内（15 分）は force_refresh=false で Stale 値を即座に返す
+        let stale_now = base_ms + AGY_QUOTA_CACHE_TTL_OK_MS + 5_000;
+        let got_stale = probe_agy_quota_windows_cached(
+            Some(missing_bin),
+            Some("/nonexistent-agy-swr-home"),
+            stale_now,
+            false,
+        )
+        .await;
+        assert_eq!(
+            got_stale.as_deref(),
+            Some(std::slice::from_ref(&stale_window))
+        );
+
+        // 2. force_refresh=true はキャッシュをバイパスし、存在しないバイナリの実プローブ結果（None）を返す
+        let forced = probe_agy_quota_windows_cached(
+            Some(missing_bin),
+            Some("/nonexistent-agy-swr-home"),
+            stale_now + 100,
+            true,
+        )
+        .await;
+        assert!(forced.is_none());
+
+        // 3. OAuthQuotaCache::lookup_latest_for_home の Fresh / Stale / Miss 境界を検証
+        let mut oauth_cache = OAuthQuotaCache::new(4);
+        let tel = PlanQuotaTelemetry {
+            primary: Some(PlanQuotaWindow {
+                used_percent: 25.0,
+                resets_at_ms: None,
+                window_minutes: Some(300),
+            }),
+            secondary: None,
+        };
+        oauth_cache.insert(
+            OAuthQuotaCacheKey {
+                provider: "claude",
+                home_override: "/tmp/oauth-swr".to_owned(),
+                token_sha256: "tok-hash".to_owned(),
+            },
+            Some(tel),
+            base_ms,
+            OAUTH_QUOTA_CACHE_TTL_OK_MS,
+        );
+        assert!(matches!(
+            oauth_cache.lookup_latest_for_home(
+                "claude",
+                "/tmp/oauth-swr",
+                base_ms + 1_000,
+                QUOTA_PROBE_STALE_TTL_MS
+            ),
+            CacheLookup::Fresh(Some(_))
+        ));
+        assert!(matches!(
+            oauth_cache.lookup_latest_for_home(
+                "claude",
+                "/tmp/oauth-swr",
+                base_ms + OAUTH_QUOTA_CACHE_TTL_OK_MS + 1_000,
+                QUOTA_PROBE_STALE_TTL_MS
+            ),
+            CacheLookup::Stale(Some(_))
+        ));
+        assert!(matches!(
+            oauth_cache.lookup_latest_for_home(
+                "claude",
+                "/tmp/oauth-swr",
+                base_ms + QUOTA_PROBE_STALE_TTL_MS + 1_000,
+                QUOTA_PROBE_STALE_TTL_MS
+            ),
+            CacheLookup::Miss
+        ));
+    }
+
+    #[tokio::test]
+    async fn startup_usage_warmup_respects_shutdown_cancellation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. 遅延中に shutdown が届いた場合は予熱を実行せず即座に終了する
+        let (tx, rx) = tokio::sync::watch::channel::<Option<crate::ShutdownMode>>(None);
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+        let handle = spawn_cancellable_warmup(rx, Duration::from_secs(60), move || async move {
+            ran_clone.store(true, Ordering::SeqCst);
+        });
+        tx.send(Some(crate::ShutdownMode::TerminateWorkers))
+            .expect("send shutdown");
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("warmup should exit promptly on shutdown")
+            .expect("warmup task should not panic");
+        assert!(!ran.load(Ordering::SeqCst));
+
+        // 2. shutdown が来なければ遅延後に予熱が実行される
+        let (_tx2, rx2) = tokio::sync::watch::channel::<Option<crate::ShutdownMode>>(None);
+        let ran2 = Arc::new(AtomicBool::new(false));
+        let ran2_clone = Arc::clone(&ran2);
+        let handle2 =
+            spawn_cancellable_warmup(rx2, Duration::from_millis(10), move || async move {
+                ran2_clone.store(true, Ordering::SeqCst);
+            });
+        tokio::time::timeout(Duration::from_secs(1), handle2)
+            .await
+            .expect("warmup should complete")
+            .expect("warmup task should not panic");
+        assert!(ran2.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn lookup_external_scan_cache_rejects_narrower_window_and_picks_freshest_covering_entry() {
+        let base_ms = 1_800_700_000_000u64;
+        let dirs = vec![PathBuf::from("/virtual/test-covering-lookup-256")];
+        let bucket_90d = 10_000u64;
+        let bucket_30d = 70_000u64;
+        let bucket_7d = 100_000u64;
+
+        let make_ev = |id: &str| ExternalUsageEvent {
+            driver_id: "claude-cli".to_owned(),
+            session_id: id.to_owned(),
+            model_id: "claude-sonnet-4-6".to_owned(),
+            timestamp_ms: base_ms,
+            input_tokens: 10,
+            output_tokens: 5,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+        };
+
+        let key_7d = ExternalScanCacheKey {
+            provider_id: "claude-cli",
+            effective_dirs: dirs.clone(),
+            scan_since_bucket_min: bucket_7d,
+        };
+        let key_30d = ExternalScanCacheKey {
+            provider_id: "claude-cli",
+            effective_dirs: dirs.clone(),
+            scan_since_bucket_min: bucket_30d,
+        };
+        let key_90d = ExternalScanCacheKey {
+            provider_id: "claude-cli",
+            effective_dirs: dirs,
+            scan_since_bucket_min: bucket_90d,
+        };
+
+        // 1. 7d エントリのみ存在する状態で 30d / 90d を要求しても包含されないため Miss になる
+        {
+            let mut guard = external_scan_cache().lock().expect("lock scan cache");
+            guard.insert(
+                key_7d.clone(),
+                ExternalScanCacheEntry {
+                    fetched_at_ms: base_ms,
+                    events: Arc::new(vec![make_ev("ev-7d")]),
+                    codex_telemetry: None,
+                },
+            );
+        }
+        assert!(matches!(
+            lookup_external_scan_cache(&key_30d, base_ms + 1_000),
+            CacheLookup::Miss
+        ));
+        assert!(matches!(
+            lookup_external_scan_cache(&key_90d, base_ms + 1_000),
+            CacheLookup::Miss
+        ));
+
+        // 2. 古い完全一致 30d より新しい包含 90d があれば、最新の 90d エントリを採用する
+        {
+            let mut guard = external_scan_cache().lock().expect("lock scan cache");
+            guard.insert(
+                key_30d.clone(),
+                ExternalScanCacheEntry {
+                    fetched_at_ms: base_ms,
+                    events: Arc::new(vec![make_ev("ev-30d-old")]),
+                    codex_telemetry: None,
+                },
+            );
+            guard.insert(
+                key_90d.clone(),
+                ExternalScanCacheEntry {
+                    fetched_at_ms: base_ms + 5_000,
+                    events: Arc::new(vec![make_ev("ev-90d-1"), make_ev("ev-90d-2")]),
+                    codex_telemetry: None,
+                },
+            );
+        }
+        match lookup_external_scan_cache(&key_30d, base_ms + 10_000) {
+            CacheLookup::Fresh((events, _)) => {
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].session_id, "ev-90d-1");
+            }
+            _ => panic!("expected Fresh hit from fresher covering 90d entry"),
+        }
+
+        // 後始末
+        if let Ok(mut guard) = external_scan_cache().lock() {
+            guard.remove(&key_7d);
+            guard.remove(&key_30d);
+            guard.remove(&key_90d);
+        }
+    }
+
+    #[test]
+    fn keyed_in_flight_guard_releases_key_on_drop_and_panic() {
+        static TEST_IN_FLIGHT: OnceLock<KeyedInFlight<&'static str>> = OnceLock::new();
+        let registry = TEST_IN_FLIGHT.get_or_init(KeyedInFlight::new);
+
+        // 1. 通常 Drop でキーが解放される
+        {
+            let _guard = registry.try_acquire("key-drop").expect("first acquire");
+            assert!(registry.try_acquire("key-drop").is_none());
+        }
+        assert!(registry.try_acquire("key-drop").is_some());
+
+        // 2. パニックによるアンワインドでも Drop でキーが解放される
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = registry.try_acquire("key-panic").expect("acquire");
+            panic!("simulated panic while in-flight guard is held");
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            registry.try_acquire("key-panic").is_some(),
+            "key must be released after panic unwind"
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_rate_limit_backoff_respected_on_force_refresh_and_expired_negative_entries_miss()
+    {
+        let base_ms = 1_800_800_000_000u64;
+        let mut cache = OAuthQuotaCache::new(4);
+        let key_ok = OAuthQuotaCacheKey {
+            provider: "claude",
+            home_override: "/virtual/ok-home".to_owned(),
+            token_sha256: "tok-ok".to_owned(),
+        };
+        let key_429 = OAuthQuotaCacheKey {
+            provider: "codex",
+            home_override: "/virtual/429-home".to_owned(),
+            token_sha256: "tok-429".to_owned(),
+        };
+        let key_neg = OAuthQuotaCacheKey {
+            provider: "claude",
+            home_override: "/virtual/neg-home".to_owned(),
+            token_sha256: "tok-neg".to_owned(),
+        };
+        let tel = PlanQuotaTelemetry {
+            primary: Some(PlanQuotaWindow {
+                used_percent: 42.0,
+                resets_at_ms: None,
+                window_minutes: Some(300),
+            }),
+            secondary: None,
+        };
+
+        // 1. 通常キャッシュは force_refresh=true でバイパスされるが、429 バックオフ中はバイパスされない
+        cache.insert_with_rate_limit(key_ok.clone(), Some(tel), base_ms, 120_000, false);
+        assert!(
+            cache
+                .get_for_refresh(&key_ok, base_ms + 1_000, false)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_for_refresh(&key_ok, base_ms + 1_000, true)
+                .is_none()
+        );
+
+        cache.insert_with_rate_limit(key_429.clone(), None, base_ms, 300_000, true);
+        assert_eq!(
+            cache.get_for_refresh(&key_429, base_ms + 10_000, false),
+            Some(None)
+        );
+        assert_eq!(
+            cache.get_for_refresh(&key_429, base_ms + 10_000, true),
+            Some(None)
+        );
+        // バックオフ期限超過後は再取得を許可する
+        assert!(
+            cache
+                .get_for_refresh(&key_429, base_ms + 300_001, true)
+                .is_none()
+        );
+
+        // 2. 期限切れの負キャッシュ（None）は Stale(None) ではなく Miss を返す
+        cache.insert_with_rate_limit(key_neg, None, base_ms, OAUTH_QUOTA_CACHE_TTL_ERR_MS, false);
+        assert!(matches!(
+            cache.lookup_latest_for_home(
+                "claude",
+                "/virtual/neg-home",
+                base_ms + 1_000,
+                QUOTA_PROBE_STALE_TTL_MS
+            ),
+            CacheLookup::Fresh(None)
+        ));
+        assert!(matches!(
+            cache.lookup_latest_for_home(
+                "claude",
+                "/virtual/neg-home",
+                base_ms + OAUTH_QUOTA_CACHE_TTL_ERR_MS + 1_000,
+                QUOTA_PROBE_STALE_TTL_MS
+            ),
+            CacheLookup::Miss
+        ));
+
+        // 3. AGY クォータキャッシュでも期限切れ None エントリは Miss 扱いとなり再プローブが走る
+        let agy_bin = "nonexistent-agy-neg-miss-test-256";
+        let agy_home = "/virtual/agy-neg-miss";
+        let agy_key = AgyQuotaCacheKey {
+            binary_override: Some(agy_bin.to_owned()),
+            home_dir: Some(agy_home.to_owned()),
+        };
+        {
+            let mut guard = agy_quota_cache().lock().expect("lock agy cache");
+            guard.insert(
+                agy_key.clone(),
+                AgyQuotaCacheEntry {
+                    fetched_at_ms: base_ms,
+                    ttl_ms: AGY_QUOTA_CACHE_TTL_ERR_MS,
+                    windows: None,
+                },
+            );
+        }
+        let after_err_ttl = base_ms + AGY_QUOTA_CACHE_TTL_ERR_MS + 5_000;
+        let res =
+            probe_agy_quota_windows_cached(Some(agy_bin), Some(agy_home), after_err_ttl, false)
+                .await;
+        assert!(res.is_none());
+        let updated_fetched_at = agy_quota_cache()
+            .lock()
+            .expect("lock agy cache")
+            .get(&agy_key)
+            .map(|e| e.fetched_at_ms);
+        assert_eq!(
+            updated_fetched_at,
+            Some(after_err_ttl),
+            "expired negative AGY entry must trigger fresh probe instead of Stale(None)"
+        );
     }
 }

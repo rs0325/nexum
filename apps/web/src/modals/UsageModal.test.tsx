@@ -6,7 +6,15 @@ import type { RpcCaller } from "../daemon-client/rpc-methods";
 import "../i18n";
 import { cacheHitRate, safeRatio, totalTokens } from "../right-pane/UsageQuotaTab";
 import { niceTicks, usageLevel } from "./UsageCharts";
-import UsageModalDefault, { formatCompact, formatMicroUsd, formatRemaining, quotaUsedPercent, UsageModal, type UsageModalProps } from "./UsageModal";
+import UsageModalDefault, {
+  clearUsageSummaryCache,
+  formatCompact,
+  formatMicroUsd,
+  formatRemaining,
+  quotaUsedPercent,
+  UsageModal,
+  type UsageModalProps,
+} from "./UsageModal";
 
 const NOW = 1_800_000_000_000;
 
@@ -267,6 +275,7 @@ const pressed = (name: string) => screen.getByRole("button", { name }).getAttrib
 
 afterEach(() => {
   cleanup();
+  clearUsageSummaryCache();
   vi.restoreAllMocks();
   localStorage.clear();
 });
@@ -685,5 +694,125 @@ describe("UsageModal", () => {
     expect(safeRatio(5, 0)).toBe(0);
     expect(cacheHitRate(bucket({ output_tokens: 10 }))).toBeNull();
     expect(totalTokens(bucket({ input_tokens: 1, cached_input_tokens: 2, cache_creation_input_tokens: 3, output_tokens: 4 }))).toBe(10);
+  });
+
+  it("初回コールドオープン時は RPC 完了前でもスケルトン UI を描画し、空画面を出さない", async () => {
+    const pending = deferred<UsageSummaryResult>();
+    const rpc = vi.fn().mockReturnValue(pending.promise);
+    render(<UsageModal workspace={workspace} activeSessionId="s1" rpc={rpc as unknown as RpcCaller} onClose={() => {}} />);
+
+    const skeleton = root().querySelector('[data-usage-skeleton="true"]') as HTMLElement | null;
+    expect(skeleton).not.toBeNull();
+    expect(skeleton?.getAttribute("aria-busy")).toBe("true");
+    expect(skeleton?.querySelectorAll(".nx-usage-skel-card")).toHaveLength(5);
+
+    // 上限タブへ切り替えると上限カード用スケルトンを表示する
+    fireEvent.click(screen.getByRole("button", { name: "上限" }));
+    const limitsSkeleton = root().querySelector('[data-usage-skeleton="true"]') as HTMLElement | null;
+    expect(limitsSkeleton?.querySelectorAll(".nx-usage-skel-limit")).toHaveLength(4);
+
+    await act(async () => pending.resolve(dashboard()));
+    expect(root().querySelector('[data-usage-skeleton="true"]')).toBeNull();
+  });
+
+  it("再オープン時は SWR キャッシュを 0ms で即時描画しつつバックグラウンド再検証し、手動更新は force_refresh: true を送る", async () => {
+    const first = renderModal({}, dashboard());
+    expect(await screen.findByText("$2,608.34")).toBeTruthy();
+    first.unmount();
+
+    const revalidate = deferred<UsageSummaryResult>();
+    const rpc2 = vi.fn().mockReturnValueOnce(revalidate.promise);
+    render(<UsageModal workspace={workspace} activeSessionId="s1" rpc={rpc2 as unknown as RpcCaller} onClose={() => {}} />);
+
+    // RPC 未完了でもキャッシュ済みサマリが即座に描画され、スケルトンは出ない
+    expect(screen.getByText("$2,608.34")).toBeTruthy();
+    expect(root().querySelector('[data-usage-skeleton="true"]')).toBeNull();
+    expect(root().getAttribute("data-refreshing")).toBe("true");
+
+    const updated = dashboard();
+    updated.window_totals = { ...updated.window_totals, total_cost_microdollars: 3_123_450_000 };
+    await act(async () => revalidate.resolve(updated));
+    expect(screen.getByText("$3,123.45")).toBeTruthy();
+    expect(root().getAttribute("data-refreshing")).toBeNull();
+
+    // 手動更新ボタンは force_refresh: true を送信する
+    rpc2.mockResolvedValueOnce(updated);
+    fireEvent.click(screen.getByRole("button", { name: "再読み込み" }));
+    await waitFor(() =>
+      expect(rpc2).toHaveBeenLastCalledWith("usage.summary", {
+        period: "30d",
+        tz_offset_minutes: new Date().getTimezoneOffset(),
+        workspace_id: "ws1",
+        session_id: "s1",
+        force_refresh: true,
+      }),
+    );
+  });
+
+  it("別ワークスペースへ切り替えたとき未キャッシュなら旧データを消してスケルトンを描画する", async () => {
+    const ws2: WorkspaceRecord = { ...workspace, workspace_id: "ws2", name: "repo2", root_path: "/repo2" };
+    const ws2Pending = deferred<UsageSummaryResult>();
+    const rpc = vi.fn().mockResolvedValueOnce(dashboard()).mockReturnValueOnce(ws2Pending.promise);
+
+    const view = render(<UsageModal workspace={workspace} activeSessionId="s1" rpc={rpc as unknown as RpcCaller} onClose={() => {}} />);
+    expect(await screen.findByText("$2,608.34")).toBeTruthy();
+
+    view.rerender(<UsageModal workspace={ws2} activeSessionId="s1" rpc={rpc as unknown as RpcCaller} onClose={() => {}} />);
+
+    // 旧ワークスペースの値が残らずスケルトンに切り替わる
+    await waitFor(() => expect(root().querySelector('[data-usage-skeleton="true"]')).not.toBeNull());
+    expect(screen.queryByText("$2,608.34")).toBeNull();
+
+    const ws2Result = dashboard();
+    ws2Result.window_totals = { ...ws2Result.window_totals, total_cost_microdollars: 123_450_000 };
+    await act(async () => ws2Pending.resolve(ws2Result));
+    expect(screen.getByText("$123.45")).toBeTruthy();
+    expect(root().querySelector('[data-usage-skeleton="true"]')).toBeNull();
+  });
+
+  it("コールドオープン後の保留中フォローアップタイマーは手動 force_refresh でキャンセルされる", async () => {
+    vi.useFakeTimers();
+    try {
+      const noTelemetry = usage({
+        window_totals: { ...dashboard().window_totals, total_cost_microdollars: 10_000_000 },
+        quota_windows: [],
+      });
+      const liveForced = usage({
+        window_totals: { ...dashboard().window_totals, total_cost_microdollars: 55_000_000 },
+        quota_windows: [],
+      });
+      const rpc = vi.fn().mockResolvedValueOnce(noTelemetry).mockResolvedValueOnce(liveForced);
+
+      render(<UsageModal workspace={workspace} activeSessionId="s1" rpc={rpc as unknown as RpcCaller} onClose={() => {}} />);
+
+      // 初回コールド取得が完了し、公式テレメトリ未取得のためフォローアップタイマーが予約される
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("$10.00")).toBeTruthy();
+
+      // タイマー発火前に手動更新（force_refresh: true）を実行
+      fireEvent.click(screen.getByRole("button", { name: "再読み込み" }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(rpc).toHaveBeenLastCalledWith(
+        "usage.summary",
+        expect.objectContaining({ force_refresh: true }),
+      );
+      expect(screen.getByText("$55.00")).toBeTruthy();
+
+      // フォローアップ遅延（2.5s）を超えて時間を進めても重複 load(false) は発火しない
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+        await Promise.resolve();
+      });
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("$55.00")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

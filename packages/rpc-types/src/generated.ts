@@ -933,7 +933,7 @@ export type GithubSummaryResult = { status: GithubAvailabilityStatus, repo_slug?
 
 export type UsagePeriod = "24h" | "7d" | "30d" | "90d" | "today" | "this_month" | "all_time";
 
-export type UsageSummaryParams = { workspace_id?: string, session_id?: string, today_start_ms?: number, month_start_ms?: number, period?: UsagePeriod, tz_offset_minutes?: number, };
+export type UsageSummaryParams = { workspace_id?: string, session_id?: string, today_start_ms?: number, month_start_ms?: number, period?: UsagePeriod, tz_offset_minutes?: number, force_refresh?: boolean, };
 
 export type UsageMetricsBucket = { turn_count: number, input_tokens: number, output_tokens: number, cached_input_tokens: number, cache_creation_input_tokens: number, estimated_cost_usd: number, unpriced_tokens: number, };
 
