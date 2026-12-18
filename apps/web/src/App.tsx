@@ -202,6 +202,9 @@ function customTitlebarBridge(): NexumWindowBridge | undefined {
   return bridge?.customTitlebar === true ? bridge : undefined;
 }
 
+/** 起動スプラッシュを諦めて接続状態ページへ切り替えるまでの待機時間。 */
+const STARTUP_SPLASH_TIMEOUT_MS = 12_000;
+
 /** ドラッグを開始しないトップバー内の操作要素。 */
 const TITLEBAR_INTERACTIVE = "button, a, input, select, textarea, label, [role='button'], [role='group']";
 
@@ -264,14 +267,30 @@ function BackgroundViewLayer({ view, hidden, children }: { view: BackgroundView;
   );
 }
 
-function LogoMark() {
+function LogoMark({ className = "logo" }: { className?: string }) {
   return (
-    <svg className="logo" viewBox="0 0 24 24" aria-hidden="true">
+    <svg className={className} viewBox="0 0 24 24" aria-hidden="true">
       <circle cx="6" cy="6" r="2.5" />
       <circle cx="18" cy="6" r="2.5" />
       <circle cx="12" cy="18" r="2.5" />
       <path d="M8 7.5 10.8 16M16 7.5 13.2 16M8.5 6h7" />
     </svg>
+  );
+}
+
+/** 初期ハイドレーション完了まで中央にロゴだけを点滅表示する起動画面。 */
+function StartupSplash({ onTitlebarMouseDown }: { onTitlebarMouseDown: (event: MouseEvent<HTMLElement>) => void }) {
+  const { t } = useTranslation();
+  return (
+    <main
+      className="nx-startup-splash"
+      data-startup-splash="true"
+      role="status"
+      aria-label={t("status.connecting")}
+      onMouseDown={onTitlebarMouseDown}
+    >
+      <LogoMark className="logo nx-startup-logo" />
+    </main>
   );
 }
 
@@ -1227,6 +1246,20 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
   const { bootstrapReady } = snapshot;
   const coreValue = useMemo(() => ({ store, connection }), [store, connection]);
   const workbenchReady = hydrated && !remoteGate;
+  // 起動失敗・タイムアウト後は再接続中もスプラッシュへ戻さず、診断付きの接続状態ページを維持する。
+  const [startupFallback, setStartupFallback] = useState(false);
+  const startupFailed =
+    (snapshot.status !== "connecting" && snapshot.status !== "connected") || sync === "error";
+  const isStartupPhase = !hydrated && !remoteGate && !startupFallback && !startupFailed;
+  useEffect(() => {
+    if (hydrated || remoteGate || startupFallback) return;
+    if (startupFailed) {
+      setStartupFallback(true);
+      return;
+    }
+    const timer = setTimeout(() => setStartupFallback(true), STARTUP_SPLASH_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [hydrated, remoteGate, startupFallback, startupFailed]);
 
   // モバイルのドロワー開閉はデスクトップ幅の左ペイン設定へ保存しない。
   const changeSidebarOpen = useCallback((open: boolean) => {
@@ -1377,78 +1410,82 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
       <CardOpacitySync />
       <ErrorBoundary scope="app" onResetConnection={() => connection.reconnect()}>
         <div className="shell" onContextMenu={onContextMenu}>
-          <header className="topbar" data-titlebar={windowBridge?.platform} onMouseDown={onTitlebarMouseDown}>
-            <div className="topbar-left">
-              {hydrated && (
-                <button
-                  type="button"
-                  className="icon-button ghost"
-                  aria-label={t("header.toggleSidebar")}
-                  title={shortcutTitle(t("header.toggleSidebar"), keybinds["pane.toggleLeft"])}
-                  aria-pressed={sidebarOpen}
-                  onClick={() => changeSidebarOpen(!sidebarOpen)}
-                >
-                  <Icon name="sidebar" />
-                </button>
-              )}
-              <LogoMark />
-              <span className="brand-name">{brand.appName}</span>
-              <span className="badge mono">v{brand.version}</span>
-              {hydrated && <ViewSwitcher />}
-            </div>
-            <div className="topbar-drag-spacer" aria-hidden="true" />
-            <div className="topbar-actions">
-              <UpdatePill onOpen={() => setUpdateOpen(true)} />
-              <StatusPill status={snapshot.status} sync={sync} />
-              {workbenchReady && <HarnessButton onOpen={() => setModal({ kind: "harness" })} />}
-              {workbenchReady && (
-                <TopbarIconButton
-                  icon="github"
-                  label={t("githubModal.open")}
-                  className="topbar-tool"
-                  onClick={() => setModal({ kind: "github" })}
-                />
-              )}
-              {workbenchReady && (
-                <TopbarIconButton
-                  icon="barChart"
-                  label={t("usageModal.open")}
-                  className="topbar-tool"
-                  onClick={() => setModal({ kind: "usage" })}
-                />
-              )}
-              {!remoteGate && (hydrated || snapshot.status === "connected") && (
-                <TopbarIconButton
-                  icon="activity"
-                  label={t("resourceMonitor.open")}
-                  className="topbar-tool resource-monitor-button"
-                  onClick={() => setModal({ kind: "resources" })}
-                />
-              )}
-              {workbenchReady && (
-                <TopbarIconButton icon="settings" label={t("settings.openSettings")} onClick={() => setModal({ kind: "settings" })} />
-              )}
-              {workbenchReady && (
-                <button
-                  type="button"
-                  className="icon-button ghost"
-                  aria-label={t("rightPane.toggleRightPane")}
-                  title={shortcutTitle(t("rightPane.toggleRightPane"), keybinds["pane.toggleRight"])}
-                  aria-pressed={rightOpen}
-                  onClick={toggleRightPane}
-                >
-                  <Icon name="sidebarRight" />
-                  {minimizedViewCount > 0 && (
-                    <span className="nx-top-badge" role="status" aria-label={t("openViews.minimizedCountBadge", { count: minimizedViewCount })}>
-                      {minimizedViewCount}
-                    </span>
-                  )}
-                </button>
-              )}
-            </div>
-            {windowBridge && windowBridge.platform !== "macos" && <WindowControls bridge={windowBridge} />}
-          </header>
-          {remoteGate ? (
+          {isStartupPhase ? (
+            <StartupSplash onTitlebarMouseDown={onTitlebarMouseDown} />
+          ) : (
+            <header className="topbar" data-titlebar={windowBridge?.platform} onMouseDown={onTitlebarMouseDown}>
+              <div className="topbar-left">
+                {hydrated && (
+                  <button
+                    type="button"
+                    className="icon-button ghost"
+                    aria-label={t("header.toggleSidebar")}
+                    title={shortcutTitle(t("header.toggleSidebar"), keybinds["pane.toggleLeft"])}
+                    aria-pressed={sidebarOpen}
+                    onClick={() => changeSidebarOpen(!sidebarOpen)}
+                  >
+                    <Icon name="sidebar" />
+                  </button>
+                )}
+                <LogoMark />
+                <span className="brand-name">{brand.appName}</span>
+                <span className="badge mono">v{brand.version}</span>
+                {hydrated && <ViewSwitcher />}
+              </div>
+              <div className="topbar-drag-spacer" aria-hidden="true" />
+              <div className="topbar-actions">
+                <UpdatePill onOpen={() => setUpdateOpen(true)} />
+                <StatusPill status={snapshot.status} sync={sync} />
+                {workbenchReady && <HarnessButton onOpen={() => setModal({ kind: "harness" })} />}
+                {workbenchReady && (
+                  <TopbarIconButton
+                    icon="github"
+                    label={t("githubModal.open")}
+                    className="topbar-tool"
+                    onClick={() => setModal({ kind: "github" })}
+                  />
+                )}
+                {workbenchReady && (
+                  <TopbarIconButton
+                    icon="barChart"
+                    label={t("usageModal.open")}
+                    className="topbar-tool"
+                    onClick={() => setModal({ kind: "usage" })}
+                  />
+                )}
+                {!remoteGate && (hydrated || snapshot.status === "connected") && (
+                  <TopbarIconButton
+                    icon="activity"
+                    label={t("resourceMonitor.open")}
+                    className="topbar-tool resource-monitor-button"
+                    onClick={() => setModal({ kind: "resources" })}
+                  />
+                )}
+                {workbenchReady && (
+                  <TopbarIconButton icon="settings" label={t("settings.openSettings")} onClick={() => setModal({ kind: "settings" })} />
+                )}
+                {workbenchReady && (
+                  <button
+                    type="button"
+                    className="icon-button ghost"
+                    aria-label={t("rightPane.toggleRightPane")}
+                    title={shortcutTitle(t("rightPane.toggleRightPane"), keybinds["pane.toggleRight"])}
+                    aria-pressed={rightOpen}
+                    onClick={toggleRightPane}
+                  >
+                    <Icon name="sidebarRight" />
+                    {minimizedViewCount > 0 && (
+                      <span className="nx-top-badge" role="status" aria-label={t("openViews.minimizedCountBadge", { count: minimizedViewCount })}>
+                        {minimizedViewCount}
+                      </span>
+                    )}
+                  </button>
+                )}
+              </div>
+              {windowBridge && windowBridge.platform !== "macos" && <WindowControls bridge={windowBridge} />}
+            </header>
+          )}
+          {isStartupPhase ? null : remoteGate ? (
             <Suspense fallback={<div className="panel-placeholder">{t("dock.loading")}</div>}>
               <RemoteAuthGate
                 pairingToken={pendingPairing}
