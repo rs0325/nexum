@@ -887,7 +887,7 @@ describe("UsageQuotaTab", () => {
     expect(row.querySelector('[data-model-brand="openai"]')).not.toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /課金・利用枠メモ/ }));
-    expect(screen.getByText(/残り利用枠は公開されていない/)).toBeTruthy();
+    expect(screen.getByText(/公式テレメトリの利用率 % を表示/)).toBeTruthy();
     expect(screen.getByText(/単価未設定のため USD 換算していません/)).toBeTruthy();
   });
 
@@ -964,7 +964,7 @@ describe("UsageQuotaTab", () => {
     const section = container.querySelector('[data-chart="quota-windows"]') as HTMLElement;
     expect(within(section).getByText("Codex · セッション (5h)")).toBeTruthy();
     expect(within(section).getByRole("progressbar", { name: "Codex セッション (5h)" }).getAttribute("aria-valuenow")).toBe("32");
-    expect(within(section).getByText(/32% 使用/)).toBeTruthy();
+    expect(within(section).getByText(/32% 使用中 · 残り 68%/)).toBeTruthy();
     const claudeRow = section.querySelector('[data-quota-window="claude-cli:5h"]') as HTMLElement;
     expect(claudeRow).not.toBeNull();
     expect(within(claudeRow).queryByRole("progressbar")).toBeNull();

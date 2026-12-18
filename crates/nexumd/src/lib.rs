@@ -151,6 +151,8 @@ pub struct DaemonOptions {
     pub worker_mode: WorkerMode,
     /// セッションインポーターレジストリ（未指定時は内蔵 + 拡張インポーターを構築）。
     pub importer_registry: Option<Arc<ImporterRegistry>>,
+    /// 定額プラン CLI の公式リモート使用量プローブを許可するか（テスト既定は `false`、本番バイナリのみ `true`）。
+    pub allow_remote_usage_probe: bool,
 }
 
 impl fmt::Debug for DaemonOptions {
@@ -186,6 +188,7 @@ impl fmt::Debug for DaemonOptions {
                 "has_custom_importer_registry",
                 &self.importer_registry.is_some(),
             )
+            .field("allow_remote_usage_probe", &self.allow_remote_usage_probe)
             .finish()
     }
 }
@@ -267,6 +270,7 @@ pub struct AppState {
     pub workspace_create_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) importer_registry: Arc<ImporterRegistry>,
     pub peer_group: Arc<peer_group::PeerGroupManager>,
+    pub allow_remote_usage_probe: bool,
 }
 
 impl AppState {
@@ -1069,6 +1073,7 @@ pub async fn start_daemon_with_options(
         workspace_create_lock: Arc::new(tokio::sync::Mutex::new(())),
         importer_registry,
         peer_group,
+        allow_remote_usage_probe: options.allow_remote_usage_probe,
     });
 
     state.peer_group.start_background(Arc::clone(&state)).await;

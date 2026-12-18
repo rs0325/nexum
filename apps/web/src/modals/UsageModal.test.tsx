@@ -434,12 +434,15 @@ describe("UsageModal", () => {
     expect(within(session).getByText("6%")).toBeTruthy();
     expect(within(session).getByText("使用")).toBeTruthy();
     const sessionCard = root().querySelector('[data-usage-window="session"]') as HTMLElement;
+    expect(within(sessionCard).getByText("6% 使用中 · 残り 94%")).toBeTruthy();
     expect(within(sessionCard).getByText("公式 CLI テレメトリより取得")).toBeTruthy();
     expect(within(sessionCard).getByText("↻ リセットまで 1時間11分")).toBeTruthy();
 
     const weekly = screen.getByRole("meter", { name: "Weekly" });
     expect(within(weekly).getByText("36%")).toBeTruthy();
     expect(weekly.getAttribute("data-level")).toBe("ok");
+    const weeklyCard = root().querySelector('[data-usage-window="weekly"]') as HTMLElement;
+    expect(within(weeklyCard).getByText("36% 使用中 · 残り 64%")).toBeTruthy();
 
     const harness = screen.getByRole("meter", { name: "Harness Budget" });
     expect(harness.getAttribute("data-level")).toBe("danger");
@@ -456,6 +459,52 @@ describe("UsageModal", () => {
     expect(within(observedCard).getByText("↻ リセットまで 3日21時間")).toBeTruthy();
     expect(observedCard.textContent).not.toContain("/ 10M");
     expect(observedCard.textContent).not.toContain("%");
+  });
+
+  it("上限モード: 小数誤差を含む公式テレメトリ % を整数丸めで使用中・残り表示する", async () => {
+    renderModal(
+      {},
+      usage({
+        quota_windows: [
+          {
+            provider_id: "claude-cli",
+            provider_display_name: "Claude Code",
+            window_id: "5h",
+            window_label: "セッション (5h)",
+            measure_kind: "exact_limit",
+            used_percent: 8.800000001,
+            remaining_percent: 91.199999999,
+            source_kind: "official_telemetry",
+            used_value: 0,
+            value_unit: "tokens",
+            resets_at_ms: NOW + 90 * 60_000,
+          },
+          {
+            provider_id: "claude-cli",
+            provider_display_name: "Claude Code",
+            window_id: "weekly",
+            window_label: "週間 (7d)",
+            measure_kind: "exact_limit",
+            used_percent: 8.5,
+            remaining_percent: 91.5,
+            source_kind: "official_telemetry",
+            used_value: 0,
+            value_unit: "tokens",
+          },
+        ],
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "上限" }));
+    expect((await screen.findAllByText("9% 使用中 · 残り 91%")).length).toBe(2);
+    const card = root().querySelector('[data-usage-window="5h"]') as HTMLElement;
+    expect(within(card).getByText("9% 使用中 · 残り 91%")).toBeTruthy();
+    expect(within(card).getByText("9%")).toBeTruthy();
+    expect(within(card).getByText("公式 CLI テレメトリより取得")).toBeTruthy();
+    expect(within(card).getByText("↻ リセットまで 1時間30分")).toBeTruthy();
+    expect(card.textContent).not.toContain("8.800000001");
+    const weeklyCard = root().querySelector('[data-usage-window="weekly"]') as HTMLElement;
+    expect(within(weeklyCard).getByText("9% 使用中 · 残り 91%")).toBeTruthy();
+    expect(weeklyCard.textContent).not.toContain("残り 92%");
   });
 
   it("上限モード: context_window 枠は daemon が返しても一切描画しない", async () => {
