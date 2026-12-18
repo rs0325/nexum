@@ -48,7 +48,7 @@ pub use usage::*;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: u32 = 8;
-const MAX_SESSION_EVENTS_LIMIT: u32 = 1000;
+const MAX_SESSION_EVENTS_LIMIT: u32 = 4000;
 const MAX_REPLAY_LIMIT: u32 = 1000;
 const MAX_SEARCH_LIMIT: u32 = 100;
 const MAX_SEARCH_QUERY_CHARS: usize = 1024;
@@ -1151,7 +1151,7 @@ impl SqliteStorage {
 
     /// セッションイベントを `seq_id` 昇順でページング取得する。
     ///
-    /// `limit` は `1..=1000` にクランプされ、`limit + 1` 件取得して `has_more` を正確に返す。
+    /// `limit` は `1..=4000` にクランプされ、`limit + 1` 件取得して `has_more` を正確に返す。
     pub async fn list_session_events(
         &self,
         session_id: &str,
@@ -3858,5 +3858,67 @@ mod tests {
         assert_eq!(rebased_working_dir(&old, &old, &new), new);
         let sibling = format!("{old}2");
         assert_eq!(rebased_working_dir(&sibling, &old, &new), sibling);
+    }
+
+    #[tokio::test]
+    async fn list_session_eventsは引き上げ後の上限で1000件超を1ページで取得できる() {
+        assert_eq!(MAX_SESSION_EVENTS_LIMIT, 4000);
+        let storage = SqliteStorage::open_in_memory().await.expect("open memory");
+        let ws = rebind_test_workspace("ws_ev", "/repos/ev", false);
+        storage.create_workspace(&ws).await.expect("create ws");
+        let session = rebind_test_session(
+            "ses_ev",
+            "ws_ev",
+            ExecutionTarget::Local {
+                working_dir: "/repos/ev".to_owned(),
+            },
+            None,
+        );
+        storage
+            .create_session(&session, &session.target, None, None)
+            .await
+            .expect("create session");
+
+        for seq in 1..=1200_u64 {
+            let ev = NormalizedAgentEvent::TextDelta {
+                turn_id: "t1".to_owned(),
+                delta: "x".to_owned(),
+            };
+            let persisted = PersistedSessionEvent {
+                seq_id: seq,
+                session_id: "ses_ev".to_owned(),
+                turn_id: Some("t1".to_owned()),
+                event: ev.clone(),
+                created_at_ms: seq * 10,
+            };
+            let envelope = WsServerEnvelope {
+                seq_id: seq,
+                timestamp_ms: seq * 10,
+                event: nexum_contracts::DaemonEvent::AgentEvent {
+                    session_id: "ses_ev".to_owned(),
+                    event: ev,
+                },
+            };
+            storage
+                .append_session_event_with_replay(&persisted, &envelope)
+                .await
+                .expect("append event");
+        }
+
+        let (events, has_more) = storage
+            .list_session_events("ses_ev", None, 2000)
+            .await
+            .expect("list 2000");
+        assert_eq!(events.len(), 1200);
+        assert!(!has_more);
+
+        let (partial, has_more_partial) = storage
+            .list_session_events("ses_ev", None, 1000)
+            .await
+            .expect("list 1000");
+        assert_eq!(partial.len(), 1000);
+        assert!(has_more_partial);
+
+        storage.close().await;
     }
 }

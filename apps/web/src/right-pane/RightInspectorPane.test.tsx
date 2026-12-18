@@ -711,6 +711,33 @@ describe("RightInspectorPane", () => {
     expect(formatElapsed(3_723_000)).toBe("1:02:03");
     expect(formatElapsed(-5)).toBe("0秒");
   });
+
+  it("同一ワークスペース内でセッションを切り替えるとターミナル・サブエージェントのエラーと行メニューをクリアする", async () => {
+    const { actions, container, props, rerender } = renderPane();
+    actions.createTerminal.mockRejectedValueOnce(new Error("pty failed"));
+    actions.stopSession.mockRejectedValueOnce(new Error("stop failed"));
+
+    const terminals = container.querySelector('[data-section="terminals"]') as HTMLElement;
+    fireEvent.click(within(terminals).getByRole("button", { name: "新規ターミナル" }));
+    await waitFor(() => expect(within(terminals).getByRole("alert")).toBeTruthy());
+
+    const subagents = container.querySelector('[data-section="subagents"]') as HTMLElement;
+    const child = container.querySelector('[data-agent-row="session:child-run"]') as HTMLElement;
+    fireEvent.click(within(child).getByRole("button", { name: "子エージェント の操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "実行停止" }));
+    await waitFor(() => expect(within(subagents).getByRole("alert")).toBeTruthy());
+
+    // ワークツリー行メニューを開いた状態で別セッションへ切り替える。
+    fireEvent.contextMenu(screen.getByText("feature/issue-1"));
+    expect(screen.getByRole("menu")).toBeTruthy();
+
+    rerender(<RightInspectorPane {...props} activeSessionId="other-root" />);
+    await waitFor(() => {
+      expect(within(terminals).queryByRole("alert")).toBeNull();
+      expect(within(subagents).queryByRole("alert")).toBeNull();
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+  });
 });
 
 describe("GithubInspectorTab", () => {
@@ -1066,5 +1093,28 @@ describe("RightInspectorPane（開いているビュー）", () => {
     const missing = renderPane({ activeSessionId: "missing-id", sessions: [session({ session_id: "parent" })] });
     expect(missing.container.querySelector("[data-section='terminals']")).toBeNull();
     expect(missing.getByText("セッションを選択すると、このセッション専用の項目を表示します。")).toBeTruthy();
+  });
+
+  it("同一ワークスペース内でセッションを切り替えても Worktree セクションを再マウントせず表示対象だけを更新する", () => {
+    const s1 = session({ session_id: "s1", title: "セッション1", worktree_path: "/repo/main" });
+    const s2 = session({ session_id: "s2", title: "セッション2", worktree_path: "/repo/feat" });
+    const worktrees = [
+      { path: "/repo/main", branch: "main", is_main: true, is_bare: false, is_detached: false },
+      { path: "/repo/feat", branch: "feat", is_main: false, is_bare: false, is_detached: false },
+    ];
+    const { container, rerender, props } = renderPane({
+      activeSessionId: "s1",
+      sessions: [s1, s2],
+      worktrees,
+    });
+    const worktreeSectionBefore = container.querySelector("[data-section='worktrees']");
+    expect(worktreeSectionBefore).toBeTruthy();
+    expect(container.querySelector("[data-section='worktrees'] .nx-ri-row")?.textContent).toContain("main");
+
+    rerender(<RightInspectorPane {...props} activeSessionId="s2" />);
+    const worktreeSectionAfter = container.querySelector("[data-section='worktrees']");
+    // WorktreeTerminalTab の key がワークスペース単位のため同一 DOM ノードが維持される
+    expect(worktreeSectionAfter).toBe(worktreeSectionBefore);
+    expect(container.querySelector("[data-section='worktrees'] .nx-ri-row")?.textContent).toContain("feat");
   });
 });

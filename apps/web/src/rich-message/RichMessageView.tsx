@@ -52,6 +52,47 @@ import "./rich-message.css";
 
 const MermaidBlock = lazy(() => import("./MermaidBlock"));
 
+const MAX_LEX_CACHE_ENTRIES = 512;
+const MAX_LEX_CACHE_TEXT_LENGTH = 200_000;
+const MAX_LEX_CACHE_TOTAL_CHARS = 4_000_000;
+const markdownLexCache = new Map<string, Token[]>();
+let markdownLexCacheChars = 0;
+
+/**
+ * 確定済み Markdown の `marked.lexer` 結果を件数・総文字数の上限付き LRU キャッシュで再利用する。
+ * ストリーミング中（`cacheable === false`）や極端に長い本文はキャッシュを汚さないため除外する。
+ */
+function lexMarkdown(text: string, cacheable: boolean): Token[] {
+  if (!cacheable || text.length > MAX_LEX_CACHE_TEXT_LENGTH) {
+    return marked.lexer(text, { gfm: true, breaks: false });
+  }
+  const cached = markdownLexCache.get(text);
+  if (cached !== undefined) {
+    markdownLexCache.delete(text);
+    markdownLexCache.set(text, cached);
+    return cached;
+  }
+  const tokens = marked.lexer(text, { gfm: true, breaks: false });
+  while (
+    markdownLexCache.size >= MAX_LEX_CACHE_ENTRIES ||
+    (markdownLexCache.size > 0 && markdownLexCacheChars + text.length > MAX_LEX_CACHE_TOTAL_CHARS)
+  ) {
+    const oldestKey = markdownLexCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    markdownLexCache.delete(oldestKey);
+    markdownLexCacheChars -= oldestKey.length;
+  }
+  markdownLexCache.set(text, tokens);
+  markdownLexCacheChars += text.length;
+  return tokens;
+}
+
+/** テスト用に Markdown 字句解析キャッシュを初期化する。 */
+export function clearMarkdownLexCache(): void {
+  markdownLexCache.clear();
+  markdownLexCacheChars = 0;
+}
+
 export interface RichMessageViewProps {
   text: string;
   running?: boolean;
@@ -411,8 +452,8 @@ export function RichMessageView({
 
   const tokens = useMemo(() => {
     if (activeMode === "raw") return [] as Token[];
-    return marked.lexer(text, { gfm: true, breaks: false });
-  }, [text, activeMode]);
+    return lexMarkdown(text, !running);
+  }, [text, activeMode, running]);
 
   const applyTextNode = (value: string): ReactNode => {
     return renderText ? renderText(value) : value;

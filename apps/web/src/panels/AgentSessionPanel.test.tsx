@@ -1664,5 +1664,102 @@ describe("AgentSessionPanel", () => {
         ]),
       );
     });
+
+    it("24 件を超える会話では末尾 24 件だけを初回描画し、ボタン操作で過去のターンを段階展開する", async () => {
+      const events = [];
+      let seq = 1;
+      for (let i = 1; i <= 30; i += 1) {
+        const turnId = `t${i}`;
+        events.push(persisted(seq++, { kind: "user_message", turn_id: turnId, content: `質問-${i}` }));
+        events.push(persisted(seq++, { kind: "turn_started", turn_id: turnId }));
+        events.push(persisted(seq++, { kind: "text_delta", turn_id: turnId, delta: `回答-${i}` }));
+        events.push(persisted(seq++, { kind: "turn_finished", turn_id: turnId, stop_reason: "completed" }));
+      }
+      await mount("claude-cli", { events });
+
+      const loadOlderBtn = await screen.findByRole("button", { name: "以前の 6 件を表示" });
+      expect(document.querySelectorAll("article.turn")).toHaveLength(24);
+      expect(screen.queryByText("質問-1")).toBeNull();
+      expect(screen.getByText("質問-7")).toBeTruthy();
+      expect(screen.getByText("質問-30")).toBeTruthy();
+
+      fireEvent.click(loadOlderBtn);
+      expect(document.querySelectorAll("article.turn")).toHaveLength(30);
+      expect(screen.getByText("質問-1")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /以前の .* 件を表示/ })).toBeNull();
+    });
+
+    it("すべて折りたたみ中に過去ターンを展開すると閉じた状態で表示され、その後に届く新規ターンは開いたまま表示する", async () => {
+      const events = [];
+      let seq = 1;
+      for (let i = 1; i <= 28; i += 1) {
+        const turnId = `t${i}`;
+        events.push(persisted(seq++, { kind: "user_message", turn_id: turnId, content: `質問-${i}` }));
+        events.push(persisted(seq++, { kind: "turn_started", turn_id: turnId }));
+        events.push(persisted(seq++, { kind: "text_delta", turn_id: turnId, delta: `回答-${i}` }));
+        events.push(persisted(seq++, { kind: "turn_finished", turn_id: turnId, stop_reason: "completed" }));
+      }
+      const { store } = await mount("claude-cli", { events });
+
+      const collapseAllBtn = await screen.findByRole("button", { name: "すべて折りたたむ" });
+      fireEvent.click(collapseAllBtn);
+      expect(screen.getByRole("button", { name: "すべて展開" })).toBeTruthy();
+
+      // 過去 4 件を展開してもすべて閉じた状態でマウントされること。
+      fireEvent.click(screen.getByRole("button", { name: "以前の 4 件を表示" }));
+      const turns = document.querySelectorAll<HTMLElement>("article.turn");
+      expect(turns).toHaveLength(28);
+      for (const message of turns[0].querySelectorAll<HTMLElement>(".message")) {
+        expect(message.getAttribute("data-collapsed")).toBe("true");
+      }
+
+      // 一括折りたたみ後に新しく届いたターンは開いたまま表示されること。
+      act(() => {
+        store.onEnvelope({ seq_id: seq++, timestamp_ms: seq, event: { type: "agent_event", session_id: "s1", event: { kind: "user_message", turn_id: "t29", content: "新規質問" } } });
+        store.onEnvelope({ seq_id: seq++, timestamp_ms: seq, event: { type: "agent_event", session_id: "s1", event: { kind: "turn_started", turn_id: "t29" } } });
+        store.onEnvelope({ seq_id: seq++, timestamp_ms: seq, event: { type: "agent_event", session_id: "s1", event: { kind: "text_delta", turn_id: "t29", delta: "新規回答" } } });
+      });
+      await waitFor(() => expect(document.querySelectorAll("article.turn")).toHaveLength(29));
+      const newestTurn = document.querySelectorAll<HTMLElement>("article.turn")[28];
+      for (const message of newestTurn.querySelectorAll<HTMLElement>(".message")) {
+        expect(message.getAttribute("data-collapsed")).toBeNull();
+      }
+    });
+
+    it("非オーバーフロー時の過去展開は scrollTop=0 を維持し、上スクロール中の新規ターン到着で先頭ターンを押し出さない", async () => {
+      const events = [];
+      let seq = 1;
+      for (let i = 1; i <= 30; i += 1) {
+        const turnId = `t${i}`;
+        events.push(persisted(seq++, { kind: "user_message", turn_id: turnId, content: `質問-${i}` }));
+        events.push(persisted(seq++, { kind: "turn_started", turn_id: turnId }));
+        events.push(persisted(seq++, { kind: "text_delta", turn_id: turnId, delta: `回答-${i}` }));
+        events.push(persisted(seq++, { kind: "turn_finished", turn_id: turnId, stop_reason: "completed" }));
+      }
+      const { store } = await mount("claude-cli", { events });
+      await screen.findByRole("button", { name: "以前の 6 件を表示" });
+
+      const timelineEl = document.querySelector<HTMLElement>(".timeline")!;
+      // 上へスクロールして末尾張り付きを解除した状態で新規ターンが届いても先頭ターン（質問-7）がアンマウントされないこと。
+      Object.defineProperty(timelineEl, "scrollHeight", { configurable: true, value: 1200 });
+      Object.defineProperty(timelineEl, "clientHeight", { configurable: true, value: 400 });
+      timelineEl.scrollTop = 100;
+      fireEvent.scroll(timelineEl);
+
+      act(() => {
+        store.onEnvelope({ seq_id: seq++, timestamp_ms: seq, event: { type: "agent_event", session_id: "s1", event: { kind: "user_message", turn_id: "t31", content: "質問-31" } } });
+      });
+      await waitFor(() => expect(screen.getByText("質問-31")).toBeTruthy());
+      expect(screen.getByText("質問-7")).toBeTruthy();
+      expect(document.querySelectorAll("article.turn")).toHaveLength(25);
+
+      // 非オーバーフロー状態で過去展開した場合は scrollTop を末尾へ飛ばさず 0 のまま保つこと。
+      Object.defineProperty(timelineEl, "scrollHeight", { configurable: true, value: 300 });
+      Object.defineProperty(timelineEl, "clientHeight", { configurable: true, value: 400 });
+      timelineEl.scrollTop = 0;
+      fireEvent.click(screen.getByRole("button", { name: "以前の 6 件を表示" }));
+      await waitFor(() => expect(screen.getByText("質問-1")).toBeTruthy());
+      expect(timelineEl.scrollTop).toBe(0);
+    });
   });
 });

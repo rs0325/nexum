@@ -96,41 +96,60 @@ function timing(startedAtMs: number | undefined): PartTiming {
   return startedAtMs === undefined ? {} : { startedAtMs, updatedAtMs: startedAtMs };
 }
 
-function appendPart(parts: TurnPart[], kind: "text" | "thought", delta: string, at: number | undefined): TurnPart[] {
-  const last = parts[parts.length - 1];
+export interface BatchAgentEvent {
+  seqId: number;
+  event: NormalizedAgentEvent;
+  timestampMs?: number;
+}
+
+interface TurnCow {
+  turn: TurnView;
+  /** 入力スナップショット側の元ターン。新規作成ターンは `null` で、すべてのフィールドをそのまま更新できる。 */
+  orig: TurnView | null;
+}
+
+function ensureParts(cow: TurnCow): TurnPart[] {
+  if (cow.orig && cow.turn.parts === cow.orig.parts) cow.turn.parts = [...cow.turn.parts];
+  return cow.turn.parts;
+}
+
+function ensureToolCalls(cow: TurnCow): Record<string, ToolCallView> {
+  if (cow.orig && cow.turn.toolCalls === cow.orig.toolCalls) cow.turn.toolCalls = { ...cow.turn.toolCalls };
+  return cow.turn.toolCalls;
+}
+
+function ensureToolCall(cow: TurnCow, callId: string): ToolCallView | undefined {
+  if (!cow.turn.toolCalls[callId]) return undefined;
+  const calls = ensureToolCalls(cow);
+  if (cow.orig && calls[callId] === cow.orig.toolCalls[callId]) calls[callId] = { ...calls[callId] };
+  return calls[callId];
+}
+
+function appendPart(cow: TurnCow, kind: "text" | "thought", delta: string, at: number | undefined): void {
+  const parts = ensureParts(cow);
+  const idx = parts.length - 1;
+  const last = parts[idx];
   if (last?.kind === kind) {
-    return [...parts.slice(0, -1), { ...last, text: last.text + delta, ...(at === undefined ? {} : { updatedAtMs: at }) }];
+    if (cow.orig && last === cow.orig.parts[idx]) parts[idx] = { ...last };
+    const target = parts[idx] as Extract<TurnPart, { kind: "text" | "thought" }>;
+    target.text += delta;
+    if (at !== undefined) target.updatedAtMs = at;
+    return;
   }
-  return [...parts, { kind, text: delta, ...timing(at) }];
+  parts.push({ kind, text: delta, ...timing(at) });
 }
 
-/** ツール断片の最終更新時刻を進める。 */
-function touchToolPart(turn: TurnView, callId: string, at: number | undefined): TurnView {
-  if (at === undefined) return turn;
-  return {
-    ...turn,
-    parts: turn.parts.map((part) => (part.kind === "tool" && part.callId === callId ? { ...part, updatedAtMs: at } : part)),
-  };
-}
-
-function updateTurn(
-  timeline: SessionTimeline,
-  turnId: string,
-  update: (turn: TurnView) => TurnView,
-): SessionTimeline {
-  const existing = timeline.turns[turnId];
-  const items: TimelineItem[] = existing ? timeline.items : [...timeline.items, { type: "turn", turnId }];
-  return { ...timeline, items, turns: { ...timeline.turns, [turnId]: update(existing ?? newTurn(turnId)) } };
-}
-
-function updateToolCall(turn: TurnView, callId: string, update: (call: ToolCallView) => ToolCallView): TurnView {
-  const call = turn.toolCalls[callId];
-  if (!call) return turn;
-  return { ...turn, toolCalls: { ...turn.toolCalls, [callId]: update(call) } };
-}
-
-function addNotice(timeline: SessionTimeline, seqId: number, notice: SessionNotice): SessionTimeline {
-  return { ...timeline, items: [...timeline.items, { type: "notice", seqId, notice }] };
+/** ツール断片の最終更新時刻を進める（対象が存在する場合だけ遅延コピーする）。 */
+function touchToolPart(cow: TurnCow, callId: string, at: number | undefined): void {
+  if (at === undefined) return;
+  for (let i = cow.turn.parts.length - 1; i >= 0; i -= 1) {
+    const part = cow.turn.parts[i];
+    if (part.kind === "tool" && part.callId === callId) {
+      const parts = ensureParts(cow);
+      if (cow.orig && part === cow.orig.parts[i]) parts[i] = { ...part };
+      parts[i].updatedAtMs = at;
+    }
+  }
 }
 
 /**
@@ -143,120 +162,184 @@ export function applyAgentEvent(
   event: NormalizedAgentEvent,
   timestampMs?: number,
 ): SessionTimeline {
-  const next = projectEvent(timeline, seqId, event, timestampMs);
-  return { ...next, lastSeqId: Math.max(next.lastSeqId, seqId) };
+  return applyAgentEventsBatch(timeline, [{ seqId, event, timestampMs }]);
 }
 
-function projectEvent(timeline: SessionTimeline, seqId: number, event: NormalizedAgentEvent, at: number | undefined): SessionTimeline {
-  switch (event.kind) {
-    case "external_session_bound":
-      return { ...timeline, externalSessionId: event.external_session_id };
-    case "user_message":
-      return updateTurn(timeline, event.turn_id, (turn) => ({ ...turn, userMessage: event.content }));
-    case "turn_started":
-      return updateTurn(timeline, event.turn_id, (turn) => ({
-        ...turn,
-        running: true,
-        ...(at === undefined ? {} : { startedAtMs: at }),
-      }));
-    case "text_delta":
-      return updateTurn(timeline, event.turn_id, (turn) => ({
-        ...turn,
-        parts: appendPart(turn.parts, "text", event.delta, at),
-      }));
-    case "thought_delta":
-      return updateTurn(timeline, event.turn_id, (turn) => ({
-        ...turn,
-        parts: appendPart(turn.parts, "thought", event.delta, at),
-      }));
-    case "tool_call_requested":
-      return updateTurn(timeline, event.turn_id, (turn) => ({
-        ...turn,
-        parts: turn.toolCalls[event.call_id] ? turn.parts : [...turn.parts, { kind: "tool", callId: event.call_id, ...timing(at) }],
-        toolCalls: {
-          ...turn.toolCalls,
-          [event.call_id]: {
-            callId: event.call_id,
-            toolName: event.tool_name,
-            argumentsJson: event.arguments_json,
-            output: "",
-            status: "running",
-          },
-        },
-      }));
-    case "tool_call_output_delta":
-      return updateTurn(timeline, event.turn_id, (turn) =>
-        touchToolPart(
-          updateToolCall(turn, event.call_id, (call) => ({ ...call, output: call.output + event.delta })),
-          event.call_id,
-          at,
-        ),
-      );
-    case "tool_call_completed":
-      return updateTurn(timeline, event.turn_id, (turn) =>
-        touchToolPart(
-          updateToolCall(turn, event.call_id, (call) => ({
-            ...call,
-            status: event.is_error ? "error" : "ok",
-            summary: event.summary,
-          })),
-          event.call_id,
-          at,
-        ),
-      );
-    case "attention_required":
-      return updateTurn(timeline, event.turn_id, (turn) => ({
-        ...turn,
-        attention: [
-          ...turn.attention,
-          {
-            attentionId: event.attention_id,
-            reason: event.reason,
-            kind: event.attention_kind,
-            title: event.title,
-            description: event.description,
-          },
-        ],
-      }));
-    case "lease_required":
-      return updateTurn(timeline, event.turn_id, (turn) => ({
-        ...turn,
-        leases: [...turn.leases, { targetId: event.target_id, osUser: event.os_user, scope: event.scope }],
-      }));
-    case "context_compacted":
-      return addNotice(timeline, seqId, { kind: "context_compacted", summary: event.summary });
-    case "subagent_linked":
-      return addNotice(timeline, seqId, {
-        kind: "subagent_linked",
-        childSessionId: event.child_session_id,
-        role: event.role,
-      });
-    case "usage_reported": {
-      const usage: UsageView = {
-        inputTokens: event.input_tokens,
-        outputTokens: event.output_tokens,
-        ...(event.cached_input_tokens === undefined ? {} : { cachedInputTokens: event.cached_input_tokens }),
-        ...(event.cache_creation_input_tokens === undefined
-          ? {}
-          : { cacheCreationInputTokens: event.cache_creation_input_tokens }),
-      };
-      if (event.turn_id === undefined) return { ...timeline, sessionUsage: usage, latestUsage: usage };
-      return { ...updateTurn(timeline, event.turn_id, (turn) => ({ ...turn, usage })), latestUsage: usage };
+/**
+ * 複数の正規化エージェントイベントを遅延フィールド単位 Copy-on-Write で O(N) 一括投影する。
+ * 単一イベント適用時は未変更フィールドを複製せず、複数イベント一括適用時も入力 `base` を変更しない。
+ */
+export function applyAgentEventsBatch(
+  base: SessionTimeline,
+  events: readonly BatchAgentEvent[],
+): SessionTimeline {
+  if (events.length === 0) return base;
+
+  let items = base.items;
+  let turns = base.turns;
+  const owned = new Map<string, TurnCow>();
+  let lastSeqId = base.lastSeqId;
+  let externalSessionId = base.externalSessionId;
+  let sessionUsage = base.sessionUsage;
+  let latestUsage = base.latestUsage;
+
+  const ensureItems = (): TimelineItem[] => (items === base.items ? (items = [...items]) : items);
+  const ensureTurns = (): Record<string, TurnView> => (turns === base.turns ? (turns = { ...turns }) : turns);
+
+  const ensureTurn = (turnId: string): TurnCow => {
+    let cow = owned.get(turnId);
+    if (cow) return cow;
+    const existing = turns[turnId];
+    if (!existing) {
+      const turn = newTurn(turnId);
+      ensureTurns()[turnId] = turn;
+      ensureItems().push({ type: "turn", turnId });
+      cow = { turn, orig: null };
+    } else {
+      const turn = { ...existing };
+      ensureTurns()[turnId] = turn;
+      cow = { turn, orig: existing };
     }
-    case "turn_finished":
-      return updateTurn(timeline, event.turn_id, (turn) => ({
-        ...turn,
-        running: false,
-        stopReason: event.stop_reason,
-        ...(at === undefined ? {} : { finishedAtMs: at }),
-      }));
-    case "session_error":
-      return addNotice(timeline, seqId, {
-        kind: "session_error",
-        code: event.code,
-        message: formatUserErrorMessage(Object.assign(new Error(event.message), { code: event.code })),
-      });
+    owned.set(turnId, cow);
+    return cow;
+  };
+
+  for (const { seqId, event, timestampMs: at } of events) {
+    switch (event.kind) {
+      case "external_session_bound":
+        externalSessionId = event.external_session_id;
+        break;
+      case "user_message":
+        ensureTurn(event.turn_id).turn.userMessage = event.content;
+        break;
+      case "turn_started": {
+        const { turn } = ensureTurn(event.turn_id);
+        turn.running = true;
+        if (at !== undefined) turn.startedAtMs = at;
+        break;
+      }
+      case "text_delta":
+        appendPart(ensureTurn(event.turn_id), "text", event.delta, at);
+        break;
+      case "thought_delta":
+        appendPart(ensureTurn(event.turn_id), "thought", event.delta, at);
+        break;
+      case "tool_call_requested": {
+        const cow = ensureTurn(event.turn_id);
+        const calls = ensureToolCalls(cow);
+        if (!calls[event.call_id]) {
+          ensureParts(cow).push({ kind: "tool", callId: event.call_id, ...timing(at) });
+        }
+        calls[event.call_id] = {
+          callId: event.call_id,
+          toolName: event.tool_name,
+          argumentsJson: event.arguments_json,
+          output: "",
+          status: "running",
+        };
+        break;
+      }
+      case "tool_call_output_delta": {
+        const cow = ensureTurn(event.turn_id);
+        const call = ensureToolCall(cow, event.call_id);
+        if (call) call.output += event.delta;
+        touchToolPart(cow, event.call_id, at);
+        break;
+      }
+      case "tool_call_completed": {
+        const cow = ensureTurn(event.turn_id);
+        const call = ensureToolCall(cow, event.call_id);
+        if (call) {
+          call.status = event.is_error ? "error" : "ok";
+          call.summary = event.summary;
+        }
+        touchToolPart(cow, event.call_id, at);
+        break;
+      }
+      case "attention_required": {
+        const cow = ensureTurn(event.turn_id);
+        if (cow.orig && cow.turn.attention === cow.orig.attention) cow.turn.attention = [...cow.turn.attention];
+        cow.turn.attention.push({
+          attentionId: event.attention_id,
+          reason: event.reason,
+          kind: event.attention_kind,
+          title: event.title,
+          description: event.description,
+        });
+        break;
+      }
+      case "lease_required": {
+        const cow = ensureTurn(event.turn_id);
+        if (cow.orig && cow.turn.leases === cow.orig.leases) cow.turn.leases = [...cow.turn.leases];
+        cow.turn.leases.push({
+          targetId: event.target_id,
+          osUser: event.os_user,
+          scope: event.scope,
+        });
+        break;
+      }
+      case "context_compacted":
+        ensureItems().push({ type: "notice", seqId, notice: { kind: "context_compacted", summary: event.summary } });
+        break;
+      case "subagent_linked":
+        ensureItems().push({
+          type: "notice",
+          seqId,
+          notice: {
+            kind: "subagent_linked",
+            childSessionId: event.child_session_id,
+            role: event.role,
+          },
+        });
+        break;
+      case "usage_reported": {
+        const usage: UsageView = {
+          inputTokens: event.input_tokens,
+          outputTokens: event.output_tokens,
+          ...(event.cached_input_tokens === undefined ? {} : { cachedInputTokens: event.cached_input_tokens }),
+          ...(event.cache_creation_input_tokens === undefined
+            ? {}
+            : { cacheCreationInputTokens: event.cache_creation_input_tokens }),
+        };
+        latestUsage = usage;
+        if (event.turn_id === undefined) {
+          sessionUsage = usage;
+        } else {
+          ensureTurn(event.turn_id).turn.usage = usage;
+        }
+        break;
+      }
+      case "turn_finished": {
+        const { turn } = ensureTurn(event.turn_id);
+        turn.running = false;
+        turn.stopReason = event.stop_reason;
+        if (at !== undefined) turn.finishedAtMs = at;
+        break;
+      }
+      case "session_error":
+        ensureItems().push({
+          type: "notice",
+          seqId,
+          notice: {
+            kind: "session_error",
+            code: event.code,
+            message: formatUserErrorMessage(Object.assign(new Error(event.message), { code: event.code })),
+          },
+        });
+        break;
+    }
+    if (seqId > lastSeqId) lastSeqId = seqId;
   }
+
+  return {
+    loaded: base.loaded,
+    lastSeqId,
+    items,
+    turns,
+    ...(externalSessionId === undefined ? {} : { externalSessionId }),
+    ...(sessionUsage === undefined ? {} : { sessionUsage }),
+    ...(latestUsage === undefined ? {} : { latestUsage }),
+  };
 }
 
 /** ターン使用量とセッション単位の使用量を合算する。 */

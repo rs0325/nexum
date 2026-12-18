@@ -111,7 +111,7 @@ export default function RightInspectorPane({
           </p>
           {activeSession ? (
             <WorktreeTerminalTab
-              key={`${workspace?.workspace_id}:${activeSession.session_id}`}
+              key={workspace?.workspace_id ?? "none"}
               {...props}
               activeSessionId={activeSession.session_id}
             />

@@ -719,7 +719,7 @@ function Workbench({
       }
       store.setActiveView("dock");
       setOpenRequest((prev) => ({ workspaceId, ref, nonce: (prev?.nonce ?? 0) + 1, ...(mode ? { mode } : {}) }));
-      if (ref.kind === "session") setActiveSessionId(ref.sessionId);
+      if (ref.kind === "session") setActiveSessionId((prev) => (prev === ref.sessionId ? prev : ref.sessionId));
       if (isMobileViewport()) onSidebarOpenChange(false);
     },
     [store, onSidebarOpenChange],
@@ -800,8 +800,10 @@ function Workbench({
   const openProviderSettings = useCallback(() => onModal({ kind: "settings", tab: "providers" }), [onModal]);
   const openPeerGroupSettings = useCallback(() => onModal({ kind: "settings", tab: "peerGroup" }), [onModal]);
   const syncLayoutSessions = useCallback(({ activeSessionId: nextActive, openSessionIds: nextOpen }: DockLayoutSessions) => {
-    setActiveSessionId(nextActive);
-    setOpenSessionIds(nextOpen);
+    setActiveSessionId((prev) => (prev === nextActive ? prev : nextActive));
+    setOpenSessionIds((prev) =>
+      prev.length === nextOpen.length && prev.every((id, i) => id === nextOpen[i]) ? prev : nextOpen,
+    );
   }, []);
   const minimizeOpenViews = useCallback(() => {
     minimizeViews();

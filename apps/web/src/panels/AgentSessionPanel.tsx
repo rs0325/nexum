@@ -95,6 +95,10 @@ const LocalPathBrowserModal = lazy(() => import("../components/LocalPathBrowserM
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 /** 「今すぐ反映」で現行ターンの停止を待つ上限。 */
 const INTERRUPT_WAIT_MS = 5000;
+/** 長い会話で初回に描画する末尾アイテム数。 */
+export const INITIAL_VISIBLE_ITEMS = 24;
+/** 「以前の件数を表示」ボタン 1 回あたりに展開する過去アイテム数。 */
+const OLDER_ITEMS_CHUNK = 24;
 const NO_QUEUE: QueuedPromptItem[] = [];
 const NO_DRIVERS: DriverDescriptor[] = [];
 
@@ -230,9 +234,11 @@ interface CollapseCommand {
   sessionId: string;
   open: boolean;
   version: number;
+  /** 一括折りたたみ時点で存在したアイテム件数。これより前の過去ターンは後から展開表示しても閉じた状態で開始する。 */
+  collapsedUpTo: number;
 }
 
-const INITIAL_COLLAPSE: CollapseCommand = { sessionId: "", open: true, version: 0 };
+const INITIAL_COLLAPSE: CollapseCommand = { sessionId: "", open: true, version: 0, collapsedUpTo: 0 };
 const WHITESPACE_CHAR = /\s/;
 
 /** Unicode コードポイント単位で先頭 `maxChars` 文字の 1 行要約を作る（サロゲートペア分割と長文全走査を避ける）。 */
@@ -267,10 +273,10 @@ function toOneLinePreview(text: string, maxChars = 140): string {
 
 /**
  * 個別の開閉状態。マウント後に出た一括指示だけをその値へ揃え、以後は再び個別に切り替えられる。
- * 一括で折りたたんだ後に届いた新しいターンは開いたまま表示する。
+ * 一括折りたたみ後に後から表示された過去ターンは `initialOpen=false` で閉じ、新規ターンは `initialOpen=true` で開く。
  */
-function useCollapseState(command: CollapseCommand | undefined) {
-  const [open, setOpen] = useState(true);
+function useCollapseState(command: CollapseCommand | undefined, initialOpen = true) {
+  const [open, setOpen] = useState(initialOpen);
   const appliedVersion = useRef(command?.version ?? 0);
   useEffect(() => {
     if (!command || command.version === appliedVersion.current) return;
@@ -286,14 +292,16 @@ function UserMessage({
   editDisabled,
   onEdit,
   collapseCommand,
+  initialOpen = true,
 }: {
   text: string;
   editDisabled: boolean;
   onEdit: (text: string) => void;
   collapseCommand?: CollapseCommand;
+  initialOpen?: boolean;
 }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useCollapseState(collapseCommand);
+  const [open, setOpen] = useCollapseState(collapseCommand, initialOpen);
   const bodyId = useId();
   const [copied, setCopied] = useState<boolean | null>(null);
   useEffect(() => {
@@ -478,6 +486,8 @@ interface TurnProps {
   onEditPrompt: (text: string) => void;
   /** 一括開閉の指示。ストリーミング中の再描画を避けるため、一括操作時だけ参照を変える。 */
   collapseCommand?: CollapseCommand;
+  /** マウント時の初期開閉状態。一括折りたたみ中に後から展開された過去ターンは `false` にする。 */
+  initialOpen?: boolean;
 }
 
 /** アシスタント応答カード。実際に応答が始まってからマウントし、一括折りたたみ後の新規応答は開いたまま出す。 */
@@ -488,9 +498,10 @@ function AssistantMessage({
   renderText,
   previewImage,
   collapseCommand,
+  initialOpen = true,
 }: Omit<TurnProps, "editDisabled" | "onEditPrompt">) {
   const { t } = useTranslation();
-  const [open, setOpen] = useCollapseState(collapseCommand);
+  const [open, setOpen] = useCollapseState(collapseCommand, initialOpen);
   const bodyId = useId();
   const previewId = `${bodyId}-preview`;
   const segments = groupTurnParts(turn.parts);
@@ -596,6 +607,7 @@ const Turn = memo(function Turn({
   editDisabled,
   onEditPrompt,
   collapseCommand,
+  initialOpen = true,
 }: TurnProps) {
   return (
     <article className="turn">
@@ -605,6 +617,7 @@ const Turn = memo(function Turn({
           editDisabled={editDisabled}
           onEdit={onEditPrompt}
           collapseCommand={collapseCommand}
+          initialOpen={initialOpen}
         />
       )}
       {(turn.parts.length > 0 || turn.running) && (
@@ -615,6 +628,7 @@ const Turn = memo(function Turn({
           renderText={renderText}
           previewImage={previewImage}
           collapseCommand={collapseCommand}
+          initialOpen={initialOpen}
         />
       )}
     </article>
@@ -798,7 +812,7 @@ function ContextUsageIndicator({ usage, limit, total }: { usage: ContextUsage | 
  * エージェントセッションの会話タイムラインと入力コンポーザ。`paneActions` を渡すとヘッダへ分割操作を出す。
  * `shellActions` を渡すと、本文のファイル・URL 参照と選択語の辞書登録をアプリシェルのビューア・設定モーダルへ委譲する。
  */
-export function AgentSessionPanel({
+export const AgentSessionPanel = memo(function AgentSessionPanel({
   sessionId,
   onTitle,
   paneActions,
@@ -849,6 +863,50 @@ export function AgentSessionPanel({
   const autocompleteRef = useRef<PromptAutocompleteHandle>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
+  const pendingScrollAdjustRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+  const totalItems = timeline?.items.length ?? 0;
+  const [visibleState, setVisibleState] = useState<{ sessionId: string; count: number; prevTotal: number }>({
+    sessionId,
+    count: INITIAL_VISIBLE_ITEMS,
+    prevTotal: totalItems,
+  });
+  let effectiveVisibleCount = visibleState.sessionId === sessionId ? visibleState.count : INITIAL_VISIBLE_ITEMS;
+  if (visibleState.sessionId !== sessionId) {
+    setVisibleState({ sessionId, count: INITIAL_VISIBLE_ITEMS, prevTotal: totalItems });
+  } else if (totalItems !== visibleState.prevTotal) {
+    const delta = totalItems - visibleState.prevTotal;
+    // 上へスクロールして過去を読んでいる最中に新規アイテムが届いた場合、先頭の表示ターンが押し出されないよう表示枠を広げる。
+    const shouldExpand = delta > 0 && visibleState.prevTotal > 0 && !stickToBottom.current && totalItems > visibleState.count;
+    const nextCount = shouldExpand ? visibleState.count + delta : visibleState.count;
+    effectiveVisibleCount = nextCount;
+    setVisibleState({ sessionId, count: nextCount, prevTotal: totalItems });
+  }
+  const hiddenCount = Math.max(0, totalItems - effectiveVisibleCount);
+  const visibleItems = useMemo(() => {
+    if (!timeline) return [];
+    return hiddenCount > 0 ? timeline.items.slice(hiddenCount) : timeline.items;
+  }, [timeline, hiddenCount]);
+  // 表示中の末尾スライスだけを用語集の会話内定義抽出へ渡し、長大セッションでの全履歴走査を避ける
+  // （未展開の過去ターン内の定義は「以前の件数を表示」で展開された時点で反映される）。
+  const glossaryTimeline = useMemo(() => {
+    if (!timeline || hiddenCount === 0) return timeline;
+    return { ...timeline, items: visibleItems };
+  }, [timeline, hiddenCount, visibleItems]);
+  const loadOlderItems = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) {
+      const wasOverflowing = el.scrollHeight > el.clientHeight;
+      pendingScrollAdjustRef.current = wasOverflowing
+        ? { prevScrollHeight: el.scrollHeight, prevScrollTop: el.scrollTop }
+        : null;
+      stickToBottom.current = false;
+    }
+    setVisibleState((prev) => ({
+      sessionId,
+      count: (prev.sessionId === sessionId ? prev.count : INITIAL_VISIBLE_ITEMS) + OLDER_ITEMS_CHUNK,
+      prevTotal: prev.sessionId === sessionId ? prev.prevTotal : totalItems,
+    }));
+  }, [sessionId, totalItems]);
   const glossary = useGlossaryStore();
   const glossaryAnchor = useGlossaryAnchor();
   const workspaceId = session?.workspace_id;
@@ -858,7 +916,10 @@ export function AgentSessionPanel({
   const glossaryWorkspaceId = isPeerSession ? undefined : workspaceId;
   const glossaryProjectId = isPeerSession ? null : projectId;
   const glossarySessionId = isPeerSession ? null : sessionId;
-  const annotation = useSessionGlossary(glossaryWorkspaceId, timeline, { projectId: glossaryProjectId, sessionId: glossarySessionId });
+  const annotation = useSessionGlossary(glossaryWorkspaceId, glossaryTimeline, {
+    projectId: glossaryProjectId,
+    sessionId: glossarySessionId,
+  });
   const closeGlossary = glossaryAnchor.close;
   const openGlossaryModal = useCallback(
     (tab: GlossaryModalTab, term?: string) => {
@@ -900,10 +961,23 @@ export function AgentSessionPanel({
     if (title) onTitle(title);
   }, [title, onTitle]);
 
+  const prevScrollSessionRef = useRef(sessionId);
   useLayoutEffect(() => {
+    if (prevScrollSessionRef.current !== sessionId) {
+      prevScrollSessionRef.current = sessionId;
+      stickToBottom.current = true;
+      pendingScrollAdjustRef.current = null;
+    }
     const el = scrollRef.current;
-    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [timeline]);
+    if (!el) return;
+    const pending = pendingScrollAdjustRef.current;
+    if (pending) {
+      pendingScrollAdjustRef.current = null;
+      el.scrollTop = pending.prevScrollTop + (el.scrollHeight - pending.prevScrollHeight);
+      return;
+    }
+    if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [sessionId, timeline, effectiveVisibleCount]);
 
   // 添付のプレビュー用 ObjectURL はアンマウント時にまとめて解放する。
   useEffect(() => {
@@ -1473,7 +1547,12 @@ export function AgentSessionPanel({
             onClick={() =>
               setCollapseCommand((prev) => {
                 const wasCollapsed = prev.sessionId === sessionId && prev.version > 0 && !prev.open;
-                return { sessionId, open: wasCollapsed, version: prev.version + 1 };
+                return {
+                  sessionId,
+                  open: wasCollapsed,
+                  version: prev.version + 1,
+                  collapsedUpTo: wasCollapsed ? 0 : totalItems,
+                };
               })
             }
           >
@@ -1539,23 +1618,38 @@ export function AgentSessionPanel({
           ) : timeline.items.length === 0 ? (
             <p className="panel-placeholder">{t("agent.emptyTimeline")}</p>
           ) : (
-            timeline.items.map((item) =>
-              item.type === "turn" ? (
-                <Turn
-                  key={`${sessionId}:${item.turnId}`}
-                  turn={timeline.turns[item.turnId]}
-                  runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
-                  annotation={annotation}
-                  renderText={renderText}
-                  previewImage={previewImage}
-                  editDisabled={composerDisabled}
-                  onEditPrompt={editPrompt}
-                  collapseCommand={activeCollapseCommand}
-                />
-              ) : (
-                <Notice key={`notice:${item.seqId}`} notice={item.notice} />
-              ),
-            )
+            <>
+              {hiddenCount > 0 && (
+                <div className="timeline-load-older" style={{ display: "flex", justifyContent: "center", padding: "8px 0" }}>
+                  <button
+                    type="button"
+                    className="button"
+                    data-load-older-turns="true"
+                    onClick={loadOlderItems}
+                  >
+                    {t("agent.loadOlderTurns", { count: hiddenCount })}
+                  </button>
+                </div>
+              )}
+              {visibleItems.map((item, localIndex) =>
+                item.type === "turn" ? (
+                  <Turn
+                    key={`${sessionId}:${item.turnId}`}
+                    turn={timeline.turns[item.turnId]}
+                    runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
+                    annotation={annotation}
+                    renderText={renderText}
+                    previewImage={previewImage}
+                    editDisabled={composerDisabled}
+                    onEditPrompt={editPrompt}
+                    collapseCommand={activeCollapseCommand}
+                    initialOpen={!(allCollapsed && hiddenCount + localIndex < activeCollapseCommand.collapsedUpTo)}
+                  />
+                ) : (
+                  <Notice key={`notice:${item.seqId}`} notice={item.notice} />
+                ),
+              )}
+            </>
           )}
         </div>
       </LinkActionContext.Provider>
@@ -1743,4 +1837,4 @@ export function AgentSessionPanel({
       )}
     </div>
   );
-}
+});

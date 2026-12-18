@@ -417,10 +417,18 @@ function WorkspaceDockInner({
   const multi = paneCount > 1;
   const resize = useCallback((branchId: string, ratio: number) => setLayout((current) => resizeBranch(current, branchId, ratio)), []);
 
-  const actionsFor = (paneId: string): PaneActions => ({
-    canClose: multi,
-    onClosePane: () => setLayout((current) => closePane(current, paneId)),
-  });
+  const paneIdsKey = panes.map((p) => p.paneId).join("\0");
+  const paneActionsById = useMemo(() => {
+    const map = new Map<string, PaneActions>();
+    if (!paneIdsKey) return map;
+    for (const paneId of paneIdsKey.split("\0")) {
+      map.set(paneId, {
+        canClose: multi,
+        onClosePane: () => setLayout((current) => closePane(current, paneId)),
+      });
+    }
+    return map;
+  }, [paneIdsKey, multi]);
 
   const sessionOf = (panel: DockPanelDescriptor | null) => (panel?.ref.kind === "session" ? panel.ref.sessionId : null);
   const activeSessionId = sessionOf(panes.find((pane) => pane.paneId === layout.activePaneId)?.panel ?? null);
@@ -430,12 +438,20 @@ function WorkspaceDockInner({
   );
   const notifySessions = useRef(onLayoutSessionsChange);
   notifySessions.current = onLayoutSessionsChange;
-  const notifiedKey = useRef<string | null>(null);
+  const notifiedSessions = useRef<DockLayoutSessions | null>(null);
   useEffect(() => {
-    const key = JSON.stringify([activeSessionId, openSessionIds]);
-    if (key === notifiedKey.current) return;
-    notifiedKey.current = key;
-    notifySessions.current?.({ activeSessionId, openSessionIds });
+    const prev = notifiedSessions.current;
+    if (
+      prev &&
+      prev.activeSessionId === activeSessionId &&
+      prev.openSessionIds.length === openSessionIds.length &&
+      prev.openSessionIds.every((id, i) => id === openSessionIds[i])
+    ) {
+      return;
+    }
+    const next = { activeSessionId, openSessionIds };
+    notifiedSessions.current = next;
+    notifySessions.current?.(next);
   }, [activeSessionId, openSessionIds]);
 
   return (
@@ -458,7 +474,10 @@ function WorkspaceDockInner({
       )}
       <div ref={rootRef} className="nx-split-root" data-multi={multi}>
         {panes.map((pane) => {
-          const actions = actionsFor(pane.paneId);
+          const actions = paneActionsById.get(pane.paneId) ?? {
+            canClose: multi,
+            onClosePane: () => setLayout((current) => closePane(current, pane.paneId)),
+          };
           const replace = (panel: DockPanelDescriptor | null) =>
             setLayout((current) =>
               !panel && countLeaves(current.root) > 1 ? closePane(current, pane.paneId) : setPanePanel(current, pane.paneId, panel),
