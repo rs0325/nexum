@@ -1198,7 +1198,7 @@
     "quotaNote": {
       "harness_budgeted": "Limits are managed by the built-in harness Policy & Budget.",
       "api_pay_as_you_go": "Pay-as-you-go API billing. Amounts are estimates based on the price table.",
-      "plan_cli_managed": "Official CLI subscription plan. Remaining quota is not exposed and cannot be shown.",
+      "plan_cli_managed": "Subscription CLI plan. Shows official quota % when available, or observed token usage otherwise.",
       "local_free": "Local model; no charges apply."
     },
     "worktreeNewSession": "New session in this worktree",
@@ -1610,6 +1610,7 @@
     "noQuotaWindows": "No limit window data available yet.",
     "noBreakdownData": "No usage data for this period.",
     "usedLabel": "used",
+    "quotaPercentSummary": "{{used}}% used · {{remaining}}% left",
     "officialTelemetryNote": "From official CLI telemetry"
   },
   "githubModal": {

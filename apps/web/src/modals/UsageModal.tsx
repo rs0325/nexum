@@ -449,6 +449,8 @@ function LimitsView({ windows, language, now }: { windows: UsageQuotaWindow[]; l
           <div className="nx-usage-limit-grid">
             {items.map((item) => {
               const percent = quotaUsedPercent(item);
+              const roundedUsed = percent === null ? null : Math.round(percent);
+              const roundedRemaining = roundedUsed === null ? null : Math.max(0, Math.min(100, 100 - roundedUsed));
               const caption =
                 item.source_kind === "official_telemetry"
                   ? t("usageModal.officialTelemetryNote")
@@ -469,11 +471,20 @@ function LimitsView({ windows, language, now }: { windows: UsageQuotaWindow[]; l
                     label={item.window_label}
                     ratio={percent === null ? null : percent / 100}
                     level={percent === null ? undefined : usageLevel(percent)}
-                    center={percent === null ? formatWindowValue(item.used_value, item.value_unit) : `${Math.round(percent)}%`}
+                    center={roundedUsed === null ? formatWindowValue(item.used_value, item.value_unit) : `${roundedUsed}%`}
                     sub={percent !== null ? t("usageModal.usedLabel") : item.value_unit === "tokens" ? t("usageModal.tokensUnit") : ""}
                   />
                   <div className="nx-usage-limit-text">
                     <strong>{item.window_label}</strong>
+                    {roundedUsed !== null && roundedRemaining !== null && (
+                      <span className="mono nx-usage-muted">
+                        {t("usageModal.quotaPercentSummary", {
+                          used: roundedUsed,
+                          remaining: roundedRemaining,
+                          defaultValue: `${roundedUsed}% 使用中 · 残り ${roundedRemaining}%`,
+                        })}
+                      </span>
+                    )}
                     <span className="mono nx-usage-muted">{caption}</span>
                     {remaining && <span className="nx-usage-muted">↻ {t("usageModal.resetsIn", { time: remaining })}</span>}
                   </div>

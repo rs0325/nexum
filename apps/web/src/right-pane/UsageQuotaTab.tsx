@@ -47,7 +47,7 @@ const TOKEN_SEGMENTS = [
 const QUOTA_NOTE_DEFAULTS: Record<QuotaNoteKind, string> = {
   harness_budgeted: "内蔵ハーネスの Policy & Budget で上限を管理しています。",
   api_pay_as_you_go: "API 従量課金です。金額は単価表に基づく推定値です。",
-  plan_cli_managed: "公式 CLI の定額プランです。残り利用枠は公開されていないため表示できません。",
+  plan_cli_managed: "定額プラン CLI です。対応プロバイダーでは公式テレメトリの利用率 % を表示し、未取得時は観測トークン数を表示します。",
   local_free: "ローカルモデルのため課金は発生しません。",
 };
 
@@ -518,6 +518,8 @@ export function UsageQuotaTab({
           <ul className="nx-ri-list">
             {visibleQuotaWindows.map((item) => {
               const percent = compactWindowPercent(item);
+              const roundedUsed = percent === null ? null : Math.round(percent);
+              const roundedRemaining = roundedUsed === null ? null : Math.max(0, Math.min(100, 100 - roundedUsed));
               const remaining = item.resets_at_ms !== undefined ? compactResetTime(item.resets_at_ms - capturedNow, i18n.language) : null;
               return (
                 <li
@@ -533,7 +535,7 @@ export function UsageQuotaTab({
                     <span className="nx-ri-row-title">
                       {item.provider_display_name} · {item.window_label}
                     </span>
-                    {percent !== null && (
+                    {percent !== null && roundedUsed !== null && (
                       <svg
                         viewBox="0 0 100 6"
                         preserveAspectRatio="none"
@@ -542,15 +544,19 @@ export function UsageQuotaTab({
                         aria-label={`${item.provider_display_name} ${item.window_label}`}
                         aria-valuemin={0}
                         aria-valuemax={100}
-                        aria-valuenow={Math.round(percent)}
+                        aria-valuenow={roundedUsed}
                       >
                         <rect className="nx-usage-track" x="0" y="0" width="100" height="6" />
                         <rect className="nx-usage-hbar-value" x="0" y="0" width={percent} height="6" />
                       </svg>
                     )}
                     <span className="nx-ri-row-sub mono">
-                      {percent !== null
-                        ? `${Math.round(percent)}% ${t("usageModal.usedLabel")}`
+                      {roundedUsed !== null && roundedRemaining !== null
+                        ? t("usageModal.quotaPercentSummary", {
+                            used: roundedUsed,
+                            remaining: roundedRemaining,
+                            defaultValue: `${roundedUsed}% 使用中 · 残り ${roundedRemaining}%`,
+                          })
                         : item.value_unit === "tokens"
                           ? `${formatCompactTokenCount(item.used_value)} ${t("usageModal.tokensUnit")}`
                           : `${tokens(item.used_value)} ${item.value_unit}`}

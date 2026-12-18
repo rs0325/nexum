@@ -31,6 +31,7 @@ use nexum_storage::{
     aggregate_session_periods, clamp_tz_offset_minutes, lookup_model_pricing, split_model_override,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -56,6 +57,20 @@ const AGY_QUOTA_CACHE_MAX_ENTRIES: usize = 16;
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const AGY_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const AGY_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const OAUTH_CREDENTIAL_MAX_BYTES: usize = 64 * 1024;
+const OAUTH_RESPONSE_MAX_BYTES: usize = 64 * 1024;
+const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const OAUTH_QUOTA_CACHE_TTL_OK_MS: u64 = 120_000;
+const OAUTH_QUOTA_CACHE_TTL_ERR_MS: u64 = 60_000;
+const OAUTH_QUOTA_CACHE_TTL_429_DEFAULT_MS: u64 = 300_000;
+const OAUTH_QUOTA_CACHE_429_MIN_SECS: u64 = 60;
+const OAUTH_QUOTA_CACHE_429_MAX_SECS: u64 = 600;
+const OAUTH_QUOTA_CACHE_MAX_ENTRIES: usize = 16;
+const CLAUDE_OAUTH_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CODEX_WHAM_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+#[cfg(target_os = "macos")]
+const MACOS_KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -379,8 +394,37 @@ pub(crate) async fn build_usage_summary(
         .await
     };
 
-    let (claude_raw_events, (codex_raw_events, codex_telemetry), agy_telemetry) =
-        tokio::join!(claude_scan_fut, codex_scan_fut, agy_probe_fut);
+    let allow_remote_probe = state.allow_remote_usage_probe && remote_quota_probe_allowed();
+
+    let claude_quota_fut = async {
+        if !claude_usage_enabled || !allow_remote_probe {
+            return None;
+        }
+        fetch_claude_oauth_quota_cached(claude_home_override.as_deref(), captured_at_ms).await
+    };
+
+    let codex_quota_fut = async {
+        if !codex_usage_enabled || !allow_remote_probe {
+            return None;
+        }
+        fetch_codex_wham_quota_cached(codex_home_override.as_deref(), captured_at_ms).await
+    };
+
+    let (
+        claude_raw_events,
+        (codex_raw_events, codex_local_telemetry),
+        agy_telemetry,
+        claude_oauth_telemetry,
+        codex_oauth_telemetry,
+    ) = tokio::join!(
+        claude_scan_fut,
+        codex_scan_fut,
+        agy_probe_fut,
+        claude_quota_fut,
+        codex_quota_fut
+    );
+
+    let codex_telemetry = merge_plan_quota_telemetry(codex_oauth_telemetry, codex_local_telemetry);
 
     let external_events: Vec<&ExternalUsageEvent> = claude_raw_events
         .iter()
@@ -443,6 +487,7 @@ pub(crate) async fn build_usage_summary(
         &driver_display_map,
         &rolling_5h,
         &rolling_7d,
+        claude_oauth_telemetry.as_ref(),
         codex_telemetry.as_ref(),
         agy_telemetry.as_deref(),
     );
@@ -3319,24 +3364,45 @@ fn merge_external_events_into_window_query(
     query.rows.extend(row_map.into_values());
 }
 
-const CODEX_TAIL_MAX_BYTES: u64 = 64 * 1024;
+const CODEX_TAIL_MAX_BYTES: u64 = 256 * 1024;
 const CODEX_MAX_SCAN_DEPTH: usize = 4;
 const CODEX_MAX_CANDIDATE_FILES: usize = 8;
 
-/// Codex CLI ローカルセッションログから抽出した単一クォータ枠。
+/// 定額 CLI プロバイダーの公式テレメトリ（OAuth API / ローカルログ）から抽出した単一クォータ枠。
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct CodexRateLimitWindow {
+pub(crate) struct PlanQuotaWindow {
     pub(crate) used_percent: f64,
     #[allow(dead_code)]
     pub(crate) window_minutes: Option<u64>,
     pub(crate) resets_at_ms: Option<u64>,
 }
 
-/// Codex CLI ローカルセッションログから抽出した最新レートリミット情報。
+/// 定額 CLI プロバイダーの primary (5h) / secondary (7d) クォータ情報。
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct CodexLocalTelemetry {
-    pub(crate) primary: Option<CodexRateLimitWindow>,
-    pub(crate) secondary: Option<CodexRateLimitWindow>,
+pub(crate) struct PlanQuotaTelemetry {
+    pub(crate) primary: Option<PlanQuotaWindow>,
+    pub(crate) secondary: Option<PlanQuotaWindow>,
+}
+
+#[allow(dead_code)]
+pub(crate) type CodexRateLimitWindow = PlanQuotaWindow;
+pub(crate) type CodexLocalTelemetry = PlanQuotaTelemetry;
+
+fn merge_plan_quota_telemetry(
+    preferred: Option<PlanQuotaTelemetry>,
+    fallback: Option<PlanQuotaTelemetry>,
+) -> Option<PlanQuotaTelemetry> {
+    let primary = preferred
+        .and_then(|t| t.primary)
+        .or_else(|| fallback.and_then(|t| t.primary));
+    let secondary = preferred
+        .and_then(|t| t.secondary)
+        .or_else(|| fallback.and_then(|t| t.secondary));
+    if primary.is_some() || secondary.is_some() {
+        Some(PlanQuotaTelemetry { primary, secondary })
+    } else {
+        None
+    }
 }
 
 fn used_percent_from_used_limit(used: f64, limit: f64) -> f64 {
@@ -3354,6 +3420,682 @@ fn used_percent_from_used_limit(used: f64, limit: f64) -> f64 {
 fn is_codex_driver_id(driver_id: &str) -> bool {
     let lower = driver_id.trim().to_ascii_lowercase();
     lower == "codex" || lower == "acp:codex" || lower.contains("codex")
+}
+
+fn is_claude_driver_id(driver_id: &str) -> bool {
+    let lower = driver_id.trim().to_ascii_lowercase();
+    if lower == BUILTIN_HARNESS_DRIVER_ID {
+        return false;
+    }
+    lower == "claude-cli" || lower == "claude" || lower.contains("claude")
+}
+
+fn remote_quota_probe_allowed() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    !matches!(
+        std::env::var("NEXUM_DISABLE_REMOTE_USAGE_PROBE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn resolve_claude_home_dir(home_dir_override: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw_home) = home_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(expand_tilde_path(raw_home));
+    }
+    if let Ok(cfg_dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+        let trimmed = cfg_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde_path(trimmed));
+        }
+    }
+    nexum_drivers::runtime_override::current_home_dir().map(|h| h.join(".claude"))
+}
+
+fn resolve_codex_home_dir(home_dir_override: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw_home) = home_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(expand_tilde_path(raw_home));
+    }
+    if let Ok(codex_home) = std::env::var("CODEX_HOME") {
+        let trimmed = codex_home.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde_path(trimmed));
+        }
+    }
+    nexum_drivers::runtime_override::current_home_dir().map(|h| h.join(".codex"))
+}
+
+/// シンボリックリンク・非通常ファイル・上限超過を拒否しつつ小ファイルを読み取る。
+fn read_small_file_readonly(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let sym_meta = std::fs::symlink_metadata(path).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return None;
+    }
+    if sym_meta.len() == 0 || sym_meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(sym_meta.len() as usize);
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() || buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+/// 認証トークンは `Debug` 実装を持たず、ログ・キャッシュキーへ平文出力されない。
+struct ClaudeOAuthCredential {
+    access_token: String,
+}
+
+struct CodexOAuthCredential {
+    access_token: String,
+    account_id: Option<String>,
+}
+
+fn is_valid_header_value(s: &str) -> bool {
+    !s.is_empty()
+        && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && reqwest::header::HeaderValue::from_str(s).is_ok()
+}
+
+fn parse_claude_credentials_json(bytes: &[u8], now_ms: u64) -> Option<ClaudeOAuthCredential> {
+    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let oauth = root.get("claudeAiOauth")?.as_object()?;
+    if let Some(expires_ms) = parse_json_timestamp_ms(oauth.get("expiresAt"))
+        && expires_ms <= now_ms
+    {
+        return None;
+    }
+    let token = oauth
+        .get("accessToken")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_header_value(s))?;
+    Some(ClaudeOAuthCredential {
+        access_token: token.to_owned(),
+    })
+}
+
+fn read_claude_oauth_credential(
+    home_dir_override: Option<&str>,
+    now_ms: u64,
+) -> Option<ClaudeOAuthCredential> {
+    let home = resolve_claude_home_dir(home_dir_override);
+    if let Some(ref dir) = home {
+        let cred_path = dir.join(".credentials.json");
+        if let Some(bytes) = read_small_file_readonly(&cred_path, OAUTH_CREDENTIAL_MAX_BYTES) {
+            return parse_claude_credentials_json(&bytes, now_ms);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let has_override = home_dir_override
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_env = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        if !has_override
+            && !has_env
+            && let Some(bytes) = read_claude_macos_keychain_bounded()
+        {
+            return parse_claude_credentials_json(&bytes, now_ms);
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_claude_macos_keychain_bounded() -> Option<Vec<u8>> {
+    use std::process::Command as StdCommand;
+    use std::time::Instant;
+
+    let mut child = StdCommand::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-w",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .by_ref()
+            .take(OAUTH_CREDENTIAL_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + MACOS_KEYCHAIN_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    }?;
+
+    let bytes = reader.join().ok()?;
+    if !status.success() || bytes.is_empty() || bytes.len() > OAUTH_CREDENTIAL_MAX_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn parse_codex_auth_json(bytes: &[u8]) -> Option<CodexOAuthCredential> {
+    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let tokens = root.get("tokens")?.as_object()?;
+    let access_token = tokens
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_header_value(s))?;
+    let account_id = tokens
+        .get("account_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_header_value(s))
+        .map(ToOwned::to_owned);
+    Some(CodexOAuthCredential {
+        access_token: access_token.to_owned(),
+        account_id,
+    })
+}
+
+fn read_codex_oauth_credential(home_dir_override: Option<&str>) -> Option<CodexOAuthCredential> {
+    let home = resolve_codex_home_dir(home_dir_override)?;
+    let auth_path = home.join("auth.json");
+    let bytes = read_small_file_readonly(&auth_path, OAUTH_CREDENTIAL_MAX_BYTES)?;
+    parse_codex_auth_json(&bytes)
+}
+
+fn hash_token_for_cache(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OAuthQuotaCacheKey {
+    provider: &'static str,
+    home_override: String,
+    token_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OAuthQuotaCacheEntry {
+    inserted_at_ms: u64,
+    expires_at_ms: u64,
+    telemetry: Option<PlanQuotaTelemetry>,
+}
+
+#[derive(Debug)]
+struct OAuthQuotaCache {
+    max_entries: usize,
+    entries: HashMap<OAuthQuotaCacheKey, OAuthQuotaCacheEntry>,
+}
+
+impl OAuthQuotaCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&self, key: &OAuthQuotaCacheKey, now_ms: u64) -> Option<Option<PlanQuotaTelemetry>> {
+        let entry = self.entries.get(key)?;
+        if now_ms < entry.expires_at_ms {
+            Some(entry.telemetry)
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: OAuthQuotaCacheKey,
+        telemetry: Option<PlanQuotaTelemetry>,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) {
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.max_entries
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_at_ms)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(
+            key,
+            OAuthQuotaCacheEntry {
+                inserted_at_ms: now_ms,
+                expires_at_ms: now_ms.saturating_add(ttl_ms),
+                telemetry,
+            },
+        );
+    }
+}
+
+fn oauth_quota_cache() -> &'static Mutex<OAuthQuotaCache> {
+    static CACHE: OnceLock<Mutex<OAuthQuotaCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(OAuthQuotaCache::new(OAUTH_QUOTA_CACHE_MAX_ENTRIES)))
+}
+
+fn claude_oauth_fetch_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn codex_oauth_fetch_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+const MISSING_CREDENTIAL_CACHE_SENTINEL: &str = "<missing>";
+
+fn parse_retry_after_ms(header_val: Option<&str>) -> u64 {
+    let Some(raw) = header_val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return OAUTH_QUOTA_CACHE_TTL_429_DEFAULT_MS;
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) => secs
+            .clamp(
+                OAUTH_QUOTA_CACHE_429_MIN_SECS,
+                OAUTH_QUOTA_CACHE_429_MAX_SECS,
+            )
+            .saturating_mul(1_000),
+        Err(_) => OAUTH_QUOTA_CACHE_TTL_429_DEFAULT_MS,
+    }
+}
+
+fn oauth_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(OAUTH_CONNECT_TIMEOUT)
+                .timeout(OAUTH_REQUEST_TIMEOUT)
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+async fn read_response_body_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Option<String> {
+    if response
+        .content_length()
+        .is_some_and(|n| n > max_bytes as u64)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).ok()
+}
+
+enum OAuthFetchOutcome {
+    Ok(PlanQuotaTelemetry),
+    RateLimited { retry_after_ms: u64 },
+    Failed,
+}
+
+fn parse_non_negative_percent(val: Option<&serde_json::Value>) -> Option<f64> {
+    let n = val?.as_f64()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some(n.clamp(0.0, 100.0))
+}
+
+fn parse_json_timestamp_ms(val: Option<&serde_json::Value>) -> Option<u64> {
+    let raw = val?;
+    if raw.is_null() {
+        return None;
+    }
+    if let Some(s) = raw.as_str() {
+        parse_rfc3339_to_epoch_ms(s)
+    } else {
+        normalize_epoch_to_ms(raw)
+    }
+}
+
+/// Anthropic OAuth `/api/oauth/usage` 応答 JSON を `PlanQuotaTelemetry` へ正規化する。
+fn parse_claude_oauth_usage_json(body: &str, now_ms: u64) -> Option<PlanQuotaTelemetry> {
+    let root: serde_json::Value = serde_json::from_str(body).ok()?;
+    let obj = root.as_object()?;
+
+    let parse_named_window = |key: &str, window_minutes: u64| -> Option<PlanQuotaWindow> {
+        let win = obj.get(key)?.as_object()?;
+        let used_percent = parse_non_negative_percent(win.get("utilization_precise"))
+            .or_else(|| parse_non_negative_percent(win.get("utilization")))?;
+        let resets_at_ms = parse_json_timestamp_ms(win.get("resets_at")).filter(|&ts| ts > now_ms);
+        Some(PlanQuotaWindow {
+            used_percent,
+            window_minutes: Some(window_minutes),
+            resets_at_ms,
+        })
+    };
+
+    let mut primary = parse_named_window("five_hour", 300);
+    let mut secondary = parse_named_window("seven_day", 10_080);
+
+    if (primary.is_none() || secondary.is_none())
+        && let Some(limits) = obj.get("limits").and_then(serde_json::Value::as_array)
+    {
+        for item in limits {
+            let Some(entry) = item.as_object() else {
+                continue;
+            };
+            let Some(kind) = entry.get("kind").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(used_percent) = parse_non_negative_percent(entry.get("percent_precise"))
+                .or_else(|| parse_non_negative_percent(entry.get("percent")))
+            else {
+                continue;
+            };
+            let resets_at_ms =
+                parse_json_timestamp_ms(entry.get("resets_at")).filter(|&ts| ts > now_ms);
+            match kind {
+                "session" if primary.is_none() => {
+                    primary = Some(PlanQuotaWindow {
+                        used_percent,
+                        window_minutes: Some(300),
+                        resets_at_ms,
+                    });
+                }
+                "weekly_all" if secondary.is_none() => {
+                    secondary = Some(PlanQuotaWindow {
+                        used_percent,
+                        window_minutes: Some(10_080),
+                        resets_at_ms,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if primary.is_some() || secondary.is_some() {
+        Some(PlanQuotaTelemetry { primary, secondary })
+    } else {
+        None
+    }
+}
+
+/// Codex OAuth `wham/usage` 応答 JSON を `PlanQuotaTelemetry` へ正規化する。
+fn parse_codex_wham_usage_json(body: &str, now_ms: u64) -> Option<PlanQuotaTelemetry> {
+    let root: serde_json::Value = serde_json::from_str(body).ok()?;
+    let rate_limit = root.get("rate_limit")?.as_object()?;
+
+    let parse_wham_window = |key: &str| -> Option<PlanQuotaWindow> {
+        let win = rate_limit.get(key)?.as_object()?;
+        let used_percent = parse_non_negative_percent(win.get("used_percent"))?;
+        let window_minutes = win
+            .get("limit_window_seconds")
+            .and_then(serde_json::Value::as_u64)
+            .map(|secs| secs / 60)
+            .filter(|&mins| mins > 0);
+        let resets_at_ms = parse_json_timestamp_ms(win.get("reset_at"))
+            .filter(|&ts| ts > now_ms)
+            .or_else(|| {
+                win.get("reset_after_seconds")
+                    .and_then(serde_json::Value::as_u64)
+                    .filter(|&secs| secs > 0)
+                    .map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000)))
+            });
+        Some(PlanQuotaWindow {
+            used_percent,
+            window_minutes,
+            resets_at_ms,
+        })
+    };
+
+    let primary = parse_wham_window("primary_window");
+    let secondary = parse_wham_window("secondary_window");
+    if primary.is_some() || secondary.is_some() {
+        Some(PlanQuotaTelemetry { primary, secondary })
+    } else {
+        None
+    }
+}
+
+async fn fetch_claude_oauth_quota_from_url(
+    url: &str,
+    access_token: &str,
+    now_ms: u64,
+) -> OAuthFetchOutcome {
+    let Some(client) = oauth_http_client() else {
+        return OAuthFetchOutcome::Failed;
+    };
+    let response = match client
+        .get(url)
+        .bearer_auth(access_token)
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, "claude-code/2.1.0")
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(_) => return OAuthFetchOutcome::Failed,
+    };
+
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after_ms = parse_retry_after_ms(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+        );
+        return OAuthFetchOutcome::RateLimited { retry_after_ms };
+    }
+    if !response.status().is_success() {
+        return OAuthFetchOutcome::Failed;
+    }
+    let Some(body) = read_response_body_bounded(response, OAUTH_RESPONSE_MAX_BYTES).await else {
+        return OAuthFetchOutcome::Failed;
+    };
+    match parse_claude_oauth_usage_json(&body, now_ms) {
+        Some(telemetry) => OAuthFetchOutcome::Ok(telemetry),
+        None => OAuthFetchOutcome::Failed,
+    }
+}
+
+async fn fetch_codex_wham_quota_from_url(
+    url: &str,
+    cred: &CodexOAuthCredential,
+    now_ms: u64,
+) -> OAuthFetchOutcome {
+    let Some(client) = oauth_http_client() else {
+        return OAuthFetchOutcome::Failed;
+    };
+    let mut req = client
+        .get(url)
+        .bearer_auth(&cred.access_token)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, "codex-cli");
+    if let Some(account_id) = cred.account_id.as_deref() {
+        req = req.header("ChatGPT-Account-Id", account_id);
+    }
+    let response = match req.send().await {
+        Ok(resp) => resp,
+        Err(_) => return OAuthFetchOutcome::Failed,
+    };
+
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after_ms = parse_retry_after_ms(
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+        );
+        return OAuthFetchOutcome::RateLimited { retry_after_ms };
+    }
+    if !response.status().is_success() {
+        return OAuthFetchOutcome::Failed;
+    }
+    let Some(body) = read_response_body_bounded(response, OAUTH_RESPONSE_MAX_BYTES).await else {
+        return OAuthFetchOutcome::Failed;
+    };
+    match parse_codex_wham_usage_json(&body, now_ms) {
+        Some(telemetry) => OAuthFetchOutcome::Ok(telemetry),
+        None => OAuthFetchOutcome::Failed,
+    }
+}
+
+async fn fetch_claude_oauth_quota_cached(
+    home_dir_override: Option<&str>,
+    now_ms: u64,
+) -> Option<PlanQuotaTelemetry> {
+    let _singleflight = claude_oauth_fetch_lock().lock().await;
+
+    let home_norm = home_dir_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let home_key = home_norm.clone().unwrap_or_default();
+    let missing_key = OAuthQuotaCacheKey {
+        provider: "claude",
+        home_override: home_key.clone(),
+        token_sha256: MISSING_CREDENTIAL_CACHE_SENTINEL.to_owned(),
+    };
+    if let Ok(guard) = oauth_quota_cache().lock()
+        && let Some(cached) = guard.get(&missing_key, now_ms)
+    {
+        return cached;
+    }
+
+    let home_for_blocking = home_norm.clone();
+    let Some(cred) = tokio::task::spawn_blocking(move || {
+        read_claude_oauth_credential(home_for_blocking.as_deref(), now_ms)
+    })
+    .await
+    .ok()
+    .flatten() else {
+        if let Ok(mut guard) = oauth_quota_cache().lock() {
+            guard.insert(missing_key, None, now_ms, OAUTH_QUOTA_CACHE_TTL_ERR_MS);
+        }
+        return None;
+    };
+
+    let cache_key = OAuthQuotaCacheKey {
+        provider: "claude",
+        home_override: home_key,
+        token_sha256: hash_token_for_cache(&cred.access_token),
+    };
+    if let Ok(guard) = oauth_quota_cache().lock()
+        && let Some(cached) = guard.get(&cache_key, now_ms)
+    {
+        return cached;
+    }
+
+    let outcome =
+        fetch_claude_oauth_quota_from_url(CLAUDE_OAUTH_USAGE_URL, &cred.access_token, now_ms).await;
+    let (result, ttl_ms) = match outcome {
+        OAuthFetchOutcome::Ok(telemetry) => (Some(telemetry), OAUTH_QUOTA_CACHE_TTL_OK_MS),
+        OAuthFetchOutcome::RateLimited { retry_after_ms } => (None, retry_after_ms),
+        OAuthFetchOutcome::Failed => (None, OAUTH_QUOTA_CACHE_TTL_ERR_MS),
+    };
+    if let Ok(mut guard) = oauth_quota_cache().lock() {
+        guard.insert(cache_key, result, now_ms, ttl_ms);
+    }
+    result
+}
+
+async fn fetch_codex_wham_quota_cached(
+    home_dir_override: Option<&str>,
+    now_ms: u64,
+) -> Option<PlanQuotaTelemetry> {
+    let _singleflight = codex_oauth_fetch_lock().lock().await;
+
+    let home_norm = home_dir_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let home_key = home_norm.clone().unwrap_or_default();
+    let missing_key = OAuthQuotaCacheKey {
+        provider: "codex",
+        home_override: home_key.clone(),
+        token_sha256: MISSING_CREDENTIAL_CACHE_SENTINEL.to_owned(),
+    };
+    if let Ok(guard) = oauth_quota_cache().lock()
+        && let Some(cached) = guard.get(&missing_key, now_ms)
+    {
+        return cached;
+    }
+
+    let home_for_blocking = home_norm.clone();
+    let Some(cred) = tokio::task::spawn_blocking(move || {
+        read_codex_oauth_credential(home_for_blocking.as_deref())
+    })
+    .await
+    .ok()
+    .flatten() else {
+        if let Ok(mut guard) = oauth_quota_cache().lock() {
+            guard.insert(missing_key, None, now_ms, OAUTH_QUOTA_CACHE_TTL_ERR_MS);
+        }
+        return None;
+    };
+
+    let cache_key = OAuthQuotaCacheKey {
+        provider: "codex",
+        home_override: home_key,
+        token_sha256: hash_token_for_cache(&cred.access_token),
+    };
+    if let Ok(guard) = oauth_quota_cache().lock()
+        && let Some(cached) = guard.get(&cache_key, now_ms)
+    {
+        return cached;
+    }
+
+    let outcome = fetch_codex_wham_quota_from_url(CODEX_WHAM_USAGE_URL, &cred, now_ms).await;
+    let (result, ttl_ms) = match outcome {
+        OAuthFetchOutcome::Ok(telemetry) => (Some(telemetry), OAUTH_QUOTA_CACHE_TTL_OK_MS),
+        OAuthFetchOutcome::RateLimited { retry_after_ms } => (None, retry_after_ms),
+        OAuthFetchOutcome::Failed => (None, OAUTH_QUOTA_CACHE_TTL_ERR_MS),
+    };
+    if let Ok(mut guard) = oauth_quota_cache().lock() {
+        guard.insert(cache_key, result, now_ms, ttl_ms);
+    }
+    result
 }
 
 /// 標準の Codex CLI セッションログディレクトリ一覧を返す（`$CODEX_HOME/sessions`, `~/.codex/sessions`）。
@@ -3374,7 +4116,7 @@ fn default_codex_sessions_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// 収集済み `rollout-*.jsonl` の最新候補末尾（最大 64 KiB、読み取り専用）から
+/// 収集済み `rollout-*.jsonl` の最新候補末尾（最大 256 KiB、読み取り専用）から
 /// Codex CLI の最新 `event_msg` (`payload.type == "token_count"`) レートリミットを抽出する。
 fn read_codex_local_telemetry_from_files(
     files: &[(SystemTime, PathBuf)],
@@ -3537,7 +4279,8 @@ fn build_quota_windows(
     driver_display_map: &HashMap<String, String>,
     rolling_5h: &[RollingDriverUsageRow],
     rolling_7d: &[RollingDriverUsageRow],
-    codex_telemetry: Option<&CodexLocalTelemetry>,
+    claude_telemetry: Option<&PlanQuotaTelemetry>,
+    codex_telemetry: Option<&PlanQuotaTelemetry>,
     agy_telemetry: Option<&[UsageQuotaWindow]>,
 ) -> Vec<UsageQuotaWindow> {
     let mut windows = Vec::new();
@@ -3646,6 +4389,14 @@ fn build_quota_windows(
             .unwrap_or_else(|| "acp:codex".to_owned());
         cli_driver_ids.insert(codex_id);
     }
+    if claude_telemetry.is_some() && !cli_driver_ids.iter().any(|id| is_claude_driver_id(id)) {
+        let claude_id = driver_descriptors
+            .iter()
+            .find(|d| is_claude_driver_id(&d.driver_id))
+            .map(|d| d.driver_id.clone())
+            .unwrap_or_else(|| "claude-cli".to_owned());
+        cli_driver_ids.insert(claude_id);
+    }
 
     let has_agy_official = agy_telemetry.is_some_and(|w| !w.is_empty());
     if let Some(agy_windows) = agy_telemetry.filter(|w| !w.is_empty()) {
@@ -3663,7 +4414,13 @@ fn build_quota_windows(
         }
         let display_name = format_provider_display_name(&driver_id, driver_display_map);
         let exclusive_cache = is_exclusive_cache_input(&driver_id, None);
-        let is_codex = is_codex_driver_id(&driver_id);
+        let driver_telemetry = if is_codex_driver_id(&driver_id) {
+            codex_telemetry
+        } else if is_claude_driver_id(&driver_id) {
+            claude_telemetry
+        } else {
+            None
+        };
 
         let (used_5h, resets_5h) = match rolling_5h_map.get(driver_id.as_str()) {
             Some(row) => {
@@ -3705,18 +4462,18 @@ fn build_quota_windows(
             None => (0, None),
         };
 
-        let primary_win = if is_codex {
-            codex_telemetry.and_then(|t| t.primary)
-        } else {
-            None
-        };
+        let primary_win = driver_telemetry.and_then(|t| t.primary);
         let (measure_5h, used_pct_5h, rem_pct_5h, source_5h, eff_resets_5h) = match primary_win {
             Some(win) => (
                 QuotaWindowMeasureKind::ExactLimit,
                 Some(win.used_percent),
                 Some((100.0 - win.used_percent).clamp(0.0, 100.0)),
                 Some(QuotaWindowSourceKind::OfficialTelemetry),
-                win.resets_at_ms.or(resets_5h),
+                if win.used_percent > 0.0 {
+                    win.resets_at_ms.or(resets_5h)
+                } else {
+                    win.resets_at_ms
+                },
             ),
             None => (
                 QuotaWindowMeasureKind::ObservedWindowOnly,
@@ -3742,18 +4499,18 @@ fn build_quota_windows(
             resets_at_ms: eff_resets_5h,
         });
 
-        let secondary_win = if is_codex {
-            codex_telemetry.and_then(|t| t.secondary)
-        } else {
-            None
-        };
+        let secondary_win = driver_telemetry.and_then(|t| t.secondary);
         let (measure_7d, used_pct_7d, rem_pct_7d, source_7d, eff_resets_7d) = match secondary_win {
             Some(win) => (
                 QuotaWindowMeasureKind::ExactLimit,
                 Some(win.used_percent),
                 Some((100.0 - win.used_percent).clamp(0.0, 100.0)),
                 Some(QuotaWindowSourceKind::OfficialTelemetry),
-                win.resets_at_ms.or(resets_7d),
+                if win.used_percent > 0.0 {
+                    win.resets_at_ms.or(resets_7d)
+                } else {
+                    win.resets_at_ms
+                },
             ),
             None => (
                 QuotaWindowMeasureKind::ObservedWindowOnly,
@@ -4147,6 +4904,7 @@ mod tests {
             &rolling_7d,
             None,
             None,
+            None,
         );
 
         let harness_cost = windows
@@ -4283,6 +5041,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
         );
 
         assert!(windows.iter().all(|w| w.window_id != "context_window"));
@@ -4403,6 +5162,7 @@ mod tests {
             &display_map,
             &[],
             &[],
+            None,
             Some(&telemetry),
             None,
         );
@@ -4873,6 +5633,7 @@ mod tests {
             &display_map,
             &rolling_5h,
             &rolling_7d,
+            None,
             telemetry.as_ref(),
             None,
         );
@@ -5040,6 +5801,7 @@ mod tests {
             std::slice::from_ref(&rolling_row),
             std::slice::from_ref(&rolling_row),
             None,
+            None,
             Some(&agy_windows),
         );
 
@@ -5062,5 +5824,450 @@ mod tests {
             .expect("claude weekly");
         assert_eq!(claude_7d.used_value, 600);
         assert_eq!(claude_7d.resets_at_ms, None);
+    }
+
+    #[test]
+    fn parse_claude_oauth_usage_json_prefers_precise_preserves_null_reset_and_falls_back_to_limits()
+    {
+        let now_ms = parse_rfc3339_to_epoch_ms("2026-12-18T08:00:00Z").expect("now");
+        let live_json = r#"{
+            "five_hour": { "utilization": 9.0, "utilization_precise": 8.8, "resets_at": "2026-12-18T10:20:00+00:00" },
+            "seven_day": { "utilization": 42.0, "utilization_precise": 41.9, "resets_at": "2026-12-19T12:00:00+00:00" },
+            "limits": [
+                { "kind": "session", "percent": 99, "resets_at": "2026-12-18T10:20:00+00:00" },
+                { "kind": "weekly_all", "percent": 99, "resets_at": "2026-12-19T12:00:00+00:00" }
+            ]
+        }"#;
+        let parsed = parse_claude_oauth_usage_json(live_json, now_ms).expect("parsed");
+        let p = parsed.primary.expect("primary");
+        let s = parsed.secondary.expect("secondary");
+        assert!((p.used_percent - 8.8).abs() < 1e-6);
+        assert_eq!(p.window_minutes, Some(300));
+        assert_eq!(
+            p.resets_at_ms,
+            parse_rfc3339_to_epoch_ms("2026-12-18T10:20:00+00:00")
+        );
+        assert!((s.used_percent - 41.9).abs() < 1e-6);
+        assert_eq!(s.window_minutes, Some(10_080));
+        assert_eq!(
+            s.resets_at_ms,
+            parse_rfc3339_to_epoch_ms("2026-12-19T12:00:00+00:00")
+        );
+
+        // resets_at が null の 0% 新規枠も破棄しない
+        let fresh_json = r#"{
+            "five_hour": { "utilization": 0.0, "resets_at": null },
+            "seven_day": { "utilization": 12.5, "resets_at": null }
+        }"#;
+        let fresh = parse_claude_oauth_usage_json(fresh_json, now_ms).expect("fresh");
+        assert!((fresh.primary.expect("p").used_percent - 0.0).abs() < 1e-6);
+        assert_eq!(fresh.primary.expect("p").resets_at_ms, None);
+        assert!((fresh.secondary.expect("s").used_percent - 12.5).abs() < 1e-6);
+        assert_eq!(fresh.secondary.expect("s").resets_at_ms, None);
+
+        // five_hour / seven_day 欠損時は limits 配列へフォールバックする
+        let limits_only = r#"{
+            "limits": [
+                { "kind": "session", "percent": 15, "percent_precise": 14.7, "resets_at": "2026-12-18T11:00:00Z" },
+                { "kind": "weekly_all", "percent": 55, "resets_at": null }
+            ]
+        }"#;
+        let fallback = parse_claude_oauth_usage_json(limits_only, now_ms).expect("limits");
+        assert!((fallback.primary.expect("p").used_percent - 14.7).abs() < 1e-6);
+        assert!((fallback.secondary.expect("s").used_percent - 55.0).abs() < 1e-6);
+        assert_eq!(fallback.secondary.expect("s").resets_at_ms, None);
+    }
+
+    #[test]
+    fn parse_codex_wham_usage_json_parses_windows_and_reset_fallback() {
+        let now_ms = 1_797_570_000_000u64;
+        let live_json = r#"{
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": { "used_percent": 0, "limit_window_seconds": 18000, "reset_after_seconds": 16213, "reset_at": 1797589166 },
+                "secondary_window": { "used_percent": 1.5, "limit_window_seconds": 604800, "reset_after_seconds": 477328 }
+            }
+        }"#;
+        let parsed = parse_codex_wham_usage_json(live_json, now_ms).expect("wham");
+        let p = parsed.primary.expect("primary");
+        let s = parsed.secondary.expect("secondary");
+        assert!((p.used_percent - 0.0).abs() < 1e-6);
+        assert_eq!(p.window_minutes, Some(300));
+        assert_eq!(p.resets_at_ms, Some(1_797_589_166_000));
+        assert!((s.used_percent - 1.5).abs() < 1e-6);
+        assert_eq!(s.window_minutes, Some(10_080));
+        assert_eq!(s.resets_at_ms, Some(now_ms + 477_328 * 1_000));
+
+        // reset_at / reset_after_seconds 共に無くても 0% 新規枠を保持する
+        let minimal = r#"{
+            "rate_limit": {
+                "primary_window": { "used_percent": 0, "limit_window_seconds": 18000 }
+            }
+        }"#;
+        let min_parsed = parse_codex_wham_usage_json(minimal, now_ms).expect("minimal");
+        assert_eq!(min_parsed.primary.expect("p").resets_at_ms, None);
+        assert_eq!(min_parsed.secondary, None);
+    }
+
+    #[test]
+    fn merge_plan_quota_telemetry_prefers_live_and_fills_missing_from_local() {
+        let live = PlanQuotaTelemetry {
+            primary: Some(PlanQuotaWindow {
+                used_percent: 12.0,
+                window_minutes: Some(300),
+                resets_at_ms: Some(2_000_000),
+            }),
+            secondary: None,
+        };
+        let local = PlanQuotaTelemetry {
+            primary: Some(PlanQuotaWindow {
+                used_percent: 8.0,
+                window_minutes: Some(300),
+                resets_at_ms: Some(1_500_000),
+            }),
+            secondary: Some(PlanQuotaWindow {
+                used_percent: 33.0,
+                window_minutes: Some(10_080),
+                resets_at_ms: Some(5_000_000),
+            }),
+        };
+        let merged = merge_plan_quota_telemetry(Some(live), Some(local)).expect("merged");
+        assert!((merged.primary.expect("p").used_percent - 12.0).abs() < 1e-6);
+        assert!((merged.secondary.expect("s").used_percent - 33.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn oauth_credential_parsers_validate_expiry_and_reject_oversize() {
+        let now_ms = 1_800_000_000_000u64;
+        let valid_claude = format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"  tok-valid  ","expiresAt":{}}}}}"#,
+            now_ms + 60_000
+        );
+        let parsed = parse_claude_credentials_json(valid_claude.as_bytes(), now_ms).expect("valid");
+        assert_eq!(parsed.access_token, "tok-valid");
+
+        // 期限切れトークンはスキップする
+        let expired_claude = format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"tok-expired","expiresAt":{}}}}}"#,
+            now_ms
+        );
+        assert!(parse_claude_credentials_json(expired_claude.as_bytes(), now_ms).is_none());
+
+        // Codex auth.json
+        let valid_codex = br#"{"tokens":{"access_token":"codex-tok","account_id":"acct-123"}}"#;
+        let codex_cred = parse_codex_auth_json(valid_codex).expect("codex");
+        assert_eq!(codex_cred.access_token, "codex-tok");
+        assert_eq!(codex_cred.account_id.as_deref(), Some("acct-123"));
+
+        // 64 KiB 超過ファイルは拒否される
+        let tmp_dir = tempfile::tempdir().expect("tempdir");
+        let big_path = tmp_dir.path().join(".credentials.json");
+        let big_data = vec![b' '; OAUTH_CREDENTIAL_MAX_BYTES + 1];
+        std::fs::write(&big_path, &big_data).expect("write");
+        assert!(read_small_file_readonly(&big_path, OAUTH_CREDENTIAL_MAX_BYTES).is_none());
+    }
+
+    #[test]
+    fn oauth_quota_cache_enforces_ttl_429_clamping_eviction_and_token_hashing() {
+        assert_eq!(parse_retry_after_ms(None), 300_000);
+        assert_eq!(parse_retry_after_ms(Some("invalid")), 300_000);
+        assert_eq!(parse_retry_after_ms(Some("10")), 60_000);
+        assert_eq!(parse_retry_after_ms(Some("180")), 180_000);
+        assert_eq!(parse_retry_after_ms(Some("9999")), 600_000);
+
+        let raw_secret = "sk-ant-oat-secret-sample";
+        let hashed = hash_token_for_cache(raw_secret);
+        assert_eq!(hashed.len(), 64);
+        assert!(!hashed.contains(raw_secret));
+
+        let mut cache = OAuthQuotaCache::new(2);
+        let k1 = OAuthQuotaCacheKey {
+            provider: "claude",
+            home_override: String::new(),
+            token_sha256: hash_token_for_cache("t1"),
+        };
+        let k2 = OAuthQuotaCacheKey {
+            provider: "claude",
+            home_override: String::new(),
+            token_sha256: hash_token_for_cache("t2"),
+        };
+        let k3 = OAuthQuotaCacheKey {
+            provider: "codex",
+            home_override: String::new(),
+            token_sha256: hash_token_for_cache("t3"),
+        };
+        let sample = PlanQuotaTelemetry {
+            primary: Some(PlanQuotaWindow {
+                used_percent: 25.0,
+                window_minutes: Some(300),
+                resets_at_ms: None,
+            }),
+            secondary: None,
+        };
+
+        cache.insert(k1.clone(), Some(sample), 1_000, OAUTH_QUOTA_CACHE_TTL_OK_MS);
+        assert_eq!(cache.get(&k1, 1_000 + 119_999), Some(Some(sample)));
+        assert_eq!(cache.get(&k1, 1_000 + 120_000), None);
+
+        cache.insert(k2.clone(), None, 2_000, OAUTH_QUOTA_CACHE_TTL_ERR_MS);
+        assert_eq!(cache.get(&k2, 2_000 + 59_999), Some(None));
+        assert_eq!(cache.get(&k2, 2_000 + 60_000), None);
+
+        // 上限 2 件で k3 を挿入すると最古の k1 が追い出される
+        cache.insert(k3.clone(), Some(sample), 3_000, OAUTH_QUOTA_CACHE_TTL_OK_MS);
+        assert_eq!(cache.get(&k1, 3_000), None);
+        assert_eq!(cache.get(&k2, 3_000), Some(None));
+        assert_eq!(cache.get(&k3, 3_000), Some(Some(sample)));
+    }
+
+    #[test]
+    fn build_quota_windows_emits_claude_official_telemetry_and_guards_remote_probes() {
+        assert!(!remote_quota_probe_allowed());
+        assert_eq!(CODEX_TAIL_MAX_BYTES, 256 * 1024);
+        assert!(is_claude_driver_id("claude-cli"));
+        assert!(is_claude_driver_id("claude"));
+        assert!(!is_claude_driver_id(BUILTIN_HARNESS_DRIVER_ID));
+
+        let now_ms = 1_800_000_000_000u64;
+        let claude_tel = PlanQuotaTelemetry {
+            primary: Some(PlanQuotaWindow {
+                used_percent: 8.8,
+                window_minutes: Some(300),
+                resets_at_ms: Some(now_ms + 3_600_000),
+            }),
+            secondary: Some(PlanQuotaWindow {
+                used_percent: 41.9,
+                window_minutes: Some(10_080),
+                resets_at_ms: Some(now_ms + 86_400_000),
+            }),
+        };
+        let display_map = HashMap::new();
+        // cli_driver_ids に未登録でも claude_telemetry があれば claude-cli を補完する
+        let windows = build_quota_windows(
+            now_ms,
+            None,
+            &[],
+            &display_map,
+            &[],
+            &[],
+            Some(&claude_tel),
+            None,
+            None,
+        );
+        let w5h = windows
+            .iter()
+            .find(|w| w.provider_id == "claude-cli" && w.window_id == "5h")
+            .expect("claude 5h");
+        assert_eq!(w5h.measure_kind, QuotaWindowMeasureKind::ExactLimit);
+        assert_eq!(
+            w5h.source_kind,
+            Some(QuotaWindowSourceKind::OfficialTelemetry)
+        );
+        assert!((w5h.used_percent.expect("used") - 8.8).abs() < 1e-6);
+        assert!((w5h.remaining_percent.expect("rem") - 91.2).abs() < 1e-6);
+        assert_eq!(w5h.resets_at_ms, Some(now_ms + 3_600_000));
+
+        let w7d = windows
+            .iter()
+            .find(|w| w.provider_id == "claude-cli" && w.window_id == "weekly")
+            .expect("claude weekly");
+        assert_eq!(w7d.measure_kind, QuotaWindowMeasureKind::ExactLimit);
+        assert!((w7d.used_percent.expect("used") - 41.9).abs() < 1e-6);
+        assert!((w7d.remaining_percent.expect("rem") - 58.1).abs() < 1e-6);
+
+        // 未使用 0% かつ公式 resets_at=None の枠には古いローカル rolling リセット時刻を混ぜない
+        let fresh_zero = PlanQuotaTelemetry {
+            primary: Some(PlanQuotaWindow {
+                used_percent: 0.0,
+                window_minutes: Some(300),
+                resets_at_ms: None,
+            }),
+            secondary: None,
+        };
+        let rolling_old = vec![RollingDriverUsageRow {
+            driver_id: "claude-cli".to_owned(),
+            session_count: 1,
+            event_count: 1,
+            turn_count: 1,
+            input_tokens: 1_000,
+            cached_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            output_tokens: 100,
+            reported_cost_microdollars: 0,
+            oldest_event_at_ms: Some(now_ms - 60_000),
+        }];
+        let zero_windows = build_quota_windows(
+            now_ms,
+            None,
+            &[],
+            &display_map,
+            &rolling_old,
+            &rolling_old,
+            Some(&fresh_zero),
+            None,
+            None,
+        );
+        let z5h = zero_windows
+            .iter()
+            .find(|w| w.provider_id == "claude-cli" && w.window_id == "5h")
+            .expect("fresh zero 5h");
+        assert_eq!(z5h.used_percent, Some(0.0));
+        assert_eq!(z5h.resets_at_ms, None);
+
+        // DaemonOptions 既定はテスト安全（リモート使用量プローブ無効）
+        assert!(!crate::DaemonOptions::default().allow_remote_usage_probe);
+    }
+
+    #[test]
+    fn oauth_credential_parsers_reject_invalid_headers_and_support_rfc3339_expiry() {
+        let now_ms = 1_797_600_000_000u64;
+        // 不正な制御文字を含む accessToken は拒否
+        assert!(
+            parse_claude_credentials_json(
+                br#"{"claudeAiOauth":{"accessToken":"tok\r\nX-Injected: 1"}}"#,
+                now_ms
+            )
+            .is_none()
+        );
+        // RFC3339 期限切れの expiresAt も正しく拒否
+        assert!(
+            parse_claude_credentials_json(
+                br#"{"claudeAiOauth":{"accessToken":"tok-valid","expiresAt":"2020-01-01T00:00:00Z"}}"#,
+                now_ms
+            )
+            .is_none()
+        );
+        // Codex: 不正な account_id はリクエスト全体を壊さず省略する
+        let codex = parse_codex_auth_json(
+            br#"{"tokens":{"access_token":"tok-valid","account_id":"bad\nid"}}"#,
+        )
+        .expect("valid token with bad account_id omitted");
+        assert_eq!(codex.account_id, None);
+        // Codex: 過去の reset_at は無視して正の reset_after_seconds へフォールバックする
+        let past_sec = (now_ms / 1_000) - 60;
+        let wham = parse_codex_wham_usage_json(
+            &format!(
+                r#"{{"rate_limit":{{"primary_window":{{"used_percent":12,"limit_window_seconds":18000,"reset_at":{past_sec},"reset_after_seconds":900}}}}}}"#
+            ),
+            now_ms,
+        )
+        .expect("fallback reset_after_seconds");
+        assert_eq!(
+            wham.primary.expect("primary").resets_at_ms,
+            Some(now_ms + 900_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn oauth_http_fetchers_enforce_headers_no_redirect_429_and_body_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_once_server(
+            response_bytes: Vec<u8>,
+        ) -> (String, tokio::task::JoinHandle<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let handle = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut req_buf = vec![0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let _ = sock.write_all(&response_bytes).await;
+                let _ = sock.shutdown().await;
+                String::from_utf8_lossy(&req_buf[..n]).into_owned()
+            });
+            (format!("http://127.0.0.1:{}/usage", addr.port()), handle)
+        }
+
+        let now_ms = 1_797_000_000_000u64;
+
+        // 1. Claude 200 OK: 必須ヘッダー検証 + JSON 解析
+        let claude_body = r#"{"five_hour":{"utilization_precise":11.5,"resets_at":"2026-12-20T10:00:00Z"},"seven_day":{"utilization":30.0,"resets_at":"2026-12-25T10:00:00Z"}}"#;
+        let (url, req_task) = spawn_once_server(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                claude_body.len(),
+                claude_body
+            )
+            .into_bytes(),
+        )
+        .await;
+        match fetch_claude_oauth_quota_from_url(&url, "test-claude-tok", now_ms).await {
+            OAuthFetchOutcome::Ok(t) => {
+                assert!((t.primary.expect("p").used_percent - 11.5).abs() < 1e-6);
+                assert!((t.secondary.expect("s").used_percent - 30.0).abs() < 1e-6);
+            }
+            _ => panic!("expected Ok"),
+        }
+        let req_raw = req_task.await.expect("req text").to_ascii_lowercase();
+        assert!(req_raw.contains("authorization: bearer test-claude-tok"));
+        assert!(req_raw.contains("anthropic-beta: oauth-2025-04-20"));
+
+        // 2. Codex 200 OK: ChatGPT-Account-Id ヘッダー検証
+        let codex_body = r#"{"rate_limit":{"primary_window":{"used_percent":4,"limit_window_seconds":18000,"reset_after_seconds":600}}}"#;
+        let (url, req_task) = spawn_once_server(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                codex_body.len(),
+                codex_body
+            )
+            .into_bytes(),
+        )
+        .await;
+        let codex_cred = CodexOAuthCredential {
+            access_token: "test-codex-tok".to_owned(),
+            account_id: Some("acct-123".to_owned()),
+        };
+        match fetch_codex_wham_quota_from_url(&url, &codex_cred, now_ms).await {
+            OAuthFetchOutcome::Ok(t) => {
+                assert!((t.primary.expect("p").used_percent - 4.0).abs() < 1e-6);
+            }
+            _ => panic!("expected Ok"),
+        }
+        let req_raw = req_task.await.expect("req text").to_ascii_lowercase();
+        assert!(req_raw.contains("authorization: bearer test-codex-tok"));
+        assert!(req_raw.contains("chatgpt-account-id: acct-123"));
+
+        // 3. 302 リダイレクト拒否（トークン漏洩防止）
+        let (url, _req_task) = spawn_once_server(
+            b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(matches!(
+            fetch_claude_oauth_quota_from_url(&url, "tok", now_ms).await,
+            OAuthFetchOutcome::Failed
+        ));
+
+        // 4. 429 Too Many Requests + Retry-After
+        let (url, _req_task) = spawn_once_server(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 180\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+        assert!(matches!(
+            fetch_claude_oauth_quota_from_url(&url, "tok", now_ms).await,
+            OAuthFetchOutcome::RateLimited {
+                retry_after_ms: 180_000
+            }
+        ));
+
+        // 5. 64 KiB 超過レスポンス拒否
+        let oversized = "x".repeat(OAUTH_RESPONSE_MAX_BYTES + 128);
+        let (url, _req_task) = spawn_once_server(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                oversized.len(),
+                oversized
+            )
+            .into_bytes(),
+        )
+        .await;
+        assert!(matches!(
+            fetch_claude_oauth_quota_from_url(&url, "tok", now_ms).await,
+            OAuthFetchOutcome::Failed
+        ));
     }
 }

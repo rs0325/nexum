@@ -1198,7 +1198,7 @@
     "quotaNote": {
       "harness_budgeted": "内蔵ハーネスの Policy & Budget で上限を管理しています。",
       "api_pay_as_you_go": "API 従量課金です。金額は単価表に基づく推定値です。",
-      "plan_cli_managed": "公式 CLI の定額プランです。残り利用枠は公開されていないため表示できません。",
+      "plan_cli_managed": "定額プラン CLI です。対応プロバイダーでは公式テレメトリの利用率 % を表示し、未取得時は観測トークン数を表示します。",
       "local_free": "ローカルモデルのため課金は発生しません。"
     },
     "worktreeNewSession": "このワークツリーで新規セッション",
@@ -1610,6 +1610,7 @@
     "noQuotaWindows": "表示できる上限枠データはまだありません。",
     "noBreakdownData": "この期間の使用量データはありません。",
     "usedLabel": "使用",
+    "quotaPercentSummary": "{{used}}% 使用中 · 残り {{remaining}}%",
     "officialTelemetryNote": "公式 CLI テレメトリより取得"
   },
   "githubModal": {
