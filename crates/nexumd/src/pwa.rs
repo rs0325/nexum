@@ -411,6 +411,12 @@ pub(crate) async fn handle_manifest(State(state): State<Arc<AppState>>) -> Respo
         "background_color": "#0b1020",
         "theme_color": "#0b1020",
         "description": format!("{} remote control workspace", state.brand.app_name),
+        "icons": [{
+            "src": "/icon.svg",
+            "sizes": "any",
+            "type": "image/svg+xml",
+            "purpose": "any",
+        }],
     });
 
     let body = match serde_json::to_vec(&manifest) {

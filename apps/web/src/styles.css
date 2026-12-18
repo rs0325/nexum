@@ -155,6 +155,40 @@ svg {
   color: var(--nx-accent);
 }
 
+/* 起動スプラッシュ */
+
+.nx-startup-splash {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  background: var(--nx-bg);
+}
+
+.nx-startup-logo {
+  width: 84px;
+  height: 84px;
+  animation: nx-startup-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes nx-startup-pulse {
+  0%,
+  100% {
+    opacity: 0.24;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nx-startup-logo {
+    animation: none;
+    opacity: 0.85;
+  }
+}
+
 .brand-name {
   font-size: 14px;
   font-weight: 650;

@@ -482,6 +482,103 @@ describe("App", () => {
     connection.stop();
   });
 
+  function stubStartupDaemon(failMethod: string | null = null) {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/health")) return jsonResponse({ status: "ok", version: "0.2", pid: 1, uptime_ms: 100 });
+        const { method } = JSON.parse(String(init?.body)) as { method: string };
+        if (method === failMethod) {
+          return jsonResponse({ jsonrpc: "2.0", id: 1, error: { code: -32603, message: "hydrate boom" } });
+        }
+        return jsonResponse({ jsonrpc: "2.0", id: 1, result: rpcResults[method] });
+      }),
+    );
+    return new DaemonConnection({
+      daemon_http_url: "http://127.0.0.1:47820",
+      daemon_ws_url: "ws://127.0.0.1:47820/ws",
+      auth_token: "t",
+    });
+  }
+
+  function expectStartupSplashOnly() {
+    const splash = document.querySelector('[data-startup-splash="true"]');
+    expect(splash).not.toBeNull();
+    expect(splash?.querySelector("svg.nx-startup-logo")).not.toBeNull();
+    expect(document.querySelector(".topbar")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "デーモン" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "接続" })).toBeNull();
+  }
+
+  function emitConnected() {
+    act(() => {
+      FakeWebSocket.latest.emit({
+        seq_id: 3,
+        timestamp_ms: 1,
+        event: { type: "connected", server_version: "0.2", current_seq_id: 3 },
+      });
+    });
+  }
+
+  it("初回起動中はハイドレーション完了まで中央ロゴのスプラッシュだけを表示し、完了後に Workbench へ切り替える", async () => {
+    const connection = stubStartupDaemon();
+    render(<App connection={connection} />);
+    expectStartupSplashOnly();
+
+    await vi.waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
+    expectStartupSplashOnly();
+
+    emitConnected();
+    expectStartupSplashOnly();
+
+    await screen.findByText("Fix login");
+    expect(document.querySelector('[data-startup-splash="true"]')).toBeNull();
+    expect(document.querySelector(".topbar")).not.toBeNull();
+    connection.stop();
+  });
+
+  it("起動時のハイドレーション失敗では診断付きの接続状態ページと再接続ボタンへ切り替える", async () => {
+    const connection = stubStartupDaemon("workspace.list");
+    render(<App connection={connection} />);
+    await vi.waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
+    emitConnected();
+
+    expect(await screen.findByText(/hydrate boom/)).toBeTruthy();
+    expect(document.querySelector('[data-startup-splash="true"]')).toBeNull();
+    expect(document.querySelector(".topbar")).not.toBeNull();
+    expect(screen.getByRole("heading", { name: "デーモン" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "再接続" })).toBeTruthy();
+    connection.stop();
+  });
+
+  it("接続先未設定ではスプラッシュを出さず接続状態ページを表示する", () => {
+    render(<App connection={new DaemonConnection(null)} />);
+    expect(document.querySelector('[data-startup-splash="true"]')).toBeNull();
+    expect(screen.getByRole("heading", { name: "接続" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "再接続" })).toBeTruthy();
+  });
+
+  it("起動が 12 秒を超えて完了しない場合は接続状態ページへ切り替える", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const connection = stubStartupDaemon();
+      render(<App connection={connection} />);
+      expectStartupSplashOnly();
+
+      act(() => {
+        vi.advanceTimersByTime(12_000);
+      });
+      expect(document.querySelector('[data-startup-splash="true"]')).toBeNull();
+      expect(screen.getByRole("heading", { name: "デーモン" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "再接続" })).toBeTruthy();
+      connection.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   async function renderHydrated(
     authToken = "t",
     props: { initialAttentionId?: string } = {},
