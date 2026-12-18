@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::Duration;
 
 use nexum_contracts::{
-    AttentionDecision, AttentionItem, AttentionKind, AttentionStatus, DaemonEvent, DriverTurnInput,
-    ErrorCode, ExecutionTarget, NormalizedAgentEvent, ProviderPresetDescriptor,
-    SessionCompactionRecord, SessionSendTurnResult, SessionStatus, SessionSummary,
-    SessionUpdateParams, StagedAttachment, TurnStopReason, WorkflowEdge, WorkflowEdgeKind,
+    AttentionCreateTaskParams, AttentionDecision, AttentionItem, AttentionKind, AttentionOption,
+    AttentionOptionTone, AttentionStatus, DaemonEvent, DriverTurnInput, ErrorCode, ExecutionTarget,
+    NormalizedAgentEvent, ProviderPresetDescriptor, SessionCompactionRecord, SessionSendTurnResult,
+    SessionStatus, SessionSummary, SessionUpdateParams, StagedAttachment, TurnStopReason,
+    WorkflowEdge, WorkflowEdgeKind,
 };
 use nexum_core::driver::{DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
@@ -404,12 +405,12 @@ impl SessionOrchestrator {
 
         if let Some(entry) = existing {
             entry.stopping.store(true, Ordering::SeqCst);
-            self.expire_session_attentions(session_id, "session deleted")
+            self.expire_all_session_attentions(session_id, "session deleted")
                 .await;
             self.remove_entry_if_same(session_id, &entry).await;
             shutdown_entry(&entry).await;
         }
-        self.expire_session_attentions(session_id, "session deleted")
+        self.expire_all_session_attentions(session_id, "session deleted")
             .await;
 
         if let Some((lease_engine, ledger)) = &self.lease_context {
@@ -449,12 +450,12 @@ impl SessionOrchestrator {
         };
         if let Some(entry) = existing {
             entry.stopping.store(true, Ordering::SeqCst);
-            self.expire_session_attentions(session_id, "session deleted")
+            self.expire_all_session_attentions(session_id, "session deleted")
                 .await;
             self.remove_entry_if_same(session_id, &entry).await;
             shutdown_entry(&entry).await;
         } else {
-            self.expire_session_attentions(session_id, "session deleted")
+            self.expire_all_session_attentions(session_id, "session deleted")
                 .await;
         }
 
@@ -884,7 +885,9 @@ impl SessionOrchestrator {
         .await
     }
 
-    /// 指定セッションの未解決注意項目をすべて `Expired` 化し、各更新をイベント配信する。
+    /// 指定セッションの未解決注意項目を `Expired` 化し、各更新をイベント配信する。
+    ///
+    /// 非ブロッキング起票の `AgentTask` はターン終了・停止後も受信箱に残すため除外する。
     pub async fn expire_session_attentions(&self, session_id: &str, reason: &str) {
         expire_session_attentions_inner(
             &self.storage,
@@ -893,8 +896,186 @@ impl SessionOrchestrator {
             self.sql_approval_context.as_ref(),
             session_id,
             reason,
+            false,
         )
         .await;
+    }
+
+    /// セッション削除時専用: 非ブロッキング `AgentTask` を含むすべての未解決注意項目を `Expired` 化する。
+    async fn expire_all_session_attentions(&self, session_id: &str, reason: &str) {
+        expire_session_attentions_inner(
+            &self.storage,
+            &self.events,
+            &self.attention_locks,
+            self.sql_approval_context.as_ref(),
+            session_id,
+            reason,
+            true,
+        )
+        .await;
+    }
+
+    /// `attention.create_task` RPC 経由で非ブロッキングの確認タスク（`AttentionKind::AgentTask`）を起票する。
+    pub async fn create_attention_task(
+        &self,
+        params: AttentionCreateTaskParams,
+    ) -> Result<AttentionItem, OrchestratorError> {
+        let session = self
+            .storage
+            .get_session(&params.session_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("session not found: {}", params.session_id),
+                )
+            })?;
+
+        let title = params.title.trim();
+        if title.is_empty() {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "title must not be empty",
+            ));
+        }
+        if title.chars().count() > 240 {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "title must be at most 240 characters",
+            ));
+        }
+
+        let description = params
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(desc) = description.as_deref()
+            && desc.chars().count() > 4000
+        {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "description must be at most 4000 characters",
+            ));
+        }
+
+        let options = match params.options {
+            Some(opts) if !opts.is_empty() => {
+                if opts.len() > 8 {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidParams,
+                        "options must contain at most 8 items",
+                    ));
+                }
+                let mut seen_ids = HashSet::with_capacity(opts.len());
+                let mut validated = Vec::with_capacity(opts.len());
+                for opt in opts {
+                    let option_id = opt.option_id.trim();
+                    if option_id.is_empty() {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidParams,
+                            "option_id must not be empty",
+                        ));
+                    }
+                    if option_id.chars().count() > 64 {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidParams,
+                            "option_id must be at most 64 characters",
+                        ));
+                    }
+                    if !seen_ids.insert(option_id.to_owned()) {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidParams,
+                            format!("duplicate option_id: {option_id}"),
+                        ));
+                    }
+                    let label = opt.label.trim();
+                    if label.is_empty() {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidParams,
+                            "option label must not be empty",
+                        ));
+                    }
+                    if label.chars().count() > 120 {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidParams,
+                            "option label must be at most 120 characters",
+                        ));
+                    }
+                    let opt_desc = opt
+                        .description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if let Some(d) = opt_desc.as_deref()
+                        && d.chars().count() > 500
+                    {
+                        return Err(OrchestratorError::new(
+                            ErrorCode::InvalidParams,
+                            "option description must be at most 500 characters",
+                        ));
+                    }
+                    validated.push(AttentionOption {
+                        option_id: option_id.to_owned(),
+                        label: label.to_owned(),
+                        description: opt_desc,
+                        tone: opt.tone,
+                    });
+                }
+                validated
+            }
+            _ => vec![AttentionOption {
+                option_id: "acknowledge".to_owned(),
+                label: "Acknowledge".to_owned(),
+                description: None,
+                tone: AttentionOptionTone::ApproveOnce,
+            }],
+        };
+
+        let item = AttentionItem {
+            attention_id: new_id("att"),
+            workspace_id: session.workspace_id,
+            session_id: session.session_id,
+            turn_id: params
+                .turn_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            kind: AttentionKind::AgentTask,
+            status: AttentionStatus::Pending,
+            title: title.to_owned(),
+            description,
+            payload_json: Some(r#"{"non_blocking":true}"#.to_owned()),
+            options,
+            blocked_downstream_count: 0,
+            resolution_summary: None,
+            created_at_ms: unix_time_ms(),
+            resolved_at_ms: None,
+        };
+
+        let created = retry_sqlite_busy(|| {
+            let storage = self.storage.clone();
+            let item = item.clone();
+            async move { storage.create_attention_item(&item).await }
+        })
+        .await
+        .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+        let _ = self
+            .events
+            .publish_daemon_event(
+                Some(&created.session_id),
+                DaemonEvent::AttentionCreated {
+                    item: Box::new(created.clone()),
+                },
+            )
+            .await;
+
+        Ok(created)
     }
 
     /// 待機中の注意項目を解決する（稼働中 `LiveSession` へのインメモリ直接配送を先行実行）。
@@ -2385,6 +2566,7 @@ impl SessionOrchestrator {
                             self.sql_approval_context.as_ref(),
                             session_id,
                             expire_reason,
+                            false,
                         )
                         .await;
 
@@ -2533,6 +2715,7 @@ impl SessionOrchestrator {
                     sql_approval_context.as_ref(),
                     &session_id,
                     UNEXPECTED_TERMINATION_ERROR,
+                    false,
                 )
                 .await;
 
@@ -2825,6 +3008,7 @@ impl SessionOrchestrator {
                             sql_approval_context.as_ref(),
                             &session_id,
                             expire_reason,
+                            false,
                         )
                         .await;
 
@@ -2882,6 +3066,7 @@ impl SessionOrchestrator {
                     sql_approval_context.as_ref(),
                     &session_id,
                     UNEXPECTED_TERMINATION_ERROR,
+                    false,
                 )
                 .await;
 
@@ -3064,6 +3249,7 @@ async fn expire_session_attentions_inner(
     sql_approval_context: Option<&(Arc<DaemonSqlApprovalRequester>, Arc<DbInspectorService>)>,
     session_id: &str,
     reason: &str,
+    include_persistent_tasks: bool,
 ) {
     let lock = acquire_weak_lock(attention_locks, session_id).await;
     let _guard = lock.lock().await;
@@ -3072,7 +3258,12 @@ async fn expire_session_attentions_inner(
         let storage = storage.clone();
         async move {
             storage
-                .expire_pending_attentions_for_session(session_id, now, reason)
+                .expire_pending_attentions_for_session(
+                    session_id,
+                    now,
+                    reason,
+                    include_persistent_tasks,
+                )
                 .await
         }
     })
@@ -3177,6 +3368,24 @@ fn validate_decision_for_item(
                 ErrorCode::InvalidParams,
                 "secret_response is incompatible with this attention kind",
             )),
+            _ => Ok(()),
+        },
+        AttentionKind::AgentTask => match decision {
+            AttentionDecision::SecretResponse { .. } => Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "secret_response is incompatible with agent_task",
+            )),
+            AttentionDecision::SelectOption { option_id } => {
+                if !item.options.is_empty()
+                    && !item.options.iter().any(|opt| opt.option_id == *option_id)
+                {
+                    return Err(OrchestratorError::new(
+                        ErrorCode::InvalidParams,
+                        format!("unknown option_id '{option_id}' for agent_task"),
+                    ));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         },
     }
@@ -3319,7 +3528,8 @@ fn normalize_windows_key(path: &Path) -> String {
     }
 }
 
-/// デーモン側（LeaseConflict / SQL 承認ゲート / Workflow HumanGate）が直接管理する Attention Item か判定する。
+/// デーモン側（LeaseConflict / SQL 承認ゲート / Workflow HumanGate / 非ブロッキング AgentTask）が
+/// 直接管理する Attention Item か判定する。
 fn is_daemon_managed_attention(item: &AttentionItem) -> bool {
     if item.kind == AttentionKind::LeaseConflict {
         return true;
@@ -3330,6 +3540,11 @@ fn is_daemon_managed_attention(item: &AttentionItem) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return false;
     };
+    if item.kind == AttentionKind::AgentTask
+        && val.get("non_blocking").and_then(serde_json::Value::as_bool) == Some(true)
+    {
+        return true;
+    }
     if item.kind == AttentionKind::StageOrBudgetGate && val.get("workflow_run_id").is_some() {
         return true;
     }
@@ -3445,5 +3660,196 @@ mod tests {
         let block_huge = build_fork_handover_block(&huge, FORK_HANDOVER_CONTEXT_MAX_BYTES)
             .expect("huge single message should still produce truncated block");
         assert!(block_huge.len() <= FORK_HANDOVER_CONTEXT_MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn attention_create_taskと非ブロッキングagent_taskのresolveが409にならず成功する() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let events = EventBus::new(storage.clone(), 0);
+        let drivers = DriverRegistry::with_builtin_and_extra(Vec::new());
+        let orchestrator = SessionOrchestrator::new(storage.clone(), events, drivers);
+
+        let ws = nexum_contracts::WorkspaceRecord {
+            workspace_id: "ws_1".to_owned(),
+            name: "WS 1".to_owned(),
+            root_path: "/repos/ws1".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws1".to_owned(),
+        };
+        let ses = SessionSummary {
+            session_id: "ses_1".to_owned(),
+            workspace_id: "ws_1".to_owned(),
+            driver_id: "mock".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "Session 1".to_owned(),
+            status: SessionStatus::Idle,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage
+            .create_session(&ses, &target, None, None)
+            .await
+            .expect("create session");
+
+        // 1. attention.create_task で非ブロッキング AgentTask を起票
+        let created = orchestrator
+            .create_attention_task(AttentionCreateTaskParams {
+                session_id: "ses_1".to_owned(),
+                title: "変更内容の確認".to_owned(),
+                description: Some("テストが全て通過しました".to_owned()),
+                options: None,
+                turn_id: None,
+            })
+            .await
+            .expect("create_attention_task should succeed");
+        assert_eq!(created.kind, AttentionKind::AgentTask);
+        assert_eq!(created.status, AttentionStatus::Pending);
+        assert_eq!(
+            created.payload_json.as_deref(),
+            Some(r#"{"non_blocking":true}"#)
+        );
+        assert_eq!(created.options.len(), 1);
+        assert_eq!(created.options[0].option_id, "acknowledge");
+        assert_eq!(created.options[0].label, "Acknowledge");
+
+        // 2. ターン終了時の expire_session_attentions を跨いでも Pending のまま残存する
+        orchestrator
+            .expire_session_attentions("ses_1", "turn finished")
+            .await;
+        let still_pending = storage
+            .get_attention_item(&created.attention_id)
+            .await
+            .expect("get attention")
+            .expect("attention exists");
+        assert_eq!(still_pending.status, AttentionStatus::Pending);
+
+        // 3. 待機中ライブセッションが無い状態でも TextResponse で 409 Conflict にならず解決でき、二重解決は 409 Conflict
+        let resolved = orchestrator
+            .resolve_attention(
+                &created.attention_id,
+                AttentionDecision::TextResponse {
+                    text: "確認しました".to_owned(),
+                },
+            )
+            .await
+            .expect("resolving non-blocking AgentTask must not return Conflict");
+        assert_eq!(resolved.status, AttentionStatus::Resolved);
+        assert_eq!(resolved.resolution_summary.as_deref(), Some("確認しました"));
+
+        let dup_err = orchestrator
+            .resolve_attention(
+                &created.attention_id,
+                AttentionDecision::TextResponse {
+                    text: "再確認".to_owned(),
+                },
+            )
+            .await
+            .expect_err("duplicate resolve must fail with Conflict");
+        assert_eq!(dup_err.code, ErrorCode::Conflict);
+
+        // 4. 空タイトルおよび不正な選択肢は InvalidParams で拒否される
+        let err = orchestrator
+            .create_attention_task(AttentionCreateTaskParams {
+                session_id: "ses_1".to_owned(),
+                title: "   ".to_owned(),
+                description: None,
+                options: None,
+                turn_id: None,
+            })
+            .await
+            .expect_err("empty title must fail");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+
+        let invalid_option_cases = vec![
+            vec![AttentionOption {
+                option_id: "   ".to_owned(),
+                label: "OK".to_owned(),
+                description: None,
+                tone: AttentionOptionTone::Neutral,
+            }],
+            vec![AttentionOption {
+                option_id: "a".repeat(65),
+                label: "OK".to_owned(),
+                description: None,
+                tone: AttentionOptionTone::Neutral,
+            }],
+            vec![
+                AttentionOption {
+                    option_id: "dup".to_owned(),
+                    label: "First".to_owned(),
+                    description: None,
+                    tone: AttentionOptionTone::Neutral,
+                },
+                AttentionOption {
+                    option_id: " dup ".to_owned(),
+                    label: "Second".to_owned(),
+                    description: None,
+                    tone: AttentionOptionTone::Neutral,
+                },
+            ],
+            vec![AttentionOption {
+                option_id: "ok".to_owned(),
+                label: "   ".to_owned(),
+                description: None,
+                tone: AttentionOptionTone::Neutral,
+            }],
+            vec![AttentionOption {
+                option_id: "ok".to_owned(),
+                label: "b".repeat(121),
+                description: None,
+                tone: AttentionOptionTone::Neutral,
+            }],
+            vec![AttentionOption {
+                option_id: "ok".to_owned(),
+                label: "OK".to_owned(),
+                description: Some("c".repeat(501)),
+                tone: AttentionOptionTone::Neutral,
+            }],
+        ];
+        for opts in invalid_option_cases {
+            let opt_err = orchestrator
+                .create_attention_task(AttentionCreateTaskParams {
+                    session_id: "ses_1".to_owned(),
+                    title: "選択肢検証".to_owned(),
+                    description: None,
+                    options: Some(opts),
+                    turn_id: None,
+                })
+                .await
+                .expect_err("invalid option must fail");
+            assert_eq!(opt_err.code, ErrorCode::InvalidParams);
+        }
+
+        storage.close().await;
     }
 }

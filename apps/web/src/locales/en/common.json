@@ -223,6 +223,7 @@
     "binary": "Binary"
   },
   "attention": {
+    "acknowledge": "Acknowledge",
     "approve": "Approve",
     "approveAlways": "Always approve",
     "deny": "Deny",
@@ -231,7 +232,8 @@
       "clarification_question": "Question",
       "lease_conflict": "Lease conflict",
       "secret_input": "Secret input",
-      "stage_or_budget_gate": "Stage/budget gate"
+      "stage_or_budget_gate": "Stage/budget gate",
+      "agent_task": "Agent task"
     },
     "status": {
       "pending": "Pending",
@@ -262,7 +264,11 @@
     "elapsedHours": "{{count}} h ago",
     "elapsedDays": "{{count}} d ago",
     "collapseList": "Collapse list",
-    "expandList": "Show inbox list"
+    "expandList": "Show inbox list",
+    "readyForReply": "Ready for reply",
+    "openSession": "Open session",
+    "markRead": "Mark as read",
+    "replyCompletedHint": "Finished responding in the background."
   },
   "canvas": {
     "legend": "Status legend",

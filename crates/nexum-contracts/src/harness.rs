@@ -68,6 +68,7 @@ fn default_builtin_tools() -> Vec<BuiltinToolKind> {
         BuiltinToolKind::ShellExec,
         BuiltinToolKind::AskUser,
         BuiltinToolKind::SubagentSpawn,
+        BuiltinToolKind::InboxTask,
     ]
 }
 
@@ -314,7 +315,7 @@ pub struct SessionCompactionRecord {
     pub created_at_ms: u64,
 }
 
-/// 軸 3a: 組み込みネイティブツール種別（M3 対象 7 種）。
+/// 軸 3a: 組み込みネイティブツール種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BuiltinToolKind {
@@ -325,6 +326,7 @@ pub enum BuiltinToolKind {
     ShellExec,
     AskUser,
     SubagentSpawn,
+    InboxTask,
 }
 
 /// 軸 3b: MCP サーバー通信トランスポート設定。

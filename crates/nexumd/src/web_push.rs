@@ -729,6 +729,7 @@ fn attention_kind_str(kind: AttentionKind) -> &'static str {
         AttentionKind::LeaseConflict => "lease_conflict",
         AttentionKind::SecretInput => "secret_input",
         AttentionKind::StageOrBudgetGate => "stage_or_budget_gate",
+        AttentionKind::AgentTask => "agent_task",
     }
 }
 
@@ -788,6 +789,14 @@ pub fn build_safe_push_payload(item: &AttentionItem) -> PushNotificationPayload 
                 .unwrap_or("ワークフローの承認ゲートで待機しています。");
             (
                 "承認ゲートで待機中です".to_owned(),
+                sanitize_and_truncate_body(raw, MAX_SAFE_BODY_CHARS),
+            )
+        }
+        AttentionKind::AgentTask => {
+            let raw = non_empty_preferred(&item.title, item.description.as_deref())
+                .unwrap_or("エージェントからの確認タスクが追加されました。");
+            (
+                "エージェントからの確認タスク".to_owned(),
                 sanitize_and_truncate_body(raw, MAX_SAFE_BODY_CHARS),
             )
         }

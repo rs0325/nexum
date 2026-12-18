@@ -223,6 +223,7 @@
     "binary": "バイナリ"
   },
   "attention": {
+    "acknowledge": "確認済み",
     "approve": "承認",
     "approveAlways": "常に承認",
     "deny": "拒否",
@@ -231,7 +232,8 @@
       "clarification_question": "確認質問",
       "lease_conflict": "リース競合",
       "secret_input": "秘密情報の入力",
-      "stage_or_budget_gate": "ステージ/予算ゲート"
+      "stage_or_budget_gate": "ステージ/予算ゲート",
+      "agent_task": "確認タスク"
     },
     "status": {
       "pending": "未処理",
@@ -262,7 +264,11 @@
     "elapsedHours": "{{count}} 時間前",
     "elapsedDays": "{{count}} 日前",
     "collapseList": "一覧を折りたたむ",
-    "expandList": "受信箱一覧を表示"
+    "expandList": "受信箱一覧を表示",
+    "readyForReply": "返答待ち",
+    "openSession": "セッションを開く",
+    "markRead": "確認済みにする",
+    "replyCompletedHint": "バックグラウンドで応答が完了しました。"
   },
   "canvas": {
     "legend": "状態の凡例",

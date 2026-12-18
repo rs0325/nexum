@@ -6,7 +6,12 @@ import { formatCombo, matchesKeybind, useKeybindStore } from "../keybindings/key
 /** 承認系の 3 択（`Approve` / `ApproveAlways` / `Deny`）で答える要対応か。 */
 export function usesApproval(item: AttentionItem): boolean {
   if (item.kind === "tool_approval") return true;
-  return item.options.length === 0 && item.kind !== "clarification_question" && item.kind !== "secret_input";
+  return (
+    item.options.length === 0 &&
+    item.kind !== "clarification_question" &&
+    item.kind !== "secret_input" &&
+    item.kind !== "agent_task"
+  );
 }
 
 /** 「常に承認」を提示できる承認か。選択肢を明示した承認（SQL 書込承認など）は `approve_always` を含む場合だけ許可する。 */
@@ -103,20 +108,28 @@ export function AttentionQuickActions({
   }
   return (
     <div className="attention-actions">
-      {item.options.map((option, index) => (
-        <button
-          key={option.option_id}
-          type="button"
-          className="button attention-button"
-          data-decision={option.tone === "deny" ? "deny" : option.tone === "neutral" ? "neutral" : "approve"}
-          title={option.description}
-          disabled={pending}
-          onClick={() => onDecide({ kind: "select_option", option_id: option.option_id })}
-        >
-          {option.label}
-          {showKeys && index < 9 && <kbd>{index + 1}</kbd>}
-        </button>
-      ))}
+      {item.options.map((option, index) => {
+        const label =
+          item.kind === "agent_task" &&
+          option.option_id === "acknowledge" &&
+          (!option.label || option.label === "Acknowledge" || option.label === "確認済み")
+            ? t("attention.acknowledge")
+            : option.label;
+        return (
+          <button
+            key={option.option_id}
+            type="button"
+            className="button attention-button"
+            data-decision={option.tone === "deny" ? "deny" : option.tone === "neutral" ? "neutral" : "approve"}
+            title={option.description}
+            disabled={pending}
+            onClick={() => onDecide({ kind: "select_option", option_id: option.option_id })}
+          >
+            {label}
+            {showKeys && index < 9 && <kbd>{index + 1}</kbd>}
+          </button>
+        );
+      })}
     </div>
   );
 }

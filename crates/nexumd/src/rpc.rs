@@ -11,11 +11,12 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use nexum_contracts::{
-    AttentionDecision, AttentionDismissParams, AttentionDismissResult, AttentionKind,
-    AttentionListParams, AttentionListResult, AttentionResolveParams, AttentionResolveResult,
-    AttentionStatus, CanvasGetGraphParams, CanvasGetGraphResult, CanvasLayout,
-    CanvasSaveLayoutParams, CanvasSaveLayoutResult, DaemonEvent, DriverListResult, ErrorCode,
-    ExecutionTarget, HarnessDeleteParams, HarnessDeleteResult, HarnessGetParams, HarnessGetResult,
+    AttentionCreateTaskParams, AttentionCreateTaskResult, AttentionDecision,
+    AttentionDismissParams, AttentionDismissResult, AttentionKind, AttentionListParams,
+    AttentionListResult, AttentionResolveParams, AttentionResolveResult, AttentionStatus,
+    CanvasGetGraphParams, CanvasGetGraphResult, CanvasLayout, CanvasSaveLayoutParams,
+    CanvasSaveLayoutResult, DaemonEvent, DriverListResult, ErrorCode, ExecutionTarget,
+    HarnessDeleteParams, HarnessDeleteResult, HarnessGetParams, HarnessGetResult,
     HarnessInspectPromptParams, HarnessInspectPromptResult, HarnessListParams, HarnessListResult,
     HarnessSaveParams, HarnessSaveResult, HarnessScope, JSONRPC_VERSION, JsonRpcRequest,
     JsonRpcResponse, NormalizedAgentEvent, ProviderAuthScheme, ProviderConnectionConfig,
@@ -382,6 +383,7 @@ async fn dispatch_method_core(
         "attention.list" => handle_attention_list(state, parse_optional_params(params)?).await,
         "attention.resolve" => handle_attention_resolve(state, parse_params(params)?).await,
         "attention.dismiss" => handle_attention_dismiss(state, parse_params(params)?).await,
+        "attention.create_task" => handle_attention_create_task(state, parse_params(params)?).await,
 
         // Visual Workflow Canvas 管理
         "canvas.get_graph" => handle_canvas_get_graph(state, parse_params(params)?).await,
@@ -1164,6 +1166,14 @@ async fn handle_attention_dismiss(
     }
     crate::rpc_m4::handle_m4_attention_dismissed(state, &item, reason_snapshot).await;
     to_json_value(AttentionDismissResult { item })
+}
+
+async fn handle_attention_create_task(
+    state: &Arc<AppState>,
+    params: AttentionCreateTaskParams,
+) -> Result<Value, RpcError> {
+    let item = state.orchestrator.create_attention_task(params).await?;
+    to_json_value(AttentionCreateTaskResult { item })
 }
 
 async fn handle_canvas_get_graph(

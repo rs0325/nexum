@@ -1555,14 +1555,18 @@ impl SqliteStorage {
 
     /// 指定セッションの未解決（`pending`）注意項目を一括で `expired` 化する。
     ///
+    /// `include_persistent_tasks == false` の場合、非ブロッキング起票された `agent_task`
+    /// （`payload_json` の `non_blocking == true`）はターン終了・停止後も受信箱に残すため除外する。
     /// `secret_input` 項目の `resolution_summary` は常に `"[redacted]"` とし平文混入を防ぐ。
     pub async fn expire_pending_attentions_for_session(
         &self,
         session_id: &str,
         resolved_at_ms: u64,
         summary: &str,
+        include_persistent_tasks: bool,
     ) -> Result<Vec<AttentionItem>, StorageError> {
         let resolved_at = u64_to_i64(resolved_at_ms, "attention.resolved_at_ms")?;
+        let include_persistent: i64 = if include_persistent_tasks { 1 } else { 0 };
 
         let mut rows: Vec<AttentionItemRow> = sqlx::query_as(
             "UPDATE attention_items \
@@ -1570,6 +1574,12 @@ impl SqliteStorage {
                  resolution_summary = CASE WHEN kind = 'secret_input' THEN '[redacted]' ELSE ?1 END, \
                  resolved_at_ms = ?2 \
              WHERE session_id = ?3 AND status = 'pending' \
+               AND (?4 = 1 OR NOT ( \
+                 kind = 'agent_task' \
+                 AND payload_json IS NOT NULL \
+                 AND json_valid(payload_json) \
+                 AND COALESCE(json_extract(payload_json, '$.non_blocking'), 0) = 1 \
+               )) \
              RETURNING attention_id, workspace_id, session_id, turn_id, kind, status, title, \
                        description, payload_json, options_json, blocked_downstream_count, \
                        resolution_summary, created_at_ms, resolved_at_ms",
@@ -1577,6 +1587,7 @@ impl SqliteStorage {
         .bind(summary)
         .bind(resolved_at)
         .bind(session_id)
+        .bind(include_persistent)
         .fetch_all(&self.pool)
         .await?;
 
@@ -1621,6 +1632,12 @@ impl SqliteStorage {
              WHERE status = 'pending' \
                AND session_id NOT IN (SELECT value FROM json_each(?3)) \
                AND attention_id NOT IN (SELECT value FROM json_each(?4)) \
+               AND NOT ( \
+                 kind = 'agent_task' \
+                 AND payload_json IS NOT NULL \
+                 AND json_valid(payload_json) \
+                 AND COALESCE(json_extract(payload_json, '$.non_blocking'), 0) = 1 \
+               ) \
              RETURNING attention_id, workspace_id, session_id, turn_id, kind, status, title, \
                        description, payload_json, options_json, blocked_downstream_count, \
                        resolution_summary, created_at_ms, resolved_at_ms",
@@ -3066,6 +3083,7 @@ fn attention_kind_to_str(kind: AttentionKind) -> &'static str {
         AttentionKind::LeaseConflict => "lease_conflict",
         AttentionKind::SecretInput => "secret_input",
         AttentionKind::StageOrBudgetGate => "stage_or_budget_gate",
+        AttentionKind::AgentTask => "agent_task",
     }
 }
 
@@ -3076,6 +3094,7 @@ fn parse_attention_kind(raw: &str) -> Result<AttentionKind, StorageError> {
         "lease_conflict" => Ok(AttentionKind::LeaseConflict),
         "secret_input" => Ok(AttentionKind::SecretInput),
         "stage_or_budget_gate" => Ok(AttentionKind::StageOrBudgetGate),
+        "agent_task" => Ok(AttentionKind::AgentTask),
         _ => Err(StorageError::InvalidData(format!(
             "unknown attention kind: {raw}"
         ))),
@@ -3918,6 +3937,81 @@ mod tests {
             .expect("list 1000");
         assert_eq!(partial.len(), 1000);
         assert!(has_more_partial);
+
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn attention_agent_taskがsqliteへラウンドトリップし解決できる() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+
+        let ws = rebind_test_workspace("ws_att", "/repos/att", true);
+        storage.create_workspace(&ws).await.expect("create ws");
+
+        let ses = rebind_test_session(
+            "ses_att",
+            "ws_att",
+            ExecutionTarget::Local {
+                working_dir: "/repos/att".to_owned(),
+            },
+            None,
+        );
+        storage
+            .create_session(&ses, &ses.target, None, None)
+            .await
+            .expect("create session");
+
+        let item = AttentionItem {
+            attention_id: "att_task_1".to_owned(),
+            workspace_id: "ws_att".to_owned(),
+            session_id: "ses_att".to_owned(),
+            turn_id: Some("turn_1".to_owned()),
+            kind: AttentionKind::AgentTask,
+            status: AttentionStatus::Pending,
+            title: "レビュー確認".to_owned(),
+            description: Some("PR 差分を確認してください".to_owned()),
+            payload_json: None,
+            options: vec![AttentionOption {
+                option_id: "acknowledge".to_owned(),
+                label: "確認済み".to_owned(),
+                description: None,
+                tone: nexum_contracts::AttentionOptionTone::ApproveOnce,
+            }],
+            blocked_downstream_count: 0,
+            resolution_summary: None,
+            created_at_ms: 200,
+            resolved_at_ms: None,
+        };
+        let created = storage
+            .create_attention_item(&item)
+            .await
+            .expect("create agent_task attention");
+        assert_eq!(created.kind, AttentionKind::AgentTask);
+
+        let fetched = storage
+            .get_attention_item("att_task_1")
+            .await
+            .expect("get attention")
+            .expect("attention exists");
+        assert_eq!(fetched.kind, AttentionKind::AgentTask);
+        assert_eq!(fetched.title, "レビュー確認");
+
+        let resolved = storage
+            .resolve_attention_item(
+                "att_task_1",
+                AttentionStatus::Resolved,
+                Some("selected:acknowledge"),
+                300,
+            )
+            .await
+            .expect("resolve agent_task attention");
+        assert_eq!(resolved.status, AttentionStatus::Resolved);
+        assert_eq!(
+            resolved.resolution_summary.as_deref(),
+            Some("selected:acknowledge")
+        );
 
         storage.close().await;
     }

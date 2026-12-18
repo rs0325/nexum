@@ -916,6 +916,29 @@ impl AttentionBridge for SessionAttentionBridge {
             }
         }
     }
+
+    async fn post_attention(&self, request: AttentionRequest) -> Result<String, HarnessError> {
+        if *self.cancel_rx.borrow() {
+            return Err(HarnessError::Cancelled);
+        }
+
+        let attention_id = new_id("att");
+        self.event_tx
+            .send(NormalizedAgentEvent::AttentionRequired {
+                turn_id: request.turn_id,
+                attention_id: attention_id.clone(),
+                reason: request.reason,
+                kind: Some(request.kind),
+                title: Some(request.title),
+                description: request.description,
+                payload_json: request.payload_json,
+                options: request.options,
+            })
+            .await
+            .map_err(|_| HarnessError::Cancelled)?;
+
+        Ok(attention_id)
+    }
 }
 
 struct EmittingSubagentSpawner {
