@@ -2530,7 +2530,24 @@ fn derive_model_display_name(model_id: &str) -> String {
             "sonnet" => "Sonnet".to_owned(),
             "opus" => "Opus".to_owned(),
             "haiku" => "Haiku".to_owned(),
-            _ => part.to_owned(),
+            _ => {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) if first.is_ascii_lowercase() => {
+                        let is_version_prefix = matches!(first, 'o' | 'v')
+                            && part.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+                        if is_version_prefix {
+                            part.to_owned()
+                        } else {
+                            let mut titled = String::with_capacity(part.len());
+                            titled.push(first.to_ascii_uppercase());
+                            titled.push_str(chars.as_str());
+                            titled
+                        }
+                    }
+                    _ => part.to_owned(),
+                }
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -2874,6 +2891,238 @@ pub(crate) fn parse_cli_models_output(output: &str) -> Vec<String> {
     results
 }
 
+/// モデル ID 末尾の推論レベル接尾辞（`-low`/`-medium`/`-high`/`-xhigh` 等）を分離する。
+/// ベース側が有効な CLI モデル ID として成立する場合のみ `Some((base, suffix))` を返す。
+fn split_cli_effort_suffix(id: &str) -> Option<(&str, &str)> {
+    let (base, suffix) = id.rsplit_once('-')?;
+    let is_effort_suffix = matches!(
+        suffix.to_ascii_lowercase().as_str(),
+        "minimal" | "low" | "medium" | "med" | "high" | "xhigh" | "extra" | "max"
+    );
+    if is_effort_suffix && is_valid_cli_model_id(base) {
+        Some((base, suffix))
+    } else {
+        None
+    }
+}
+
+fn should_collapse_effort_variant(
+    base_lower: &str,
+    suffix_lower: &str,
+    bare_bases: &HashSet<String>,
+    variants_by_base: &HashMap<String, HashSet<String>>,
+) -> bool {
+    if variants_by_base
+        .get(base_lower)
+        .is_some_and(|tiers| tiers.len() >= 2)
+    {
+        return true;
+    }
+    if matches!(suffix_lower, "xhigh" | "minimal") {
+        return true;
+    }
+    // `-max` は `gpt-5.1-codex` と `gpt-5.1-codex-max` のような別モデル名としても使われるため、
+    // 裸ベース共存のみでは集約せず複数 tier 共存時に限定する。
+    suffix_lower != "max" && bare_bases.contains(base_lower)
+}
+
+/// 外部 CLI プローブ出力に展開された推論レベル接尾辞付きバリアント（`*-low`/`*-medium`/`*-high`/`*-xhigh` 等）を
+/// ベースモデル 1 件へ集約し、`(model_id, supports_reasoning)` の一覧（出現順保持・重複排除）を返す。
+pub(crate) fn collapse_cli_effort_model_variants(
+    ids: Vec<String>,
+    existing_base_ids: &HashSet<String>,
+) -> Vec<(String, bool)> {
+    let mut bare_bases: HashSet<String> = existing_base_ids
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    let mut variants_by_base: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for id in &ids {
+        if let Some((base, suffix)) = split_cli_effort_suffix(id) {
+            variants_by_base
+                .entry(base.to_ascii_lowercase())
+                .or_default()
+                .insert(suffix.to_ascii_lowercase());
+        } else {
+            bare_bases.insert(id.to_ascii_lowercase());
+        }
+    }
+
+    // 非集約の接尾辞付きモデル（例: 単独の `qwen3-max`）自体も、`qwen3-max-high` 等のベースとして機能できるようにする。
+    for id in &ids {
+        if let Some((base, suffix)) = split_cli_effort_suffix(id) {
+            let base_lower = base.to_ascii_lowercase();
+            let suffix_lower = suffix.to_ascii_lowercase();
+            if !should_collapse_effort_variant(
+                &base_lower,
+                &suffix_lower,
+                &bare_bases,
+                &variants_by_base,
+            ) {
+                bare_bases.insert(id.to_ascii_lowercase());
+            }
+        }
+    }
+
+    // 実際に集約されたベース集合を記録し、非集約 `-max` 兄弟だけで裸モデルが誤って supports_reasoning=true にならないようにする。
+    let mut collapsed_bases: HashSet<String> = HashSet::new();
+    for id in &ids {
+        if let Some((base, suffix)) = split_cli_effort_suffix(id) {
+            let base_lower = base.to_ascii_lowercase();
+            let suffix_lower = suffix.to_ascii_lowercase();
+            if should_collapse_effort_variant(
+                &base_lower,
+                &suffix_lower,
+                &bare_bases,
+                &variants_by_base,
+            ) {
+                collapsed_bases.insert(base_lower);
+            }
+        }
+    }
+
+    let mut collapsed: Vec<(String, bool)> = Vec::new();
+    let mut index_by_lower: HashMap<String, usize> = HashMap::new();
+
+    for id in ids {
+        let (canonical_id, supports_reasoning) =
+            if let Some((base, suffix)) = split_cli_effort_suffix(&id) {
+                let base_lower = base.to_ascii_lowercase();
+                let suffix_lower = suffix.to_ascii_lowercase();
+                if should_collapse_effort_variant(
+                    &base_lower,
+                    &suffix_lower,
+                    &bare_bases,
+                    &variants_by_base,
+                ) {
+                    (base.to_owned(), true)
+                } else {
+                    let id_lower = id.to_ascii_lowercase();
+                    let has_collapsed_children = collapsed_bases.contains(&id_lower);
+                    (id, has_collapsed_children)
+                }
+            } else {
+                let id_lower = id.to_ascii_lowercase();
+                let has_collapsed_children = collapsed_bases.contains(&id_lower);
+                (id, has_collapsed_children)
+            };
+
+        let key = canonical_id.to_ascii_lowercase();
+        if let Some(&idx) = index_by_lower.get(&key) {
+            if supports_reasoning {
+                collapsed[idx].1 = true;
+            }
+        } else {
+            let idx = collapsed.len();
+            index_by_lower.insert(key, idx);
+            collapsed.push((canonical_id, supports_reasoning));
+        }
+    }
+
+    collapsed
+}
+
+/// 実行時観測モデル一覧に対しても推論レベル接尾辞の集約を適用し、メタデータ（既定フラグ・コンテキスト上限・取得元）を保持する。
+fn collapse_observed_driver_models(
+    preset_id: &str,
+    observed: Vec<ProviderModelDescriptor>,
+    existing_base_ids: &HashSet<String>,
+) -> Vec<ProviderModelDescriptor> {
+    struct MergedObservedMeta {
+        exact: Option<ProviderModelDescriptor>,
+        is_default: bool,
+        context_window_tokens: Option<u32>,
+        source: Option<String>,
+    }
+
+    let default_source = observed
+        .first()
+        .map(|m| m.source.clone())
+        .unwrap_or_else(|| "live_session".to_owned());
+    let observed_ids: Vec<String> = observed.iter().map(|m| m.model_id.clone()).collect();
+    let collapsed = collapse_cli_effort_model_variants(observed_ids, existing_base_ids);
+    let collapsed_keys: HashSet<String> = collapsed
+        .iter()
+        .map(|(id, _)| id.to_ascii_lowercase())
+        .collect();
+
+    let mut meta_by_key: HashMap<String, MergedObservedMeta> = HashMap::new();
+    for item in observed {
+        let lower = item.model_id.to_ascii_lowercase();
+        let target_key = if collapsed_keys.contains(&lower) {
+            Some((lower, true))
+        } else if let Some((base, _)) = split_cli_effort_suffix(&item.model_id) {
+            let base_lower = base.to_ascii_lowercase();
+            collapsed_keys
+                .contains(&base_lower)
+                .then_some((base_lower, false))
+        } else {
+            None
+        };
+        let Some((key, is_exact)) = target_key else {
+            continue;
+        };
+        let entry = meta_by_key
+            .entry(key)
+            .or_insert_with(|| MergedObservedMeta {
+                exact: None,
+                is_default: false,
+                context_window_tokens: None,
+                source: None,
+            });
+        entry.is_default |= item.is_default;
+        if entry.context_window_tokens.is_none() {
+            entry.context_window_tokens = item.context_window_tokens;
+        }
+        if entry.source.is_none() {
+            entry.source = Some(item.source.clone());
+        }
+        if is_exact && entry.exact.is_none() {
+            entry.exact = Some(item);
+        }
+    }
+
+    collapsed
+        .into_iter()
+        .map(|(id, supports_reasoning)| {
+            let key = id.to_ascii_lowercase();
+            if let Some(meta) = meta_by_key.remove(&key) {
+                if let Some(mut existing) = meta.exact {
+                    existing.supports_reasoning |= supports_reasoning;
+                    existing.is_default |= meta.is_default;
+                    if existing.context_window_tokens.is_none() {
+                        existing.context_window_tokens = meta.context_window_tokens;
+                    }
+                    existing
+                } else {
+                    ProviderModelDescriptor {
+                        display_name: derive_model_display_name(&id),
+                        model_id: id,
+                        provider_id: preset_id.to_owned(),
+                        driver_id: preset_id.to_owned(),
+                        supports_reasoning,
+                        context_window_tokens: meta.context_window_tokens,
+                        is_default: meta.is_default,
+                        source: meta.source.unwrap_or_else(|| default_source.clone()),
+                    }
+                }
+            } else {
+                ProviderModelDescriptor {
+                    display_name: derive_model_display_name(&id),
+                    model_id: id,
+                    provider_id: preset_id.to_owned(),
+                    driver_id: preset_id.to_owned(),
+                    supports_reasoning,
+                    context_window_tokens: None,
+                    is_default: false,
+                    source: default_source.clone(),
+                }
+            }
+        })
+        .collect()
+}
+
 async fn resolve_external_agent_models(
     preset: &ExternalAgentPreset,
     resolved_binary: Option<&str>,
@@ -2901,9 +3150,16 @@ async fn resolve_external_agent_models(
     if let (Some(args), Some(bin)) = (preset.models_args.as_ref(), resolved_binary)
         && is_valid_update_args(args)
     {
+        let existing_base_ids: HashSet<String> = models
+            .iter()
+            .map(|m| m.model_id.to_ascii_lowercase())
+            .collect();
+        let mut sorted_bases: Vec<&str> = existing_base_ids.iter().map(String::as_str).collect();
+        sorted_bases.sort_unstable();
         let fingerprint = format!(
-            "{bin}|{}|gen:{}",
+            "{bin}|{}|bases:{}|gen:{}",
             home_dir_override.unwrap_or(""),
+            sorted_bases.join(","),
             runtime.start_gen
         );
         let cached = if runtime.bypass_aux_cache {
@@ -2938,13 +3194,14 @@ async fn resolve_external_agent_models(
             {
                 Some((true, stdout_only, _stderr)) => {
                     let ids = parse_cli_models_output(&stdout_only);
-                    ids.into_iter()
-                        .map(|id| ProviderModelDescriptor {
+                    collapse_cli_effort_model_variants(ids, &existing_base_ids)
+                        .into_iter()
+                        .map(|(id, supports_reasoning)| ProviderModelDescriptor {
                             display_name: derive_model_display_name(&id),
                             model_id: id,
                             provider_id: preset.id.clone(),
                             driver_id: preset.id.clone(),
-                            supports_reasoning: false,
+                            supports_reasoning,
                             context_window_tokens: None,
                             is_default: false,
                             source: "live_probe".to_owned(),
@@ -2977,9 +3234,20 @@ async fn resolve_external_agent_models(
 
         if !cli_discovered.is_empty() {
             has_live = true;
-            let mut seen: HashSet<String> = models.iter().map(|m| m.model_id.clone()).collect();
+            let mut index_by_lower: HashMap<String, usize> = models
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| (m.model_id.to_ascii_lowercase(), idx))
+                .collect();
             for item in cli_discovered {
-                if seen.insert(item.model_id.clone()) {
+                let key = item.model_id.to_ascii_lowercase();
+                if let Some(&idx) = index_by_lower.get(&key) {
+                    if item.supports_reasoning {
+                        models[idx].supports_reasoning = true;
+                    }
+                } else {
+                    let idx = models.len();
+                    index_by_lower.insert(key, idx);
                     models.push(item);
                 }
             }
@@ -2992,9 +3260,26 @@ async fn resolve_external_agent_models(
     };
     if !observed.is_empty() {
         has_live = true;
-        let mut seen: HashSet<String> = models.iter().map(|m| m.model_id.clone()).collect();
-        for item in observed {
-            if seen.insert(item.model_id.clone()) {
+        let existing_base_ids: HashSet<String> = models
+            .iter()
+            .map(|m| m.model_id.to_ascii_lowercase())
+            .collect();
+        let collapsed_observed =
+            collapse_observed_driver_models(&preset.id, observed, &existing_base_ids);
+        let mut index_by_lower: HashMap<String, usize> = models
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| (m.model_id.to_ascii_lowercase(), idx))
+            .collect();
+        for item in collapsed_observed {
+            let key = item.model_id.to_ascii_lowercase();
+            if let Some(&idx) = index_by_lower.get(&key) {
+                if item.supports_reasoning {
+                    models[idx].supports_reasoning = true;
+                }
+            } else {
+                let idx = models.len();
+                index_by_lower.insert(key, idx);
                 models.push(item);
             }
         }
@@ -3384,8 +3669,8 @@ fn apply_cli_local_defaults(
     defaults: CliLocalDefaults,
 ) -> (Option<String>, Option<String>) {
     let CliLocalDefaults {
-        model_id,
-        reasoning_effort,
+        mut model_id,
+        mut reasoning_effort,
         models: mut discovered,
         model_efforts,
     } = defaults;
@@ -3411,13 +3696,40 @@ fn apply_cli_local_defaults(
         *models = discovered.into_iter().chain(rest).collect();
     }
 
+    // ローカル設定の既定モデル ID を既存モデルと大小文字無視で照合し、
+    // 集約済みの推論レベル接尾辞付きバリアント（例: `foo-high`）なら推論対応ベースモデル `foo` へ正規化する。
     if let Some(id) = model_id.as_deref() {
-        if !models.iter().any(|m| m.model_id == id) {
+        if let Some(existing_id) = models
+            .iter()
+            .find(|m| m.model_id.eq_ignore_ascii_case(id))
+            .map(|m| m.model_id.clone())
+        {
+            model_id = Some(existing_id);
+        } else if let Some((base, suffix)) = split_cli_effort_suffix(id)
+            && let Some(matched_id) = models
+                .iter()
+                .find(|m| m.supports_reasoning && m.model_id.eq_ignore_ascii_case(base))
+                .map(|m| m.model_id.clone())
+        {
+            let inferred_effort = if reasoning_effort.is_none() {
+                normalize_cli_reasoning_effort(suffix)
+            } else {
+                None
+            };
+            model_id = Some(matched_id);
+            if inferred_effort.is_some() {
+                reasoning_effort = inferred_effort;
+            }
+        }
+    }
+
+    if let Some(id) = model_id.as_deref() {
+        if !models.iter().any(|m| m.model_id.eq_ignore_ascii_case(id)) {
             models.insert(0, cli_catalog_model(preset, id.to_owned(), id.to_owned()));
             added_live = true;
         }
         for model in models.iter_mut() {
-            model.is_default = model.model_id == id;
+            model.is_default = model.model_id.eq_ignore_ascii_case(id);
         }
     } else if !models.is_empty() {
         let default_idx = models.iter().position(|m| m.is_default).unwrap_or(0);
@@ -5493,5 +5805,258 @@ mod tests {
         assert_eq!(def_id.as_deref(), Some("claude-opus-9-1[1m]"));
         assert_eq!(src, ProviderModelsSource::Hybrid);
         assert_eq!(models.iter().filter(|m| m.is_default).count(), 1);
+    }
+
+    #[test]
+    fn collapse_cli_effort_model_variants_collapses_tiers_and_protects_standalone_names() {
+        let empty = HashSet::new();
+
+        // 1. 複数推論レベル接尾辞付きバリアントは出現順を保持してベースモデル 1 件へ集約される
+        let raw = vec![
+            "gemini-4-alpha-high".to_owned(),
+            "gemini-4-alpha-xhigh".to_owned(),
+            "gemini-4-alpha-medium".to_owned(),
+            "gemini-4-alpha-low".to_owned(),
+            "gemini-4-beta-high".to_owned(),
+            "gemini-4-beta-low".to_owned(),
+        ];
+        let collapsed = collapse_cli_effort_model_variants(raw, &empty);
+        assert_eq!(
+            collapsed,
+            vec![
+                ("gemini-4-alpha".to_owned(), true),
+                ("gemini-4-beta".to_owned(), true),
+            ]
+        );
+        let display_names: Vec<String> = collapsed
+            .iter()
+            .map(|(id, _)| derive_model_display_name(id))
+            .collect();
+        assert_eq!(display_names, vec!["Gemini 4 Alpha", "Gemini 4 Beta"]);
+
+        // 2. 単独のモデル名および裸モデル＋別モデル `-max`（gpt-5.1-codex + gpt-5.1-codex-max 等）は誤除去されない
+        let standalone = vec![
+            "qwen-max".to_owned(),
+            "qwen3-max".to_owned(),
+            "mistral-medium".to_owned(),
+            "sonar-high".to_owned(),
+            "gpt-5-mini".to_owned(),
+            "o3-mini".to_owned(),
+            "claude-3-5-haiku".to_owned(),
+            "gpt-5.1-codex".to_owned(),
+            "gpt-5.1-codex-max".to_owned(),
+        ];
+        assert_eq!(
+            collapse_cli_effort_model_variants(standalone, &empty),
+            vec![
+                ("qwen-max".to_owned(), false),
+                ("qwen3-max".to_owned(), false),
+                ("mistral-medium".to_owned(), false),
+                ("sonar-high".to_owned(), false),
+                ("gpt-5-mini".to_owned(), false),
+                ("o3-mini".to_owned(), false),
+                ("claude-3-5-haiku".to_owned(), false),
+                ("gpt-5.1-codex".to_owned(), false),
+                ("gpt-5.1-codex-max".to_owned(), false),
+            ]
+        );
+
+        // 2b. 非集約 `-max` モデル自身の推論バリアント（qwen3-max + qwen3-max-high）は正しく集約される
+        assert_eq!(
+            collapse_cli_effort_model_variants(
+                vec!["qwen3-max".to_owned(), "qwen3-max-high".to_owned()],
+                &empty,
+            ),
+            vec![("qwen3-max".to_owned(), true)]
+        );
+
+        // 3. 既存プリセットまたは裸のベースモデル + 単一推論バリアントは重複せず supports_reasoning=true に統合される
+        let presets: HashSet<String> = ["claude-sonnet-4-6".to_owned()].into_iter().collect();
+        assert_eq!(
+            collapse_cli_effort_model_variants(vec!["CLAUDE-SONNET-4-6-HIGH".to_owned()], &presets),
+            vec![("CLAUDE-SONNET-4-6".to_owned(), true)]
+        );
+        assert_eq!(
+            collapse_cli_effort_model_variants(
+                vec![
+                    "claude-sonnet-4-6".to_owned(),
+                    "claude-sonnet-4-6-high".to_owned(),
+                ],
+                &empty,
+            ),
+            vec![("claude-sonnet-4-6".to_owned(), true)]
+        );
+
+        // 4. 推論専用の明確な接尾辞（-xhigh / -minimal）は単独でも集約する
+        assert_eq!(
+            collapse_cli_effort_model_variants(
+                vec![
+                    "model-alpha-xhigh".to_owned(),
+                    "model-beta-minimal".to_owned(),
+                ],
+                &empty,
+            ),
+            vec![
+                ("model-alpha".to_owned(), true),
+                ("model-beta".to_owned(), true),
+            ]
+        );
+
+        // 5. 出現順保持と大文字小文字を無視した重複排除（最初の正規ベース表記を保持）
+        assert_eq!(
+            collapse_cli_effort_model_variants(
+                vec![
+                    "Gemini-4-Alpha-High".to_owned(),
+                    "model-z-1".to_owned(),
+                    "gemini-4-alpha-low".to_owned(),
+                    "MODEL-Z-1".to_owned(),
+                ],
+                &empty,
+            ),
+            vec![
+                ("Gemini-4-Alpha".to_owned(), true),
+                ("model-z-1".to_owned(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn collapse_observed_driver_models_preserves_metadata_and_defaults_normalize_effort_suffix() {
+        let preset = sample_codex_preset();
+        let existing: HashSet<String> = HashSet::new();
+        let observed = vec![
+            ProviderModelDescriptor {
+                model_id: "qwen3-max".to_owned(),
+                display_name: "Qwen3 Max".to_owned(),
+                provider_id: preset.id.clone(),
+                driver_id: preset.id.clone(),
+                supports_reasoning: false,
+                context_window_tokens: Some(128_000),
+                is_default: false,
+                source: "live_session".to_owned(),
+            },
+            ProviderModelDescriptor {
+                model_id: "gemini-4-alpha-high".to_owned(),
+                display_name: "gemini-4-alpha-high".to_owned(),
+                provider_id: preset.id.clone(),
+                driver_id: preset.id.clone(),
+                supports_reasoning: false,
+                context_window_tokens: Some(1_000_000),
+                is_default: true,
+                source: "observed_acp".to_owned(),
+            },
+            ProviderModelDescriptor {
+                model_id: "gemini-4-alpha-low".to_owned(),
+                display_name: "gemini-4-alpha-low".to_owned(),
+                provider_id: preset.id.clone(),
+                driver_id: preset.id.clone(),
+                supports_reasoning: false,
+                context_window_tokens: None,
+                is_default: false,
+                source: "observed_acp".to_owned(),
+            },
+        ];
+
+        let mut models = collapse_observed_driver_models(&preset.id, observed, &existing);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].model_id, "qwen3-max");
+        assert_eq!(models[0].display_name, "Qwen3 Max");
+        assert_eq!(models[0].context_window_tokens, Some(128_000));
+        assert!(!models[0].is_default);
+        assert!(!models[0].supports_reasoning);
+        // 集約先でも is_default / context_window_tokens / source が失われないこと
+        assert_eq!(models[1].model_id, "gemini-4-alpha");
+        assert_eq!(models[1].display_name, "Gemini 4 Alpha");
+        assert!(models[1].supports_reasoning);
+        assert!(models[1].is_default);
+        assert_eq!(models[1].context_window_tokens, Some(1_000_000));
+        assert_eq!(models[1].source, "observed_acp");
+
+        // apply_cli_local_defaults: 大文字小文字を無視して集約済みベースへ正規化し、推論レベルを補完する
+        let mut src = ProviderModelsSource::Live;
+        let (default_model_id, default_effort) = apply_cli_local_defaults(
+            &preset,
+            &mut models,
+            &mut src,
+            CliLocalDefaults {
+                model_id: Some("GEMINI-4-ALPHA-HIGH".to_owned()),
+                reasoning_effort: None,
+                models: Vec::new(),
+                model_efforts: HashMap::new(),
+            },
+        );
+        assert_eq!(default_model_id.as_deref(), Some("gemini-4-alpha"));
+        assert_eq!(default_effort.as_deref(), Some("high"));
+        assert_eq!(models.len(), 2);
+        assert!(models[1].is_default);
+
+        // 明示的な reasoning_effort が指定されている場合は接尾辞で上書きしない
+        let (default_model_id2, default_effort2) = apply_cli_local_defaults(
+            &preset,
+            &mut models,
+            &mut src,
+            CliLocalDefaults {
+                model_id: Some("gemini-4-alpha-high".to_owned()),
+                reasoning_effort: Some("low".to_owned()),
+                models: Vec::new(),
+                model_efforts: HashMap::new(),
+            },
+        );
+        assert_eq!(default_model_id2.as_deref(), Some("gemini-4-alpha"));
+        assert_eq!(default_effort2.as_deref(), Some("low"));
+
+        // 既存モデルとの大文字小文字違い一致で重複挿入・誤正規化しない（QWEN3-MAX -> qwen3-max）
+        let (default_model_id3, _) = apply_cli_local_defaults(
+            &preset,
+            &mut models,
+            &mut src,
+            CliLocalDefaults {
+                model_id: Some("QWEN3-MAX".to_owned()),
+                reasoning_effort: None,
+                models: Vec::new(),
+                model_efforts: HashMap::new(),
+            },
+        );
+        assert_eq!(default_model_id3.as_deref(), Some("qwen3-max"));
+        assert_eq!(models.len(), 2);
+        assert!(models[0].is_default);
+    }
+
+    #[test]
+    fn derive_model_display_name_formats_title_case_and_preserves_special_tokens() {
+        assert_eq!(
+            derive_model_display_name("gemini-4-alpha"),
+            "Gemini 4 Alpha"
+        );
+        assert_eq!(derive_model_display_name("gemini-4-beta"), "Gemini 4 Beta");
+        assert_eq!(derive_model_display_name("gpt-5-mini"), "GPT 5 mini");
+        assert_eq!(derive_model_display_name("gpt-5-nano"), "GPT 5 nano");
+        assert_eq!(derive_model_display_name("o1"), "o1");
+        assert_eq!(derive_model_display_name("o3-mini"), "o3 mini");
+        assert_eq!(derive_model_display_name("o4-mini"), "o4 mini");
+        assert_eq!(derive_model_display_name("o1-preview"), "o1 Preview");
+        assert_eq!(
+            derive_model_display_name("gemini-2.5-flash-lite"),
+            "Gemini 2.5 Flash Lite"
+        );
+        assert_eq!(derive_model_display_name("deepseek-v3"), "Deepseek v3");
+        assert_eq!(
+            derive_model_display_name("claude-3.7-sonnet-thinking"),
+            "Claude 3.7 Sonnet Thinking"
+        );
+        assert_eq!(derive_model_display_name("openai/gpt-5.4"), "GPT 5.4");
+        assert_eq!(
+            derive_model_display_name("claude-opus-5-5"),
+            "Claude Opus 5 5"
+        );
+        assert_eq!(
+            derive_model_display_name("qwen2.5-coder:14b"),
+            "Qwen2.5 Coder:14b"
+        );
+        assert_eq!(derive_model_display_name(""), "");
+        assert_eq!(
+            derive_model_display_name("oモデル-テスト"),
+            "Oモデル テスト"
+        );
     }
 }
