@@ -161,6 +161,10 @@ pub struct UsageSummaryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tz_offset_minutes: Option<i32>,
+    // `true` のとき SWR キャッシュをバイパスして外部走査・公式クォータを最新取得する。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub force_refresh: Option<bool>,
 }
 
 /// 単一期間の使用量・コスト集計バケット。

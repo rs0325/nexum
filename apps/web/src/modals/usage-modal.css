@@ -567,3 +567,131 @@
     overflow-x: auto;
   }
 }
+
+/* 再読み込み中スピナー・コールドオープン用スケルトン UI */
+
+@keyframes nx-usage-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes nx-usage-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+
+  50% {
+    opacity: 0.9;
+  }
+}
+
+.nx-usage-header .is-spinning svg {
+  animation: nx-usage-spin 0.9s linear infinite;
+}
+
+.nx-usage-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-5);
+}
+
+.nx-usage-skel-hero {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-3);
+}
+
+.nx-usage-skel-value,
+.nx-usage-skel-heading,
+.nx-usage-skel-chart,
+.nx-usage-skel-card,
+.nx-usage-skel-row,
+.nx-usage-skel-line,
+.nx-usage-skel-donut {
+  border-radius: var(--nx-radius-md);
+  background: var(--nx-surface-elevated);
+  animation: nx-usage-pulse 1.4s ease-in-out infinite;
+}
+
+.nx-usage-skel-value {
+  width: 65%;
+  height: 40px;
+}
+
+.nx-usage-skel-heading {
+  width: 140px;
+  height: 18px;
+}
+
+.nx-usage-skel-chart {
+  height: 180px;
+  border: 1px solid var(--nx-border);
+}
+
+.nx-usage-skel-card {
+  height: 54px;
+  border: 1px solid var(--nx-border);
+}
+
+.nx-usage-skel-table {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+}
+
+.nx-usage-skel-row {
+  height: 36px;
+}
+
+.nx-usage-skel-limit {
+  display: flex;
+  align-items: center;
+  gap: var(--nx-space-3);
+  padding: var(--nx-space-3);
+  border: 1px solid var(--nx-border);
+  border-radius: var(--nx-radius-lg);
+  background: var(--nx-surface);
+}
+
+.nx-usage-skel-donut {
+  width: 84px;
+  height: 84px;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+
+.nx-usage-skel-lines {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--nx-space-2);
+}
+
+.nx-usage-skel-line {
+  width: 80%;
+  height: 12px;
+}
+
+.nx-usage-skel-line.is-wide {
+  width: 95%;
+  height: 14px;
+}
+
+.nx-usage-skel-line.is-short {
+  width: 55%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nx-usage-header .is-spinning svg,
+  .nx-usage-skel-value,
+  .nx-usage-skel-heading,
+  .nx-usage-skel-chart,
+  .nx-usage-skel-card,
+  .nx-usage-skel-row,
+  .nx-usage-skel-line,
+  .nx-usage-skel-donut {
+    animation: none;
+  }
+}

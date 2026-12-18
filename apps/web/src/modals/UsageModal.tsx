@@ -40,8 +40,45 @@ const MODES: { value: Mode; key: string }[] = [
   { value: "limits", key: "usageModal.tabLimits" },
 ];
 const MICRO = 1_000_000;
+const USAGE_CACHE_MAX_ENTRIES = 16;
+const COLD_FOLLOWUP_DELAY_MS = 2_500;
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const usdSmall = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
+
+const usageSummaryCache = new Map<string, UsageSummaryResult>();
+
+function usageCacheKey(
+  period: DashboardPeriod,
+  tzOffsetMinutes: number,
+  workspaceId?: string,
+  activeSessionId?: string | null,
+): string {
+  return `${period}|${tzOffsetMinutes}|${workspaceId ?? ""}|${activeSessionId ?? ""}`;
+}
+
+function getCachedUsageSummary(key: string): UsageSummaryResult | null {
+  const value = usageSummaryCache.get(key);
+  if (value === undefined) return null;
+  // 真の LRU として参照時に最新位置へ移動する。
+  usageSummaryCache.delete(key);
+  usageSummaryCache.set(key, value);
+  return value;
+}
+
+function setCachedUsageSummary(key: string, result: UsageSummaryResult): void {
+  if (usageSummaryCache.has(key)) {
+    usageSummaryCache.delete(key);
+  } else if (usageSummaryCache.size >= USAGE_CACHE_MAX_ENTRIES) {
+    const oldestKey = usageSummaryCache.keys().next().value;
+    if (oldestKey !== undefined) usageSummaryCache.delete(oldestKey);
+  }
+  usageSummaryCache.set(key, result);
+}
+
+/** テスト用: `UsageModal` のモジュール内 SWR キャッシュをクリアする。 */
+export function clearUsageSummaryCache(): void {
+  usageSummaryCache.clear();
+}
 
 /** マイクロドルを `$2,608.34` 形式へ整形する。0 より大きく 1 セント未満は 4 桁まで示す。 */
 export function formatMicroUsd(micro: number): string {
@@ -89,38 +126,86 @@ function formatWindowValue(value: number, unit: string): string {
 /** 使用量ダッシュボード（コスト・トークン・上限）。`React.lazy` で遅延読み込みする前提で default export する。 */
 export function UsageModal({ workspace, activeSessionId, rpc, onClose }: UsageModalProps) {
   const { t, i18n } = useTranslation();
+  const workspaceId = workspace?.workspace_id;
   const [period, setPeriod] = useState<DashboardPeriod>("30d");
   const [mode, setMode] = useState<Mode>("cost");
   const [breakdown, setBreakdown] = useState<Breakdown>("model");
-  const [summary, setSummary] = useState<UsageSummaryResult | null>(null);
+  const [summary, setSummary] = useState<UsageSummaryResult | null>(() =>
+    getCachedUsageSummary(usageCacheKey("30d", new Date().getTimezoneOffset(), workspaceId, activeSessionId)),
+  );
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const requestId = useRef(0);
-  const workspaceId = workspace?.workspace_id;
+  const prevScopeRef = useRef({ workspaceId, activeSessionId });
+  const coldMountRef = useRef(summary === null);
+  const followupScheduledRef = useRef(false);
+  const followupTimerRef = useRef<number | null>(null);
 
-  const load = useCallback(async () => {
-    const id = ++requestId.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await rpc("usage.summary", {
-        period,
-        tz_offset_minutes: new Date().getTimezoneOffset(),
-        ...(workspaceId ? { workspace_id: workspaceId } : {}),
-        ...(activeSessionId ? { session_id: activeSessionId } : {}),
-      });
-      if (id === requestId.current) setSummary(result);
-    } catch (err) {
-      if (id === requestId.current) setError(formatUserErrorMessage(err));
-    } finally {
-      if (id === requestId.current) setLoading(false);
-    }
-  }, [rpc, period, workspaceId, activeSessionId]);
+  const load = useCallback(
+    async (forceRefresh = false) => {
+      const id = ++requestId.current;
+      if (followupTimerRef.current !== null) {
+        window.clearTimeout(followupTimerRef.current);
+        followupTimerRef.current = null;
+      }
+      if (forceRefresh) {
+        followupScheduledRef.current = true;
+      }
+      const tzOffsetMinutes = new Date().getTimezoneOffset();
+      const cacheKey = usageCacheKey(period, tzOffsetMinutes, workspaceId, activeSessionId);
+      const scopeChanged =
+        prevScopeRef.current.workspaceId !== workspaceId || prevScopeRef.current.activeSessionId !== activeSessionId;
+      if (scopeChanged) {
+        prevScopeRef.current = { workspaceId, activeSessionId };
+        const cached = getCachedUsageSummary(cacheKey);
+        setSummary(cached);
+        coldMountRef.current = cached === null;
+        followupScheduledRef.current = forceRefresh;
+      } else if (!forceRefresh) {
+        const cached = getCachedUsageSummary(cacheKey);
+        if (cached) {
+          setSummary(cached);
+        }
+      }
+      setLoading(true);
+      setError(null);
+      try {
+        const result = await rpc("usage.summary", {
+          period,
+          tz_offset_minutes: tzOffsetMinutes,
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          ...(activeSessionId ? { session_id: activeSessionId } : {}),
+          ...(forceRefresh ? { force_refresh: true } : {}),
+        });
+        if (id === requestId.current) {
+          setCachedUsageSummary(cacheKey, result);
+          setSummary(result);
+          const hasOfficialTelemetry = result.quota_windows.some((item) => item.source_kind === "official_telemetry");
+          if (coldMountRef.current && !followupScheduledRef.current && followupTimerRef.current === null && !hasOfficialTelemetry) {
+            followupTimerRef.current = window.setTimeout(() => {
+              followupTimerRef.current = null;
+              followupScheduledRef.current = true;
+              void load(false);
+            }, COLD_FOLLOWUP_DELAY_MS);
+          }
+        }
+      } catch (err) {
+        if (id === requestId.current) setError(formatUserErrorMessage(err));
+      } finally {
+        if (id === requestId.current) setLoading(false);
+      }
+    },
+    [rpc, period, workspaceId, activeSessionId],
+  );
 
   useEffect(() => {
-    void load();
+    void load(false);
     return () => {
       requestId.current += 1;
+      if (followupTimerRef.current !== null) {
+        window.clearTimeout(followupTimerRef.current);
+        followupTimerRef.current = null;
+      }
     };
   }, [load]);
 
@@ -165,11 +250,11 @@ export function UsageModal({ workspace, activeSessionId, rpc, onClose }: UsageMo
             </div>
             <button
               type="button"
-              className="icon-button ghost"
+              className={`icon-button ghost${loading ? " is-spinning" : ""}`}
               aria-label={t("rightPane.refresh")}
               title={t("rightPane.refresh")}
               disabled={loading}
-              onClick={() => void load()}
+              onClick={() => void load(true)}
             >
               <Icon name="refresh" />
             </button>
@@ -179,12 +264,18 @@ export function UsageModal({ workspace, activeSessionId, rpc, onClose }: UsageMo
           </div>
         </header>
         <div className="rpwa-modal-body">
-          <div className="nx-usage-modal" data-usage-modal-root="true" data-mode={mode}>
+          <div
+            className="nx-usage-modal"
+            data-usage-modal-root="true"
+            data-mode={mode}
+            data-refreshing={loading && summary !== null ? "true" : undefined}
+          >
             {error && (
               <p className="nx-usage-error" role="alert">
                 {error}
               </p>
             )}
+            {summary === null && loading && !error && <UsageSkeleton mode={mode} />}
             {summary &&
               (mode === "limits" ? (
                 <LimitsView
@@ -500,6 +591,52 @@ function LimitsView({ windows, language, now }: { windows: UsageQuotaWindow[]; l
           </div>
         </section>
       ))}
+    </div>
+  );
+}
+
+function UsageSkeleton({ mode }: { mode: Mode }) {
+  if (mode === "limits") {
+    return (
+      <div className="nx-usage-skeleton" data-usage-skeleton="true" aria-busy="true">
+        <div className="nx-usage-skel-heading" />
+        <div className="nx-usage-limit-grid">
+          {[0, 1, 2, 3].map((idx) => (
+            <div key={idx} className="nx-usage-skel-limit">
+              <div className="nx-usage-skel-donut" />
+              <div className="nx-usage-skel-lines">
+                <div className="nx-usage-skel-line is-wide" />
+                <div className="nx-usage-skel-line" />
+                <div className="nx-usage-skel-line is-short" />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="nx-usage-skeleton" data-usage-skeleton="true" aria-busy="true">
+      <div className="nx-usage-top">
+        <div className="nx-usage-skel-hero">
+          <div className="nx-usage-skel-value" />
+          <div className="nx-usage-skel-line is-short" />
+          <div className="nx-usage-skel-row" />
+          <div className="nx-usage-skel-row" />
+        </div>
+        <div className="nx-usage-skel-chart" />
+      </div>
+      <div className="nx-usage-kpis">
+        {[0, 1, 2, 3, 4].map((idx) => (
+          <div key={idx} className="nx-usage-skel-card" />
+        ))}
+      </div>
+      <div className="nx-usage-skel-table">
+        {[0, 1, 2, 3].map((idx) => (
+          <div key={idx} className="nx-usage-skel-row" />
+        ))}
+      </div>
     </div>
   );
 }

@@ -945,6 +945,33 @@ describe("UsageQuotaTab", () => {
     expect(screen.queryByText("222")).toBeNull();
   });
 
+  it("ワークスペース切替時（同一 activeSessionId や null 遷移を含む）に旧ワークスペースの集計を即座にクリアする", async () => {
+    const ws2: WorkspaceRecord = { ...workspace, workspace_id: "ws2", name: "repo2", root_path: "/repo2" };
+    const ws1Res = deferred<UsageSummaryResult>();
+    const ws2Res = deferred<UsageSummaryResult>();
+    const nullRes = deferred<UsageSummaryResult>();
+    const rpc = vi
+      .fn()
+      .mockReturnValueOnce(ws1Res.promise)
+      .mockReturnValueOnce(ws2Res.promise)
+      .mockReturnValueOnce(nullRes.promise);
+
+    const view = render(<UsageQuotaTab workspace={workspace} activeSessionId="s1" rpc={rpc as unknown as RpcCaller} />);
+    await act(async () => ws1Res.resolve(usageWithSession(444)));
+    expect(screen.getAllByText("444").length).toBeGreaterThan(0);
+
+    // 同一 activeSessionId のまま別ワークスペースへ切替 → 旧値が残らないこと
+    view.rerender(<UsageQuotaTab workspace={ws2} activeSessionId="s1" rpc={rpc as unknown as RpcCaller} />);
+    expect(screen.queryByText("444")).toBeNull();
+
+    await act(async () => ws2Res.resolve(usageWithSession(555)));
+    expect(screen.getAllByText("555").length).toBeGreaterThan(0);
+
+    // workspace が null になったときも旧値を即座にクリアする
+    view.rerender(<UsageQuotaTab workspace={null} activeSessionId="s1" rpc={rpc as unknown as RpcCaller} />);
+    expect(screen.queryByText("555")).toBeNull();
+  });
+
   it("quota_windows に公式 % 枠と観測トークン枠を誠実に描画し、編集 UI や偽の % を出さない", async () => {
     const withWindows: UsageSummaryResult = {
       ...usageResult(),

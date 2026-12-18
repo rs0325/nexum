@@ -335,33 +335,43 @@ export function UsageQuotaTab({
   const [loading, setLoading] = useState(false);
   const requestId = useRef(0);
   const workspaceId = workspace?.workspace_id;
+  const prevWorkspaceId = useRef(workspaceId);
+  const prevSessionId = useRef(activeSessionId);
   const numbers = new Intl.NumberFormat(i18n.language);
 
-  const load = useCallback(async () => {
-    const id = ++requestId.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await rpc("usage.summary", {
-        ...(workspaceId ? { workspace_id: workspaceId } : {}),
-        ...(activeSessionId ? { session_id: activeSessionId } : {}),
-        ...periodStarts(new Date()),
-      });
-      if (id === requestId.current) setSummary(result);
-    } catch (err) {
-      if (id === requestId.current) setError(formatUserErrorMessage(err));
-    } finally {
-      if (id === requestId.current) setLoading(false);
-    }
-  }, [rpc, workspaceId, activeSessionId]);
+  const load = useCallback(
+    async (forceRefresh = false) => {
+      const id = ++requestId.current;
+      setLoading(true);
+      setError(null);
+      try {
+        const result = await rpc("usage.summary", {
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          ...(activeSessionId ? { session_id: activeSessionId } : {}),
+          ...periodStarts(new Date()),
+          ...(forceRefresh ? { force_refresh: true } : {}),
+        });
+        if (id === requestId.current) setSummary(result);
+      } catch (err) {
+        if (id === requestId.current) setError(formatUserErrorMessage(err));
+      } finally {
+        if (id === requestId.current) setLoading(false);
+      }
+    },
+    [rpc, workspaceId, activeSessionId],
+  );
 
   useEffect(() => {
-    setSummary(null);
-    void load();
+    if (!workspaceId || prevWorkspaceId.current !== workspaceId || prevSessionId.current !== activeSessionId) {
+      setSummary(null);
+    }
+    prevWorkspaceId.current = workspaceId;
+    prevSessionId.current = activeSessionId;
+    void load(false);
     return () => {
       requestId.current += 1;
     };
-  }, [load]);
+  }, [load, workspaceId, activeSessionId]);
 
   const scope: UsageScope =
     selectedScope === "session" && !activeSessionId
@@ -413,7 +423,7 @@ export function UsageQuotaTab({
           aria-label={t("rightPane.refresh", { defaultValue: "再読み込み" })}
           title={t("rightPane.refresh", { defaultValue: "再読み込み" })}
           disabled={loading}
-          onClick={() => void load()}
+          onClick={() => void load(true)}
         >
           <Icon name="refresh" />
         </button>

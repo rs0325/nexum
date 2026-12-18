@@ -1078,6 +1078,16 @@ pub async fn start_daemon_with_options(
 
     state.peer_group.start_background(Arc::clone(&state)).await;
 
+    // 8. 本番モード時のみ、起動直後に使用量・公式クォータキャッシュをバックグラウンド予熱する。
+    let usage_warmup_task: Option<JoinHandle<()>> = if options.allow_remote_usage_probe {
+        Some(usage::spawn_usage_warmup(
+            Arc::clone(&state),
+            shutdown_tx.subscribe(),
+        ))
+    } else {
+        None
+    };
+
     let state_for_shutdown = Arc::clone(&state);
     let router = build_router(state);
     let files_guard = RuntimeFilesGuard {
@@ -1110,6 +1120,10 @@ pub async fn start_daemon_with_options(
 
         if let Some(gc_handle) = gc_task {
             gc_handle.abort();
+        }
+        if let Some(warmup_handle) = usage_warmup_task {
+            warmup_handle.abort();
+            let _ = warmup_handle.await;
         }
 
         // グレースフルシャットダウン: PeerGroup・Push ディスパッチャ・M4 Reaper/Listener・SQL 承認待機・リモート接続・glossary を停止
