@@ -975,6 +975,84 @@ describe("UsageQuotaTab", () => {
     expect(screen.queryByText("上限を編集")).toBeNull();
   });
 
+  it("AGY の複数グループ公式テレメトリ 4 枠は 0% 使用・100% 残りも含めてコンパクト行に描画する", async () => {
+    const withAgyGroups: UsageSummaryResult = {
+      ...usageResult(),
+      quota_windows: [
+        {
+          provider_id: "acp:agy",
+          provider_display_name: "AGY (ACP)",
+          window_id: "gemini-5h",
+          window_label: "Gemini Models · 5h",
+          measure_kind: "exact_limit",
+          used_percent: 1,
+          remaining_percent: 99,
+          source_kind: "official_telemetry",
+          used_value: 1,
+          limit_value: 100,
+          value_unit: "percent",
+          resets_at_ms: NOW + 90 * 60_000,
+        },
+        {
+          provider_id: "acp:agy",
+          provider_display_name: "AGY (ACP)",
+          window_id: "3p-5h",
+          window_label: "Claude and GPT models · 5h",
+          measure_kind: "exact_limit",
+          used_percent: 0,
+          remaining_percent: 100,
+          source_kind: "official_telemetry",
+          used_value: 0,
+          limit_value: 100,
+          value_unit: "percent",
+        },
+        {
+          provider_id: "acp:agy",
+          provider_display_name: "AGY (ACP)",
+          window_id: "gemini-weekly",
+          window_label: "Gemini Models · Weekly",
+          measure_kind: "exact_limit",
+          used_percent: 44,
+          remaining_percent: 56,
+          source_kind: "official_telemetry",
+          used_value: 44,
+          limit_value: 100,
+          value_unit: "percent",
+          resets_at_ms: NOW + (3 * 24 + 12) * 3_600_000,
+        },
+        {
+          provider_id: "acp:agy",
+          provider_display_name: "AGY (ACP)",
+          window_id: "3p-weekly",
+          window_label: "Claude and GPT models · Weekly",
+          measure_kind: "exact_limit",
+          used_percent: 0,
+          remaining_percent: 100,
+          source_kind: "official_telemetry",
+          used_value: 0,
+          limit_value: 100,
+          value_unit: "percent",
+        },
+      ],
+    };
+    const rpc = vi.fn(async () => withAgyGroups);
+    const { container } = render(<UsageQuotaTab workspace={workspace} activeSessionId="s-active" rpc={rpc as unknown as RpcCaller} />);
+    await waitFor(() => expect(container.querySelector('[data-chart="quota-windows"]')).not.toBeNull());
+    const section = container.querySelector('[data-chart="quota-windows"]') as HTMLElement;
+    expect(section.querySelectorAll("[data-quota-window]")).toHaveLength(4);
+
+    const unusedRow = section.querySelector('[data-quota-window="acp:agy:3p-5h"]') as HTMLElement;
+    expect(within(unusedRow).getByText("AGY (ACP) · Claude and GPT models · 5h")).toBeTruthy();
+    expect(within(unusedRow).getByRole("progressbar", { name: "AGY (ACP) Claude and GPT models · 5h" }).getAttribute("aria-valuenow")).toBe("0");
+    expect(within(unusedRow).getByText("0% 使用中 · 残り 100%")).toBeTruthy();
+    expect(unusedRow.textContent).not.toContain("↻");
+
+    const weeklyRow = section.querySelector('[data-quota-window="acp:agy:gemini-weekly"]') as HTMLElement;
+    expect(within(weeklyRow).getByText("AGY (ACP) · Gemini Models · Weekly")).toBeTruthy();
+    expect(within(weeklyRow).getByRole("progressbar", { name: "AGY (ACP) Gemini Models · Weekly" }).getAttribute("aria-valuenow")).toBe("44");
+    expect(within(weeklyRow).getByText(/44% 使用中 · 残り 56% · ↻ リセットまで 3日12時間/)).toBeTruthy();
+  });
+
   it("gaugeLevel と periodStarts の境界", () => {
     expect(gaugeLevel(0.79)).toBe("ok");
     expect(gaugeLevel(0.8)).toBe("warn");

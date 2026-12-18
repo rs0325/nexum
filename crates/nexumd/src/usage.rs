@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nexum_contracts::{
     AuthLayer, BudgetGaugeItem, DriverDescriptor, HarnessConfig, ProviderAuthScheme,
@@ -52,9 +52,11 @@ const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EXTERNAL_SCAN_LOOKBACK_MS: u64 = 90 * MS_PER_DAY;
 const EXTERNAL_SCAN_CACHE_TTL_MS: u64 = 15_000;
 const EXTERNAL_SCAN_CACHE_MAX_ENTRIES: usize = 32;
-const AGY_QUOTA_CACHE_TTL_MS: u64 = 60_000;
+const AGY_QUOTA_CACHE_TTL_OK_MS: u64 = 60_000;
+const AGY_QUOTA_CACHE_TTL_ERR_MS: u64 = 60_000;
 const AGY_QUOTA_CACHE_MAX_ENTRIES: usize = 16;
-const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const AGY_PROBE_MIN_FALLBACK_BUDGET: Duration = Duration::from_millis(100);
 const AGY_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const AGY_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const OAUTH_CREDENTIAL_MAX_BYTES: usize = 64 * 1024;
@@ -382,8 +384,10 @@ pub(crate) async fn build_usage_summary(
         scan_codex_local_usage_cached(dirs, scan_since_ms, captured_at_ms).await
     };
 
+    let allow_remote_probe = state.allow_remote_usage_probe && remote_quota_probe_allowed();
+
     let agy_probe_fut = async {
-        if !agy_enabled {
+        if !agy_enabled || !allow_remote_probe {
             return None;
         }
         probe_agy_quota_windows_cached(
@@ -393,8 +397,6 @@ pub(crate) async fn build_usage_summary(
         )
         .await
     };
-
-    let allow_remote_probe = state.allow_remote_usage_probe && remote_quota_probe_allowed();
 
     let claude_quota_fut = async {
         if !claude_usage_enabled || !allow_remote_probe {
@@ -1684,6 +1686,7 @@ struct AgyQuotaCacheKey {
 
 struct AgyQuotaCacheEntry {
     fetched_at_ms: u64,
+    ttl_ms: u64,
     windows: Option<Vec<UsageQuotaWindow>>,
 }
 
@@ -1696,6 +1699,11 @@ fn external_scan_cache() -> &'static Mutex<HashMap<ExternalScanCacheKey, Externa
 
 fn agy_quota_cache() -> &'static Mutex<HashMap<AgyQuotaCacheKey, AgyQuotaCacheEntry>> {
     AGY_QUOTA_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn agy_quota_fetch_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// 外部 CLI ログ走査の開始時刻を算出する（`min(period_start_ms, now - 7d)`、最大 90 日前まで）。
@@ -2836,13 +2844,86 @@ where
 }
 
 /// `agy usage --json` の出力を柔軟に解析し、Antigravity 公式クォータ枠へ変換する。
+///
+/// 公式の `groups[].buckets[]` スキーマ（camelCase / snake_case、ラッパー形式を含む）に加えて、
+/// 既存のフラット配列・名前付きオブジェクト形式および前後にログ行が混ざる stdout / NDJSON にも対応する。
 pub(crate) fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<Vec<UsageQuotaWindow>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
 
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return parse_agy_usage_value(&val, now_ms);
+    }
+
+    // NDJSON や単一行 JSON の前後ログ行を含む出力を優先的に検査する。
+    for line in trimmed.lines() {
+        let candidate = line.trim();
+        if !(candidate.starts_with('{') || candidate.starts_with('[')) {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate)
+            && let Some(windows) = parse_agy_usage_value(&val, now_ms)
+        {
+            return Some(windows);
+        }
+    }
+
+    // 複数行 JSON の前後に非 JSON ログ行がある出力から最初の有効なクォータ JSON を抽出する。
+    // まず行頭が `{` / `[` の候補を優先走査し、タイムスタンプ付きログ行内の `[...]` 等で試行上限を消費しないようにする。
+    let mut skip_until = 0usize;
+    let mut line_attempts = 0usize;
+    let mut line_start = 0usize;
+    for raw_line in trimmed.split_inclusive('\n') {
+        let leading_ws = raw_line.len() - raw_line.trim_start().len();
+        let offset = line_start + leading_ws;
+        line_start += raw_line.len();
+        if offset < skip_until {
+            continue;
+        }
+        let rest = &trimmed[offset..];
+        if !(rest.starts_with('{') || rest.starts_with('[')) {
+            continue;
+        }
+        line_attempts += 1;
+        if line_attempts > 128 {
+            break;
+        }
+        let mut de = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+        if let Some(Ok(val)) = de.next() {
+            if let Some(windows) = parse_agy_usage_value(&val, now_ms) {
+                return Some(windows);
+            }
+            skip_until = offset.saturating_add(de.byte_offset().max(1));
+        }
+    }
+
+    // 行頭走査で見つからない場合は、行中に埋め込まれた JSON をフォールバック走査する。
+    let mut inline_skip_until = 0usize;
+    let mut attempts = 0usize;
+    for (offset, ch) in trimmed.char_indices() {
+        if offset < inline_skip_until || (ch != '{' && ch != '[') {
+            continue;
+        }
+        attempts += 1;
+        if attempts > 32 {
+            break;
+        }
+        let mut de =
+            serde_json::Deserializer::from_str(&trimmed[offset..]).into_iter::<serde_json::Value>();
+        if let Some(Ok(val)) = de.next() {
+            if let Some(windows) = parse_agy_usage_value(&val, now_ms) {
+                return Some(windows);
+            }
+            inline_skip_until = offset.saturating_add(de.byte_offset().max(1));
+        }
+    }
+
+    None
+}
+
+fn parse_agy_usage_value(val: &serde_json::Value, now_ms: u64) -> Option<Vec<UsageQuotaWindow>> {
     fn human_window_label(key: &str) -> String {
         match key.trim().to_ascii_lowercase().as_str() {
             "five_hour" | "5h" | "primary" => "セッション (5h)".to_owned(),
@@ -2854,13 +2935,39 @@ pub(crate) fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<Vec<UsageQu
         }
     }
 
-    fn parse_one_window(
-        fallback_key: &str,
-        obj: &serde_json::Map<String, serde_json::Value>,
-        now_ms: u64,
-    ) -> Option<UsageQuotaWindow> {
-        let used_percent = obj
-            .get("used_percent")
+    fn normalize_group_window_suffix(raw: &str) -> Option<(&'static str, u8)> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "5h" | "five_hour" | "five-hour" | "five hour" | "five hour limit" | "5 hour"
+            | "5 hour limit" | "primary" => Some(("5h", 0)),
+            "daily" | "24h" | "one_day" | "1d" | "daily limit" => Some(("24h", 1)),
+            "weekly" | "seven_day" | "seven-day" | "7d" | "weekly limit" | "7 day"
+            | "7 day limit" | "secondary" => Some(("Weekly", 2)),
+            _ => None,
+        }
+    }
+
+    fn slugify_group_id(name: &str, group_idx: usize) -> String {
+        let mut slug = String::new();
+        let mut prev_dash = false;
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !slug.is_empty() && !prev_dash {
+                slug.push('-');
+                prev_dash = true;
+            }
+        }
+        let slug = slug.trim_matches('-');
+        if slug.is_empty() {
+            format!("group-{group_idx}")
+        } else {
+            slug.to_owned()
+        }
+    }
+
+    fn extract_used_percent(obj: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+        obj.get("used_percent")
             .or_else(|| obj.get("usedPercent"))
             .or_else(|| obj.get("percent_used"))
             .and_then(serde_json::Value::as_f64)
@@ -2888,10 +2995,7 @@ pub(crate) fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<Vec<UsageQu
                     .or_else(|| obj.get("remainingFraction"))
                     .and_then(serde_json::Value::as_f64)
                     .filter(|v| v.is_finite() && *v >= 0.0)
-                    .map(|v| {
-                        let rem = if v <= 1.0 { v * 100.0 } else { v };
-                        (100.0 - rem).clamp(0.0, 100.0)
-                    })
+                    .map(|v| ((1.0 - v.clamp(0.0, 1.0)) * 100.0).clamp(0.0, 100.0))
             })
             .or_else(|| {
                 let used = obj.get("used").and_then(serde_json::Value::as_f64)?;
@@ -2904,10 +3008,34 @@ pub(crate) fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<Vec<UsageQu
                 } else {
                     None
                 }
-            })?;
+            })
+    }
+
+    fn extract_resets_at_ms(
+        obj: &serde_json::Map<String, serde_json::Value>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        obj.get("resets_at")
+            .or_else(|| obj.get("resetsAt"))
+            .or_else(|| obj.get("reset_at"))
+            .or_else(|| obj.get("resetAt"))
+            .or_else(|| obj.get("reset_time"))
+            .or_else(|| obj.get("resetTime"))
+            .and_then(parse_timestamp_value_ms)
+            .filter(|&ts| ts > now_ms)
+    }
+
+    fn parse_one_window(
+        fallback_key: &str,
+        obj: &serde_json::Map<String, serde_json::Value>,
+        now_ms: u64,
+    ) -> Option<UsageQuotaWindow> {
+        let used_percent = extract_used_percent(obj)?;
 
         let raw_id = obj
-            .get("window_id")
+            .get("bucketId")
+            .or_else(|| obj.get("bucket_id"))
+            .or_else(|| obj.get("window_id"))
             .or_else(|| obj.get("id"))
             .or_else(|| obj.get("bucket"))
             .or_else(|| obj.get("model"))
@@ -2934,15 +3062,7 @@ pub(crate) fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<Vec<UsageQu
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| human_window_label(&window_id));
 
-        let resets_at_ms = obj
-            .get("resets_at")
-            .or_else(|| obj.get("resetsAt"))
-            .or_else(|| obj.get("reset_at"))
-            .or_else(|| obj.get("resetAt"))
-            .or_else(|| obj.get("reset_time"))
-            .or_else(|| obj.get("resetTime"))
-            .and_then(parse_timestamp_value_ms)
-            .filter(|&ts| ts > now_ms);
+        let resets_at_ms = extract_resets_at_ms(obj, now_ms);
 
         Some(UsageQuotaWindow {
             provider_id: "acp:agy".to_owned(),
@@ -2970,6 +3090,129 @@ pub(crate) fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<Vec<UsageQu
         }
     }
 
+    fn parse_grouped_buckets(groups: &[serde_json::Value], now_ms: u64) -> Vec<UsageQuotaWindow> {
+        let mut ranked: Vec<((u8, usize, usize), UsageQuotaWindow)> = Vec::new();
+        for (group_idx, group_val) in groups.iter().enumerate() {
+            let Some(group_obj) = group_val.as_object() else {
+                continue;
+            };
+            let group_name = group_obj
+                .get("displayName")
+                .or_else(|| group_obj.get("display_name"))
+                .or_else(|| group_obj.get("groupName"))
+                .or_else(|| group_obj.get("group_name"))
+                .or_else(|| group_obj.get("name"))
+                .or_else(|| group_obj.get("label"))
+                .or_else(|| group_obj.get("title"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let group_slug = slugify_group_id(group_name.unwrap_or(""), group_idx);
+
+            let Some(buckets) = group_obj
+                .get("buckets")
+                .or_else(|| group_obj.get("windows"))
+                .or_else(|| group_obj.get("quotas"))
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+
+            for (bucket_idx, bucket_val) in buckets.iter().enumerate() {
+                let Some(obj) = bucket_val.as_object() else {
+                    continue;
+                };
+                let Some(used_percent) = extract_used_percent(obj) else {
+                    continue;
+                };
+
+                let window_raw = obj
+                    .get("window")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let display_raw = obj
+                    .get("displayName")
+                    .or_else(|| obj.get("display_name"))
+                    .or_else(|| obj.get("label"))
+                    .or_else(|| obj.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let (suffix, rank) = window_raw
+                    .and_then(normalize_group_window_suffix)
+                    .or_else(|| display_raw.and_then(normalize_group_window_suffix))
+                    .map(|(s, r)| (s.to_owned(), r))
+                    .unwrap_or_else(|| {
+                        let fallback = display_raw.or(window_raw).unwrap_or("Quota");
+                        (fallback.to_owned(), 3)
+                    });
+
+                let window_id = obj
+                    .get("bucketId")
+                    .or_else(|| obj.get("bucket_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        let part = obj
+                            .get("window_id")
+                            .or_else(|| obj.get("id"))
+                            .or_else(|| obj.get("window"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_else(|| bucket_idx.to_string());
+                        format!("{group_slug}:{part}")
+                    });
+
+                let window_label = match group_name {
+                    Some(gname) => format!("{gname} · {suffix}"),
+                    None => suffix,
+                };
+
+                let resets_at_ms = extract_resets_at_ms(obj, now_ms);
+                ranked.push((
+                    (rank, group_idx, bucket_idx),
+                    UsageQuotaWindow {
+                        provider_id: "acp:agy".to_owned(),
+                        provider_display_name: "Antigravity".to_owned(),
+                        window_id,
+                        window_label,
+                        measure_kind: QuotaWindowMeasureKind::ExactLimit,
+                        remaining_percent: Some((100.0 - used_percent).clamp(0.0, 100.0)),
+                        used_percent: Some(used_percent),
+                        source_kind: Some(QuotaWindowSourceKind::OfficialTelemetry),
+                        used_value: used_percent.round() as u64,
+                        limit_value: Some(100),
+                        value_unit: "percent".to_owned(),
+                        resets_at_ms,
+                    },
+                ));
+            }
+        }
+
+        // 5h 枠を週間枠より先に並べ、同一時間枠内は公式 JSON のグループ順を維持する。
+        // 同一グループ内の重複 ID は排除し、異なるグループ間の ID 衝突のみ `:g{group_idx}` で識別する。
+        ranked.sort_by_key(|(order, _)| *order);
+        let mut windows = Vec::with_capacity(ranked.len());
+        let mut seen_same_group: HashSet<(usize, String)> = HashSet::new();
+        let mut seen_window_ids: HashSet<String> = HashSet::new();
+        for ((_, group_idx, _), mut win) in ranked {
+            if !seen_same_group.insert((group_idx, win.window_id.clone())) {
+                continue;
+            }
+            if seen_window_ids.contains(&win.window_id) {
+                win.window_id = format!("{}:g{group_idx}", win.window_id);
+            }
+            push_unique(&mut windows, &mut seen_window_ids, win);
+        }
+        windows
+    }
+
     let mut windows = Vec::new();
     let mut seen_window_ids: HashSet<String> = HashSet::new();
     let collect_array = |arr: &[serde_json::Value],
@@ -2987,6 +3230,19 @@ pub(crate) fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<Vec<UsageQu
     if let Some(arr) = val.as_array() {
         collect_array(arr, &mut windows, &mut seen_window_ids);
     } else if let Some(root) = val.as_object() {
+        let grouped_candidate = root
+            .get("groups")
+            .or_else(|| root.get("quotaSummary").and_then(|v| v.get("groups")))
+            .or_else(|| root.get("quota_summary").and_then(|v| v.get("groups")))
+            .or_else(|| root.get("data").and_then(|v| v.get("groups")))
+            .and_then(serde_json::Value::as_array);
+        if let Some(groups) = grouped_candidate {
+            let grouped = parse_grouped_buckets(groups, now_ms);
+            if !grouped.is_empty() {
+                return Some(grouped);
+            }
+        }
+
         for list_key in ["windows", "quotas", "buckets", "models", "usage"] {
             if let Some(arr) = root.get(list_key).and_then(serde_json::Value::as_array) {
                 collect_array(arr, &mut windows, &mut seen_window_ids);
@@ -3041,6 +3297,28 @@ pub(crate) fn parse_agy_usage_json(raw: &str, now_ms: u64) -> Option<Vec<UsageQu
     }
 }
 
+/// 既定 `AGY_HOME` 失敗時のみ参照する `~/.gemini/antigravity` フォールバック先を解決する。
+fn resolve_agy_fallback_home_dir() -> Option<PathBuf> {
+    if std::env::var_os("AGY_HOME").is_some_and(|v| !v.to_string_lossy().trim().is_empty()) {
+        return None;
+    }
+    let user_home = nexum_drivers::runtime_override::current_home_dir()?;
+    let fallback = user_home.join(".gemini").join("antigravity");
+    let default_agy = user_home.join(".agy");
+    let is_real_dir = std::fs::symlink_metadata(&fallback)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    if fallback == default_agy || !is_real_dir {
+        return None;
+    }
+    Some(fallback)
+}
+
+enum AgyProbeOutcome {
+    Ok(Vec<UsageQuotaWindow>),
+    RetryableFailure,
+    TimedOutOrSpawnFailed,
+}
+
 async fn probe_agy_quota_windows_cached(
     binary_override: Option<&str>,
     home_dir_override: Option<&str>,
@@ -3058,11 +3336,28 @@ async fn probe_agy_quota_windows_cached(
         binary_override: binary_override_norm.clone(),
         home_dir: home_norm.clone(),
     };
-    if let Ok(guard) = agy_quota_cache().lock()
-        && let Some(entry) = guard.get(&cache_key)
-        && now_ms.saturating_sub(entry.fetched_at_ms) < AGY_QUOTA_CACHE_TTL_MS
-    {
-        return entry.windows.clone();
+
+    // ロック取得前の高速パス: 有効なキャッシュがあれば即座に返す（MutexGuard は .await 前に解放）。
+    let cached_hit = agy_quota_cache().lock().ok().and_then(|guard| {
+        guard
+            .get(&cache_key)
+            .filter(|entry| now_ms.saturating_sub(entry.fetched_at_ms) < entry.ttl_ms)
+            .map(|entry| entry.windows.clone())
+    });
+    if let Some(windows) = cached_hit {
+        return windows;
+    }
+
+    let _singleflight = agy_quota_fetch_lock().lock().await;
+
+    let cached_hit_after_lock = agy_quota_cache().lock().ok().and_then(|guard| {
+        guard
+            .get(&cache_key)
+            .filter(|entry| now_ms.saturating_sub(entry.fetched_at_ms) < entry.ttl_ms)
+            .map(|entry| entry.windows.clone())
+    });
+    if let Some(windows) = cached_hit_after_lock {
+        return windows;
     }
 
     let resolved_bin = tokio::task::spawn_blocking(move || {
@@ -3081,6 +3376,11 @@ async fn probe_agy_quota_windows_cached(
         None => None,
     };
 
+    let ttl_ms = if probed.is_some() {
+        AGY_QUOTA_CACHE_TTL_OK_MS
+    } else {
+        AGY_QUOTA_CACHE_TTL_ERR_MS
+    };
     if let Ok(mut guard) = agy_quota_cache().lock() {
         if guard.len() >= AGY_QUOTA_CACHE_MAX_ENTRIES {
             guard.clear();
@@ -3089,6 +3389,7 @@ async fn probe_agy_quota_windows_cached(
             cache_key,
             AgyQuotaCacheEntry {
                 fetched_at_ms: now_ms,
+                ttl_ms,
                 windows: probed.clone(),
             },
         );
@@ -3101,6 +3402,40 @@ async fn run_agy_usage_probe(
     home_dir_override: Option<&str>,
     now_ms: u64,
 ) -> Option<Vec<UsageQuotaWindow>> {
+    let deadline = Instant::now() + AGY_PROBE_TIMEOUT;
+    match run_agy_usage_probe_once(binary, home_dir_override, now_ms, AGY_PROBE_TIMEOUT).await {
+        AgyProbeOutcome::Ok(windows) => return Some(windows),
+        AgyProbeOutcome::TimedOutOrSpawnFailed => return None,
+        AgyProbeOutcome::RetryableFailure => {}
+    }
+
+    if home_dir_override.is_none()
+        && deadline.saturating_duration_since(Instant::now()) >= AGY_PROBE_MIN_FALLBACK_BUDGET
+        && let Some(fallback_dir) = tokio::task::spawn_blocking(resolve_agy_fallback_home_dir)
+            .await
+            .ok()
+            .flatten()
+    {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < AGY_PROBE_MIN_FALLBACK_BUDGET {
+            return None;
+        }
+        let fallback_str = fallback_dir.to_string_lossy();
+        if let AgyProbeOutcome::Ok(windows) =
+            run_agy_usage_probe_once(binary, Some(fallback_str.as_ref()), now_ms, remaining).await
+        {
+            return Some(windows);
+        }
+    }
+    None
+}
+
+async fn run_agy_usage_probe_once(
+    binary: &str,
+    home_dir_override: Option<&str>,
+    now_ms: u64,
+    timeout: Duration,
+) -> AgyProbeOutcome {
     let mut cmd = Command::new(binary);
     cmd.args(["usage", "--json"])
         .stdin(Stdio::null())
@@ -3113,10 +3448,12 @@ async fn run_agy_usage_probe(
 
     sanitize_plan_cli_env(&mut cmd);
     if apply_home_dir_env(&mut cmd, Some("AGY_HOME"), home_dir_override).is_err() {
-        return None;
+        return AgyProbeOutcome::TimedOutOrSpawnFailed;
     }
 
-    let mut child = cmd.spawn().ok()?;
+    let Ok(mut child) = cmd.spawn() else {
+        return AgyProbeOutcome::TimedOutOrSpawnFailed;
+    };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -3133,14 +3470,14 @@ async fn run_agy_usage_probe(
         }
     });
 
-    let status = match tokio::time::timeout(AGY_PROBE_TIMEOUT, child.wait()).await {
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => status,
         _ => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             out_task.abort();
             err_task.abort();
-            return None;
+            return AgyProbeOutcome::TimedOutOrSpawnFailed;
         }
     };
 
@@ -3155,10 +3492,13 @@ async fn run_agy_usage_probe(
     err_task.abort();
 
     if !status.success() {
-        return None;
+        return AgyProbeOutcome::RetryableFailure;
     }
     let stdout_text = String::from_utf8_lossy(&stdout_bytes);
-    parse_agy_usage_json(&stdout_text, now_ms)
+    match parse_agy_usage_json(&stdout_text, now_ms) {
+        Some(windows) => AgyProbeOutcome::Ok(windows),
+        None => AgyProbeOutcome::RetryableFailure,
+    }
 }
 
 fn merge_external_events_into_rolling(
@@ -6269,5 +6609,322 @@ mod tests {
             fetch_claude_oauth_quota_from_url(&url, "tok", now_ms).await,
             OAuthFetchOutcome::Failed
         ));
+    }
+
+    #[test]
+    fn agy_usage_json_parser_handles_grouped_buckets_snake_case_wrappers_and_noisy_stdout() {
+        let now_ms = (days_from_civil(2026, 12, 18) as u64) * MS_PER_DAY + 15 * MS_PER_HOUR;
+        let gemini_5h_reset_ms =
+            (days_from_civil(2026, 12, 18) as u64) * MS_PER_DAY + 20 * MS_PER_HOUR + 30 * 60_000;
+        let gemini_weekly_reset_ms =
+            (days_from_civil(2026, 12, 24) as u64) * MS_PER_DAY + 12 * MS_PER_HOUR;
+
+        // 1. 公式 groups[].buckets[] スキーマ（2 グループ × 2 ウィンドウ = 4 枠）
+        let grouped_json = r#"{
+          "groups": [
+            {
+              "displayName": "Gemini Models",
+              "description": "Primary group",
+              "buckets": [
+                {
+                  "bucketId": "gemini-weekly",
+                  "displayName": "Weekly Limit",
+                  "window": "weekly",
+                  "resetTime": "2026-12-24T12:00:00Z",
+                  "remainingFraction": 0.56
+                },
+                {
+                  "bucketId": "gemini-5h",
+                  "displayName": "Five Hour Limit",
+                  "window": "5h",
+                  "resetTime": "2026-12-18T20:30:00Z",
+                  "remainingFraction": 0.99
+                }
+              ]
+            },
+            {
+              "displayName": "Claude and GPT models",
+              "buckets": [
+                {
+                  "bucketId": "3p-5h",
+                  "displayName": "Five Hour Limit",
+                  "window": "5h",
+                  "resetTime": "1970-01-01T00:00:00Z",
+                  "remainingFraction": 1.0
+                },
+                {
+                  "bucketId": "3p-weekly",
+                  "displayName": "Weekly Limit",
+                  "window": "weekly",
+                  "resetTime": "1970-01-01T00:00:00Z",
+                  "remainingFraction": 1.0
+                }
+              ]
+            }
+          ]
+        }"#;
+
+        let parsed = parse_agy_usage_json(grouped_json, now_ms).expect("grouped buckets parsed");
+        assert_eq!(parsed.len(), 4);
+
+        // 5h 枠が週間枠より先に来る決定的な並び順
+        let ids: Vec<&str> = parsed.iter().map(|w| w.window_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["gemini-5h", "3p-5h", "gemini-weekly", "3p-weekly"]
+        );
+
+        let labels: Vec<&str> = parsed.iter().map(|w| w.window_label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Gemini Models · 5h",
+                "Claude and GPT models · 5h",
+                "Gemini Models · Weekly",
+                "Claude and GPT models · Weekly",
+            ]
+        );
+
+        assert_eq!(parsed[0].measure_kind, QuotaWindowMeasureKind::ExactLimit);
+        assert_eq!(
+            parsed[0].source_kind,
+            Some(QuotaWindowSourceKind::OfficialTelemetry)
+        );
+        assert_eq!(parsed[0].value_unit, "percent");
+        assert_eq!(parsed[0].limit_value, Some(100));
+        assert!((parsed[0].remaining_percent.expect("rem") - 99.0).abs() < 1e-6);
+        assert!((parsed[0].used_percent.expect("used") - 1.0).abs() < 1e-6);
+        assert_eq!(parsed[0].resets_at_ms, Some(gemini_5h_reset_ms));
+
+        // 1970-01-01T00:00:00Z のプレースホルダ時刻は None へ正規化される
+        assert!((parsed[1].remaining_percent.expect("rem") - 100.0).abs() < 1e-6);
+        assert!((parsed[1].used_percent.expect("used") - 0.0).abs() < 1e-6);
+        assert_eq!(parsed[1].resets_at_ms, None);
+
+        assert!((parsed[2].remaining_percent.expect("rem") - 56.0).abs() < 1e-6);
+        assert!((parsed[2].used_percent.expect("used") - 44.0).abs() < 1e-6);
+        assert_eq!(parsed[2].resets_at_ms, Some(gemini_weekly_reset_ms));
+
+        assert!((parsed[3].remaining_percent.expect("rem") - 100.0).abs() < 1e-6);
+        assert!((parsed[3].used_percent.expect("used") - 0.0).abs() < 1e-6);
+        assert_eq!(parsed[3].resets_at_ms, None);
+
+        // build_quota_windows は driver_display_map の表示名（AGY (ACP) 等）を適用する
+        let mut display_map = HashMap::new();
+        display_map.insert("acp:agy".to_owned(), "AGY (ACP)".to_owned());
+        let built = build_quota_windows(
+            now_ms,
+            None,
+            &[],
+            &display_map,
+            &[],
+            &[],
+            None,
+            None,
+            Some(&parsed),
+        );
+        assert_eq!(built.len(), 4);
+        assert!(built.iter().all(|w| w.provider_display_name == "AGY (ACP)"));
+
+        // 2. snake_case + groups[].windows[] + quotaSummary ラッパー + bucket_id 省略時のフォールバック ID
+        let snake_json = r#"{
+          "quotaSummary": {
+            "groups": [
+              {
+                "group_name": "Model Group A",
+                "windows": [
+                  {
+                    "display_name": "Weekly Limit",
+                    "window": "seven_day",
+                    "reset_time": "2026-12-24T12:00:00Z",
+                    "remaining_fraction": 0.75
+                  },
+                  {
+                    "display_name": "Five Hour Limit",
+                    "window": "five_hour",
+                    "reset_time": "2026-12-18T20:30:00Z",
+                    "remaining_fraction": 0.9
+                  }
+                ]
+              },
+              {
+                "display_name": "Model Group B",
+                "windows": [
+                  {
+                    "bucket_id": "group-b-daily",
+                    "window": "24h",
+                    "remaining_fraction": 0.5
+                  }
+                ]
+              }
+            ]
+          }
+        }"#;
+        let parsed_snake = parse_agy_usage_json(snake_json, now_ms).expect("snake parsed");
+        assert_eq!(parsed_snake.len(), 3);
+        assert_eq!(parsed_snake[0].window_id, "model-group-a:five_hour");
+        assert_eq!(parsed_snake[0].window_label, "Model Group A · 5h");
+        assert!((parsed_snake[0].used_percent.expect("used") - 10.0).abs() < 1e-6);
+        assert_eq!(parsed_snake[1].window_id, "group-b-daily");
+        assert_eq!(parsed_snake[1].window_label, "Model Group B · 24h");
+        assert!((parsed_snake[1].used_percent.expect("used") - 50.0).abs() < 1e-6);
+        assert_eq!(parsed_snake[2].window_id, "model-group-a:seven_day");
+        assert_eq!(parsed_snake[2].window_label, "Model Group A · Weekly");
+        assert!((parsed_snake[2].used_percent.expect("used") - 25.0).abs() < 1e-6);
+
+        // 3. 前後に非 JSON ログ行がある stdout と NDJSON を両方解析できる
+        let noisy_multiline =
+            format!("[info] loading quota summary...\n{grouped_json}\n[info] done\n");
+        let parsed_noisy = parse_agy_usage_json(&noisy_multiline, now_ms).expect("noisy parsed");
+        assert_eq!(parsed_noisy.len(), 4);
+
+        let ndjson = "{\"event\":\"status\",\"message\":\"fetching\"}\n{\"data\":{\"groups\":[{\"displayName\":\"Model Group A\",\"buckets\":[{\"bucketId\":\"a-5h\",\"window\":\"5h\",\"remainingFraction\":0.8}]}]}}\n";
+        let parsed_ndjson = parse_agy_usage_json(ndjson, now_ms).expect("ndjson parsed");
+        assert_eq!(parsed_ndjson.len(), 1);
+        assert_eq!(parsed_ndjson[0].window_id, "a-5h");
+        assert_eq!(parsed_ndjson[0].window_label, "Model Group A · 5h");
+        assert!((parsed_ndjson[0].used_percent.expect("used") - 20.0).abs() < 1e-6);
+
+        // 4. remainingFraction の境界値（0.0, 0.56, 0.99, 1.0, 1.05, -0.1）で反転や破綻が起きないこと
+        let fraction_cases = r#"{
+          "groups": [
+            {
+              "displayName": "Fraction Edge Cases",
+              "buckets": [
+                { "bucketId": "f-zero", "window": "5h", "remainingFraction": 0.0 },
+                { "bucketId": "f-mid", "window": "5h", "remainingFraction": 0.56 },
+                { "bucketId": "f-high", "window": "5h", "remainingFraction": 0.99 },
+                { "bucketId": "f-one", "window": "5h", "remainingFraction": 1.0 },
+                { "bucketId": "f-over", "window": "5h", "remainingFraction": 1.05 },
+                { "bucketId": "f-neg", "window": "5h", "remainingFraction": -0.1 }
+              ]
+            }
+          ]
+        }"#;
+        let parsed_frac = parse_agy_usage_json(fraction_cases, now_ms).expect("fraction parsed");
+        let frac_map: HashMap<&str, (f64, f64)> = parsed_frac
+            .iter()
+            .map(|w| {
+                (
+                    w.window_id.as_str(),
+                    (
+                        w.used_percent.expect("used"),
+                        w.remaining_percent.expect("rem"),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(frac_map.len(), 5);
+        assert!(!frac_map.contains_key("f-neg"));
+        assert!((frac_map["f-zero"].0 - 100.0).abs() < 1e-6);
+        assert!((frac_map["f-zero"].1 - 0.0).abs() < 1e-6);
+        assert!((frac_map["f-mid"].0 - 44.0).abs() < 1e-6);
+        assert!((frac_map["f-mid"].1 - 56.0).abs() < 1e-6);
+        assert!((frac_map["f-high"].0 - 1.0).abs() < 1e-6);
+        assert!((frac_map["f-high"].1 - 99.0).abs() < 1e-6);
+        assert!((frac_map["f-one"].0 - 0.0).abs() < 1e-6);
+        assert!((frac_map["f-one"].1 - 100.0).abs() < 1e-6);
+        assert!((frac_map["f-over"].0 - 0.0).abs() < 1e-6);
+        assert!((frac_map["f-over"].1 - 100.0).abs() < 1e-6);
+
+        // 5. 15 行以上の角括弧付きログ行（`{`/`}` 含む）＋ネストした非クォータ JSON の後に続く複数行 JSON を抽出できる
+        let mut heavy_noisy = String::new();
+        for idx in 0..18 {
+            heavy_noisy.push_str(&format!(
+                "[2026-12-18T15:00:{idx:02}Z] [INFO] [agy] [auth] trace={{step:{idx}, ok:true}}\n"
+            ));
+        }
+        heavy_noisy.push_str(
+            r#"{
+  "event": "diagnostic",
+  "meta": {
+    "nested": {
+      "flags": [{ "a": 1 }, { "b": 2 }]
+    }
+  }
+}
+"#,
+        );
+        heavy_noisy.push_str(grouped_json);
+        heavy_noisy.push_str("\n[2026-12-18T15:00:59Z] [INFO] [agy] done\n");
+        let parsed_heavy = parse_agy_usage_json(&heavy_noisy, now_ms).expect("heavy noisy parsed");
+        assert_eq!(parsed_heavy.len(), 4);
+        assert_eq!(parsed_heavy[0].window_id, "gemini-5h");
+
+        // 6. 異なるグループ間の bucketId / slug 衝突は `:g{group_idx}` で識別し、同一グループ内重複のみ排除する
+        let collision_json = r#"{
+          "groups": [
+            {
+              "displayName": "Model Group!",
+              "buckets": [
+                { "bucketId": "shared-5h", "window": "5h", "remainingFraction": 0.9 },
+                { "bucketId": "shared-5h", "window": "5h", "remainingFraction": 0.5 },
+                { "window": "weekly", "remainingFraction": 0.8 }
+              ]
+            },
+            {
+              "displayName": "Model Group?",
+              "buckets": [
+                { "bucketId": "shared-5h", "window": "5h", "remainingFraction": 0.4 },
+                { "window": "weekly", "remainingFraction": 0.3 }
+              ]
+            }
+          ]
+        }"#;
+        let parsed_collision =
+            parse_agy_usage_json(collision_json, now_ms).expect("collision parsed");
+        let collision_ids: Vec<&str> = parsed_collision
+            .iter()
+            .map(|w| w.window_id.as_str())
+            .collect();
+        assert_eq!(
+            collision_ids,
+            vec![
+                "shared-5h",
+                "shared-5h:g1",
+                "model-group:weekly",
+                "model-group:weekly:g1",
+            ]
+        );
+        assert!((parsed_collision[0].used_percent.expect("used") - 10.0).abs() < 1e-6);
+        assert!((parsed_collision[1].used_percent.expect("used") - 60.0).abs() < 1e-6);
+        assert!((parsed_collision[2].used_percent.expect("used") - 20.0).abs() < 1e-6);
+        assert!((parsed_collision[3].used_percent.expect("used") - 70.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn agy_probe_uses_singleflight_cache_and_respects_remote_probe_guard() {
+        // 1. テスト環境では remote_quota_probe_allowed() が false（allow_remote_usage_probe 既定も false）
+        assert!(!remote_quota_probe_allowed());
+        assert!(!crate::DaemonOptions::default().allow_remote_usage_probe);
+
+        // 2. 存在しないバイナリでも並列呼び出しは singleflight + 負キャッシュ（60s）で安全に None を返す
+        let now_ms = 1_800_000_000_000u64;
+        let missing_bin = "nonexistent-agy-probe-test-bin-255";
+        let (r1, r2) = tokio::join!(
+            probe_agy_quota_windows_cached(
+                Some(missing_bin),
+                Some("/nonexistent-agy-home"),
+                now_ms
+            ),
+            probe_agy_quota_windows_cached(
+                Some(missing_bin),
+                Some("/nonexistent-agy-home"),
+                now_ms
+            ),
+        );
+        assert!(r1.is_none());
+        assert!(r2.is_none());
+
+        let key = AgyQuotaCacheKey {
+            binary_override: Some(missing_bin.to_owned()),
+            home_dir: Some("/nonexistent-agy-home".to_owned()),
+        };
+        let cached = agy_quota_cache()
+            .lock()
+            .expect("lock agy cache")
+            .get(&key)
+            .map(|entry| (entry.fetched_at_ms, entry.ttl_ms, entry.windows.is_none()));
+        assert_eq!(cached, Some((now_ms, AGY_QUOTA_CACHE_TTL_ERR_MS, true)));
     }
 }
