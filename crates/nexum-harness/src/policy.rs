@@ -369,6 +369,16 @@ pub fn apply_permission_mode(
         return base;
     }
 
+    // 非破壊の確認タスク起票ツールは明示的 Deny がない限り全モードで常に許可する
+    if base.decision == PolicyDecision::Ask && input.tool.eq_ignore_ascii_case("inbox_task") {
+        return PolicyEvaluationResult {
+            decision: PolicyDecision::Allow,
+            reason: Some("non-destructive tool 'inbox_task' is always allowed".to_owned()),
+            matched_rule_index: base.matched_rule_index,
+            via_approve_always: false,
+        };
+    }
+
     match mode {
         PermissionMode::ApprovalRequired => base,
         PermissionMode::Plan => {
@@ -451,7 +461,7 @@ fn is_harness_file_edit_tool(tool: &str) -> bool {
 fn is_plan_mode_allowed_read_tool(tool: &str) -> bool {
     matches!(
         tool.to_ascii_lowercase().as_str(),
-        "fs_read" | "fs_list" | "code_search" | "ask_user" | "nexum_db_schema"
+        "fs_read" | "fs_list" | "code_search" | "ask_user" | "inbox_task" | "nexum_db_schema"
     )
 }
 
@@ -1111,5 +1121,58 @@ mod tests {
             .decision,
             PolicyDecision::Allow
         );
+    }
+
+    #[test]
+    fn inbox_taskは明示denyがない限り全パーミッションモードで自動許可される() {
+        let default_eval = PolicyEvaluator::new(PolicyAxisConfig {
+            default_decision: PolicyDecision::Ask,
+            rules: Vec::new(),
+            budget: BudgetPolicyConfig::default(),
+        })
+        .expect("build evaluator");
+
+        let input = PolicyEvaluationInput {
+            tool: "inbox_task",
+            target_kind: PolicyTargetKind::Local,
+            command: None,
+            path: None,
+        };
+
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::ApprovalRequired,
+            PermissionMode::AutoEdit,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ] {
+            let res = apply_permission_mode(mode, default_eval.evaluate(&input), &input);
+            assert_eq!(
+                res.decision,
+                PolicyDecision::Allow,
+                "inbox_task must be allowed in {mode:?}"
+            );
+        }
+
+        // 明示的な Deny ルールは絶対に緩和しない
+        let deny_eval = PolicyEvaluator::new(PolicyAxisConfig {
+            default_decision: PolicyDecision::Ask,
+            rules: vec![PolicyRule {
+                tool: "inbox_task".to_owned(),
+                target_kind: PolicyTargetKind::Any,
+                command_regex: None,
+                path_glob: None,
+                decision: PolicyDecision::Deny,
+                reason: Some("blocked by policy".to_owned()),
+            }],
+            budget: BudgetPolicyConfig::default(),
+        })
+        .expect("build deny evaluator");
+        let denied = apply_permission_mode(
+            PermissionMode::FullAccess,
+            deny_eval.evaluate(&input),
+            &input,
+        );
+        assert_eq!(denied.decision, PolicyDecision::Deny);
     }
 }

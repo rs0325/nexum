@@ -80,7 +80,7 @@ export type WorktreeDiffParams = { workspace_id: string, worktree_path?: string,
 
 export type WorktreeDiffResult = { worktree_path: string, staged: boolean, diff_text: string, truncated: boolean, total_bytes: number, files: Array<WorktreeDiffFileStat>, };
 
-export type AttentionKind = "tool_approval" | "clarification_question" | "lease_conflict" | "secret_input" | "stage_or_budget_gate";
+export type AttentionKind = "tool_approval" | "clarification_question" | "lease_conflict" | "secret_input" | "stage_or_budget_gate" | "agent_task";
 
 export type AttentionStatus = "pending" | "resolved" | "dismissed" | "expired";
 
@@ -103,6 +103,10 @@ export type AttentionResolveResult = { item: AttentionItem, };
 export type AttentionDismissParams = { attention_id: string, reason?: string, };
 
 export type AttentionDismissResult = { item: AttentionItem, };
+
+export type AttentionCreateTaskParams = { session_id: string, title: string, description?: string, options?: Array<AttentionOption>, turn_id?: string, };
+
+export type AttentionCreateTaskResult = { item: AttentionItem, };
 
 export type WorkflowNodeTone = "running" | "attention" | "lease_wait" | "done" | "error";
 
@@ -212,7 +216,7 @@ export type CompactionTriggerKind = "auto_threshold" | "manual";
 
 export type SessionCompactionRecord = { compaction_id: string, session_id: string, turn_id?: string, trigger_kind: CompactionTriggerKind, strategy: CompactionStrategy, compactor_model?: string, tokens_before: number, tokens_after: number, evicted_messages_count: number, pinned_files: Array<string>, scratch_files: Array<ScratchFileRef>, summary_text: string, seq_id: number, created_at_ms: number, };
 
-export type BuiltinToolKind = "fs_read" | "fs_edit" | "fs_list" | "code_search" | "shell_exec" | "ask_user" | "subagent_spawn";
+export type BuiltinToolKind = "fs_read" | "fs_edit" | "fs_list" | "code_search" | "shell_exec" | "ask_user" | "subagent_spawn" | "inbox_task";
 
 export type McpTransportConfig = { "kind": "stdio", command: string, args: Array<string>, env: Record<string, string>, } | { "kind": "streamable_http", url: string, headers: Record<string, string>, };
 

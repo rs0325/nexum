@@ -374,7 +374,7 @@ async fn builtin_toolsが全7ツールと境界閉じ込めとscratch読取専�
     ctx.output_delta_tx = Some(delta_tx);
 
     let executor = BuiltinToolExecutor::with_all_tools(ctx);
-    assert_eq!(executor.list_tools().await.len(), 7);
+    assert_eq!(executor.list_tools().await.len(), 8);
 
     // 1. fs_edit: 新規作成 + 部分置換
     let edit_create = executor

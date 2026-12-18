@@ -455,6 +455,7 @@ pub enum AttentionKind {
     LeaseConflict,
     SecretInput,
     StageOrBudgetGate,
+    AgentTask,
 }
 
 /// 注意項目（Attention Queue）のステータス。
@@ -647,6 +648,28 @@ pub struct AttentionDismissParams {
 /// `attention.dismiss` RPC 結果型。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AttentionDismissResult {
+    pub item: AttentionItem,
+}
+
+/// `attention.create_task` RPC パラメータ型（エージェントまたはクライアントが確認タスクを起票する）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionCreateTaskParams {
+    pub session_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub options: Option<Vec<AttentionOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_id: Option<String>,
+}
+
+/// `attention.create_task` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AttentionCreateTaskResult {
     pub item: AttentionItem,
 }
 
@@ -1610,6 +1633,8 @@ pub fn render_typescript_definitions() -> String {
         AttentionResolveResult::decl(&config),
         AttentionDismissParams::decl(&config),
         AttentionDismissResult::decl(&config),
+        AttentionCreateTaskParams::decl(&config),
+        AttentionCreateTaskResult::decl(&config),
         WorkflowNodeTone::decl(&config),
         CanvasPosition::decl(&config),
         CanvasViewport::decl(&config),
@@ -4382,5 +4407,38 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
             serde_json::from_str(&serde_json::to_string(&new_pty).expect("ser pty"))
                 .expect("de pty");
         assert_eq!(rt_pty, new_pty);
+    }
+
+    #[test]
+    fn attention_agent_taskとcreate_task契約がラウンドトリップしts定義へ出力される() {
+        let params = AttentionCreateTaskParams {
+            session_id: "ses_1".to_owned(),
+            title: "リリース前の最終確認".to_owned(),
+            description: Some("変更差分を確認してください".to_owned()),
+            options: Some(vec![AttentionOption {
+                option_id: "acknowledge".to_owned(),
+                label: "確認済み".to_owned(),
+                description: None,
+                tone: AttentionOptionTone::ApproveOnce,
+            }]),
+            turn_id: Some("turn_1".to_owned()),
+        };
+        let encoded = serde_json::to_string(&params).expect("serialize AttentionCreateTaskParams");
+        let decoded: AttentionCreateTaskParams =
+            serde_json::from_str(&encoded).expect("deserialize AttentionCreateTaskParams");
+        assert_eq!(decoded, params);
+
+        let kind_json =
+            serde_json::to_string(&AttentionKind::AgentTask).expect("serialize AgentTask");
+        assert_eq!(kind_json, "\"agent_task\"");
+        let kind_rt: AttentionKind =
+            serde_json::from_str(&kind_json).expect("deserialize AgentTask");
+        assert_eq!(kind_rt, AttentionKind::AgentTask);
+
+        let ts = render_typescript_definitions();
+        assert!(ts.contains("\"agent_task\""));
+        assert!(ts.contains("AttentionCreateTaskParams"));
+        assert!(ts.contains("AttentionCreateTaskResult"));
+        assert!(ts.contains("\"inbox_task\""));
     }
 }

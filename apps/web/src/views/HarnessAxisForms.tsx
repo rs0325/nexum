@@ -32,6 +32,7 @@ export const BUILTIN_TOOLS: BuiltinToolKind[] = [
   "code_search",
   "shell_exec",
   "ask_user",
+  "inbox_task",
   "subagent_spawn",
 ];
 const HOOK_EVENTS: HookEventKind[] = [

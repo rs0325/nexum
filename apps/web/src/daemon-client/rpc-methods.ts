@@ -1,4 +1,6 @@
 import type {
+  AttentionCreateTaskParams,
+  AttentionCreateTaskResult,
   AttentionDismissParams,
   AttentionDismissResult,
   AttentionListParams,
@@ -254,6 +256,7 @@ export interface RpcMethods {
   "attention.list": [AttentionListParams, AttentionListResult];
   "attention.resolve": [AttentionResolveParams, AttentionResolveResult];
   "attention.dismiss": [AttentionDismissParams, AttentionDismissResult];
+  "attention.create_task": [AttentionCreateTaskParams, AttentionCreateTaskResult];
   "canvas.get_graph": [CanvasGetGraphParams, CanvasGetGraphResult];
   "canvas.save_layout": [CanvasSaveLayoutParams, CanvasSaveLayoutResult];
   "harness.list": [HarnessListParams, HarnessListResult];

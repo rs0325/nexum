@@ -478,7 +478,7 @@ async fn secret_input_rejects_plaintext_summary_and_recovers_safely() {
         .expect("create normal_expire");
 
     let expired = storage
-        .expire_pending_attentions_for_session("s_sec", 3000, "session stopped")
+        .expire_pending_attentions_for_session("s_sec", 3000, "session stopped", false)
         .await
         .expect("expire session");
     assert_eq!(expired.len(), 2);
@@ -1088,6 +1088,101 @@ async fn downstream_isolates_workspaces_dedups_edges_and_uses_session_ids() {
             .expect("count ws_iso_2 other_a"),
         1
     );
+
+    storage.close().await;
+}
+
+#[tokio::test]
+async fn 非ブロッキングagent_taskは通常expireと起動時リカバリで残存し削除時のみexpired化する() {
+    let storage = SqliteStorage::open_in_memory().await.expect("open db");
+    let ws = make_workspace("ws_nb", "/tmp/ws_nb");
+    storage.create_workspace(&ws).await.expect("create ws");
+    let ses = make_session("ws_nb", "s_nb", None);
+    storage
+        .create_session(&ses, &ses.target, None, None)
+        .await
+        .expect("create session");
+
+    let mut non_blocking = make_attention(
+        "att_nb",
+        "ws_nb",
+        "s_nb",
+        AttentionKind::AgentTask,
+        AttentionStatus::Pending,
+        0,
+        1000,
+    );
+    non_blocking.payload_json = Some(r#"{"non_blocking":true}"#.to_owned());
+
+    let blocking = make_attention(
+        "att_blk",
+        "ws_nb",
+        "s_nb",
+        AttentionKind::AgentTask,
+        AttentionStatus::Pending,
+        0,
+        1001,
+    );
+
+    storage
+        .create_attention_item(&non_blocking)
+        .await
+        .expect("create non_blocking");
+    storage
+        .create_attention_item(&blocking)
+        .await
+        .expect("create blocking");
+
+    // 1. 通常 expire (include_persistent_tasks = false) ではブロッキングのみ期限切れになる
+    let expired = storage
+        .expire_pending_attentions_for_session("s_nb", 2000, "turn finished", false)
+        .await
+        .expect("expire non-persistent");
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].attention_id, "att_blk");
+    assert_eq!(expired[0].status, AttentionStatus::Expired);
+    let nb_after_turn = storage
+        .get_attention_item("att_nb")
+        .await
+        .expect("get nb")
+        .expect("nb exists");
+    assert_eq!(nb_after_turn.status, AttentionStatus::Pending);
+
+    // 2. 起動時リカバリでも非ブロッキング AgentTask は残存し、新規ブロッキング AgentTask は期限切れになる
+    let blocking2 = make_attention(
+        "att_blk_2",
+        "ws_nb",
+        "s_nb",
+        AttentionKind::AgentTask,
+        AttentionStatus::Pending,
+        0,
+        2001,
+    );
+    storage
+        .create_attention_item(&blocking2)
+        .await
+        .expect("create blocking2");
+    let recovered = storage
+        .recover_pending_attentions_on_startup(3000)
+        .await
+        .expect("recover startup");
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].attention_id, "att_blk_2");
+    let nb_after_startup = storage
+        .get_attention_item("att_nb")
+        .await
+        .expect("get nb")
+        .expect("nb exists");
+    assert_eq!(nb_after_startup.status, AttentionStatus::Pending);
+
+    // 3. セッション削除時 (include_persistent_tasks = true) は非ブロッキングも含めて期限切れになる
+    let deleted_expired = storage
+        .expire_pending_attentions_for_session("s_nb", 4000, "session deleted", true)
+        .await
+        .expect("expire all on delete");
+    assert_eq!(deleted_expired.len(), 1);
+    assert_eq!(deleted_expired[0].attention_id, "att_nb");
+    assert_eq!(deleted_expired[0].status, AttentionStatus::Expired);
 
     storage.close().await;
 }

@@ -161,6 +161,7 @@ pub fn builtin_tool_name(kind: BuiltinToolKind) -> &'static str {
         BuiltinToolKind::ShellExec => "shell_exec",
         BuiltinToolKind::AskUser => "ask_user",
         BuiltinToolKind::SubagentSpawn => "subagent_spawn",
+        BuiltinToolKind::InboxTask => "inbox_task",
     }
 }
 
@@ -264,6 +265,27 @@ pub fn builtin_tool_definitions(enabled: &[BuiltinToolKind]) -> Vec<ToolDefiniti
                     "required": ["role", "prompt"]
                 }),
             },
+            BuiltinToolKind::InboxTask => ToolDefinition {
+                name: "inbox_task".to_owned(),
+                description: "Post a confirmation or follow-up task to the Triage Inbox. Non-blocking by default; set wait_for_response=true to wait for the user's answer.".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short task title shown in the Triage Inbox." },
+                        "description": { "type": "string", "description": "Optional detailed context or checklist for the user." },
+                        "options": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of quick-action option labels."
+                        },
+                        "wait_for_response": {
+                            "type": "boolean",
+                            "description": "When true, pause and wait for the user's response. Defaults to false (non-blocking)."
+                        }
+                    },
+                    "required": ["title"]
+                }),
+            },
         })
         .collect()
 }
@@ -283,7 +305,7 @@ impl BuiltinToolExecutor {
         }
     }
 
-    /// 全 7 組み込みツールを有効化した実行器を構築する。
+    /// 全組み込みツールを有効化した実行器を構築する。
     pub fn with_all_tools(context: ToolExecutionContext) -> Self {
         Self::new(
             context,
@@ -295,6 +317,7 @@ impl BuiltinToolExecutor {
                 BuiltinToolKind::ShellExec,
                 BuiltinToolKind::AskUser,
                 BuiltinToolKind::SubagentSpawn,
+                BuiltinToolKind::InboxTask,
             ],
         )
     }
@@ -1647,6 +1670,146 @@ impl BuiltinToolExecutor {
             summary: Some(format!("subagent({role}) completed")),
         })
     }
+
+    async fn exec_inbox_task(
+        &self,
+        call_id: &str,
+        args: Value,
+    ) -> Result<ToolExecutionOutput, HarnessError> {
+        #[derive(Deserialize)]
+        struct Args {
+            title: String,
+            #[serde(default)]
+            description: Option<String>,
+            #[serde(default)]
+            options: Vec<String>,
+            #[serde(default)]
+            wait_for_response: bool,
+        }
+        let parsed: Args = serde_json::from_value(args).map_err(|err| {
+            HarnessError::ToolExecutionFailed(format!("invalid inbox_task args: {err}"))
+        })?;
+
+        let title = parsed.title.trim();
+        if title.is_empty() {
+            return Err(HarnessError::ToolExecutionFailed(
+                "inbox_task title must not be empty".to_owned(),
+            ));
+        }
+        if title.chars().count() > 240 {
+            return Err(HarnessError::ToolExecutionFailed(
+                "inbox_task title must be at most 240 characters".to_owned(),
+            ));
+        }
+
+        let description = parsed
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(desc) = description.as_deref()
+            && desc.chars().count() > 4000
+        {
+            return Err(HarnessError::ToolExecutionFailed(
+                "inbox_task description must be at most 4000 characters".to_owned(),
+            ));
+        }
+
+        let bridge = self.context.attention_bridge.as_ref().ok_or_else(|| {
+            HarnessError::ToolExecutionFailed("attention_bridge is not configured".to_owned())
+        })?;
+
+        let mut option_labels = HashMap::new();
+        let mut seen_labels = HashSet::new();
+        let mut options: Vec<AttentionOption> = Vec::new();
+        for raw_label in &parsed.options {
+            let label = raw_label.trim();
+            if label.is_empty() {
+                continue;
+            }
+            if label.chars().count() > 120 {
+                return Err(HarnessError::ToolExecutionFailed(
+                    "inbox_task option label must be at most 120 characters".to_owned(),
+                ));
+            }
+            if !seen_labels.insert(label) {
+                continue;
+            }
+            if options.len() >= 8 {
+                break;
+            }
+            let option_id = format!("opt_{}", options.len() + 1);
+            option_labels.insert(option_id.clone(), label.to_owned());
+            options.push(AttentionOption {
+                option_id,
+                label: label.to_owned(),
+                description: None,
+                tone: AttentionOptionTone::Neutral,
+            });
+        }
+
+        if options.is_empty() && !parsed.wait_for_response {
+            options.push(AttentionOption {
+                option_id: "acknowledge".to_owned(),
+                label: "Acknowledge".to_owned(),
+                description: None,
+                tone: AttentionOptionTone::ApproveOnce,
+            });
+        }
+
+        let req = AttentionRequest {
+            turn_id: self
+                .context
+                .turn_id
+                .clone()
+                .unwrap_or_else(|| "active_turn".to_owned()),
+            kind: AttentionKind::AgentTask,
+            title: title.to_owned(),
+            reason: "Agent created a task via inbox_task tool".to_owned(),
+            description,
+            payload_json: if parsed.wait_for_response {
+                None
+            } else {
+                Some(r#"{"non_blocking":true}"#.to_owned())
+            },
+            options,
+        };
+
+        if parsed.wait_for_response {
+            let decision = bridge.request_attention(req).await?;
+            let answer = match decision {
+                AttentionDecision::TextResponse { text } => text,
+                AttentionDecision::SelectOption { option_id } => {
+                    option_labels.remove(&option_id).unwrap_or(option_id)
+                }
+                AttentionDecision::Approve => "approved".to_owned(),
+                AttentionDecision::ApproveAlways => "approved_always".to_owned(),
+                AttentionDecision::Deny { reason } => match reason {
+                    Some(r) if !r.trim().is_empty() => format!("denied: {r}"),
+                    _ => "denied".to_owned(),
+                },
+                AttentionDecision::SecretResponse { .. } => "[redacted]".to_owned(),
+            };
+
+            Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: "inbox_task".to_owned(),
+                content: answer,
+                is_error: false,
+                summary: Some("received user response for inbox task".to_owned()),
+            })
+        } else {
+            let _attention_id = bridge.post_attention(req).await?;
+            Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: "inbox_task".to_owned(),
+                content: format!("Inbox task created: {title}"),
+                is_error: false,
+                summary: Some(format!("inbox task created: {title}")),
+            })
+        }
+    }
 }
 
 #[async_trait]
@@ -1669,6 +1832,7 @@ impl ToolExecutor for BuiltinToolExecutor {
             "shell_exec" => BuiltinToolKind::ShellExec,
             "ask_user" => BuiltinToolKind::AskUser,
             "subagent_spawn" => BuiltinToolKind::SubagentSpawn,
+            "inbox_task" => BuiltinToolKind::InboxTask,
             other => {
                 return Err(HarnessError::ToolExecutionFailed(format!(
                     "unknown builtin tool: {other}"
@@ -1702,6 +1866,7 @@ impl ToolExecutor for BuiltinToolExecutor {
             BuiltinToolKind::ShellExec => self.exec_shell_exec(&call.call_id, args).await,
             BuiltinToolKind::AskUser => self.exec_ask_user(&call.call_id, args).await,
             BuiltinToolKind::SubagentSpawn => self.exec_subagent_spawn(&call.call_id, args).await,
+            BuiltinToolKind::InboxTask => self.exec_inbox_task(&call.call_id, args).await,
         }
     }
 }
@@ -2588,5 +2753,125 @@ mod tests {
                 .expect_err("fs_read through symlink parent attachments dir must fail");
             assert!(matches!(err, HarnessError::PathDenied(_)));
         }
+    }
+
+    struct StubInboxAttentionBridge {
+        posted: Arc<Mutex<Vec<AttentionRequest>>>,
+        requested: Arc<Mutex<Vec<AttentionRequest>>>,
+        decision: AttentionDecision,
+    }
+
+    #[async_trait]
+    impl AttentionBridge for StubInboxAttentionBridge {
+        async fn request_attention(
+            &self,
+            request: AttentionRequest,
+        ) -> Result<AttentionDecision, HarnessError> {
+            self.requested.lock().expect("lock").push(request);
+            Ok(self.decision.clone())
+        }
+
+        async fn post_attention(&self, request: AttentionRequest) -> Result<String, HarnessError> {
+            self.posted.lock().expect("lock").push(request);
+            Ok("att_posted_1".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn inbox_taskは既定で非ブロッキング起票しwait_for_response時は応答を待つ() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let bridge = Arc::new(StubInboxAttentionBridge {
+            posted: Arc::clone(&posted),
+            requested: Arc::clone(&requested),
+            decision: AttentionDecision::SelectOption {
+                option_id: "opt_2".to_owned(),
+            },
+        });
+
+        let mut ctx =
+            ToolExecutionContext::local(dir.path().to_path_buf(), dir.path().to_path_buf());
+        ctx.attention_bridge = Some(bridge);
+        ctx.turn_id = Some("turn_inbox_1".to_owned());
+
+        let exec = BuiltinToolExecutor::new(ctx, vec![BuiltinToolKind::InboxTask]);
+
+        // 1. デフォルト（wait_for_response=false）: 非ブロッキング起票
+        let non_blocking = exec
+            .execute_tool(ToolCallRequest {
+                call_id: "c_nb".to_owned(),
+                tool_name: "inbox_task".to_owned(),
+                arguments_json: json!({
+                    "title": "PR 確認をお願いします",
+                    "description": "テスト結果を確認してください"
+                })
+                .to_string(),
+            })
+            .await
+            .expect("non-blocking inbox_task should succeed");
+        assert!(!non_blocking.is_error);
+        assert_eq!(
+            non_blocking.content,
+            "Inbox task created: PR 確認をお願いします"
+        );
+        {
+            let guard = posted.lock().expect("lock");
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].kind, AttentionKind::AgentTask);
+            assert_eq!(guard[0].title, "PR 確認をお願いします");
+            assert_eq!(
+                guard[0].payload_json.as_deref(),
+                Some(r#"{"non_blocking":true}"#)
+            );
+            assert_eq!(guard[0].options.len(), 1);
+            assert_eq!(guard[0].options[0].option_id, "acknowledge");
+            assert_eq!(guard[0].options[0].label, "Acknowledge");
+        }
+        assert!(requested.lock().expect("lock").is_empty());
+
+        // 2. wait_for_response=true: ブロッキングでユーザー応答を返す
+        let blocking = exec
+            .execute_tool(ToolCallRequest {
+                call_id: "c_blk".to_owned(),
+                tool_name: "inbox_task".to_owned(),
+                arguments_json: json!({
+                    "title": "デプロイ先を選択してください",
+                    "options": ["staging", "production", "staging"],
+                    "wait_for_response": true
+                })
+                .to_string(),
+            })
+            .await
+            .expect("blocking inbox_task should return user answer");
+        assert!(!blocking.is_error);
+        assert_eq!(blocking.content, "production");
+        {
+            let guard = requested.lock().expect("lock");
+            assert_eq!(guard.len(), 1);
+            assert_eq!(guard[0].kind, AttentionKind::AgentTask);
+            assert_eq!(guard[0].payload_json, None);
+            // 重複選択肢 "staging" は重複排除される
+            assert_eq!(guard[0].options.len(), 2);
+        }
+
+        // 3. 120 文字超の選択肢ラベルは拒否される
+        let oversized_err = exec
+            .execute_tool(ToolCallRequest {
+                call_id: "c_over".to_owned(),
+                tool_name: "inbox_task".to_owned(),
+                arguments_json: json!({
+                    "title": "長すぎる選択肢",
+                    "options": ["x".repeat(121)]
+                })
+                .to_string(),
+            })
+            .await
+            .expect_err("oversized option label must fail");
+        assert!(
+            oversized_err
+                .to_string()
+                .contains("option label must be at most 120 characters")
+        );
     }
 }

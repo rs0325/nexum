@@ -27,7 +27,7 @@ summary_prompt_file = "prompts/compaction.md"
 pinned_files = ["AGENTS.md", "docs/architecture.md"]
 
 [tools]
-builtin = ["fs_read", "fs_edit", "fs_list", "code_search", "shell_exec", "ask_user", "subagent_spawn"]
+builtin = ["fs_read", "fs_edit", "fs_list", "code_search", "shell_exec", "ask_user", "inbox_task", "subagent_spawn"]
 mcp_allow = ["*"]
 mcp_deny = []
 
@@ -39,7 +39,7 @@ startup_timeout_ms = 10000
 call_timeout_ms = 30000
 
 [tools.roles.architect]
-builtin = ["fs_read", "fs_list", "code_search", "ask_user"]
+builtin = ["fs_read", "fs_list", "code_search", "ask_user", "inbox_task"]
 mcp_allow = ["mcp:local_tools:read_*"]
 mcp_deny = ["mcp:*:write_*", "mcp:*:delete_*"]
 

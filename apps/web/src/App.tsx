@@ -784,7 +784,8 @@ function Workbench({
   );
   useEffect(() => {
     if (activeView !== "inbox") setInboxFocus(null);
-  }, [activeView]);
+    store.setFocusedSession(activeView === "dock" ? activeSessionKey : null);
+  }, [store, activeView, activeSessionKey]);
   useEffect(() => {
     if (!initialAttentionId) return;
     openInbox(initialAttentionId);
@@ -1090,7 +1091,7 @@ function Workbench({
         {activeView === "inbox" && (
           <BackgroundViewLayer view="inbox">
             <Suspense fallback={loading}>
-              <TriageInboxView focusAttentionId={inboxFocus} />
+              <TriageInboxView focusAttentionId={inboxFocus} onOpenSession={openSession} />
             </Suspense>
           </BackgroundViewLayer>
         )}

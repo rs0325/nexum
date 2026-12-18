@@ -1,4 +1,4 @@
-import type { AttentionItem, PeerGroupStatusResult } from "@nexum/rpc-types";
+import type { AttentionItem, PeerGroupStatusResult, SessionSummary } from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -36,14 +36,18 @@ async function setup(
   items: AttentionItem[],
   {
     workspaces = [workspace("w1", "repo")],
+    sessions = [],
     hold,
     failIds = [],
     peerStatus,
+    onOpenSession,
   }: {
     workspaces?: ReturnType<typeof workspace>[];
+    sessions?: SessionSummary[];
     hold?: Promise<void>;
     failIds?: string[];
     peerStatus?: PeerGroupStatusResult;
+    onOpenSession?: (workspaceId: string, sessionId: string) => void;
   } = {},
 ) {
   const resolved: { attention_id: string; decision: unknown }[] = [];
@@ -54,7 +58,7 @@ async function setup(
       case "driver.list":
         return { drivers: [] };
       case "session.list":
-        return { sessions: [] };
+        return { sessions };
       case "pty.list":
         return { ptys: [] };
       case "attention.list":
@@ -81,7 +85,7 @@ async function setup(
   });
   const view = render(
     <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
-      <TriageInboxView />
+      <TriageInboxView onOpenSession={onOpenSession} />
     </CoreProvider>,
   );
   return { store, resolved, view };
@@ -99,7 +103,7 @@ async function press(key: string, target: Element | Window = window, init: Keybo
 
 const LIST_COLLAPSED_KEY = `${brand.cliName}.inboxListCollapsed.v1`;
 const inbox = () => document.querySelector(".inbox")!;
-const listPane = () => document.querySelector(".inbox-list-pane")!;
+const listPane = () => document.querySelector<HTMLElement>(".inbox-list-pane")!;
 const expandButton = () => document.querySelector<HTMLButtonElement>(".inbox-detail-pane > .inbox-expand-list-btn");
 
 describe("TriageInboxView", () => {
@@ -416,5 +420,129 @@ describe("TriageInboxView", () => {
     } finally {
       window.matchMedia = origMatchMedia;
     }
+  });
+
+  it("agent_task はクイック選択肢・自由回答・セッションを開くボタンをすべて利用できる", async () => {
+    const onOpenSession = vi.fn();
+    const { resolved } = await setup(
+      [
+        attention("task1", {
+          kind: "agent_task",
+          title: "PR 確認タスク",
+          options: [{ option_id: "acknowledge", label: "確認済み", tone: "approve_once" }],
+        }),
+      ],
+      { onOpenSession },
+    );
+
+    expect(within(detail()).getByText("確認タスク")).toBeTruthy();
+    fireEvent.click(within(detail()).getByRole("button", { name: "セッションを開く" }));
+    expect(onOpenSession).toHaveBeenCalledWith("w1", "s1");
+
+    const textarea = detail().querySelector("textarea")!;
+    fireEvent.change(textarea, { target: { value: "LGTM です" } });
+    await act(async () => {
+      fireEvent.click(within(detail()).getByRole("button", { name: "回答を送信" }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(resolved).toEqual([{ attention_id: "task1", decision: { kind: "text_response", text: "LGTM です" } }]);
+  });
+
+  it("バックグラウンド完了の返答待ちセッションを表示し、セッションを開く・確認済みにするで消化できる", async () => {
+    const onOpenSession = vi.fn();
+    const runningSession: SessionSummary = {
+      session_id: "s_bg",
+      workspace_id: "w1",
+      driver_id: "mock",
+      title: "背景調査セッション",
+      status: "running",
+      target: { kind: "local", working_dir: "/w1" },
+      sort_order: 0,
+      project_sort_order: 0,
+      created_at_ms: 1,
+      updated_at_ms: 1,
+    };
+    const { store } = await setup([], { sessions: [runningSession], onOpenSession });
+
+    act(() => {
+      store.onEnvelope({
+        seq_id: 2,
+        timestamp_ms: Date.now(),
+        event: { type: "session_updated", session: { ...runningSession, status: "idle" } },
+      });
+    });
+
+    expect(within(listPane()).getByText("背景調査セッション")).toBeTruthy();
+    expect(within(detail()).getByText("返答待ち")).toBeTruthy();
+
+    fireEvent.click(within(detail()).getByRole("button", { name: "セッションを開く" }));
+    expect(onOpenSession).toHaveBeenCalledWith("w1", "s_bg");
+    expect(store.getState().unreadReplySessions).toEqual({});
+
+    // 再度完了させ、今度は「確認済みにする」で閉じる
+    act(() => {
+      store.onEnvelope({
+        seq_id: 3,
+        timestamp_ms: Date.now(),
+        event: { type: "agent_event", session_id: "s_bg", event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" } },
+      });
+    });
+    expect(within(detail()).getByText("返答待ち")).toBeTruthy();
+    fireEvent.click(within(detail()).getByRole("button", { name: "確認済みにする" }));
+    expect(store.getState().unreadReplySessions).toEqual({});
+    expect(screen.getByText("対応が必要な項目はありません。")).toBeTruthy();
+  });
+
+  it("選択中の返答待ちセッションが消えたとき未処理の要対応へフォールバックし、非ブロッキング内部 payload は表示しない", async () => {
+    const runningSession: SessionSummary = {
+      session_id: "s_bg2",
+      workspace_id: "w1",
+      driver_id: "mock",
+      title: "背景調査 2",
+      status: "running",
+      target: { kind: "local", working_dir: "/w1" },
+      sort_order: 0,
+      project_sort_order: 0,
+      created_at_ms: 1,
+      updated_at_ms: 1,
+    };
+    const { store } = await setup(
+      [
+        attention("nb_task", {
+          kind: "agent_task",
+          title: "非ブロッキング確認タスク",
+          payload_json: JSON.stringify({ non_blocking: true }),
+          options: [{ option_id: "acknowledge", label: "Acknowledge", tone: "approve_once" }],
+        }),
+      ],
+      { sessions: [runningSession] },
+    );
+
+    // 内部フラグのみの payload_json は <pre> に表示しない
+    expect(detail().querySelector("pre.code")).toBeNull();
+    // デフォルト acknowledge ボタンは現在のロケール（ja）へローカライズされる
+    expect(within(detail()).getByRole("button", { name: /確認済み/ })).toBeTruthy();
+
+    // 返答待ちセッションを出現させて選択する
+    act(() => {
+      store.onEnvelope({
+        seq_id: 2,
+        timestamp_ms: Date.now(),
+        event: { type: "session_updated", session: { ...runningSession, status: "idle" } },
+      });
+    });
+    fireEvent.click(within(listPane()).getByText("背景調査 2"));
+    expect(within(detail()).getByText("返答待ち")).toBeTruthy();
+
+    // 選択中の返答待ちセッションが再び running になって一覧から消えたら、先頭の要対応へフォールバックする
+    act(() => {
+      store.onEnvelope({
+        seq_id: 3,
+        timestamp_ms: Date.now(),
+        event: { type: "session_updated", session: { ...runningSession, status: "running" } },
+      });
+    });
+    expect(within(detail()).getByText("非ブロッキング確認タスク")).toBeTruthy();
+    expect(screen.queryByText("項目を選択してください。")).toBeNull();
   });
 });

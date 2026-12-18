@@ -140,6 +140,8 @@ export interface CoreState {
   searchResults: SessionSearchHit[];
   activeView: ActiveView;
   attentionItems: Record<string, AttentionItem>;
+  /** バックグラウンドで応答完了し、まだ確認されていないセッション（`session_id -> completedAtMs`）。 */
+  unreadReplySessions: Record<string, number>;
   /** `canvas.get_graph` を取得したワークスペースだけを保持する。 */
   canvasGraphs: Record<string, CanvasGetGraphResult>;
   /** セッションごとの未送信プロンプト。ビュー切替やパネル再配置でも入力を失わない。 */
@@ -249,6 +251,7 @@ function initialState(): CoreState {
     searchResults: [],
     activeView: "dock",
     attentionItems: {},
+    unreadReplySessions: {},
     canvasGraphs: {},
     sessionDrafts: {},
     queuedPrompts: {},
@@ -486,7 +489,10 @@ export function selectSortedAttentionItems(state: CoreState): AttentionItem[] {
 }
 
 export function selectPendingAttentionCount(state: CoreState): number {
-  return selectSortedAttentionItems(state).filter((item) => item.status === "pending").length;
+  return (
+    selectSortedAttentionItems(state).filter((item) => item.status === "pending").length +
+    Object.keys(state.unreadReplySessions).length
+  );
 }
 
 export function selectAnySession(state: CoreState, sessionId: string): SessionSummary | undefined {
@@ -699,6 +705,7 @@ function removeSession(state: CoreState, sessionId: string): CoreState {
     sessionLoadErrors: omit(state.sessionLoadErrors, sessionId),
     sessionDrafts: omit(state.sessionDrafts, sessionId),
     queuedPrompts: omit(state.queuedPrompts, sessionId),
+    unreadReplySessions: omit(state.unreadReplySessions, sessionId),
     searchResults: state.searchResults.filter((hit) => hit.session_id !== sessionId),
     attentionItems: Object.fromEntries(
       Object.entries(state.attentionItems).filter(([, item]) => item.session_id !== sessionId),
@@ -768,6 +775,9 @@ export class CoreStore implements SyncHandler {
   private providerConnectionsToken = 0;
   /** リプレイ中に届いた `provider_connections_changed`。完了時に 1 回だけ取り直す。 */
   private staleProviderConnections = false;
+  /** 現在 Dock ビューで開いているセッション ID。完了時の返答待ち計上を抑止する。 */
+  private focusedSessionId: string | null = null;
+  private suppressedUnreadSessions = new Set<string>();
 
   constructor(private readonly rpc: RpcCaller) {}
 
@@ -828,6 +838,7 @@ export class CoreStore implements SyncHandler {
       sessions: omitKeys(state.sessions, sessionIds),
       sessionTurns: omitKeys(state.sessionTurns, sessionIds),
       sessionLoadErrors: omitKeys(state.sessionLoadErrors, sessionIds),
+      unreadReplySessions: omitKeys(state.unreadReplySessions, sessionIds),
       ptys: Object.fromEntries(Object.entries(state.ptys).filter(([, pty]) => pty.info.workspace_id !== workspaceId)),
       searchResults: state.searchResults.filter((hit) => hit.workspace_id !== workspaceId),
       attentionItems: Object.fromEntries(
@@ -860,6 +871,7 @@ export class CoreStore implements SyncHandler {
       removed.add(sessionId);
       this.loadTokens.delete(sessionId);
       this.pendingAgentEvents.delete(sessionId);
+      this.suppressedUnreadSessions.delete(sessionId);
       state = removeSession(state, sessionId);
     }
     const orphaned = Object.values(state.peerAttentions).filter((r) => removed.has(r.item.session_id));
@@ -952,6 +964,7 @@ export class CoreStore implements SyncHandler {
     this.hydrationBuffer = [];
     this.loadTokens.clear();
     this.pendingAgentEvents.clear();
+    this.suppressedUnreadSessions.clear();
     this.harnessListTokens.clear();
     this.staleHarnessWorkspaces.clear();
     this.listTokens.clear();
@@ -1019,6 +1032,9 @@ export class CoreStore implements SyncHandler {
         ),
         sessionDrafts: Object.fromEntries(Object.entries(this.state.sessionDrafts).filter(([id]) => known(id))),
         queuedPrompts: Object.fromEntries(Object.entries(this.state.queuedPrompts).filter(([id]) => known(id))),
+        unreadReplySessions: Object.fromEntries(
+          Object.entries(this.state.unreadReplySessions).filter(([id]) => known(id)),
+        ),
         lastConfirmedSeqId: currentSeqId,
         highestSeenSeqId: currentSeqId,
         hydrated: true,
@@ -1077,14 +1093,59 @@ export class CoreStore implements SyncHandler {
     return true;
   }
 
+  /** 現在フォーカス中のセッションを更新し、該当セッションの返答待ち表示を既読にする。 */
+  setFocusedSession(sessionId: string | null): void {
+    this.focusedSessionId = sessionId;
+    if (sessionId && this.state.unreadReplySessions[sessionId] !== undefined) {
+      this.markSessionRead(sessionId);
+    }
+  }
+
+  /** 返答待ちセッションを確認済み（既読）として受信箱から外す。 */
+  markSessionRead(sessionId: string): void {
+    if (this.state.unreadReplySessions[sessionId] === undefined) return;
+    this.patch({ unreadReplySessions: omit(this.state.unreadReplySessions, sessionId) });
+  }
+
+  private markUnreadReply(state: CoreState, sessionId: string, timestampMs: number): CoreState {
+    if (state.isReplaying || this.focusedSessionId === sessionId || !selectAnySession(state, sessionId)) return state;
+    if (state.unreadReplySessions[sessionId] === timestampMs) return state;
+    return { ...state, unreadReplySessions: { ...state.unreadReplySessions, [sessionId]: timestampMs } };
+  }
+
+  /** セッションの状態遷移（running <-> idle）に応じて返答待ちバッジを更新する。 */
+  private syncUnreadOnSessionStatus(
+    state: CoreState,
+    sessionId: string,
+    prevStatus: SessionSummary["status"] | undefined,
+    nextStatus: SessionSummary["status"],
+    timestampMs: number,
+  ): CoreState {
+    if (nextStatus === "running") {
+      this.suppressedUnreadSessions.delete(sessionId);
+      return state.unreadReplySessions[sessionId] !== undefined
+        ? { ...state, unreadReplySessions: omit(state.unreadReplySessions, sessionId) }
+        : state;
+    }
+    if (prevStatus === "running" && nextStatus === "idle") {
+      if (this.suppressedUnreadSessions.delete(sessionId)) return state;
+      return this.markUnreadReply(state, sessionId, timestampMs);
+    }
+    return state;
+  }
+
   private reduce(state: CoreState, seqId: number, event: DaemonEvent, timestampMs: number): CoreState {
     switch (event.type) {
       case "workspace_updated":
         return upsertWorkspace(state, event.workspace);
       case "workspace_deleted":
         return this.removeWorkspace(state, event.workspace_id);
-      case "session_updated":
-        return { ...state, sessions: { ...state.sessions, [event.session.session_id]: event.session } };
+      case "session_updated": {
+        const sid = event.session.session_id;
+        const prevStatus = state.sessions[sid]?.status;
+        const next: CoreState = { ...state, sessions: { ...state.sessions, [sid]: event.session } };
+        return this.syncUnreadOnSessionStatus(next, sid, prevStatus, event.session.status, timestampMs);
+      }
       case "attention_created":
       case "attention_updated":
         return upsertAttention(state, event.item);
@@ -1145,6 +1206,7 @@ export class CoreStore implements SyncHandler {
       case "session_deleted":
         this.loadTokens.delete(event.session_id);
         this.pendingAgentEvents.delete(event.session_id);
+        this.suppressedUnreadSessions.delete(event.session_id);
         return removeSession(state, event.session_id);
       case "sessions_reordered":
         return applySessionOrders(state, event.orders);
@@ -1170,8 +1232,17 @@ export class CoreStore implements SyncHandler {
         };
       }
       case "agent_event":
-      case "peer_agent_event":
-        return this.applyAgentEvent(state, seqId, event.session_id, event.event, timestampMs);
+      case "peer_agent_event": {
+        const next = this.applyAgentEvent(state, seqId, event.session_id, event.event, timestampMs);
+        if (event.event.kind === "turn_finished") {
+          if (event.event.stop_reason === "completed") {
+            this.suppressedUnreadSessions.delete(event.session_id);
+            return this.markUnreadReply(next, event.session_id, timestampMs);
+          }
+          this.suppressedUnreadSessions.add(event.session_id);
+        }
+        return next;
+      }
       case "peer_group_changed": {
         const sameGroup = state.peerGroup?.group?.group_id === event.group?.group_id;
         return this.prunePeerSessions(
@@ -1210,9 +1281,13 @@ export class CoreStore implements SyncHandler {
         );
         return this.prunePeerSessions(state, next);
       }
-      case "peer_session_updated":
-        if (parsePeerScopedId(event.session.session_id)?.peerId !== event.peer_id) return state;
-        return upsertPeerSession(state, event.session, event.peer_name);
+      case "peer_session_updated": {
+        const sid = event.session.session_id;
+        if (parsePeerScopedId(sid)?.peerId !== event.peer_id) return state;
+        const prevStatus = state.peerSessions[sid]?.session.status;
+        const next = upsertPeerSession(state, event.session, event.peer_name);
+        return this.syncUnreadOnSessionStatus(next, sid, prevStatus, event.session.status, timestampMs);
+      }
       case "peer_session_deleted":
         return this.prunePeerSessions(
           state,

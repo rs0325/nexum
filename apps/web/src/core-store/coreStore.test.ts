@@ -2372,4 +2372,131 @@ describe("CoreStore v1.6: ワークスペース消失回復・ワークツリー
 
     expect(store.getState().sessions[session.session_id]?.title).toBe(session.title);
   });
+
+  it("未フォーカスセッションの running→idle 遷移と turn_finished(completed) を unreadReplySessions に記録し、フォーカス・既読・削除で消す", async () => {
+    const { store } = await liveStore(1);
+    const sid = session.session_id;
+
+    // 初期ハイドレーションの idle セッションは返答待ちに入らない
+    expect(store.getState().unreadReplySessions).toEqual({});
+
+    // フォーカス中セッションの完了は記録しない
+    store.setFocusedSession(sid);
+    store.onEnvelope({ seq_id: 2, timestamp_ms: 200, event: { type: "session_updated", session: { ...session, status: "running" } } });
+    store.onEnvelope({ seq_id: 3, timestamp_ms: 300, event: { type: "session_updated", session: { ...session, status: "idle" } } });
+    expect(store.getState().unreadReplySessions).toEqual({});
+
+    // フォーカスを外した状態で running → idle になると記録され、Pending 件数にも合算される
+    store.setFocusedSession(null);
+    store.onEnvelope({ seq_id: 4, timestamp_ms: 400, event: { type: "session_updated", session: { ...session, status: "running" } } });
+    store.onEnvelope({ seq_id: 5, timestamp_ms: 500, event: { type: "session_updated", session: { ...session, status: "idle" } } });
+    expect(store.getState().unreadReplySessions).toEqual({ [sid]: 500 });
+    expect(selectPendingAttentionCount(store.getState())).toBe(1);
+
+    // markSessionRead で解除される
+    store.markSessionRead(sid);
+    expect(store.getState().unreadReplySessions).toEqual({});
+    expect(selectPendingAttentionCount(store.getState())).toBe(0);
+
+    // turn_finished(completed) でも記録され、setFocusedSession で自動既読になる
+    store.onEnvelope({
+      seq_id: 6,
+      timestamp_ms: 600,
+      event: { type: "agent_event", session_id: sid, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" } },
+    });
+    expect(store.getState().unreadReplySessions).toEqual({ [sid]: 600 });
+    store.setFocusedSession(sid);
+    expect(store.getState().unreadReplySessions).toEqual({});
+
+    // session_deleted でも掃除される
+    store.setFocusedSession(null);
+    store.onEnvelope({
+      seq_id: 7,
+      timestamp_ms: 700,
+      event: { type: "agent_event", session_id: sid, event: { kind: "turn_finished", turn_id: "t2", stop_reason: "completed" } },
+    });
+    expect(store.getState().unreadReplySessions[sid]).toBe(700);
+    store.onEnvelope({ seq_id: 8, timestamp_ms: 800, event: { type: "session_deleted", session_id: sid, workspace_id: workspace.workspace_id } });
+    expect(store.getState().unreadReplySessions[sid]).toBeUndefined();
+  });
+
+  it("hydrate の孤児掃除・未知セッション無視・peer running 解除・cancelled ターン抑止が正しく動く", async () => {
+    let sessionsResp: SessionSummary[] = [session];
+    const { store } = await liveStore(1, {
+      "session.list": () => ({ sessions: sessionsResp }),
+      "peer_group.status": () => ({
+        local_peer: { peer_id: "pc_local", display_name: "Local", platform: "windows", app_version: "1.7" },
+        group: { group_id: "g1", name: "Group", created_at_ms: 1 },
+        members: [
+          { peer_id: "pc_local", display_name: "Local", platform: "windows", app_version: "1.7", is_self: true, status: "connected" },
+          { peer_id: "p1", display_name: "Remote PC", platform: "macos", app_version: "1.7", is_self: false, status: "connected" },
+        ],
+        peer_workspaces: [],
+        peer_sessions: [],
+        peer_attentions: [],
+      }),
+    });
+    const sid = session.session_id;
+
+    // 1. 未知セッション ID の turn_finished は unreadReplySessions に入らない
+    store.onEnvelope({
+      seq_id: 2,
+      timestamp_ms: 200,
+      event: {
+        type: "agent_event",
+        session_id: "s_unknown",
+        event: { kind: "turn_finished", turn_id: "t_unknown", stop_reason: "completed" },
+      },
+    });
+    expect(store.getState().unreadReplySessions).toEqual({});
+
+    // 2. turn_finished(cancelled) 直後の running → idle は unread にしない
+    store.onEnvelope({ seq_id: 3, timestamp_ms: 300, event: { type: "session_updated", session: { ...session, status: "running" } } });
+    store.onEnvelope({
+      seq_id: 4,
+      timestamp_ms: 400,
+      event: { type: "agent_event", session_id: sid, event: { kind: "turn_finished", turn_id: "t_cancel", stop_reason: "cancelled" } },
+    });
+    store.onEnvelope({ seq_id: 5, timestamp_ms: 500, event: { type: "session_updated", session: { ...session, status: "idle" } } });
+    expect(store.getState().unreadReplySessions).toEqual({});
+
+    // 3. peer_session_updated の running → idle で記録され、再 running で解除される
+    const peerSid = formatPeerScopedId("p1", "s_remote");
+    const peerSession: SessionSummary = {
+      ...session,
+      session_id: peerSid,
+      workspace_id: formatPeerScopedId("p1", "w_remote"),
+      status: "running",
+    };
+    store.onEnvelope({
+      seq_id: 6,
+      timestamp_ms: 600,
+      event: { type: "peer_session_updated", peer_id: "p1", peer_name: "Remote PC", session: peerSession },
+    });
+    store.onEnvelope({
+      seq_id: 7,
+      timestamp_ms: 700,
+      event: { type: "peer_session_updated", peer_id: "p1", peer_name: "Remote PC", session: { ...peerSession, status: "idle" } },
+    });
+    expect(store.getState().unreadReplySessions[peerSid]).toBe(700);
+    store.onEnvelope({
+      seq_id: 8,
+      timestamp_ms: 800,
+      event: { type: "peer_session_updated", peer_id: "p1", peer_name: "Remote PC", session: { ...peerSession, status: "running" } },
+    });
+    expect(store.getState().unreadReplySessions[peerSid]).toBeUndefined();
+
+    // 4. 再ハイドレーション時、消えたセッション ID は unreadReplySessions から掃除される
+    store.onEnvelope({
+      seq_id: 9,
+      timestamp_ms: 900,
+      event: { type: "agent_event", session_id: sid, event: { kind: "turn_finished", turn_id: "t_done", stop_reason: "completed" } },
+    });
+    expect(store.getState().unreadReplySessions[sid]).toBe(900);
+    sessionsResp = [];
+    store.onDisconnected();
+    store.onEnvelope(connected(1));
+    await flush();
+    expect(store.getState().unreadReplySessions).toEqual({});
+  });
 });

@@ -286,13 +286,20 @@ pub trait SummaryGenerator: Send + Sync {
     ) -> Result<(String, LlmTokenUsage), HarnessError>;
 }
 
-/// `ask_user` / 承認ゲート / 予算ゲートから Attention Queue へ接続するポート。
+/// `ask_user` / `inbox_task` / 承認ゲート / 予算ゲートから Attention Queue へ接続するポート。
 #[async_trait]
 pub trait AttentionBridge: Send + Sync {
     async fn request_attention(
         &self,
         request: AttentionRequest,
     ) -> Result<AttentionDecision, HarnessError>;
+
+    /// ユーザーの応答を待たずに Attention Queue へ項目を非同期起票する（`inbox_task` 非ブロッキング用）。
+    async fn post_attention(&self, _request: AttentionRequest) -> Result<String, HarnessError> {
+        Err(HarnessError::ToolExecutionFailed(
+            "non-blocking post_attention is not supported by this attention bridge".to_owned(),
+        ))
+    }
 }
 
 /// `subagent_spawn` ツールから子セッションを生成するポート。

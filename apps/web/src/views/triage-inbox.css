@@ -166,6 +166,17 @@
   font-size: 16px;
 }
 
+.inbox-open-session-btn {
+  margin-left: auto;
+}
+
+.inbox-reply-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nx-space-2);
+}
+
 .inbox-description {
   margin: 0;
   white-space: pre-wrap;
