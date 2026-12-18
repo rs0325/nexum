@@ -149,6 +149,7 @@
     "expandMessage": "Expand {{role}} message",
     "collapseAll": "Collapse all",
     "expandAll": "Expand all",
+    "loadOlderTurns": "Show {{count}} older items",
     "thinking": "Thinking",
     "toolArguments": "Arguments",
     "toolOutput": "Output",

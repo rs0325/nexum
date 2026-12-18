@@ -200,6 +200,30 @@ describe("GlossaryStore", () => {
     expect(store.getState().modal).toBeNull();
     expect(listener).toHaveBeenCalledTimes(2);
   });
+
+  it("同一コンテキストへの並列 setContext は進行中リクエストを共有し glossary.list を二重送信しない", async () => {
+    let resolveList!: (value: { entries: GlossaryEntryRecord[] }) => void;
+    const listMock = vi.fn(
+      () =>
+        new Promise<{ entries: GlossaryEntryRecord[] }>((resolve) => {
+          resolveList = resolve;
+        }),
+    );
+    const { store } = storeWith({ "glossary.list": listMock });
+
+    const p1 = store.setContext({ workspaceId: "w1", projectId: "p1", sessionId: "s1" });
+    const p2 = store.setContext({ workspaceId: "w1", projectId: "p1", sessionId: "s1" });
+    expect(p2).toBe(p1);
+    expect(listMock).toHaveBeenCalledTimes(1);
+
+    resolveList({ entries: [] });
+    await Promise.all([p1, p2]);
+    expect(store.getState().entriesLoaded).toBe(true);
+
+    // 完了後の同一コンテキスト呼び出しも RPC を発行しない
+    await store.setContext({ workspaceId: "w1", projectId: "p1", sessionId: "s1" });
+    expect(listMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("conversationTerms", () => {

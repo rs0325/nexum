@@ -76,10 +76,15 @@ const initialState: GlossaryState = {
  * 内蔵辞書は初期バンドルへ含めないよう動的 `import()` でだけ読み込む。トップバーから参照するため、
  * 会話内定義の抽出・解決器の生成（`AnnotatedMessageText`）は持たず、初期バンドルへの影響を状態管理だけに抑える。
  */
+function contextKey(workspaceId: string | null, projectId: string | null, sessionId: string | null): string {
+  return JSON.stringify([workspaceId, projectId, sessionId]);
+}
+
 export class GlossaryStore {
   private state = initialState;
   private readonly listeners = new Set<() => void>();
   private entriesGeneration = 0;
+  private entriesRequest: { key: string; promise: Promise<void> } | null = null;
   private settingsRequest: Promise<void> | null = null;
   private builtinRequest: Promise<void> | null = null;
 
@@ -124,13 +129,14 @@ export class GlossaryStore {
     const workspaceId = context.workspaceId ?? null;
     const projectId = context.projectId ?? null;
     const sessionId = context.sessionId ?? null;
+    const key = contextKey(workspaceId, projectId, sessionId);
     if (
       workspaceId === this.state.workspaceId &&
       projectId === this.state.projectId &&
-      sessionId === this.state.sessionId &&
-      this.state.entriesLoaded
+      sessionId === this.state.sessionId
     ) {
-      return Promise.resolve();
+      if (this.state.entriesLoaded) return Promise.resolve();
+      if (this.entriesRequest?.key === key) return this.entriesRequest.promise;
     }
     return this.loadEntries(workspaceId, projectId, sessionId);
   }
@@ -148,11 +154,12 @@ export class GlossaryStore {
     return this.loadEntries(this.state.workspaceId, this.state.projectId, this.state.sessionId);
   }
 
-  private async loadEntries(
+  private loadEntries(
     workspaceId: string | null,
     projectId: string | null,
     sessionId: string | null,
   ): Promise<void> {
+    const key = contextKey(workspaceId, projectId, sessionId);
     const generation = ++this.entriesGeneration;
     if (
       workspaceId !== this.state.workspaceId ||
@@ -161,18 +168,28 @@ export class GlossaryStore {
     ) {
       this.update({ workspaceId, projectId, sessionId, entries: [], entriesLoaded: false, entriesFailure: null });
     }
-    try {
-      const params: GlossaryListParams = { include_global: true };
-      if (workspaceId) params.workspace_id = workspaceId;
-      if (projectId) params.project_id = projectId;
-      if (sessionId) params.session_id = sessionId;
-      const result = await this.rpc("glossary.list", params);
-      if (generation === this.entriesGeneration) {
-        this.update({ entries: result.entries, entriesLoaded: true, entriesFailure: null });
+    let settled = false;
+    const promise = (async () => {
+      try {
+        const params: GlossaryListParams = { include_global: true };
+        if (workspaceId) params.workspace_id = workspaceId;
+        if (projectId) params.project_id = projectId;
+        if (sessionId) params.session_id = sessionId;
+        const result = await this.rpc("glossary.list", params);
+        if (generation === this.entriesGeneration) {
+          this.update({ entries: result.entries, entriesLoaded: true, entriesFailure: null });
+        }
+      } catch (err) {
+        if (generation === this.entriesGeneration) this.update({ entriesFailure: err });
+      } finally {
+        settled = true;
+        if (generation === this.entriesGeneration) {
+          this.entriesRequest = null;
+        }
       }
-    } catch (err) {
-      if (generation === this.entriesGeneration) this.update({ entriesFailure: err });
-    }
+    })();
+    if (!settled) this.entriesRequest = { key, promise };
+    return promise;
   }
 
   /** 指定した単一スコープのエントリ一覧を取得する（スコープ間インポートのプレビュー用）。 */

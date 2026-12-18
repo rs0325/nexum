@@ -77,7 +77,7 @@ export function useRowMenu() {
       returnFocusTo={menu?.returnFocusTo}
     />
   );
-  return { openAt, element };
+  return { openAt, close, element };
 }
 
 export function RowMenuButton({ label, onOpen }: { label: string; onOpen: (event: MouseEvent<HTMLElement>) => void }) {

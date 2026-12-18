@@ -91,7 +91,7 @@ import type {
 import brand from "virtual:nexum-brand";
 import type { RpcCaller, SyncHandler } from "../daemon-client";
 import { formatUserErrorMessage } from "../errors/formatUserError";
-import { applyAgentEvent, emptyTimeline, type SessionTimeline } from "./timeline";
+import { applyAgentEvent, applyAgentEventsBatch, emptyTimeline, type BatchAgentEvent, type SessionTimeline } from "./timeline";
 
 /**
  * `offline`: WS 未接続 / `hydrating`: 初期取得中 / `replaying`: `last_seq_id` 以降のリプレイ受信中 /
@@ -201,7 +201,7 @@ export interface CoreState {
   lastError: string | null;
 }
 
-const EVENTS_PAGE_LIMIT = 500;
+const EVENTS_PAGE_LIMIT = 2000;
 export const REMOTE_AUDIT_LIMIT = 500;
 const ENDED_LEASE_LIMIT = 100;
 const ENDED_LEASE_STATES = new Set<LeaseState>(["expired", "released", "revoked"]);
@@ -1253,20 +1253,34 @@ export class CoreStore implements SyncHandler {
           limit: EVENTS_PAGE_LIMIT,
         });
         if (this.loadTokens.get(sessionId) !== token) return;
+        const pageBatch: BatchAgentEvent[] = [];
         for (const persisted of page.events) {
           if (persisted.seq_id > persistedLastSeqId) {
-            timeline = applyAgentEvent(timeline, persisted.seq_id, persisted.event, persisted.created_at_ms);
+            pageBatch.push({
+              seqId: persisted.seq_id,
+              event: persisted.event,
+              timestampMs: persisted.created_at_ms,
+            });
             persistedLastSeqId = persisted.seq_id;
           }
+        }
+        if (pageBatch.length > 0) {
+          timeline = applyAgentEventsBatch(timeline, pageBatch);
         }
         if (!page.has_more || page.events.length === 0) break;
       }
       // ピアの永続 seq_id はピア側の採番で、以降の `peer_agent_event` は自端末の封筒 seq_id で並ぶため基準を戻す。
       if (isPeerScopedId(sessionId)) timeline = { ...timeline, lastSeqId: 0 };
+      const pendingBatch: BatchAgentEvent[] = [];
+      let pendingLastSeqId = timeline.lastSeqId;
       for (const pending of this.pendingAgentEvents.get(sessionId) ?? []) {
-        if (pending.seqId > timeline.lastSeqId) {
-          timeline = applyAgentEvent(timeline, pending.seqId, pending.event, pending.timestampMs);
+        if (pending.seqId > pendingLastSeqId) {
+          pendingBatch.push(pending);
+          pendingLastSeqId = pending.seqId;
         }
+      }
+      if (pendingBatch.length > 0) {
+        timeline = applyAgentEventsBatch(timeline, pendingBatch);
       }
       this.patch({ sessionTurns: { ...this.state.sessionTurns, [sessionId]: { ...timeline, loaded: true } } });
     } catch (err) {

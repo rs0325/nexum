@@ -1,5 +1,5 @@
 import type { WorkspaceRecord, WorktreeInfo } from "@nexum/rpc-types";
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { ContextMenuItem } from "../components/ContextMenu";
 import { Icon } from "../components/icons";
@@ -37,6 +37,11 @@ function WorktreeSection({
   const [createBranch, setCreateBranch] = useState(true);
   const action = useAction();
   const menu = useRowMenu();
+  const closeMenu = menu.close;
+  // セッション切替時は旧セッションに紐づくコンテキストメニューを閉じる。
+  useEffect(() => {
+    closeMenu();
+  }, [sessionId, closeMenu]);
   const workspaceId = workspace.workspace_id;
   const isCurrentWorktree = (path: string) => Boolean(sessionWorktreePath && samePath(path, sessionWorktreePath));
   const sorted = [...worktrees].sort((a, b) => Number(isCurrentWorktree(b.path)) - Number(isCurrentWorktree(a.path)));
@@ -222,6 +227,14 @@ function TerminalSection({
   const { t } = useTranslation();
   const action = useAction();
   const menu = useRowMenu();
+  const clearErrorRef = useRef(action.clearError);
+  clearErrorRef.current = action.clearError;
+  const closeMenu = menu.close;
+  // セッション切替時は旧セッションの操作エラーとコンテキストメニューをリセットする。
+  useEffect(() => {
+    clearErrorRef.current();
+    closeMenu();
+  }, [sessionId, closeMenu]);
   const sorted = terminals
     .filter((terminal) => terminal.info.session_id === sessionId)
     .sort((a, b) => a.info.created_at_ms - b.info.created_at_ms);

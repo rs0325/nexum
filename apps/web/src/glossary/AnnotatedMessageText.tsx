@@ -90,14 +90,15 @@ export function useSessionGlossary(
     if (enabled) store.ensureBuiltin().catch(() => {});
   }, [store, enabled]);
 
+  const deferredTimeline = useDeferredValue(timeline, undefined);
   const previousTerms = useRef(NO_TERMS);
   const terms = useMemo(() => {
-    const next = enabled && extract ? conversationTerms(timeline) : NO_TERMS;
+    const next = enabled && extract ? conversationTerms(deferredTimeline) : NO_TERMS;
     return sameTerms(previousTerms.current, next) ? previousTerms.current : next;
-  }, [enabled, extract, timeline]);
+  }, [enabled, extract, deferredTimeline]);
   previousTerms.current = terms;
 
-  return useMemo(() => {
+  const annotation = useMemo(() => {
     if (!enabled) return null;
     const resolver = createGlossaryResolver({
       entries,
@@ -107,6 +108,9 @@ export function useSessionGlossary(
     });
     return { resolver, matcher: createGlossaryTermMatcher(resolver.surfaces()), highlightUnknownAcronyms };
   }, [enabled, entries, terms, builtin, language, highlightUnknownAcronyms]);
+
+  // 初回フレームでは本文を先に描画し、略語ハイライトを低優先度レンダーへ遅延させる。
+  return useDeferredValue(annotation, null);
 }
 
 const TERM_SELECTOR = ".nx-glossary-term";

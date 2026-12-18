@@ -1,5 +1,5 @@
 import type { SessionSummary, WorkflowRunDetail } from "@nexum/rpc-types";
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { ContextMenuItem } from "../components/ContextMenu";
 import { ModelIcon } from "../components/icons";
@@ -170,6 +170,14 @@ export function SubagentsTasksSection({
   const { t } = useTranslation();
   const action = useAction();
   const menu = useRowMenu();
+  const clearErrorRef = useRef(action.clearError);
+  clearErrorRef.current = action.clearError;
+  const closeMenu = menu.close;
+  // セッション切替時は旧セッションの停止エラーとコンテキストメニューをリセットする。
+  useEffect(() => {
+    clearErrorRef.current();
+    closeMenu();
+  }, [activeSessionId, closeMenu]);
   const familyIds = sessionFamilyIds(sessions, activeSessionId);
   const runId = sessions.find((session) => session.session_id === activeSessionId)?.workflow_run_id;
   const { active, past } = splitRows(

@@ -52,7 +52,7 @@ use crate::orchestrator::{OrchestratorError, path_is_within, paths_equal};
 use crate::{AppState, ShutdownMode, auth};
 
 const MAX_DOCK_LAYOUT_BYTES: usize = 1024 * 1024;
-const DEFAULT_SESSION_EVENTS_LIMIT: u32 = 500;
+const DEFAULT_SESSION_EVENTS_LIMIT: u32 = 2000;
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
 
 #[derive(Debug)]
@@ -2623,5 +2623,10 @@ mod tests {
             assert_eq!(err.code, ErrorCode::PermissionDenied);
             assert!(require_loopback(&auth::AuthContext::Loopback, method).is_ok());
         }
+    }
+
+    #[test]
+    fn default_session_events_limit_is_raised_to_2000() {
+        assert_eq!(DEFAULT_SESSION_EVENTS_LIMIT, 2000);
     }
 }

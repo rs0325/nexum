@@ -149,6 +149,7 @@
     "expandMessage": "{{role}}のメッセージを展開する",
     "collapseAll": "すべて折りたたむ",
     "expandAll": "すべて展開",
+    "loadOlderTurns": "以前の {{count}} 件を表示",
     "thinking": "思考プロセス",
     "toolArguments": "引数",
     "toolOutput": "出力",

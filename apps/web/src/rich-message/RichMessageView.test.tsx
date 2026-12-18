@@ -15,7 +15,8 @@ import {
 import { buildSandboxedSrcDoc, SANDBOX_CSP_CONTENT } from "./HtmlSandboxBlock";
 import { LocalImagePreview } from "./LocalImagePreview";
 import { sanitizeMermaidSvg } from "./MermaidBlock";
-import { LinkActionContext, RichMessageView, type LinkActionContextValue } from "./RichMessageView";
+import { marked } from "marked";
+import { clearMarkdownLexCache, LinkActionContext, RichMessageView, type LinkActionContextValue } from "./RichMessageView";
 import type { RpcCaller } from "../daemon-client";
 
 const mermaidInitializeMock = vi.fn();
@@ -676,5 +677,25 @@ describe("RichMessageView リンク操作（LinkActionContext）", () => {
     expect(disabled("デフォルトブラウザーで開く")).toBe(true);
     expect(disabled("ダウンロード")).toBe(false);
     expect(disabled("統合ブラウザーで開く")).toBe(false);
+  });
+
+  it("確定済み Markdown の marked.lexer 結果を LRU キャッシュで再利用し、running 中はキャッシュしない", () => {
+    clearMarkdownLexCache();
+    const lexSpy = vi.spyOn(marked, "lexer");
+
+    // ストリーミング中（running=true）はキャッシュせず毎回 lex する
+    const streaming = render(<RichMessageView text="ストリーミング中の **本文**" running />);
+    expect(lexSpy).toHaveBeenCalledTimes(1);
+    streaming.unmount();
+
+    const completedFirst = render(<RichMessageView text="ストリーミング中の **本文**" running={false} />);
+    expect(lexSpy).toHaveBeenCalledTimes(2);
+    completedFirst.unmount();
+
+    // 同じ確定済み本文を再マウントするとキャッシュヒットし marked.lexer を再実行しない
+    const completedSecond = render(<RichMessageView text="ストリーミング中の **本文**" running={false} />);
+    expect(lexSpy).toHaveBeenCalledTimes(2);
+    expect(completedSecond.container.querySelector("strong")?.textContent).toBe("本文");
+    completedSecond.unmount();
   });
 });
