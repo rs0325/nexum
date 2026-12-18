@@ -447,50 +447,56 @@ function LimitsView({ windows, language, now }: { windows: UsageQuotaWindow[]; l
             {items[0].provider_display_name}
           </h3>
           <div className="nx-usage-limit-grid">
-            {items.map((item) => {
-              const percent = quotaUsedPercent(item);
-              const roundedUsed = percent === null ? null : Math.round(percent);
-              const roundedRemaining = roundedUsed === null ? null : Math.max(0, Math.min(100, 100 - roundedUsed));
-              const caption =
-                item.source_kind === "official_telemetry"
-                  ? t("usageModal.officialTelemetryNote")
-                  : item.measure_kind === "exact_limit" && item.limit_value !== undefined && Number.isFinite(item.limit_value)
-                    ? `${formatWindowValue(item.used_value, item.value_unit)} / ${formatWindowValue(item.limit_value, item.value_unit)}`
-                    : percent !== null
-                      ? t("usageModal.officialTelemetryNote")
-                      : t("usageModal.observedWindowNote");
-              const remaining = item.resets_at_ms !== undefined ? formatRemaining(item.resets_at_ms - now, language) : null;
-              return (
-                <article
-                  key={item.window_id}
-                  className="nx-usage-limit"
-                  data-usage-window={item.window_id}
-                  data-measure={item.measure_kind}
-                >
-                  <QuotaDonut
-                    label={item.window_label}
-                    ratio={percent === null ? null : percent / 100}
-                    level={percent === null ? undefined : usageLevel(percent)}
-                    center={roundedUsed === null ? formatWindowValue(item.used_value, item.value_unit) : `${roundedUsed}%`}
-                    sub={percent !== null ? t("usageModal.usedLabel") : item.value_unit === "tokens" ? t("usageModal.tokensUnit") : ""}
-                  />
-                  <div className="nx-usage-limit-text">
-                    <strong>{item.window_label}</strong>
-                    {roundedUsed !== null && roundedRemaining !== null && (
-                      <span className="mono nx-usage-muted">
-                        {t("usageModal.quotaPercentSummary", {
-                          used: roundedUsed,
-                          remaining: roundedRemaining,
-                          defaultValue: `${roundedUsed}% 使用中 · 残り ${roundedRemaining}%`,
-                        })}
-                      </span>
-                    )}
-                    <span className="mono nx-usage-muted">{caption}</span>
-                    {remaining && <span className="nx-usage-muted">↻ {t("usageModal.resetsIn", { time: remaining })}</span>}
-                  </div>
-                </article>
-              );
-            })}
+            {(() => {
+              const keyCounts = new Map<string, number>();
+              return items.map((item) => {
+                const count = (keyCounts.get(item.window_id) ?? 0) + 1;
+                keyCounts.set(item.window_id, count);
+                const itemKey = count > 1 ? `${item.window_id}#${count}` : item.window_id;
+                const percent = quotaUsedPercent(item);
+                const roundedUsed = percent === null ? null : Math.round(percent);
+                const roundedRemaining = roundedUsed === null ? null : Math.max(0, Math.min(100, 100 - roundedUsed));
+                const caption =
+                  item.source_kind === "official_telemetry"
+                    ? t("usageModal.officialTelemetryNote")
+                    : item.measure_kind === "exact_limit" && item.limit_value !== undefined && Number.isFinite(item.limit_value)
+                      ? `${formatWindowValue(item.used_value, item.value_unit)} / ${formatWindowValue(item.limit_value, item.value_unit)}`
+                      : percent !== null
+                        ? t("usageModal.officialTelemetryNote")
+                        : t("usageModal.observedWindowNote");
+                const remaining = item.resets_at_ms !== undefined ? formatRemaining(item.resets_at_ms - now, language) : null;
+                return (
+                  <article
+                    key={itemKey}
+                    className="nx-usage-limit"
+                    data-usage-window={item.window_id}
+                    data-measure={item.measure_kind}
+                  >
+                    <QuotaDonut
+                      label={item.window_label}
+                      ratio={percent === null ? null : percent / 100}
+                      level={percent === null ? undefined : usageLevel(percent)}
+                      center={roundedUsed === null ? formatWindowValue(item.used_value, item.value_unit) : `${roundedUsed}%`}
+                      sub={percent !== null ? t("usageModal.usedLabel") : item.value_unit === "tokens" ? t("usageModal.tokensUnit") : ""}
+                    />
+                    <div className="nx-usage-limit-text">
+                      <strong title={item.window_label}>{item.window_label}</strong>
+                      {roundedUsed !== null && roundedRemaining !== null && (
+                        <span className="mono nx-usage-muted">
+                          {t("usageModal.quotaPercentSummary", {
+                            used: roundedUsed,
+                            remaining: roundedRemaining,
+                            defaultValue: `${roundedUsed}% 使用中 · 残り ${roundedRemaining}%`,
+                          })}
+                        </span>
+                      )}
+                      <span className="mono nx-usage-muted">{caption}</span>
+                      {remaining && <span className="nx-usage-muted">↻ {t("usageModal.resetsIn", { time: remaining })}</span>}
+                    </div>
+                  </article>
+                );
+              });
+            })()}
           </div>
         </section>
       ))}

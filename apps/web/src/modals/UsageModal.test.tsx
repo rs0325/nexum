@@ -507,6 +507,88 @@ describe("UsageModal", () => {
     expect(weeklyCard.textContent).not.toContain("残り 92%");
   });
 
+  it("上限モード: 複数グループの AGY 公式テレメトリ 4 枠（100% 残り・リセット未設定と 56% 残り・リセットあり）を描画する", async () => {
+    renderModal(
+      {},
+      usage({
+        quota_windows: [
+          {
+            provider_id: "acp:agy",
+            provider_display_name: "AGY (ACP)",
+            window_id: "gemini-5h",
+            window_label: "Gemini Models · 5h",
+            measure_kind: "exact_limit",
+            used_percent: 1,
+            remaining_percent: 99,
+            source_kind: "official_telemetry",
+            used_value: 1,
+            limit_value: 100,
+            value_unit: "percent",
+            resets_at_ms: NOW + 90 * 60_000,
+          },
+          {
+            provider_id: "acp:agy",
+            provider_display_name: "AGY (ACP)",
+            window_id: "3p-5h",
+            window_label: "Claude and GPT models · 5h",
+            measure_kind: "exact_limit",
+            used_percent: 0,
+            remaining_percent: 100,
+            source_kind: "official_telemetry",
+            used_value: 0,
+            limit_value: 100,
+            value_unit: "percent",
+          },
+          {
+            provider_id: "acp:agy",
+            provider_display_name: "AGY (ACP)",
+            window_id: "gemini-weekly",
+            window_label: "Gemini Models · Weekly",
+            measure_kind: "exact_limit",
+            used_percent: 44,
+            remaining_percent: 56,
+            source_kind: "official_telemetry",
+            used_value: 44,
+            limit_value: 100,
+            value_unit: "percent",
+            resets_at_ms: NOW + (3 * 24 + 12) * 3_600_000,
+          },
+          {
+            provider_id: "acp:agy",
+            provider_display_name: "AGY (ACP)",
+            window_id: "3p-weekly",
+            window_label: "Claude and GPT models · Weekly",
+            measure_kind: "exact_limit",
+            used_percent: 0,
+            remaining_percent: 100,
+            source_kind: "official_telemetry",
+            used_value: 0,
+            limit_value: 100,
+            value_unit: "percent",
+          },
+        ],
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "上限" }));
+    const providerSection = (await screen.findByText("AGY (ACP)")).closest("[data-usage-provider]") as HTMLElement;
+    expect(providerSection.getAttribute("data-usage-provider")).toBe("acp:agy");
+    expect(providerSection.querySelectorAll(".nx-usage-limit")).toHaveLength(4);
+
+    const unusedCard = providerSection.querySelector('[data-usage-window="3p-5h"]') as HTMLElement;
+    expect(within(unusedCard).getByText("Claude and GPT models · 5h")).toBeTruthy();
+    expect(within(unusedCard).getByRole("meter", { name: "Claude and GPT models · 5h" }).getAttribute("aria-valuenow")).toBe("0");
+    expect(within(unusedCard).getByText("0% 使用中 · 残り 100%")).toBeTruthy();
+    expect(within(unusedCard).getByText("公式 CLI テレメトリより取得")).toBeTruthy();
+    expect(unusedCard.textContent).not.toContain("↻");
+
+    const weeklyCard = providerSection.querySelector('[data-usage-window="gemini-weekly"]') as HTMLElement;
+    expect(within(weeklyCard).getByText("Gemini Models · Weekly")).toBeTruthy();
+    expect(within(weeklyCard).getByRole("meter", { name: "Gemini Models · Weekly" }).getAttribute("aria-valuenow")).toBe("44");
+    expect(within(weeklyCard).getByText("44% 使用中 · 残り 56%")).toBeTruthy();
+    expect(within(weeklyCard).getByText("公式 CLI テレメトリより取得")).toBeTruthy();
+    expect(within(weeklyCard).getByText("↻ リセットまで 3日12時間")).toBeTruthy();
+  });
+
   it("上限モード: context_window 枠は daemon が返しても一切描画しない", async () => {
     renderModal({ contextUsedTokens: 84_200 });
     await screen.findByText("$2,608.34");

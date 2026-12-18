@@ -516,56 +516,63 @@ export function UsageQuotaTab({
             {t("usageModal.tabLimits")} <span className="nx-ri-pill">{visibleQuotaWindows.length}</span>
           </h3>
           <ul className="nx-ri-list">
-            {visibleQuotaWindows.map((item) => {
-              const percent = compactWindowPercent(item);
-              const roundedUsed = percent === null ? null : Math.round(percent);
-              const roundedRemaining = roundedUsed === null ? null : Math.max(0, Math.min(100, 100 - roundedUsed));
-              const remaining = item.resets_at_ms !== undefined ? compactResetTime(item.resets_at_ms - capturedNow, i18n.language) : null;
-              return (
-                <li
-                  key={`${item.provider_id}:${item.window_id}`}
-                  className="nx-ri-row"
-                  data-quota-window={`${item.provider_id}:${item.window_id}`}
-                  data-measure={item.measure_kind}
-                >
-                  <span className="nx-ri-row-icon">
-                    <ModelIcon driverId={item.provider_id} provider={item.provider_id} size={16} />
-                  </span>
-                  <div className="nx-ri-row-main">
-                    <span className="nx-ri-row-title">
-                      {item.provider_display_name} · {item.window_label}
+            {(() => {
+              const keyCounts = new Map<string, number>();
+              return visibleQuotaWindows.map((item) => {
+                const baseKey = `${item.provider_id}:${item.window_id}`;
+                const count = (keyCounts.get(baseKey) ?? 0) + 1;
+                keyCounts.set(baseKey, count);
+                const itemKey = count > 1 ? `${baseKey}#${count}` : baseKey;
+                const percent = compactWindowPercent(item);
+                const roundedUsed = percent === null ? null : Math.round(percent);
+                const roundedRemaining = roundedUsed === null ? null : Math.max(0, Math.min(100, 100 - roundedUsed));
+                const remaining = item.resets_at_ms !== undefined ? compactResetTime(item.resets_at_ms - capturedNow, i18n.language) : null;
+                return (
+                  <li
+                    key={itemKey}
+                    className="nx-ri-row"
+                    data-quota-window={baseKey}
+                    data-measure={item.measure_kind}
+                  >
+                    <span className="nx-ri-row-icon">
+                      <ModelIcon driverId={item.provider_id} provider={item.provider_id} size={16} />
                     </span>
-                    {percent !== null && roundedUsed !== null && (
-                      <svg
-                        viewBox="0 0 100 6"
-                        preserveAspectRatio="none"
-                        className="nx-usage-hbar"
-                        role="progressbar"
-                        aria-label={`${item.provider_display_name} ${item.window_label}`}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={roundedUsed}
-                      >
-                        <rect className="nx-usage-track" x="0" y="0" width="100" height="6" />
-                        <rect className="nx-usage-hbar-value" x="0" y="0" width={percent} height="6" />
-                      </svg>
-                    )}
-                    <span className="nx-ri-row-sub mono">
-                      {roundedUsed !== null && roundedRemaining !== null
-                        ? t("usageModal.quotaPercentSummary", {
-                            used: roundedUsed,
-                            remaining: roundedRemaining,
-                            defaultValue: `${roundedUsed}% 使用中 · 残り ${roundedRemaining}%`,
-                          })
-                        : item.value_unit === "tokens"
-                          ? `${formatCompactTokenCount(item.used_value)} ${t("usageModal.tokensUnit")}`
-                          : `${tokens(item.used_value)} ${item.value_unit}`}
-                      {remaining && ` · ↻ ${t("usageModal.resetsIn", { time: remaining })}`}
-                    </span>
-                  </div>
-                </li>
-              );
-            })}
+                    <div className="nx-ri-row-main">
+                      <span className="nx-ri-row-title" title={`${item.provider_display_name} · ${item.window_label}`}>
+                        {item.provider_display_name} · {item.window_label}
+                      </span>
+                      {percent !== null && roundedUsed !== null && (
+                        <svg
+                          viewBox="0 0 100 6"
+                          preserveAspectRatio="none"
+                          className="nx-usage-hbar"
+                          role="progressbar"
+                          aria-label={`${item.provider_display_name} ${item.window_label}`}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-valuenow={roundedUsed}
+                        >
+                          <rect className="nx-usage-track" x="0" y="0" width="100" height="6" />
+                          <rect className="nx-usage-hbar-value" x="0" y="0" width={percent} height="6" />
+                        </svg>
+                      )}
+                      <span className="nx-ri-row-sub mono">
+                        {roundedUsed !== null && roundedRemaining !== null
+                          ? t("usageModal.quotaPercentSummary", {
+                              used: roundedUsed,
+                              remaining: roundedRemaining,
+                              defaultValue: `${roundedUsed}% 使用中 · 残り ${roundedRemaining}%`,
+                            })
+                          : item.value_unit === "tokens"
+                            ? `${formatCompactTokenCount(item.used_value)} ${t("usageModal.tokensUnit")}`
+                            : `${tokens(item.used_value)} ${item.value_unit}`}
+                        {remaining && ` · ↻ ${t("usageModal.resetsIn", { time: remaining })}`}
+                      </span>
+                    </div>
+                  </li>
+                );
+              });
+            })()}
           </ul>
         </section>
       )}
