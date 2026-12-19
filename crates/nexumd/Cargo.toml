@@ -20,13 +20,13 @@ hmac.workspace = true
 nexum-contracts.workspace = true
 nexum-core.workspace = true
 nexum-db-inspector.workspace = true
-nexum-drivers = { path = "../nexum-drivers", version = "1.8.0" }
+nexum-drivers = { path = "../nexum-drivers", version = "1.9.0" }
 nexum-extensions.workspace = true
 nexum-harness.workspace = true
 nexum-importer.workspace = true
 nexum-lease.workspace = true
 nexum-remote.workspace = true
-nexum-storage = { path = "../nexum-storage", version = "1.8.0" }
+nexum-storage = { path = "../nexum-storage", version = "1.9.0" }
 nexum-worker.workspace = true
 p256.workspace = true
 qrcode.workspace = true
