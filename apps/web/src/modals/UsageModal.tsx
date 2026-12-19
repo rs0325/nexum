@@ -12,6 +12,7 @@ import type { RpcCaller } from "../daemon-client/rpc-methods";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import { safeRatio } from "../right-pane/UsageQuotaTab";
 import { type ChartSeries, DailyLineChart, QuotaDonut, seriesBrand, TypeStackBar, usageLevel } from "./UsageCharts";
+import "../views/remote-pwa.css";
 import "./usage-modal.css";
 
 /**

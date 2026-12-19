@@ -1,4 +1,5 @@
 import type { SessionSummary, UsageMetricsBucket, UsageSummaryResult, WorkspaceRecord } from "@nexum/rpc-types";
+import usageModalSource from "./UsageModal.tsx?raw";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DaemonRpcError } from "../daemon-client/http";
@@ -814,5 +815,12 @@ describe("UsageModal", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("初回起動直後の遅延ロードでもオーバーレイ用 CSS（remote-pwa.css）が usage-modal.css より先に読み込まれる", () => {
+    const baseCssIdx = usageModalSource.indexOf('import "../views/remote-pwa.css"');
+    const localCssIdx = usageModalSource.indexOf('import "./usage-modal.css"');
+    expect(baseCssIdx).toBeGreaterThanOrEqual(0);
+    expect(localCssIdx).toBeGreaterThan(baseCssIdx);
   });
 });
