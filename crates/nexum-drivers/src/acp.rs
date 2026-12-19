@@ -46,8 +46,11 @@ const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const PERMISSION_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(200);
-/// ACP 権限要求の既定待機タイムアウト（15 分）。
-pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// ACP 権限要求の既定待機タイムアウト。
+///
+/// ユーザー回答を待つ途中で自動キャンセルされないよう既定は無制限（`None`）とし、
+/// ターンキャンセル・ターン終了・セッション停止・接続終了時に即時解放する。
+pub const DEFAULT_PERMISSION_TIMEOUT: Option<Duration> = None;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -62,7 +65,7 @@ pub struct AcpDriver {
     supports_native_resume: bool,
     supports_fork_session: bool,
     home_dir_env: Option<String>,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     runtime_override: Arc<RwLock<DriverRuntimeOverride>>,
 }
 
@@ -106,7 +109,7 @@ impl AcpDriver {
 
     /// 権限要求の待機タイムアウトを上書きする（主にテスト用）。
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
-        self.permission_timeout = timeout;
+        self.permission_timeout = Some(timeout);
         self
     }
 
@@ -1556,7 +1559,7 @@ async fn handle_permission_request(
     is_cancelling_turn: &Arc<AtomicBool>,
     pending_permissions: &PendingPermissionMap,
     event_tx: &mpsc::Sender<NormalizedAgentEvent>,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
 ) {
     if is_shutting_down.load(Ordering::SeqCst) || is_cancelling_turn.load(Ordering::SeqCst) {
         let _ = responder.respond(RequestPermissionResponse::new(
@@ -1635,31 +1638,33 @@ async fn handle_permission_request(
     }
 
     {
-        // ロックを保持したままタイムアウト監視タスクを spawn してからマップへ登録することで、
-        // permission_timeout == Duration::ZERO 時でも map.insert より先に map.remove が走るレースを防ぐ。
+        // ロックを保持したまま必要時のみタイムアウト監視タスクを spawn してからマップへ登録することで、
+        // permission_timeout == Some(Duration::ZERO) 時でも map.insert より先に map.remove が走るレースを防ぐ。
         let mut map = pending_permissions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let timeout_permissions = Arc::clone(pending_permissions);
-        let timeout_attention_id = attention_id.clone();
-        let timeout_handle = tokio::spawn(async move {
-            tokio::time::sleep(permission_timeout).await;
-            let expired = timeout_permissions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&timeout_attention_id);
-            if let Some(pending) = expired {
-                let _ = pending.responder.respond(RequestPermissionResponse::new(
-                    RequestPermissionOutcome::Cancelled,
-                ));
-            }
+        let timeout_handle = permission_timeout.map(|timeout| {
+            let timeout_permissions = Arc::clone(pending_permissions);
+            let timeout_attention_id = attention_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(timeout).await;
+                let expired = timeout_permissions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&timeout_attention_id);
+                if let Some(pending) = expired {
+                    let _ = pending.responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Cancelled,
+                    ));
+                }
+            })
         });
         map.insert(
             attention_id.clone(),
             PendingAcpPermission {
                 responder,
                 options: req.options,
-                timeout_handle: Some(timeout_handle),
+                timeout_handle,
             },
         );
     }
@@ -2761,5 +2766,13 @@ mod tests {
         session.shutdown().await.expect("shutdown");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn acp_default_permission_timeout_is_none() {
+        assert!(
+            DEFAULT_PERMISSION_TIMEOUT.is_none(),
+            "default ACP permission timeout must be None so approval prompts do not auto-cancel"
+        );
     }
 }

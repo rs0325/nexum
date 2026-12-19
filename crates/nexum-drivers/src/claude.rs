@@ -43,8 +43,11 @@ const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const STDIN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 const PERMISSION_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_CONCURRENT_CONTROL_TASKS: usize = 64;
-/// Claude Code CLI 制御プロトコル権限要求・質問の既定待機タイムアウト（5 分）。
-pub const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Claude Code CLI 制御プロトコル権限要求・質問の既定待機タイムアウト。
+///
+/// ユーザー回答を待つ途中で自動拒否・クローズされないよう既定は無制限（`None`）とし、
+/// ターンキャンセルまたはセッション停止時に即時解放する。
+pub const DEFAULT_PERMISSION_TIMEOUT: Option<Duration> = None;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -67,7 +70,7 @@ pub struct ClaudeCliDriver {
     supports_native_resume: bool,
     supports_fork_session: bool,
     home_dir_env: Option<String>,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     runtime_override: Arc<RwLock<DriverRuntimeOverride>>,
 }
 
@@ -111,7 +114,7 @@ impl ClaudeCliDriver {
 
     /// 権限要求・ユーザー質問の待機タイムアウトを上書きする（主にテスト用）。
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
-        self.permission_timeout = timeout;
+        self.permission_timeout = Some(timeout);
         self
     }
 
@@ -298,7 +301,7 @@ struct ClaudeLiveSession {
     announced_external_session_id: Arc<Mutex<Option<String>>>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     active_child_pid: Arc<AtomicU32>,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     pending_attentions: PendingAttentionMap,
     approved_always_tools: ApprovedAlwaysToolsMap,
     is_shutting_down: Arc<AtomicBool>,
@@ -857,7 +860,7 @@ async fn run_claude_turn(
     turn_id: String,
     turn_seq: u64,
     permission_mode: PermissionMode,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     mut cancel_rx: oneshot::Receiver<()>,
     finishing: Arc<AtomicBool>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
@@ -1761,7 +1764,7 @@ async fn handle_control_request(
     turn_id: String,
     turn_seq: u64,
     permission_mode: PermissionMode,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     stdin_tx: mpsc::Sender<String>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     pending_attentions: PendingAttentionMap,
@@ -1907,7 +1910,7 @@ async fn handle_ask_user_question(
     req: ControlCanUseToolRequest,
     turn_id: String,
     turn_seq: u64,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     stdin_tx: mpsc::Sender<String>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     pending_attentions: PendingAttentionMap,
@@ -2042,7 +2045,7 @@ async fn handle_standard_tool_approval(
     turn_id: String,
     turn_seq: u64,
     permission_mode: PermissionMode,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     stdin_tx: mpsc::Sender<String>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     pending_attentions: PendingAttentionMap,
@@ -2223,7 +2226,7 @@ async fn request_user_attention(
     description: Option<String>,
     payload_json: Option<String>,
     options: Vec<AttentionOption>,
-    permission_timeout: Duration,
+    permission_timeout: Option<Duration>,
     event_tx: &mpsc::Sender<NormalizedAgentEvent>,
     pending_attentions: &PendingAttentionMap,
     is_shutting_down: &Arc<AtomicBool>,
@@ -2278,10 +2281,16 @@ async fn request_user_attention(
         return Err("Failed to deliver attention request to UI".to_owned());
     }
 
-    match tokio::time::timeout(permission_timeout, rx).await {
-        Ok(Ok(decision)) => Ok(decision),
-        Ok(Err(_)) => Err("Attention request was cancelled".to_owned()),
-        Err(_) => Err("Permission request timed out".to_owned()),
+    match permission_timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(decision)) => Ok(decision),
+            Ok(Err(_)) => Err("Attention request was cancelled".to_owned()),
+            Err(_) => Err("Permission request timed out".to_owned()),
+        },
+        None => match rx.await {
+            Ok(decision) => Ok(decision),
+            Err(_) => Err("Attention request was cancelled".to_owned()),
+        },
     }
 }
 
@@ -4520,5 +4529,89 @@ fn main() {
             closed_err.to_string().contains("no longer waiting"),
             "unexpected closed message: {closed_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn claude_control既定タイムアウトは無制限で回答まで待機しキャンセルで即時解放される() {
+        assert!(
+            DEFAULT_PERMISSION_TIMEOUT.is_none(),
+            "default permission timeout must be None so user questions do not auto-close"
+        );
+
+        let (tmp_dir, bin) = compile_control_mock_cli("no-default-timeout");
+        // with_permission_timeout を呼ばない既定構成（None）を使用する
+        let driver = ClaudeCliDriver::new(
+            "claude-ctrl-no-timeout",
+            "Claude Ctrl No Timeout",
+            bin.to_string_lossy().into_owned(),
+            vec![],
+        );
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_ctrl_no_timeout".to_owned(),
+                    driver_id: "claude-ctrl-no-timeout".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_wait".to_owned(),
+                prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn");
+
+        let (att_id, _, _, _) = recv_until_attention(&mut rx).await;
+        // 待機中に勝手にタイムアウトせず、回答で解決できること
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        session
+            .resolve_attention(&att_id, AttentionDecision::Approve)
+            .await
+            .expect("resolve attention after wait");
+        let (text, stop, _) = collect_turn_text_and_stop(&mut rx, "turn_wait").await;
+        assert_eq!(stop, TurnStopReason::Completed);
+        assert!(text.contains(r#""behavior":"allow""#));
+
+        // 2 ターン目: タイムアウト無制限のまま待機中に cancel_turn() で即時解放されること
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_wait_cancel".to_owned(),
+                prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn_wait_cancel");
+
+        let (cancel_att_id, _, _, _) = recv_until_attention(&mut rx).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        session.cancel_turn().await.expect("cancel_turn");
+        let (_, cancel_stop, _) = collect_turn_text_and_stop(&mut rx, "turn_wait_cancel").await;
+        assert_eq!(cancel_stop, TurnStopReason::Cancelled);
+        assert!(
+            session
+                .resolve_attention(&cancel_att_id, AttentionDecision::Approve)
+                .await
+                .is_err(),
+            "cancelled attention must be removed from pending map"
+        );
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

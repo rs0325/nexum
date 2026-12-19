@@ -35,7 +35,7 @@ import { Collapsible } from "./Collapsible";
 import type { ContextMenuItem } from "./ContextMenu";
 import { Icon, ModelIcon } from "./icons";
 import { PathPickerInput } from "./PathPickerInput";
-import { sessionTone } from "./sessionTone";
+import { isBlockingPendingAttention, sessionTone } from "./sessionTone";
 import { useAction } from "./useAction";
 import "./sidebar-v15.css";
 import "./sidebar.css";
@@ -368,7 +368,19 @@ export function Sidebar({
     () => (peerGroup?.group ? peerGroup.peer_sessions.filter((r) => activePeerIds.has(r.peer_id)) : NO_PEER_SESSIONS),
     [peerGroup, activePeerIds],
   );
-  const hasRunning = sessions.some((s) => s.status === "running") || peerSessions.some((r) => r.session.status === "running");
+  const blockingAttentionSessions = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of Object.values(attentionItems)) {
+      if (isBlockingPendingAttention(item)) set.add(item.session_id);
+    }
+    for (const { item } of peerGroup?.peer_attentions ?? []) {
+      if (isBlockingPendingAttention(item)) set.add(item.session_id);
+    }
+    return set;
+  }, [attentionItems, peerGroup]);
+  const hasRunning =
+    sessions.some((s) => s.status === "running" && !blockingAttentionSessions.has(s.session_id)) ||
+    peerSessions.some((r) => r.session.status === "running" && !blockingAttentionSessions.has(r.session.session_id));
   const now = useNow(sessions.length + peerSessions.length === 0 ? null : hasRunning ? 1000 : 30_000);
   const closeMenu = useCallback(() => setMenu(null), []);
   const closeProjectModal = useCallback(() => setEditingProject(null), []);
@@ -906,7 +918,7 @@ export function Sidebar({
   // --- 描画 ---------------------------------------------------------------------
 
   const renderSession = (group: SidebarGroup, session: SessionSummary) => {
-    const tone = sessionTone(session, timelines[session.session_id]);
+    const tone = sessionTone(session, timelines[session.session_id], blockingAttentionSessions.has(session.session_id));
     const modelMeta = sessionModelMeta(session);
     const pending = pendingBySession.get(session.session_id) ?? 0;
     const workspace = workspaces[session.workspace_id];
@@ -969,7 +981,17 @@ export function Sidebar({
                 )}
                 <span className="nx-sb-spacer" />
                 {session.status === "running" ? (
-                  <span className="nx-sb-running">{labels.working(now - startedAt)}</span>
+                  tone === "attention" ? (
+                    <span className="nx-sb-waiting" data-tone="attention">
+                      {t("sidebar.waitingForAnswer", { defaultValue: "回答待ち" })}
+                    </span>
+                  ) : tone === "lease-wait" ? (
+                    <span className="nx-sb-waiting" data-tone="lease-wait">
+                      {t("sessionStatus.lease-wait")}
+                    </span>
+                  ) : (
+                    <span className="nx-sb-running">{labels.working(now - startedAt)}</span>
+                  )
                 ) : (
                   <time className="nx-sb-elapsed" dateTime={new Date(lastActivity).toISOString()} title={labels.exact(lastActivity)}>
                     {labels.elapsed(now - lastActivity)}
@@ -1139,7 +1161,7 @@ export function Sidebar({
   ];
 
   const renderPeerSession = ({ peer_id, session }: PeerSessionRecord) => {
-    const tone = sessionTone(session, timelines[session.session_id]);
+    const tone = sessionTone(session, timelines[session.session_id], blockingAttentionSessions.has(session.session_id));
     const modelMeta = sessionModelMeta(session, peer_id);
     const pending = peerPending.get(session.session_id) ?? 0;
     const workspaceLabel = peerWorkspaceNames.get(`${peer_id}:${session.workspace_id}`);
@@ -1177,7 +1199,17 @@ export function Sidebar({
                 {workspaceLabel && <span className="nx-sb-ws-badge">{workspaceLabel}</span>}
                 <span className="nx-sb-spacer" />
                 {session.status === "running" ? (
-                  <span className="nx-sb-running">{labels.working(now - startedAt)}</span>
+                  tone === "attention" ? (
+                    <span className="nx-sb-waiting" data-tone="attention">
+                      {t("sidebar.waitingForAnswer", { defaultValue: "回答待ち" })}
+                    </span>
+                  ) : tone === "lease-wait" ? (
+                    <span className="nx-sb-waiting" data-tone="lease-wait">
+                      {t("sessionStatus.lease-wait")}
+                    </span>
+                  ) : (
+                    <span className="nx-sb-running">{labels.working(now - startedAt)}</span>
+                  )
                 ) : (
                   <time className="nx-sb-elapsed" dateTime={new Date(lastActivity).toISOString()} title={labels.exact(lastActivity)}>
                     {labels.elapsed(now - lastActivity)}

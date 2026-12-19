@@ -302,10 +302,10 @@ function NodeLease({ badge, tone }: { badge: WorkflowLeaseBadge; tone: WorkflowN
 }
 
 /** 稼働中は今回のターン開始からの稼働時間、それ以外は最終出力（なければ最終更新）からの経過時間。ホバーで正確な時刻。 */
-function NodeTiming({ session }: { session: SessionSummary }) {
+function NodeTiming({ session, tone }: { session: SessionSummary; tone: WorkflowNodeTone }) {
   const { t, i18n } = useTranslation();
   const now = useContext(NowContext);
-  const running = session.status === "running";
+  const running = session.status === "running" && tone === "running";
   const at = running
     ? (session.last_turn_started_at_ms ?? session.updated_at_ms)
     : (session.last_output_at_ms ?? session.completed_at_ms ?? session.updated_at_ms);
@@ -379,7 +379,7 @@ function WorkflowNodeCard({ id, data }: NodeProps<FlowNode>) {
         {t(`canvas.tone.${tone}`)}
         {pendingCount > 1 && ` · ${t("canvas.pendingCount", { count: pendingCount })}`}
       </span>
-      {session && <NodeTiming session={session} />}
+      {session && <NodeTiming session={session} tone={tone} />}
     </NodeFrame>
   );
 }
@@ -592,10 +592,9 @@ export default function WorkflowCanvasView({
     });
   }, [view, graphs, scope, viewKey, workspaceId, workspaces, attentionItems, pendingBySession, sessions, nodeTypes]);
 
-  const visibleSessions = nodes.flatMap((n) => (n.data.session ? [n.data.session] : []));
-  const now = useNow(
-    visibleSessions.length === 0 ? null : visibleSessions.some((s) => s.status === "running") ? 1000 : 30_000,
-  );
+  const hasVisibleSessions = nodes.some((n) => n.data.session !== undefined);
+  const hasActivelyRunning = nodes.some((n) => n.data.session?.status === "running" && n.data.tone === "running");
+  const now = useNow(!hasVisibleSessions ? null : hasActivelyRunning ? 1000 : 30_000);
 
   const flushSave = useCallback(() => {
     saveTimer.current = null;

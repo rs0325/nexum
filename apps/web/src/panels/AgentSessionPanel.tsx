@@ -42,7 +42,7 @@ import { setComposerInputMode, usePromptSettings } from "../composer/promptSetti
 import { useVoiceInput } from "../composer/useVoiceInput";
 import { Collapsible } from "../components/Collapsible";
 import { Icon, ModelIcon } from "../components/icons";
-import { sessionTone } from "../components/sessionTone";
+import { isBlockingPendingAttention, sessionTone } from "../components/sessionTone";
 import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
 import { DaemonRpcError, DaemonUnauthorizedError } from "../daemon-client/http";
@@ -403,12 +403,14 @@ export function WorkProgressGroup({
   parts,
   toolCalls,
   live,
+  waitingForAttention = false,
   fallbackStartedAtMs,
   fallbackFinishedAtMs,
 }: {
   parts: WorkPart[];
   toolCalls: Record<string, ToolCallView>;
   live: boolean;
+  waitingForAttention?: boolean;
   fallbackStartedAtMs?: number;
   fallbackFinishedAtMs?: number;
 }) {
@@ -418,7 +420,8 @@ export function WorkProgressGroup({
   const startedAtMs = parts[0].startedAtMs ?? fallbackStartedAtMs;
   const finishTimes = parts.flatMap((part) => (part.updatedAtMs === undefined ? [] : [part.updatedAtMs]));
   const finishedAtMs = finishTimes.length > 0 ? Math.max(...finishTimes) : fallbackFinishedAtMs;
-  const now = useNow(live && startedAtMs !== undefined ? 1000 : null);
+  const activelyLive = live && !waitingForAttention;
+  const now = useNow(activelyLive && startedAtMs !== undefined ? 1000 : null);
   const calls = parts.flatMap((part) => (part.kind === "tool" && toolCalls[part.callId] ? [toolCalls[part.callId]] : []));
   const thoughts = parts.filter((part) => part.kind === "thought").length;
   const errors = calls.filter((call) => call.status === "error").length;
@@ -430,7 +433,12 @@ export function WorkProgressGroup({
     .join(" · ");
 
   let label = summary;
-  if (live && startedAtMs !== undefined) {
+  if (live && waitingForAttention) {
+    label =
+      calls.length > 0
+        ? t("agent.waitingForAnswerDetail", { tools: calls.length })
+        : t("agent.waitingForAnswer");
+  } else if (activelyLive && startedAtMs !== undefined) {
     const time = shortDuration(now - startedAtMs, i18n.resolvedLanguage);
     const latest = calls[calls.length - 1];
     label = latest
@@ -445,7 +453,7 @@ export function WorkProgressGroup({
   }
 
   return (
-    <div className="work-group" data-live={live}>
+    <div className="work-group" data-live={activelyLive} data-waiting={live && waitingForAttention ? "true" : undefined}>
       <button
         type="button"
         className="work-group-toggle"
@@ -454,7 +462,11 @@ export function WorkProgressGroup({
         onClick={() => setOpen((value) => !value)}
       >
         <CollapseChevron open={open} />
-        {live && <span className="work-pulse" aria-hidden="true" />}
+        {live && waitingForAttention ? (
+          <span className="tone-dot" data-tone="attention" aria-hidden="true" />
+        ) : activelyLive ? (
+          <span className="work-pulse" aria-hidden="true" />
+        ) : null}
         <span className="work-group-label">{label}</span>
         {errors > 0 && (
           <span className="tool-badge" data-status="error">
@@ -479,6 +491,8 @@ interface TurnProps {
   turn: TurnView;
   /** 実行中ターンで断片時刻が無い場合の開始時刻。 */
   runningStartedAtMs?: number;
+  /** このターンが現在ユーザー回答待ち（未処理のブロッキング要対応あり）か。 */
+  waitingForAttention?: boolean;
   annotation: GlossaryAnnotation | null;
   renderText: RenderText | undefined;
   previewImage: PreviewImage;
@@ -494,6 +508,7 @@ interface TurnProps {
 function AssistantMessage({
   turn,
   runningStartedAtMs,
+  waitingForAttention = false,
   annotation,
   renderText,
   previewImage,
@@ -537,7 +552,7 @@ function AssistantMessage({
           <CollapseChevron open={open} />
           <span className="message-role">
             {t("agent.assistant")}
-            {turn.running && <span className="tone-dot" data-tone="running" />}
+            {turn.running && <span className="tone-dot" data-tone={waitingForAttention ? "attention" : "running"} />}
           </span>
           {preview && (
             <span id={previewId} className="message-preview">
@@ -566,6 +581,7 @@ function AssistantMessage({
               parts={segment.parts}
               toolCalls={turn.toolCalls}
               live={turn.running && last}
+              waitingForAttention={turn.running && last && waitingForAttention}
               fallbackStartedAtMs={(position === 0 ? turn.startedAtMs : undefined) ?? (last ? runningStartedAtMs : undefined)}
               fallbackFinishedAtMs={last ? turn.finishedAtMs : undefined}
             />
@@ -601,6 +617,7 @@ function AssistantMessage({
 const Turn = memo(function Turn({
   turn,
   runningStartedAtMs,
+  waitingForAttention = false,
   annotation,
   renderText,
   previewImage,
@@ -624,6 +641,7 @@ const Turn = memo(function Turn({
         <AssistantMessage
           turn={turn}
           runningStartedAtMs={runningStartedAtMs}
+          waitingForAttention={waitingForAttention}
           annotation={annotation}
           renderText={renderText}
           previewImage={previewImage}
@@ -829,6 +847,15 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const { store, connection } = useCore();
   const session = useCoreState((s) => selectAnySession(s, sessionId));
   const peerRecord = useCoreState((s) => s.peerSessions[sessionId]);
+  const hasPendingAttention = useCoreState((s) =>
+    s.peerSessions[sessionId]
+      ? Object.values(s.peerAttentions).some(
+          ({ item }) => item.session_id === sessionId && isBlockingPendingAttention(item),
+        )
+      : Object.values(s.attentionItems).some(
+          (item) => item.session_id === sessionId && isBlockingPendingAttention(item),
+        ),
+  );
   const timeline = useCoreState((s) => s.sessionTurns[sessionId]);
   const loadError = useCoreState((s) => s.sessionLoadErrors[sessionId]);
   const hydrated = useCoreState((s) => s.hydrated);
@@ -1297,8 +1324,10 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     );
   }
 
-  const tone = sessionTone(session, timeline);
+  const tone = sessionTone(session, timeline, hasPendingAttention);
   const running = session.status === "running";
+  const waitingForAttention = running && tone === "attention";
+  const activelyWorking = running && tone === "running";
   const usage = timeline ? totalUsage(timeline) : null;
   const contextUsage = timeline ? latestContextUsage(timeline) : null;
   const harnessModel = parseHarnessModelOverride(session.driver_id, session.model_override);
@@ -1534,7 +1563,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
             {effective.effortLabel}
           </span>
         </span>
-        <SessionTiming running={running} startedAtMs={session.last_turn_started_at_ms} lastOutputAtMs={session.last_output_at_ms} />
+        <SessionTiming running={activelyWorking} startedAtMs={session.last_turn_started_at_ms} lastOutputAtMs={session.last_output_at_ms} />
         <span className="tone-badge" data-tone={tone}>
           {t(`sessionStatus.${tone}`)}
         </span>
@@ -1639,6 +1668,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                     key={`${sessionId}:${item.turnId}`}
                     turn={timeline.turns[item.turnId]}
                     runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
+                    waitingForAttention={timeline.turns[item.turnId].running && waitingForAttention}
                     annotation={annotation}
                     renderText={renderText}
                     previewImage={previewImage}

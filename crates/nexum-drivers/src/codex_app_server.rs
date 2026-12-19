@@ -49,8 +49,11 @@ const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ATTENTION_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_TOOL_SUMMARY_CHARS: usize = 240;
 
-/// 双方向承認・ユーザー入力リクエストの既定タイムアウト（5 分）。
-pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// 双方向承認・ユーザー入力リクエストの既定待機タイムアウト。
+///
+/// ユーザー回答を待つ途中で自動拒否・クローズされないよう既定は無制限（`None`）とし、
+/// ターンキャンセル・セッション停止・サーバー側外部解決時に即時解放する。
+pub const DEFAULT_APPROVAL_TIMEOUT: Option<Duration> = None;
 
 const CLIENT_INFO_NAME: &str = "codex-app-server-client";
 
@@ -68,7 +71,7 @@ pub struct CodexAppServerDriver {
     supports_native_resume: bool,
     supports_fork_session: bool,
     home_dir_env: Option<String>,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
     runtime_override: Arc<RwLock<DriverRuntimeOverride>>,
 }
 
@@ -112,7 +115,7 @@ impl CodexAppServerDriver {
 
     /// 承認・ユーザー入力リクエストの待機タイムアウトを上書きする（主にテスト用）。
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
-        self.approval_timeout = timeout;
+        self.approval_timeout = Some(timeout);
         self
     }
 
@@ -380,6 +383,8 @@ struct PendingAttention {
 struct AttentionRegistry {
     pending: HashMap<String, PendingAttention>,
     resolved_server_requests: HashSet<String>,
+    /// リーダー終了またはセッション停止により新規待機登録を受け付けない状態。
+    closed: bool,
 }
 
 type AttentionRegistryLock = Arc<std::sync::Mutex<AttentionRegistry>>;
@@ -425,7 +430,7 @@ struct SharedTransport {
     session_file_approved: AtomicBool,
     is_shutting_down: AtomicBool,
     is_cancelling_turn: AtomicBool,
-    approval_timeout: Duration,
+    approval_timeout: Option<Duration>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     server_req_semaphore: Arc<Semaphore>,
 }
@@ -590,6 +595,20 @@ impl SharedTransport {
         reg.resolved_server_requests.clear();
     }
 
+    /// トランスポート終了・シャットダウン時にレジストリをクローズし、待機中の全項目を解放する。
+    fn close_attentions(&self) {
+        let drained: Vec<PendingAttention> = {
+            let mut reg = self
+                .attention_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            reg.closed = true;
+            reg.resolved_server_requests.clear();
+            reg.pending.drain().map(|(_, entry)| entry).collect()
+        };
+        drop(drained);
+    }
+
     fn mark_server_request_resolved(&self, request_id: &Value) {
         let target_key = canonical_request_id_key(request_id);
         let mut reg = self
@@ -652,7 +671,7 @@ impl CodexAppServerLiveSession {
         working_dir: PathBuf,
         spec: SessionStartSpec,
         event_tx: mpsc::Sender<NormalizedAgentEvent>,
-        approval_timeout: Duration,
+        approval_timeout: Option<Duration>,
         child_pid_val: u32,
         mut child: Option<Child>,
         mut stderr_handle: Option<JoinHandle<String>>,
@@ -722,7 +741,7 @@ impl CodexAppServerLiveSession {
             Ok(thread_id) => thread_id,
             Err(err) => {
                 transport.is_shutting_down.store(true, Ordering::SeqCst);
-                transport.cancel_attentions_for_turn(None);
+                transport.close_attentions();
                 transport.fail_all_pending_rpc();
                 writer_handle.abort();
                 reader_handle.abort();
@@ -1191,7 +1210,7 @@ impl LiveSession for CodexAppServerLiveSession {
                     self.transport
                         .is_shutting_down
                         .store(true, Ordering::SeqCst);
-                    self.transport.cancel_attentions_for_turn(None);
+                    self.transport.close_attentions();
                     self.transport.fail_all_pending_rpc();
                     let (writer_handle, reader_handle, child, stderr_handle) = {
                         let mut guard = self.state.lock().await;
@@ -1211,9 +1230,11 @@ impl LiveSession for CodexAppServerLiveSession {
                         &self.child_pid,
                     )
                     .await;
+                    self.transport.close_attentions();
                 }
             }
 
+            self.transport.cancel_attentions_for_turn(None);
             self.transport
                 .is_cancelling_turn
                 .store(false, Ordering::SeqCst);
@@ -1258,7 +1279,7 @@ impl LiveSession for CodexAppServerLiveSession {
             self.transport
                 .is_shutting_down
                 .store(true, Ordering::SeqCst);
-            self.transport.cancel_attentions_for_turn(None);
+            self.transport.close_attentions();
 
             let (active_turn, writer_handle, reader_handle, child, stderr_handle) = {
                 let mut guard = self.state.lock().await;
@@ -1296,6 +1317,7 @@ impl LiveSession for CodexAppServerLiveSession {
                 &self.child_pid,
             )
             .await;
+            self.transport.close_attentions();
             Ok(())
         })
     }
@@ -1415,7 +1437,7 @@ where
         }
     }
 
-    transport.cancel_attentions_for_turn(None);
+    transport.close_attentions();
     transport.fail_all_pending_rpc();
     if !transport.is_shutting_down.load(Ordering::Acquire) {
         transport.finish_active_turn_signal(TurnStopReason::Error);
@@ -2338,6 +2360,19 @@ async fn handle_tool_request_user_input(
         .await;
 }
 
+struct PendingCodexAttentionGuard {
+    registry: AttentionRegistryLock,
+    attention_id: String,
+}
+
+impl Drop for PendingCodexAttentionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = self.registry.lock() {
+            reg.pending.remove(&self.attention_id);
+        }
+    }
+}
+
 /// Inbox へ `AttentionRequired` を送出してユーザー応答を待機する。
 ///
 /// サーバー側の `serverRequest/resolved` で外部解決された場合は `AttentionOutcome::ResolvedExternally`、
@@ -2365,6 +2400,12 @@ async fn request_user_attention(
             .attention_registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reg.closed
+            || transport.is_shutting_down.load(Ordering::Acquire)
+            || transport.is_cancelling_turn.load(Ordering::Acquire)
+        {
+            return AttentionOutcome::Cancelled;
+        }
         if reg.resolved_server_requests.contains(&request_id_key) {
             return AttentionOutcome::ResolvedExternally;
         }
@@ -2379,6 +2420,10 @@ async fn request_user_attention(
             },
         );
     }
+    let _guard = PendingCodexAttentionGuard {
+        registry: Arc::clone(&transport.attention_registry),
+        attention_id: attention_id.clone(),
+    };
 
     let send_res = tokio::time::timeout(
         ATTENTION_EVENT_SEND_TIMEOUT,
@@ -2398,27 +2443,31 @@ async fn request_user_attention(
     .await;
 
     if send_res.is_err() || matches!(send_res, Ok(Err(_))) {
-        if let Ok(mut reg) = transport.attention_registry.lock() {
-            reg.pending.remove(&attention_id);
-        }
         return AttentionOutcome::ChannelUnavailable;
     }
 
-    match tokio::time::timeout(transport.approval_timeout, rx).await {
-        Ok(Ok(decision)) => AttentionOutcome::Decision(decision),
-        Ok(Err(_)) => {
-            if resolved_externally.load(Ordering::Acquire) {
-                AttentionOutcome::ResolvedExternally
-            } else {
-                AttentionOutcome::Cancelled
+    match transport.approval_timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(decision)) => AttentionOutcome::Decision(decision),
+            Ok(Err(_)) => {
+                if resolved_externally.load(Ordering::Acquire) {
+                    AttentionOutcome::ResolvedExternally
+                } else {
+                    AttentionOutcome::Cancelled
+                }
             }
-        }
-        Err(_) => {
-            if let Ok(mut reg) = transport.attention_registry.lock() {
-                reg.pending.remove(&attention_id);
+            Err(_) => AttentionOutcome::TimedOut,
+        },
+        None => match rx.await {
+            Ok(decision) => AttentionOutcome::Decision(decision),
+            Err(_) => {
+                if resolved_externally.load(Ordering::Acquire) {
+                    AttentionOutcome::ResolvedExternally
+                } else {
+                    AttentionOutcome::Cancelled
+                }
             }
-            AttentionOutcome::TimedOut
-        }
+        },
     }
 }
 
@@ -3123,13 +3172,14 @@ mod tests {
 
     async fn spawn_mock_session(
         spec: SessionStartSpec,
-        approval_timeout: Duration,
+        approval_timeout: impl Into<Option<Duration>>,
         server_fn: impl FnOnce(MockServerIo) -> BoxFuture<'static, ()> + Send + 'static,
     ) -> (
         CodexAppServerLiveSession,
         mpsc::Receiver<NormalizedAgentEvent>,
         JoinHandle<()>,
     ) {
+        let approval_timeout = approval_timeout.into();
         let (client_to_server_w, server_from_client_r) = tokio::io::duplex(64 * 1024);
         let (server_to_client_w, client_from_server_r) = tokio::io::duplex(64 * 1024);
         let (_, server_w) = tokio::io::split(server_to_client_w);
@@ -4848,5 +4898,183 @@ mod tests {
             .err()
             .expect("must reject disabled driver");
         assert!(matches!(disabled_err, DriverError::Unavailable(_)));
+    }
+
+    #[tokio::test]
+    async fn default_approval_timeout_is_none_and_waits_for_user_response() {
+        assert!(
+            DEFAULT_APPROVAL_TIMEOUT.is_none(),
+            "default approval timeout must be None so user input prompts do not auto-close"
+        );
+
+        let (session, mut rx, server_handle) = spawn_mock_session(
+            make_spec(PermissionMode::ApprovalRequired, None, None),
+            DEFAULT_APPROVAL_TIMEOUT,
+            |mut io| {
+                Box::pin(async move {
+                    perform_mock_handshake(&mut io, "thr_no_timeout", false).await;
+                    let turn_req = io.read_msg().await;
+                    io.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": turn_req["id"],
+                        "result": { "turn": { "id": "turn_remote_1", "status": "inProgress" } }
+                    }))
+                    .await;
+                    io.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 91,
+                        "method": "item/tool/requestUserInput",
+                        "params": {
+                            "questions": [{
+                                "id": "q1",
+                                "header": "確認",
+                                "question": "続行しますか？",
+                                "options": [{ "label": "はい", "description": "処理を続行します" }]
+                            }]
+                        }
+                    }))
+                    .await;
+                    let resp = io.read_msg().await;
+                    assert_eq!(resp["id"], 91);
+                    assert_eq!(resp["result"]["answers"]["q1"]["answers"][0], "はい");
+                    io.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": { "turn": { "id": "turn_remote_1", "status": "completed" } }
+                    }))
+                    .await;
+                })
+            },
+        )
+        .await;
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_1".to_owned(),
+                prompt: "ask".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn");
+
+        let mut att_id = None;
+        while let Some(ev) = rx.recv().await {
+            if let NormalizedAgentEvent::AttentionRequired { attention_id, .. } = ev {
+                att_id = Some(attention_id);
+                break;
+            }
+        }
+        let att_id = att_id.expect("attention required");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        session
+            .resolve_attention(
+                &att_id,
+                AttentionDecision::SelectOption {
+                    option_id: "はい".to_owned(),
+                },
+            )
+            .await
+            .expect("resolve attention");
+
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, NormalizedAgentEvent::TurnFinished { .. }) {
+                break;
+            }
+        }
+        session.shutdown().await.expect("shutdown");
+        server_handle.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn server_eof_closes_attention_registry_and_unblocks_indefinite_wait() {
+        let (session, mut rx, server_handle) = spawn_mock_session(
+            make_spec(PermissionMode::ApprovalRequired, None, None),
+            DEFAULT_APPROVAL_TIMEOUT,
+            |mut io| {
+                Box::pin(async move {
+                    perform_mock_handshake(&mut io, "thr_eof_close", false).await;
+                    let turn_req = io.read_msg().await;
+                    io.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": turn_req["id"],
+                        "result": { "turn": { "id": "turn_remote_eof", "status": "inProgress" } }
+                    }))
+                    .await;
+                    io.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 92,
+                        "method": "item/tool/requestUserInput",
+                        "params": {
+                            "questions": [{
+                                "id": "q_eof",
+                                "header": "確認",
+                                "question": "切断時に解放されますか？",
+                                "options": [{ "label": "はい" }]
+                            }]
+                        }
+                    }))
+                    .await;
+                    // サーバー側が応答を待たずに EOF で異常終了するケースを模擬
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                })
+            },
+        )
+        .await;
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_eof".to_owned(),
+                prompt: "ask".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn");
+
+        let mut saw_attention = false;
+        let mut stop_reason = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("must not hang on EOF")
+        {
+            match ev {
+                NormalizedAgentEvent::AttentionRequired { .. } => saw_attention = true,
+                NormalizedAgentEvent::TurnFinished {
+                    stop_reason: reason,
+                    ..
+                } => {
+                    stop_reason = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_attention);
+        assert_eq!(stop_reason, Some(TurnStopReason::Error));
+        server_handle.await.expect("server join");
+
+        // EOF 後にレジストリが closed となり、遅延した request_user_attention もハングせず即 Cancelled になること
+        assert!(
+            session
+                .transport
+                .attention_registry
+                .lock()
+                .expect("lock")
+                .closed
+        );
+        let late_outcome = request_user_attention(
+            &session.transport,
+            &json!(999),
+            AttentionKind::ClarificationQuestion,
+            "late",
+            None,
+            None,
+            None,
+            vec![],
+            PendingAttentionKind::UserInputQuestion,
+        )
+        .await;
+        assert!(matches!(late_outcome, AttentionOutcome::Cancelled));
+
+        session.shutdown().await.expect("shutdown");
     }
 }

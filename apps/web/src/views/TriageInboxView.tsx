@@ -3,7 +3,7 @@ import type { AttentionDecision, AttentionItem, SessionSummary } from "@nexum/rp
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import brand from "virtual:nexum-brand";
-import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent } from "../components/attention";
+import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent, usesApproval } from "../components/attention";
 import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
 import {
@@ -14,6 +14,7 @@ import {
   useCoreState,
   type SessionTimeline,
 } from "../core-store";
+import { extractAttentionDetails, type AttentionDetailView } from "./attentionPayload";
 
 const ALL_WORKSPACES = "";
 const REPLY_ID_PREFIX = "reply:";
@@ -64,19 +65,44 @@ function PeerBadge({ record }: { record: { peer_id: string; peer_name: string } 
   );
 }
 
-/** ユーザーに見せるべき `payload_json` を持つか判定する（非ブロッキング内部フラグのみの項目は非表示）。 */
-function hasVisiblePayload(item: AttentionItem): boolean {
-  if (!item.payload_json || item.kind === "secret_input") return false;
-  if (item.kind !== "agent_task") return true;
-  try {
-    const parsed: unknown = JSON.parse(item.payload_json);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return Object.keys(parsed).some((key) => key !== "non_blocking");
-    }
-  } catch {
-    // JSON として解釈できない場合は従来どおり表示する。
-  }
-  return true;
+/** `payload_json` から抽出したユーザー向けの構造化詳細を表示する（生 JSON は出力しない）。 */
+function AttentionStructuredPayload({ details }: { details: AttentionDetailView }) {
+  const { t } = useTranslation();
+  return (
+    <div className="inbox-payload" data-testid="inbox-structured-payload">
+      {details.dangerous && (
+        <span className="tone-badge" data-tone="error">
+          {t("inbox.payload.dangerous")}
+        </span>
+      )}
+      {details.fields.length > 0 && (
+        <dl className="inbox-payload-fields">
+          {details.fields.map((field) => (
+            <div key={`${field.labelKey}:${field.value}`} className="inbox-payload-field">
+              <dt>{t(`inbox.payload.${field.labelKey}`)}</dt>
+              <dd className={field.mono ? "mono" : undefined}>
+                {field.labelKey === "activeHolders" && field.count !== undefined
+                  ? t("inbox.payload.activeHoldersCount", { count: field.count })
+                  : field.value}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {details.blocks.map((block) => (
+        <div key={block.labelKey} className="inbox-payload-block">
+          <span className="inbox-payload-label">{t(`inbox.payload.${block.labelKey}`)}</span>
+          <pre className="code">{block.content}</pre>
+        </div>
+      ))}
+      {details.extraParams && (
+        <details className="inbox-payload-extra">
+          <summary>{t("inbox.payload.parameters")}</summary>
+          <pre className="code">{details.extraParams}</pre>
+        </details>
+      )}
+    </div>
+  );
 }
 
 function useElapsedClock(): number {
@@ -279,6 +305,17 @@ function AttentionDetail({
   const workspace = useCoreState((s) => selectAnyWorkspace(s, item.workspace_id));
   const peerRecord = useCoreState((s) => s.peerAttentions[item.attention_id]);
   const isPending = item.status === "pending";
+  const payloadDetails = useMemo(() => extractAttentionDetails(item), [item]);
+  const optionNotes = useMemo(
+    () =>
+      !usesApproval(item)
+        ? item.options.filter((option) => {
+            const desc = option.description?.trim();
+            return Boolean(desc && desc !== option.label.trim());
+          })
+        : [],
+    [item],
+  );
   return (
     <article className="inbox-detail" aria-label={item.title}>
       <button type="button" className="button inbox-back" onClick={onBack}>
@@ -306,8 +343,10 @@ function AttentionDetail({
           <span className="tag accent">{t("inbox.blocked", { count: item.blocked_downstream_count })}</span>
         )}
       </header>
-      {item.description && <p className="inbox-description">{item.description}</p>}
-      {hasVisiblePayload(item) && <pre className="code">{item.payload_json}</pre>}
+      {item.description && !payloadDetails?.hideRawJsonDescription && (
+        <p className="inbox-description">{item.description}</p>
+      )}
+      {payloadDetails && <AttentionStructuredPayload key={item.attention_id} details={payloadDetails} />}
       {error && (
         <p className="form-error mono" role="alert">
           {error}
@@ -319,6 +358,24 @@ function AttentionDetail({
             <SecretInput key={item.attention_id} onSubmit={(value) => onDecide({ kind: "secret_response", value })} />
           ) : (
             <>
+              {optionNotes.length > 0 && (
+                <dl className="inbox-option-notes">
+                  {optionNotes.map((option, index) => {
+                    const label =
+                      item.kind === "agent_task" &&
+                      option.option_id === "acknowledge" &&
+                      (!option.label || option.label === "Acknowledge" || option.label === "確認済み")
+                        ? t("attention.acknowledge")
+                        : option.label;
+                    return (
+                      <div key={`${option.option_id}:${index}`} className="inbox-option-note">
+                        <dt>{label}</dt>
+                        <dd>{option.description}</dd>
+                      </div>
+                    );
+                  })}
+                </dl>
+              )}
               <AttentionQuickActions item={item} pending={pending} onDecide={(d) => void onDecide(d)} showKeys />
               {(item.kind === "clarification_question" || item.kind === "agent_task") && (
                 <TextReply key={item.attention_id} pending={pending} onSubmit={(text) => onDecide({ kind: "text_response", text })} />
