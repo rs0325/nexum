@@ -8,6 +8,16 @@ Nexum は **SimVer（`MAJOR.MINOR`）** でバージョンを管理していま�
 
 ---
 
+## `1.9` — 2026-12-19
+
+- **AGY (ACP) 起動引数・認証判定・モデル適用とワーカーエラー伝播の修正（#269）**:
+  - `acp:agy` プリセットの起動引数を `["--acp"]` から実サブコマンドの `["acp"]` へ修正し、AGY セッション送信時に起動即終了して「内部エラー」となる不具合を解消。
+  - `acp:agy` の認証状態判定で `agy login --status` を優先判定するよう改め、共有ディレクトリ配下の既存ファイルのみによる誤陽性 `Authenticated` を防止。
+  - `AcpDriver` で ACP の `AUTH_REQUIRED`（`-32000`）を `ErrorCode::Unauthorized` へ写像、実行ファイル解決（`find_executable`）と未存在時の `DriverError::Unavailable` 写像、およびエージェントが `config_options` に `model` を公開する場合の `session/set_config_option` 適用（新規・再開双方）を実装。
+  - デタッチワーカー（`nexum-worker` ⇄ `nexumd`）間で `DriverError::error_code()` を構造化エラーコードとして保持・復元するようにし、`unauthorized` / `secret_not_configured` / `driver_unavailable` 等が一律「内部エラー」に丸め込まれないよう修正。また、ローカルセッションの `unauthorized` 時にも UI から「プロバイダー設定を開く」導線を表示するよう改善。
+
+---
+
 ## `1.8` — 2026-12-19
 
 - **Claude Code 双方向ツール承認・質問 → Inbox 連携（#252）**: `--permission-prompt-tool stdio` による `control_request` / `control_response` に対応し、ツール実行承認や `AskUserQuestion` を Nexum Inbox から双方向に承認・拒否・回答可能に（危険コマンド検査・キャンセル連動・タイムアウト安全中断対応）。
