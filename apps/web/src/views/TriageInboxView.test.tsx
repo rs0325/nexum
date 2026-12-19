@@ -545,4 +545,86 @@ describe("TriageInboxView", () => {
     expect(within(detail()).getByText("非ブロッキング確認タスク")).toBeTruthy();
     expect(screen.queryByText("項目を選択してください。")).toBeNull();
   });
+
+  it("確認質問では AskUserQuestion 等の内部 payload_json を生 JSON 表示せず、選択肢の説明を読みやすく表示する", async () => {
+    const { resolved } = await setup([
+      attention("ask_1", {
+        kind: "clarification_question",
+        title: "水車を回せるようにしますか？",
+        description: "Question 1/3",
+        payload_json: JSON.stringify({
+          request_id: "req-ask-001",
+          tool_name: "AskUserQuestion",
+          question_index: 0,
+          total_questions: 3,
+          question: { header: "水車", question: "水車を回せるようにしますか？" },
+        }),
+        options: [
+          { option_id: "no", label: "回らない (推奨)", description: "流れのある水のみで回転します", tone: "approve_once" },
+          { option_id: "yes", label: "回る", description: "静水面でも回転を許可します", tone: "neutral" },
+        ],
+      }),
+    ]);
+
+    expect(detail().querySelector("pre.code")).toBeNull();
+    expect(detail().textContent).not.toContain("request_id");
+    expect(detail().textContent).not.toContain("AskUserQuestion");
+    expect(within(detail()).getByText("Question 1/3")).toBeTruthy();
+    expect(within(detail()).getByText("流れのある水のみで回転します")).toBeTruthy();
+    expect(within(detail()).getByText("静水面でも回転を許可します")).toBeTruthy();
+
+    fireEvent.click(within(detail()).getByRole("button", { name: /回らない \(推奨\)/ }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(resolved).toEqual([{ attention_id: "ask_1", decision: { kind: "select_option", option_id: "no" } }]);
+  });
+
+  it("ツール承認では内部 ID の生 JSON を出さず、コマンド・作業ディレクトリ・危険バッジを構造化表示する", async () => {
+    await setup([
+      attention("cmd_1", {
+        kind: "tool_approval",
+        title: "コマンド実行: cargo test --workspace",
+        description: "ワークスペースのテストを実行します",
+        payload_json: JSON.stringify({
+          request_method: "item/commandExecution/requestApproval",
+          command: "cargo test --workspace",
+          cwd: "/workspace/repo",
+          dangerous: true,
+          item_id: "item_internal_777",
+        }),
+      }),
+    ]);
+
+    expect(detail().textContent).not.toContain("request_method");
+    expect(detail().textContent).not.toContain("item_internal_777");
+    expect(within(detail()).getByText("危険な操作")).toBeTruthy();
+    expect(within(detail()).getByText("作業ディレクトリ")).toBeTruthy();
+    expect(within(detail()).getByText("/workspace/repo")).toBeTruthy();
+    expect(within(detail()).getByText("コマンド")).toBeTruthy();
+    expect(detail().querySelector("pre.code")!.textContent).toBe("cargo test --workspace");
+  });
+
+  it("破損した payload_json や秘密入力の payload_json も生文字列として露出しない", async () => {
+    await setup([
+      attention("bad_1", {
+        kind: "tool_approval",
+        blocked_downstream_count: 1,
+        title: "破損テスト",
+        payload_json: "{not-valid-json",
+      }),
+      attention("sec_1", {
+        kind: "secret_input",
+        title: "トークン入力",
+        payload_json: JSON.stringify({ request_id: "hidden-req", hint: "should-not-leak" }),
+      }),
+    ]);
+
+    expect(detail().querySelector("pre.code")).toBeNull();
+    expect(detail().textContent).not.toContain("not-valid-json");
+
+    fireEvent.click(screen.getByRole("button", { name: /^トークン入力/ }));
+    expect(detail().querySelector("pre.code")).toBeNull();
+    expect(detail().textContent).not.toContain("should-not-leak");
+  });
 });

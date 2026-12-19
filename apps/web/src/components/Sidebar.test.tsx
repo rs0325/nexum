@@ -1198,4 +1198,80 @@ describe("Sidebar PC グループ", () => {
     fireEvent.change(search(), { target: { value: "zzz-nothing" } });
     expect(screen.getByText("一致するセッションはありません。")).toBeTruthy();
   });
+
+  it("未処理の質問・承認待ちがある実行中セッションは「作業中」ではなく「回答待ち」と要対応ドットを表示し、解決後は作業中へ戻す", async () => {
+    const { store } = await renderSidebar({
+      "attention.list": () => ({
+        items: [
+          {
+            attention_id: "att_q1",
+            workspace_id: "w1",
+            session_id: "s1",
+            kind: "clarification_question",
+            status: "pending",
+            title: "続行しますか？",
+            options: [],
+            blocked_downstream_count: 0,
+            created_at_ms: NOW,
+          },
+        ],
+      }),
+    });
+
+    const fix = card("Fix login");
+    expect(within(fix).getByText("回答待ち")).toBeTruthy();
+    expect(within(fix).queryByText(/^作業中 /)).toBeNull();
+    expect(fix.querySelector(".tone-dot")?.getAttribute("data-tone")).toBe("attention");
+
+    act(() => {
+      store.onEnvelope({
+        seq_id: 2,
+        timestamp_ms: NOW + 1000,
+        event: {
+          type: "attention_updated",
+          item: {
+            attention_id: "att_q1",
+            workspace_id: "w1",
+            session_id: "s1",
+            kind: "clarification_question",
+            status: "resolved",
+            title: "続行しますか？",
+            options: [],
+            blocked_downstream_count: 0,
+            created_at_ms: NOW,
+            resolved_at_ms: NOW + 1000,
+          },
+        },
+      });
+    });
+
+    expect(within(fix).queryByText("回答待ち")).toBeNull();
+    expect(within(fix).getByText(/^作業中 /)).toBeTruthy();
+    expect(fix.querySelector(".tone-dot")?.getAttribute("data-tone")).toBe("running");
+
+    // 非ブロッキングの agent_task では回答待ちに切り替えず作業中を維持する
+    act(() => {
+      store.onEnvelope({
+        seq_id: 3,
+        timestamp_ms: NOW + 2000,
+        event: {
+          type: "attention_created",
+          item: {
+            attention_id: "att_nb",
+            workspace_id: "w1",
+            session_id: "s1",
+            kind: "agent_task",
+            status: "pending",
+            title: "進捗確認タスク",
+            payload_json: JSON.stringify({ non_blocking: true }),
+            options: [],
+            blocked_downstream_count: 0,
+            created_at_ms: NOW + 2000,
+          },
+        },
+      });
+    });
+    expect(within(fix).queryByText("回答待ち")).toBeNull();
+    expect(within(fix).getByText(/^作業中 /)).toBeTruthy();
+  });
 });

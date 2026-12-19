@@ -387,6 +387,10 @@
   white-space: nowrap;
 }
 
+.work-group[data-waiting="true"] .work-group-label {
+  color: var(--nx-status-attention);
+}
+
 .work-group-toggle .tool-badge {
   margin-left: 0;
 }

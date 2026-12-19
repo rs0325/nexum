@@ -1762,5 +1762,166 @@ describe("AgentSessionPanel", () => {
       await waitFor(() => expect(screen.getByText("質問-1")).toBeTruthy());
       expect(timelineEl.scrollTop).toBe(0);
     });
+
+    it("質問の回答待ち中はヘッダと作業経過を「作業中」にせず「回答待ち / 要対応」とし、回答後に作業中へ戻す", async () => {
+      const baseMs = Date.now() - 12_000;
+      const events = [
+        { ...persisted(1, { kind: "user_message", turn_id: "t1", content: "確認して" }), created_at_ms: baseMs },
+        { ...persisted(2, { kind: "turn_started", turn_id: "t1" }), created_at_ms: baseMs },
+        { ...persisted(3, { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "AskUserQuestion", arguments_json: "{}" }), created_at_ms: baseMs },
+        {
+          ...persisted(4, { kind: "attention_required", turn_id: "t1", attention_id: "att_q1", reason: "question", title: "仕様を確認しますか？" }),
+          created_at_ms: baseMs + 500,
+        },
+      ];
+      const { store } = await mount("claude-cli", {
+        overrides: { status: "running", last_turn_started_at_ms: baseMs },
+        events,
+      });
+
+      act(() => {
+        store.onEnvelope({
+          seq_id: 10,
+          timestamp_ms: baseMs + 600,
+          event: {
+            type: "attention_created",
+            item: {
+              attention_id: "att_q1",
+              workspace_id: "w1",
+              session_id: "s1",
+              turn_id: "t1",
+              kind: "clarification_question",
+              status: "pending",
+              title: "仕様を確認しますか？",
+              options: [],
+              blocked_downstream_count: 0,
+              created_at_ms: baseMs + 600,
+            },
+          },
+        });
+      });
+
+      await waitFor(() => expect(screen.getByRole("button", { name: "回答待ち（ツール 1 件）" })).toBeTruthy());
+      const workGroup = document.querySelector<HTMLElement>(".work-group")!;
+      expect(workGroup.getAttribute("data-waiting")).toBe("true");
+      expect(workGroup.getAttribute("data-live")).toBe("false");
+      expect(workGroup.querySelector(".work-pulse")).toBeNull();
+      expect(document.querySelector('[data-timing="running"]')).toBeNull();
+      expect(document.querySelector(".agent-header .tone-badge")?.textContent).toBe("要対応");
+
+      // 回答後は同一ターン内でも即座に作業中へ復帰する
+      act(() => {
+        store.onEnvelope({
+          seq_id: 11,
+          timestamp_ms: baseMs + 2000,
+          event: {
+            type: "attention_updated",
+            item: {
+              attention_id: "att_q1",
+              workspace_id: "w1",
+              session_id: "s1",
+              turn_id: "t1",
+              kind: "clarification_question",
+              status: "resolved",
+              title: "仕様を確認しますか？",
+              options: [],
+              blocked_downstream_count: 0,
+              created_at_ms: baseMs + 600,
+              resolved_at_ms: baseMs + 2000,
+            },
+          },
+        });
+      });
+
+      await waitFor(() => expect(screen.getByRole("button", { name: /^作業中 / })).toBeTruthy());
+      expect(workGroup.getAttribute("data-waiting")).toBeNull();
+      expect(workGroup.getAttribute("data-live")).toBe("true");
+      expect(workGroup.querySelector(".work-pulse")).not.toBeNull();
+      expect(document.querySelector('[data-timing="running"]')).not.toBeNull();
+      expect(document.querySelector(".agent-header .tone-badge")?.textContent).toBe("実行中");
+    });
+
+    it("接続先ピアセッションでも peerAttentions の未処理要対応を検知して「回答待ち / 要対応」を表示する", async () => {
+      const baseMs = Date.now() - 12_000;
+      const remoteSession = session("peer::pc_b::s9", "codex", {
+        workspace_id: "peer::pc_b::w9",
+        status: "running",
+        last_turn_started_at_ms: baseMs,
+      });
+      const events: PersistedSessionEvent[] = [
+        { seq_id: 1, session_id: remoteSession.session_id, created_at_ms: baseMs, event: { kind: "user_message", turn_id: "t1", content: "リモート確認" } },
+        { seq_id: 2, session_id: remoteSession.session_id, created_at_ms: baseMs, event: { kind: "turn_started", turn_id: "t1" } },
+        {
+          seq_id: 3,
+          session_id: remoteSession.session_id,
+          created_at_ms: baseMs,
+          event: { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "AskUserQuestion", arguments_json: "{}" },
+        },
+      ];
+      const peerBase = peerHandlers(remoteSession);
+      const { store } = await mountPanel(
+        {
+          ...peerBase,
+          "session.list": () => ({ sessions: [] }),
+          "session.events": () => ({ events, has_more: false }),
+          "harness.list": () => ({ harnesses: [], providers: PROVIDERS }),
+          "provider.connections.list": () => ({ providers: CONNECTIONS, checked_at_ms: 1 }),
+          "glossary.settings.get": () => ({ annotations_enabled: false }),
+          "glossary.list": () => ({ entries: [] }),
+          "peer_group.status": () => ({
+            ...peerBase["peer_group.status"](),
+            peer_attentions: [
+              {
+                peer_id: "pc_b",
+                peer_name: "Desk PC",
+                item: {
+                  attention_id: "peer::pc_b::att_1",
+                  workspace_id: "peer::pc_b::w9",
+                  session_id: remoteSession.session_id,
+                  turn_id: "t1",
+                  kind: "clarification_question",
+                  status: "pending",
+                  title: "リモート環境の確認",
+                  options: [],
+                  blocked_downstream_count: 0,
+                  created_at_ms: baseMs + 500,
+                },
+              },
+            ],
+          }),
+        },
+        <AgentSessionPanel sessionId={remoteSession.session_id} onTitle={() => {}} />,
+      );
+
+      await waitFor(() => expect(screen.getByRole("button", { name: "回答待ち（ツール 1 件）" })).toBeTruthy());
+      expect(document.querySelector('[data-timing="running"]')).toBeNull();
+      expect(document.querySelector(".agent-header .tone-badge")?.textContent).toBe("要対応");
+
+      act(() => {
+        store.onEnvelope({
+          seq_id: 20,
+          timestamp_ms: baseMs + 2000,
+          event: {
+            type: "attention_updated",
+            item: {
+              attention_id: "peer::pc_b::att_1",
+              workspace_id: "peer::pc_b::w9",
+              session_id: remoteSession.session_id,
+              turn_id: "t1",
+              kind: "clarification_question",
+              status: "resolved",
+              title: "リモート環境の確認",
+              options: [],
+              blocked_downstream_count: 0,
+              created_at_ms: baseMs + 500,
+              resolved_at_ms: baseMs + 2000,
+            },
+          },
+        });
+      });
+
+      await waitFor(() => expect(screen.getByRole("button", { name: /^作業中 / })).toBeTruthy());
+      expect(document.querySelector(".agent-header .tone-badge")?.textContent).toBe("実行中");
+    });
   });
 });

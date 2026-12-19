@@ -470,6 +470,16 @@
   font-variant-numeric: tabular-nums;
 }
 
+.nx-sb-waiting {
+  flex: none;
+  color: var(--nx-status-attention);
+  font-weight: 500;
+}
+
+.nx-sb-waiting[data-tone="lease-wait"] {
+  color: var(--nx-status-lease-wait, var(--nx-status-attention));
+}
+
 .nx-sb-elapsed {
   flex: none;
 }
