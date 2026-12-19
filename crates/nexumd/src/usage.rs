@@ -3584,6 +3584,18 @@ fn parse_agy_usage_value(val: &serde_json::Value, now_ms: u64) -> Option<Vec<Usa
             .or_else(|| root.get("quotaSummary").and_then(|v| v.get("groups")))
             .or_else(|| root.get("quota_summary").and_then(|v| v.get("groups")))
             .or_else(|| root.get("data").and_then(|v| v.get("groups")))
+            .or_else(|| {
+                root.get("command")
+                    .and_then(|v| v.get("data"))
+                    .and_then(|v| v.get("groups"))
+            })
+            .or_else(|| root.get("command").and_then(|v| v.get("groups")))
+            .or_else(|| {
+                root.get("result")
+                    .and_then(|v| v.get("data"))
+                    .and_then(|v| v.get("groups"))
+            })
+            .or_else(|| root.get("result").and_then(|v| v.get("groups")))
             .and_then(serde_json::Value::as_array);
         if let Some(groups) = grouped_candidate {
             let grouped = parse_grouped_buckets(groups, now_ms);
@@ -7459,6 +7471,116 @@ mod tests {
         assert!((parsed_collision[1].used_percent.expect("used") - 60.0).abs() < 1e-6);
         assert!((parsed_collision[2].used_percent.expect("used") - 20.0).abs() < 1e-6);
         assert!((parsed_collision[3].used_percent.expect("used") - 70.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn agy_usage_json_parser_supports_command_data_groups_envelope() {
+        let now_ms = (days_from_civil(2026, 12, 19) as u64) * MS_PER_DAY + 3 * MS_PER_HOUR;
+        let reset_5h_ms = (days_from_civil(2026, 12, 19) as u64) * MS_PER_DAY
+            + 6 * MS_PER_HOUR
+            + 18 * 60_000
+            + 57_000;
+        let reset_weekly_ms = (days_from_civil(2026, 12, 21) as u64) * MS_PER_DAY
+            + 6 * MS_PER_HOUR
+            + 48 * 60_000
+            + 56_000;
+
+        // 実機 `agy usage --json` の `command.data.groups` ラッパー形式（整数 remaining_fraction: 1 含む）
+        let raw = r#"{
+          "conversation_id": "",
+          "status": "SUCCESS",
+          "response": "Gemini Models\tWeekly Limit Remaining\t46%\t2026-12-21T06:48:56Z\n",
+          "duration_seconds": 0,
+          "num_turns": 0,
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0
+          },
+          "command": {
+            "name": "usage",
+            "data": {
+              "description": "Quota summary",
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 0.45647093653678894,
+                      "reset_time": "2026-12-21T06:48:56Z"
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 0.8974575996398926,
+                      "reset_time": "2026-12-19T06:18:57Z"
+                    }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {
+                      "id": "3p-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "window": "weekly",
+                      "remaining_fraction": 1
+                    },
+                    {
+                      "id": "3p-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }"#;
+
+        let parsed = parse_agy_usage_json(raw, now_ms).expect("command.data.groups parsed");
+        assert_eq!(parsed.len(), 4);
+
+        let labels: Vec<&str> = parsed.iter().map(|w| w.window_label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Gemini Models · 5h",
+                "Claude and GPT models · 5h",
+                "Gemini Models · Weekly",
+                "Claude and GPT models · Weekly",
+            ]
+        );
+        let ids: Vec<&str> = parsed.iter().map(|w| w.window_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-models:gemini-5h",
+                "claude-and-gpt-models:3p-5h",
+                "gemini-models:gemini-weekly",
+                "claude-and-gpt-models:3p-weekly",
+            ]
+        );
+        assert!((parsed[0].remaining_percent.expect("rem") - 89.74575996398926).abs() < 1e-6);
+        assert!((parsed[0].used_percent.expect("used") - 10.254240036010742).abs() < 1e-6);
+        assert_eq!(parsed[0].resets_at_ms, Some(reset_5h_ms));
+
+        assert!((parsed[1].remaining_percent.expect("rem") - 100.0).abs() < 1e-6);
+        assert!((parsed[1].used_percent.expect("used") - 0.0).abs() < 1e-6);
+        assert_eq!(parsed[1].resets_at_ms, None);
+
+        assert!((parsed[2].remaining_percent.expect("rem") - 45.647093653678894).abs() < 1e-6);
+        assert!((parsed[2].used_percent.expect("used") - 54.352906346321106).abs() < 1e-6);
+        assert_eq!(parsed[2].resets_at_ms, Some(reset_weekly_ms));
+
+        assert!((parsed[3].remaining_percent.expect("rem") - 100.0).abs() < 1e-6);
+        assert!((parsed[3].used_percent.expect("used") - 0.0).abs() < 1e-6);
+        assert_eq!(parsed[3].resets_at_ms, None);
     }
 
     #[tokio::test]

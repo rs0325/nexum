@@ -805,13 +805,89 @@ describe("UsageModal", () => {
       );
       expect(screen.getByText("$55.00")).toBeTruthy();
 
-      // フォローアップ遅延（2.5s）を超えて時間を進めても重複 load(false) は発火しない
+      // フォローアップ遅延（4s）を超えて時間を進めても重複 load(false) は発火しない
       await act(async () => {
         vi.advanceTimersByTime(5_000);
         await Promise.resolve();
       });
       expect(rpc).toHaveBeenCalledTimes(2);
       expect(screen.getByText("$55.00")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("他プロバイダが公式枠を返していても一部がフォールバック中ならコールド時に 1 回だけフォローアップ再取得する", async () => {
+    vi.useFakeTimers();
+    try {
+      const partialWarm = usage({
+        quota_windows: [
+          {
+            provider_id: "acp:codex",
+            provider_display_name: "Codex",
+            window_id: "primary",
+            window_label: "セッション (5h)",
+            measure_kind: "exact_limit",
+            used_percent: 5,
+            remaining_percent: 95,
+            source_kind: "official_telemetry",
+            used_value: 5,
+            limit_value: 100,
+            value_unit: "percent",
+          },
+          {
+            provider_id: "acp:agy",
+            provider_display_name: "AGY (ACP)",
+            window_id: "5h",
+            window_label: "セッション (5h)",
+            measure_kind: "observed_window_only",
+            source_kind: "observed_fallback",
+            used_value: 0,
+            value_unit: "tokens",
+          },
+        ],
+      });
+      const fullyWarm = usage({
+        quota_windows: [
+          ...partialWarm.quota_windows.slice(0, 1),
+          {
+            provider_id: "acp:agy",
+            provider_display_name: "AGY (ACP)",
+            window_id: "gemini-models:gemini-5h",
+            window_label: "Gemini Models · 5h",
+            measure_kind: "exact_limit",
+            used_percent: 10,
+            remaining_percent: 90,
+            source_kind: "official_telemetry",
+            used_value: 10,
+            limit_value: 100,
+            value_unit: "percent",
+          },
+        ],
+      });
+      const rpc = vi.fn().mockResolvedValueOnce(partialWarm).mockResolvedValueOnce(fullyWarm);
+
+      render(<UsageModal workspace={workspace} activeSessionId="s1" rpc={rpc as unknown as RpcCaller} onClose={() => {}} />);
+      fireEvent.click(screen.getByRole("button", { name: "上限" }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(rpc).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(4_100);
+        await Promise.resolve();
+      });
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("Gemini Models · 5h")).toBeTruthy();
+      expect(screen.getByText("10% 使用中 · 残り 90%")).toBeTruthy();
+
+      // 2 回目のフォローアップは発火しない
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+        await Promise.resolve();
+      });
+      expect(rpc).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }
