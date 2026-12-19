@@ -42,7 +42,7 @@ const MODES: { value: Mode; key: string }[] = [
 ];
 const MICRO = 1_000_000;
 const USAGE_CACHE_MAX_ENTRIES = 16;
-const COLD_FOLLOWUP_DELAY_MS = 2_500;
+const COLD_FOLLOWUP_DELAY_MS = 4_000;
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const usdSmall = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
 
@@ -181,8 +181,10 @@ export function UsageModal({ workspace, activeSessionId, rpc, onClose }: UsageMo
         if (id === requestId.current) {
           setCachedUsageSummary(cacheKey, result);
           setSummary(result);
-          const hasOfficialTelemetry = result.quota_windows.some((item) => item.source_kind === "official_telemetry");
-          if (coldMountRef.current && !followupScheduledRef.current && followupTimerRef.current === null && !hasOfficialTelemetry) {
+          const needsWarmupFollowup =
+            result.quota_windows.length === 0 ||
+            result.quota_windows.some((item) => item.source_kind !== "official_telemetry");
+          if (coldMountRef.current && !followupScheduledRef.current && followupTimerRef.current === null && needsWarmupFollowup) {
             followupTimerRef.current = window.setTimeout(() => {
               followupTimerRef.current = null;
               followupScheduledRef.current = true;
