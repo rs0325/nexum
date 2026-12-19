@@ -685,7 +685,9 @@ export interface SessionRecoveryShellActions extends SessionShellActions {
   openRebindWorkspace?: (workspaceId: string) => void;
 }
 
+/** プロバイダー設定への導線を出すエラーコード（外部 CLI 未ログインの `unauthorized` も含む）。 */
 const PROVIDER_ERROR_CODES = new Set<ErrorCode>([
+  "unauthorized",
   "driver_unavailable",
   "secret_not_configured",
   "secret_store_unavailable",

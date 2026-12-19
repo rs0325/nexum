@@ -274,6 +274,9 @@ mod tests {
         );
 
         let agy = presets.iter().find(|p| p.id == "acp:agy").unwrap();
+        assert_eq!(agy.protocol, DriverProtocol::Acp);
+        assert_eq!(agy.command, "agy");
+        assert_eq!(agy.args, vec!["acp".to_owned()]);
         assert_eq!(agy.update_args.as_deref(), Some(&["update".to_owned()][..]));
         assert_eq!(agy.models_args.as_deref(), Some(&["models".to_owned()][..]));
 

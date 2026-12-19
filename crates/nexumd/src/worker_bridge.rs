@@ -13,7 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use nexum_contracts::{
-    AttentionDecision, DriverTurnInput, LeaseToken, PtyInfo, SessionCompactionRecord,
+    AttentionDecision, DriverTurnInput, ErrorCode, LeaseToken, PtyInfo, SessionCompactionRecord,
 };
 use nexum_core::driver::{BoxFuture, DriverError, LiveSession};
 use nexum_core::id::new_id;
@@ -203,18 +203,13 @@ impl LiveSession for RemoteWorkerLiveSession {
             client
                 .send_turn(input)
                 .await
-                .map_err(|err| DriverError::Internal(err.to_string()))
+                .map_err(map_worker_driver_error)
         })
     }
 
     fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         let client = Arc::clone(&self.client);
-        Box::pin(async move {
-            client
-                .cancel_turn()
-                .await
-                .map_err(|err| DriverError::Internal(err.to_string()))
-        })
+        Box::pin(async move { client.cancel_turn().await.map_err(map_worker_driver_error) })
     }
 
     fn resolve_attention(
@@ -250,7 +245,52 @@ impl LiveSession for RemoteWorkerLiveSession {
     }
 }
 
+/// ワーカーが返した構造化エラーコード文字列を `ErrorCode` へ復元する。
+///
+/// 旧バージョンのワーカーが返す `"driver_error"` や未知コードは安全に `InternalError` へフォールバックする。
+pub(crate) fn parse_worker_error_code(raw: Option<&str>) -> ErrorCode {
+    raw.and_then(|s| serde_json::from_value::<ErrorCode>(Value::String(s.to_owned())).ok())
+        .unwrap_or(ErrorCode::InternalError)
+}
+
+/// `WorkerError` から対応する構造化 `ErrorCode` を取り出す。
+pub(crate) fn worker_error_code(err: &WorkerError) -> ErrorCode {
+    match err {
+        WorkerError::CommandFailed { code, .. } => parse_worker_error_code(Some(code.as_str())),
+        _ => ErrorCode::InternalError,
+    }
+}
+
+fn map_worker_driver_error(err: WorkerError) -> DriverError {
+    match err {
+        WorkerError::CommandFailed { code, message } => {
+            match parse_worker_error_code(Some(code.as_str())) {
+                ErrorCode::Conflict => DriverError::InvalidState(message),
+                ErrorCode::DriverUnavailable => DriverError::Unavailable(message),
+                ErrorCode::UnsupportedTarget => DriverError::UnsupportedTarget(message),
+                ErrorCode::InternalError if code != "internal_error" => {
+                    DriverError::Internal(format!("{code}: {message}"))
+                }
+                other => DriverError::Coded {
+                    code: other,
+                    message,
+                },
+            }
+        }
+        other => DriverError::Internal(other.to_string()),
+    }
+}
+
 fn map_worker_attention_error(err: &WorkerError) -> DriverError {
+    if let WorkerError::CommandFailed { code, message } = err {
+        let parsed = parse_worker_error_code(Some(code.as_str()));
+        if parsed != ErrorCode::InternalError {
+            return map_worker_driver_error(WorkerError::CommandFailed {
+                code: code.clone(),
+                message: message.clone(),
+            });
+        }
+    }
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
     if lower.contains("no pending")
@@ -1117,5 +1157,109 @@ pub async fn wait_for_workers_to_exit(workers: &[(u32, Option<PathBuf>)], timeou
         {
             remove_worker_dir_safely(dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_worker_error_code_restores_known_codes_and_falls_back_safely() {
+        assert_eq!(
+            parse_worker_error_code(Some("unauthorized")),
+            ErrorCode::Unauthorized
+        );
+        assert_eq!(
+            parse_worker_error_code(Some("secret_not_configured")),
+            ErrorCode::SecretNotConfigured
+        );
+        assert_eq!(
+            parse_worker_error_code(Some("driver_unavailable")),
+            ErrorCode::DriverUnavailable
+        );
+        assert_eq!(
+            parse_worker_error_code(Some("conflict")),
+            ErrorCode::Conflict
+        );
+        assert_eq!(
+            parse_worker_error_code(Some("driver_error")),
+            ErrorCode::InternalError
+        );
+        assert_eq!(parse_worker_error_code(None), ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn map_worker_driver_error_preserves_structured_driver_error_codes() {
+        let unauth = map_worker_driver_error(WorkerError::CommandFailed {
+            code: "unauthorized".to_owned(),
+            message: "Authentication required".to_owned(),
+        });
+        assert_eq!(unauth.error_code(), ErrorCode::Unauthorized);
+
+        let missing_key = map_worker_driver_error(WorkerError::CommandFailed {
+            code: "secret_not_configured".to_owned(),
+            message: "secret missing".to_owned(),
+        });
+        assert_eq!(missing_key.error_code(), ErrorCode::SecretNotConfigured);
+
+        let unavail = map_worker_driver_error(WorkerError::CommandFailed {
+            code: "driver_unavailable".to_owned(),
+            message: "cli missing".to_owned(),
+        });
+        assert!(matches!(unavail, DriverError::Unavailable(_)));
+        assert_eq!(unavail.error_code(), ErrorCode::DriverUnavailable);
+
+        let conflict = map_worker_driver_error(WorkerError::CommandFailed {
+            code: "conflict".to_owned(),
+            message: "busy".to_owned(),
+        });
+        assert!(matches!(conflict, DriverError::InvalidState(_)));
+        assert_eq!(conflict.error_code(), ErrorCode::Conflict);
+
+        let legacy = map_worker_driver_error(WorkerError::CommandFailed {
+            code: "driver_error".to_owned(),
+            message: "old worker".to_owned(),
+        });
+        assert_eq!(legacy.error_code(), ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn worker_error_code_and_attention_mapping_handle_structured_and_legacy_errors() {
+        assert_eq!(
+            worker_error_code(&WorkerError::CommandFailed {
+                code: "unauthorized".to_owned(),
+                message: "auth required".to_owned(),
+            }),
+            ErrorCode::Unauthorized
+        );
+        assert_eq!(
+            worker_error_code(&WorkerError::Protocol("broken pipe".to_owned())),
+            ErrorCode::InternalError
+        );
+
+        let att_conflict = map_worker_attention_error(&WorkerError::CommandFailed {
+            code: "conflict".to_owned(),
+            message: "already resolved".to_owned(),
+        });
+        assert!(matches!(att_conflict, DriverError::InvalidState(_)));
+
+        let att_unavail = map_worker_attention_error(&WorkerError::CommandFailed {
+            code: "driver_unavailable".to_owned(),
+            message: "cli missing".to_owned(),
+        });
+        assert!(matches!(att_unavail, DriverError::Unavailable(_)));
+
+        let att_legacy = map_worker_attention_error(&WorkerError::CommandFailed {
+            code: "driver_error".to_owned(),
+            message: "attention is no longer waiting".to_owned(),
+        });
+        assert!(matches!(att_legacy, DriverError::InvalidState(_)));
+
+        let att_internal = map_worker_attention_error(&WorkerError::CommandFailed {
+            code: "driver_error".to_owned(),
+            message: "unexpected crash".to_owned(),
+        });
+        assert!(matches!(att_internal, DriverError::Internal(_)));
     }
 }

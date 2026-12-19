@@ -1530,6 +1530,61 @@ fn is_non_empty_regular_file(path: &Path) -> bool {
     !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0
 }
 
+/// `agy login --status` の終了結果と出力から認証状態を判定する。
+///
+/// 判定不能な出力（旧 CLI で `--status` フラグ未対応・空出力・ヘルプ表示など）の場合は `None` を返し、
+/// 呼び出し側でディレクトリベースのフォールバック判定へ移行できるようにする。
+/// メールアドレス等の個人情報は一切結果へ含めない。
+pub(crate) fn parse_agy_login_status_output(
+    ok: bool,
+    output: &str,
+    login_hint: &str,
+) -> Option<ProviderAuthStatus> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for negative in [
+        "not signed in",
+        "please sign in",
+        "not logged in",
+        "logged out",
+        "unauthenticated",
+        "not authenticated",
+        "login required",
+        "unauthorized",
+        "authentication required",
+        "not authorized",
+        "no credentials",
+        "credentials expired",
+        "token expired",
+    ] {
+        if lower.contains(negative) {
+            return Some(ProviderAuthStatus::Unauthenticated {
+                hint: login_hint.to_owned(),
+            });
+        }
+    }
+    if ok && !lower.contains("usage:") {
+        for positive in [
+            "signed in",
+            "logged in",
+            "authenticated",
+            "google oauth",
+            "active account",
+        ] {
+            if lower.contains(positive) {
+                return Some(ProviderAuthStatus::Authenticated {
+                    plan_label: Some("Google Account".to_owned()),
+                    detail: None,
+                });
+            }
+        }
+    }
+    None
+}
+
 fn probe_agy_auth_in_dir(
     home_dir: &Path,
     has_override: bool,
@@ -1716,21 +1771,35 @@ async fn probe_external_cli_auth(
                 hint: login_hint.to_owned(),
             },
         },
-        "acp:agy" => match home_dir {
-            Some(dir) => {
-                let hint = login_hint.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    probe_agy_auth_in_dir(&dir, has_override, &hint)
-                })
+        "acp:agy" => {
+            if let Some(bin) = resolved_binary
+                && let Some((ok, output)) = run_cli_probe(
+                    bin,
+                    &["login", "--status"],
+                    preset.home_dir_env.as_deref(),
+                    home_dir_override,
+                )
                 .await
-                .unwrap_or_else(|_| ProviderAuthStatus::Unauthenticated {
-                    hint: login_hint.to_owned(),
-                })
+                && let Some(status) = parse_agy_login_status_output(ok, &output, login_hint)
+            {
+                return status;
             }
-            None => ProviderAuthStatus::Unauthenticated {
-                hint: login_hint.to_owned(),
-            },
-        },
+            match home_dir {
+                Some(dir) => {
+                    let hint = login_hint.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        probe_agy_auth_in_dir(&dir, has_override, &hint)
+                    })
+                    .await
+                    .unwrap_or_else(|_| ProviderAuthStatus::Unauthenticated {
+                        hint: login_hint.to_owned(),
+                    })
+                }
+                None => ProviderAuthStatus::Unauthenticated {
+                    hint: login_hint.to_owned(),
+                },
+            }
+        }
         "acp:opencode" => match home_dir {
             Some(dir) => {
                 let hint = login_hint.to_owned();
@@ -4679,6 +4748,82 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn parse_agy_login_status_output_handles_signed_in_unauthenticated_and_unsupported_cli() {
+        let hint = "agy login";
+        // 1. 正常ログイン時はメールアドレスを一切漏らさず Authenticated を返す
+        let auth = parse_agy_login_status_output(
+            true,
+            "Signed in as alice@example.com (Google OAuth).",
+            hint,
+        );
+        assert_eq!(
+            auth,
+            Some(ProviderAuthStatus::Authenticated {
+                plan_label: Some("Google Account".to_owned()),
+                detail: None,
+            })
+        );
+
+        // 2. 未ログイン時は明示的に Unauthenticated を返す（共有ディレクトリの誤検知を防ぐ）
+        assert_eq!(
+            parse_agy_login_status_output(
+                false,
+                "Error: not signed in; run 'agy login' to sign in",
+                hint,
+            ),
+            Some(ProviderAuthStatus::Unauthenticated {
+                hint: hint.to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_agy_login_status_output(false, "Error: Please sign in to continue", hint),
+            Some(ProviderAuthStatus::Unauthenticated {
+                hint: hint.to_owned(),
+            })
+        );
+        for unauth_msg in [
+            "Error: authentication required",
+            "Error: unauthorized",
+            "Error: token expired",
+            "Error: credentials expired",
+            "Error: no credentials found",
+        ] {
+            assert_eq!(
+                parse_agy_login_status_output(false, unauth_msg, hint),
+                Some(ProviderAuthStatus::Unauthenticated {
+                    hint: hint.to_owned(),
+                }),
+                "must detect unauthenticated output: {unauth_msg}"
+            );
+        }
+
+        // 3. 終了コード 0 でも否定文言が含まれる場合は Unauthenticated 扱い
+        assert_eq!(
+            parse_agy_login_status_output(true, "not signed in", hint),
+            Some(ProviderAuthStatus::Unauthenticated {
+                hint: hint.to_owned(),
+            })
+        );
+
+        // 4. 終了コード 0 でも空出力・ヘルプ表示、または旧 CLI 等で --status 未対応の場合は
+        //    None を返しディレクトリ判定へフォールバックさせる（誤陽性 Authenticated を防ぐ）
+        assert_eq!(parse_agy_login_status_output(true, "", hint), None);
+        assert_eq!(
+            parse_agy_login_status_output(
+                true,
+                "Usage: agy login [flags]\n  --status  Check current authentication status",
+                hint,
+            ),
+            None
+        );
+        assert_eq!(
+            parse_agy_login_status_output(false, "flag provided but not defined: -status", hint),
+            None
+        );
+        assert_eq!(parse_agy_login_status_output(false, "", hint), None);
     }
 
     #[test]

@@ -86,6 +86,8 @@ pub enum WorkerError {
     Io(#[from] std::io::Error),
     #[error("worker protocol error: {0}")]
     Protocol(String),
+    #[error("worker command failed ({code}): {message}")]
+    CommandFailed { code: String, message: String },
     #[error("worker authentication failed: {0}")]
     AuthFailed(String),
     #[error("worker feature not yet implemented: {0}")]

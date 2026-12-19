@@ -18,7 +18,7 @@ fn main() {
     let mode = find_flag_value(&args, "--mode").unwrap_or_else(|| "acp".to_owned());
 
     match mode.as_str() {
-        "acp" => run_acp_mode(),
+        "acp" => run_acp_mode(&args),
         "claude" => run_claude_mode(&args),
         "claude-early-exit" => {
             eprintln!("early exit real error reason");
@@ -92,7 +92,11 @@ fn json_escape(input: &str) -> String {
     out
 }
 
-fn run_acp_mode() {
+fn run_acp_mode(args: &[String]) {
+    let auth_required = has_flag(args, "--acp-auth-required");
+    let prompt_auth_required = has_flag(args, "--acp-prompt-auth-required");
+    let advertise_model = has_flag(args, "--acp-advertise-model");
+    let reject_model = has_flag(args, "--acp-reject-model");
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_for_reader = Arc::clone(&cancelled);
     let (tx, rx) = mpsc::channel::<JsonValue>();
@@ -128,6 +132,7 @@ fn run_acp_mode() {
     });
 
     let mut current_session_id = "acp-sess-001".to_owned();
+    let mut current_model = "model-default".to_owned();
     let mut next_perm_req_id: u64 = 9001;
 
     while let Ok(msg) = rx.recv() {
@@ -146,19 +151,67 @@ fn run_acp_mode() {
                 ));
             }
             "session/new" => {
+                if auth_required {
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"error":{{"code":-32000,"message":"Authentication required"}}}}"#
+                    ));
+                    continue;
+                }
                 current_session_id = "acp-sess-001".to_owned();
-                write_json_line(&format!(
-                    r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"sessionId":{}}}}}"#,
-                    json_escape(&current_session_id)
-                ));
+                if advertise_model {
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"sessionId":{},"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":{},"options":[{{"value":"model-default","name":"Default"}},{{"value":"model-custom-pro","name":"Custom Pro"}}]}}]}}}}"#,
+                        json_escape(&current_session_id),
+                        json_escape(&current_model)
+                    ));
+                } else {
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"sessionId":{}}}}}"#,
+                        json_escape(&current_session_id)
+                    ));
+                }
             }
             "session/load" => {
+                if auth_required {
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"error":{{"code":-32000,"message":"Authentication required"}}}}"#
+                    ));
+                    continue;
+                }
                 if let Some(sid) = msg.get("params").and_then(|p| p.get_str("sessionId")) {
                     current_session_id = sid.to_owned();
                 }
-                write_json_line(&format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{}}}}"#));
+                if advertise_model {
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":{},"options":[{{"value":"model-default","name":"Default"}},{{"value":"model-custom-pro","name":"Custom Pro"}}]}}]}}}}"#,
+                        json_escape(&current_model)
+                    ));
+                } else {
+                    write_json_line(&format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{}}}}"#));
+                }
+            }
+            "session/set_config_option" => {
+                if reject_model {
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"error":{{"code":-32602,"message":"Unsupported model value"}}}}"#
+                    ));
+                    continue;
+                }
+                if let Some(val) = msg.get("params").and_then(|p| p.get_str("value")) {
+                    current_model = val.to_owned();
+                }
+                write_json_line(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":{},"options":[{{"value":"model-default","name":"Default"}},{{"value":"model-custom-pro","name":"Custom Pro"}}]}}]}}}}"#,
+                    json_escape(&current_model)
+                ));
             }
             "session/prompt" => {
+                if prompt_auth_required {
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"error":{{"code":-32000,"message":"Authentication required"}}}}"#
+                    ));
+                    continue;
+                }
                 cancelled.store(false, Ordering::SeqCst);
                 let prompt_text = msg
                     .get("params")
@@ -168,6 +221,18 @@ fn run_acp_mode() {
                     .and_then(|block| block.get_str("text"))
                     .unwrap_or("");
                 let sid_esc = json_escape(&current_session_id);
+
+                if prompt_text.contains("MODEL_AUDIT") {
+                    let report = format!("model:{current_model}");
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{}}}}}}}}}"#,
+                        json_escape(&report)
+                    ));
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"end_turn"}}}}"#
+                    ));
+                    continue;
+                }
 
                 if prompt_text.contains("[PERMISSION]") {
                     // 前ターンの遅延レスポンスが残っていれば破棄する

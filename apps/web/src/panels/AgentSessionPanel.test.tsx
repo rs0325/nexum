@@ -1476,6 +1476,7 @@ describe("AgentSessionPanel", () => {
   });
 
   it.each([
+    ["unauthorized", "recovery.openProviderSettings", "openProviderSettings"],
     ["driver_unavailable", "recovery.openProviderSettings", "openProviderSettings"],
     ["peer_unavailable", "recovery.openPeerGroupSettings", "openPeerGroupSettings"],
     ["not_found", "recovery.rebindWorkspace", "openRebindWorkspace"],

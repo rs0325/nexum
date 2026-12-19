@@ -779,9 +779,9 @@ fn ensure_ok_response(resp: CommandResponse) -> Result<Option<Value>, WorkerErro
     if resp.ok {
         Ok(resp.payload)
     } else {
-        let code = resp.error_code.as_deref().unwrap_or("worker_error");
-        let msg = resp.message.as_deref().unwrap_or("command failed");
-        Err(WorkerError::Protocol(format!("{code}: {msg}")))
+        let code = resp.error_code.unwrap_or_else(|| "worker_error".to_owned());
+        let message = resp.message.unwrap_or_else(|| "command failed".to_owned());
+        Err(WorkerError::CommandFailed { code, message })
     }
 }
 

@@ -37,7 +37,7 @@ use crate::m4::{DaemonSqlApprovalRequester, SharedLedgerStore, release_leases_fo
 use crate::rpc_m4::is_sql_write_approval;
 use crate::worker_bridge::{
     DaemonWorkerCallbackHandler, OldRuntimeExitHook, RemoteWorkerLiveSession, is_worker_pid_alive,
-    wait_for_workers_to_exit,
+    parse_worker_error_code, wait_for_workers_to_exit, worker_error_code,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -1528,7 +1528,7 @@ impl SessionOrchestrator {
             return rw
                 .manual_compact(custom_instructions.map(str::to_owned))
                 .await
-                .map_err(|err| OrchestratorError::new(ErrorCode::InternalError, err.to_string()));
+                .map_err(|err| OrchestratorError::new(worker_error_code(&err), err.to_string()));
         }
 
         let Some(ctx) = self.worker_ctx.as_ref() else {
@@ -2117,8 +2117,9 @@ impl SessionOrchestrator {
                     let msg = resp
                         .message
                         .unwrap_or_else(|| "worker start_session returned error".to_owned());
+                    let code = parse_worker_error_code(resp.error_code.as_deref());
                     return Err(OrchestratorError::new(
-                        ErrorCode::InternalError,
+                        code,
                         format!("worker start_session failed: {msg}"),
                     ));
                 }
