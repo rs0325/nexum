@@ -22,7 +22,7 @@
 | :--- | :---: | :--- | :--- |
 | **デスクトップシェル / トレイ** | 再利用 | **Tauri v2** (`MIT OR Apache-2.0`) | OS 標準 WebView（WebView2 / WebKit / WebKitGTK）、システムトレイ、単一インスタンス制御を利用。起動性能は `docs/benchmarks/m0-startup.md` にて実測済み。 |
 | **常駐サーバー / 非同期基盤** | 再利用 | **`tokio` + `axum` + `tower-http`** (`MIT`) | ローカル接続および Tailscale HTTPS 経由 PWA 配信・WebSocket / JSON-RPC を単一実装で提供。 |
-| **外部エージェント会話プロトコル** | 再利用 + 薄アダプター | **`agent-client-protocol`** (`Apache-2.0`) | `codex-acp`、`gemini --acp`、`opencode acp`、`agy --acp` は単一の `AcpDriver` で接続。Claude Code CLI のみ `ClaudeCliDriver`（`stream-json` ブリッジ）を提供。 |
+| **外部エージェント会話プロトコル** | 再利用 + 薄アダプター | **`agent-client-protocol`** (`Apache-2.0`) | `codex-acp`、`gemini --acp`、`opencode acp`、`agy acp` は単一の `AcpDriver` で接続。Claude Code CLI のみ `ClaudeCliDriver`（`stream-json` ブリッジ）を提供。 |
 | **ツール接続（MCP）** | 再利用 | **`rmcp`** (`Apache-2.0`) | 内蔵ハーネスの MCP クライアントおよび Nexum 内蔵 DB MCP ツール（承認ゲート付き）に利用。 |
 | **内蔵カスタムハーネス** | **自作（中核差別化）** + 通信層再利用 | **`genai`** (`MIT OR Apache-2.0`) + **`rmcp`** / 実行制御: **`nexum-harness`**（自作） | 多プロバイダの SSE・Tool Call 正規化は `genai` を再利用し、プロンプト合成・コンテキスト圧縮・承認一時停止・6 フック実行・ステージ DAG 制御を Rust で実装。 |
 | **ローカル端末（PTY）** | 再利用 | **`portable-pty`** (`MIT`) + **`@xterm/xterm`** (`MIT`) | OS 別 PTY（ConPTY / unix pty）や端末エミュレーションは再開発しない。 |
@@ -354,7 +354,7 @@ nexum/
 `v1.5` までに実装した機能の技術的な詳細です。`v1.6` の追加機能は 5.8・5.9 節を参照してください。
 
 1. **外部エージェント統合 & PTY / Worktree 管理**
-   - 統一 `AgentDriver` 契約で外部エージェント（`codex-acp`, `gemini --acp`, `opencode acp`, `agy --acp`, Claude Code CLI `stream-json`）を接続（[presets/drivers/external-agents.toml](../presets/drivers/external-agents.toml)）。
+   - 統一 `AgentDriver` 契約で外部エージェント（`codex-acp`, `gemini --acp`, `opencode acp`, `agy acp`, Claude Code CLI `stream-json`）を接続（[presets/drivers/external-agents.toml](../presets/drivers/external-agents.toml)）。
    - 5 種類の標準セッション権限モード（`approval_required` / `auto_edit` / `auto` / `full_access` / `plan`）を UI・RPC・Claude CLI・ACP ドライバー・内蔵ハーネスで一貫制御。
    - `portable-pty` + `@xterm/xterm` によるセッション紐付けローカル端末、Git worktree による並列作業ブランチ分離、および高コントラスト `+/-` マーカー・アクセントバー・変更バッジを備えた Diff ビューアに対応。
 2. **7 軸カスタマイズ内蔵ハーネス（`nexum-harness`）**

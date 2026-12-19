@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use nexum_contracts::{
-    DriverTurnInput, NormalizedAgentEvent, PermissionMode, SessionCompactionRecord,
+    DriverTurnInput, ErrorCode, NormalizedAgentEvent, PermissionMode, SessionCompactionRecord,
 };
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::new_id;
@@ -893,11 +893,12 @@ pub async fn run_session_host(
                                             }
                                             Err(err) => {
                                                 if let Some(conn) = active_conn.as_ref() {
+                                                    let code = error_code_str(err.error_code());
                                                     send_command_response(
                                                         conn,
                                                         raw.req_id,
                                                         false,
-                                                        Some("driver_error"),
+                                                        Some(&code),
                                                         Some(err.to_string()),
                                                         None,
                                                     ).await;
@@ -918,7 +919,8 @@ pub async fn run_session_host(
                                                     send_command_response(conn, raw.req_id, true, None, None, None).await;
                                                 }
                                                 Err(err) => {
-                                                    send_command_response(conn, raw.req_id, false, Some("driver_error"), Some(err.to_string()), None).await;
+                                                    let code = error_code_str(err.error_code());
+                                                    send_command_response(conn, raw.req_id, false, Some(&code), Some(err.to_string()), None).await;
                                                 }
                                             }
                                         }
@@ -934,7 +936,8 @@ pub async fn run_session_host(
                                                     send_command_response(conn, raw.req_id, true, None, None, None).await;
                                                 }
                                                 Err(err) => {
-                                                    send_command_response(conn, raw.req_id, false, Some("driver_error"), Some(err.to_string()), None).await;
+                                                    let code = error_code_str(err.error_code());
+                                                    send_command_response(conn, raw.req_id, false, Some(&code), Some(err.to_string()), None).await;
                                                 }
                                             }
                                         }
@@ -950,7 +953,8 @@ pub async fn run_session_host(
                                                     send_command_response(conn, raw.req_id, true, None, None, None).await;
                                                 }
                                                 Err(err) => {
-                                                    send_command_response(conn, raw.req_id, false, Some("driver_error"), Some(err.to_string()), None).await;
+                                                    let code = error_code_str(err.error_code());
+                                                    send_command_response(conn, raw.req_id, false, Some(&code), Some(err.to_string()), None).await;
                                                 }
                                             }
                                         }
@@ -976,11 +980,12 @@ pub async fn run_session_host(
                                             }
                                             _ => {
                                                 if let Some(conn) = active_conn.as_ref() {
+                                                    let code = error_code_str(ErrorCode::Conflict);
                                                     send_command_response(
                                                         conn,
                                                         raw.req_id,
                                                         false,
-                                                        Some("driver_error"),
+                                                        Some(&code),
                                                         Some(
                                                             "manual_compact is only available for active built-in harness sessions"
                                                                 .to_owned(),
@@ -1082,11 +1087,12 @@ pub async fn run_session_host(
                     }
                     Err(err) => {
                         if let Some(conn) = active_conn.as_ref() {
+                            let code = error_code_str(err.error_code());
                             send_command_response(
                                 conn,
                                 req_id,
                                 false,
-                                Some("driver_error"),
+                                Some(&code),
                                 Some(err.to_string()),
                                 None,
                             )
@@ -1197,6 +1203,13 @@ async fn send_turn_to_session(
     input: DriverTurnInput,
 ) -> Result<(), DriverError> {
     live.send_turn(input).await
+}
+
+fn error_code_str(code: ErrorCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "internal_error".to_owned())
 }
 
 async fn send_command_response(

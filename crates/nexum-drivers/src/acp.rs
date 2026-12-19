@@ -13,14 +13,16 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, Implementation, InitializeRequest, LoadSessionRequest,
     NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
-    StopReason, ToolCallContent, ToolCallStatus, ToolKind,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, StopReason, ToolCallContent, ToolCallStatus,
+    ToolKind,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use nexum_contracts::{
     AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, AuthLayer,
-    DriverAvailability, DriverCapabilities, DriverTurnInput, ExecutionTarget, NormalizedAgentEvent,
-    PermissionMode, TurnStopReason,
+    DriverAvailability, DriverCapabilities, DriverTurnInput, ErrorCode, ExecutionTarget,
+    NormalizedAgentEvent, PermissionMode, TurnStopReason,
 };
 use nexum_core::brand::BrandConfig;
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
@@ -34,7 +36,7 @@ use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::runtime_override::{
-    DriverRuntimeOverride, apply_home_dir_env, resolve_command_availability,
+    DriverRuntimeOverride, apply_home_dir_env, find_executable, resolve_command_availability,
     validate_binary_path_override,
 };
 
@@ -207,7 +209,9 @@ impl AgentDriver for AcpDriver {
                 validate_cli_arg_value("resume_external_id", resume_id)?;
             }
 
-            let mut cmd = Command::new(&command);
+            let resolved_command =
+                find_executable(&command).unwrap_or_else(|| PathBuf::from(&command));
+            let mut cmd = Command::new(&resolved_command);
             cmd.args(&args)
                 .current_dir(&working_dir)
                 .stdin(Stdio::piped())
@@ -224,7 +228,13 @@ impl AgentDriver for AcpDriver {
             apply_home_dir_env(&mut cmd, home_dir_env.as_deref(), ov.home_dir.as_deref())?;
 
             let mut child = cmd.spawn().map_err(|err| {
-                DriverError::ProcessFailed(format!("failed to spawn command '{command}': {err}"))
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    DriverError::Unavailable(format!("failed to spawn command '{command}': {err}"))
+                } else {
+                    DriverError::ProcessFailed(format!(
+                        "failed to spawn command '{command}': {err}"
+                    ))
+                }
             })?;
             let child_pid = Arc::new(AtomicU32::new(child.id().unwrap_or(0)));
 
@@ -267,6 +277,7 @@ impl AgentDriver for AcpDriver {
             let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
             let resume_external_id = spec.resume_external_id.clone();
+            let model_override = spec.model_override.clone();
             let cwd_for_init = working_dir.clone();
             let client_name = BrandConfig::load().cli_name;
             let acp_client_name = format!("{client_name}-acp-client");
@@ -330,9 +341,7 @@ impl AgentDriver for AcpDriver {
                                     .ok()
                                     .and_then(|mut guard| guard.take())
                                 {
-                                    let _ = tx.send(Err(DriverError::ProtocolError(format!(
-                                        "ACP initialize failed: {err}"
-                                    ))));
+                                    let _ = tx.send(Err(map_acp_rpc_error("initialize", &err)));
                                 }
                                 return Err(err);
                             }
@@ -342,6 +351,7 @@ impl AgentDriver for AcpDriver {
                             &cx,
                             &init_resp.agent_capabilities,
                             resume_external_id.as_deref(),
+                            model_override.as_deref(),
                             &cwd_for_init,
                         )
                         .await;
@@ -441,40 +451,107 @@ impl AgentDriver for AcpDriver {
     }
 }
 
+fn map_acp_rpc_error(stage: &str, err: &agent_client_protocol::Error) -> DriverError {
+    if err.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED {
+        DriverError::Coded {
+            code: ErrorCode::Unauthorized,
+            message: format!("ACP {stage} authentication required: {err}"),
+        }
+    } else {
+        DriverError::ProtocolError(format!("ACP {stage} failed: {err}"))
+    }
+}
+
+fn find_model_config_id(options: Option<&[SessionConfigOption]>) -> Option<SessionConfigId> {
+    let opts = options?;
+    opts.iter()
+        .find(|opt| matches!(opt.category, Some(SessionConfigOptionCategory::Model)))
+        .or_else(|| {
+            opts.iter()
+                .find(|opt| opt.id.0.as_ref().eq_ignore_ascii_case("model"))
+        })
+        .map(|opt| opt.id.clone())
+}
+
 async fn establish_acp_session(
     cx: &agent_client_protocol::v1::ConnectionTo<Agent>,
     capabilities: &agent_client_protocol::v1::schema::AgentCapabilities,
     resume_external_id: Option<&str>,
+    model_override: Option<&str>,
     cwd: &Path,
 ) -> Result<String, DriverError> {
+    let mut established: Option<(String, Option<Vec<SessionConfigOption>>)> = None;
+
     if let Some(resume_id) = resume_external_id {
-        if capabilities.load_session
-            && cx
+        if capabilities.load_session {
+            match cx
                 .send_request(LoadSessionRequest::new(resume_id.to_owned(), cwd))
                 .block_task()
                 .await
-                .is_ok()
-        {
-            return Ok(resume_id.to_owned());
+            {
+                Ok(resp) => {
+                    established = Some((resume_id.to_owned(), resp.config_options));
+                }
+                Err(err) if err.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED => {
+                    return Err(map_acp_rpc_error("session/load", &err));
+                }
+                Err(_) => {}
+            }
         }
 
-        if capabilities.session_capabilities.resume.is_some()
-            && cx
+        if established.is_none() && capabilities.session_capabilities.resume.is_some() {
+            match cx
                 .send_request(ResumeSessionRequest::new(resume_id.to_owned(), cwd))
                 .block_task()
                 .await
-                .is_ok()
-        {
-            return Ok(resume_id.to_owned());
+            {
+                Ok(resp) => {
+                    established = Some((resume_id.to_owned(), resp.config_options));
+                }
+                Err(err) if err.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED => {
+                    return Err(map_acp_rpc_error("session/resume", &err));
+                }
+                Err(_) => {}
+            }
         }
     }
 
-    let response = cx
-        .send_request(NewSessionRequest::new(cwd))
-        .block_task()
-        .await
-        .map_err(|err| DriverError::ProtocolError(format!("ACP session/new failed: {err}")))?;
-    Ok(response.session_id.to_string())
+    let (session_id, config_options) = match established {
+        Some(pair) => pair,
+        None => {
+            let response = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await
+                .map_err(|err| map_acp_rpc_error("session/new", &err))?;
+            (response.session_id.to_string(), response.config_options)
+        }
+    };
+
+    // エージェントが `config_options` にモデル項目を明示公開している場合のみ `session/set_config_option` を呼ぶ
+    // （`config_options: None` のエージェントへ投機的 RPC を送って非対応エラーを起こさないため）。
+    if let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty())
+        && let Some(config_id) = find_model_config_id(config_options.as_deref())
+    {
+        match cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                SessionId::new(session_id.clone()),
+                config_id,
+                SessionConfigOptionValue::value_id(model.to_owned()),
+            ))
+            .block_task()
+            .await
+        {
+            Ok(_) => {}
+            Err(err) if err.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED => {
+                return Err(map_acp_rpc_error("session/set_config_option", &err));
+            }
+            // モデル設定の反映失敗（未対応モデル等）でセッション起動自体は阻害しない。
+            Err(_) => {}
+        }
+    }
+
+    Ok(session_id)
 }
 
 type PendingPermissionMap = Arc<std::sync::Mutex<HashMap<String, PendingAcpPermission>>>;
@@ -645,9 +722,16 @@ impl LiveSession for AcpLiveSession {
                                         })
                                         .await;
                                 } else {
+                                    let code = if err.code
+                                        == agent_client_protocol::ErrorCode::AUTH_REQUIRED
+                                    {
+                                        "unauthorized".to_owned()
+                                    } else {
+                                        "acp_prompt_error".to_owned()
+                                    };
                                     let _ = event_tx
                                         .send(NormalizedAgentEvent::SessionError {
-                                            code: "acp_prompt_error".to_owned(),
+                                            code,
                                             message: err.to_string(),
                                         })
                                         .await;
@@ -2411,5 +2495,271 @@ mod tests {
             NormalizedAgentEvent::TextDelta { turn_id, delta }
                 if turn_id == "turn-acp-1" && delta == "acp future text"
         ));
+    }
+
+    #[tokio::test]
+    async fn acpのauth_requiredエラーがunauthorizedに写像され未存在バイナリがunavailableになる() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-auth");
+        let driver = AcpDriver::new(
+            "acp-auth-test",
+            "ACP Auth Test",
+            bin.to_string_lossy().into_owned(),
+            vec![
+                "--mode".to_owned(),
+                "acp".to_owned(),
+                "--acp-auth-required".to_owned(),
+            ],
+        );
+        let (tx, _rx) = mpsc::channel(16);
+        let err = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_acp_auth".to_owned(),
+                    driver_id: "acp-auth-test".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: Some("prev-sess-1".to_owned()),
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .err()
+            .expect("AUTH_REQUIRED must fail start_session");
+        assert_eq!(err.error_code(), ErrorCode::Unauthorized);
+
+        // 未存在バイナリは InternalError ではなく DriverUnavailable へ写像される
+        let missing_driver = AcpDriver::new(
+            "acp-missing-test",
+            "ACP Missing Test",
+            "nonexistent-acp-binary-xyz-269",
+            vec!["acp".to_owned()],
+        );
+        let (tx2, _rx2) = mpsc::channel(16);
+        let missing_err = missing_driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_acp_missing".to_owned(),
+                    driver_id: "acp-missing-test".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx2,
+            )
+            .await
+            .err()
+            .expect("missing executable must fail");
+        assert_eq!(missing_err.error_code(), ErrorCode::DriverUnavailable);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn acpのmodel_overrideがconfig_options経由で適用され拒否時もセッション起動を継続する() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-model");
+
+        // 1. model configOption を公開するエージェントへ model_override が適用される
+        let driver = AcpDriver::new(
+            "acp-model-test",
+            "ACP Model Test",
+            bin.to_string_lossy().into_owned(),
+            vec![
+                "--mode".to_owned(),
+                "acp".to_owned(),
+                "--acp-advertise-model".to_owned(),
+            ],
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_acp_model".to_owned(),
+                    driver_id: "acp-model-test".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: Some("model-custom-pro".to_owned()),
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start acp session with model_override");
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_model_1".to_owned(),
+                prompt: "MODEL_AUDIT".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+            })
+            .await
+            .expect("send MODEL_AUDIT");
+
+        let mut text = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => text.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(text, "model:model-custom-pro");
+        session.shutdown().await.expect("shutdown");
+
+        // 2. session/load で再開した既存セッションにも config_options 経由で model_override が適用される
+        let (tx_resume, mut rx_resume) = mpsc::channel(32);
+        let resumed_session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_acp_model_resume".to_owned(),
+                    driver_id: "acp-model-test".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: Some("acp-sess-existing".to_owned()),
+                    fork_session: false,
+                    model_override: Some("model-custom-pro".to_owned()),
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx_resume,
+            )
+            .await
+            .expect("resume acp session with model_override");
+        assert_eq!(
+            resumed_session.external_session_id().as_deref(),
+            Some("acp-sess-existing")
+        );
+        resumed_session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_model_resume_1".to_owned(),
+                prompt: "MODEL_AUDIT".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+            })
+            .await
+            .expect("send MODEL_AUDIT on resumed session");
+        let mut resumed_text = String::new();
+        while let Some(ev) = rx_resume.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => resumed_text.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(resumed_text, "model:model-custom-pro");
+        resumed_session.shutdown().await.expect("shutdown resumed");
+
+        // 3. session/set_config_option が無効モデルで拒否されてもセッション自体は起動できる
+        let reject_driver = AcpDriver::new(
+            "acp-model-reject",
+            "ACP Model Reject",
+            bin.to_string_lossy().into_owned(),
+            vec![
+                "--mode".to_owned(),
+                "acp".to_owned(),
+                "--acp-advertise-model".to_owned(),
+                "--acp-reject-model".to_owned(),
+            ],
+        );
+        let (tx2, _rx2) = mpsc::channel(16);
+        let fallback_session = reject_driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_acp_model_reject".to_owned(),
+                    driver_id: "acp-model-reject".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: Some("unsupported-model".to_owned()),
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx2,
+            )
+            .await
+            .expect("rejected model override must fall back cleanly");
+        fallback_session
+            .shutdown()
+            .await
+            .expect("shutdown fallback");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn acpのprompt時auth_requiredエラーがunauthorizedコードで通知される() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-prompt-auth");
+        let driver = AcpDriver::new(
+            "acp-prompt-auth",
+            "ACP Prompt Auth",
+            bin.to_string_lossy().into_owned(),
+            vec![
+                "--mode".to_owned(),
+                "acp".to_owned(),
+                "--acp-prompt-auth-required".to_owned(),
+            ],
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_acp_prompt_auth".to_owned(),
+                    driver_id: "acp-prompt-auth".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_auth_1".to_owned(),
+                prompt: "hello".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+            })
+            .await
+            .expect("send turn");
+
+        let mut error_code = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NormalizedAgentEvent::SessionError { code, .. } => error_code = Some(code),
+                NormalizedAgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(error_code.as_deref(), Some("unauthorized"));
+        session.shutdown().await.expect("shutdown");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
