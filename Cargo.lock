@@ -3282,7 +3282,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexum-contracts"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3292,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-core"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "getrandom 0.4.4",
  "keyring",
@@ -3306,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-db-inspector"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "hex",
  "nexum-contracts",
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-desktop"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "nexum-contracts",
  "nexum-core",
@@ -3345,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-drivers"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "agent-client-protocol",
  "bytes",
@@ -3360,7 +3360,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-extensions"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "nexum-contracts",
  "nexum-core",
@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-harness"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3393,7 +3393,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-importer"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "hex",
  "nexum-contracts",
@@ -3411,7 +3411,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-lease"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "async-trait",
  "nexum-contracts",
@@ -3431,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-remote"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3456,7 +3456,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-storage"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "futures-util",
  "nexum-contracts",
@@ -3472,7 +3472,7 @@ dependencies = [
 
 [[package]]
 name = "nexum-worker"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "nexumd"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
