@@ -10,7 +10,7 @@ use std::time::Duration;
 use nexum_contracts::{
     AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, AuthLayer,
     DriverAvailability, DriverCapabilities, DriverTurnInput, ExecutionTarget, NormalizedAgentEvent,
-    PermissionMode, TurnStopReason,
+    PermissionMode, PromptAttachmentKind, StagedAttachment, TurnStopReason,
 };
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::new_id;
@@ -38,7 +38,10 @@ const DEFAULT_CLAUDE_ARGS: &[&str] = &[
 ];
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_TOTAL_INLINE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const STDIN_CHANNEL_CAPACITY: usize = 64;
+const STEER_CHANNEL_CAPACITY: usize = 16;
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const STDIN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 const POST_EXIT_STDOUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -175,7 +178,7 @@ impl AgentDriver for ClaudeCliDriver {
             supports_cancel: true,
             supports_remote_target: false,
             auth_layer: self.auth_layer,
-            supports_mid_turn_steer: false,
+            supports_mid_turn_steer: true,
         }
     }
 
@@ -299,11 +302,25 @@ struct ClaudeSessionConfig {
     runtime_override: Arc<RwLock<DriverRuntimeOverride>>,
 }
 
+enum StdinWriteItem {
+    FireAndForget(String),
+    WithAck {
+        line: String,
+        ack: oneshot::Sender<Result<(), String>>,
+    },
+}
+
+struct ClaudeSteerRequest {
+    payload_line: String,
+    ack: oneshot::Sender<Result<(), DriverError>>,
+}
+
 struct ActiveClaudeTurn {
     turn_seq: u64,
     finishing: Arc<AtomicBool>,
     cancelling: Arc<AtomicBool>,
     cancel_tx: Option<oneshot::Sender<()>>,
+    steer_tx: mpsc::Sender<ClaudeSteerRequest>,
     handle: JoinHandle<()>,
 }
 
@@ -354,6 +371,13 @@ impl LiveSession for ClaudeLiveSession {
 
     fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
         Box::pin(async move {
+            if self.is_shutting_down.load(Ordering::Acquire) {
+                return Err(DriverError::InvalidState(
+                    "claude session is already shut down".to_owned(),
+                ));
+            }
+            let payload_line = build_claude_user_payload_line_async(&input).await?;
+
             let mut guard = loop {
                 let mut guard = self.state.lock().await;
                 if guard.is_shutdown {
@@ -387,18 +411,6 @@ impl LiveSession for ClaudeLiveSession {
             if let Some(model) = self.model_override.as_deref() {
                 validate_cli_arg_value("model_override", model)?;
             }
-
-            let user_payload = serde_json::json!({
-                "type": "user",
-                "message": {
-                    "role": "user",
-                    "content": input.prompt,
-                }
-            });
-            let mut payload_line = serde_json::to_string(&user_payload).map_err(|err| {
-                DriverError::ProtocolError(format!("failed to serialize user turn payload: {err}"))
-            })?;
-            payload_line.push('\n');
 
             let use_fork = guard.pending_fork_session && resume_id.is_some();
             let turn_args = build_claude_turn_args(
@@ -495,6 +507,7 @@ impl LiveSession for ClaudeLiveSession {
                 .await;
 
             let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+            let (steer_tx, steer_rx) = mpsc::channel::<ClaudeSteerRequest>(STEER_CHANNEL_CAPACITY);
             let event_tx = self.event_tx.clone();
             let external_session_id = Arc::clone(&self.external_session_id);
             let announced_external_session_id = Arc::clone(&self.announced_external_session_id);
@@ -521,6 +534,7 @@ impl LiveSession for ClaudeLiveSession {
                     post_result_exit_grace,
                     post_result_bg_idle_timeout,
                     cancel_rx,
+                    steer_rx,
                     finishing_for_task,
                     event_tx,
                     external_session_id,
@@ -539,9 +553,57 @@ impl LiveSession for ClaudeLiveSession {
                 finishing,
                 cancelling,
                 cancel_tx: Some(cancel_tx),
+                steer_tx,
                 handle,
             });
             Ok(())
+        })
+    }
+
+    fn steer_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let steer_tx = {
+                let guard = self.state.lock().await;
+                if guard.is_shutdown || self.is_shutting_down.load(Ordering::Acquire) {
+                    return Err(DriverError::InvalidState(
+                        "claude session is already shut down".to_owned(),
+                    ));
+                }
+                let Some(active) = guard.active_turn.as_ref() else {
+                    return Err(DriverError::InvalidState(
+                        "no active claude turn to steer".to_owned(),
+                    ));
+                };
+                if active.finishing.load(Ordering::Acquire)
+                    || active.cancelling.load(Ordering::Acquire)
+                    || active.handle.is_finished()
+                {
+                    return Err(DriverError::InvalidState(
+                        "no active claude turn to steer".to_owned(),
+                    ));
+                }
+                active.steer_tx.clone()
+            };
+
+            let payload_line = build_claude_user_payload_line_async(&input).await?;
+            let (ack_tx, ack_rx) = oneshot::channel::<Result<(), DriverError>>();
+            steer_tx
+                .send(ClaudeSteerRequest {
+                    payload_line,
+                    ack: ack_tx,
+                })
+                .await
+                .map_err(|_| {
+                    DriverError::InvalidState(
+                        "claude turn is no longer accepting steering".to_owned(),
+                    )
+                })?;
+
+            ack_rx.await.map_err(|_| {
+                DriverError::InvalidState(
+                    "claude turn finished before acknowledging steer".to_owned(),
+                )
+            })?
         })
     }
 
@@ -743,16 +805,224 @@ fn filter_preset_args(
     filtered
 }
 
+fn resolve_supported_image_media_type(attachment: &StagedAttachment) -> Option<&'static str> {
+    if let Some(mime) = attachment.mime_type.as_deref() {
+        return match mime.trim().to_ascii_lowercase().as_str() {
+            "image/png" => Some("image/png"),
+            "image/jpeg" => Some("image/jpeg"),
+            "image/gif" => Some("image/gif"),
+            "image/webp" => Some("image/webp"),
+            _ => None,
+        };
+    }
+    let ext = Path::new(&attachment.staged_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn read_bounded_file_bytes(path: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    if max_bytes == 0 {
+        return None;
+    }
+    let pre_meta = std::fs::metadata(path).ok()?;
+    if !pre_meta.is_file() || pre_meta.len() == 0 || pre_meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+async fn build_claude_user_payload_line_async(
+    input: &DriverTurnInput,
+) -> Result<String, DriverError> {
+    let has_image = input
+        .attachments
+        .iter()
+        .any(|att| att.kind == PromptAttachmentKind::Image);
+    if !has_image {
+        return build_claude_user_payload_line(input);
+    }
+    let cloned = input.clone();
+    tokio::task::spawn_blocking(move || build_claude_user_payload_line(&cloned))
+        .await
+        .map_err(|err| {
+            DriverError::Internal(format!("failed to join claude payload builder task: {err}"))
+        })?
+}
+
+fn build_claude_user_payload_line(input: &DriverTurnInput) -> Result<String, DriverError> {
+    build_claude_user_payload_line_with_limits(
+        input,
+        MAX_INLINE_IMAGE_BYTES,
+        MAX_TOTAL_INLINE_IMAGE_BYTES,
+    )
+}
+
+fn build_claude_user_payload_line_with_limits(
+    input: &DriverTurnInput,
+    max_single_image_bytes: usize,
+    max_total_image_bytes: usize,
+) -> Result<String, DriverError> {
+    let image_attachments: Vec<&StagedAttachment> = input
+        .attachments
+        .iter()
+        .filter(|att| att.kind == PromptAttachmentKind::Image)
+        .collect();
+
+    let user_payload = if image_attachments.is_empty() {
+        serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": input.prompt,
+            }
+        })
+    } else {
+        let mut content_blocks: Vec<Value> = Vec::with_capacity(image_attachments.len() + 1);
+        let mut fallback_refs: Vec<&StagedAttachment> = Vec::new();
+        let mut total_inline_bytes: usize = 0;
+
+        for att in image_attachments {
+            let remaining = max_total_image_bytes.saturating_sub(total_inline_bytes);
+            let allowed_bytes = max_single_image_bytes.min(remaining);
+            if let Some(media_type) = resolve_supported_image_media_type(att)
+                && let Some(bytes) = read_bounded_file_bytes(&att.staged_path, allowed_bytes)
+            {
+                total_inline_bytes = total_inline_bytes.saturating_add(bytes.len());
+                let encoded = encode_base64(&bytes);
+                content_blocks.push(serde_json::json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": encoded,
+                    }
+                }));
+            } else {
+                fallback_refs.push(att);
+            }
+        }
+
+        let missing_fallback_refs: Vec<&StagedAttachment> = fallback_refs
+            .into_iter()
+            .filter(|att| !input.prompt.contains(&att.staged_path))
+            .collect();
+
+        let prompt_text = if missing_fallback_refs.is_empty() {
+            input.prompt.clone()
+        } else {
+            let mut text = String::from("<attached_context>\n");
+            for att in missing_fallback_refs {
+                text.push_str(&format!("- {}: {}\n", att.display_name, att.staged_path));
+            }
+            text.push_str("</attached_context>\n\n");
+            text.push_str(&input.prompt);
+            text
+        };
+
+        if content_blocks.is_empty() {
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": prompt_text,
+                }
+            })
+        } else {
+            if !prompt_text.is_empty() {
+                content_blocks.push(serde_json::json!({
+                    "type": "text",
+                    "text": prompt_text,
+                }));
+            }
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": content_blocks,
+                }
+            })
+        }
+    };
+
+    let mut payload_line = serde_json::to_string(&user_payload).map_err(|err| {
+        DriverError::ProtocolError(format!("failed to serialize user turn payload: {err}"))
+    })?;
+    payload_line.push('\n');
+    Ok(payload_line)
+}
+
 async fn run_stdin_writer(
     mut stdin: tokio::process::ChildStdin,
-    mut rx: mpsc::Receiver<String>,
+    mut rx: mpsc::Receiver<StdinWriteItem>,
 ) -> std::io::Result<()> {
-    while let Some(mut line) = rx.recv().await {
+    while let Some(item) = rx.recv().await {
+        let (mut line, ack) = match item {
+            StdinWriteItem::FireAndForget(line) => (line, None),
+            StdinWriteItem::WithAck { line, ack } => (line, Some(ack)),
+        };
         if !line.ends_with('\n') {
             line.push('\n');
         }
-        stdin.write_all(line.as_bytes()).await?;
-        stdin.flush().await?;
+        if let Err(err) = stdin.write_all(line.as_bytes()).await {
+            if let Some(ack) = ack {
+                let _ = ack.send(Err(err.to_string()));
+            }
+            return Err(err);
+        }
+        if let Err(err) = stdin.flush().await {
+            if let Some(ack) = ack {
+                let _ = ack.send(Err(err.to_string()));
+            }
+            return Err(err);
+        }
+        if let Some(ack) = ack {
+            let _ = ack.send(Ok(()));
+        }
     }
     stdin.shutdown().await?;
     Ok(())
@@ -1299,6 +1569,15 @@ async fn drain_stdout_after_exit<R: AsyncBufRead + Unpin>(
     Ok(())
 }
 
+fn close_and_drain_steer_rx(steer_rx: &mut mpsc::Receiver<ClaudeSteerRequest>) {
+    steer_rx.close();
+    while let Ok(req) = steer_rx.try_recv() {
+        let _ = req.ack.send(Err(DriverError::InvalidState(
+            "claude turn is finishing".to_owned(),
+        )));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_claude_turn(
     mut child: tokio::process::Child,
@@ -1314,6 +1593,7 @@ async fn run_claude_turn(
     post_result_exit_grace: Duration,
     post_result_bg_idle_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
+    mut steer_rx: mpsc::Receiver<ClaudeSteerRequest>,
     finishing: Arc<AtomicBool>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     external_session_id: Arc<RwLock<Option<String>>>,
@@ -1323,9 +1603,11 @@ async fn run_claude_turn(
     is_shutting_down: Arc<AtomicBool>,
     is_cancelling_turn: Arc<AtomicBool>,
 ) {
-    let (stdin_tx, stdin_rx) = mpsc::channel::<String>(STDIN_CHANNEL_CAPACITY);
+    let (stdin_tx, stdin_rx) = mpsc::channel::<StdinWriteItem>(STDIN_CHANNEL_CAPACITY);
     let stdin_handle = tokio::spawn(run_stdin_writer(stdin, stdin_rx));
-    let _ = stdin_tx.send(initial_user_line).await;
+    let _ = stdin_tx
+        .send(StdinWriteItem::FireAndForget(initial_user_line))
+        .await;
     let mut stdin_tx_opt = Some(stdin_tx);
     let mut control_tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
 
@@ -1342,6 +1624,7 @@ async fn run_claude_turn(
         tokio::select! {
             biased;
             _ = &mut cancel_rx => {
+                close_and_drain_steer_rx(&mut steer_rx);
                 cleanup_control_tasks(
                     &mut control_tasks,
                     &pending_attentions,
@@ -1497,6 +1780,7 @@ async fn run_claude_turn(
                                         )
                                         .await;
                                         let _ = stdin_tx_opt.take();
+                                        close_and_drain_steer_rx(&mut steer_rx);
                                     }
                                     PostResultTimerMode::ExitGrace
                                 } else {
@@ -1526,6 +1810,7 @@ async fn run_claude_turn(
                     }
                     Ok(None) => break TurnLoopExit::StdoutEof,
                     Err(err) => {
+                        close_and_drain_steer_rx(&mut steer_rx);
                         cleanup_control_tasks(
                             &mut control_tasks,
                             &pending_attentions,
@@ -1552,9 +1837,60 @@ async fn run_claude_turn(
                     }
                 }
             }
+            Some(req) = steer_rx.recv(), if stdin_tx_opt.is_some()
+                && !finishing.load(Ordering::Acquire)
+                && !is_cancelling_turn.load(Ordering::Acquire)
+                && !is_shutting_down.load(Ordering::Acquire) =>
+            {
+                if let Some(stdin_tx) = stdin_tx_opt.as_ref() {
+                    let (write_ack_tx, write_ack_rx) = oneshot::channel::<Result<(), String>>();
+                    match stdin_tx.try_send(StdinWriteItem::WithAck {
+                        line: req.payload_line,
+                        ack: write_ack_tx,
+                    }) {
+                        Ok(()) => {
+                            if parse_state.result_received {
+                                parse_state.reset_result_on_activity();
+                                post_result_timer = None;
+                            }
+                            let steer_ack = req.ack;
+                            tokio::spawn(async move {
+                                let result = match write_ack_rx.await {
+                                    Ok(Ok(())) => Ok(()),
+                                    Ok(Err(msg)) => Err(DriverError::InvalidState(format!(
+                                        "failed to write steer payload to claude stdin: {msg}"
+                                    ))),
+                                    Err(_) => Err(DriverError::InvalidState(
+                                        "claude stdin writer closed before acknowledging steer"
+                                            .to_owned(),
+                                    )),
+                                };
+                                let _ = steer_ack.send(result);
+                            });
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            let _ = req.ack.send(Err(DriverError::InvalidState(
+                                "claude stdin writer is closed".to_owned(),
+                            )));
+                            let _ = stdin_tx_opt.take();
+                            close_and_drain_steer_rx(&mut steer_rx);
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let _ = req.ack.send(Err(DriverError::InvalidState(
+                                "claude stdin queue is full".to_owned(),
+                            )));
+                        }
+                    }
+                } else {
+                    let _ = req.ack.send(Err(DriverError::InvalidState(
+                        "claude turn stdin is already closed".to_owned(),
+                    )));
+                }
+            }
         }
     };
 
+    close_and_drain_steer_rx(&mut steer_rx);
     cleanup_control_tasks(
         &mut control_tasks,
         &pending_attentions,
@@ -2454,17 +2790,18 @@ fn build_control_error_response(request_id: &str, error: &str) -> Value {
     })
 }
 
-async fn send_control_response(stdin_tx: &mpsc::Sender<String>, payload: Value) {
+async fn send_control_response(stdin_tx: &mpsc::Sender<StdinWriteItem>, payload: Value) {
     if let Ok(mut line) = serde_json::to_string(&payload) {
         line.push('\n');
-        let _ = stdin_tx.send(line).await;
+        let _ = stdin_tx.send(StdinWriteItem::FireAndForget(line)).await;
     }
 }
 
-fn send_control_response_nonblocking(stdin_tx: mpsc::Sender<String>, payload: Value) {
+fn send_control_response_nonblocking(stdin_tx: mpsc::Sender<StdinWriteItem>, payload: Value) {
     if let Ok(mut line) = serde_json::to_string(&payload) {
         line.push('\n');
-        if let Err(mpsc::error::TrySendError::Full(unsent)) = stdin_tx.try_send(line) {
+        let item = StdinWriteItem::FireAndForget(line);
+        if let Err(mpsc::error::TrySendError::Full(unsent)) = stdin_tx.try_send(item) {
             tokio::spawn(async move {
                 let _ = stdin_tx.send(unsent).await;
             });
@@ -2479,7 +2816,7 @@ async fn handle_control_request(
     turn_seq: u64,
     permission_mode: PermissionMode,
     permission_timeout: Option<Duration>,
-    stdin_tx: mpsc::Sender<String>,
+    stdin_tx: mpsc::Sender<StdinWriteItem>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     pending_attentions: PendingAttentionMap,
     approved_always_tools: ApprovedAlwaysToolsMap,
@@ -2625,7 +2962,7 @@ async fn handle_ask_user_question(
     turn_id: String,
     turn_seq: u64,
     permission_timeout: Option<Duration>,
-    stdin_tx: mpsc::Sender<String>,
+    stdin_tx: mpsc::Sender<StdinWriteItem>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     pending_attentions: PendingAttentionMap,
     is_shutting_down: Arc<AtomicBool>,
@@ -2760,7 +3097,7 @@ async fn handle_standard_tool_approval(
     turn_seq: u64,
     permission_mode: PermissionMode,
     permission_timeout: Option<Duration>,
-    stdin_tx: mpsc::Sender<String>,
+    stdin_tx: mpsc::Sender<StdinWriteItem>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     pending_attentions: PendingAttentionMap,
     approved_always_tools: ApprovedAlwaysToolsMap,
@@ -6414,5 +6751,641 @@ fn main() {
         session_err.shutdown().await.expect("shutdown session_err");
         session.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    const MOCK_STEER_CLI_SRC: &str = r###"
+use std::io::{self, BufRead, Write};
+use std::time::Duration;
+
+fn emit(line: &str) {
+    let mut stdout = io::stdout().lock();
+    let _ = writeln!(stdout, "{line}");
+    let _ = stdout.flush();
+}
+
+fn emit_text_delta(text: &str) {
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    emit(&format!(
+        r#"{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"{escaped}"}}}}}}"#
+    ));
+}
+
+fn emit_result() {
+    emit(r#"{"type":"result","is_error":false,"usage":{"input_tokens":10,"output_tokens":5}}"#);
+}
+
+fn wait_stdin_eof(lines: &mut io::Lines<io::StdinLock<'_>>) {
+    for _ in lines.by_ref() {}
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let Some(Ok(first_line)) = lines.next() else {
+        return;
+    };
+
+    if first_line.contains("STEER_MULTI_AND_IMAGE") {
+        emit_text_delta("READY_FOR_STEER");
+        let second = lines.next().and_then(Result::ok).unwrap_or_default();
+        let third = lines.next().and_then(Result::ok).unwrap_or_default();
+        emit_text_delta(&format!("|STEER1:{second}|STEER2:{third}"));
+        emit_result();
+        wait_stdin_eof(&mut lines);
+        return;
+    }
+
+    if first_line.contains("STEER_IMMEDIATE_EOF_NO_STEER") {
+        emit_text_delta("NO_STEER_OK");
+        emit_result();
+        wait_stdin_eof(&mut lines);
+        return;
+    }
+
+    if first_line.contains("STEER_BG_IDLE_RESUME") {
+        emit(r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"call_bg_1","name":"Bash","input":{"command":"sleep 5","run_in_background":true}}]}}"#);
+        emit(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_bg_1","is_error":false,"content":"Command running in background with ID: bg_steer_1"}]}}"#);
+        emit_result();
+        if let Some(Ok(steered)) = lines.next() {
+            emit_text_delta(&format!("BG_STEERED:{steered}"));
+            emit(r#"{"type":"system","subtype":"task_notification","task_id":"bg_steer_1"}"#);
+            emit_result();
+        }
+        wait_stdin_eof(&mut lines);
+        return;
+    }
+
+    if first_line.contains("STEER_RACE_EXIT_GRACE") {
+        emit_text_delta("FINISHING_NOW");
+        emit_result();
+        // stdin EOF を待ったうえで少しだけ滞在し、ExitGrace 中に steer_turn が呼ばれても
+        // ハングせず InvalidState になることを検証する。
+        wait_stdin_eof(&mut lines);
+        std::thread::sleep(Duration::from_millis(250));
+        return;
+    }
+
+    emit_text_delta("DEFAULT_OK");
+    emit_result();
+}
+"###;
+
+    fn shared_steer_mock_cli_bin() -> &'static PathBuf {
+        static SHARED_STEER_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        SHARED_STEER_BIN.get_or_init(|| {
+            let out_dir = std::env::temp_dir().join(format!(
+                "nexum-claude-steer-test-{}-{}",
+                std::process::id(),
+                nexum_core::id::new_id("tmp")
+            ));
+            std::fs::create_dir_all(&out_dir).expect("create temp dir for steer mock cli");
+            let src_path = out_dir.join("mock_steer_cli.rs");
+            std::fs::write(&src_path, MOCK_STEER_CLI_SRC).expect("write steer mock cli source");
+            let bin_name = if cfg!(windows) {
+                "mock_steer_cli.exe"
+            } else {
+                "mock_steer_cli"
+            };
+            let out_bin = out_dir.join(bin_name);
+            let rustc =
+                std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+            let output = std::process::Command::new(rustc)
+                .arg("--edition")
+                .arg("2021")
+                .arg(&src_path)
+                .arg("-o")
+                .arg(&out_bin)
+                .output()
+                .expect("invoke rustc for steer mock cli");
+            assert!(
+                output.status.success(),
+                "rustc failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            out_bin
+        })
+    }
+
+    #[test]
+    fn claudeドライバーのcapabilitiesが途中ステアリング対応を返す() {
+        let driver = ClaudeCliDriver::new("claude-cap", "Claude Cap", "claude", vec![]);
+        assert!(driver.capabilities().supports_mid_turn_steer);
+    }
+
+    #[test]
+    fn encode_base64とマルチモーダルペイロード構築が正しく動作する() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "nexum-claude-payload-test-{}-{}",
+            std::process::id(),
+            nexum_core::id::new_id("tmp")
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        // 1. 添付なしは従来どおり文字列形式
+        let plain_line = build_claude_user_payload_line(&DriverTurnInput {
+            turn_id: "t1".to_owned(),
+            prompt: "hello".to_owned(),
+            permission_mode: PermissionMode::ApprovalRequired,
+            attachments: Vec::new(),
+        })
+        .expect("build plain payload");
+        assert!(plain_line.ends_with('\n'));
+        let plain_json: Value = serde_json::from_str(plain_line.trim()).expect("parse plain json");
+        assert_eq!(plain_json["type"], "user");
+        assert_eq!(plain_json["message"]["content"], "hello");
+
+        // 2. 画像添付あり（PNG）は base64 image + text ブロック配列
+        let png_path = tmp_dir.join("sample.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\nhello";
+        std::fs::write(&png_path, png_bytes).expect("write sample png");
+        let img_line = build_claude_user_payload_line(&DriverTurnInput {
+            turn_id: "t2".to_owned(),
+            prompt: "describe this".to_owned(),
+            permission_mode: PermissionMode::ApprovalRequired,
+            attachments: vec![StagedAttachment {
+                attachment_id: "att_1".to_owned(),
+                kind: PromptAttachmentKind::Image,
+                display_name: "sample.png".to_owned(),
+                staged_path: png_path.to_string_lossy().into_owned(),
+                mime_type: Some("image/png".to_owned()),
+                byte_length: png_bytes.len() as u64,
+            }],
+        })
+        .expect("build image payload");
+        let img_json: Value = serde_json::from_str(img_line.trim()).expect("parse image json");
+        let blocks = img_json["message"]["content"]
+            .as_array()
+            .expect("content must be array");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["source"]["type"], "base64");
+        assert_eq!(blocks[0]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[0]["source"]["data"], encode_base64(png_bytes));
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "describe this");
+
+        // 3. 非対応 MIME や存在しない画像はクラッシュせず <attached_context> パス参照へフォールバック
+        let missing_path = tmp_dir.join("missing.png");
+        let fallback_line = build_claude_user_payload_line(&DriverTurnInput {
+            turn_id: "t3".to_owned(),
+            prompt: "check fallback".to_owned(),
+            permission_mode: PermissionMode::ApprovalRequired,
+            attachments: vec![StagedAttachment {
+                attachment_id: "att_2".to_owned(),
+                kind: PromptAttachmentKind::Image,
+                display_name: "missing.png".to_owned(),
+                staged_path: missing_path.to_string_lossy().into_owned(),
+                mime_type: Some("image/png".to_owned()),
+                byte_length: 128,
+            }],
+        })
+        .expect("fallback payload must not fail");
+        let fallback_json: Value =
+            serde_json::from_str(fallback_line.trim()).expect("parse fallback json");
+        let fallback_content = fallback_json["message"]["content"]
+            .as_str()
+            .expect("all-fallback content should remain string");
+        assert!(fallback_content.contains("<attached_context>"));
+        assert!(fallback_content.contains(&missing_path.to_string_lossy().into_owned()));
+        assert!(fallback_content.contains("check fallback"));
+
+        // 4. 0 バイト画像および 10 MiB 超過画像はフォールバックされる
+        let empty_png = tmp_dir.join("empty.png");
+        std::fs::write(&empty_png, b"").expect("write empty png");
+        let oversized_png = tmp_dir.join("oversized.png");
+        let oversized_file = std::fs::File::create(&oversized_png).expect("create oversized png");
+        oversized_file
+            .set_len((MAX_INLINE_IMAGE_BYTES + 1) as u64)
+            .expect("set oversized png length");
+        drop(oversized_file);
+
+        let guard_line = build_claude_user_payload_line(&DriverTurnInput {
+            turn_id: "t4".to_owned(),
+            prompt: "guard check".to_owned(),
+            permission_mode: PermissionMode::ApprovalRequired,
+            attachments: vec![
+                StagedAttachment {
+                    attachment_id: "att_empty".to_owned(),
+                    kind: PromptAttachmentKind::Image,
+                    display_name: "empty.png".to_owned(),
+                    staged_path: empty_png.to_string_lossy().into_owned(),
+                    mime_type: Some("image/png".to_owned()),
+                    byte_length: 0,
+                },
+                StagedAttachment {
+                    attachment_id: "att_oversized".to_owned(),
+                    kind: PromptAttachmentKind::Image,
+                    display_name: "oversized.png".to_owned(),
+                    staged_path: oversized_png.to_string_lossy().into_owned(),
+                    mime_type: Some("image/png".to_owned()),
+                    byte_length: (MAX_INLINE_IMAGE_BYTES + 1) as u64,
+                },
+            ],
+        })
+        .expect("empty and oversized images must fallback safely");
+        let guard_json: Value = serde_json::from_str(guard_line.trim()).expect("parse guard json");
+        let guard_content = guard_json["message"]["content"]
+            .as_str()
+            .expect("all-guard fallback content should remain string");
+        assert!(guard_content.contains(&empty_png.to_string_lossy().into_owned()));
+        assert!(guard_content.contains(&oversized_png.to_string_lossy().into_owned()));
+
+        // 5. 空プロンプト + 画像の場合は空 text ブロックを追加しない
+        let image_only_line = build_claude_user_payload_line(&DriverTurnInput {
+            turn_id: "t5".to_owned(),
+            prompt: String::new(),
+            permission_mode: PermissionMode::ApprovalRequired,
+            attachments: vec![StagedAttachment {
+                attachment_id: "att_only".to_owned(),
+                kind: PromptAttachmentKind::Image,
+                display_name: "sample.png".to_owned(),
+                staged_path: png_path.to_string_lossy().into_owned(),
+                mime_type: Some("image/png".to_owned()),
+                byte_length: png_bytes.len() as u64,
+            }],
+        })
+        .expect("build image-only payload");
+        let image_only_json: Value =
+            serde_json::from_str(image_only_line.trim()).expect("parse image-only json");
+        let image_only_blocks = image_only_json["message"]["content"]
+            .as_array()
+            .expect("image-only content must be array");
+        assert_eq!(image_only_blocks.len(), 1);
+        assert_eq!(image_only_blocks[0]["type"], "image");
+
+        // 6. 複数画像の合計サイズ上限を超えた分は <attached_context> パス参照へフォールバックする
+        let second_png = tmp_dir.join("second.png");
+        std::fs::write(&second_png, png_bytes).expect("write second png");
+        let total_limit_line = build_claude_user_payload_line_with_limits(
+            &DriverTurnInput {
+                turn_id: "t6".to_owned(),
+                prompt: "two images".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: vec![
+                    StagedAttachment {
+                        attachment_id: "att_a".to_owned(),
+                        kind: PromptAttachmentKind::Image,
+                        display_name: "sample.png".to_owned(),
+                        staged_path: png_path.to_string_lossy().into_owned(),
+                        mime_type: Some("image/png".to_owned()),
+                        byte_length: png_bytes.len() as u64,
+                    },
+                    StagedAttachment {
+                        attachment_id: "att_b".to_owned(),
+                        kind: PromptAttachmentKind::Image,
+                        display_name: "second.png".to_owned(),
+                        staged_path: second_png.to_string_lossy().into_owned(),
+                        mime_type: Some("image/png".to_owned()),
+                        byte_length: png_bytes.len() as u64,
+                    },
+                ],
+            },
+            png_bytes.len(),
+            png_bytes.len(),
+        )
+        .expect("build total-limit payload");
+        let total_limit_json: Value =
+            serde_json::from_str(total_limit_line.trim()).expect("parse total-limit json");
+        let total_limit_blocks = total_limit_json["message"]["content"]
+            .as_array()
+            .expect("total-limit content must be array");
+        assert_eq!(total_limit_blocks.len(), 2);
+        assert_eq!(total_limit_blocks[0]["type"], "image");
+        assert_eq!(total_limit_blocks[1]["type"], "text");
+        assert!(
+            total_limit_blocks[1]["text"]
+                .as_str()
+                .expect("text block")
+                .contains(&second_png.to_string_lossy().into_owned())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn 実行中ターンへの複数回steer_turnと画像添付が順序どおり届きresult後に即座にstdinが閉じる()
+     {
+        let bin = shared_steer_mock_cli_bin();
+        let work_dir = std::env::temp_dir().join(format!(
+            "nexum-claude-steer-multi-{}-{}",
+            std::process::id(),
+            nexum_core::id::new_id("tmp")
+        ));
+        std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let img_path = work_dir.join("shot.png");
+        let img_bytes = b"\x89PNG\r\n\x1a\nsteer";
+        std::fs::write(&img_path, img_bytes).expect("write test png");
+
+        // ExitGrace を 5 秒に設定し、stdin_tx リークによる 5 秒ハング退行があれば確実に失敗させる
+        let driver = ClaudeCliDriver::new(
+            "claude-steer-multi",
+            "Claude Steer Multi",
+            bin.to_string_lossy().into_owned(),
+            vec![],
+        )
+        .with_post_result_exit_grace(Duration::from_secs(5));
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_steer_multi".to_owned(),
+                    driver_id: "claude-steer-multi".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: work_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        // アイドル中の steer_turn は InvalidState
+        let idle_err = session
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_idle".to_owned(),
+                prompt: "idle".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("idle steer_turn must fail");
+        assert!(matches!(idle_err, DriverError::InvalidState(_)));
+
+        // 1. ステアリングなしターン: result 後に stdin.shutdown() され 5 秒待たずに即終了する
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_no_steer".to_owned(),
+                prompt: "STEER_IMMEDIATE_EOF_NO_STEER".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send no-steer turn");
+
+        let mut no_steer_result_at = None;
+        let mut no_steer_stop = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            match ev {
+                NormalizedAgentEvent::UsageReported { .. } => {
+                    no_steer_result_at = Some(tokio::time::Instant::now());
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason,
+                } if turn_id == "turn_no_steer" => {
+                    no_steer_stop = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(no_steer_stop, Some(TurnStopReason::Completed));
+        let no_steer_elapsed = no_steer_result_at
+            .expect("expected result usage event")
+            .elapsed();
+        assert!(
+            no_steer_elapsed < Duration::from_secs(2),
+            "stdin must shutdown immediately after result without waiting 5s ExitGrace, got {no_steer_elapsed:?}"
+        );
+
+        // 2. 実行中ターンへの 2 回連続 steer_turn（テキスト + 画像添付）
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_steer_multi".to_owned(),
+                prompt: "STEER_MULTI_AND_IMAGE".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send steer multi turn");
+
+        // READY_FOR_STEER 受信を待つ
+        let mut accumulated = String::new();
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(ready_deadline, rx.recv()).await {
+            if let NormalizedAgentEvent::TextDelta { delta, .. } = ev {
+                accumulated.push_str(&delta);
+                if accumulated.contains("READY_FOR_STEER") {
+                    break;
+                }
+            }
+        }
+        assert!(accumulated.contains("READY_FOR_STEER"));
+
+        session
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_steer_multi".to_owned(),
+                prompt: "FIRST_STEER_MSG".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("first steer_turn");
+
+        session
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_steer_multi".to_owned(),
+                prompt: "SECOND_IMAGE_STEER".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: vec![StagedAttachment {
+                    attachment_id: "att_steer".to_owned(),
+                    kind: PromptAttachmentKind::Image,
+                    display_name: "shot.png".to_owned(),
+                    staged_path: img_path.to_string_lossy().into_owned(),
+                    mime_type: Some("image/png".to_owned()),
+                    byte_length: img_bytes.len() as u64,
+                }],
+            })
+            .await
+            .expect("second steer_turn with image");
+
+        let mut steer_result_at = None;
+        let mut steer_stop = None;
+        let finish_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(finish_deadline, rx.recv()).await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => accumulated.push_str(&delta),
+                NormalizedAgentEvent::UsageReported { .. } => {
+                    steer_result_at = Some(tokio::time::Instant::now());
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason,
+                } if turn_id == "turn_steer_multi" => {
+                    steer_stop = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(steer_stop, Some(TurnStopReason::Completed));
+        let steer_elapsed = steer_result_at
+            .expect("expected result usage event after steers")
+            .elapsed();
+        assert!(
+            steer_elapsed < Duration::from_secs(2),
+            "stdin must shutdown immediately after steered turn result, got {steer_elapsed:?}"
+        );
+        let pos1 = accumulated.find("STEER1:").expect("expected STEER1 marker");
+        let pos2 = accumulated.find("STEER2:").expect("expected STEER2 marker");
+        assert!(pos1 < pos2);
+        assert!(accumulated[pos1..pos2].contains("FIRST_STEER_MSG"));
+        assert!(accumulated[pos2..].contains("SECOND_IMAGE_STEER"));
+        assert!(accumulated[pos2..].contains(&encode_base64(img_bytes)));
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[tokio::test]
+    async fn bgタスク待機中のsteer_turnで早期タイムアウトせず完走し終了直前レースはinvalid_stateを返す()
+     {
+        let bin = shared_steer_mock_cli_bin();
+        let work_dir = std::env::temp_dir().join(format!(
+            "nexum-claude-steer-bg-race-{}-{}",
+            std::process::id(),
+            nexum_core::id::new_id("tmp")
+        ));
+        std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let driver = ClaudeCliDriver::new(
+            "claude-steer-bg-race",
+            "Claude Steer BG Race",
+            bin.to_string_lossy().into_owned(),
+            vec![],
+        )
+        .with_post_result_exit_grace(Duration::from_millis(120))
+        .with_post_result_bg_idle_timeout(Duration::from_secs(10));
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_steer_bg_race".to_owned(),
+                    driver_id: "claude-steer-bg-race".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: work_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        // 1. BG タスク待機中（BgIdleTimeout 中）に steer_turn を送るとタイマーが解除されて完走する
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_bg_steer".to_owned(),
+                prompt: "STEER_BG_IDLE_RESUME".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send bg steer turn");
+
+        let first_res_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_first_result = false;
+        while let Ok(Some(ev)) = tokio::time::timeout_at(first_res_deadline, rx.recv()).await {
+            if matches!(ev, NormalizedAgentEvent::UsageReported { .. }) {
+                saw_first_result = true;
+                break;
+            }
+        }
+        assert!(saw_first_result, "expected first result before bg steer");
+
+        // ExitGrace (120ms) を超えて待機しても BgIdleTimeout 中なので生存しており steer_turn が成功する
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        session
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_bg_steer".to_owned(),
+                prompt: "BG_FOLLOWUP_PROMPT".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("steer_turn during bg idle timeout must succeed");
+
+        let (bg_text, bg_stop, _) = collect_turn_text_and_stop(&mut rx, "turn_bg_steer").await;
+        assert_eq!(bg_stop, TurnStopReason::Completed);
+        assert!(bg_text.contains("BG_STEERED:"));
+        assert!(bg_text.contains("BG_FOLLOWUP_PROMPT"));
+
+        // 2. result 受信直後・ExitGrace 中のレースタイミングで steer_turn がハングせず InvalidState を返す
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_race_exit".to_owned(),
+                prompt: "STEER_RACE_EXIT_GRACE".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send race exit turn");
+
+        let race_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_race_result = false;
+        while let Ok(Some(ev)) = tokio::time::timeout_at(race_deadline, rx.recv()).await {
+            if matches!(ev, NormalizedAgentEvent::UsageReported { .. }) {
+                saw_race_result = true;
+                break;
+            }
+        }
+        assert!(saw_race_result, "expected result frame for race turn");
+
+        // result 処理直後（ExitGrace 遷移済み・プロセス未終了）に steer_turn を呼ぶ
+        let race_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.steer_turn(DriverTurnInput {
+                turn_id: "turn_race_exit".to_owned(),
+                prompt: "LATE_STEER".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            }),
+        )
+        .await
+        .expect("steer_turn during exit race must not hang");
+        assert!(
+            matches!(race_res, Err(DriverError::InvalidState(_))),
+            "expected InvalidState on late steer, got {race_res:?}"
+        );
+
+        let (_, race_stop, _) = collect_turn_text_and_stop(&mut rx, "turn_race_exit").await;
+        assert_eq!(race_stop, TurnStopReason::Completed);
+
+        // shutdown 後の steer_turn も InvalidState
+        session.shutdown().await.expect("shutdown");
+        let after_shutdown = session
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_after_shutdown".to_owned(),
+                prompt: "after shutdown".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("steer_turn after shutdown must fail");
+        assert!(matches!(after_shutdown, DriverError::InvalidState(_)));
+
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }
