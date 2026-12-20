@@ -1,10 +1,30 @@
 # Changelog
 
-Nexum は **SimVer（`MAJOR.MINOR`）** でバージョンを管理しています。
+Nexum は **SimVer（通常版 `MAJOR.MINOR`、緊急パッチ版 `MAJOR.MINOR.PATCH`）** でバージョンを管理しています。
 
-- 単一正本: [VERSION](VERSION)（例: `1.0`、先頭 `v` なし）
-- 3 桁必須マニフェスト（`Cargo.toml` / ルート `package.json` / `apps/web/package.json` / `packages/rpc-types/package.json` / `crates/nexum-desktop/tauri.conf.json`）: `MAJOR.MINOR.0`（例: `1.0.0`）
+- 単一正本: [VERSION](VERSION)（例: `1.0` または `1.10.1`、先頭 `v` なし）
+- 3 桁必須マニフェスト（`Cargo.toml` / ルート `package.json` / `apps/web/package.json` / `packages/rpc-types/package.json` / `crates/nexum-desktop/tauri.conf.json`）: 通常版は `MAJOR.MINOR.0`（例: `1.0.0`）、パッチ版は `MAJOR.MINOR.PATCH`（例: `1.10.1`）
 - 検証コマンド: `node scripts/check-simver.mjs`
+
+---
+
+## `1.10.1` — 2026-12-20
+
+- **ワーカー IPC のフレーム破損・出力途切れと異常切断時のゾンビワーカー残留を修正（#276 / #283）**:
+  - `nexum-worker` の `session_host` / `pty_host` における `tokio::select!` 配下の非キャンセル安全なフレーム読込を専用リーダータスク + `mpsc` チャネルへ分離し、フレーム送信をヘッダー＋ペイロードの単一バッファ書込へ統一して、イベントバースト時のフレーム破損・出力途切れ・頻繁なエラー切断を解消。
+  - 異常切断・アイドル再接続・終了タイムアウト時のゾンビワーカー残留を防ぐ回収処理と、起動時刻・引数照合による PID 再利用防御を追加。
+- **異常終了・停止時の `TurnFinished` 保証、起動中ロック分離・即時キャンセル、および ACP `ask_question` の Inbox 返信連携（#279 / #284）**:
+  - ワーカー異常終了・停止・送信失敗時に未完了ターンの `TurnFinished` を確実に補完し、ステータスや作業中表示の永久残留を防止。
+  - `session.create` 時のランタイム事前ステージング、起動中 `session_lock` の解放とキャンセル可能なワーカー起動・即時中断を導入。
+  - `acp:agy` などの `ask_question` ツール呼び出しを `reply_as_turn` 形式の要対応として Inbox へ登録し、回答時に `send_turn` で自動返信・直接チャット送信時に自動クローズするよう連携。
+- **チャット送信の即時反映、未完了作業中タイマー防御、および実行中ツールログ折りたたみ不具合の修正（#277 / #282）**:
+  - 送信直後のコンポーザ即時クリアと楽観的ターン表示、起動中の停止・キャンセル・キュー操作に対応。
+  - セッション稼働状態と最新ターンに基づく作業中判定ガードを導入し、完了済み・異常終了後の「作業中」残留を解消。
+  - 実行中ツールがある `WorkProgressGroup` を自動展開・作業中維持するよう修正し、作業中に折りたたまれてログが見えなくなる不具合を解消（あわせて待機質問トーン・Inbox 重複抑止および初期バンドルサイズ最適化を実施）。
+- **右ペイン「サブエージェント・タスク」へのセッション内タスク進捗・ツール由来サブエージェント表示（#278 / #281）**:
+  - `update_steps` / `TodoWrite` / `TaskCreate` / `TaskUpdate` / `update_plan` 等のタスク進捗、および `invoke_subagent` / `swarm(add)` / `Agent` / `Task` 等のツール由来サブエージェントを右ペインへ表示するよう拡張。
+- **SimVer 3 桁パッチ版（`MAJOR.MINOR.PATCH`）対応と `1.10.1` 更新（#275 / #280）**:
+  - `VERSION` 正本・SimVer 検証スクリプト・リリースワークフローで 3 桁パッチ版を受理するよう拡張し、各マニフェストおよび `THIRD_PARTY_NOTICES.html` を `1.10.1` へ更新。
 
 ---
 
