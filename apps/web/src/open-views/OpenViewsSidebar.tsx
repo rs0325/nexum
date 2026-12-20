@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
+import { classifyFileKind } from "../file-viewer/fileKind";
 import type { OpenViewEntry } from "./openViewsStore";
 import "./open-views.css";
 
@@ -64,7 +65,12 @@ export function OpenViewsSidebar({ views, activeViewId, onActivate, onClose, onN
                       onClick={() => onActivate(view.id)}
                     >
                       <Icon name={view.kind === "file" ? "file" : "globe"} />
-                      <span className="nx-ov-name">{view.title}</span>
+                      <span
+                        className="nx-ov-name"
+                        data-file-kind={view.kind === "file" ? classifyFileKind(view.title) : undefined}
+                      >
+                        {view.title}
+                      </span>
                     </button>
                     <button
                       type="button"

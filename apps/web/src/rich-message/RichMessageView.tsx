@@ -30,6 +30,7 @@ import {
   openLocalHtmlInBrowser,
   revealInExplorer,
 } from "../desktop-shell";
+import { classifyFileKind } from "../file-viewer/fileKind";
 import {
   detectFilePathText,
   isHtmlPath,
@@ -278,7 +279,12 @@ function FileChipLink({
   };
 
   return (
-    <span className="rm-file-chip" data-local-file-path={path} onContextMenu={onContextMenu}>
+    <span
+      className="rm-file-chip"
+      data-local-file-path={path}
+      data-file-kind={classifyFileKind(path)}
+      onContextMenu={onContextMenu}
+    >
       <Icon name="file" />
       {onOpen ? (
         <button type="button" className="rm-file-chip-label rm-file-chip-open" onClick={onOpen} title={path}>
@@ -510,6 +516,7 @@ export function RichMessageView({
                 role="link"
                 tabIndex={0}
                 data-local-file-path={fileTarget.path}
+                data-file-kind={classifyFileKind(fileTarget.path)}
                 onClick={handlers.onOpen}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter") return;

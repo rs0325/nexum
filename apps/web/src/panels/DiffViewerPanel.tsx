@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
 import { useCore, useCoreState } from "../core-store";
 import { formatUserErrorMessage } from "../errors/formatUserError";
+import { classifyFileKind } from "../file-viewer/fileKind";
 import { HighlightedLine, useHighlightedLines } from "../syntax/syntaxHighlighter";
 import { parseUnifiedDiff, type DiffFile } from "./diffParser";
 
@@ -45,7 +46,9 @@ function DiffFileView({ file, anchorId }: { file: DiffFile; anchorId: string }) 
   return (
     <section className="diff-file" id={anchorId}>
       <header className="diff-file-header mono">
-        <span className="diff-file-path">{file.path}</span>
+        <span className="diff-file-path" data-file-kind={classifyFileKind(file.path)}>
+          {file.path}
+        </span>
         {additions + deletions > 0 && (
           <>
             <span className="diff-count" data-kind="add">
@@ -183,7 +186,9 @@ export default function DiffViewerPanel({
                   className="diff-stat mono"
                   onClick={() => document.getElementById(anchors.get(file.path) ?? "")?.scrollIntoView({ block: "start" })}
                 >
-                  <span className="diff-stat-path">{file.path}</span>
+                  <span className="diff-stat-path" data-file-kind={classifyFileKind(file.path)}>
+                    {file.path}
+                  </span>
                   {file.is_binary ? (
                     <span className="tag">{t("diff.binary")}</span>
                   ) : (

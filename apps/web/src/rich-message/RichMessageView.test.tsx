@@ -572,6 +572,20 @@ describe("RichMessageView リンク操作（LinkActionContext）", () => {
     expect(container.querySelectorAll(".rm-inline-file-link")).toHaveLength(1);
   });
 
+  it("ファイルチップとインラインパスに種別を付け、未知の拡張子と通常のコードには付けない", () => {
+    const { container } = render(
+      <LinkActionContext.Provider value={{ onOpenFile: vi.fn() }}>
+        <RichMessageView
+          text={"[実装](src/main.rs#L12-L20) [書庫](out/a.zip) `file:///C:/repo/App.tsx#L3` `npm run build`"}
+        />
+      </LinkActionContext.Provider>,
+    );
+    const chips = [...container.querySelectorAll(".rm-file-chip")];
+    expect(chips.map((chip) => chip.getAttribute("data-file-kind"))).toEqual(["code-rust", null]);
+    const codes = [...container.querySelectorAll("code")];
+    expect(codes.map((code) => code.getAttribute("data-file-kind"))).toEqual(["code-ts", null]);
+  });
+
   it("URL の右クリックで 3 項目メニューを出し、リンクコピー・デフォルトブラウザー起動を実行する", async () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     const { container, ctx } = renderWithContext();

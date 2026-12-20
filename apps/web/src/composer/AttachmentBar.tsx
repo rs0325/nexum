@@ -17,6 +17,7 @@ import {
   pickDesktopDirectory,
   type PickPathResult,
 } from "../desktop-dialog";
+import { classifyFileKind } from "../file-viewer/fileKind";
 import "./composer.css";
 
 export interface ComposerAttachmentItem {
@@ -516,7 +517,11 @@ export function AttachmentBar({
                   }
                 />
               )}
-              <span className="nx-attachment-name" title={item.hostPath ?? item.displayName}>
+              <span
+                className="nx-attachment-name"
+                title={item.hostPath ?? item.displayName}
+                data-file-kind={classifyFileKind(item.displayName, { isDir: item.kind === "directory" })}
+              >
                 {item.displayName}
               </span>
               {typeof item.byteLength === "number" && (

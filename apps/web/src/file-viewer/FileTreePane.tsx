@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Icon } from "../components/icons";
 import type { RpcCaller } from "../daemon-client";
 import { formatUserErrorMessage } from "../errors/formatUserError";
+import { classifyFileKind } from "./fileKind";
 import { ancestorDirs, comparable } from "./fileLinkParser";
 import { FileTypeIcon, FileViewerIcon } from "./fileViewerIcons";
 
@@ -210,7 +211,9 @@ export function FileTreePane({
               {directory && <Icon name={open ? "chevronDown" : "chevronRight"} />}
             </span>
             {directory ? null : <FileTypeIcon name={entry.name} />}
-            <span className="fv-tree-name">{entry.name}</span>
+            <span className="fv-tree-name" data-file-kind={classifyFileKind(entry.name, { isDir: directory })}>
+              {entry.name}
+            </span>
           </button>
           {open && <div role="group">{renderDir(entry.path, depth + 1, lineage)}</div>}
         </div>
