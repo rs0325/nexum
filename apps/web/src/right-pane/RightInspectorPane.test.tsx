@@ -1156,6 +1156,87 @@ describe("RightInspectorPane", () => {
     expect(peer.past).toEqual([]);
   });
 
+  it("通常ツール大量呼び出し・非該当シェルツールでは JSON.parse を呼ばず、未完了追跡 0 件時はメッセージの改行分割も行わない", () => {
+    const events: TimedEvent[] = [];
+    for (let i = 0; i < 50; i++) {
+      events.push(requested(`read-${i}`, "read_file", { Path: `/repo/file-${i}.ts` }));
+      events.push(completed(`read-${i}`, NOW - 10_000, "file content"));
+    }
+    for (let i = 0; i < 20; i++) {
+      events.push(requested(`edit-${i}`, "edit_file", { Path: `/repo/file-${i}.ts`, Target: "a", Replacement: "b" }));
+      events.push(completed(`edit-${i}`, NOW - 9_000, "ok"));
+    }
+    for (let i = 0; i < 10; i++) {
+      events.push(requested(`sh-${i}`, "run_command", { CommandLine: "cargo test --workspace" }));
+      events.push(completed(`sh-${i}`, NOW - 8_000, "Command exited with code 0"));
+    }
+    events.push({ kind: "user_message", turn_id: "t1", content: "line1\nline2\n<task-notification><task-id>none</task-id></task-notification>" });
+    events.push({ kind: "text_delta", turn_id: "t1", delta: "summary\nline2\nline3" });
+
+    const timeline = timelineOf(events);
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const splitSpy = vi.spyOn(String.prototype, "split");
+    try {
+      const result = extractTimelineSubagentsAndTasks(timeline, runningParent, new Set(["p"]));
+      expect(result.active).toEqual([]);
+      expect(result.past).toEqual([]);
+      expect(result.tasks).toEqual([]);
+      expect(parseSpy).not.toHaveBeenCalled();
+      expect(splitSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+      splitSpy.mockRestore();
+    }
+  });
+
+  it("WeakMap による TurnView 単位メモ化により、ライブイベント追加時に完了済み過去ターンのツール引数を再パースしない", () => {
+    const initial = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, event: { kind: "turn_started", turn_id: "t1" }, timestampMs: NOW - 30_000 },
+      {
+        seqId: 2,
+        event: requested("u1", "update_steps", { steps: [{ title: "完了手順", status: "done" }] }),
+        timestampMs: NOW - 29_000,
+      },
+      { seqId: 3, event: completed("u1", NOW - 28_000, "ok"), timestampMs: NOW - 28_000 },
+      {
+        seqId: 4,
+        event: requested("sub1", "invoke_subagent", { Role: "過去担当" }, NOW - 27_000),
+        timestampMs: NOW - 27_000,
+      },
+      {
+        seqId: 5,
+        event: completed("sub1", NOW - 26_000, '{"conversationId":"conv-memo-01"}'),
+        timestampMs: NOW - 26_000,
+      },
+      { seqId: 6, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }, timestampMs: NOW - 20_000 },
+      { seqId: 7, event: { kind: "turn_started", turn_id: "t2" }, timestampMs: NOW - 10_000 },
+      { seqId: 8, event: requested("read1", "read_file", { Path: "/repo/a.ts" }), timestampMs: NOW - 9_000 },
+      { seqId: 9, event: completed("read1", NOW - 8_000, "content"), timestampMs: NOW - 8_000 },
+    ]);
+
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      const first = extractTimelineSubagentsAndTasks(initial, runningParent, new Set(["p"]));
+      expect(first.tasks).toEqual([{ title: "完了手順", status: "done" }]);
+      expect(first.past.map((r) => [r.title, r.status])).toEqual([["過去担当", "completed"]]);
+      // 初回は t1 の update_steps と invoke_subagent のみパースされる（read_file はスキップ）
+      expect(parseSpy.mock.calls.length).toBeGreaterThan(0);
+
+      parseSpy.mockClear();
+      const withLiveDelta = applyAgentEventsBatch(initial, [
+        { seqId: 10, event: { kind: "text_delta", turn_id: "t2", delta: "進捗報告\n2行目" }, timestampMs: NOW - 5_000 },
+      ]);
+      expect(withLiveDelta.turns.t1).toBe(initial.turns.t1);
+
+      const second = extractTimelineSubagentsAndTasks(withLiveDelta, runningParent, new Set(["p"]));
+      expect(second.tasks).toEqual([{ title: "完了手順", status: "done" }]);
+      expect(second.past.map((r) => [r.title, r.status])).toEqual([["過去担当", "completed"]]);
+      expect(parseSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
+
   it("formatElapsed は秒・分・時間で表記を切り替える", () => {
     expect(formatElapsed(29_400)).toBe("29秒");
     expect(formatElapsed(134_000)).toBe("02:14");
