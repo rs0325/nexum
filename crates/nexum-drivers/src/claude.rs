@@ -770,20 +770,21 @@ async fn drain_stderr_with_timeout(mut handle: JoinHandle<String>) -> String {
 }
 
 fn is_ignorable_stdin_close_error(err: &std::io::Error) -> bool {
-    if matches!(
+    let is_common_close = matches!(
         err.kind(),
         std::io::ErrorKind::BrokenPipe
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::ConnectionAborted
             | std::io::ErrorKind::UnexpectedEof
-    ) {
-        return true;
-    }
+    );
     #[cfg(windows)]
-    if matches!(err.raw_os_error(), Some(109 | 232 | 233)) {
-        return true;
+    {
+        is_common_close || matches!(err.raw_os_error(), Some(109 | 232 | 233))
     }
-    false
+    #[cfg(not(windows))]
+    {
+        is_common_close
+    }
 }
 
 async fn join_stdin_with_timeout(
