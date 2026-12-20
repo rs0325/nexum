@@ -222,6 +222,17 @@ describe("FileViewerModal", () => {
     expect(screen.getAllByRole("tab")).toHaveLength(1);
   });
 
+  it("タブ・パンくず末尾・ツリーの名前に種別を付け、アイコン svg の既存種別は変えない", async () => {
+    renderViewer("/repo/docs/review/answers.txt");
+    const tree = await findTree();
+    const kindOf = (element: Element | null) => element?.getAttribute("data-file-kind");
+    expect(kindOf(await within(tree).findByText("keys.json"))).toBe("config");
+    expect(kindOf(within(tree).getByText("docs"))).toBe("directory");
+    expect(kindOf(document.querySelector(".fv-tab-title"))).toBe("doc");
+    expect(kindOf(document.querySelector(".fv-crumb-current"))).toBe("doc");
+    expect(kindOf(document.querySelector(".fv-tab-label svg.fv-file-icon"))).toBe("file");
+  });
+
   it("ファイル検索でツリーを名前フィルタし、パンくずのフォルダをツリーで強調する", async () => {
     renderViewer("/repo/docs/review/answers.txt");
     const tree = await findTree();

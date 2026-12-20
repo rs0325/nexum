@@ -178,6 +178,14 @@ describe("DiffViewerPanel", () => {
     expect(binary.querySelector(".diff-count")).toBeNull();
   });
 
+  it("ファイル統計と差分ヘッダーのパスにファイル種別を付ける", async () => {
+    await setup((params) => result(params.staged));
+    for (const selector of [".diff-stat-path", ".diff-file-path"]) {
+      const kinds = [...document.querySelectorAll(selector)].map((path) => path.getAttribute("data-file-kind"));
+      expect(kinds).toEqual(["code-ts", "image"]);
+    }
+  });
+
   it("ハンクのない 100% rename をメタ行として表示する", async () => {
     const diffText = "diff --git a/old.ts b/new.ts\nsimilarity index 100%\nrename from old.ts\nrename to new.ts\n";
     await setup((params) =>

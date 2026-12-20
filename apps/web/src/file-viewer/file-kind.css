@@ -1,0 +1,49 @@
+/* 通常・ホバー・選択・補完候補のアクティブ行の各背景に対し、コントラスト比 4.5:1 以上を保つ配色。 */
+:root {
+  --nx-file-directory: #7dd3fc;
+  --nx-file-code-rust: #fb923c;
+  --nx-file-code-ts: #60a5fa;
+  --nx-file-code-js: #facc15;
+  --nx-file-code-py: #4ade80;
+  --nx-file-code-style: #c084fc;
+  --nx-file-code-markup: #fb7f91;
+  --nx-file-script: #2dd4bf;
+  --nx-file-config: #93c5fd;
+  --nx-file-doc: #86efac;
+  --nx-file-image: #f472b6;
+}
+
+[data-theme="light"] {
+  --nx-file-directory: #075985;
+  --nx-file-code-rust: #9a3412;
+  --nx-file-code-ts: #1d4ed8;
+  --nx-file-code-js: #854d0e;
+  --nx-file-code-py: #166534;
+  --nx-file-code-style: #7e22ce;
+  --nx-file-code-markup: #b4123a;
+  --nx-file-script: #115e59;
+  --nx-file-config: #155e75;
+  --nx-file-doc: #065f46;
+  --nx-file-image: #a21a6a;
+}
+
+/* `FileTypeIcon` の svg も `data-file-kind` を持つため、文字要素だけを対象にする。 */
+:is(span, code, button)[data-file-kind="directory"] { color: var(--nx-file-directory); }
+:is(span, code, button)[data-file-kind="code-rust"] { color: var(--nx-file-code-rust); }
+:is(span, code, button)[data-file-kind="code-ts"] { color: var(--nx-file-code-ts); }
+:is(span, code, button)[data-file-kind="code-js"] { color: var(--nx-file-code-js); }
+:is(span, code, button)[data-file-kind="code-py"] { color: var(--nx-file-code-py); }
+:is(span, code, button)[data-file-kind="code-style"] { color: var(--nx-file-code-style); }
+:is(span, code, button)[data-file-kind="code-markup"] { color: var(--nx-file-code-markup); }
+:is(span, code, button)[data-file-kind="script"] { color: var(--nx-file-script); }
+:is(span, code, button)[data-file-kind="config"] { color: var(--nx-file-config); }
+:is(span, code, button)[data-file-kind="doc"] { color: var(--nx-file-doc); }
+:is(span, code, button)[data-file-kind="image"] { color: var(--nx-file-image); }
+
+.rm-file-chip[data-file-kind] {
+  border-color: color-mix(in srgb, currentColor 35%, var(--nx-border));
+}
+
+.rm-file-chip[data-file-kind] .rm-file-chip-label {
+  color: inherit;
+}

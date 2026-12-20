@@ -23,6 +23,7 @@ import { buildSandboxedSrcDoc } from "../rich-message/HtmlSandboxBlock";
 import { buildFileMenuItems, LinkActionContext, RichMessageView } from "../rich-message/RichMessageView";
 import { tokenizeCodeLinesAsync, type SyntaxLineTokens } from "../syntax/highlightBridge";
 import { FileTreePane, type RevealRequest } from "./FileTreePane";
+import { classifyFileKind } from "./fileKind";
 import {
   baseName,
   comparable,
@@ -513,7 +514,9 @@ export function FileViewerModal({
                     onClick={() => selectTab(index)}
                   >
                     <FileTypeIcon name={baseName(tab.path)} />
-                    <span>{baseName(tab.path)}</span>
+                    <span className="fv-tab-title" data-file-kind={classifyFileKind(tab.path)}>
+                      {baseName(tab.path)}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -583,7 +586,12 @@ export function FileViewerModal({
                   <span key={`${index}-${segment}`} className="fv-crumb-item">
                     <Icon name="chevronRight" />
                     {last || !root ? (
-                      <span className="fv-crumb fv-crumb-current">{segment}</span>
+                      <span
+                        className="fv-crumb fv-crumb-current"
+                        data-file-kind={last ? classifyFileKind(segment) : undefined}
+                      >
+                        {segment}
+                      </span>
                     ) : (
                       <button
                         type="button"

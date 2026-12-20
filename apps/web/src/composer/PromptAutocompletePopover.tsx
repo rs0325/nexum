@@ -10,6 +10,7 @@ import {
 } from "react";
 import type { WorkspaceFileCandidate, WorkspaceSkillItem } from "@nexum/rpc-types";
 import { Icon } from "../components/icons";
+import { classifyFileKind } from "../file-viewer/fileKind";
 import "./composer.css";
 
 export type AutocompleteTriggerKind = "file" | "skill" | "command";
@@ -364,7 +365,12 @@ export const PromptAutocompletePopover = forwardRef<
                       : "code"
                 }
               />
-              <span className="nx-autocomplete-label mono">{item.label}</span>
+              <span
+                className="nx-autocomplete-label mono"
+                data-file-kind={item.kind === "file" ? classifyFileKind(item.label, { isDir: item.isDir }) : undefined}
+              >
+                {item.label}
+              </span>
               {item.description && (
                 <span className="nx-autocomplete-desc muted">{item.description}</span>
               )}
