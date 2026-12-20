@@ -2,7 +2,7 @@
 //!
 //! 認証二層分離規約に従い、`AuthLayer::ApiKeyOrIam` として `SecretStore` からのみ認証情報を解決する。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
@@ -336,7 +336,7 @@ impl AgentDriver for NexumHarnessDriver {
             supports_cancel: true,
             supports_remote_target: self.remote_exec_port.is_some(),
             auth_layer: AuthLayer::ApiKeyOrIam,
-            supports_mid_turn_steer: false,
+            supports_mid_turn_steer: true,
         }
     }
 
@@ -539,8 +539,17 @@ struct ConversationState {
     budget_tracker: BudgetTracker,
 }
 
+#[derive(Default)]
+struct SteerInboxState {
+    closed: bool,
+    queue: VecDeque<DriverTurnInput>,
+}
+
+type SharedSteerInbox = Arc<StdMutex<SteerInboxState>>;
+
 struct ActiveTurnHandle {
     cancel_tx: watch::Sender<bool>,
+    steer_inbox: SharedSteerInbox,
     join_handle: JoinHandle<()>,
 }
 
@@ -742,6 +751,7 @@ impl LiveSession for HarnessLiveSession {
             }
 
             let (cancel_tx, cancel_rx) = watch::channel(false);
+            let steer_inbox = Arc::new(StdMutex::new(SteerInboxState::default()));
             let (system_prompt, system_prompt_tokens) = self.resolve_current_system_prompt();
 
             self.turn_active.store(true, Ordering::Release);
@@ -772,6 +782,7 @@ impl LiveSession for HarnessLiveSession {
                 pending_attentions: Arc::clone(&self.pending_attentions),
                 cancel_rx,
                 turn_active: Arc::clone(&self.turn_active),
+                steer_inbox: Arc::clone(&steer_inbox),
                 active_subprocesses: Arc::clone(&self.active_subprocesses),
             };
 
@@ -781,8 +792,39 @@ impl LiveSession for HarnessLiveSession {
 
             *active = Some(ActiveTurnHandle {
                 cancel_tx,
+                steer_inbox,
                 join_handle,
             });
+            Ok(())
+        })
+    }
+
+    fn steer_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            let steer_inbox = {
+                let active = self.active_turn.lock().await;
+                if !self.turn_active.load(Ordering::Acquire) {
+                    return Err(DriverError::InvalidState(
+                        "no active harness turn to steer".to_owned(),
+                    ));
+                }
+                let Some(handle) = active.as_ref() else {
+                    return Err(DriverError::InvalidState(
+                        "no active harness turn to steer".to_owned(),
+                    ));
+                };
+                Arc::clone(&handle.steer_inbox)
+            };
+
+            let mut state = steer_inbox
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.closed {
+                return Err(DriverError::InvalidState(
+                    "active harness turn has already finished".to_owned(),
+                ));
+            }
+            state.queue.push_back(input);
             Ok(())
         })
     }
@@ -968,10 +1010,16 @@ impl SubagentSpawner for EmittingSubagentSpawner {
 
 struct TurnActiveGuard {
     turn_active: Arc<AtomicBool>,
+    steer_inbox: SharedSteerInbox,
 }
 
 impl Drop for TurnActiveGuard {
     fn drop(&mut self) {
+        let mut inbox = self
+            .steer_inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inbox.closed = true;
         self.turn_active.store(false, Ordering::Release);
     }
 }
@@ -1002,6 +1050,7 @@ struct TurnExecutionContext {
     pending_attentions: Arc<Mutex<HashMap<String, oneshot::Sender<AttentionDecision>>>>,
     cancel_rx: watch::Receiver<bool>,
     turn_active: Arc<AtomicBool>,
+    steer_inbox: SharedSteerInbox,
     active_subprocesses: Arc<StdMutex<HashSet<u32>>>,
 }
 
@@ -1064,9 +1113,48 @@ impl TurnExecutionContext {
             .await;
     }
 
+    fn drain_steered_inputs(&self) -> Vec<DriverTurnInput> {
+        let mut inbox = self
+            .steer_inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inbox.queue.drain(..).collect()
+    }
+
+    fn try_drain_or_close_inbox(&self) -> Option<Vec<DriverTurnInput>> {
+        let mut inbox = self
+            .steer_inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inbox.queue.is_empty() {
+            inbox.closed = true;
+            None
+        } else {
+            Some(inbox.queue.drain(..).collect())
+        }
+    }
+
+    async fn apply_steered_inputs(&mut self, inputs: Vec<DriverTurnInput>) {
+        if inputs.is_empty() {
+            return;
+        }
+        let mut state = self.conversation.lock().await;
+        for item in inputs {
+            self.permission_mode = item.permission_mode;
+            state.messages.push(ChatMessage {
+                role: ChatRole::User,
+                content: item.prompt,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                name: None,
+            });
+        }
+    }
+
     async fn run_turn(mut self, input: DriverTurnInput) {
         let _active_guard = TurnActiveGuard {
             turn_active: Arc::clone(&self.turn_active),
+            steer_inbox: Arc::clone(&self.steer_inbox),
         };
         let turn_id = input.turn_id.clone();
         self.emit(NormalizedAgentEvent::TurnStarted {
@@ -1095,6 +1183,9 @@ impl TurnExecutionContext {
                     .await;
                 return;
             }
+
+            let steered = self.drain_steered_inputs();
+            self.apply_steered_inputs(steered).await;
 
             // 軸 2: 自動コンパクション判定
             match self.maybe_auto_compact(&turn_id).await {
@@ -1347,8 +1438,14 @@ impl TurnExecutionContext {
                 });
             }
 
-            // ツール呼び出しがない場合はターン終了候補（on_stop_check 評価）
+            // ツール呼び出しがない場合はターン終了候補（on_stop_check 評価前にステアリングを確認）
             if tool_calls.is_empty() {
+                let steered = self.drain_steered_inputs();
+                if !steered.is_empty() {
+                    self.apply_steered_inputs(steered).await;
+                    continue;
+                }
+
                 if let Some(hook) =
                     hook_spec_for_event(&self.config.hooks, HookEventKind::OnStopCheck)
                 {
@@ -1385,6 +1482,10 @@ impl TurnExecutionContext {
 
                     match stop_check_ctrl.evaluate(&outcome) {
                         StopCheckDecision::AllowStop => {
+                            if let Some(steered) = self.try_drain_or_close_inbox() {
+                                self.apply_steered_inputs(steered).await;
+                                continue;
+                            }
                             self.emit_turn_finished(turn_id, TurnStopReason::Completed)
                                 .await;
                             return;
@@ -1403,6 +1504,10 @@ impl TurnExecutionContext {
                             continue;
                         }
                         StopCheckDecision::MaxRetriesExceeded { .. } => {
+                            if let Some(steered) = self.try_drain_or_close_inbox() {
+                                self.apply_steered_inputs(steered).await;
+                                continue;
+                            }
                             self.emit_turn_finished(turn_id, TurnStopReason::Completed)
                                 .await;
                             return;
@@ -1410,6 +1515,10 @@ impl TurnExecutionContext {
                     }
                 }
 
+                if let Some(steered) = self.try_drain_or_close_inbox() {
+                    self.apply_steered_inputs(steered).await;
+                    continue;
+                }
                 self.emit_turn_finished(turn_id, TurnStopReason::Completed)
                     .await;
                 return;
@@ -2587,5 +2696,450 @@ endpoint = "https://remote.example.com/v1"
         assert_eq!(usd_to_microdollars(1.25), Some(1_250_000));
         assert_eq!(usd_to_microdollars(f64::MAX), None);
         assert_eq!(usd_to_microdollars((u64::MAX as f64) / 1_000_000.0), None);
+    }
+
+    #[test]
+    fn capabilitiesのsupports_mid_turn_steerがtrueを返す() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let transport = Arc::new(CapturingOneshotTransport {
+            seen_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
+            response_text: "ok".to_owned(),
+        });
+        let driver = NexumHarnessDriver::new(
+            tmp.path().to_path_buf(),
+            secrets,
+            load_builtin_providers(),
+            transport,
+        );
+        assert!(driver.capabilities().supports_mid_turn_steer);
+    }
+
+    struct SteerToolTestBridge {
+        first_call_started: Arc<tokio::sync::Notify>,
+        allow_first_call_finish: Arc<tokio::sync::Notify>,
+        call_index: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl BuiltinMcpToolBridge for SteerToolTestBridge {
+        fn tool_definitions(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: "nexum_db_schema".to_owned(),
+                description: "inspect schema".to_owned(),
+                input_schema: json!({"type": "object"}),
+            }]
+        }
+
+        fn handles_tool(&self, tool_name: &str) -> bool {
+            tool_name == "nexum_db_schema"
+        }
+
+        async fn call_tool(
+            &self,
+            tool_name: &str,
+            call_id: &str,
+            _arguments: Value,
+            _session_id: Option<&str>,
+        ) -> Result<ToolExecutionOutput, HarnessError> {
+            let idx = self.call_index.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                self.first_call_started.notify_one();
+                self.allow_first_call_finish.notified().await;
+            }
+            Ok(ToolExecutionOutput {
+                call_id: call_id.to_owned(),
+                tool_name: tool_name.to_owned(),
+                content: format!("result_{call_id}"),
+                is_error: false,
+                summary: None,
+            })
+        }
+    }
+
+    struct MultiToolSteerTransport {
+        seen_messages: Arc<std::sync::Mutex<Vec<Vec<ChatMessage>>>>,
+        step: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl LlmTransport for MultiToolSteerTransport {
+        async fn stream_chat(
+            &self,
+            request: LlmChatRequest,
+        ) -> Result<LlmDeltaStream, HarnessError> {
+            self.seen_messages.lock().unwrap().push(request.messages);
+            let step = {
+                let mut g = self.step.lock().unwrap();
+                let cur = *g;
+                *g += 1;
+                cur
+            };
+            let deltas = if step == 0 {
+                vec![
+                    LlmStreamDelta::ToolCallRequested {
+                        call: ToolCallRequest {
+                            call_id: "call_1".to_owned(),
+                            tool_name: "nexum_db_schema".to_owned(),
+                            arguments_json: "{}".to_owned(),
+                        },
+                    },
+                    LlmStreamDelta::ToolCallRequested {
+                        call: ToolCallRequest {
+                            call_id: "call_2".to_owned(),
+                            tool_name: "nexum_db_schema".to_owned(),
+                            arguments_json: "{}".to_owned(),
+                        },
+                    },
+                    LlmStreamDelta::Done,
+                ]
+            } else {
+                vec![
+                    LlmStreamDelta::TextDelta {
+                        delta: "all done".to_owned(),
+                    },
+                    LlmStreamDelta::Done,
+                ]
+            };
+            Ok(Box::pin(futures_util::stream::iter(
+                deltas.into_iter().map(Ok),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn 複数ツール実行中のsteer_turnが全tool結果直後にuserメッセージとして次llmステップへ渡される()
+     {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        let data_dir = tmp.path().join("data");
+        let harnesses_dir = crate::config::workspace_harnesses_dir(&ws);
+        std::fs::create_dir_all(&harnesses_dir).expect("create harnesses dir");
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+        let harness_toml = r#"
+schema_version = 1
+name = "steer_tool_test"
+display_name = "Steer Tool Test"
+description = "test"
+
+[tools]
+mcp_allow = ["*"]
+"#;
+        std::fs::write(harnesses_dir.join("steer_tool_test.toml"), harness_toml)
+            .expect("write harness");
+
+        let secrets = Arc::new(InMemorySecretStore::new());
+        secrets
+            .set_provider_key("openai", "sk-test-steer".into())
+            .expect("set key");
+
+        let seen_messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = Arc::new(MultiToolSteerTransport {
+            seen_messages: Arc::clone(&seen_messages),
+            step: std::sync::Mutex::new(0),
+        });
+        let first_call_started = Arc::new(tokio::sync::Notify::new());
+        let allow_first_call_finish = Arc::new(tokio::sync::Notify::new());
+        let bridge = Arc::new(SteerToolTestBridge {
+            first_call_started: Arc::clone(&first_call_started),
+            allow_first_call_finish: Arc::clone(&allow_first_call_finish),
+            call_index: AtomicUsize::new(0),
+        });
+
+        let driver =
+            NexumHarnessDriver::new(data_dir, secrets, load_builtin_providers(), transport)
+                .with_builtin_mcp_bridge(bridge);
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let live = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "ses_steer_multi_tool".to_owned(),
+                    driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: ws.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: Some("steer_tool_test".to_owned()),
+                    harness_role: None,
+                    permission_mode: PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start_session");
+
+        live.send_turn(DriverTurnInput {
+            turn_id: "turn_steer_1".to_owned(),
+            prompt: "run two tools".to_owned(),
+            permission_mode: PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("send_turn");
+
+        // 1 つ目のツール実行中に steer_turn を注入し、その後にツール完了を許可する
+        first_call_started.notified().await;
+        live.steer_turn(DriverTurnInput {
+            turn_id: "turn_steer_1".to_owned(),
+            prompt: "steered mid-tool-batch".to_owned(),
+            permission_mode: PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("steer_turn during tool execution");
+        allow_first_call_finish.notify_one();
+
+        let mut finished_reason = None;
+        while let Some(ev) = rx.recv().await {
+            if let NormalizedAgentEvent::TurnFinished { stop_reason, .. } = ev {
+                finished_reason = Some(stop_reason);
+                break;
+            }
+        }
+        assert_eq!(finished_reason, Some(TurnStopReason::Completed));
+
+        {
+            let recorded = seen_messages.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "must execute 2 LLM steps");
+            let step2_msgs = &recorded[1];
+            assert_eq!(step2_msgs.len(), 5);
+            assert_eq!(step2_msgs[0].role, ChatRole::User);
+            assert_eq!(step2_msgs[0].content, "run two tools");
+            assert_eq!(step2_msgs[1].role, ChatRole::Assistant);
+            assert_eq!(step2_msgs[1].tool_calls.len(), 2);
+            assert_eq!(step2_msgs[2].role, ChatRole::Tool);
+            assert_eq!(step2_msgs[2].tool_call_id.as_deref(), Some("call_1"));
+            assert_eq!(step2_msgs[3].role, ChatRole::Tool);
+            assert_eq!(step2_msgs[3].tool_call_id.as_deref(), Some("call_2"));
+            assert_eq!(step2_msgs[4].role, ChatRole::User);
+            assert_eq!(step2_msgs[4].content, "steered mid-tool-batch");
+        }
+
+        live.shutdown().await.expect("shutdown");
+    }
+
+    struct MidStreamSteerTransport {
+        seen_messages: Arc<std::sync::Mutex<Vec<Vec<ChatMessage>>>>,
+        step: std::sync::Mutex<usize>,
+        streaming_started: Arc<tokio::sync::Notify>,
+        allow_stream_done: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LlmTransport for MidStreamSteerTransport {
+        async fn stream_chat(
+            &self,
+            request: LlmChatRequest,
+        ) -> Result<LlmDeltaStream, HarnessError> {
+            self.seen_messages.lock().unwrap().push(request.messages);
+            let step = {
+                let mut g = self.step.lock().unwrap();
+                let cur = *g;
+                *g += 1;
+                cur
+            };
+
+            if step == 0 {
+                let started = Arc::clone(&self.streaming_started);
+                let allow_done = Arc::clone(&self.allow_stream_done);
+                let stream = futures_util::stream::unfold(0u8, move |phase| {
+                    let started = Arc::clone(&started);
+                    let allow_done = Arc::clone(&allow_done);
+                    async move {
+                        match phase {
+                            0 => Some((
+                                Ok(LlmStreamDelta::TextDelta {
+                                    delta: "first answer".to_owned(),
+                                }),
+                                1,
+                            )),
+                            1 => {
+                                started.notify_one();
+                                allow_done.notified().await;
+                                Some((Ok(LlmStreamDelta::Done), 2))
+                            }
+                            _ => None,
+                        }
+                    }
+                });
+                Ok(Box::pin(stream))
+            } else {
+                let deltas = vec![
+                    LlmStreamDelta::TextDelta {
+                        delta: "second answer".to_owned(),
+                    },
+                    LlmStreamDelta::Done,
+                ];
+                Ok(Box::pin(futures_util::stream::iter(
+                    deltas.into_iter().map(Ok),
+                )))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ツール無しストリーミング中のsteer_turnがターンを閉じず次llmステップへ継続する() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&ws).expect("create ws");
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+
+        let secrets = Arc::new(InMemorySecretStore::new());
+        secrets
+            .set_provider_key("openai", "sk-test-stream-steer".into())
+            .expect("set key");
+
+        let seen_messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let streaming_started = Arc::new(tokio::sync::Notify::new());
+        let allow_stream_done = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(MidStreamSteerTransport {
+            seen_messages: Arc::clone(&seen_messages),
+            step: std::sync::Mutex::new(0),
+            streaming_started: Arc::clone(&streaming_started),
+            allow_stream_done: Arc::clone(&allow_stream_done),
+        });
+        let driver =
+            NexumHarnessDriver::new(data_dir, secrets, load_builtin_providers(), transport);
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let live = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "ses_steer_mid_stream".to_owned(),
+                    driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: ws.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start_session");
+
+        // ターン開始前の steer_turn は InvalidState
+        let pre_err = live
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_none".to_owned(),
+                prompt: "too early".to_owned(),
+                permission_mode: PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("steer before turn must fail");
+        assert!(matches!(pre_err, DriverError::InvalidState(_)));
+
+        live.send_turn(DriverTurnInput {
+            turn_id: "turn_stream_1".to_owned(),
+            prompt: "initial question".to_owned(),
+            permission_mode: PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("send_turn");
+
+        streaming_started.notified().await;
+        live.steer_turn(DriverTurnInput {
+            turn_id: "turn_stream_1".to_owned(),
+            prompt: "follow-up steer".to_owned(),
+            permission_mode: PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("steer_turn mid-stream");
+        allow_stream_done.notify_one();
+
+        let mut finished_count = 0usize;
+        let mut collected_text = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => collected_text.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { stop_reason, .. } => {
+                    assert_eq!(stop_reason, TurnStopReason::Completed);
+                    finished_count += 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(finished_count, 1);
+        assert_eq!(collected_text, "first answersecond answer");
+
+        {
+            let recorded = seen_messages.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            let step2_msgs = &recorded[1];
+            assert_eq!(step2_msgs.len(), 3);
+            assert_eq!(step2_msgs[0].role, ChatRole::User);
+            assert_eq!(step2_msgs[0].content, "initial question");
+            assert_eq!(step2_msgs[1].role, ChatRole::Assistant);
+            assert_eq!(step2_msgs[1].content, "first answer");
+            assert_eq!(step2_msgs[2].role, ChatRole::User);
+            assert_eq!(step2_msgs[2].content, "follow-up steer");
+        }
+
+        // ターン終了後の steer_turn は InvalidState
+        let post_err = live
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_stream_1".to_owned(),
+                prompt: "too late".to_owned(),
+                permission_mode: PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("steer after turn must fail");
+        assert!(matches!(post_err, DriverError::InvalidState(_)));
+
+        live.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn steer_inbox終了直前判定が非空ドレインと空閉鎖を排他的に実行する() {
+        let inbox: SharedSteerInbox = Arc::new(StdMutex::new(SteerInboxState::default()));
+        {
+            let mut guard = inbox.lock().unwrap();
+            guard.queue.push_back(DriverTurnInput {
+                turn_id: "t1".to_owned(),
+                prompt: "pending".to_owned(),
+                permission_mode: PermissionMode::default(),
+                attachments: Vec::new(),
+            });
+        }
+
+        // 非空ならドレインして closed = false を維持
+        let drained = {
+            let mut guard = inbox.lock().unwrap();
+            if guard.queue.is_empty() {
+                guard.closed = true;
+                None
+            } else {
+                Some(guard.queue.drain(..).collect::<Vec<_>>())
+            }
+        };
+        assert_eq!(drained.as_ref().map(Vec::len), Some(1));
+        assert!(!inbox.lock().unwrap().closed);
+
+        // 空なら同一ロック内で closed = true に遷移
+        let empty = {
+            let mut guard = inbox.lock().unwrap();
+            if guard.queue.is_empty() {
+                guard.closed = true;
+                None
+            } else {
+                Some(guard.queue.drain(..).collect::<Vec<_>>())
+            }
+        };
+        assert!(empty.is_none());
+        assert!(inbox.lock().unwrap().closed);
     }
 }
