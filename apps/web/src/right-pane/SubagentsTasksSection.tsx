@@ -546,7 +546,7 @@ export function extractTimelineSubagentsAndTasks(
     latestTurnId = item.turnId;
     applyMessageCompletion(turn.userMessage, tracked, turn.startedAtMs);
     for (const part of turn.parts) {
-      if (part.kind === "text") {
+      if (part.kind === "text" || part.kind === "user") {
         applyMessageCompletion(part.text, tracked, part.updatedAtMs ?? part.startedAtMs ?? turn.startedAtMs);
         continue;
       }

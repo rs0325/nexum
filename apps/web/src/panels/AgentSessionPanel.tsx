@@ -7,6 +7,7 @@ import type {
   WorkspaceRecord,
 } from "@nexum/rpc-types";
 import {
+  Fragment,
   lazy,
   memo,
   Suspense,
@@ -56,12 +57,13 @@ import {
   totalUsage,
   useCore,
   useCoreState,
+  type AssistantTurnPart,
   type ContextUsage,
   type CoreStore,
   type QueuedPromptItem,
   type SessionNotice,
+  type SessionTimeline,
   type ToolCallView,
-  type TurnPart,
   type TurnView,
   type UsageView,
 } from "../core-store";
@@ -102,6 +104,7 @@ export const INITIAL_VISIBLE_ITEMS = 24;
 const OLDER_ITEMS_CHUNK = 24;
 const NO_QUEUE: QueuedPromptItem[] = [];
 const NO_DRIVERS: DriverDescriptor[] = [];
+const NO_STEERS: PendingSteer[] = [];
 
 type RenderText = (text: string) => ReactNode;
 type PreviewImage = NonNullable<Parameters<typeof RichMessageView>[0]["previewImage"]>;
@@ -122,6 +125,34 @@ function parseHarnessModelOverride(
 
 function newId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** 途中送信し、永続化イベントがまだ届いていないユーザー発話。 */
+interface PendingSteer {
+  id: string;
+  sessionId: string;
+  prompt: string;
+  startedAtMs: number;
+  /** 会話全体で何件目のユーザー発話になるか。永続化済みの件数が追いついたら仮表示を終える。 */
+  expectedUserOrdinal: number;
+}
+
+function countUserMessages(timeline: SessionTimeline | undefined): number {
+  let count = 0;
+  for (const turn of Object.values(timeline?.turns ?? {})) {
+    if (turn.userMessage !== undefined) count += 1;
+    for (const part of turn.parts) if (part.kind === "user") count += 1;
+  }
+  return count;
+}
+
+function findLatestTurnId(timeline: SessionTimeline | undefined): string | undefined {
+  const items = timeline?.items ?? [];
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.type === "turn") return item.turnId;
+  }
+  return undefined;
 }
 
 function lastSegment(path: string): string {
@@ -415,14 +446,14 @@ function UserMessage({
   );
 }
 
-type WorkPart = Extract<TurnPart, { kind: "thought" | "tool" }>;
+type WorkPart = Extract<AssistantTurnPart, { kind: "thought" | "tool" }>;
 
 /** 表示単位。連続する思考・ツール断片は 1 つの作業区間へ束ね、本文は独立させる。 */
 export type TurnSegment =
   | { kind: "text"; index: number; text: string }
   | { kind: "work"; index: number; parts: WorkPart[] };
 
-export function groupTurnParts(parts: TurnPart[]): TurnSegment[] {
+export function groupTurnParts(parts: AssistantTurnPart[]): TurnSegment[] {
   const segments: TurnSegment[] = [];
   parts.forEach((part, index) => {
     if (part.kind === "text") {
@@ -434,6 +465,35 @@ export function groupTurnParts(parts: TurnPart[]): TurnSegment[] {
     else segments.push({ kind: "work", index, parts: [part] });
   });
   return segments;
+}
+
+/** ユーザー発話とそれに続くアシスタント出力の区間。 */
+interface TurnEpoch {
+  userMessage?: string;
+  parts: AssistantTurnPart[];
+  startedAtMs?: number;
+}
+
+/** 途中送信されたユーザー発話を境界に、ターンを時系列の区間へ分ける。 */
+function splitTurnEpochs(turn: TurnView, pendingSteers: PendingSteer[]): TurnEpoch[] {
+  const { userMessage, startedAtMs } = turn;
+  if (pendingSteers.length === 0 && !turn.parts.some((part) => part.kind === "user")) {
+    return [{ userMessage, startedAtMs, parts: turn.parts as AssistantTurnPart[] }];
+  }
+  let current: TurnEpoch = { userMessage, startedAtMs, parts: [] };
+  const epochs = [current];
+  for (const part of turn.parts) {
+    if (part.kind === "user") {
+      current = { userMessage: part.text, startedAtMs: part.startedAtMs, parts: [] };
+      epochs.push(current);
+    } else {
+      current.parts.push(part);
+    }
+  }
+  for (const steer of pendingSteers) {
+    epochs.push({ userMessage: steer.prompt, startedAtMs: steer.startedAtMs, parts: [] });
+  }
+  return epochs;
 }
 
 /** `14秒` / `2分15秒`（英語 UI は `14s` / `2m 15s`）。 */
@@ -567,6 +627,8 @@ export function WorkProgressGroup({
 
 interface TurnProps {
   turn: TurnView;
+  /** このターンの末尾へ仮表示する、永続化待ちの途中送信。 */
+  pendingSteers?: PendingSteer[];
   /** セッションが実行中の最新ターンか。`turn.running` が残っていても `false` なら終了済みとして描画する。 */
   turnLive: boolean;
   /** 実行中ターンで断片時刻が無い場合の開始時刻。 */
@@ -584,9 +646,14 @@ interface TurnProps {
   initialOpen?: boolean;
 }
 
-/** アシスタント応答カード。実際に応答が始まってからマウントし、一括折りたたみ後の新規応答は開いたまま出す。 */
+/**
+ * アシスタント応答カード。実際に応答が始まってからマウントし、一括折りたたみ後の新規応答は開いたまま出す。
+ * ターン全体の状態（実行中・使用量・終了理由・要対応）は `isLastEpoch` の区間だけが示す。
+ */
 function AssistantMessage({
   turn,
+  epoch,
+  isLastEpoch,
   turnLive,
   runningStartedAtMs,
   waitingForAttention = false,
@@ -595,23 +662,26 @@ function AssistantMessage({
   previewImage,
   collapseCommand,
   initialOpen = true,
-}: Omit<TurnProps, "editDisabled" | "onEditPrompt">) {
+}: Omit<TurnProps, "editDisabled" | "onEditPrompt" | "pendingSteers"> & { epoch: TurnEpoch; isLastEpoch: boolean }) {
   const { t } = useTranslation();
   const [open, setOpen] = useCollapseState(collapseCommand, initialOpen);
   const bodyId = useId();
   const previewId = `${bodyId}-preview`;
-  const segments = groupTurnParts(turn.parts);
-  const effectiveTurnRunning = turn.running && turnLive;
+  const segments = groupTurnParts(epoch.parts);
+  const turnRunning = turn.running && turnLive;
+  const effectiveTurnRunning = turnRunning && isLastEpoch;
+  const stopReason = isLastEpoch ? turn.stopReason : undefined;
+  const usage = isLastEpoch ? turn.usage : undefined;
   // バックグラウンドのツールは後続の本文が流れても実行が続くため、末尾以外の区間もライブになり得る。
   const liveSegments = segments.map(
     (segment, position) =>
-      effectiveTurnRunning &&
+      turnRunning &&
       segment.kind === "work" &&
-      (position === segments.length - 1 ||
+      ((isLastEpoch && position === segments.length - 1) ||
         segment.parts.some((part) => part.kind === "tool" && turn.toolCalls[part.callId]?.status === "running")),
   );
   const lastActiveWorkPos = liveSegments.lastIndexOf(true);
-  const workingStartedAtMs = turn.startedAtMs ?? runningStartedAtMs;
+  const workingStartedAtMs = epoch.startedAtMs ?? runningStartedAtMs;
   let preview = "";
   if (!open) {
     const firstText = segments.find((segment) => segment.kind === "text" && /\S/.test(segment.text));
@@ -620,9 +690,9 @@ function AssistantMessage({
     } else if (
       !effectiveTurnRunning &&
       !segments.some((segment) => segment.kind === "work" && segment.parts.some((part) => part.kind === "thought")) &&
-      turn.stopReason
+      stopReason
     ) {
-      preview = t(`agent.stopReason.${turn.stopReason}`);
+      preview = t(`agent.stopReason.${stopReason}`);
     } else {
       preview = t("agent.thinking");
     }
@@ -677,37 +747,39 @@ function AssistantMessage({
               parts={segment.parts}
               toolCalls={turn.toolCalls}
               live={segmentLive}
-              isTailSegment={last}
-              waitingForAttention={waitingForAttention && position === lastActiveWorkPos}
+              isTailSegment={isLastEpoch && last}
+              waitingForAttention={waitingForAttention && isLastEpoch && position === lastActiveWorkPos}
               fallbackStartedAtMs={
-                (position === 0 ? turn.startedAtMs : undefined) ?? (last || segmentLive ? runningStartedAtMs : undefined)
+                (position === 0 ? epoch.startedAtMs : undefined) ?? (last || segmentLive ? runningStartedAtMs : undefined)
               }
-              fallbackFinishedAtMs={last ? turn.finishedAtMs : undefined}
+              fallbackFinishedAtMs={isLastEpoch && last ? turn.finishedAtMs : undefined}
             />
           );
         })}
-        {(turn.usage || turn.stopReason) && (
+        {(usage || stopReason) && (
           <footer className="turn-meta">
-            {turn.stopReason && <span>{t(`agent.stopReason.${turn.stopReason}`)}</span>}
-            {turn.usage && (
+            {stopReason && <span>{t(`agent.stopReason.${stopReason}`)}</span>}
+            {usage && (
               <span className="mono">
-                {t("agent.usage", { input: turn.usage.inputTokens, output: turn.usage.outputTokens })}
+                {t("agent.usage", { input: usage.inputTokens, output: usage.outputTokens })}
               </span>
             )}
           </footer>
         )}
       </Collapsible>
       {/* 要対応・リース待ちは操作が必要なため、折りたたみ中も隠さない。 */}
-      {turn.attention.map((item) => (
-        <p key={item.attentionId} className="inline-notice" data-tone="attention">
-          {t("agent.attention", { reason: item.title ?? item.reason })}
-        </p>
-      ))}
-      {turn.leases.map((lease, index) => (
-        <p key={index} className="inline-notice" data-tone="lease-wait">
-          {t("agent.lease", { target: lease.targetId, user: lease.osUser, scope: lease.scope })}
-        </p>
-      ))}
+      {isLastEpoch &&
+        turn.attention.map((item) => (
+          <p key={item.attentionId} className="inline-notice" data-tone="attention">
+            {t("agent.attention", { reason: item.title ?? item.reason })}
+          </p>
+        ))}
+      {isLastEpoch &&
+        turn.leases.map((lease, index) => (
+          <p key={index} className="inline-notice" data-tone="lease-wait">
+            {t("agent.lease", { target: lease.targetId, user: lease.osUser, scope: lease.scope })}
+          </p>
+        ))}
     </div>
   );
 }
@@ -715,6 +787,7 @@ function AssistantMessage({
 /** 完了済みターンは `TurnView` の参照が変わらないため、ストリーミング中も再描画・再注釈しない。 */
 const Turn = memo(function Turn({
   turn,
+  pendingSteers = NO_STEERS,
   turnLive,
   runningStartedAtMs,
   waitingForAttention = false,
@@ -726,30 +799,46 @@ const Turn = memo(function Turn({
   collapseCommand,
   initialOpen = true,
 }: TurnProps) {
+  const epochs = splitTurnEpochs(turn, pendingSteers);
+  // 一括折りたたみ後に途中送信で増えた区間は、新規ターンと同じく開いたまま出す。
+  const [mountedEpochs] = useState(epochs.length);
+  const live = turn.running && turnLive;
+  let lastEpoch = epochs.length - 1;
+  // 応答の無い途中送信で終わったターンは、最後に出力のあった区間へ終了理由などを出す。
+  while (!live && lastEpoch > 0 && epochs[lastEpoch].parts.length === 0) lastEpoch -= 1;
   return (
     <article className="turn">
-      {turn.userMessage !== undefined && (
-        <UserMessage
-          text={turn.userMessage}
-          editDisabled={editDisabled}
-          onEdit={onEditPrompt}
-          collapseCommand={collapseCommand}
-          initialOpen={initialOpen}
-        />
-      )}
-      {(turn.parts.length > 0 || (turn.running && turnLive)) && (
-        <AssistantMessage
-          turn={turn}
-          turnLive={turnLive}
-          runningStartedAtMs={runningStartedAtMs}
-          waitingForAttention={waitingForAttention}
-          annotation={annotation}
-          renderText={renderText}
-          previewImage={previewImage}
-          collapseCommand={collapseCommand}
-          initialOpen={initialOpen}
-        />
-      )}
+      {epochs.map((epoch, index) => {
+        const epochOpen = initialOpen || index >= mountedEpochs;
+        return (
+          <Fragment key={index}>
+            {epoch.userMessage !== undefined && (
+              <UserMessage
+                text={epoch.userMessage}
+                editDisabled={editDisabled}
+                onEdit={onEditPrompt}
+                collapseCommand={collapseCommand}
+                initialOpen={epochOpen}
+              />
+            )}
+            {(epoch.parts.length > 0 || (live && index === lastEpoch)) && (
+              <AssistantMessage
+                turn={turn}
+                epoch={epoch}
+                isLastEpoch={index === lastEpoch}
+                turnLive={turnLive}
+                runningStartedAtMs={runningStartedAtMs}
+                waitingForAttention={waitingForAttention}
+                annotation={annotation}
+                renderText={renderText}
+                previewImage={previewImage}
+                collapseCommand={collapseCommand}
+                initialOpen={epochOpen}
+              />
+            )}
+          </Fragment>
+        );
+      })}
     </article>
   );
 });
@@ -1048,14 +1137,18 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       prevTotal: prev.sessionId === sessionId ? prev.prevTotal : totalItems,
     }));
   }, [sessionId, totalItems]);
-  const latestTurnId = useMemo(() => {
-    const items = timeline?.items ?? [];
-    for (let i = items.length - 1; i >= 0; i -= 1) {
-      const item = items[i];
-      if (item.type === "turn") return item.turnId;
-    }
-    return undefined;
-  }, [timeline]);
+  const latestTurnId = useMemo(() => findLatestTurnId(timeline), [timeline]);
+  const [pendingSteers, setPendingSteers] = useState<PendingSteer[]>(NO_STEERS);
+  /** 途中送信を送信順に 1 件ずつ処理するための直列化チェーン。 */
+  const steerChainRef = useRef<Promise<void>>(Promise.resolve());
+  const visibleSteers = useMemo(() => {
+    if (pendingSteers.length === 0) return NO_STEERS;
+    const persistedUserCount = countUserMessages(timeline);
+    return pendingSteers.filter((s) => s.sessionId === sessionId && s.expectedUserOrdinal > persistedUserCount);
+  }, [pendingSteers, timeline, sessionId]);
+  useEffect(() => {
+    if (visibleSteers.length < pendingSteers.length) setPendingSteers(visibleSteers);
+  }, [visibleSteers, pendingSteers]);
   const sendInFlight = pendingSend !== undefined && session?.status !== "stopped";
   /** 実ターンのイベントが届くまで末尾に出す、送信中プロンプトの仮ターン。 */
   const optimisticTurn = useMemo<TurnView | null>(
@@ -1144,7 +1237,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       return;
     }
     if (stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [sessionId, timeline, optimisticTurn, effectiveVisibleCount]);
+  }, [sessionId, timeline, optimisticTurn, visibleSteers, effectiveVisibleCount]);
 
   // 添付のプレビュー用 ObjectURL はアンマウント時にまとめて解放する。
   useEffect(() => {
@@ -1474,9 +1567,9 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const usage = timeline ? totalUsage(timeline) : null;
   const contextUsage = timeline ? latestContextUsage(timeline) : null;
   const harnessModel = parseHarnessModelOverride(session.driver_id, session.model_override);
-  const driverName =
-    drivers.find((driver) => driver.driver_id === session.driver_id)?.display_name ??
-    formatDriverFallbackName(session.driver_id);
+  const activeDriver = drivers.find((driver) => driver.driver_id === session.driver_id);
+  const driverName = activeDriver?.display_name ?? formatDriverFallbackName(session.driver_id);
+  const supportsMidTurnSteer = activeDriver?.capabilities.supports_mid_turn_steer === true;
   const trimmedModelOverride = session.model_override?.trim();
   // ピアのセッションはピア側 CLI の設定で動くため、ローカルの既定値を当てはめない。
   const effective = resolveEffectiveSessionModelEffort({
@@ -1520,11 +1613,82 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     (!trimmedModelOverride && session.driver_id === HARNESS_DRIVER_ID ? effective.providerId ?? undefined : undefined);
 
   const sendBlocked = sendAction.pending && !effectivelyRunning;
+  /** 途中送信を 1 件処理する。受理されなければ待機キュー・通常送信・入力欄のいずれかへ移し、入力を失わない。 */
+  const steer = async (
+    { id, prompt: text, startedAtMs }: PendingSteer,
+    inputs: PromptAttachmentInput[],
+    savedAttachments: ComposerAttachmentItem[],
+  ) => {
+    const enqueue = () =>
+      store.enqueuePrompt(sessionId, { id, prompt: text, attachments: inputs, createdAtMs: startedAtMs });
+    const discardPending = () =>
+      setPendingSteers((prev) => {
+        const index = prev.findIndex((entry) => entry.id === id);
+        if (index < 0) return prev;
+        const following = prev
+          .slice(index + 1)
+          .map((entry) => ({ ...entry, expectedUserOrdinal: entry.expectedUserOrdinal - 1 }));
+        return [...prev.slice(0, index), ...following];
+      });
+    // 先行の途中送信が待機キューへ退避された場合は、追い越さないよう後ろへ並べる。
+    if (store.getState().queuedPrompts[sessionId]) {
+      discardPending();
+      enqueue();
+      return;
+    }
+    try {
+      await store.steerTurn(sessionId, text, sendOptions(inputs));
+      return;
+    } catch (err) {
+      discardPending();
+      const state = store.getState();
+      const status = selectAnySession(state, sessionId)?.status;
+      const current = state.sessionTurns[sessionId];
+      // `turn_finished` はセッション状態の更新より先に届くため、終了済みのターンを待つキューへは積まない。
+      const turnFinished = current?.turns[findLatestTurnId(current) ?? ""]?.stopReason !== undefined;
+      const conflict = failureCode(err) === "conflict";
+      if (conflict && status === "running" && !turnFinished) {
+        enqueue();
+        return;
+      }
+      if (conflict && status !== undefined && status !== "stopped") {
+        if (await runSend(() => store.sendTurn(sessionId, text, sendOptions(inputs)))) return;
+      } else {
+        await runSend(() => Promise.reject(err));
+      }
+    }
+    if (store.getState().sessionDrafts[sessionId]) {
+      enqueue();
+      // 実行中でなければ自動送信の契機が無いため、再開操作を出す。
+      if (selectAnySession(store.getState(), sessionId)?.status !== "running") setQueuePaused(true);
+      return;
+    }
+    setPrompt(text);
+    setAttachments((added) => [...savedAttachments, ...added]);
+  };
+
   const submit = async () => {
     const text = prompt.trim();
     if (!text || sendBlocked || composerDisabled || staging) return;
     const inputs = toAttachmentInputs(attachments.filter((item) => !item.error));
     voice.stop();
+    // 途中送信に対応するドライバーの実行中ターンへは即時に送る。先に待機中のプロンプトがあれば追い越さない。
+    if (running && !sendInFlight && supportsMidTurnSteer && queue.length === 0) {
+      const item: PendingSteer = {
+        id: newId(),
+        sessionId,
+        prompt: text,
+        startedAtMs: Date.now(),
+        expectedUserOrdinal: countUserMessages(timeline) + visibleSteers.length + 1,
+      };
+      stickToBottom.current = true;
+      sendAction.clearError();
+      controlAction.clearError();
+      setPendingSteers([...visibleSteers, item]);
+      clearComposer();
+      steerChainRef.current = steerChainRef.current.then(() => steer(item, inputs, attachments));
+      return;
+    }
     // 推論中・起動中は待機キューへ積み、入力欄を空けて続けて書けるようにする。
     if (effectivelyRunning) {
       store.enqueuePrompt(sessionId, { id: newId(), prompt: text, attachments: inputs, createdAtMs: Date.now() });
@@ -1822,6 +1986,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                   <Turn
                     key={`${sessionId}:${item.turnId}`}
                     turn={timeline.turns[item.turnId]}
+                    pendingSteers={item.turnId === latestTurnId ? visibleSteers : undefined}
                     turnLive={running && item.turnId === latestTurnId && pendingSend === undefined}
                     runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
                     waitingForAttention={timeline.turns[item.turnId].running && waitingForAttention}

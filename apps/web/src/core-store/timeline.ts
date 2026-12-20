@@ -18,11 +18,14 @@ interface PartTiming {
   updatedAtMs?: number;
 }
 
-/** ターン内の表示順を保つ断片。連続する同種の差分は 1 断片へ連結する。 */
-export type TurnPart =
+/** アシスタント出力の断片。連続する同種の差分は 1 断片へ連結する。 */
+export type AssistantTurnPart =
   | ({ kind: "text"; text: string } & PartTiming)
   | ({ kind: "thought"; text: string } & PartTiming)
   | ({ kind: "tool"; callId: string } & PartTiming);
+
+/** ターン内の表示順を保つ断片。`user` は実行中に途中送信されたユーザー発話。 */
+export type TurnPart = AssistantTurnPart | ({ kind: "user"; text: string } & PartTiming);
 
 /** ターン内の要対応通知。旧イベントには `kind` / `title` / `description` がない。 */
 export interface AttentionNotice {
@@ -244,10 +247,13 @@ export function applyAgentEventsBatch(
       case "external_session_bound":
         externalSessionId = event.external_session_id;
         break;
-      case "user_message":
+      case "user_message": {
         closePrecedingTurns(event.turn_id, at);
-        ensureTurn(event.turn_id).turn.userMessage = event.content;
+        const cow = ensureTurn(event.turn_id);
+        if (cow.turn.userMessage === undefined && cow.turn.parts.length === 0) cow.turn.userMessage = event.content;
+        else ensureParts(cow).push({ kind: "user", text: event.content, ...timing(at) });
         break;
+      }
       case "turn_started": {
         closePrecedingTurns(event.turn_id, at).add(event.turn_id);
         const { turn } = ensureTurn(event.turn_id);

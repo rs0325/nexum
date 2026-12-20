@@ -119,6 +119,46 @@ describe("applyAgentEventsBatch", () => {
     expect(late.turns.t1).toMatchObject({ running: false, stopReason: "error", finishedAtMs: 900 });
   });
 
+  it("同一ターンの追加ユーザー発話を parts の時系列位置へ残し、逐次適用と全件再生が一致する", () => {
+    const events: BatchAgentEvent[] = [
+      { seqId: 1, timestampMs: 100, event: { kind: "user_message", turn_id: "t1", content: "初回" } },
+      { seqId: 2, timestampMs: 110, event: { kind: "turn_started", turn_id: "t1" } },
+      { seqId: 3, timestampMs: 120, event: { kind: "text_delta", turn_id: "t1", delta: "途中" } },
+      { seqId: 4, timestampMs: 130, event: { kind: "user_message", turn_id: "t1", content: "追加1" } },
+      { seqId: 5, timestampMs: 140, event: { kind: "user_message", turn_id: "t1", content: "追加2" } },
+      { seqId: 6, timestampMs: 150, event: { kind: "text_delta", turn_id: "t1", delta: "続き" } },
+    ];
+    const replayed = applyAgentEventsBatch(emptyTimeline(), events);
+    expect(replayed.turns.t1).toMatchObject({ userMessage: "初回", running: true });
+    expect(replayed.turns.t1.parts).toEqual([
+      { kind: "text", text: "途中", startedAtMs: 120, updatedAtMs: 120 },
+      { kind: "user", text: "追加1", startedAtMs: 130, updatedAtMs: 130 },
+      { kind: "user", text: "追加2", startedAtMs: 140, updatedAtMs: 140 },
+      { kind: "text", text: "続き", startedAtMs: 150, updatedAtMs: 150 },
+    ]);
+
+    const base = applyAgentEventsBatch(emptyTimeline(), events.slice(0, 3));
+    const snapshot = structuredClone(base);
+    const folded = events.slice(3).reduce((acc, e) => applyAgentEvent(acc, e.seqId, e.event, e.timestampMs), base);
+    expect(folded).toEqual(replayed);
+    expect(base).toEqual(snapshot);
+  });
+
+  it("出力直前の追加発話も初回発話を上書きせず、出力後に届いた最初の発話は parts へ入れる", () => {
+    const early = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, event: { kind: "user_message", turn_id: "t1", content: "初回" } },
+      { seqId: 2, event: { kind: "user_message", turn_id: "t1", content: "追加" } },
+    ]);
+    expect(early.turns.t1).toMatchObject({ userMessage: "初回", parts: [{ kind: "user", text: "追加" }] });
+
+    const late = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, event: { kind: "text_delta", turn_id: "t1", delta: "出力" } },
+      { seqId: 2, event: { kind: "user_message", turn_id: "t1", content: "追加" } },
+    ]);
+    expect(late.turns.t1.userMessage).toBeUndefined();
+    expect(late.turns.t1.parts.map((part) => part.kind)).toEqual(["text", "user"]);
+  });
+
   it("数千件の連続イベントを高速に一括投影できる", () => {
     const events: BatchAgentEvent[] = [];
     let seqId = 1;

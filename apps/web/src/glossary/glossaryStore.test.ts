@@ -236,5 +236,9 @@ describe("conversationTerms", () => {
     done.parts = [{ kind: "text", text: "書き換えても再抽出しない" }];
     expect(conversationTerms(timelineOf([done])).map((t) => t.term)).toEqual(["DRP"]);
     expect(conversationTerms(undefined)).toEqual([]);
+
+    const steered = turn("t3", "確認して");
+    steered.parts = [{ kind: "user", text: "Service Level Objective (SLO) も確認して" }];
+    expect(conversationTerms(timelineOf([steered])).map((t) => t.term)).toEqual(["SLO"]);
   });
 });
