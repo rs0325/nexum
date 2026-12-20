@@ -493,6 +493,37 @@ describe("TriageInboxView", () => {
     expect(screen.getByText("対応が必要な項目はありません。")).toBeTruthy();
   });
 
+  it("未処理の要対応があるセッションは返答待ちに重複させず、解決後に返答待ちとして出す", async () => {
+    const session: SessionSummary = {
+      session_id: "s_bg",
+      workspace_id: "w1",
+      driver_id: "mock",
+      title: "背景調査セッション",
+      status: "running",
+      target: { kind: "local", working_dir: "/w1" },
+      sort_order: 0,
+      project_sort_order: 0,
+      created_at_ms: 1,
+      updated_at_ms: 1,
+    };
+    const question = attention("q", { session_id: "s_bg", kind: "clarification_question" });
+    const { store } = await setup([question], { sessions: [session] });
+    const rows = () => listPane().querySelectorAll(".inbox-item");
+
+    act(() =>
+      store.onEnvelope({ seq_id: 2, timestamp_ms: 2, event: { type: "session_updated", session: { ...session, status: "idle" } } }),
+    );
+    expect(store.getState().unreadReplySessions).toEqual({ s_bg: 2 });
+    expect(rows()).toHaveLength(1);
+    expect(titles()).toEqual(["item q"]);
+
+    act(() =>
+      store.onEnvelope({ seq_id: 3, timestamp_ms: 3, event: { type: "attention_updated", item: { ...question, status: "resolved" } } }),
+    );
+    expect(rows()).toHaveLength(1);
+    expect(within(detail()).getByText("返答待ち")).toBeTruthy();
+  });
+
   it("選択中の返答待ちセッションが消えたとき未処理の要対応へフォールバックし、非ブロッキング内部 payload は表示しない", async () => {
     const runningSession: SessionSummary = {
       session_id: "s_bg2",

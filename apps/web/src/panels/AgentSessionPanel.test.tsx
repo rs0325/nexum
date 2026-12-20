@@ -1,5 +1,11 @@
 import { useState } from "react";
-import type { NormalizedAgentEvent, PersistedSessionEvent, ProviderConnectionView, SessionSummary } from "@nexum/rpc-types";
+import type {
+  NormalizedAgentEvent,
+  PersistedSessionEvent,
+  ProviderConnectionView,
+  SessionSummary,
+  WsServerEnvelope,
+} from "@nexum/rpc-types";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
@@ -9,7 +15,7 @@ import { reloadKeybindsForTests, setKeybind, type KeyCombo } from "../keybinding
 import { DaemonRpcError } from "../daemon-client/http";
 import type { PaneActions, SessionShellActions } from "../views/dockTypes";
 import { AgentSessionPanel, groupTurnParts, type SessionRecoveryShellActions, WorkProgressGroup } from "./AgentSessionPanel";
-import { mountPanel } from "./remoteTestSupport";
+import { deferred, mountPanel } from "./remoteTestSupport";
 
 function session(id: string, driverId: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -489,6 +495,110 @@ describe("AgentSessionPanel", () => {
     expect(callsOf("session.send_turn")).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "送信" }));
     await waitFor(() => expect(callsOf("session.send_turn")).toEqual([{ session_id: "s1", prompt: "ボタンで送る" }]));
+  });
+
+  it("起動待ちの送信直後に入力欄を空にして仮ターンを出し、停止・キャンセル・キュー投入を受け付け、失敗時は入力を復元する", async () => {
+    const sending = deferred<unknown>();
+    const { prompt, callsOf } = await mount("claude-cli", { handlers: { "session.send_turn": () => sending.promise } });
+    fireEvent.change(prompt, { target: { value: "調べて" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    expect(prompt.value).toBe("");
+    const turn = document.querySelector<HTMLElement>("article.turn")!;
+    expect(turn.querySelector(".message-body")!.textContent).toBe("調べて");
+    expect(turn.querySelector(".work-pulse")).toBeTruthy();
+    expect(turn.querySelector(".work-group-label")!.textContent).toMatch(/^作業中 \d+秒$/);
+
+    expect((screen.getByRole("button", { name: "停止" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "キャンセル" }));
+    await waitFor(() => expect(callsOf("session.cancel_turn")).toEqual([{ session_id: "s1" }]));
+
+    fireEvent.change(prompt, { target: { value: "続けて" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    expect(within(screen.getByRole("region", { name: "待機キュー (1)" })).getByText("続けて")).toBeTruthy();
+    expect(callsOf("session.send_turn")).toHaveLength(1);
+
+    await act(async () => sending.reject(new Error("send failed")));
+    await waitFor(() => expect(prompt.value).toBe("調べて"));
+    expect(document.querySelector("article.turn")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("send failed");
+    expect(screen.getByRole("button", { name: "再開して送信" })).toBeTruthy();
+  });
+
+  it("送信失敗時に添付も復元し、その間に書かれた新しい入力は上書きしない", async () => {
+    let sending = deferred<unknown>();
+    const { prompt } = await mount("claude-cli", {
+      handlers: {
+        "session.stage_attachment": () => ({
+          attachment_id: "att-1",
+          kind: "text_file",
+          display_name: "notes.txt",
+          staged_path: "/data/notes.txt",
+          byte_length: 4,
+        }),
+        "session.send_turn": () => sending.promise,
+      },
+    });
+    const send = () => screen.getByRole("button", { name: "送信" }) as HTMLButtonElement;
+    fireEvent.change(screen.getByLabelText("ファイルを添付", { selector: "input" }), {
+      target: { files: [new File(["memo"], "notes.txt", { type: "text/plain" })] },
+    });
+    fireEvent.change(prompt, { target: { value: "見て" } });
+    await waitFor(() => expect(send().disabled).toBe(false));
+    fireEvent.click(send());
+    expect(screen.queryByText("notes.txt")).toBeNull();
+    await act(async () => sending.reject(new Error("send failed")));
+    await waitFor(() => expect(prompt.value).toBe("見て"));
+    expect(screen.getByText("notes.txt")).toBeTruthy();
+
+    sending = deferred<unknown>();
+    fireEvent.click(send());
+    fireEvent.change(prompt, { target: { value: "別の入力" } });
+    await act(async () => sending.reject(new Error("send failed")));
+    await screen.findByRole("alert");
+    expect(prompt.value).toBe("別の入力");
+    expect(screen.queryByText("notes.txt")).toBeNull();
+  });
+
+  it("実ターンのイベントが届いたら仮ターンと置き換え、送信内容を二重に表示しない", async () => {
+    const sending = deferred<unknown>();
+    const { prompt, emit } = await mount("claude-cli", { handlers: { "session.send_turn": () => sending.promise } });
+    fireEvent.change(prompt, { target: { value: "実行して" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    expect(screen.getAllByText("実行して")).toHaveLength(1);
+
+    emit({ type: "agent_event", session_id: "s1", event: { kind: "user_message", turn_id: "t1", content: "実行して" } });
+    expect(screen.getAllByText("実行して")).toHaveLength(1);
+    emit({ type: "session_updated", session: session("s1", "claude-cli", { status: "running" }) });
+    emit({ type: "agent_event", session_id: "s1", event: { kind: "turn_started", turn_id: "t1" } });
+    expect(document.querySelectorAll("article.turn")).toHaveLength(1);
+    expect(document.querySelectorAll(".work-pulse")).toHaveLength(1);
+    await act(async () => sending.resolve({}));
+    expect(document.querySelectorAll("article.turn")).toHaveLength(1);
+  });
+
+  it("「今すぐ反映」の待機中に停止したセッションへは待機プロンプトを送信しない", async () => {
+    const { prompt, callsOf, emit, store } = await mount("claude-cli", {
+      overrides: { status: "running" },
+      handlers: {
+        "session.stop": () => {
+          setTimeout(() => emit({ type: "session_updated", session: session("s1", "claude-cli", { status: "stopped" }) }));
+          return {};
+        },
+      },
+    });
+    fireEvent.change(prompt, { target: { value: "割り込み" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    const interrupt = screen.getByRole("button", { name: "今すぐ反映" }) as HTMLButtonElement;
+    const stop = screen.getByRole("button", { name: "停止" }) as HTMLButtonElement;
+    fireEvent.click(interrupt);
+    expect(interrupt.disabled).toBe(true);
+    await waitFor(() => expect(callsOf("session.cancel_turn")).toHaveLength(1));
+    await waitFor(() => expect(stop.disabled).toBe(false));
+    fireEvent.click(stop);
+    await waitFor(() => expect(store.getState().sessions.s1.status).toBe("stopped"));
+    await waitFor(() => expect(interrupt.disabled).toBe(false));
+    expect(callsOf("session.send_turn")).toEqual([]);
+    expect(store.getState().queuedPrompts.s1?.map((item) => item.prompt)).toEqual(["割り込み"]);
   });
 
   it("推論中の送信は待機キューへ積み、正常完了で先頭を自動送信し、エラー後は再開を待つ", async () => {
@@ -1150,15 +1260,106 @@ describe("AgentSessionPanel", () => {
     expect(document.querySelector(".tool-body")!.textContent).toContain("out");
   });
 
-  it("実行中の末尾作業区間はパルスと経過秒数・ツール件数・最新ツール名を表示する", async () => {
-    await mount("claude-cli", {
+  /** 履歴より後の `seq_id` を持つライブイベント。 */
+  const live = (seqId: number, event: NormalizedAgentEvent): WsServerEnvelope => ({
+    seq_id: seqId,
+    timestamp_ms: Date.now(),
+    event: { type: "agent_event", session_id: "s1", event },
+  });
+
+  it("実行中の末尾作業区間はパルスと経過秒数・ツール件数・最新ツール名を開いて表示し、ターン完了で閉じる", async () => {
+    const { store } = await mount("claude-cli", {
       overrides: { status: "running" },
       events: timed(WORK_TIMES.map((ms) => Date.now() - 14_000 + ms / 1_000)).slice(0, 4),
     });
     const toggle = await screen.findByRole("button", { name: /^作業中 1\d秒（ツール 1 件・Bash）/ });
     expect(toggle.querySelector(".work-pulse")).toBeTruthy();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    act(() => store.onEnvelope(live(20, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" })));
+    expect(toggle.querySelector(".work-pulse")).toBeNull();
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toMatch(/1\d秒作業しました/);
   });
+
+  /** ツールの完了を待たずに本文が流れた、実行中ターンの履歴。 */
+  const backgroundToolEvents = () =>
+    [
+      persisted(1, { kind: "user_message", turn_id: "t1", content: "ビルドして" }),
+      persisted(2, { kind: "turn_started", turn_id: "t1" }),
+      persisted(3, { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "Bash", arguments_json: "{}" }),
+      persisted(4, { kind: "tool_call_requested", turn_id: "t1", call_id: "c2", tool_name: "Read", arguments_json: "{}" }),
+      persisted(5, { kind: "tool_call_completed", turn_id: "t1", call_id: "c2", is_error: false }),
+      persisted(6, { kind: "tool_call_output_delta", turn_id: "t1", call_id: "c1", delta: "compiling" }),
+      persisted(7, { kind: "text_delta", turn_id: "t1", delta: "ビルドを待っています" }),
+    ].map((event) => ({ ...event, created_at_ms: Date.now() - 5_000 }));
+
+  it("本文が続いても実行中ツールを含む作業区間は開いたまま実行中ツール名と出力を示し、ターン完了で閉じる", async () => {
+    const { store } = await mount("claude-cli", { overrides: { status: "running" }, events: backgroundToolEvents() });
+    const toggle = await screen.findByRole("button", { name: /^作業中 \d+秒（ツール 2 件・Bash）/ });
+    const region = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(region.hasAttribute("inert")).toBe(false);
+    act(() => store.onEnvelope(live(20, { kind: "tool_call_output_delta", turn_id: "t1", call_id: "c1", delta: " done" })));
+    expect(region.textContent).toContain("compiling done");
+
+    act(() => store.onEnvelope(live(21, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" })));
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toContain("作業しました");
+  });
+
+  it("作業区間を手動で開閉した後は自動開閉より手動の状態を優先する", async () => {
+    const { store } = await mount("claude-cli", { overrides: { status: "running" }, events: backgroundToolEvents() });
+    const toggle = await screen.findByRole("button", { name: /^作業中 / });
+    fireEvent.click(toggle);
+    act(() => store.onEnvelope(live(20, { kind: "tool_call_output_delta", turn_id: "t1", call_id: "c1", delta: " done" })));
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(toggle);
+    act(() => store.onEnvelope(live(21, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" })));
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("ツール要求の後に本文が流れても回答待ち表示を維持する", async () => {
+    await mount("claude-cli", {
+      overrides: { status: "running" },
+      events: backgroundToolEvents(),
+      handlers: {
+        "attention.list": () => ({
+          items: [
+            {
+              attention_id: "a1",
+              workspace_id: "w1",
+              session_id: "s1",
+              turn_id: "t1",
+              kind: "tool_approval",
+              status: "pending",
+              title: "Bash の実行承認",
+              options: [],
+              blocked_downstream_count: 0,
+              created_at_ms: 1,
+            },
+          ],
+        }),
+      },
+    });
+    expect(await screen.findByRole("button", { name: "回答待ち（ツール 2 件）" })).toBeTruthy();
+    expect(document.querySelector(".work-pulse")).toBeNull();
+  });
+
+  it.each(["error", "stopped", "idle"] as const)(
+    "turn_finished が欠落していてもセッションが %s なら作業中タイマーを動かさず、残ったツールを終了表示にする",
+    async (status) => {
+      const intervals = vi.spyOn(globalThis, "setInterval");
+      await mount("claude-cli", { overrides: { status }, events: backgroundToolEvents() });
+      const badges = () => [...document.querySelectorAll(".tool-card .tool-badge")].map((el) => el.textContent);
+      await waitFor(() => expect(badges()).toEqual(["キャンセル済み", "成功"]));
+      expect(document.querySelector(".work-pulse")).toBeNull();
+      expect(document.querySelector(".work-group-toggle")!.getAttribute("aria-expanded")).toBe("false");
+      expect(document.querySelector(".timeline")!.textContent).not.toContain("作業中");
+      expect(intervals.mock.calls.filter(([, delay]) => delay === 1000)).toEqual([]);
+    },
+  );
 
   it("イベント時刻があれば完了後の作業時間を表示し、英語 UI では Worked for 表記にする", async () => {
     let timeline: SessionTimeline = emptyTimeline();

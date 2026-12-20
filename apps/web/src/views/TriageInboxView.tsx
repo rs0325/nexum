@@ -462,9 +462,15 @@ export default function TriageInboxView({
       ),
     [sorted, statusFilter, effectiveWorkspaceFilter],
   );
+  const pendingSessionIds = useMemo(
+    () => new Set(sorted.filter((item) => item.status === "pending").map((item) => item.session_id)),
+    [sorted],
+  );
+  // 未処理の要対応があるセッションは質問カード側だけに出す。
   const replyItems = useMemo(
     () =>
       Object.entries(unreadReplySessions)
+        .filter(([sessionId]) => !pendingSessionIds.has(sessionId))
         .map(([sessionId, completedAtMs]) => {
           const session = sessions[sessionId] ?? peerSessions[sessionId]?.session;
           return session ? { id: `${REPLY_ID_PREFIX}${sessionId}`, session, completedAtMs } : null;
@@ -476,7 +482,7 @@ export default function TriageInboxView({
           ),
         )
         .sort((a, b) => b.completedAtMs - a.completedAtMs || a.session.session_id.localeCompare(b.session.session_id)),
-    [unreadReplySessions, sessions, peerSessions, effectiveWorkspaceFilter],
+    [unreadReplySessions, pendingSessionIds, sessions, peerSessions, effectiveWorkspaceFilter],
   );
 
   const exactAttention = items.find((item) => item.attention_id === selectedId);

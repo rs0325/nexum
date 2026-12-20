@@ -113,6 +113,14 @@ export interface QueuedPromptItem {
   createdAtMs: number;
 }
 
+/** `session.send_turn` を要求し、実ターンのイベントがまだ届いていない送信。 */
+export interface PendingTurnSend {
+  readonly tempTurnId: string;
+  readonly prompt: string;
+  readonly attachments: readonly PromptAttachmentInput[];
+  readonly startedAtMs: number;
+}
+
 /** リプレイ・ハイドレーション補完を除く、受信時点で新しい状態変更イベントの購読者。 */
 export type LiveEventListener = (event: DaemonEvent, seqId: number) => void;
 
@@ -148,6 +156,8 @@ export interface CoreState {
   sessionDrafts: Record<string, string>;
   /** セッションごとの推論中待機キュー。先頭から順に送る。 */
   queuedPrompts: Record<string, QueuedPromptItem[]>;
+  /** セッションごとの送信中ターン。実ターンのイベント到着か送信要求の完了で消える。 */
+  pendingSends: Record<string, PendingTurnSend>;
   sidebarGroupMode: SidebarGroupMode;
   /** `harness.list` を取得したワークスペースだけを保持する。 */
   harnessesByWorkspace: Record<string, HarnessSummary[]>;
@@ -255,6 +265,7 @@ function initialState(): CoreState {
     canvasGraphs: {},
     sessionDrafts: {},
     queuedPrompts: {},
+    pendingSends: {},
     sidebarGroupMode: storedSidebarGroupMode(),
     harnessesByWorkspace: {},
     providerPresets: [],
@@ -488,11 +499,11 @@ export function selectSortedAttentionItems(state: CoreState): AttentionItem[] {
   return sorted;
 }
 
+/** 未処理の要対応と返答待ちセッションの合計。両方に該当するセッションは要対応だけを数える。 */
 export function selectPendingAttentionCount(state: CoreState): number {
-  return (
-    selectSortedAttentionItems(state).filter((item) => item.status === "pending").length +
-    Object.keys(state.unreadReplySessions).length
-  );
+  const pending = selectSortedAttentionItems(state).filter((item) => item.status === "pending");
+  const attentionSessions = new Set(pending.map((item) => item.session_id));
+  return pending.length + Object.keys(state.unreadReplySessions).filter((id) => !attentionSessions.has(id)).length;
 }
 
 export function selectAnySession(state: CoreState, sessionId: string): SessionSummary | undefined {
@@ -705,6 +716,7 @@ function removeSession(state: CoreState, sessionId: string): CoreState {
     sessionLoadErrors: omit(state.sessionLoadErrors, sessionId),
     sessionDrafts: omit(state.sessionDrafts, sessionId),
     queuedPrompts: omit(state.queuedPrompts, sessionId),
+    pendingSends: omit(state.pendingSends, sessionId),
     unreadReplySessions: omit(state.unreadReplySessions, sessionId),
     searchResults: state.searchResults.filter((hit) => hit.session_id !== sessionId),
     attentionItems: Object.fromEntries(
@@ -847,6 +859,7 @@ export class CoreStore implements SyncHandler {
       canvasGraphs: omit(state.canvasGraphs, workspaceId),
       sessionDrafts: omitKeys(state.sessionDrafts, sessionIds),
       queuedPrompts: omitKeys(state.queuedPrompts, sessionIds),
+      pendingSends: omitKeys(state.pendingSends, sessionIds),
       harnessesByWorkspace: omit(state.harnessesByWorkspace, workspaceId),
       workflowRunsByWorkspace: omit(state.workflowRunsByWorkspace, workspaceId),
       activeWorkspaceId: state.activeWorkspaceId === workspaceId ? (workspaceOrder[0] ?? null) : state.activeWorkspaceId,
@@ -1233,7 +1246,13 @@ export class CoreStore implements SyncHandler {
       }
       case "agent_event":
       case "peer_agent_event": {
-        const next = this.applyAgentEvent(state, seqId, event.session_id, event.event, timestampMs);
+        let next = this.applyAgentEvent(state, seqId, event.session_id, event.event, timestampMs);
+        if (
+          (event.event.kind === "user_message" || event.event.kind === "turn_started") &&
+          next.pendingSends[event.session_id]
+        ) {
+          next = { ...next, pendingSends: omit(next.pendingSends, event.session_id) };
+        }
         if (event.event.kind === "turn_finished") {
           if (event.event.stop_reason === "completed") {
             this.suppressedUnreadSessions.delete(event.session_id);
@@ -1616,12 +1635,27 @@ export class CoreStore implements SyncHandler {
     return session;
   }
 
+  /** 実ターンのイベントが届くまで `pendingSends` に送信内容を保持する。 */
   async sendTurn(
     sessionId: string,
     prompt: string,
     options: Pick<SessionSendTurnParams, "attachments" | "reasoning_effort"> = {},
   ): Promise<void> {
-    await this.rpc("session.send_turn", { session_id: sessionId, prompt, ...options });
+    const startedAtMs = Date.now();
+    const pending: PendingTurnSend = {
+      tempTurnId: `pending:${startedAtMs}`,
+      prompt,
+      attachments: options.attachments ?? [],
+      startedAtMs,
+    };
+    this.patch({ pendingSends: { ...this.state.pendingSends, [sessionId]: pending } });
+    try {
+      await this.rpc("session.send_turn", { session_id: sessionId, prompt, ...options });
+    } finally {
+      if (this.state.pendingSends[sessionId] === pending) {
+        this.patch({ pendingSends: omit(this.state.pendingSends, sessionId) });
+      }
+    }
   }
 
   async cancelTurn(sessionId: string): Promise<void> {

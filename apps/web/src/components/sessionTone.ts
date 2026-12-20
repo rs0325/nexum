@@ -32,12 +32,14 @@ export function isBlockingPendingAttention(item: AttentionItem): boolean {
  * 実行中ターンに未解決の要対応・リース待ちがあればそれを優先して表示状態を決める。
  * `hasPendingAttention` が明示された場合はライブの未処理要対応有無を正本とし、
  * タイムライン未読込でも即座に `attention` を反映し、回答後は同一ターン内でも `running` へ戻す。
+ * ターンを終えて回答を待つドライバーもあるため、`idle` でも未処理要対応があれば `attention` とする。
  */
 export function sessionTone(
   session: SessionSummary,
   timeline?: SessionTimeline,
   hasPendingAttention?: boolean,
 ): SessionTone {
+  if (session.status === "idle" && hasPendingAttention) return "attention";
   if (session.status !== "running") return session.status;
   const items = timeline?.items ?? [];
   let turn;
