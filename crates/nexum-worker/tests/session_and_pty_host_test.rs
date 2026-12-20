@@ -144,6 +144,7 @@ async fn session_hostはデタッチ不在中のイベントを欠損ゼロで�
             turn_id: "turn_detach_1".to_owned(),
             prompt: "hello zero downtime".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send turn");
@@ -294,6 +295,7 @@ async fn session_hostは承認待ちをデタッチ跨ぎで保持し再アタ�
             turn_id: "turn_approval_1".to_owned(),
             prompt: "run tool needing approval".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send turn");
@@ -497,6 +499,7 @@ fn test_driver_capabilities() -> DriverCapabilities {
         supports_cancel: true,
         supports_remote_target: false,
         auth_layer: AuthLayer::Mock,
+        supports_mid_turn_steer: false,
     }
 }
 
@@ -655,6 +658,7 @@ async fn session_hostはlingering_unacked中に終了しても再アタッチと
             turn_id: "turn_linger".to_owned(),
             prompt: "finish while detached".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send turn");
@@ -879,6 +883,7 @@ async fn session_hostは600件超の未ackリプレイ中にsync_secretsを先�
             turn_id: "turn_burst".to_owned(),
             prompt: "emit 650 chunks while detached".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send turn");
@@ -1179,6 +1184,7 @@ async fn session_hostはstart_sessionとsend_turnのpermission_mode切替をド�
                 turn_id: turn_id.to_owned(),
                 prompt: format!("prompt for {turn_id}"),
                 permission_mode: mode,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn");
@@ -1382,6 +1388,7 @@ async fn session_hostは高頻度イベントバーストと同時ackおよびpi
             turn_id: "turn_burst_1".to_owned(),
             prompt: "burst stress".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send turn");
@@ -1457,6 +1464,235 @@ async fn session_hostは高頻度イベントバーストと同時ackおよびpi
         .await
         .expect("ping task timeout")
         .expect("ping task join");
+
+    client.shutdown().await.expect("shutdown worker");
+    timeout(Duration::from_secs(5), host_task)
+        .await
+        .expect("host exit timeout")
+        .expect("host join")
+        .expect("host ok");
+}
+
+#[tokio::test]
+async fn worker_client_steer_turnがsession_hostと往復し成功_unsupported_invalid_stateを返す() {
+    enum SteerBehavior {
+        Ok,
+        Unsupported,
+        InvalidState,
+    }
+
+    struct SteerTestDriver {
+        behavior: Arc<std::sync::Mutex<SteerBehavior>>,
+        steered_inputs: Arc<std::sync::Mutex<Vec<DriverTurnInput>>>,
+    }
+
+    struct SteerTestSession {
+        behavior: Arc<std::sync::Mutex<SteerBehavior>>,
+        steered_inputs: Arc<std::sync::Mutex<Vec<DriverTurnInput>>>,
+    }
+
+    impl AgentDriver for SteerTestDriver {
+        fn driver_id(&self) -> &str {
+            "steer-test"
+        }
+
+        fn display_name(&self) -> &str {
+            "Steer Test"
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            test_driver_capabilities()
+        }
+
+        fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {
+            Box::pin(async { test_driver_availability() })
+        }
+
+        fn start_session<'a>(
+            &'a self,
+            _spec: SessionStartSpec,
+            _event_tx: mpsc::Sender<NormalizedAgentEvent>,
+        ) -> BoxFuture<'a, Result<Arc<dyn LiveSession>, DriverError>> {
+            let behavior = Arc::clone(&self.behavior);
+            let steered_inputs = Arc::clone(&self.steered_inputs);
+            Box::pin(async move {
+                Ok(Arc::new(SteerTestSession {
+                    behavior,
+                    steered_inputs,
+                }) as Arc<dyn LiveSession>)
+            })
+        }
+    }
+
+    impl LiveSession for SteerTestSession {
+        fn external_session_id(&self) -> Option<String> {
+            None
+        }
+
+        fn send_turn<'a>(
+            &'a self,
+            _input: DriverTurnInput,
+        ) -> BoxFuture<'a, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn steer_turn<'a>(
+            &'a self,
+            input: DriverTurnInput,
+        ) -> BoxFuture<'a, Result<(), DriverError>> {
+            let behavior = Arc::clone(&self.behavior);
+            let steered_inputs = Arc::clone(&self.steered_inputs);
+            Box::pin(async move {
+                let mode = {
+                    let guard = behavior.lock().unwrap();
+                    match *guard {
+                        SteerBehavior::Ok => 0,
+                        SteerBehavior::Unsupported => 1,
+                        SteerBehavior::InvalidState => 2,
+                    }
+                };
+                match mode {
+                    0 => {
+                        steered_inputs.lock().unwrap().push(input);
+                        Ok(())
+                    }
+                    1 => Err(DriverError::Unsupported(
+                        "mid-turn steering is not supported".to_owned(),
+                    )),
+                    _ => Err(DriverError::InvalidState(
+                        "no active turn to steer".to_owned(),
+                    )),
+                }
+            })
+        }
+
+        fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&workspace_dir).expect("create ws");
+
+    let listener = IpcListener::bind_loopback_tcp().await.expect("bind");
+    let transport = listener.transport();
+    let token = WorkerToken::generate().expect("token");
+    let worker_id = "wrk_steer_roundtrip";
+
+    let behavior = Arc::new(std::sync::Mutex::new(SteerBehavior::Ok));
+    let steered_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let driver: Arc<dyn AgentDriver> = Arc::new(SteerTestDriver {
+        behavior: Arc::clone(&behavior),
+        steered_inputs: Arc::clone(&steered_inputs),
+    });
+
+    let host_config = SessionHostConfig::new(worker_id, tmp.path().to_path_buf());
+    let host_token = token.clone();
+    let host_task = tokio::spawn(async move {
+        run_session_host(listener, host_token, host_config, vec![driver]).await
+    });
+
+    let meta = make_metadata(
+        worker_id,
+        WorkerKind::Session,
+        "ses_steer_rt",
+        Some("steer-test"),
+        transport,
+    );
+
+    let (client, info, _events) = WorkerClient::connect_with_metadata(meta, &token, 0, None)
+        .await
+        .expect("connect");
+    assert!(info.capabilities.contains("steer.v1"));
+
+    // セッション開始前は InvalidState (conflict)
+    let before_start = client
+        .steer_turn(DriverTurnInput {
+            turn_id: "turn_0".to_owned(),
+            prompt: "before start".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect_err("steer before start_session must fail");
+    match before_start {
+        nexum_worker::WorkerError::CommandFailed { code, .. } => {
+            assert_eq!(code, "conflict");
+        }
+        other => panic!("unexpected error before start: {other:?}"),
+    }
+
+    client
+        .start_session(StartSessionParams {
+            session_id: "ses_steer_rt".to_owned(),
+            driver_id: "steer-test".to_owned(),
+            target: ExecutionTarget::Local {
+                working_dir: workspace_dir.to_string_lossy().into_owned(),
+            },
+            resume_external_id: None,
+            fork_session: false,
+            model_override: None,
+            harness_name: None,
+            harness_role: None,
+            provider_endpoint_overrides: BTreeMap::new(),
+            builtin_mcp_tools: Vec::new(),
+            workspace_roots: BTreeMap::new(),
+        })
+        .await
+        .expect("start session");
+
+    // 1. 成功往復
+    let ok_input = DriverTurnInput {
+        turn_id: "turn_1".to_owned(),
+        prompt: "steer ok".to_owned(),
+        permission_mode: nexum_contracts::PermissionMode::AutoEdit,
+        attachments: Vec::new(),
+    };
+    client.steer_turn(ok_input.clone()).await.expect("steer ok");
+    assert_eq!(steered_inputs.lock().unwrap().as_slice(), &[ok_input]);
+
+    // 2. Unsupported 往復 -> unsupported_capability
+    *behavior.lock().unwrap() = SteerBehavior::Unsupported;
+    let unsupported_err = client
+        .steer_turn(DriverTurnInput {
+            turn_id: "turn_2".to_owned(),
+            prompt: "steer unsupported".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect_err("steer unsupported must fail");
+    match unsupported_err {
+        nexum_worker::WorkerError::CommandFailed { code, message } => {
+            assert_eq!(code, "unsupported_capability");
+            assert!(message.contains("not supported"));
+        }
+        other => panic!("unexpected unsupported error: {other:?}"),
+    }
+
+    // 3. InvalidState 往復 -> conflict
+    *behavior.lock().unwrap() = SteerBehavior::InvalidState;
+    let invalid_state_err = client
+        .steer_turn(DriverTurnInput {
+            turn_id: "turn_3".to_owned(),
+            prompt: "steer invalid state".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect_err("steer invalid state must fail");
+    match invalid_state_err {
+        nexum_worker::WorkerError::CommandFailed { code, message } => {
+            assert_eq!(code, "conflict");
+            assert!(message.contains("no active turn"));
+        }
+        other => panic!("unexpected invalid_state error: {other:?}"),
+    }
 
     client.shutdown().await.expect("shutdown worker");
     timeout(Duration::from_secs(5), host_task)

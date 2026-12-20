@@ -43,6 +43,7 @@ pub struct SessionStartSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverError {
     UnsupportedTarget(String),
+    Unsupported(String),
     Unavailable(String),
     InvalidState(String),
     ProcessFailed(String),
@@ -58,6 +59,7 @@ impl DriverError {
     pub fn error_code(&self) -> ErrorCode {
         match self {
             Self::UnsupportedTarget(_) => ErrorCode::UnsupportedTarget,
+            Self::Unsupported(_) => ErrorCode::Conflict,
             Self::Unavailable(_) => ErrorCode::DriverUnavailable,
             Self::InvalidState(_) => ErrorCode::Conflict,
             Self::Coded { code, .. } => *code,
@@ -74,6 +76,7 @@ impl fmt::Display for DriverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedTarget(msg) => write!(f, "unsupported execution target: {msg}"),
+            Self::Unsupported(msg) => write!(f, "driver operation unsupported: {msg}"),
             Self::Unavailable(msg) => write!(f, "driver unavailable: {msg}"),
             Self::InvalidState(msg) => write!(f, "invalid driver state: {msg}"),
             Self::ProcessFailed(msg) => write!(f, "driver process failed: {msg}"),
@@ -95,6 +98,16 @@ pub trait LiveSession: Send + Sync {
 
     /// 新規ターン入力を送信する。以降の出力は `start_session` 時の `event_tx` へ非同期送出される。
     fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>>;
+
+    /// 現在実行中のターンへ途中入力を注入する。非対応ドライバーは `DriverError::Unsupported` を返す。
+    fn steer_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
+        let _ = input;
+        Box::pin(async {
+            Err(DriverError::Unsupported(
+                "mid-turn steering is not supported by this driver".to_owned(),
+            ))
+        })
+    }
 
     /// 現在実行中のターンを中断する（プロセスまたはプロトコルキャンセル）。
     fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>>;
@@ -176,6 +189,12 @@ mod tests {
             DriverError::InvalidState("busy".to_owned()).error_code(),
             ErrorCode::Conflict
         );
+        let unsupported = DriverError::Unsupported("not implemented".to_owned());
+        assert_eq!(unsupported.error_code(), ErrorCode::Conflict);
+        assert_eq!(
+            unsupported.to_string(),
+            "driver operation unsupported: not implemented"
+        );
     }
 
     #[test]
@@ -206,5 +225,44 @@ mod tests {
         let session: Arc<dyn LiveSession> = Arc::new(DummySession);
         assert!(session.tracked_pids().is_empty());
         assert!(!session.is_detached_worker());
+    }
+
+    #[tokio::test]
+    async fn live_sessionの既定steer_turnはunsupportedエラーを返す() {
+        struct DummySession;
+
+        impl LiveSession for DummySession {
+            fn external_session_id(&self) -> Option<String> {
+                None
+            }
+
+            fn send_turn<'a>(
+                &'a self,
+                _input: DriverTurnInput,
+            ) -> BoxFuture<'a, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let session: Arc<dyn LiveSession> = Arc::new(DummySession);
+        let err = session
+            .steer_turn(DriverTurnInput {
+                turn_id: "t1".to_owned(),
+                prompt: "steer".to_owned(),
+                permission_mode: PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("default steer_turn must return Unsupported");
+        assert!(matches!(err, DriverError::Unsupported(_)));
+        assert_eq!(err.error_code(), ErrorCode::Conflict);
     }
 }

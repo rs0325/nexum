@@ -280,6 +280,9 @@ pub enum WorkerCommand {
     SendTurn {
         input: DriverTurnInput,
     },
+    SteerTurn {
+        input: DriverTurnInput,
+    },
     CancelTurn,
     ResolveAttention {
         attention_id: String,

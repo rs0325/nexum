@@ -746,6 +746,7 @@ impl GlossaryExplainer {
                     turn_id,
                     prompt: combined_prompt,
                     permission_mode: nexum_contracts::PermissionMode::default(),
+                    attachments: Vec::new(),
                 }),
             )
             .await

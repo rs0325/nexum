@@ -38,7 +38,7 @@ export type ExecutionTarget = { "kind": "local", working_dir: string, } | { "kin
 
 export type AuthLayer = "plan_cli" | "api_key_or_iam" | "mock";
 
-export type DriverCapabilities = { supports_streaming: boolean, supports_native_resume: boolean, supports_fork_session: boolean, supports_cancel: boolean, supports_remote_target: boolean, auth_layer: AuthLayer, };
+export type DriverCapabilities = { supports_streaming: boolean, supports_native_resume: boolean, supports_fork_session: boolean, supports_cancel: boolean, supports_remote_target: boolean, supports_mid_turn_steer: boolean, auth_layer: AuthLayer, };
 
 export type DriverAvailability = { available: boolean, resolved_command?: string, reason?: string, };
 
@@ -136,7 +136,7 @@ export type TurnStopReason = "completed" | "cancelled" | "error";
 
 export type PermissionMode = "approval_required" | "auto_edit" | "auto" | "full_access" | "plan";
 
-export type DriverTurnInput = { turn_id: string, prompt: string, permission_mode: PermissionMode, };
+export type DriverTurnInput = { turn_id: string, prompt: string, permission_mode: PermissionMode, attachments?: Array<StagedAttachment>, };
 
 export type SessionSummary = { session_id: string, workspace_id: string, driver_id: string, external_session_id?: string, parent_session_id?: string, title: string, status: SessionStatus, target: ExecutionTarget, worktree_path?: string, model_override?: string, reasoning_effort?: string, permission_mode?: PermissionMode, project_id?: string, sort_order: number, project_sort_order: number, completed_at_ms?: number, last_turn_started_at_ms?: number, last_output_at_ms?: number, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, last_error?: string, created_at_ms: number, updated_at_ms: number, };
 
@@ -149,6 +149,12 @@ export type SessionCreateParams = { workspace_id?: string, driver_id: string, ti
 export type SessionSendTurnParams = { session_id: string, prompt: string, attachments?: Array<PromptAttachmentInput>, reasoning_effort?: string, };
 
 export type SessionSendTurnResult = { turn_id: string, accepted_seq_id: number, };
+
+export type SessionSteerParams = { session_id: string, prompt: string, attachments?: Array<PromptAttachmentInput>, reasoning_effort?: string, };
+
+export type SessionSteerDelivery = "steered" | "started_new_turn";
+
+export type SessionSteerResult = { turn_id: string, accepted_seq_id: number, delivery: SessionSteerDelivery, };
 
 export type SessionCancelTurnParams = { session_id: string, };
 

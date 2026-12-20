@@ -175,6 +175,7 @@ impl AgentDriver for ClaudeCliDriver {
             supports_cancel: true,
             supports_remote_target: false,
             auth_layer: self.auth_layer,
+            supports_mid_turn_steer: false,
         }
     }
 
@@ -3549,6 +3550,7 @@ mod tests {
                 turn_id: "turn_slow".to_owned(),
                 prompt: "SLOW_CANCEL".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("send slow turn");
@@ -3567,6 +3569,7 @@ mod tests {
                 turn_id: "turn_normal".to_owned(),
                 prompt: "hello".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("send normal turn");
@@ -4441,6 +4444,7 @@ fn main() {
                 turn_id: "turn_approve".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_ONCE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_approve");
@@ -4478,6 +4482,7 @@ fn main() {
                 turn_id: "turn_deny".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_ONCE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_deny");
@@ -4545,6 +4550,7 @@ fn main() {
                 turn_id: "turn_always_1".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_TWICE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_always_1");
@@ -4571,6 +4577,7 @@ fn main() {
                 turn_id: "turn_always_2".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_ONCE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_always_2");
@@ -4586,6 +4593,7 @@ fn main() {
                 turn_id: "turn_danger".to_owned(),
                 prompt: "CTRL_DANGEROUS_BASH".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_danger");
@@ -4650,6 +4658,7 @@ fn main() {
                 turn_id: "turn_ask_single".to_owned(),
                 prompt: "CTRL_ASK_USER_SINGLE".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_ask_single");
@@ -4699,6 +4708,7 @@ fn main() {
                 turn_id: "turn_ask_multi".to_owned(),
                 prompt: "CTRL_ASK_USER_MULTI".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_ask_multi");
@@ -4755,6 +4765,7 @@ fn main() {
                 turn_id: "turn_ask_deny".to_owned(),
                 prompt: "CTRL_ASK_USER_SINGLE".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_ask_deny");
@@ -4821,6 +4832,7 @@ fn main() {
                 turn_id: "turn_auto_safe".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_ONCE".to_owned(),
                 permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_auto_safe");
@@ -4836,6 +4848,7 @@ fn main() {
                 turn_id: "turn_plan".to_owned(),
                 prompt: "CTRL_PLAN_TOOLS".to_owned(),
                 permission_mode: PermissionMode::Plan,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_plan");
@@ -4940,6 +4953,7 @@ fn main() {
                 turn_id: "turn_timeout".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_timeout");
@@ -4991,6 +5005,7 @@ fn main() {
                 turn_id: "turn_cancel_wait".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_cancel_wait");
@@ -5012,6 +5027,7 @@ fn main() {
                 turn_id: "turn_shutdown_wait".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_shutdown_wait");
@@ -5067,6 +5083,7 @@ fn main() {
                 turn_id: "turn_unknown_subtype".to_owned(),
                 prompt: "CTRL_UNKNOWN_SUBTYPE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_unknown_subtype");
@@ -5097,6 +5114,7 @@ fn main() {
                 turn_id: "turn_cancel_inflight".to_owned(),
                 prompt: "CTRL_CANCEL_INFLIGHT".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_cancel_inflight");
@@ -5155,6 +5173,7 @@ fn main() {
                 turn_id: "turn_ask_empty".to_owned(),
                 prompt: "CTRL_ASK_USER_EMPTY".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_ask_empty");
@@ -5177,6 +5196,7 @@ fn main() {
                 turn_id: "turn_ask_raw".to_owned(),
                 prompt: "CTRL_ASK_USER_RAW_KEY_AND_EXTRA".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_ask_raw");
@@ -5232,6 +5252,7 @@ fn main() {
                 turn_id: "turn_ask_mid_deny".to_owned(),
                 prompt: "CTRL_ASK_USER_MULTI".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_ask_mid_deny");
@@ -5274,6 +5295,7 @@ fn main() {
                 turn_id: "turn_ask_approve_always_fallback".to_owned(),
                 prompt: "CTRL_ASK_USER_MULTI".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_ask_approve_always_fallback");
@@ -5421,6 +5443,7 @@ fn main() {
                 turn_id: "turn_wait".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn");
@@ -5442,6 +5465,7 @@ fn main() {
                 turn_id: "turn_wait_cancel".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_wait_cancel");
@@ -5981,6 +6005,7 @@ fn main() {
                 turn_id: "turn_grandchild".to_owned(),
                 prompt: "BG_GRANDCHILD_INHERIT_PIPES".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn");
@@ -6028,6 +6053,7 @@ fn main() {
                 turn_id: "turn_grandchild_spam".to_owned(),
                 prompt: "BG_GRANDCHILD_SPAM_STDOUT".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_grandchild_spam");
@@ -6112,6 +6138,7 @@ fn main() {
                 turn_id: "turn_bg_resume".to_owned(),
                 prompt: "BG_RESUME_WITH_CONTROL_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn");
@@ -6174,6 +6201,7 @@ fn main() {
                 turn_id: "turn_hang_no_bg".to_owned(),
                 prompt: "BG_HANG_AFTER_RESULT_NO_PENDING".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_hang_no_bg");
@@ -6206,6 +6234,7 @@ fn main() {
                 turn_id: "turn_hang_noise".to_owned(),
                 prompt: "BG_HANG_WITH_NOISE_AFTER_RESULT".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_hang_noise");
@@ -6249,6 +6278,7 @@ fn main() {
                 turn_id: "turn_hang_with_bg".to_owned(),
                 prompt: "BG_IDLE_TIMEOUT_SAFETY".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_hang_with_bg");
@@ -6292,6 +6322,7 @@ fn main() {
                 turn_id: "turn_eof_bg_hang".to_owned(),
                 prompt: "BG_EOF_WITH_PENDING_HANG".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_eof_bg_hang");
@@ -6353,6 +6384,7 @@ fn main() {
                 turn_id: "turn_bg_err_result".to_owned(),
                 prompt: "BG_ERROR_RESULT_WITH_PENDING".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn_bg_err_result");

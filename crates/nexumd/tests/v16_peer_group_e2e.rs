@@ -117,6 +117,7 @@ impl AgentDriver for PeerTestDriver {
             supports_cancel: true,
             supports_remote_target: false,
             auth_layer: AuthLayer::Mock,
+            supports_mid_turn_steer: false,
         }
     }
 

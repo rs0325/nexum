@@ -144,6 +144,7 @@ impl AgentDriver for StubPlanDriver {
             supports_cancel: false,
             supports_remote_target: false,
             auth_layer: AuthLayer::PlanCli,
+            supports_mid_turn_steer: false,
         }
     }
 

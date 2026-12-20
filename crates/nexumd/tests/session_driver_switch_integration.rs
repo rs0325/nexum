@@ -89,6 +89,7 @@ impl AgentDriver for UnavailableMockDriver {
             supports_cancel: false,
             supports_remote_target: false,
             auth_layer: AuthLayer::PlanCli,
+            supports_mid_turn_steer: false,
         }
     }
 
@@ -147,6 +148,7 @@ impl AgentDriver for RecordingDriver {
             supports_cancel: false,
             supports_remote_target: false,
             auth_layer: AuthLayer::PlanCli,
+            supports_mid_turn_steer: false,
         }
     }
 

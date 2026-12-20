@@ -225,6 +225,16 @@ impl LiveSession for RemoteWorkerLiveSession {
         })
     }
 
+    fn steer_turn(&self, input: DriverTurnInput) -> BoxFuture<'_, Result<(), DriverError>> {
+        let client = Arc::clone(&self.client);
+        Box::pin(async move {
+            client
+                .steer_turn(input)
+                .await
+                .map_err(map_worker_driver_error)
+        })
+    }
+
     fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         let client = Arc::clone(&self.client);
         Box::pin(async move { client.cancel_turn().await.map_err(map_worker_driver_error) })
@@ -289,6 +299,9 @@ pub(crate) fn worker_error_code(err: &WorkerError) -> ErrorCode {
 fn map_worker_driver_error(err: WorkerError) -> DriverError {
     match err {
         WorkerError::CommandFailed { code, message } => {
+            if code == "unsupported_capability" {
+                return DriverError::Unsupported(message);
+            }
             match parse_worker_error_code(Some(code.as_str())) {
                 ErrorCode::Conflict => DriverError::InvalidState(message),
                 ErrorCode::DriverUnavailable => DriverError::Unavailable(message),
@@ -1308,6 +1321,13 @@ mod tests {
             message: "old worker".to_owned(),
         });
         assert_eq!(legacy.error_code(), ErrorCode::InternalError);
+
+        let unsupported = map_worker_driver_error(WorkerError::CommandFailed {
+            code: "unsupported_capability".to_owned(),
+            message: "mid-turn steering is not supported".to_owned(),
+        });
+        assert!(matches!(unsupported, DriverError::Unsupported(_)));
+        assert_eq!(unsupported.error_code(), ErrorCode::Conflict);
     }
 
     #[test]
