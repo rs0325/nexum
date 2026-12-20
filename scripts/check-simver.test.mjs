@@ -718,3 +718,62 @@ test("Cargo.lock の name 欠落を拒否し非ワークスペースローカル
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("3桁パッチ版 SimVer (1.10.1) の正常系・異常系を正しく検証する", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "nexum-simver-patch-test-"));
+  try {
+    writeFile(dir, "VERSION", "1.10.1\n");
+    writeFile(
+      dir,
+      "Cargo.toml",
+      [
+        "[workspace]",
+        'members = ["crates/core"]',
+        "",
+        "[workspace.package]",
+        'version = "1.10.1"',
+        "",
+        "[workspace.dependencies]",
+        'core = { path = "crates/core", version = "1.10.1" }',
+        "",
+      ].join("\n"),
+    );
+    writeFile(
+      dir,
+      "crates/core/Cargo.toml",
+      ["[package]", 'name = "core"', "version.workspace = true", ""].join("\n"),
+    );
+    writeFile(dir, "package.json", JSON.stringify({ name: "fixture", version: "1.10.1" }, null, 2));
+    writeFile(
+      dir,
+      "packages/rpc-types/package.json",
+      JSON.stringify({ name: "@fixture/rpc-types", version: "1.10.1" }, null, 2),
+    );
+    writeFile(
+      dir,
+      "apps/web/package.json",
+      JSON.stringify({ name: "@fixture/web", version: "1.10.1" }, null, 2),
+    );
+    writeFile(
+      dir,
+      "crates/nexum-desktop/tauri.conf.json",
+      JSON.stringify({ productName: "Fixture", version: "1.10.1" }, null, 2),
+    );
+
+    const okRes = runChecker(dir, ["--expect-tag", "v1.10.1"]);
+    assert.equal(okRes.status, 0, `stderr: ${okRes.stderr}\nstdout: ${okRes.stdout}`);
+
+    const badTagRes = runChecker(dir, ["--expect-tag", "v1.10.1.0"]);
+    assert.notEqual(badTagRes.status, 0);
+    assert.match(badTagRes.stderr, /--expect-tag/);
+
+    for (const invalid of ["1.10.0\n", "1.10.01\n"]) {
+      writeFile(dir, "VERSION", invalid);
+      const ngRes = runChecker(dir);
+      assert.notEqual(ngRes.status, 0, `VERSION=${JSON.stringify(invalid)} が通過してしまいました`);
+      assert.match(ngRes.stderr, /VERSION/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

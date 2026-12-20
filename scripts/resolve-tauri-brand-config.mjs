@@ -4,7 +4,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SIMVER_RE = /^\d+\.\d+$/;
+const SIMVER_RE = /^\d+\.\d+(?:\.[1-9]\d*)?$/;
+
+function toManifestVersion(simver) {
+  return simver.split(".").length === 3 ? simver : `${simver}.0`;
+}
 
 function parseArgs(argv) {
   let root = null;
@@ -196,13 +200,13 @@ export function resolveTauriBrandConfig(
   const simver = versionRaw.replace(/\r?\n$/, "");
   if (!SIMVER_RE.test(simver)) {
     throw new Error(
-      `VERSION の形式が不正です: ${JSON.stringify(simver)} (期待形式: MAJOR.MINOR)`,
+      `VERSION の形式が不正です: ${JSON.stringify(simver)} (期待形式: MAJOR.MINOR or MAJOR.MINOR.PATCH)`,
     );
   }
 
   const config = {
     productName: appName,
-    version: `${simver}.0`,
+    version: toManifestVersion(simver),
     identifier: bundleIdentifier,
   };
 

@@ -90,9 +90,24 @@ test("リポジトリの branding/brand.toml と VERSION から動的に Tauri �
   const res = runResolver(["--root", repoRoot]);
   assert.equal(res.status, 0, `stderr: ${res.stderr}`);
   const parsed = JSON.parse(res.stdout);
+  const expectedManifestVersion =
+    expectedSimver.split(".").length === 3 ? expectedSimver : `${expectedSimver}.0`;
   assert.equal(parsed.productName, expectedAppName);
-  assert.equal(parsed.version, `${expectedSimver}.0`);
+  assert.equal(parsed.version, expectedManifestVersion);
   assert.equal(parsed.identifier, expectedIdentifier);
+});
+
+test("3桁パッチ版 VERSION (1.10.1) で version === 1.10.1 を出力する", () => {
+  const dir = createForkFixture();
+  try {
+    writeFile(dir, "VERSION", "1.10.1\n");
+    const res = runResolver(["--root", dir]);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.version, "1.10.1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("架空フォークブランド (AcmeForge) を解決し --out ファイルへ出力できる", () => {

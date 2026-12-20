@@ -19,7 +19,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
 
-const SIMVER_RE = /^\d+\.\d+$/;
+const SIMVER_RE = /^\d+\.\d+(?:\.[1-9]\d*)?$/;
+
+function toManifestVersion(simver) {
+  return simver.split(".").length === 3 ? simver : `${simver}.0`;
+}
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const REQUIRED_ARCHIVE_NOTICES = ["LICENSE", "THIRD_PARTY_NOTICES.html"];
@@ -176,7 +180,9 @@ export function readSimver(repoRoot) {
   }
   const raw = readFileSync(versionPath, "utf8").replace(/\r?\n$/, "");
   if (!SIMVER_RE.test(raw)) {
-    throw new Error(`VERSION の形式が不正です: ${JSON.stringify(raw)}（期待形式: MAJOR.MINOR）`);
+    throw new Error(
+      `VERSION の形式が不正です: ${JSON.stringify(raw)}（期待形式: MAJOR.MINOR または MAJOR.MINOR.PATCH）`,
+    );
   }
   return raw;
 }
@@ -773,7 +779,7 @@ export function packageReleaseTarget({
   let installerCount = 0;
   const seenDest = new Set();
   const collectedSigs = [];
-  const expectedSemver = `${version}.0`;
+  const expectedSemver = toManifestVersion(version);
   if (bundleDir && existsSync(bundleDir)) {
     const bundleFiles = walkFiles(bundleDir);
     for (const absPath of bundleFiles) {
@@ -1040,7 +1046,7 @@ export function generateLatestJson({
   }
 
   const version = readSimver(root);
-  const expectedSemver = `${version}.0`;
+  const expectedSemver = toManifestVersion(version);
   const expectedTag = `v${version}`;
   const brand = readBrandConfig(root, { required: true });
   const baseRepoUrl = normalizeHttpsRepoUrl(brand.repoUrl);

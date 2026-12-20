@@ -1,11 +1,15 @@
 #!/usr/bin/env node
-// SimVer (VERSION = MAJOR.MINOR) と各マニフェスト (MAJOR.MINOR.0) の一致を検証する。
+// SimVer (VERSION = MAJOR.MINOR または MAJOR.MINOR.PATCH) と各マニフェスト (MAJOR.MINOR.0 または MAJOR.MINOR.PATCH) の一致を検証する。
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SIMVER_RE = /^\d+\.\d+$/;
-const SIMVER_TAG_RE = /^v(\d+\.\d+)$/;
+const SIMVER_RE = /^\d+\.\d+(?:\.[1-9]\d*)?$/;
+const SIMVER_TAG_RE = /^v(\d+\.\d+(?:\.[1-9]\d*)?)$/;
+
+function toManifestVersion(simver) {
+  return simver.split(".").length === 3 ? simver : `${simver}.0`;
+}
 const DEP_SECTION_RE =
   /^(?:workspace\.dependencies|dependencies|dev-dependencies|build-dependencies|target\.(?:'[^']*'|"[^"]*"|[^.]+)\.(?:dependencies|dev-dependencies|build-dependencies))$/;
 const DEP_SUBTABLE_RE =
@@ -44,7 +48,7 @@ function parseArgs(argv) {
       }
       expectTag = value;
     } else if (arg === "-h" || arg === "--help") {
-      console.log("Usage: node scripts/check-simver.mjs [--root <dir>] [--expect-tag <vMAJOR.MINOR>]");
+      console.log("Usage: node scripts/check-simver.mjs [--root <dir>] [--expect-tag <vMAJOR.MINOR|vMAJOR.MINOR.PATCH>]");
       process.exit(0);
     } else {
       throw new Error(`不明な引数です: ${arg}`);
@@ -549,7 +553,7 @@ export function checkSimver(root, options = {}) {
         {
           file: "VERSION",
           actual: `読取失敗 (${err.message})`,
-          expected: "MAJOR.MINOR",
+          expected: "MAJOR.MINOR (or MAJOR.MINOR.PATCH for patch >= 1)",
         },
       ],
     };
@@ -566,14 +570,14 @@ export function checkSimver(root, options = {}) {
         {
           file: "VERSION",
           actual: JSON.stringify(normalized),
-          expected: "1行の MAJOR.MINOR 形式（例: 0.1）",
+          expected: "1行の MAJOR.MINOR (or MAJOR.MINOR.PATCH for patch >= 1) 形式（例: 1.10, 1.10.1）",
         },
       ],
     };
   }
 
   const simver = normalized;
-  const expected = `${simver}.0`;
+  const expected = toManifestVersion(simver);
   let checkedCount = 0;
 
   // 0. リリースタグ整合検査 (--expect-tag)
@@ -583,7 +587,7 @@ export function checkSimver(root, options = {}) {
       errors.push({
         file: "--expect-tag",
         actual: expectTag,
-        expected: `v${simver} (vMAJOR.MINOR 形式)`,
+        expected: `v${simver} (vMAJOR.MINOR or vMAJOR.MINOR.PATCH 形式)`,
       });
     } else if (tagMatch[1] !== simver) {
       errors.push({

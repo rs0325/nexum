@@ -60,14 +60,22 @@ impl BrandConfig {
     }
 }
 
-/// 埋め込み済み `VERSION` から SimVer 文字列（例: `0.2`）を返す。
+/// 埋め込み済み `VERSION` から SimVer 文字列（例: `1.10` / `1.10.1`）を返す。
 pub fn simver() -> &'static str {
     VERSION_TXT.trim()
 }
 
-/// `Cargo.toml` / `tauri.conf.json` 用の 3 桁バージョン（例: `0.2.0`）を返す。
+fn to_manifest_version(ver: &str) -> String {
+    if ver.split('.').count() == 3 {
+        ver.to_owned()
+    } else {
+        format!("{ver}.0")
+    }
+}
+
+/// `Cargo.toml` / `tauri.conf.json` 用の 3 桁バージョン（例: `1.10.0` / `1.10.1`）を返す。
 pub fn manifest_version() -> String {
-    format!("{}.0", simver())
+    to_manifest_version(simver())
 }
 
 /// OS 標準のローカルデータディレクトリ配下にあるデータ保存先を返す。
@@ -119,7 +127,7 @@ mod tests {
 
         let ver = simver();
         assert!(!ver.is_empty());
-        assert_eq!(manifest_version(), format!("{ver}.0"));
+        assert_eq!(manifest_version(), to_manifest_version(ver));
 
         let data_dir = default_data_dir(&brand);
         assert!(data_dir.ends_with(&brand.data_dir_name));
@@ -190,5 +198,11 @@ default_daemon_port = 47820
         let only_ep =
             BrandConfig::from_toml_str(&only_endpoint_toml).expect("endpoint only must parse");
         assert_eq!(only_ep.updater_credentials(), None);
+    }
+
+    #[test]
+    fn manifest_version_appends_patch_zero() {
+        assert_eq!(to_manifest_version("1.10"), "1.10.0");
+        assert_eq!(to_manifest_version("1.10.1"), "1.10.1");
     }
 }
