@@ -12,6 +12,12 @@
   background-repeat: no-repeat;
 }
 
+/* 拡大時やペイン開閉時に、端が 1px 未満の隙間としてにじむのを防ぐ。 */
+.view-bg-layer,
+.view-bg-image {
+  backface-visibility: hidden;
+}
+
 /* 画像の上に薄い面を重ね、前面の文字の視認性を保つ。 */
 .view-bg-layer::after {
   position: absolute;

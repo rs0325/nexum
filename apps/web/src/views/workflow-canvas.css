@@ -315,7 +315,8 @@
 }
 
 /* 背面のカスタム背景画像を透かし、前面は半透明の面で読みやすさを保つ。 */
-.nx-canvas[data-has-custom-bg="true"] .nx-canvas-flow {
+.nx-canvas[data-has-custom-bg="true"] .nx-canvas-flow,
+.workbench-layer[data-has-custom-bg="true"] .nx-canvas-flow {
   --xy-background-color: transparent;
 }
 

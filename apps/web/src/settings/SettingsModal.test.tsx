@@ -344,6 +344,69 @@ describe("SettingsModal", () => {
     expect(reset.disabled).toBe(true);
   });
 
+  it("縮小の下限は cover で 100%、contain で 50% になり、cover へ戻すと等倍で表示する", async () => {
+    renderModal({ initialTab: "appearance" });
+    fireEvent.click(screen.getByLabelText("ビュー別"));
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("Dock: 画像を選択"), {
+        target: { files: [new File(["x"], "dock.png", { type: "image/png" })] },
+      });
+    });
+    const stage = screen.getByRole("group", { name: "Dock: 背景のプレビュー" });
+    const slider = screen.getByLabelText("Dock: 拡大率") as HTMLInputElement;
+    const dock = () => getAppearanceSettings().slots.dock;
+
+    expect(slider.min).toBe("100");
+    fireEvent.wheel(stage, { deltaY: 100 });
+    fireEvent.keyDown(stage, { key: "-" });
+    expect(dock().scale).toBe(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "画像全体を表示" }));
+    expect(slider.min).toBe("50");
+    fireEvent.change(slider, { target: { value: "60" } });
+    fireEvent.keyDown(stage, { key: "-" });
+    fireEvent.wheel(stage, { deltaY: 100 });
+    expect(dock().scale).toBe(0.5);
+    expect(stage.textContent).toContain("50% · 50%, 50%");
+
+    fireEvent.click(screen.getByRole("button", { name: "画面いっぱいに表示" }));
+    expect(dock().scale).toBe(0.5);
+    expect(slider.min).toBe("100");
+    expect(slider.value).toBe("100");
+    expect(stage.textContent).toContain("100% · 50%, 50%");
+    fireEvent.keyDown(stage, { key: "+" });
+    expect(dock().scale).toBe(1.1);
+  });
+
+  it.each([
+    [1200, 1000, 1.2],
+    [400, 1000, 0.75],
+    [3000, 1000, 2.4],
+    [0, 0, 16 / 9],
+  ])("プレビューの縦横比を表示中のビュー（%i×%i）に合わせる", async (width, height, ratio) => {
+    const hidden = document.createElement("div");
+    hidden.className = "workbench-layer";
+    hidden.hidden = true;
+    const layer = document.createElement("div");
+    layer.className = "workbench-layer";
+    layer.getBoundingClientRect = () => new DOMRect(0, 0, width, height);
+    document.body.append(hidden, layer);
+    try {
+      renderModal({ initialTab: "appearance" });
+      fireEvent.click(screen.getByLabelText("ビュー別"));
+      await act(async () => {
+        fireEvent.change(screen.getByLabelText("Dock: 画像を選択"), {
+          target: { files: [new File(["x"], "dock.png", { type: "image/png" })] },
+        });
+      });
+      const stage = screen.getByRole("group", { name: "Dock: 背景のプレビュー" });
+      expect(Number(stage.style.getPropertyValue("--bg-stage-ratio"))).toBeCloseTo(ratio);
+    } finally {
+      hidden.remove();
+      layer.remove();
+    }
+  });
+
   it("外観タブでカード不透明度を即時反映し、リセットで既定へ戻す", () => {
     renderModal({ initialTab: "appearance" });
     const reset = screen.getByRole("button", { name: "不透明度を既定に戻す" }) as HTMLButtonElement;

@@ -235,6 +235,13 @@ describe("appearanceStore", () => {
     expect(buildBackgroundImageStyle("blob:x", { opacity: 1, ...DEFAULT_TRANSFORM, fit: "cover" })).not.toHaveProperty("transform");
   });
 
+  it("cover は保存済みの縮小率でも等倍で覆い、contain は縮小率をそのまま使う", () => {
+    const slot = { opacity: 1, positionX: 0, positionY: 100, scale: 0.75 };
+    expect(buildBackgroundImageStyle("blob:x", { ...slot, fit: "cover" })).not.toHaveProperty("transform");
+    expect(buildBackgroundImageStyle("blob:x", { ...slot, scale: 1.5, fit: "cover" }).transform).toBe("scale(1.5)");
+    expect(buildBackgroundImageStyle("blob:x", { ...slot, fit: "contain" }).transform).toBe("scale(0.75)");
+  });
+
   it("許可外の MIME と 15 MiB 超の画像を拒否する", async () => {
     await expect(saveBackgroundImage("dock", image("a.svg", "image/svg+xml"))).rejects.toMatchObject({ code: "unsupported_type" });
     const huge = image("big.png");
