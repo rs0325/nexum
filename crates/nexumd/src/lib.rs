@@ -1,5 +1,6 @@
 //! Nexum 常駐デーモン本体（SQLite 永続化・イベントバス・セッションオーケストレーション・PTY/Worktree・RPC/WS 統合）。
 
+pub mod assistant_request;
 pub mod auth;
 pub mod drivers;
 pub mod events;
