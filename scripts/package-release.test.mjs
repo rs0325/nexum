@@ -1051,4 +1051,32 @@ describe("package-release", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("3桁パッチ版 VERSION (1.10.1) で latest.json の version と .sig 監査が 1.10.1 で通過する", () => {
+    const root = createMockRepo({ version: "1.10.1" });
+    writeMockBrand(root);
+    const distDir = path.join(root, "dist");
+    mkdirSync(distDir, { recursive: true });
+    populateAllFourUpdaterTargets(distDir, { version: "1.10.1", sigVersion: "1.10.1" });
+
+    try {
+      const res = generateChecksums({
+        dir: distDir,
+        noticesSrc: path.join(root, "THIRD_PARTY_NOTICES.html"),
+        root,
+        pubDate: "2026-12-20T00:00:00Z",
+        requireLatestJson: true,
+      });
+      assert.equal(res.latestJsonSkipped, false);
+      const latest = JSON.parse(readFileSync(res.latestJsonPath, "utf8"));
+      assert.equal(latest.version, "1.10.1");
+      assert.equal(latest.notes, "Nexum v1.10.1");
+      assert.equal(
+        latest.platforms["windows-x86_64"].url,
+        "https://github.com/rs0325/nexum/releases/download/v1.10.1/nexum-desktop-v1.10.1-windows-x64-setup.exe",
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

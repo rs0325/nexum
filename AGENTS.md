@@ -13,8 +13,8 @@
   - 優先度: `priority: critical` / `priority: high` / `priority: medium` / `priority: low`
   - 種別: `type: bug` / `type: feature` / `type: refactor` / `type: docs` / `type: test` / `type: build` / `type: chore`
 - **SimVer 運用**:
-  - `VERSION` ファイル（`MAJOR.MINOR` 形式、先頭 `v` なし）を単一正本とする。
-  - 3 桁表記が必須の各マニフェスト（`Cargo.toml` / `package.json` / `tauri.conf.json`）は `MAJOR.MINOR.0` に固定し、CI による一致検証を必須とする。
+  - `VERSION` ファイル（通常版 `MAJOR.MINOR` またはパッチ版 `MAJOR.MINOR.PATCH`（`PATCH >= 1`）、先頭 `v` なし）を単一正本とする。
+  - 3 桁表記が必須の各マニフェスト（`Cargo.toml` / `package.json` / `tauri.conf.json`）は、通常版を `MAJOR.MINOR.0`、パッチ版を `MAJOR.MINOR.PATCH` に揃え、CI による一致検証を必須とする。
 
 ## 2. フォーク境界 4 箇所の隔離
 
