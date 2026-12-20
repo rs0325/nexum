@@ -170,10 +170,45 @@ function CollapseChevron({ open }: { open: boolean }) {
   );
 }
 
-/** `live` でない区間に残った `running` は、完了通知が欠落したものとして中断表示にする。 */
+/** 要約の無いツール呼び出しで、引数から内容を示すフィールド（優先順）。 */
+const SUMMARY_ARGUMENTS = [
+  "toolSummary",
+  "description",
+  "file_path",
+  "path",
+  "Path",
+  "command",
+  "CommandLine",
+  "pattern",
+  "query",
+];
+
+function summarizeArguments(argumentsJson: string): string {
+  try {
+    const args = JSON.parse(argumentsJson) as Record<string, unknown> | null;
+    const value = SUMMARY_ARGUMENTS.map((key) => args?.[key]).find(
+      (candidate): candidate is string => typeof candidate === "string" && /\S/.test(candidate),
+    );
+    return value ? toOneLinePreview(value, 80) : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 実行中だけ自動で開き、手動で開閉した後はその状態を優先する。
+ * `live` でない区間に残った `running` は、完了通知が欠落したものとして中断表示にする。
+ */
 function ToolCallCard({ call, live }: { call: ToolCallView; live: boolean }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(true);
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const isRunning = live && call.status === "running";
+  const open = userOpen ?? isRunning;
+  const fallbackSummary = useMemo(
+    () => (open || call.summary ? "" : summarizeArguments(call.argumentsJson)),
+    [open, call.summary, call.argumentsJson],
+  );
+  const summary = call.summary || fallbackSummary;
   const bodyId = useId();
   const status = call.status === "running" && !live ? "cancelled" : call.status;
   const label = {
@@ -189,11 +224,11 @@ function ToolCallCard({ call, live }: { call: ToolCallView; live: boolean }) {
         className="card-toggle"
         aria-expanded={open}
         aria-controls={bodyId}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => setUserOpen(!open)}
       >
         <CollapseChevron open={open} />
         <span className="tool-name mono">{call.toolName}</span>
-        {call.summary && <span className="tool-summary">{call.summary}</span>}
+        {summary && <span className="tool-summary">{summary}</span>}
         <span className="tool-badge" data-status={status}>
           {t(label)}
         </span>
@@ -214,9 +249,11 @@ function ToolCallCard({ call, live }: { call: ToolCallView; live: boolean }) {
   );
 }
 
-function ThoughtCard({ text }: { text: string }) {
+/** 進行中の最新思考（`live`）だけ自動で開き、手動で開閉した後はその状態を優先する。 */
+function ThoughtCard({ text, live }: { text: string; live: boolean }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(true);
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? live;
   const bodyId = useId();
   return (
     <div className="thought">
@@ -225,10 +262,15 @@ function ThoughtCard({ text }: { text: string }) {
         className="card-toggle"
         aria-expanded={open}
         aria-controls={bodyId}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => setUserOpen(!open)}
       >
         <CollapseChevron open={open} />
         <span className="thought-label">{t("agent.thinking")}</span>
+        {!open && (
+          <span className="tool-summary" aria-hidden="true">
+            {toOneLinePreview(text, 80)}
+          </span>
+        )}
       </button>
       <Collapsible open={open} id={bodyId}>
         <div className="thought-body">{text}</div>
@@ -427,6 +469,7 @@ export function WorkProgressGroup({
   parts,
   toolCalls,
   live,
+  isTailSegment = true,
   waitingForAttention = false,
   fallbackStartedAtMs,
   fallbackFinishedAtMs,
@@ -434,6 +477,8 @@ export function WorkProgressGroup({
   parts: WorkPart[];
   toolCalls: Record<string, ToolCallView>;
   live: boolean;
+  /** ターン末尾の区間か。後続の本文がある区間では `live` でも思考を自動展開しない。 */
+  isTailSegment?: boolean;
   waitingForAttention?: boolean;
   fallbackStartedAtMs?: number;
   fallbackFinishedAtMs?: number;
@@ -502,7 +547,15 @@ export function WorkProgressGroup({
       <Collapsible open={open} id={bodyId}>
         <div className="work-group-body">
           {parts.map((part, index) => {
-            if (part.kind === "thought") return <ThoughtCard key={`thought:${index}`} text={part.text} />;
+            if (part.kind === "thought") {
+              return (
+                <ThoughtCard
+                  key={`thought:${index}`}
+                  text={part.text}
+                  live={activelyLive && isTailSegment && index === parts.length - 1}
+                />
+              );
+            }
             const call = toolCalls[part.callId];
             return call ? <ToolCallCard key={`tool:${part.callId}`} call={call} live={live} /> : null;
           })}
@@ -624,6 +677,7 @@ function AssistantMessage({
               parts={segment.parts}
               toolCalls={turn.toolCalls}
               live={segmentLive}
+              isTailSegment={last}
               waitingForAttention={waitingForAttention && position === lastActiveWorkPos}
               fallbackStartedAtMs={
                 (position === 0 ? turn.startedAtMs : undefined) ?? (last || segmentLive ? runningStartedAtMs : undefined)
