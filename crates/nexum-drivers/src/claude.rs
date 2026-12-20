@@ -41,6 +41,12 @@ const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const STDIN_CHANNEL_CAPACITY: usize = 64;
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const STDIN_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+const POST_EXIT_STDOUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const POST_EXIT_MAX_NON_JSON_LINES: usize = 256;
+const POST_EXIT_MAX_TOTAL_LINES: usize = 4096;
+const DEFAULT_POST_RESULT_EXIT_GRACE: Duration = Duration::from_secs(5);
+const DEFAULT_POST_RESULT_BG_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const POST_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const PERMISSION_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_CONCURRENT_CONTROL_TASKS: usize = 64;
 /// Claude Code CLI 制御プロトコル権限要求・質問の既定待機タイムアウト。
@@ -71,6 +77,8 @@ pub struct ClaudeCliDriver {
     supports_fork_session: bool,
     home_dir_env: Option<String>,
     permission_timeout: Option<Duration>,
+    post_result_exit_grace: Duration,
+    post_result_bg_idle_timeout: Duration,
     runtime_override: Arc<RwLock<DriverRuntimeOverride>>,
 }
 
@@ -87,6 +95,8 @@ impl ClaudeCliDriver {
             supports_fork_session: preset.supports_fork_session,
             home_dir_env: preset.home_dir_env,
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+            post_result_exit_grace: DEFAULT_POST_RESULT_EXIT_GRACE,
+            post_result_bg_idle_timeout: DEFAULT_POST_RESULT_BG_IDLE_TIMEOUT,
             runtime_override: Arc::new(RwLock::new(DriverRuntimeOverride::default())),
         }
     }
@@ -108,6 +118,8 @@ impl ClaudeCliDriver {
             supports_fork_session: true,
             home_dir_env: None,
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+            post_result_exit_grace: DEFAULT_POST_RESULT_EXIT_GRACE,
+            post_result_bg_idle_timeout: DEFAULT_POST_RESULT_BG_IDLE_TIMEOUT,
             runtime_override: Arc::new(RwLock::new(DriverRuntimeOverride::default())),
         }
     }
@@ -115,6 +127,18 @@ impl ClaudeCliDriver {
     /// 権限要求・ユーザー質問の待機タイムアウトを上書きする（主にテスト用）。
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
         self.permission_timeout = Some(timeout);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_post_result_exit_grace(mut self, timeout: Duration) -> Self {
+        self.post_result_exit_grace = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_post_result_bg_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.post_result_bg_idle_timeout = timeout;
         self
     }
 
@@ -201,6 +225,8 @@ impl AgentDriver for ClaudeCliDriver {
         let auth_layer = self.auth_layer;
         let default_home_dir_env = self.home_dir_env.clone();
         let permission_timeout = self.permission_timeout;
+        let post_result_exit_grace = self.post_result_exit_grace;
+        let post_result_bg_idle_timeout = self.post_result_bg_idle_timeout;
 
         Box::pin(async move {
             let ov = runtime_override
@@ -244,6 +270,8 @@ impl AgentDriver for ClaudeCliDriver {
                 event_tx,
                 active_child_pid: Arc::new(AtomicU32::new(0)),
                 permission_timeout,
+                post_result_exit_grace,
+                post_result_bg_idle_timeout,
                 pending_attentions: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 approved_always_tools: Arc::new(std::sync::Mutex::new(HashSet::new())),
                 is_shutting_down: Arc::new(AtomicBool::new(false)),
@@ -302,6 +330,8 @@ struct ClaudeLiveSession {
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     active_child_pid: Arc<AtomicU32>,
     permission_timeout: Option<Duration>,
+    post_result_exit_grace: Duration,
+    post_result_bg_idle_timeout: Duration,
     pending_attentions: PendingAttentionMap,
     approved_always_tools: ApprovedAlwaysToolsMap,
     is_shutting_down: Arc<AtomicBool>,
@@ -471,6 +501,8 @@ impl LiveSession for ClaudeLiveSession {
             let approved_always_tools = Arc::clone(&self.approved_always_tools);
             let is_shutting_down = Arc::clone(&self.is_shutting_down);
             let permission_timeout = self.permission_timeout;
+            let post_result_exit_grace = self.post_result_exit_grace;
+            let post_result_bg_idle_timeout = self.post_result_bg_idle_timeout;
             let state = Arc::clone(&self.state);
 
             let handle = tokio::spawn(async move {
@@ -485,6 +517,8 @@ impl LiveSession for ClaudeLiveSession {
                     turn_seq,
                     permission_mode,
                     permission_timeout,
+                    post_result_exit_grace,
+                    post_result_bg_idle_timeout,
                     cancel_rx,
                     finishing_for_task,
                     event_tx,
@@ -735,13 +769,31 @@ async fn drain_stderr_with_timeout(mut handle: JoinHandle<String>) -> String {
     }
 }
 
+fn is_ignorable_stdin_close_error(err: &std::io::Error) -> bool {
+    let is_common_close = matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+    );
+    #[cfg(windows)]
+    {
+        is_common_close || matches!(err.raw_os_error(), Some(109 | 232 | 233))
+    }
+    #[cfg(not(windows))]
+    {
+        is_common_close
+    }
+}
+
 async fn join_stdin_with_timeout(
     mut handle: JoinHandle<std::io::Result<()>>,
 ) -> Option<std::io::Error> {
     match tokio::time::timeout(STDIN_JOIN_TIMEOUT, &mut handle).await {
         Ok(Ok(Ok(()))) => None,
         Ok(Ok(Err(err))) => {
-            if err.kind() == std::io::ErrorKind::BrokenPipe {
+            if is_ignorable_stdin_close_error(&err) {
                 None
             } else {
                 Some(err)
@@ -758,9 +810,9 @@ async fn join_stdin_with_timeout(
 
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
+    buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> std::io::Result<Option<String>> {
-    let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
@@ -773,6 +825,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
             let chunk_len = newline_pos + 1;
             if buf.len().saturating_add(chunk_len) > max_bytes {
+                buf.clear();
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("stdout line exceeded maximum allowed size of {max_bytes} bytes"),
@@ -787,6 +840,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         } else {
             let chunk_len = available.len();
             if buf.len().saturating_add(chunk_len) > max_bytes {
+                buf.clear();
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("stdout line exceeded maximum allowed size of {max_bytes} bytes"),
@@ -797,7 +851,8 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         }
     }
 
-    String::from_utf8(buf)
+    let line_bytes = std::mem::take(buf);
+    String::from_utf8(line_bytes)
         .map(Some)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
@@ -823,15 +878,353 @@ struct PendingToolUse {
     partial_json: String,
 }
 
+#[derive(Debug, Clone)]
+enum TrackedBgToolCall {
+    Launcher,
+    Stopper { target_id: Option<String> },
+    OutputReader { target_id: Option<String> },
+}
+
 #[derive(Default)]
 struct TurnParseState {
     streamed_text: bool,
     streamed_thought: bool,
     pending_tool_blocks: HashMap<u64, PendingToolUse>,
     emitted_tool_calls: HashSet<String>,
+    tracked_tool_calls: HashMap<String, TrackedBgToolCall>,
+    pending_bg_task_ids: HashSet<String>,
+    completed_bg_task_ids: HashSet<String>,
+    pending_bg_anon_count: usize,
     result_received: bool,
     result_is_error: bool,
     result_error_message: Option<String>,
+}
+
+impl TurnParseState {
+    fn has_pending_bg_tasks(&self) -> bool {
+        !self.pending_bg_task_ids.is_empty() || self.pending_bg_anon_count > 0
+    }
+
+    fn register_bg_task(&mut self, task_id: Option<String>) {
+        match task_id.filter(|id| !id.is_empty()) {
+            Some(id) => {
+                self.completed_bg_task_ids.remove(&id);
+                self.pending_bg_task_ids.insert(id);
+            }
+            None => {
+                self.pending_bg_anon_count = self.pending_bg_anon_count.saturating_add(1);
+            }
+        }
+    }
+
+    fn complete_bg_task(&mut self, task_id: Option<&str>) {
+        if let Some(id) = task_id.filter(|s| !s.is_empty()) {
+            if self.pending_bg_task_ids.remove(id) {
+                self.completed_bg_task_ids.insert(id.to_owned());
+            } else if !self.completed_bg_task_ids.contains(id) && self.pending_bg_anon_count > 0 {
+                self.completed_bg_task_ids.insert(id.to_owned());
+                self.pending_bg_anon_count -= 1;
+            }
+        } else if self.pending_bg_anon_count > 0 {
+            self.pending_bg_anon_count -= 1;
+        } else if self.pending_bg_task_ids.len() == 1
+            && let Some(only_id) = self.pending_bg_task_ids.drain().next()
+        {
+            self.completed_bg_task_ids.insert(only_id);
+        }
+    }
+
+    fn reset_result_on_activity(&mut self) {
+        if self.result_received {
+            self.result_received = false;
+            self.result_is_error = false;
+            self.result_error_message = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostResultTimerMode {
+    ExitGrace,
+    BgIdleTimeout,
+}
+
+enum TurnLoopExit {
+    StdoutEof,
+    ChildExited(std::io::Result<std::process::ExitStatus>),
+    PostResultTimeout,
+}
+
+fn is_bg_capable_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "bash" | "powershell" | "agent" | "task"
+    )
+}
+
+fn is_bg_stopper_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "taskstop" | "killshell"
+    )
+}
+
+fn is_bg_output_reader_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.to_ascii_lowercase().as_str(),
+        "taskoutput" | "bashoutput"
+    )
+}
+
+fn extract_target_task_id_from_input(input: &Value) -> Option<String> {
+    for key in ["task_id", "taskId", "shell_id", "bash_id", "id"] {
+        if let Some(id) = input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+fn track_tool_use_call(state: &mut TurnParseState, call_id: &str, tool_name: &str, input: &Value) {
+    if is_bg_capable_tool(tool_name)
+        && input.get("run_in_background").and_then(Value::as_bool) == Some(true)
+    {
+        state
+            .tracked_tool_calls
+            .insert(call_id.to_owned(), TrackedBgToolCall::Launcher);
+    } else if is_bg_stopper_tool(tool_name) {
+        let target_id = extract_target_task_id_from_input(input);
+        state
+            .tracked_tool_calls
+            .insert(call_id.to_owned(), TrackedBgToolCall::Stopper { target_id });
+    } else if is_bg_output_reader_tool(tool_name) {
+        let target_id = extract_target_task_id_from_input(input);
+        state.tracked_tool_calls.insert(
+            call_id.to_owned(),
+            TrackedBgToolCall::OutputReader { target_id },
+        );
+    }
+}
+
+fn clean_extracted_task_id(raw: &str) -> Option<String> {
+    let token = raw
+        .trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '=' | '"' | '\'' | '`')
+        })
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}' | '<' | '>'
+                )
+        })
+        .next()?
+        .trim_end_matches('.');
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+fn extract_task_id_from_json_value(value: &Value) -> Option<String> {
+    for key in [
+        "backgroundTaskId",
+        "background_task_id",
+        "task_id",
+        "taskId",
+        "agentId",
+        "agent_id",
+        "shell_id",
+        "bash_id",
+    ] {
+        if let Some(id) = value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_xml_tag_values(text: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut results = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        let value = after_open[..end].trim();
+        if !value.is_empty() {
+            results.push(value.to_owned());
+        }
+        rest = &after_open[end + close.len()..];
+    }
+    results
+}
+
+fn extract_bg_task_id_from_text(text: &str) -> Option<String> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(text.trim())
+        && let Some(id) = extract_task_id_from_json_value(&parsed)
+    {
+        return Some(id);
+    }
+
+    if let Some(id) = extract_xml_tag_values(text, "task-id").into_iter().next() {
+        return Some(id);
+    }
+
+    const MARKERS: &[&str] = &[
+        "Command running in background with ID:",
+        "agentId:",
+        "agent_id:",
+        "backgroundTaskId:",
+        "background_task_id:",
+        "task_id:",
+        "taskId:",
+        "\"backgroundTaskId\"",
+        "\"background_task_id\"",
+        "\"task_id\"",
+        "\"taskId\"",
+        "\"agentId\"",
+        "\"agent_id\"",
+    ];
+
+    for marker in MARKERS {
+        if let Some(pos) = text.find(marker) {
+            let after = &text[pos + marker.len()..];
+            if let Some(id) = clean_extracted_task_id(after) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn extract_bg_task_id_from_tool_result(
+    block: &Value,
+    frame_tool_use_result: Option<&Value>,
+    summary: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = extract_task_id_from_json_value(block) {
+        return Some(id);
+    }
+    if let Some(content) = block.get("content")
+        && let Some(id) = extract_task_id_from_json_value(content)
+    {
+        return Some(id);
+    }
+    if let Some(tool_use_result) = frame_tool_use_result
+        && let Some(id) = extract_task_id_from_json_value(tool_use_result)
+    {
+        return Some(id);
+    }
+    summary.and_then(extract_bg_task_id_from_text)
+}
+
+fn extract_task_notification_ids(text: &str) -> (bool, Vec<String>) {
+    const OPEN_TAG: &str = "<task-notification>";
+    const CLOSE_TAG: &str = "</task-notification>";
+
+    if !text.contains(OPEN_TAG) {
+        return (false, Vec::new());
+    }
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN_TAG) {
+        let after_open = &rest[start + OPEN_TAG.len()..];
+        let (block_body, next_rest) = match after_open.find(CLOSE_TAG) {
+            Some(end) => (&after_open[..end], &after_open[end + CLOSE_TAG.len()..]),
+            None => (after_open, ""),
+        };
+        ids.extend(extract_xml_tag_values(block_body, "task-id"));
+        rest = next_rest;
+    }
+    (true, ids)
+}
+
+fn apply_task_notification_text(state: &mut TurnParseState, text: &str, allow_result_reset: bool) {
+    let (is_notif, ids) = extract_task_notification_ids(text);
+    if !is_notif {
+        return;
+    }
+    if allow_result_reset {
+        state.reset_result_on_activity();
+    }
+    if ids.is_empty() {
+        state.complete_bg_task(None);
+    } else {
+        for id in ids {
+            state.complete_bg_task(Some(&id));
+        }
+    }
+}
+
+fn apply_task_notification_frame(
+    state: &mut TurnParseState,
+    value: &Value,
+    allow_result_reset: bool,
+) {
+    if allow_result_reset {
+        state.reset_result_on_activity();
+    }
+    let bg_id = extract_task_id_from_json_value(value).or_else(|| {
+        value
+            .get("message")
+            .or_else(|| value.get("summary"))
+            .or_else(|| value.get("content"))
+            .and_then(Value::as_str)
+            .and_then(extract_bg_task_id_from_text)
+    });
+    state.complete_bg_task(bg_id.as_deref());
+}
+
+fn is_terminal_status_label(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed"
+            | "failed"
+            | "killed"
+            | "stopped"
+            | "error"
+            | "cancelled"
+            | "canceled"
+            | "exited"
+    )
+}
+
+fn is_bg_output_terminal_status(summary: &str) -> bool {
+    if let Ok(parsed) = serde_json::from_str::<Value>(summary.trim())
+        && let Some(status) = parsed.get("status").and_then(Value::as_str)
+    {
+        return is_terminal_status_label(status);
+    }
+
+    let xml_statuses = extract_xml_tag_values(summary, "status");
+    if let Some(last_status) = xml_statuses.last() {
+        return is_terminal_status_label(last_status);
+    }
+
+    let lower = summary.to_ascii_lowercase();
+    const TERMINAL_MARKERS: &[&str] = &[
+        "status: completed",
+        "status: failed",
+        "status: killed",
+        "status: stopped",
+        "status: error",
+        "exited with code",
+        "process exited",
+        "has completed",
+        "is no longer running",
+    ];
+    TERMINAL_MARKERS.iter().any(|marker| lower.contains(marker))
 }
 
 async fn cleanup_control_tasks(
@@ -850,6 +1243,62 @@ async fn cleanup_control_tasks(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn drain_stdout_after_exit<R: AsyncBufRead + Unpin>(
+    stdout_reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    turn_id: &str,
+    parse_state: &mut TurnParseState,
+    event_tx: &mpsc::Sender<NormalizedAgentEvent>,
+    external_session_id: &Arc<RwLock<Option<String>>>,
+    announced_external_session_id: &Arc<Mutex<Option<String>>>,
+) -> std::io::Result<()> {
+    let mut non_json_lines = 0usize;
+    let mut total_lines = 0usize;
+    while !parse_state.result_received && total_lines < POST_EXIT_MAX_TOTAL_LINES {
+        match tokio::time::timeout(
+            POST_EXIT_STDOUT_DRAIN_TIMEOUT,
+            read_bounded_line(stdout_reader, line_buf, MAX_STDOUT_LINE_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(Some(line))) => {
+                total_lines += 1;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                    if matches!(
+                        value.get("type").and_then(Value::as_str),
+                        Some("control_request" | "control_cancel_request")
+                    ) {
+                        continue;
+                    }
+                    process_stream_json_line(
+                        &value,
+                        turn_id,
+                        parse_state,
+                        event_tx,
+                        external_session_id,
+                        announced_external_session_id,
+                        false,
+                    )
+                    .await;
+                } else {
+                    non_json_lines += 1;
+                    if non_json_lines >= POST_EXIT_MAX_NON_JSON_LINES {
+                        break;
+                    }
+                }
+            }
+            Ok(Ok(None)) | Err(_) => break,
+            Ok(Err(err)) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_claude_turn(
     mut child: tokio::process::Child,
     _active_pid_guard: ActivePidResetGuard,
@@ -861,6 +1310,8 @@ async fn run_claude_turn(
     turn_seq: u64,
     permission_mode: PermissionMode,
     permission_timeout: Option<Duration>,
+    post_result_exit_grace: Duration,
+    post_result_bg_idle_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
     finishing: Arc<AtomicBool>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
@@ -879,9 +1330,14 @@ async fn run_claude_turn(
 
     let stderr_handle = tokio::spawn(drain_bounded(stderr, MAX_STDERR_BYTES));
     let mut stdout_reader = BufReader::new(stdout);
+    let mut stdout_line_buf = Vec::new();
     let mut parse_state = TurnParseState::default();
+    let mut post_result_timer: Option<(
+        PostResultTimerMode,
+        std::pin::Pin<Box<tokio::time::Sleep>>,
+    )> = None;
 
-    loop {
+    let loop_exit = loop {
         tokio::select! {
             biased;
             _ = &mut cancel_rx => {
@@ -894,13 +1350,28 @@ async fn run_claude_turn(
                 .await;
                 let _ = stdin_tx_opt.take();
                 stdin_handle.abort();
+                let _ = stdin_handle.await;
+                drop(stdout_reader);
                 let _ = child.start_kill();
-                let _ = child.wait().await;
+                let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
                 let _ = drain_stderr_with_timeout(stderr_handle).await;
+                drop(_active_pid_guard);
                 emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Cancelled).await;
                 return;
             }
-            line_res = read_bounded_line(&mut stdout_reader, MAX_STDOUT_LINE_BYTES) => {
+            _ = async {
+                if let Some((_, ref mut sleep)) = post_result_timer {
+                    sleep.as_mut().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                break TurnLoopExit::PostResultTimeout;
+            }
+            status_res = child.wait() => {
+                break TurnLoopExit::ChildExited(status_res);
+            }
+            line_res = read_bounded_line(&mut stdout_reader, &mut stdout_line_buf, MAX_STDOUT_LINE_BYTES) => {
                 match line_res {
                     Ok(Some(line)) => {
                         let trimmed = line.trim();
@@ -912,6 +1383,12 @@ async fn run_claude_turn(
                                 value.get("type").and_then(Value::as_str),
                                 Some("control_request" | "control_cancel_request")
                             ) {
+                                if value.get("type").and_then(Value::as_str) == Some("control_request")
+                                    && stdin_tx_opt.is_some()
+                                {
+                                    parse_state.reset_result_on_activity();
+                                    post_result_timer = None;
+                                }
                                 if let Some(session_id) = value.get("session_id").and_then(Value::as_str) {
                                     record_external_session_id(
                                         session_id,
@@ -1002,24 +1479,51 @@ async fn run_claude_turn(
                                 &event_tx,
                                 &external_session_id,
                                 &announced_external_session_id,
+                                true,
                             )
                             .await;
 
-                            // ターンの result フレームを受信したら制御タスクを片付け、
-                            // stdin を閉じて CLI プロセスが速やかに終了できるようにする。
-                            if parse_state.result_received && stdin_tx_opt.is_some() {
-                                cleanup_control_tasks(
-                                    &mut control_tasks,
-                                    &pending_attentions,
-                                    turn_seq,
-                                    "Turn completed",
-                                )
-                                .await;
-                                let _ = stdin_tx_opt.take();
+                            if parse_state.result_received {
+                                let desired_mode = if !parse_state.has_pending_bg_tasks()
+                                    || parse_state.result_is_error
+                                {
+                                    if stdin_tx_opt.is_some() {
+                                        cleanup_control_tasks(
+                                            &mut control_tasks,
+                                            &pending_attentions,
+                                            turn_seq,
+                                            "Turn completed",
+                                        )
+                                        .await;
+                                        let _ = stdin_tx_opt.take();
+                                    }
+                                    PostResultTimerMode::ExitGrace
+                                } else {
+                                    PostResultTimerMode::BgIdleTimeout
+                                };
+
+                                let needs_timer = !matches!(
+                                    post_result_timer.as_ref(),
+                                    Some((mode, _)) if *mode == desired_mode
+                                );
+                                if needs_timer {
+                                    let duration = match desired_mode {
+                                        PostResultTimerMode::ExitGrace => post_result_exit_grace,
+                                        PostResultTimerMode::BgIdleTimeout => {
+                                            post_result_bg_idle_timeout
+                                        }
+                                    };
+                                    post_result_timer = Some((
+                                        desired_mode,
+                                        Box::pin(tokio::time::sleep(duration)),
+                                    ));
+                                }
+                            } else {
+                                post_result_timer = None;
                             }
                         }
                     }
-                    Ok(None) => break,
+                    Ok(None) => break TurnLoopExit::StdoutEof,
                     Err(err) => {
                         cleanup_control_tasks(
                             &mut control_tasks,
@@ -1030,8 +1534,10 @@ async fn run_claude_turn(
                         .await;
                         let _ = stdin_tx_opt.take();
                         stdin_handle.abort();
+                        let _ = stdin_handle.await;
+                        drop(stdout_reader);
                         let _ = child.start_kill();
-                        let _ = child.wait().await;
+                        let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
                         let _ = drain_stderr_with_timeout(stderr_handle).await;
                         let _ = event_tx
                             .send(NormalizedAgentEvent::SessionError {
@@ -1039,13 +1545,14 @@ async fn run_claude_turn(
                                 message: format!("failed to read stdout stream: {err}"),
                             })
                             .await;
+                        drop(_active_pid_guard);
                         emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Error).await;
                         return;
                     }
                 }
             }
         }
-    }
+    };
 
     cleanup_control_tasks(
         &mut control_tasks,
@@ -1056,58 +1563,171 @@ async fn run_claude_turn(
     .await;
     let _ = stdin_tx_opt.take();
 
-    let exit_status = tokio::select! {
-        biased;
-        _ = &mut cancel_rx => {
-            stdin_handle.abort();
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            let _ = drain_stderr_with_timeout(stderr_handle).await;
-            emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Cancelled).await;
-            return;
+    let mut killed_after_result = false;
+    let mut drain_stdout_error: Option<std::io::Error> = None;
+    let exit_status: Option<std::io::Result<std::process::ExitStatus>> = match loop_exit {
+        TurnLoopExit::StdoutEof => {
+            drop(stdout_reader);
+            if parse_state.result_received {
+                let grace_sleep = tokio::time::sleep(post_result_exit_grace);
+                tokio::pin!(grace_sleep);
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        stdin_handle.abort();
+                        let _ = stdin_handle.await;
+                        let _ = child.start_kill();
+                        let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
+                        let _ = drain_stderr_with_timeout(stderr_handle).await;
+                        drop(_active_pid_guard);
+                        emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Cancelled).await;
+                        return;
+                    }
+                    status = child.wait() => Some(status),
+                    _ = &mut grace_sleep => {
+                        let _ = child.start_kill();
+                        killed_after_result = true;
+                        tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await.ok()
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        stdin_handle.abort();
+                        let _ = stdin_handle.await;
+                        let _ = child.start_kill();
+                        let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
+                        let _ = drain_stderr_with_timeout(stderr_handle).await;
+                        drop(_active_pid_guard);
+                        emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Cancelled).await;
+                        return;
+                    }
+                    status = child.wait() => Some(status),
+                }
+            }
         }
-        status = child.wait() => status,
+        TurnLoopExit::ChildExited(status_res) => {
+            // claude 本体プロセスが終了済みのため、バッファ済みの残余 stdout 行のみ短時間ドレインして
+            // 孫プロセスがパイプハンドルを保持していても即座に終了判定へ進む。
+            if let Err(err) = drain_stdout_after_exit(
+                &mut stdout_reader,
+                &mut stdout_line_buf,
+                &turn_id,
+                &mut parse_state,
+                &event_tx,
+                &external_session_id,
+                &announced_external_session_id,
+            )
+            .await
+            {
+                drain_stdout_error = Some(err);
+            }
+            drop(stdout_reader);
+            Some(status_res)
+        }
+        TurnLoopExit::PostResultTimeout => {
+            drop(stdout_reader);
+            let _ = child.start_kill();
+            killed_after_result = true;
+            tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait())
+                .await
+                .ok()
+        }
     };
 
-    let stderr_text = drain_stderr_with_timeout(stderr_handle).await;
     let stdin_error = join_stdin_with_timeout(stdin_handle).await;
 
-    match exit_status {
-        Ok(status)
-            if status.success()
-                && parse_state.result_received
-                && !parse_state.result_is_error
-                && stdin_error.is_none() =>
-        {
-            emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Completed).await;
+    let completed_ok = if killed_after_result {
+        parse_state.result_received && !parse_state.result_is_error && stdin_error.is_none()
+    } else {
+        matches!(&exit_status, Some(Ok(status)) if status.success())
+            && parse_state.result_received
+            && !parse_state.result_is_error
+            && stdin_error.is_none()
+    };
+
+    if completed_ok {
+        // 正常な result を受信済みのため、孫プロセスが stderr を継承していても待機せず即時回収する。
+        stderr_handle.abort();
+        let _ = stderr_handle.await;
+        drop(_active_pid_guard);
+        emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Completed).await;
+        return;
+    }
+
+    let stderr_text = drain_stderr_with_timeout(stderr_handle).await;
+
+    if let Some(err) = drain_stdout_error {
+        let mut message = format!("failed to read stdout stream: {err}");
+        let stderr_trimmed = stderr_text.trim();
+        if !stderr_trimmed.is_empty() {
+            message.push_str(": ");
+            message.push_str(stderr_trimmed);
         }
-        Ok(status) => {
+        let _ = event_tx
+            .send(NormalizedAgentEvent::SessionError {
+                code: "claude_cli_stdout_error".to_owned(),
+                message,
+            })
+            .await;
+        drop(_active_pid_guard);
+        emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Error).await;
+        return;
+    }
+
+    if parse_state.result_is_error {
+        let mut message = parse_state
+            .result_error_message
+            .unwrap_or_else(|| "result frame reported is_error=true".to_owned());
+        let stderr_trimmed = stderr_text.trim();
+        if !stderr_trimmed.is_empty() {
+            message.push_str(": ");
+            message.push_str(stderr_trimmed);
+        }
+        let _ = event_tx
+            .send(NormalizedAgentEvent::SessionError {
+                code: "claude_cli_result_error".to_owned(),
+                message,
+            })
+            .await;
+        drop(_active_pid_guard);
+        emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Error).await;
+        return;
+    }
+
+    if let Some(err) = stdin_error
+        && (killed_after_result || matches!(&exit_status, Some(Ok(status)) if status.success()))
+        && parse_state.result_received
+    {
+        let mut message = format!("failed to write user turn to stdin: {err}");
+        let stderr_trimmed = stderr_text.trim();
+        if !stderr_trimmed.is_empty() {
+            message.push_str(": ");
+            message.push_str(stderr_trimmed);
+        }
+        let _ = event_tx
+            .send(NormalizedAgentEvent::SessionError {
+                code: "claude_cli_stdin_error".to_owned(),
+                message,
+            })
+            .await;
+        drop(_active_pid_guard);
+        emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Error).await;
+        return;
+    }
+
+    match exit_status {
+        Some(Ok(status)) => {
             let (code, mut message) = if !status.success() {
                 (
                     "claude_cli_nonzero_exit",
                     format!("process exited with status {status}"),
                 )
-            } else if !parse_state.result_received {
+            } else {
                 (
                     "claude_cli_missing_result",
                     "process exited with status 0 without emitting a result frame".to_owned(),
-                )
-            } else if parse_state.result_is_error {
-                (
-                    "claude_cli_result_error",
-                    parse_state
-                        .result_error_message
-                        .unwrap_or_else(|| "result frame reported is_error=true".to_owned()),
-                )
-            } else {
-                (
-                    "claude_cli_stdin_error",
-                    format!(
-                        "failed to write user turn to stdin: {}",
-                        stdin_error
-                            .map(|err| err.to_string())
-                            .unwrap_or_else(|| "unknown io error".to_owned())
-                    ),
                 )
             };
 
@@ -1123,15 +1743,27 @@ async fn run_claude_turn(
                     message,
                 })
                 .await;
+            drop(_active_pid_guard);
             emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Error).await;
         }
-        Err(err) => {
+        Some(Err(err)) => {
             let _ = event_tx
                 .send(NormalizedAgentEvent::SessionError {
                     code: "claude_cli_wait_error".to_owned(),
                     message: format!("failed to wait for child process: {err}"),
                 })
                 .await;
+            drop(_active_pid_guard);
+            emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Error).await;
+        }
+        None => {
+            let _ = event_tx
+                .send(NormalizedAgentEvent::SessionError {
+                    code: "claude_cli_wait_error".to_owned(),
+                    message: "timed out waiting for child process after termination".to_owned(),
+                })
+                .await;
+            drop(_active_pid_guard);
             emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Error).await;
         }
     }
@@ -1144,6 +1776,7 @@ async fn process_stream_json_line(
     event_tx: &mpsc::Sender<NormalizedAgentEvent>,
     external_session_id: &Arc<RwLock<Option<String>>>,
     announced_external_session_id: &Arc<Mutex<Option<String>>>,
+    allow_result_reset: bool,
 ) {
     if let Some(session_id) = value.get("session_id").and_then(Value::as_str) {
         record_external_session_id(
@@ -1161,7 +1794,12 @@ async fn process_stream_json_line(
 
     match frame_type {
         "system" => {
-            // session_id は上で処理済み。
+            if value.get("subtype").and_then(Value::as_str) == Some("task_notification") {
+                apply_task_notification_frame(state, value, allow_result_reset);
+            }
+        }
+        "task_notification" => {
+            apply_task_notification_frame(state, value, allow_result_reset);
         }
         "stream_event" => {
             let Some(event) = value.get("event") else {
@@ -1170,6 +1808,14 @@ async fn process_stream_json_line(
             let Some(event_type) = event.get("type").and_then(Value::as_str) else {
                 return;
             };
+            if allow_result_reset
+                && matches!(
+                    event_type,
+                    "message_start" | "content_block_start" | "content_block_delta"
+                )
+            {
+                state.reset_result_on_activity();
+            }
             match event_type {
                 "content_block_delta" => {
                     let Some(delta) = event.get("delta") else {
@@ -1259,6 +1905,14 @@ async fn process_stream_json_line(
                         } else {
                             pending.partial_json
                         };
+                        if let Ok(parsed_input) = serde_json::from_str::<Value>(&arguments_json) {
+                            track_tool_use_call(
+                                state,
+                                &pending.call_id,
+                                &pending.tool_name,
+                                &parsed_input,
+                            );
+                        }
                         let _ = event_tx
                             .send(NormalizedAgentEvent::ToolCallRequested {
                                 turn_id: turn_id.to_owned(),
@@ -1273,6 +1927,9 @@ async fn process_stream_json_line(
             }
         }
         "assistant" => {
+            if allow_result_reset {
+                state.reset_result_on_activity();
+            }
             let Some(blocks) = value
                 .get("message")
                 .and_then(|msg| msg.get("content"))
@@ -1319,31 +1976,82 @@ async fn process_stream_json_line(
             state.streamed_thought = false;
         }
         "user" => {
-            let Some(blocks) = value
-                .get("message")
-                .and_then(|msg| msg.get("content"))
-                .and_then(Value::as_array)
-            else {
+            let frame_tool_use_result = value.get("tool_use_result");
+            let Some(content) = value.get("message").and_then(|msg| msg.get("content")) else {
+                return;
+            };
+            if let Some(text) = content.as_str() {
+                apply_task_notification_text(state, text, allow_result_reset);
+                return;
+            }
+            let Some(blocks) = content.as_array() else {
                 return;
             };
             for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                    let Some(call_id) = block.get("tool_use_id").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let is_error = block
-                        .get("is_error")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let summary = extract_tool_result_summary(block.get("content"));
-                    let _ = event_tx
-                        .send(NormalizedAgentEvent::ToolCallCompleted {
-                            turn_id: turn_id.to_owned(),
-                            call_id: call_id.to_owned(),
-                            is_error,
-                            summary,
-                        })
-                        .await;
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            apply_task_notification_text(state, text, allow_result_reset);
+                        }
+                    }
+                    Some("tool_result") => {
+                        let Some(call_id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let is_error = block
+                            .get("is_error")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let summary = extract_tool_result_summary(block.get("content"));
+
+                        if let Some(tracked) = state.tracked_tool_calls.remove(call_id)
+                            && !is_error
+                        {
+                            match tracked {
+                                TrackedBgToolCall::Launcher => {
+                                    let bg_id = extract_bg_task_id_from_tool_result(
+                                        block,
+                                        frame_tool_use_result,
+                                        summary.as_deref(),
+                                    );
+                                    state.register_bg_task(bg_id);
+                                }
+                                TrackedBgToolCall::Stopper { target_id } => {
+                                    let bg_id = target_id.or_else(|| {
+                                        extract_bg_task_id_from_tool_result(
+                                            block,
+                                            frame_tool_use_result,
+                                            summary.as_deref(),
+                                        )
+                                    });
+                                    state.complete_bg_task(bg_id.as_deref());
+                                }
+                                TrackedBgToolCall::OutputReader { target_id } => {
+                                    if summary.as_deref().is_some_and(is_bg_output_terminal_status)
+                                    {
+                                        let bg_id = target_id.or_else(|| {
+                                            extract_bg_task_id_from_tool_result(
+                                                block,
+                                                frame_tool_use_result,
+                                                summary.as_deref(),
+                                            )
+                                        });
+                                        state.complete_bg_task(bg_id.as_deref());
+                                    }
+                                }
+                            }
+                        }
+
+                        let _ = event_tx
+                            .send(NormalizedAgentEvent::ToolCallCompleted {
+                                turn_id: turn_id.to_owned(),
+                                call_id: call_id.to_owned(),
+                                is_error,
+                                summary,
+                            })
+                            .await;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1359,6 +2067,9 @@ async fn process_stream_json_line(
                         None
                     }
                 });
+            } else {
+                state.result_is_error = false;
+                state.result_error_message = None;
             }
             if let Some(usage) = value.get("usage") {
                 let input_tokens = usage
@@ -1426,6 +2137,8 @@ async fn emit_tool_use_block(
         .and_then(Value::as_str)
         .unwrap_or("unknown_tool")
         .to_owned();
+    let input_value = block.get("input").unwrap_or(&Value::Null);
+    track_tool_use_call(state, call_id, &tool_name, input_value);
     let arguments_json = block
         .get("input")
         .map(Value::to_string)
@@ -3084,7 +3797,8 @@ mod tests {
         ];
 
         for frame in &future_frames {
-            process_stream_json_line(frame, "turn-1", &mut state, &tx, &ext_id, &announced).await;
+            process_stream_json_line(frame, "turn-1", &mut state, &tx, &ext_id, &announced, true)
+                .await;
         }
         drop(tx);
 
@@ -3338,7 +4052,48 @@ fn wait_stdin_eof(lines: &mut io::Lines<io::StdinLock<'_>>) {
     for _ in lines {}
 }
 
+fn close_stdout_handle() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> isize;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+        unsafe {
+            let h = GetStdHandle((-11i32) as u32);
+            if h != 0 && h != -1 {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        unsafe {
+            let _ = close(1);
+        }
+    }
+}
+
 fn main() {
+    if std::env::args().any(|arg| arg == "--grandchild-hold-pipes") {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--grandchild-spam-stdout") {
+        let start = std::time::Instant::now();
+        let mut i = 0u64;
+        while start.elapsed() < std::time::Duration::from_secs(2) {
+            emit(&format!("grandchild non-json log line {i}"));
+            i += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        return;
+    }
+
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let Some(first) = read_next_line(&mut lines) else {
@@ -3464,6 +4219,97 @@ fn main() {
             emit_text(&format!("RESP:{resp}"));
         }
         emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":false,"usage":{"input_tokens":5,"output_tokens":2}}"#);
+        wait_stdin_eof(&mut lines);
+        return;
+    }
+
+    if first.contains("BG_GRANDCHILD_INHERIT_PIPES") {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .arg("--grandchild-hold-pipes")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .spawn();
+        }
+        emit_text("spawned grandchild");
+        emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":false,"usage":{"input_tokens":10,"output_tokens":4}}"#);
+        return;
+    }
+
+    if first.contains("BG_RESUME_WITH_CONTROL_REQUEST") {
+        emit(r#"{"type":"assistant","session_id":"ctrl-sess-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"call-bg-1","name":"Bash","input":{"command":"sleep 1","run_in_background":true}}]}}"#);
+        emit(r#"{"type":"user","session_id":"ctrl-sess-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-bg-1","is_error":false,"content":"Command running in background with ID: bg-task-42"}]}}"#);
+        emit_text("started bg task\n");
+        emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":false,"usage":{"input_tokens":10,"output_tokens":5}}"#);
+        // 短い POST_RESULT_EXIT_GRACE を超えても誤殺されず待機し続けることを検証する。
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        emit(r#"{"type":"user","session_id":"ctrl-sess-1","message":{"role":"user","content":"<task-notification><task-id>bg-task-42</task-id><status>completed</status></task-notification>"}}"#);
+        emit(r#"{"type":"control_request","request_id":"req-after-bg","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"echo resumed"}}}"#);
+        if let Some(resp) = read_next_line(&mut lines) {
+            emit_text(&format!("RESUMED_RESP:{resp}"));
+        }
+        emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":false,"usage":{"input_tokens":20,"output_tokens":8}}"#);
+        wait_stdin_eof(&mut lines);
+        return;
+    }
+
+    if first.contains("BG_HANG_AFTER_RESULT_NO_PENDING") {
+        emit_text("done before hang");
+        emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":false,"usage":{"input_tokens":8,"output_tokens":3}}"#);
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        return;
+    }
+
+    if first.contains("BG_IDLE_TIMEOUT_SAFETY") {
+        emit(r#"{"type":"assistant","session_id":"ctrl-sess-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"call-bg-idle","name":"Bash","input":{"command":"sleep 10","run_in_background":true}}]}}"#);
+        emit(r#"{"type":"user","session_id":"ctrl-sess-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-bg-idle","is_error":false,"content":"Command running in background with ID: bg-orphan-1"}]}}"#);
+        emit_text("bg orphan started");
+        emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":false,"usage":{"input_tokens":9,"output_tokens":3}}"#);
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        return;
+    }
+
+    if first.contains("BG_GRANDCHILD_SPAM_STDOUT") {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .arg("--grandchild-spam-stdout")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .spawn();
+        }
+        emit_text("spawned spamming grandchild");
+        emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":false,"usage":{"input_tokens":10,"output_tokens":4}}"#);
+        return;
+    }
+
+    if first.contains("BG_HANG_WITH_NOISE_AFTER_RESULT") {
+        emit_text("done before noise");
+        emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":false,"usage":{"input_tokens":8,"output_tokens":3}}"#);
+        let start = std::time::Instant::now();
+        let mut i = 0u64;
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            emit(&format!("noise log line {i}"));
+            i += 1;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        return;
+    }
+
+    if first.contains("BG_EOF_WITH_PENDING_HANG") {
+        emit(r#"{"type":"assistant","session_id":"ctrl-sess-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"call-bg-eof","name":"Bash","input":{"command":"sleep 10","run_in_background":true}}]}}"#);
+        emit(r#"{"type":"user","session_id":"ctrl-sess-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-bg-eof","is_error":false,"content":"Command running in background with ID: bg-eof-1"}]}}"#);
+        emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":false,"usage":{"input_tokens":7,"output_tokens":2}}"#);
+        close_stdout_handle();
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        return;
+    }
+
+    if first.contains("BG_ERROR_RESULT_WITH_PENDING") {
+        emit(r#"{"type":"assistant","session_id":"ctrl-sess-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"call-bg-err","name":"Bash","input":{"command":"sleep 10","run_in_background":true}}]}}"#);
+        emit(r#"{"type":"user","session_id":"ctrl-sess-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-bg-err","is_error":false,"content":"Command running in background with ID: bg-err-1"}]}}"#);
+        emit(r#"{"type":"result","session_id":"ctrl-sess-1","is_error":true,"errors":["upstream api error"]}"#);
         wait_stdin_eof(&mut lines);
     }
 }
@@ -4499,6 +5345,8 @@ fn main() {
             event_tx,
             active_child_pid: Arc::new(AtomicU32::new(0)),
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
+            post_result_exit_grace: DEFAULT_POST_RESULT_EXIT_GRACE,
+            post_result_bg_idle_timeout: DEFAULT_POST_RESULT_BG_IDLE_TIMEOUT,
             pending_attentions,
             approved_always_tools: Arc::new(std::sync::Mutex::new(HashSet::new())),
             is_shutting_down: Arc::new(AtomicBool::new(false)),
@@ -4611,6 +5459,927 @@ fn main() {
             "cancelled attention must be removed from pending map"
         );
 
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn turn_parse_stateがバックグラウンドタスクの登録と各種完了経路と復帰リセットを正しく追跡する()
+     {
+        let (tx, _rx) = mpsc::channel(64);
+        let mut state = TurnParseState::default();
+        let ext_id = Arc::new(RwLock::new(None));
+        let announced = Arc::new(Mutex::new(None));
+
+        // 1. ストリーミング経由の Bash(run_in_background: true) → ID 抽出登録
+        let frames = [
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "tool_use", "id": "call-1", "name": "Bash", "input": {} }
+                }
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "input_json_delta", "partial_json": r#"{"command":"echo hi","run_in_background":true}"# }
+                }
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": { "type": "content_block_stop", "index": 0 }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-1",
+                        "is_error": false,
+                        "content": "Command running in background with ID: bash-bg-1"
+                    }]
+                }
+            }),
+            // 2. Agent(run_in_background: true) → agentId 抽出
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-2",
+                        "name": "Agent",
+                        "input": { "prompt": "work", "run_in_background": true }
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-2",
+                        "is_error": false,
+                        "content": "Subagent launched. agentId: agent-bg-2"
+                    }]
+                }
+            }),
+            // 3. Task(run_in_background: true) → ID 抽出不能時は匿名カウンタ
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-3",
+                        "name": "Task",
+                        "input": { "description": "anon", "run_in_background": true }
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-3",
+                        "is_error": false,
+                        "content": "Started in background."
+                    }]
+                }
+            }),
+            // 4. is_error == true の tool_result は登録されない
+            serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-4",
+                        "name": "PowerShell",
+                        "input": { "command": "fail", "run_in_background": true }
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-4",
+                        "is_error": true,
+                        "content": "Command running in background with ID: should-not-register"
+                    }]
+                }
+            }),
+        ];
+
+        for frame in &frames {
+            process_stream_json_line(frame, "turn-bg", &mut state, &tx, &ext_id, &announced, true)
+                .await;
+        }
+        assert!(state.has_pending_bg_tasks());
+        assert!(state.pending_bg_task_ids.contains("bash-bg-1"));
+        assert!(state.pending_bg_task_ids.contains("agent-bg-2"));
+        assert!(!state.pending_bg_task_ids.contains("should-not-register"));
+        assert_eq!(state.pending_bg_anon_count, 1);
+
+        // 5. type: "user" トップレベル tool_use_result からの ID 抽出フォールバック
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-5",
+                        "name": "Bash",
+                        "input": { "command": "echo top", "run_in_background": true }
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "user",
+                "tool_use_result": { "backgroundTaskId": "top-bg-5" },
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-5",
+                        "is_error": false,
+                        "content": "launched"
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert!(state.pending_bg_task_ids.contains("top-bg-5"));
+
+        // 1 回目 result 受信後に非活動系 stream_event（ping / message_stop / content_block_stop）は result をリセットしない
+        process_stream_json_line(
+            &serde_json::json!({ "type": "result", "is_error": false }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert!(state.result_received);
+        for noise_type in ["ping", "message_stop", "content_block_stop"] {
+            process_stream_json_line(
+                &serde_json::json!({ "type": "stream_event", "event": { "type": noise_type } }),
+                "turn-bg",
+                &mut state,
+                &tx,
+                &ext_id,
+                &announced,
+                true,
+            )
+            .await;
+            assert!(
+                state.result_received,
+                "noise stream_event '{noise_type}' must not reset result_received"
+            );
+        }
+
+        // 一般ツール（Read）の tool_result 本文に <task-notification> が含まれていても誤消去・誤リセットしない
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-read-file",
+                        "is_error": false,
+                        "content": "<task-notification><task-id>bash-bg-1</task-id></task-notification>"
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert!(state.result_received);
+        assert!(state.pending_bg_task_ids.contains("bash-bg-1"));
+
+        // 1 回目 result 受信後に正規 <task-notification> で復帰 → result_received リセット＋ID 除去
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<task-notification><task-id>bash-bg-1</task-id><status>completed</status></task-notification>"
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert!(!state.result_received);
+        assert!(!state.pending_bg_task_ids.contains("bash-bg-1"));
+        assert!(state.has_pending_bg_tasks());
+
+        // 完了済み ID (bash-bg-1) の重複通知が来ても無関係な匿名タスクカウンタを減算しない
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "<task-notification><task-id>bash-bg-1</task-id><status>completed</status></task-notification>"
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert_eq!(
+            state.pending_bg_anon_count, 1,
+            "duplicate notification for already-completed task ID must not decrement anonymous count"
+        );
+
+        // TaskOutput が <status>running</status> の場合、ログ本文に "exited with code" 等があっても誤終了させない
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-out-1",
+                        "name": "TaskOutput",
+                        "input": { "task_id": "agent-bg-2" }
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-out-1",
+                        "is_error": false,
+                        "content": "<status>running</status>\nsub-command exited with code 0; process exited; status: error"
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert!(state.pending_bg_task_ids.contains("agent-bg-2"));
+
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-out-2",
+                        "name": "TaskOutput",
+                        "input": { "task_id": "agent-bg-2" }
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-out-2",
+                        "is_error": false,
+                        "content": "<status>completed</status>"
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert!(!state.pending_bg_task_ids.contains("agent-bg-2"));
+
+        // top-bg-5 を TaskStop で除去し、その後の重複 <task-notification> でも匿名カウンタを保持する
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-stop-top",
+                        "name": "TaskStop",
+                        "input": { "task_id": "top-bg-5" }
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-stop-top",
+                        "is_error": false,
+                        "content": "Stopped."
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert!(!state.pending_bg_task_ids.contains("top-bg-5"));
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "task_notification",
+                "task_id": "top-bg-5"
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert_eq!(state.pending_bg_anon_count, 1);
+
+        // 最後の匿名タスクを TaskStop で除去
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "call-stop-1",
+                        "name": "TaskStop",
+                        "input": {}
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        process_stream_json_line(
+            &serde_json::json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call-stop-1",
+                        "is_error": false,
+                        "content": "Stopped."
+                    }]
+                }
+            }),
+            "turn-bg",
+            &mut state,
+            &tx,
+            &ext_id,
+            &announced,
+            true,
+        )
+        .await;
+        assert!(!state.has_pending_bg_tasks());
+    }
+
+    fn shared_control_mock_cli_bin() -> &'static PathBuf {
+        static SHARED_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        SHARED_BIN.get_or_init(|| {
+            let (_, bin) = compile_control_mock_cli("shared-bg");
+            bin
+        })
+    }
+
+    #[tokio::test]
+    async fn 孫プロセスがstdoutとstderrパイプを継承しても本体終了後1秒以内に完了しtracked_pidsが空になる()
+     {
+        let bin = shared_control_mock_cli_bin();
+        let work_dir = std::env::temp_dir().join(format!(
+            "nexum-claude-bg-workdir-{}-{}",
+            std::process::id(),
+            nexum_core::id::new_id("tmp")
+        ));
+        std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let driver = ClaudeCliDriver::new(
+            "claude-bg-pipes",
+            "Claude BG Pipes",
+            bin.to_string_lossy().into_owned(),
+            vec![],
+        );
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_bg_pipes".to_owned(),
+                    driver_id: "claude-bg-pipes".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: work_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        // 1. 孫プロセスがパイプを無音で保持し続けるケース
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_grandchild".to_owned(),
+                prompt: "BG_GRANDCHILD_INHERIT_PIPES".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn");
+
+        let mut saw_error = None;
+        let mut stop_reason = None;
+        let mut result_received_at = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            match ev {
+                NormalizedAgentEvent::UsageReported { .. } => {
+                    result_received_at = Some(tokio::time::Instant::now());
+                }
+                NormalizedAgentEvent::SessionError { code, message } => {
+                    saw_error = Some((code, message));
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: reason,
+                } if turn_id == "turn_grandchild" => {
+                    stop_reason = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let post_result_elapsed = result_received_at
+            .expect("expected UsageReported from result frame")
+            .elapsed();
+        assert_eq!(saw_error, None, "unexpected session error");
+        assert_eq!(stop_reason, Some(TurnStopReason::Completed));
+        assert!(
+            post_result_elapsed < Duration::from_secs(1),
+            "expected TurnFinished within 1s after parent exit despite grandchild holding pipes, got {post_result_elapsed:?}"
+        );
+        assert!(
+            session.tracked_pids().is_empty(),
+            "tracked_pids must be empty after TurnFinished"
+        );
+
+        // 2. 孫プロセスがパイプへ連続非 JSON ログを出力し続けるケース（select! 餓死・ドレイン無限ループしない）
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_grandchild_spam".to_owned(),
+                prompt: "BG_GRANDCHILD_SPAM_STDOUT".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn_grandchild_spam");
+
+        let mut saw_error_spam = None;
+        let mut stop_reason_spam = None;
+        let mut result_received_spam_at = None;
+        let deadline_spam = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline_spam, rx.recv()).await {
+            match ev {
+                NormalizedAgentEvent::UsageReported { .. } => {
+                    result_received_spam_at = Some(tokio::time::Instant::now());
+                }
+                NormalizedAgentEvent::SessionError { code, message } => {
+                    saw_error_spam = Some((code, message));
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: reason,
+                } if turn_id == "turn_grandchild_spam" => {
+                    stop_reason_spam = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let spam_elapsed = result_received_spam_at
+            .expect("expected UsageReported from spam turn")
+            .elapsed();
+        assert_eq!(
+            saw_error_spam, None,
+            "unexpected session error on spam turn"
+        );
+        assert_eq!(stop_reason_spam, Some(TurnStopReason::Completed));
+        assert!(
+            spam_elapsed < Duration::from_secs(1),
+            "expected TurnFinished within 1s despite grandchild spamming stdout, got {spam_elapsed:?}"
+        );
+        assert!(session.tracked_pids().is_empty());
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[tokio::test]
+    async fn run_in_backgroundの1回目result後にtask_notification復帰と権限応答を経て2回目resultで完了する()
+     {
+        let (tmp_dir, bin) = compile_control_mock_cli("bg-resume-control");
+        // 短い ExitGrace (120ms) を設定し、pending_bg_tasks がある間は 250ms 後の復帰を誤殺しないことも検証する。
+        let driver = ClaudeCliDriver::new(
+            "claude-bg-resume",
+            "Claude BG Resume",
+            bin.to_string_lossy().into_owned(),
+            vec![],
+        )
+        .with_post_result_exit_grace(Duration::from_millis(120))
+        .with_post_result_bg_idle_timeout(Duration::from_secs(10));
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_bg_resume".to_owned(),
+                    driver_id: "claude-bg-resume".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_bg_resume".to_owned(),
+                prompt: "BG_RESUME_WITH_CONTROL_REQUEST".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn");
+
+        let (att_id, kind, _, _) = recv_until_attention(&mut rx).await;
+        assert_eq!(kind, Some(AttentionKind::ToolApproval));
+        session
+            .resolve_attention(&att_id, AttentionDecision::Approve)
+            .await
+            .expect("approve resumed control_request");
+
+        let (text, stop_reason, _) = collect_turn_text_and_stop(&mut rx, "turn_bg_resume").await;
+        assert_eq!(stop_reason, TurnStopReason::Completed);
+        assert!(
+            text.contains("RESUMED_RESP:") && text.contains(r#""behavior":"allow""#),
+            "expected resumed control_request to receive allow response, got: {text}"
+        );
+        assert!(session.tracked_pids().is_empty());
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn result受信後にcliプロセスが終了せずハングしても猶予経過後にエラー誤爆なく完了する() {
+        let (tmp_dir, bin) = compile_control_mock_cli("hang-after-result");
+        let driver = ClaudeCliDriver::new(
+            "claude-bg-hang",
+            "Claude BG Hang",
+            bin.to_string_lossy().into_owned(),
+            vec![],
+        )
+        .with_post_result_exit_grace(Duration::from_millis(100))
+        .with_post_result_bg_idle_timeout(Duration::from_millis(350));
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_bg_hang".to_owned(),
+                    driver_id: "claude-bg-hang".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        // 1. pending_bg_tasks なしでの result 後ハング → POST_RESULT_EXIT_GRACE (100ms) でエラーなく Completed
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_hang_no_bg".to_owned(),
+                prompt: "BG_HANG_AFTER_RESULT_NO_PENDING".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn_hang_no_bg");
+
+        let mut saw_error = None;
+        let mut stop_reason = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            match ev {
+                NormalizedAgentEvent::SessionError { code, message } => {
+                    saw_error = Some((code, message));
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: reason,
+                } if turn_id == "turn_hang_no_bg" => {
+                    stop_reason = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(saw_error, None, "must not emit nonzero_exit or stdin_error");
+        assert_eq!(stop_reason, Some(TurnStopReason::Completed));
+        assert!(session.tracked_pids().is_empty());
+
+        // 2. result 後に非 JSON ノイズを連続出力してハングしてもタイマーが延長されず ExitGrace で回収される
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_hang_noise".to_owned(),
+                prompt: "BG_HANG_WITH_NOISE_AFTER_RESULT".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn_hang_noise");
+
+        let mut saw_error_noise = None;
+        let mut stop_reason_noise = None;
+        let mut result_noise_at = None;
+        let deadline_noise = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline_noise, rx.recv()).await {
+            match ev {
+                NormalizedAgentEvent::UsageReported { .. } => {
+                    result_noise_at = Some(tokio::time::Instant::now());
+                }
+                NormalizedAgentEvent::SessionError { code, message } => {
+                    saw_error_noise = Some((code, message));
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: reason,
+                } if turn_id == "turn_hang_noise" => {
+                    stop_reason_noise = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let noise_elapsed = result_noise_at
+            .expect("expected UsageReported on noise turn")
+            .elapsed();
+        assert_eq!(saw_error_noise, None);
+        assert_eq!(stop_reason_noise, Some(TurnStopReason::Completed));
+        assert!(
+            noise_elapsed < Duration::from_secs(1),
+            "non-JSON noise must not extend exit grace timer indefinitely, got {noise_elapsed:?}"
+        );
+        assert!(session.tracked_pids().is_empty());
+
+        // 3. pending_bg_tasks ありで復帰通知が来ないまま放置された場合 → BG_IDLE_TIMEOUT (350ms) で安全回収
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_hang_with_bg".to_owned(),
+                prompt: "BG_IDLE_TIMEOUT_SAFETY".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn_hang_with_bg");
+
+        let mut saw_error_bg = None;
+        let mut stop_reason_bg = None;
+        let mut result_bg_at = None;
+        let deadline_bg = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline_bg, rx.recv()).await {
+            match ev {
+                NormalizedAgentEvent::UsageReported { .. } => {
+                    result_bg_at = Some(tokio::time::Instant::now());
+                }
+                NormalizedAgentEvent::SessionError { code, message } => {
+                    saw_error_bg = Some((code, message));
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: reason,
+                } if turn_id == "turn_hang_with_bg" => {
+                    stop_reason_bg = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let bg_elapsed = result_bg_at
+            .expect("expected UsageReported on bg idle turn")
+            .elapsed();
+        assert_eq!(saw_error_bg, None, "must not emit error after valid result");
+        assert_eq!(stop_reason_bg, Some(TurnStopReason::Completed));
+        assert!(
+            bg_elapsed >= Duration::from_millis(250),
+            "expected BG_IDLE_TIMEOUT (350ms) path rather than ExitGrace (100ms), got {bg_elapsed:?}"
+        );
+        assert!(session.tracked_pids().is_empty());
+
+        // 4. pending_bg_tasks が残った状態で stdout が EOF になりプロセスだけハングしても ExitGrace で回収される
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_eof_bg_hang".to_owned(),
+                prompt: "BG_EOF_WITH_PENDING_HANG".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn_eof_bg_hang");
+
+        let mut saw_error_eof = None;
+        let mut stop_reason_eof = None;
+        let deadline_eof = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline_eof, rx.recv()).await {
+            match ev {
+                NormalizedAgentEvent::SessionError { code, message } => {
+                    saw_error_eof = Some((code, message));
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: reason,
+                } if turn_id == "turn_eof_bg_hang" => {
+                    stop_reason_eof = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(saw_error_eof, None);
+        assert_eq!(stop_reason_eof, Some(TurnStopReason::Completed));
+        assert!(session.tracked_pids().is_empty());
+
+        // 5. pending_bg_tasks ありで result(is_error: true) を受信した場合は 30 分待機せず即座に stdin を閉じてエラー終了する
+        let driver_err = ClaudeCliDriver::new(
+            "claude-bg-err",
+            "Claude BG Err",
+            bin.to_string_lossy().into_owned(),
+            vec![],
+        )
+        .with_post_result_exit_grace(Duration::from_millis(100))
+        .with_post_result_bg_idle_timeout(Duration::from_secs(60));
+        let (tx_err, mut rx_err) = mpsc::channel(64);
+        let session_err = driver_err
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_bg_err".to_owned(),
+                    driver_id: "claude-bg-err".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                },
+                tx_err,
+            )
+            .await
+            .expect("start session_err");
+
+        session_err
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_bg_err_result".to_owned(),
+                prompt: "BG_ERROR_RESULT_WITH_PENDING".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+            })
+            .await
+            .expect("send turn_bg_err_result");
+
+        let mut err_code = None;
+        let mut stop_reason_err = None;
+        let deadline_err = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline_err, rx_err.recv()).await {
+            match ev {
+                NormalizedAgentEvent::SessionError { code, .. } => {
+                    err_code = Some(code);
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: reason,
+                } if turn_id == "turn_bg_err_result" => {
+                    stop_reason_err = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(err_code.as_deref(), Some("claude_cli_result_error"));
+        assert_eq!(stop_reason_err, Some(TurnStopReason::Error));
+        assert!(session_err.tracked_pids().is_empty());
+
+        session_err.shutdown().await.expect("shutdown session_err");
         session.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
