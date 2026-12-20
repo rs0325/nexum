@@ -7,6 +7,7 @@ import type {
   WorktreeCreateParams,
   WorktreeInfo,
 } from "@nexum/rpc-types";
+import type { SessionTimeline } from "../core-store";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
 import type { DockPanelRef } from "../views/dockTypes";
 
@@ -52,6 +53,8 @@ export interface RightPaneActions {
 export interface RightInspectorPaneProps {
   workspace: WorkspaceRecord | null;
   activeSessionId?: string | null;
+  /** アクティブセッションの会話。タスク進捗とツール由来サブエージェントの抽出に使う。 */
+  activeTimeline?: SessionTimeline;
   worktrees: WorktreeInfo[];
   terminals: RightPaneTerminal[];
   sessions: SessionSummary[];

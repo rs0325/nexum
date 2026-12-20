@@ -1,5 +1,6 @@
 import type {
   GithubSummaryResult,
+  NormalizedAgentEvent,
   SessionSummary,
   UsageMetricsBucket,
   UsageSummaryResult,
@@ -9,6 +10,7 @@ import type {
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../browser/desktopBrowserBridge";
+import { applyAgentEventsBatch, emptyTimeline, type SessionTimeline } from "../core-store";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
 import {
   getOpenViewsState,
@@ -31,9 +33,16 @@ import {
   setSectionCollapsed,
   toggleRightPane,
 } from "./rightPanePrefs";
-import { formatElapsed, sessionFamilyIds, SubagentsTasksSection } from "./SubagentsTasksSection";
+import {
+  extractTimelineSubagentsAndTasks,
+  formatElapsed,
+  sessionFamilyIds,
+  SubagentsTasksSection,
+} from "./SubagentsTasksSection";
 import type { RightPaneActions } from "./types";
 import { gaugeLevel, periodStarts, UsageQuotaTab } from "./UsageQuotaTab";
+
+type TimedEvent = NormalizedAgentEvent & { at?: number };
 
 const NOW = Date.UTC(2026, 11, 15, 3, 0, 0);
 
@@ -313,6 +322,38 @@ function renderPane(overrides: Partial<RightInspectorPaneProps> = {}) {
   const view = render(<RightInspectorPane {...props} />);
   return { ...view, actions, rpc, props };
 }
+
+const runningParent = session({ session_id: "p", status: "running" });
+
+function requested(callId: string, toolName: string, args: unknown, at = NOW): TimedEvent {
+  return {
+    kind: "tool_call_requested",
+    turn_id: "t1",
+    call_id: callId,
+    tool_name: toolName,
+    arguments_json: JSON.stringify(args),
+    at,
+  };
+}
+
+function completed(callId: string, at = NOW, summary?: string): TimedEvent {
+  return { kind: "tool_call_completed", turn_id: "t1", call_id: callId, is_error: false, summary, at };
+}
+
+function timelineOf(events: TimedEvent[]): SessionTimeline {
+  return applyAgentEventsBatch(emptyTimeline(), [
+    { seqId: 1, event: { kind: "turn_started", turn_id: "t1" }, timestampMs: NOW - 120_000 },
+    ...events.map((event, index) => ({ seqId: index + 2, event, timestampMs: event.at ?? NOW })),
+  ]);
+}
+
+function renderTimeline(events: TimedEvent[]) {
+  return renderPane({ activeSessionId: "p", sessions: [runningParent], workflowRuns: [], activeTimeline: timelineOf(events) });
+}
+
+const taskStatusOf = (title: string) => screen.getByText(title).closest("[data-task-status]")?.getAttribute("data-task-status");
+const pillOf = (container: HTMLElement) =>
+  container.querySelector('[data-section="subagents"] > .nx-ri-section-header .nx-ri-pill')?.textContent;
 
 function renderGithub(rpc = vi.fn(async () => githubReady()), onOpenUrl?: (url: string) => void) {
   const actions = makeActions();
@@ -703,6 +744,125 @@ describe("RightInspectorPane", () => {
     const timer = setIntervalSpy.mock.results[0]!.value;
     live.unmount();
     expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+  });
+
+  it("update_steps の最新スナップショットをタスク進捗として表示し、タイマーは起動しない", () => {
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    const { container } = renderTimeline([
+      requested("c1", "update_steps", { steps: [{ title: "古い手順", status: "in_progress" }] }),
+      completed("c1"),
+      requested("c2", "update_steps", {
+        steps: [
+          { title: "調査", status: "done" },
+          { title: "実装", status: "in_progress" },
+          { title: "検証", status: "pending" },
+          { title: "公開", status: "failed" },
+        ],
+      }),
+      completed("c2"),
+    ]);
+    expect(screen.getByText("タスク進捗 (1/4)")).toBeTruthy();
+    expect(screen.queryByText("古い手順")).toBeNull();
+    const past = sectionBody(container, "pastAgents");
+    expect(taskStatusOf("実装")).toBe("in_progress");
+    expect(taskStatusOf("検証")).toBe("pending");
+    expect(past.contains(screen.getByText("実装"))).toBe(false);
+    expect(within(past).getByText("調査")).toBeTruthy();
+    expect(within(past).getByText("公開")).toBeTruthy();
+    expect(pillOf(container)).toBe("1");
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+  });
+
+  it("TodoWrite と invoke_subagent を表示し、稼働中は経過時間つき、完了分は折りたたみに入れる", () => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date", "setInterval", "clearInterval"] });
+    const { container } = renderTimeline([
+      requested("todo", "TodoWrite", {
+        todos: [
+          { content: "設計", status: "completed" },
+          { content: "テスト", status: "pending" },
+        ],
+      }),
+      completed("todo"),
+      requested("done", "invoke_subagent", { Role: "調査担当", Model: "inherit" }, NOW - 60_000),
+      completed("done", NOW - 50_000),
+      requested("live", "invoke_subagent", { TypeName: "reviewer", Model: "gpt-5" }, NOW - 29_000),
+    ]);
+    expect(screen.getByText("タスク進捗 (1/2)")).toBeTruthy();
+    const past = sectionBody(container, "pastAgents");
+    const live = container.querySelector('[data-agent-row="tool:t1:live"]') as HTMLElement;
+    expect(past.contains(live)).toBe(false);
+    expect(within(live).getByText("reviewer")).toBeTruthy();
+    expect(within(live).getByText("GPT-5")).toBeTruthy();
+    expect(within(live).getByText("29秒")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(within(live).getByText("30秒")).toBeTruthy();
+    const done = within(past).getByText("調査担当").closest("[data-agent-row]") as HTMLElement;
+    expect(within(done).getByText("10秒")).toBeTruthy();
+    expect(within(done).queryByText("inherit")).toBeNull();
+  });
+
+  it("シェル実行は外部担当の起動だけをサブエージェントとして抽出する", () => {
+    const { active, past } = extractTimelineSubagentsAndTasks(
+      timelineOf([
+        requested("a", "run_command", { CommandLine: "python invoke_agent.py --role worker --directory .", toolSummary: "Issue 実装" }),
+        requested("b", "run_command", { CommandLine: "cargo test --workspace" }),
+        requested("c", "command_execution", { command: "python3 invoke_api_worker.py --provider openai" }),
+        requested("d", "Bash", { command: "cat invoke_agent.py" }),
+        requested("e", "Bash", { command: "pnpm test", description: "invoke_agent.py --role の確認" }),
+      ]),
+      runningParent,
+      new Set(["p"]),
+    );
+    expect(active.map((row) => row.title)).toEqual(["worker: Issue 実装", "openai"]);
+    expect(past).toEqual([]);
+  });
+
+  it("TaskCreate / TaskUpdate を結果の ID で畳み込み、update_plan は新しい全件で置き換える", () => {
+    const events = [
+      requested("c1", "TaskCreate", { subject: "削除対象" }),
+      completed("c1", NOW, "Task #4 created successfully: 削除対象"),
+      requested("c2", "TaskCreate", { subject: "実装" }),
+      completed("c2", NOW, "Task #5 created successfully: 実装"),
+      requested("u1", "TaskUpdate", { taskId: "4", status: "deleted" }),
+      requested("u2", "TaskUpdate", { taskId: "5", status: "in_progress" }),
+      requested("u3", "TaskUpdate", { taskId: "5", subject: "実装と検証" }),
+    ];
+    const tasksOf = (list: TimedEvent[]) =>
+      extractTimelineSubagentsAndTasks(timelineOf(list), runningParent, new Set(["p"])).tasks;
+    expect(tasksOf(events)).toEqual([{ title: "実装と検証", status: "in_progress" }]);
+    expect(tasksOf([...events, requested("p1", "update_plan", { plan: [{ step: "計画", status: "completed" }] })])).toEqual([
+      { title: "計画", status: "done" },
+    ]);
+  });
+
+  it("swarm は add だけ、接続通知は未知の子だけを補い、停止済みセッションの実行中呼び出しは稼働中にしない", () => {
+    const timeline = timelineOf([
+      requested("s1", "swarm", { action: "add", name: "team", n: 3 }),
+      requested("s2", "swarm", { action: "status", name: "team" }),
+      requested("a1", "Agent", { description: "差分確認", subagent_type: "Explore" }),
+      { kind: "subagent_linked", child_session_id: "known", role: "既知" },
+      { kind: "subagent_linked", child_session_id: "unknown", role: "未知" },
+      { kind: "subagent_linked", child_session_id: "unknown", role: "未知" },
+    ]);
+    const running = extractTimelineSubagentsAndTasks(timeline, runningParent, new Set(["p", "known"]));
+    expect(running.active.map((row) => [row.title, row.timeline?.count, row.timeline?.detail])).toEqual([
+      ["@team", 3, undefined],
+      ["差分確認", undefined, "Explore"],
+    ]);
+    expect(running.past.map((row) => row.title)).toEqual(["未知"]);
+
+    const stopped = extractTimelineSubagentsAndTasks(timeline, { ...runningParent, status: "stopped" }, new Set(["p", "known"]));
+    expect(stopped.active).toEqual([]);
+    expect(stopped.past.map((row) => row.status)).toEqual(["cancelled", "cancelled", ""]);
+
+    const peer = extractTimelineSubagentsAndTasks(
+      timeline,
+      { ...runningParent, session_id: "peer::pc::p" },
+      new Set(["peer::pc::p", "peer::pc::known", "peer::pc::unknown"]),
+    );
+    expect(peer.past).toEqual([]);
   });
 
   it("formatElapsed は秒・分・時間で表記を切り替える", () => {

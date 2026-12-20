@@ -1242,6 +1242,19 @@
     "noWorkspaceHint": "ワークスペースなしのセッションでは、ワークスペース依存の項目は表示されません。",
     "peerTerminalHint": "接続先 PC「{{name}}」のセッションです。ターミナルはこの画面から起動できません。"
   },
+  "inspector": {
+    "subagents": {
+      "tasksHeading": "タスク進捗 ({{done}}/{{total}})",
+      "toolSubagent": "サブエージェント",
+      "taskStatus": {
+        "in_progress": "進行中",
+        "pending": "待機中",
+        "done": "完了",
+        "skipped": "スキップ",
+        "failed": "失敗"
+      }
+    }
+  },
   "composer": {
     "placeholder": "何でも聞いてください。@ でファイル、$ でスキル、/ でコマンド",
     "attachFile": "ファイルを添付",

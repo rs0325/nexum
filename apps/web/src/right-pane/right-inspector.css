@@ -276,6 +276,42 @@ a.nx-ri-row-title:hover {
   opacity: 0.85;
 }
 
+/* 稼働中がなく総件数だけを示す場合は件数ピルを控えめにする */
+.nx-ri-section:has(> .nx-collapsible .nx-ri-subagents[data-idle="true"]) > .nx-ri-section-header .nx-ri-pill {
+  background: var(--nx-surface-hover);
+  color: var(--nx-text-muted);
+}
+
+.nx-ri-task-heading {
+  margin: var(--nx-space-1) 4px 2px;
+  color: var(--nx-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.nx-ri-task-title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.nx-ri-task-status {
+  flex-shrink: 0;
+  color: var(--nx-text-muted);
+  font-size: 11px;
+}
+
+.nx-ri-task[data-task-status="pending"] .tone-dot {
+  box-sizing: border-box;
+  border: 1px solid var(--tone);
+  background: transparent;
+}
+
+.nx-ri-task[data-task-status="done"] .nx-ri-task-title,
+.nx-ri-task[data-task-status="skipped"] .nx-ri-task-title {
+  color: var(--nx-text-muted);
+}
+
 .nx-ri-ov-status {
   flex-shrink: 0;
   padding: 0 6px;

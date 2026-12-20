@@ -1242,6 +1242,19 @@
     "noWorkspaceHint": "Workspace-specific items are unavailable for sessions without a workspace.",
     "peerTerminalHint": "This session runs on the connected PC {{name}}. Terminals cannot be started from here."
   },
+  "inspector": {
+    "subagents": {
+      "tasksHeading": "Tasks ({{done}}/{{total}})",
+      "toolSubagent": "Subagent",
+      "taskStatus": {
+        "in_progress": "In progress",
+        "pending": "Pending",
+        "done": "Done",
+        "skipped": "Skipped",
+        "failed": "Failed"
+      }
+    }
+  },
   "composer": {
     "placeholder": "Ask anything. @ for files, $ for skills, / for commands",
     "attachFile": "Attach file",
