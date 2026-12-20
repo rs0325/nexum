@@ -1,4 +1,4 @@
-import { type ReactNode, useLayoutEffect, useRef } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import "./collapsible.css";
 
 export interface CollapsibleProps {
@@ -7,6 +7,8 @@ export interface CollapsibleProps {
   className?: string;
   innerClassName?: string;
   id?: string;
+  /** 初回展開まで子要素をマウントしない遅延モード。一度開いた後は閉アニメーションのため DOM を保持する。 */
+  lazy?: boolean;
 }
 
 /**
@@ -22,8 +24,14 @@ export function Collapsible({
   className,
   innerClassName,
   id,
+  lazy = false,
 }: CollapsibleProps) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const [hasOpened, setHasOpened] = useState(open);
+
+  if (open && !hasOpened) {
+    setHasOpened(true);
+  }
 
   useLayoutEffect(() => {
     const el = rootRef.current;
@@ -36,6 +44,7 @@ export function Collapsible({
     }
   }, [open]);
 
+  const shouldRenderChildren = !lazy || open || hasOpened;
   const rootClass = className ? `nx-collapsible ${className}` : "nx-collapsible";
   const innerClass = innerClassName
     ? `nx-collapsible-inner ${innerClassName}`
@@ -49,7 +58,7 @@ export function Collapsible({
       data-open={open ? "true" : "false"}
       aria-hidden={open ? "false" : "true"}
     >
-      <div className={innerClass}>{children}</div>
+      <div className={innerClass}>{shouldRenderChildren ? children : null}</div>
     </div>
   );
 }

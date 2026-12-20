@@ -21,7 +21,13 @@ import i18n from "../i18n";
 import { reloadKeybindsForTests, setKeybind, type KeyCombo } from "../keybindings/keybindStore";
 import { DaemonRpcError } from "../daemon-client/http";
 import type { PaneActions, SessionShellActions } from "../views/dockTypes";
-import { AgentSessionPanel, groupTurnParts, type SessionRecoveryShellActions, WorkProgressGroup } from "./AgentSessionPanel";
+import {
+  AgentSessionPanel,
+  groupTurnParts,
+  summarizeArguments,
+  type SessionRecoveryShellActions,
+  WorkProgressGroup,
+} from "./AgentSessionPanel";
 import { deferred, mountPanel } from "./remoteTestSupport";
 
 function session(id: string, driverId: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
@@ -1418,6 +1424,7 @@ describe("AgentSessionPanel", () => {
     expect(region.getAttribute("data-open")).toBe("false");
     expect(region.getAttribute("aria-hidden")).toBe("true");
     expect(region.hasAttribute("inert")).toBe(true);
+    expect(document.querySelector(".work-group-body")).toBeNull();
     expect(screen.getByText("結果です")).toBeTruthy();
 
     fireEvent.click(toggle);
@@ -1426,8 +1433,13 @@ describe("AgentSessionPanel", () => {
     expect(region.getAttribute("data-open")).toBe("true");
     expect(region.hasAttribute("inert")).toBe(false);
     const body = document.querySelector<HTMLElement>(".work-group-body")!;
-    expect(body.querySelector(".thought-body")!.textContent).toBe("まず構成を確認する");
+    expect(body.querySelector(".thought-body")).toBeNull();
+    expect(body.querySelector(".tool-body")).toBeNull();
     expect([...body.querySelectorAll(".tool-name")].map((el) => el.textContent)).toEqual(["Bash", "Read"]);
+
+    fireEvent.click(within(body).getByRole("button", { name: "思考プロセス" }));
+    expect(body.querySelector(".thought-body")!.textContent).toBe("まず構成を確認する");
+    fireEvent.click(within(body).getByRole("button", { name: /Read/ }));
     expect(body.textContent).toContain("README の内容");
   });
 
@@ -1658,12 +1670,16 @@ describe("AgentSessionPanel", () => {
     async (status) => {
       const intervals = vi.spyOn(globalThis, "setInterval");
       await mount("claude-cli", { overrides: { status }, events: backgroundToolEvents() });
-      const badges = () => [...document.querySelectorAll(".tool-card .tool-badge")].map((el) => el.textContent);
-      await waitFor(() => expect(badges()).toEqual(["キャンセル済み", "成功"]));
+      await waitFor(() => expect(document.querySelector(".work-group-toggle")).not.toBeNull());
+      const workGroupToggle = document.querySelector(".work-group-toggle")!;
       expect(document.querySelector(".work-pulse")).toBeNull();
-      expect(document.querySelector(".work-group-toggle")!.getAttribute("aria-expanded")).toBe("false");
+      expect(workGroupToggle.getAttribute("aria-expanded")).toBe("false");
       expect(document.querySelector(".timeline")!.textContent).not.toContain("作業中");
       expect(intervals.mock.calls.filter(([, delay]) => delay === 1000)).toEqual([]);
+
+      fireEvent.click(workGroupToggle);
+      const badges = () => [...document.querySelectorAll(".tool-card .tool-badge")].map((el) => el.textContent);
+      expect(badges()).toEqual(["キャンセル済み", "成功"]);
     },
   );
 
@@ -2429,6 +2445,88 @@ describe("AgentSessionPanel", () => {
 
       await waitFor(() => expect(screen.getByRole("button", { name: /^作業中 / })).toBeTruthy());
       expect(document.querySelector(".agent-header .tone-badge")?.textContent).toBe("実行中");
+    });
+  });
+
+  describe("大量ツール・巨大引数の描画最適化", () => {
+    it("WorkProgressGroup は 40 件超のパーツで末尾 40 件のみを初期描画し、80 件単位で段階展開する", () => {
+      const total = 130;
+      const parts: Extract<AssistantTurnPart, { kind: "thought" | "tool" }>[] = [];
+      const toolCalls: Record<string, ToolCallView> = {};
+      for (let i = 0; i < total; i++) {
+        const callId = `c${i}`;
+        parts.push({ kind: "tool", callId });
+        toolCalls[callId] = {
+          callId,
+          toolName: `Tool${i}`,
+          argumentsJson: "{}",
+          output: "",
+          status: "ok",
+        };
+      }
+
+      render(<WorkProgressGroup parts={parts} toolCalls={toolCalls} live={false} />);
+      fireEvent.click(document.querySelector(".work-group-toggle")!);
+
+      const body = document.querySelector<HTMLElement>(".work-group-body")!;
+      const renderedNames = () => [...body.querySelectorAll(".tool-name")].map((el) => el.textContent);
+      const loadOlderBtn = () => body.querySelector<HTMLButtonElement>('[data-load-older-work-parts="true"]');
+
+      expect(renderedNames()).toHaveLength(40);
+      expect(renderedNames()[0]).toBe("Tool90");
+      expect(renderedNames()[39]).toBe("Tool129");
+      expect(loadOlderBtn()?.textContent).toBe("以前の 90 件を表示");
+
+      fireEvent.click(loadOlderBtn()!);
+      expect(renderedNames()).toHaveLength(120);
+      expect(renderedNames()[0]).toBe("Tool10");
+      expect(loadOlderBtn()?.textContent).toBe("以前の 10 件を表示");
+
+      fireEvent.click(loadOlderBtn()!);
+      expect(renderedNames()).toHaveLength(130);
+      expect(renderedNames()[0]).toBe("Tool0");
+      expect(loadOlderBtn()).toBeNull();
+    });
+
+    it("WorkProgressGroup は 40 件以下のパーツでは段階展開ボタンを出さず全件描画する", () => {
+      const parts = Array.from({ length: 40 }, (_, i) => ({ kind: "tool" as const, callId: `c${i}` }));
+      const toolCalls: Record<string, ToolCallView> = {};
+      for (let i = 0; i < 40; i++) {
+        toolCalls[`c${i}`] = { callId: `c${i}`, toolName: `Tool${i}`, argumentsJson: "{}", output: "", status: "ok" };
+      }
+
+      render(<WorkProgressGroup parts={parts} toolCalls={toolCalls} live={false} />);
+      fireEvent.click(document.querySelector(".work-group-toggle")!);
+
+      expect(document.querySelectorAll(".work-group-body .tool-name")).toHaveLength(40);
+      expect(document.querySelector('[data-load-older-work-parts="true"]')).toBeNull();
+    });
+
+    it("summarizeArguments は 16 KB 超の巨大 JSON でも優先順・エスケープ・末尾フォールバックを保って要約する", () => {
+      const largeBody = "x".repeat(20_000);
+      const parseSpy = vi.spyOn(JSON, "parse");
+
+      // 先頭スライスに優先キーがある場合は巨大 JSON 全文を JSON.parse せず高速抽出する
+      const headFast = JSON.stringify({
+        command: "ls",
+        description: "先頭\n  \"説明\"",
+        content: largeBody,
+      });
+      expect(summarizeArguments(headFast)).toBe('先頭 "説明"');
+      expect(parseSpy.mock.calls.every(([arg]) => (arg as string).length < 4_096)).toBe(true);
+
+      parseSpy.mockClear();
+      // 先頭 4096 文字以内にキーが無い場合は従来通り JSON.parse へフォールバックする
+      const tailFallback = JSON.stringify({
+        content: largeBody,
+        path: "/tail/file.ts",
+      });
+      expect(summarizeArguments(tailFallback)).toBe("/tail/file.ts");
+      expect(parseSpy).toHaveBeenCalledWith(tailFallback);
+
+      // 不正な巨大 JSON は空文字を返す
+      expect(summarizeArguments(`{"content":"${largeBody}`)).toBe("");
+      parseSpy.mockRestore();
     });
   });
 });

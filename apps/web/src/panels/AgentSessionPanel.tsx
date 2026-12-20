@@ -214,7 +214,39 @@ const SUMMARY_ARGUMENTS = [
   "query",
 ];
 
-function summarizeArguments(argumentsJson: string): string {
+const LARGE_ARGUMENTS_JSON_THRESHOLD = 16_384;
+const LARGE_ARGUMENTS_HEAD_SLICE = 4_096;
+const SUMMARY_ARGUMENT_PATTERNS = SUMMARY_ARGUMENTS.map(
+  (key) => new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`),
+);
+
+function summarizeLargeArgumentsHead(argumentsJson: string): string | null {
+  const head = argumentsJson.slice(0, LARGE_ARGUMENTS_HEAD_SLICE);
+  if (!head.trimStart().startsWith("{")) {
+    return null;
+  }
+  for (const pattern of SUMMARY_ARGUMENT_PATTERNS) {
+    const match = pattern.exec(head);
+    if (!match) continue;
+    try {
+      const value = JSON.parse(`"${match[1]}"`) as unknown;
+      if (typeof value === "string" && /\S/.test(value)) {
+        return toOneLinePreview(value, 80);
+      }
+    } catch {
+      // 不正エスケープ等は通常の JSON.parse 経路へフォールバックする
+    }
+  }
+  return null;
+}
+
+export function summarizeArguments(argumentsJson: string): string {
+  if (argumentsJson.length > LARGE_ARGUMENTS_JSON_THRESHOLD) {
+    const fastSummary = summarizeLargeArgumentsHead(argumentsJson);
+    if (fastSummary !== null) {
+      return fastSummary;
+    }
+  }
   try {
     const args = JSON.parse(argumentsJson) as Record<string, unknown> | null;
     const value = SUMMARY_ARGUMENTS.map((key) => args?.[key]).find(
@@ -230,7 +262,7 @@ function summarizeArguments(argumentsJson: string): string {
  * 実行中だけ自動で開き、手動で開閉した後はその状態を優先する。
  * `live` でない区間に残った `running` は、完了通知が欠落したものとして中断表示にする。
  */
-function ToolCallCard({ call, live }: { call: ToolCallView; live: boolean }) {
+const ToolCallCard = memo(function ToolCallCard({ call, live }: { call: ToolCallView; live: boolean }) {
   const { t } = useTranslation();
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const isRunning = live && call.status === "running";
@@ -264,7 +296,7 @@ function ToolCallCard({ call, live }: { call: ToolCallView; live: boolean }) {
           {t(label)}
         </span>
       </button>
-      <Collapsible open={open} id={bodyId}>
+      <Collapsible open={open} id={bodyId} lazy>
         <div className="tool-body">
           <span className="tool-label">{t("agent.toolArguments")}</span>
           <pre className="code">{call.argumentsJson}</pre>
@@ -278,10 +310,10 @@ function ToolCallCard({ call, live }: { call: ToolCallView; live: boolean }) {
       </Collapsible>
     </div>
   );
-}
+});
 
 /** 進行中の最新思考（`live`）だけ自動で開き、手動で開閉した後はその状態を優先する。 */
-function ThoughtCard({ text, live }: { text: string; live: boolean }) {
+const ThoughtCard = memo(function ThoughtCard({ text, live }: { text: string; live: boolean }) {
   const { t } = useTranslation();
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const open = userOpen ?? live;
@@ -303,12 +335,12 @@ function ThoughtCard({ text, live }: { text: string; live: boolean }) {
           </span>
         )}
       </button>
-      <Collapsible open={open} id={bodyId}>
+      <Collapsible open={open} id={bodyId} lazy>
         <div className="thought-body">{text}</div>
       </Collapsible>
     </div>
   );
-}
+});
 
 /** セッション全体の一括開閉指示。`version` が変わったときだけ各メッセージの個別状態を上書きする。 */
 interface CollapseCommand {
@@ -439,7 +471,7 @@ function UserMessage({
           </button>
         </div>
       </div>
-      <Collapsible open={open} id={bodyId}>
+      <Collapsible open={open} id={bodyId} lazy>
         <div className="message-body">{text}</div>
       </Collapsible>
     </div>
@@ -521,6 +553,9 @@ function WorkingIndicator({ startedAtMs }: { startedAtMs: number }) {
   );
 }
 
+const INITIAL_VISIBLE_WORK_PARTS = 40;
+const OLDER_WORK_PARTS_CHUNK = 80;
+
 /**
  * 作業経過（思考・ツール実行）の折りたたみ表示。実行中は開いて経過秒数を、完了後は閉じて作業時間を示す。
  * 手動で開閉した後はその状態を優先する。時刻が分からない場合は思考・ツールの件数で要約する。
@@ -545,6 +580,7 @@ export function WorkProgressGroup({
 }) {
   const { t, i18n } = useTranslation();
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_WORK_PARTS);
   const bodyId = useId();
   const startedAtMs = parts[0].startedAtMs ?? fallbackStartedAtMs;
   const finishTimes = parts.flatMap((part) => (part.updatedAtMs === undefined ? [] : [part.updatedAtMs]));
@@ -582,6 +618,9 @@ export function WorkProgressGroup({
         : t("agent.workedMinutesSeconds", { minutes: Math.floor(total / 60), seconds: total % 60 });
   }
 
+  const hiddenPartsCount = Math.max(0, parts.length - visibleLimit);
+  const visibleParts = hiddenPartsCount > 0 ? parts.slice(hiddenPartsCount) : parts;
+
   return (
     <div className="work-group" data-live={activelyLive} data-waiting={live && waitingForAttention ? "true" : undefined}>
       <button
@@ -604,15 +643,26 @@ export function WorkProgressGroup({
           </span>
         )}
       </button>
-      <Collapsible open={open} id={bodyId}>
+      <Collapsible open={open} id={bodyId} lazy>
         <div className="work-group-body">
-          {parts.map((part, index) => {
+          {hiddenPartsCount > 0 && (
+            <button
+              type="button"
+              className="button"
+              data-load-older-work-parts="true"
+              onClick={() => setVisibleLimit((prev) => prev + OLDER_WORK_PARTS_CHUNK)}
+            >
+              {t("agent.loadOlderTurns", { count: hiddenPartsCount })}
+            </button>
+          )}
+          {visibleParts.map((part, index) => {
+            const absoluteIndex = hiddenPartsCount + index;
             if (part.kind === "thought") {
               return (
                 <ThoughtCard
-                  key={`thought:${index}`}
+                  key={`thought:${absoluteIndex}`}
                   text={part.text}
-                  live={activelyLive && isTailSegment && index === parts.length - 1}
+                  live={activelyLive && isTailSegment && absoluteIndex === parts.length - 1}
                 />
               );
             }
@@ -723,7 +773,7 @@ function AssistantMessage({
           )}
         </button>
       </div>
-      <Collapsible open={open} id={bodyId} innerClassName="message-sections">
+      <Collapsible open={open} id={bodyId} innerClassName="message-sections" lazy>
         {segments.length === 0 && effectiveTurnRunning && !waitingForAttention && workingStartedAtMs !== undefined && (
           <WorkingIndicator startedAtMs={workingStartedAtMs} />
         )}
@@ -1564,7 +1614,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const effectivelyRunning = running || sendInFlight;
   const waitingForAttention = running && tone === "attention";
   const activelyWorking = running && tone === "running";
-  const usage = timeline ? totalUsage(timeline) : null;
+  const usage = useMemo(() => (timeline ? totalUsage(timeline) : null), [timeline]);
   const contextUsage = timeline ? latestContextUsage(timeline) : null;
   const harnessModel = parseHarnessModelOverride(session.driver_id, session.model_override);
   const activeDriver = drivers.find((driver) => driver.driver_id === session.driver_id);
