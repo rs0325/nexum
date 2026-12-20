@@ -609,3 +609,204 @@ async fn ws認証優先とheartbeat単調増加およびアクティブ接続中
 
     let _ = fs::remove_dir_all(data_dir);
 }
+
+#[tokio::test]
+async fn session_events_http_raw_valueと末尾ページングおよび2mib上限が機能する() {
+    let cfg = test_config("session-events-raw");
+    let data_dir = cfg.data_dir.clone();
+    let db_path = data_dir.join("state.db");
+
+    // デーモン起動前に SQLite へ複数ターン + 大容量イベントを投入する
+    let storage = nexum_storage::SqliteStorage::open(&db_path)
+        .await
+        .expect("open state.db");
+    let ws = nexum_contracts::WorkspaceRecord {
+        workspace_id: "ws_ev_raw".to_owned(),
+        name: "WS Raw".to_owned(),
+        root_path: data_dir.to_string_lossy().into_owned(),
+        is_git_repo: false,
+        dock_layout_json: None,
+        sort_order: 0,
+        is_collapsed: false,
+        is_scratch: Some(false),
+        root_missing: None,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+    storage.create_workspace(&ws).await.expect("create ws");
+    let target = nexum_contracts::ExecutionTarget::Local {
+        working_dir: ws.root_path.clone(),
+    };
+    let ses = nexum_contracts::SessionSummary {
+        session_id: "ses_ev_raw".to_owned(),
+        workspace_id: ws.workspace_id.clone(),
+        driver_id: "mock".to_owned(),
+        external_session_id: None,
+        parent_session_id: None,
+        title: "Raw Events Session".to_owned(),
+        status: nexum_contracts::SessionStatus::Idle,
+        target: target.clone(),
+        worktree_path: None,
+        model_override: None,
+        reasoning_effort: None,
+        permission_mode: Some(nexum_contracts::PermissionMode::ApprovalRequired),
+        project_id: None,
+        sort_order: 0,
+        project_sort_order: 0,
+        completed_at_ms: None,
+        last_turn_started_at_ms: None,
+        last_output_at_ms: None,
+        harness_name: None,
+        harness_role: None,
+        workflow_run_id: None,
+        workflow_stage_id: None,
+        last_error: None,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    };
+    storage
+        .create_session(&ses, &target, None, None)
+        .await
+        .expect("create session");
+
+    let large_chunk = "x".repeat(1_200_000);
+    let seed_events = vec![
+        (
+            1u64,
+            Some("t1"),
+            nexum_contracts::NormalizedAgentEvent::UserMessage {
+                turn_id: "t1".to_owned(),
+                content: "turn 1".to_owned(),
+                attachments: None,
+            },
+        ),
+        (
+            2u64,
+            Some("t1"),
+            nexum_contracts::NormalizedAgentEvent::TurnFinished {
+                turn_id: "t1".to_owned(),
+                stop_reason: nexum_contracts::TurnStopReason::Completed,
+            },
+        ),
+        (
+            3u64,
+            Some("t2"),
+            nexum_contracts::NormalizedAgentEvent::TextDelta {
+                turn_id: "t2".to_owned(),
+                delta: large_chunk.clone(),
+            },
+        ),
+        (
+            4u64,
+            Some("t2"),
+            nexum_contracts::NormalizedAgentEvent::TextDelta {
+                turn_id: "t2".to_owned(),
+                delta: large_chunk,
+            },
+        ),
+    ];
+    for (seq_id, turn_id, ev) in seed_events {
+        let persisted = nexum_contracts::PersistedSessionEvent {
+            seq_id,
+            session_id: ses.session_id.clone(),
+            turn_id: turn_id.map(str::to_owned),
+            event: ev.clone(),
+            created_at_ms: 1_000 + seq_id,
+        };
+        let env = WsServerEnvelope {
+            seq_id,
+            timestamp_ms: 1_000 + seq_id,
+            event: DaemonEvent::AgentEvent {
+                session_id: ses.session_id.clone(),
+                event: ev,
+            },
+        };
+        storage
+            .append_session_event_with_replay(&persisted, &env)
+            .await
+            .expect("append seed event");
+    }
+    storage.close().await;
+
+    let daemon = start_test_daemon(cfg).await.expect("start daemon");
+
+    // 1. tail_items = 1 -> t2 (seq 3, 4) が対象だが 2 MiB 上限により seq 3 のみ返却 + has_more = true
+    let req1 = JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: json!(1),
+        method: "session.events".to_owned(),
+        params: Some(json!({
+            "session_id": "ses_ev_raw",
+            "tail_items": 1,
+            "limit": 100
+        })),
+    };
+    let resp1 = post_rpc(daemon.addr, Some(&daemon.token), &req1).await;
+    assert_eq!(resp1.status, 200);
+    assert_eq!(resp1.header_value("content-type"), Some("application/json"));
+    let parsed1: JsonRpcResponse = serde_json::from_str(&resp1.body).expect("parse resp1");
+    assert!(parsed1.error.is_none());
+    let res1: nexum_contracts::SessionEventsResult =
+        serde_json::from_value(parsed1.result.expect("result1")).expect("decode result1");
+    assert_eq!(
+        res1.events.iter().map(|e| e.seq_id).collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert!(res1.has_more);
+    assert_eq!(res1.older_item_count, Some(1));
+    assert_eq!(res1.oldest_seq_id, Some(3));
+
+    // 2. after_seq_id = 3 で残りの seq 4 を順方向継続取得（旧形式互換で older_item_count / oldest_seq_id は省略）
+    let req2 = JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: json!(2),
+        method: "session.events".to_owned(),
+        params: Some(json!({
+            "session_id": "ses_ev_raw",
+            "after_seq_id": 3,
+            "limit": 100
+        })),
+    };
+    let resp2 = post_rpc(daemon.addr, Some(&daemon.token), &req2).await;
+    assert_eq!(resp2.status, 200);
+    let parsed2: JsonRpcResponse = serde_json::from_str(&resp2.body).expect("parse resp2");
+    let raw_result2 = parsed2.result.expect("result2");
+    assert!(raw_result2.get("older_item_count").is_none());
+    assert!(raw_result2.get("oldest_seq_id").is_none());
+    let res2: nexum_contracts::SessionEventsResult =
+        serde_json::from_value(raw_result2).expect("decode result2");
+    assert_eq!(
+        res2.events.iter().map(|e| e.seq_id).collect::<Vec<_>>(),
+        vec![4]
+    );
+    assert!(!res2.has_more);
+
+    // 3. before_seq_id = 3, tail_items = 1 で過去ターン t1 (seq 1, 2) を取得
+    let req3 = JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: json!(3),
+        method: "session.events".to_owned(),
+        params: Some(json!({
+            "session_id": "ses_ev_raw",
+            "before_seq_id": 3,
+            "tail_items": 1,
+            "limit": 100
+        })),
+    };
+    let resp3 = post_rpc(daemon.addr, Some(&daemon.token), &req3).await;
+    assert_eq!(resp3.status, 200);
+    let parsed3: JsonRpcResponse = serde_json::from_str(&resp3.body).expect("parse resp3");
+    let res3: nexum_contracts::SessionEventsResult =
+        serde_json::from_value(parsed3.result.expect("result3")).expect("decode result3");
+    assert_eq!(
+        res3.events.iter().map(|e| e.seq_id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(!res3.has_more);
+    assert_eq!(res3.older_item_count, Some(0));
+    assert_eq!(res3.oldest_seq_id, Some(1));
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("wait shutdown");
+    let _ = fs::remove_dir_all(data_dir);
+}

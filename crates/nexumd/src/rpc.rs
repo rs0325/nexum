@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use nexum_contracts::{
     AttentionCreateTaskParams, AttentionCreateTaskResult, AttentionDecision,
@@ -26,18 +26,17 @@ use nexum_contracts::{
     SecretListProviderKeysParams, SecretListProviderKeysResult, SecretSetProviderKeyParams,
     SecretSetProviderKeyResult, SessionCancelTurnParams, SessionCancelTurnResult,
     SessionCompactParams, SessionCompactResult, SessionCompactionsParams, SessionCompactionsResult,
-    SessionCreateParams, SessionEventsParams, SessionEventsResult, SessionListParams,
-    SessionListResult, SessionSearchParams, SessionSearchResult, SessionSendTurnParams,
-    SessionStatus, SessionSteerParams, SessionStopParams, SessionStopResult, SessionSummary,
-    SystemInfoResult, SystemPingResult, SystemProcessTerminateParams,
-    SystemResourcesSnapshotParams, SystemShutdownParams, SystemShutdownResult,
-    WorkflowCancelParams, WorkflowCancelResult, WorkflowEdge, WorkflowEdgeKind, WorkflowListParams,
-    WorkflowListResult, WorkflowNode, WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult,
-    WorkflowStatusParams, WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams,
-    WorkspaceDeleteResult, WorkspaceListResult, WorkspaceRebindParams, WorkspaceRecord,
-    WorkspaceUpdateLayoutParams, WorkspaceUpdateLayoutResult, WorktreeCreateParams,
-    WorktreeDiffParams, WorktreeListParams, WorktreeListResult, WorktreeRemoveParams,
-    WorktreeRemoveResult, rpc_methods,
+    SessionCreateParams, SessionEventsParams, SessionListParams, SessionListResult,
+    SessionSearchParams, SessionSearchResult, SessionSendTurnParams, SessionStatus,
+    SessionSteerParams, SessionStopParams, SessionStopResult, SessionSummary, SystemInfoResult,
+    SystemPingResult, SystemProcessTerminateParams, SystemResourcesSnapshotParams,
+    SystemShutdownParams, SystemShutdownResult, WorkflowCancelParams, WorkflowCancelResult,
+    WorkflowEdge, WorkflowEdgeKind, WorkflowListParams, WorkflowListResult, WorkflowNode,
+    WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult, WorkflowStatusParams,
+    WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceDeleteResult,
+    WorkspaceListResult, WorkspaceRebindParams, WorkspaceRecord, WorkspaceUpdateLayoutParams,
+    WorkspaceUpdateLayoutResult, WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams,
+    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, rpc_methods,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::secrets::{SecretStoreError, SecretString, validate_provider_id};
@@ -49,6 +48,7 @@ use nexum_harness::prompt::{PromptBuildInput, build_system_prompt, resolve_model
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::orchestrator::{OrchestratorError, path_is_within, paths_equal};
 use crate::{AppState, ShutdownMode, auth};
@@ -56,6 +56,32 @@ use crate::{AppState, ShutdownMode, auth};
 const MAX_DOCK_LAYOUT_BYTES: usize = 1024 * 1024;
 const DEFAULT_SESSION_EVENTS_LIMIT: u32 = 2000;
 const DEFAULT_SEARCH_LIMIT: u32 = 50;
+
+enum RpcOutput {
+    Value(Value),
+    Raw(Box<RawValue>),
+}
+
+impl RpcOutput {
+    fn into_value(self) -> Result<Value, RpcError> {
+        match self {
+            Self::Value(value) => Ok(value),
+            Self::Raw(raw) => serde_json::from_str(raw.get()).map_err(|err| {
+                RpcError::new(
+                    ErrorCode::InternalError,
+                    format!("failed to parse raw RPC output: {err}"),
+                )
+            }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RawJsonRpcSuccessResponse<'a> {
+    jsonrpc: &'static str,
+    id: &'a Value,
+    result: &'a RawValue,
+}
 
 #[derive(Debug)]
 pub(crate) struct RpcError {
@@ -197,12 +223,43 @@ pub(crate) async fn handle_rpc(
     }
 
     let result = dispatch_method(&state, &auth_ctx, &req.method, req.params).await;
-    let response = match result {
-        Ok(value) => JsonRpcResponse::ok(req.id, value),
-        Err(err) => JsonRpcResponse::err(req.id, err.code, err.message, None),
-    };
-
-    (StatusCode::OK, Json(response)).into_response()
+    match result {
+        Ok(RpcOutput::Value(value)) => {
+            (StatusCode::OK, Json(JsonRpcResponse::ok(req.id, value))).into_response()
+        }
+        Ok(RpcOutput::Raw(raw)) => {
+            let envelope = RawJsonRpcSuccessResponse {
+                jsonrpc: JSONRPC_VERSION,
+                id: &req.id,
+                result: raw.as_ref(),
+            };
+            match serde_json::to_vec(&envelope) {
+                Ok(body) => (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    body,
+                )
+                    .into_response(),
+                Err(err) => {
+                    let resp = JsonRpcResponse::err(
+                        req.id,
+                        ErrorCode::InternalError,
+                        format!("failed to serialize raw response: {err}"),
+                        None,
+                    );
+                    (StatusCode::OK, Json(resp)).into_response()
+                }
+            }
+        }
+        Err(err) => (
+            StatusCode::OK,
+            Json(JsonRpcResponse::err(req.id, err.code, err.message, None)),
+        )
+            .into_response(),
+    }
 }
 
 /// ピア WS トンネル経由で受信した RPC を、厳格アローリスト + ループ防止付きでローカル実行する。
@@ -217,7 +274,9 @@ pub(crate) async fn dispatch_local_peer_rpc(
             format!("method '{method}' is not allowed over peer tunnel"),
         ));
     }
-    dispatch_method_core(state, &auth::AuthContext::Loopback, method, params).await
+    dispatch_method_core(state, &auth::AuthContext::Loopback, method, params)
+        .await?
+        .into_value()
 }
 
 fn require_loopback_peer_group_admin(
@@ -238,7 +297,7 @@ async fn dispatch_method(
     auth_ctx: &auth::AuthContext,
     method: &str,
     params: Option<Value>,
-) -> Result<Value, RpcError> {
+) -> Result<RpcOutput, RpcError> {
     if let Some((target_peer_id, rewritten_params)) =
         crate::peer_group::extract_and_rewrite_peer_rpc_params(method, &params)?
     {
@@ -246,13 +305,14 @@ async fn dispatch_method(
             .peer_group
             .forward_rpc(state, &target_peer_id, method, rewritten_params)
             .await?;
-        return crate::peer_group::rescope_peer_rpc_result(&target_peer_id, raw_result);
+        return crate::peer_group::rescope_peer_rpc_result(&target_peer_id, raw_result)
+            .map(RpcOutput::Value);
     }
 
     // v1.6: デスクトップ PC グループ接続（ローカル管理 RPC のみ。ピアトンネルからは到達不可）
     match method {
         nexum_contracts::peer_group::rpc_methods::PEER_GROUP_STATUS => {
-            return to_json_value(state.peer_group.rpc_status(state).await?);
+            return to_json_value(state.peer_group.rpc_status(state).await?).map(RpcOutput::Value);
         }
         nexum_contracts::peer_group::rpc_methods::PEER_GROUP_CREATE => {
             require_loopback_peer_group_admin(auth_ctx, method)?;
@@ -261,7 +321,8 @@ async fn dispatch_method(
                     .peer_group
                     .rpc_create(state, parse_params(params)?)
                     .await?,
-            );
+            )
+            .map(RpcOutput::Value);
         }
         nexum_contracts::peer_group::rpc_methods::PEER_GROUP_UPDATE_SETTINGS => {
             require_loopback_peer_group_admin(auth_ctx, method)?;
@@ -270,7 +331,8 @@ async fn dispatch_method(
                     .peer_group
                     .rpc_update_settings(state, parse_params(params)?)
                     .await?,
-            );
+            )
+            .map(RpcOutput::Value);
         }
         nexum_contracts::peer_group::rpc_methods::PEER_GROUP_CREATE_INVITE => {
             require_loopback_peer_group_admin(auth_ctx, method)?;
@@ -279,7 +341,8 @@ async fn dispatch_method(
                     .peer_group
                     .rpc_create_invite(state, parse_optional_params(params)?)
                     .await?,
-            );
+            )
+            .map(RpcOutput::Value);
         }
         nexum_contracts::peer_group::rpc_methods::PEER_GROUP_JOIN => {
             require_loopback_peer_group_admin(auth_ctx, method)?;
@@ -288,11 +351,12 @@ async fn dispatch_method(
                     .peer_group
                     .rpc_join(state, parse_params(params)?)
                     .await?,
-            );
+            )
+            .map(RpcOutput::Value);
         }
         nexum_contracts::peer_group::rpc_methods::PEER_GROUP_LEAVE => {
             require_loopback_peer_group_admin(auth_ctx, method)?;
-            return to_json_value(state.peer_group.rpc_leave(state).await?);
+            return to_json_value(state.peer_group.rpc_leave(state).await?).map(RpcOutput::Value);
         }
         nexum_contracts::peer_group::rpc_methods::PEER_GROUP_REVOKE_MEMBER => {
             require_loopback_peer_group_admin(auth_ctx, method)?;
@@ -301,11 +365,13 @@ async fn dispatch_method(
                     .peer_group
                     .rpc_revoke_member(state, parse_params(params)?)
                     .await?,
-            );
+            )
+            .map(RpcOutput::Value);
         }
         nexum_contracts::peer_group::rpc_methods::PEER_GROUP_RECONNECT => {
             require_loopback_peer_group_admin(auth_ctx, method)?;
-            return to_json_value(state.peer_group.rpc_reconnect(state).await?);
+            return to_json_value(state.peer_group.rpc_reconnect(state).await?)
+                .map(RpcOutput::Value);
         }
         _ => {}
     }
@@ -314,6 +380,20 @@ async fn dispatch_method(
 }
 
 async fn dispatch_method_core(
+    state: &Arc<AppState>,
+    auth_ctx: &auth::AuthContext,
+    method: &str,
+    params: Option<Value>,
+) -> Result<RpcOutput, RpcError> {
+    if method == "session.events" {
+        return handle_session_events(state, parse_params(params)?).await;
+    }
+    dispatch_value_method(state, auth_ctx, method, params)
+        .await
+        .map(RpcOutput::Value)
+}
+
+async fn dispatch_value_method(
     state: &Arc<AppState>,
     auth_ctx: &auth::AuthContext,
     method: &str,
@@ -424,7 +504,6 @@ async fn dispatch_method_core(
         rpc_methods::SESSION_STEER => handle_session_steer(state, parse_params(params)?).await,
         "session.cancel_turn" => handle_session_cancel_turn(state, parse_params(params)?).await,
         "session.stop" => handle_session_stop(state, parse_params(params)?).await,
-        "session.events" => handle_session_events(state, parse_params(params)?).await,
         "session.search" => handle_session_search(state, parse_params(params)?).await,
 
         // ローカル PTY 管理
@@ -1730,7 +1809,7 @@ async fn handle_session_stop(
 async fn handle_session_events(
     state: &Arc<AppState>,
     params: SessionEventsParams,
-) -> Result<Value, RpcError> {
+) -> Result<RpcOutput, RpcError> {
     let session = state.storage.get_session(&params.session_id).await?;
     if session.is_none() {
         return Err(RpcError::new(
@@ -1740,12 +1819,25 @@ async fn handle_session_events(
     }
 
     let limit = params.limit.unwrap_or(DEFAULT_SESSION_EVENTS_LIMIT);
-    let (events, has_more) = state
+    let page = state
         .storage
-        .list_session_events(&params.session_id, params.after_seq_id, limit)
+        .list_session_events_raw(
+            &params.session_id,
+            params.after_seq_id,
+            params.before_seq_id,
+            params.tail_items,
+            limit,
+            nexum_storage::DEFAULT_SESSION_EVENTS_MAX_BYTES,
+        )
         .await?;
 
-    to_json_value(SessionEventsResult { events, has_more })
+    let raw = serde_json::value::to_raw_value(&page).map_err(|err| {
+        RpcError::new(
+            ErrorCode::InternalError,
+            format!("failed to serialize session events response: {err}"),
+        )
+    })?;
+    Ok(RpcOutput::Raw(raw))
 }
 
 async fn handle_session_search(

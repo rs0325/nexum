@@ -273,6 +273,8 @@ async fn wait_for_turn_finished(
             Some(SessionEventsParams {
                 session_id: session_id.to_owned(),
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(500),
             }),
         )
@@ -1539,6 +1541,8 @@ prompt_template = "Review A=[{{stages.impl_a.output}}] B=[{{stages.impl_b.output
         Some(SessionEventsParams {
             session_id: review_sid.to_owned(),
             after_seq_id: None,
+            before_seq_id: None,
+            tail_items: None,
             limit: Some(100),
         }),
     )
@@ -1907,6 +1911,8 @@ depends_on = []
             serde_json::to_value(SessionEventsParams {
                 session_id: session.session_id.clone(),
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(500),
             })
             .unwrap(),

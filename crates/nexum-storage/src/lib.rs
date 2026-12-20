@@ -27,6 +27,8 @@ use nexum_contracts::{
     WorkflowEdgeKind, WorkflowRunDetail, WorkflowRunStatus, WorkflowStageKind,
     WorkflowStageRunStatus, WorkflowStageRunSummary, WorkspaceRecord, WsServerEnvelope,
 };
+use serde::Serialize;
+use serde_json::value::RawValue;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
 
@@ -49,6 +51,8 @@ pub use usage::*;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: u32 = 8;
 const MAX_SESSION_EVENTS_LIMIT: u32 = 4000;
+/// `session.events` 1 ページあたりの既定累積ペイロード上限（2 MiB）。
+pub const DEFAULT_SESSION_EVENTS_MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REPLAY_LIMIT: u32 = 1000;
 const MAX_SEARCH_LIMIT: u32 = 100;
 const MAX_SEARCH_QUERY_CHARS: usize = 1024;
@@ -63,6 +67,37 @@ const SNIPPET_CONTEXT_CHARS: usize = 48;
 const RECOVERY_REASON: &str = "前回プロセス終了時に実行中だったため自動リカバリしました";
 const ATTENTION_RECOVERY_REASON: &str =
     "前回プロセス終了時に未解決だったため自動期限切れにしました";
+
+/// `NormalizedAgentEvent` へのデシリアライズを省いた生 JSON 形式の永続化済みセッションイベント。
+///
+/// `PersistedSessionEvent` と同一の JSON スキーマへシリアライズされる。
+#[derive(Debug, Clone, Serialize)]
+pub struct RawPersistedSessionEvent {
+    pub seq_id: u64,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub event: Box<RawValue>,
+    pub created_at_ms: u64,
+}
+
+/// `list_session_events_raw` のページ結果（`SessionEventsResult` と同一の JSON スキーマ）。
+#[derive(Debug, Clone, Serialize)]
+pub struct RawSessionEventsPage {
+    pub events: Vec<RawPersistedSessionEvent>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_item_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_seq_id: Option<u64>,
+}
+
+fn is_timeline_notice_kind(event_kind: &str) -> bool {
+    matches!(
+        event_kind,
+        "context_compacted" | "subagent_linked" | "session_error"
+    )
+}
 
 /// ワークフローステージ状態更新パラメータ。
 ///
@@ -1200,6 +1235,198 @@ impl SqliteStorage {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok((events, has_more))
+    }
+
+    /// セッションイベントを `RawValue` のまま取得する（末尾ターン境界スナップ & 累積バイト上限対応）。
+    ///
+    /// - `tail_items: Some(n)`（`n >= 1`）かつ `after_seq_id.is_none()` の場合、`event_json` を読まずに
+    ///   対象範囲を降順走査して末尾から `n` アイテム（ユニーク `turn_id` + タイムライン通知）を含む
+    ///   ターン先頭境界へ開始位置を合わせ、`older_item_count` と `oldest_seq_id` を算出する。
+    /// - 1 ページあたりの累積 `event_json` バイト数が `max_bytes` を超える手前（最低 1 件は必ず含める）で
+    ///   スライスし、残余があれば `has_more = true` を返す。
+    pub async fn list_session_events_raw(
+        &self,
+        session_id: &str,
+        after_seq_id: Option<u64>,
+        before_seq_id: Option<u64>,
+        tail_items: Option<u32>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<RawSessionEventsPage, StorageError> {
+        let clamped_limit = limit.clamp(1, MAX_SESSION_EVENTS_LIMIT);
+        let fetch_limit = i64::from(clamped_limit) + 1;
+        let before_i64 = before_seq_id
+            .map(|b| u64_to_i64(b, "before_seq_id"))
+            .transpose()?;
+
+        let mut start_seq_id_inclusive: Option<i64> = None;
+        let mut older_item_count: Option<u64> = None;
+        let mut oldest_seq_id: Option<u64> = None;
+
+        if after_seq_id.is_none()
+            && let Some(target_items) = tail_items.filter(|&n| n >= 1)
+        {
+            let target_items = target_items as usize;
+            let meta_rows: Vec<SessionEventMetaRow> = match before_i64 {
+                Some(before) => {
+                    sqlx::query_as(
+                        "SELECT seq_id, turn_id, event_kind \
+                         FROM session_events \
+                         WHERE session_id = ?1 AND seq_id < ?2 \
+                         ORDER BY seq_id DESC",
+                    )
+                    .bind(session_id)
+                    .bind(before)
+                    .fetch_all(&self.pool)
+                    .await?
+                }
+                None => {
+                    sqlx::query_as(
+                        "SELECT seq_id, turn_id, event_kind \
+                         FROM session_events \
+                         WHERE session_id = ?1 \
+                         ORDER BY seq_id DESC",
+                    )
+                    .bind(session_id)
+                    .fetch_all(&self.pool)
+                    .await?
+                }
+            };
+
+            if meta_rows.is_empty() {
+                return Ok(RawSessionEventsPage {
+                    events: Vec::new(),
+                    has_more: false,
+                    older_item_count: Some(0),
+                    oldest_seq_id: None,
+                });
+            }
+
+            let mut included_turns: HashSet<&str> = HashSet::new();
+            let mut item_count: usize = 0;
+            let mut boundary_idx: usize = 0;
+
+            for (idx, row) in meta_rows.iter().enumerate() {
+                if let Some(turn_id) = row.turn_id.as_deref() {
+                    if included_turns.contains(turn_id) {
+                        boundary_idx = idx;
+                    } else if item_count < target_items {
+                        included_turns.insert(turn_id);
+                        item_count += 1;
+                        boundary_idx = idx;
+                    }
+                } else if is_timeline_notice_kind(&row.event_kind) {
+                    if item_count < target_items {
+                        item_count += 1;
+                        boundary_idx = idx;
+                    }
+                } else if item_count < target_items {
+                    boundary_idx = idx;
+                }
+            }
+
+            // 境界内に含まれた turn_id が過去側へ再出現していれば境界を引き下げ、
+            // older と current の turn_id 集合が確実に互いに素になるまで閉じる。
+            let mut scanned_up_to = 0usize;
+            loop {
+                for row in &meta_rows[scanned_up_to..=boundary_idx] {
+                    if let Some(turn_id) = row.turn_id.as_deref() {
+                        included_turns.insert(turn_id);
+                    }
+                }
+                scanned_up_to = boundary_idx + 1;
+                let mut extended = boundary_idx;
+                for (idx, row) in meta_rows.iter().enumerate().skip(scanned_up_to) {
+                    if let Some(turn_id) = row.turn_id.as_deref()
+                        && included_turns.contains(turn_id)
+                    {
+                        extended = idx;
+                    }
+                }
+                if extended == boundary_idx {
+                    break;
+                }
+                boundary_idx = extended;
+            }
+
+            let mut older_turns: HashSet<&str> = HashSet::new();
+            let mut older_items: u64 = 0;
+            for row in meta_rows.iter().skip(boundary_idx + 1) {
+                if let Some(turn_id) = row.turn_id.as_deref() {
+                    if older_turns.insert(turn_id) {
+                        older_items += 1;
+                    }
+                } else if is_timeline_notice_kind(&row.event_kind) {
+                    older_items += 1;
+                }
+            }
+
+            older_item_count = Some(older_items);
+            if older_items == 0 {
+                start_seq_id_inclusive = Some(0);
+                let earliest_seq = meta_rows.last().expect("meta_rows is non-empty").seq_id;
+                oldest_seq_id = Some(i64_to_u64(earliest_seq, "session_events.seq_id")?);
+            } else {
+                let boundary_seq = meta_rows[boundary_idx].seq_id;
+                start_seq_id_inclusive = Some(boundary_seq);
+                oldest_seq_id = Some(i64_to_u64(boundary_seq, "session_events.seq_id")?);
+            }
+        }
+
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "SELECT seq_id, session_id, turn_id, event_json, created_at_ms \
+             FROM session_events \
+             WHERE session_id = ",
+        );
+        qb.push_bind(session_id);
+        if let Some(start) = start_seq_id_inclusive {
+            qb.push(" AND seq_id >= ");
+            qb.push_bind(start);
+        } else if let Some(after) = after_seq_id {
+            let after_i64 = u64_to_i64(after, "after_seq_id")?;
+            qb.push(" AND seq_id > ");
+            qb.push_bind(after_i64);
+        }
+        if let Some(before) = before_i64 {
+            qb.push(" AND seq_id < ");
+            qb.push_bind(before);
+        }
+        qb.push(" ORDER BY seq_id ASC LIMIT ");
+        qb.push_bind(fetch_limit);
+
+        let rows: Vec<SessionEventRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+
+        let mut events = Vec::with_capacity(rows.len().min(clamped_limit as usize));
+        let mut total_bytes: usize = 0;
+        let mut has_more = false;
+
+        for row in rows {
+            if events.len() >= clamped_limit as usize {
+                has_more = true;
+                break;
+            }
+            let event_bytes = row.event_json.len();
+            if !events.is_empty() && total_bytes.saturating_add(event_bytes) > max_bytes {
+                has_more = true;
+                break;
+            }
+            let raw_event = RawValue::from_string(row.event_json)?;
+            total_bytes = total_bytes.saturating_add(event_bytes);
+            events.push(RawPersistedSessionEvent {
+                seq_id: i64_to_u64(row.seq_id, "session_events.seq_id")?,
+                session_id: row.session_id,
+                turn_id: row.turn_id,
+                event: raw_event,
+                created_at_ms: i64_to_u64(row.created_at_ms, "session_events.created_at_ms")?,
+            });
+        }
+
+        Ok(RawSessionEventsPage {
+            events,
+            has_more,
+            older_item_count,
+            oldest_seq_id,
+        })
     }
 
     /// 指定ターンの `text_delta` イベントからテキスト片を `seq_id` 昇順で取得する（再アタッチ時の `assistant_buffers` 復元用）。
@@ -2554,6 +2781,13 @@ impl TryFrom<SessionRow> for SessionSummary {
             updated_at_ms: i64_to_u64(row.updated_at_ms, "sessions.updated_at_ms")?,
         })
     }
+}
+
+#[derive(FromRow)]
+struct SessionEventMetaRow {
+    seq_id: i64,
+    turn_id: Option<String>,
+    event_kind: String,
 }
 
 #[derive(FromRow)]

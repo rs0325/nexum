@@ -1270,6 +1270,14 @@ pub struct SessionEventsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub after_seq_id: Option<u64>,
+    /// 指定時は `seq_id < before_seq_id` を対象とする過去チャンク取得上限カーソル。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub before_seq_id: Option<u64>,
+    /// 指定時は対象範囲の末尾側から指定アイテム数（ユニーク `turn_id` + タイムライン通知）を含むターン先頭境界へ開始位置を合わせる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tail_items: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub limit: Option<u32>,
@@ -1280,6 +1288,14 @@ pub struct SessionEventsParams {
 pub struct SessionEventsResult {
     pub events: Vec<PersistedSessionEvent>,
     pub has_more: bool,
+    /// `tail_items` 適用時に開始境界より過去側に残っているタイムラインアイテム数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub older_item_count: Option<u64>,
+    /// 今回の対象範囲の開始境界 `seq_id`（次回の `before_seq_id` に渡すカーソル）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub oldest_seq_id: Option<u64>,
 }
 
 /// `session.search` RPC パラメータ型。

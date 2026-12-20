@@ -782,6 +782,8 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
             Some(SessionEventsParams {
                 session_id: session_a.session_id.clone(),
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(100),
             }),
         )
@@ -1240,6 +1242,8 @@ prompt_template = "WORKLOAD_B_STAGE_2 prev={{stages.stage-1.output}}"
         Some(SessionEventsParams {
             session_id: session_a.session_id.clone(),
             after_seq_id: None,
+            before_seq_id: None,
+            tail_items: None,
             limit: Some(500),
         }),
     )
@@ -1840,6 +1844,8 @@ default_decision = "allow"
         Some(SessionEventsParams {
             session_id: session.session_id.clone(),
             after_seq_id: None,
+            before_seq_id: None,
+            tail_items: None,
             limit: Some(200),
         }),
     )
@@ -2047,6 +2053,8 @@ default_decision = "allow"
             Some(SessionEventsParams {
                 session_id: session.session_id.clone(),
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(50),
             }),
         )
@@ -2187,6 +2195,8 @@ default_decision = "allow"
         Some(SessionEventsParams {
             session_id: session.session_id.clone(),
             after_seq_id: None,
+            before_seq_id: None,
+            tail_items: None,
             limit: Some(100),
         }),
     )
