@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { ContextMenuItem } from "../components/ContextMenu";
 import { ModelIcon } from "../components/ModelIcon";
 import { useAction } from "../components/useAction";
-import { formatPeerScopedId, parsePeerScopedId, type SessionTimeline, type ToolCallView } from "../core-store";
+import { formatPeerScopedId, parsePeerScopedId, type SessionTimeline, type ToolCallView, type TurnView } from "../core-store";
 import { formatSessionModelEffort } from "../model-meta/modelMeta";
 import { InspectorError, InspectorSection, RowMenuButton, useRowMenu } from "./InspectorSection";
 import { isSectionCollapsed, useRightPanePrefs } from "./rightPanePrefs";
@@ -89,6 +89,17 @@ const SNAPSHOT_TOOLS: Record<string, { list: string; title: string }> = {
   update_plan: { list: "plan", title: "step" },
 };
 
+const TASK_TOOL_NAMES = new Set(["update_steps", "TodoWrite", "todo_write", "update_plan", "TaskCreate", "TaskUpdate"]);
+const SUBAGENT_TOOL_NAMES = new Set(["invoke_subagent", "swarm", "Agent", "Task"]);
+const LIFECYCLE_TOOL_NAMES = new Set([
+  "manage_subagents",
+  "swarm",
+  "manage_task",
+  "TaskStop",
+  "KillShell",
+  "TaskOutput",
+  "BashOutput",
+]);
 const SHELL_TOOLS = new Set(["run_command", "Bash", "shell_exec", "exec_command", "command_execution"]);
 const WORKER_SCRIPT = /invoke_(?:agent|codex|api_worker)\.py\b/;
 const ASYNC_AGENT_LAUNCHED_RE = /\bAsync agent launched\b/i;
@@ -132,6 +143,14 @@ const TRACKING_JSON_KEYS = [
 ];
 
 type SubagentSourceTool = "invoke_subagent" | "swarm" | "agent" | "shell";
+
+function isRelevantTool(call: ToolCallView): boolean {
+  const name = call.toolName;
+  if (TASK_TOOL_NAMES.has(name) || SUBAGENT_TOOL_NAMES.has(name) || LIFECYCLE_TOOL_NAMES.has(name)) {
+    return true;
+  }
+  return SHELL_TOOLS.has(name) && WORKER_SCRIPT.test(call.argumentsJson);
+}
 
 function parseArgs(call: ToolCallView): ToolArgs {
   try {
@@ -291,9 +310,80 @@ interface TrackedSubagent {
   done: boolean;
 }
 
-function finishTracked(entry: TrackedSubagent, status: "completed" | "failed" | "cancelled", finishedAtMs?: number): void {
+interface TrackedState {
+  entries: TrackedSubagent[];
+  pendingCount: number;
+}
+
+type TurnDigestEntry =
+  | { kind: "message"; text: string; at: number | undefined }
+  | {
+      kind: "tool";
+      call: ToolCallView;
+      args: ToolArgs;
+      startedAtMs?: number;
+      updatedAtMs?: number;
+      subagent: ReturnType<typeof describeSubagent>;
+      launch?: ReturnType<typeof isAsyncSubagentLaunch>;
+      trackingIds?: Set<string>;
+    };
+
+interface TurnDigest {
+  entries: TurnDigestEntry[];
+  hasTools: boolean;
+}
+
+const turnDigestCache = new WeakMap<TurnView, TurnDigest>();
+
+function getTurnDigest(turn: TurnView): TurnDigest {
+  const cached = turnDigestCache.get(turn);
+  if (cached) return cached;
+  const entries: TurnDigestEntry[] = [];
+  let hasTools = false;
+  if (turn.userMessage) {
+    entries.push({ kind: "message", text: turn.userMessage, at: turn.startedAtMs });
+  }
+  for (const part of turn.parts) {
+    if (part.kind === "text" || part.kind === "user") {
+      if (part.text) {
+        entries.push({ kind: "message", text: part.text, at: part.updatedAtMs ?? part.startedAtMs ?? turn.startedAtMs });
+      }
+      continue;
+    }
+    if (part.kind !== "tool") continue;
+    const call = turn.toolCalls[part.callId];
+    if (!call || !isRelevantTool(call)) continue;
+    hasTools = true;
+    const args = parseArgs(call);
+    const subagent = describeSubagent(call, args);
+    const launch = subagent && call.status === "ok" ? isAsyncSubagentLaunch(subagent.sourceTool, call, args) : undefined;
+    const trackingIds =
+      subagent && launch?.async ? extractTrackingIds(call, args, subagent.swarmName) : undefined;
+    entries.push({
+      kind: "tool",
+      call,
+      args,
+      startedAtMs: part.startedAtMs,
+      updatedAtMs: part.updatedAtMs,
+      subagent,
+      launch,
+      trackingIds,
+    });
+  }
+  const digest: TurnDigest = { entries, hasTools };
+  turnDigestCache.set(turn, digest);
+  return digest;
+}
+
+function finishTracked(
+  state: TrackedState,
+  entry: TrackedSubagent,
+  status: "completed" | "failed" | "cancelled",
+  finishedAtMs?: number,
+): void {
   if (entry.done) return;
   entry.done = true;
+  state.pendingCount -= 1;
   entry.row = { ...entry.row, status, finishedAtMs: finishedAtMs ?? entry.row.finishedAtMs ?? entry.row.startedAtMs };
 }
 
@@ -305,35 +395,46 @@ function matchesTrackingId(entry: TrackedSubagent, id: string): boolean {
   return false;
 }
 
-function applyMessageCompletion(content: string | undefined, tracked: TrackedSubagent[], at: number | undefined): void {
-  if (!content) return;
-  TASK_NOTIFICATION_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = TASK_NOTIFICATION_RE.exec(content)) !== null) {
-    const block = match[1];
-    TASK_ID_TAG_RE.lastIndex = 0;
-    const idMatch = TASK_ID_TAG_RE.exec(block);
-    const statusMatch = STATUS_TAG_RE.exec(block);
-    if (!idMatch || !statusMatch) continue;
-    const targetId = idMatch[1].trim();
-    const status = resolveTerminalStatus(statusMatch[1]);
-    if (!status) continue;
-    for (const entry of tracked) {
-      if (!entry.done && matchesTrackingId(entry, targetId)) finishTracked(entry, status, at);
+function applyMessageCompletion(content: string | undefined, tracked: TrackedState, at: number | undefined): void {
+  if (!content || tracked.pendingCount === 0) return;
+  if (content.includes("<task-notification>")) {
+    TASK_NOTIFICATION_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TASK_NOTIFICATION_RE.exec(content)) !== null) {
+      const block = match[1];
+      TASK_ID_TAG_RE.lastIndex = 0;
+      const idMatch = TASK_ID_TAG_RE.exec(block);
+      const statusMatch = STATUS_TAG_RE.exec(block);
+      if (!idMatch || !statusMatch) continue;
+      const targetId = idMatch[1].trim();
+      const status = resolveTerminalStatus(statusMatch[1]);
+      if (!status) continue;
+      for (const entry of tracked.entries) {
+        if (!entry.done && matchesTrackingId(entry, targetId)) finishTracked(tracked, entry, status, at);
+      }
     }
+    if (tracked.pendingCount === 0) return;
   }
 
-  // 起動直後のテキスト（launched / started in background）での誤完了を避ける。
-  if (ASYNC_AGENT_LAUNCHED_RE.test(content) || /\b(?:running in background|started in background)\b/i.test(content)) return;
-  const lines = content.split(/\r?\n/);
-  for (const entry of tracked) {
+  // 未完了エントリの ID（長さ 6 以上）が本文に含まれない限り、起動直後判定や行分割を行わない。
+  let lines: string[] | null = null;
+  let launchChecked = false;
+  for (const entry of tracked.entries) {
     if (entry.done) continue;
     for (const id of entry.trackingIds) {
       if (id.length < 6 || !content.includes(id)) continue;
+      if (!launchChecked) {
+        // 起動直後のテキスト（launched / started in background）での誤完了を避ける。
+        if (ASYNC_AGENT_LAUNCHED_RE.test(content) || /\b(?:running in background|started in background)\b/i.test(content)) {
+          return;
+        }
+        launchChecked = true;
+      }
+      lines ??= content.split(/\r?\n/);
       const matchedLine = lines.find((line) => line.includes(id));
       const status = (matchedLine && resolveTerminalStatus(matchedLine)) ?? resolveTerminalStatus(content);
       if (status) {
-        finishTracked(entry, status, at);
+        finishTracked(tracked, entry, status, at);
         break;
       }
     }
@@ -343,17 +444,17 @@ function applyMessageCompletion(content: string | undefined, tracked: TrackedSub
 function applyLifecycleTool(
   call: ToolCallView,
   args: ToolArgs,
-  tracked: TrackedSubagent[],
+  tracked: TrackedState,
   at: number | undefined,
 ): void {
-  if (call.status === "running" || call.status === "error") return;
+  if (tracked.pendingCount === 0 || call.status === "running" || call.status === "error") return;
   const combined = callOutputText(call);
   switch (call.toolName) {
     case "manage_subagents": {
       const action = text(args.Action)?.toLowerCase();
       if (action === "kill_all") {
-        for (const entry of tracked) {
-          if (!entry.done && entry.sourceTool === "invoke_subagent") finishTracked(entry, "cancelled", at);
+        for (const entry of tracked.entries) {
+          if (!entry.done && entry.sourceTool === "invoke_subagent") finishTracked(tracked, entry, "cancelled", at);
         }
         return;
       }
@@ -361,20 +462,20 @@ function applyLifecycleTool(
         const ids = Array.isArray(args.ConversationIds)
           ? args.ConversationIds.map((v) => text(v)).filter((v): v is string => Boolean(v))
           : [text(args.conversationId)].filter((v): v is string => Boolean(v));
-        for (const entry of tracked) {
-          if (!entry.done && ids.some((id) => matchesTrackingId(entry, id))) finishTracked(entry, "cancelled", at);
+        for (const entry of tracked.entries) {
+          if (!entry.done && ids.some((id) => matchesTrackingId(entry, id))) finishTracked(tracked, entry, "cancelled", at);
         }
         return;
       }
       if (action === "list") {
         const lines = combined.split(/\r?\n/);
-        for (const entry of tracked) {
+        for (const entry of tracked.entries) {
           if (entry.done || entry.sourceTool !== "invoke_subagent") continue;
           for (const id of entry.trackingIds) {
             const line = lines.find((l) => l.includes(id));
             const status = line ? resolveTerminalStatus(line) : null;
             if (status) {
-              finishTracked(entry, status, at);
+              finishTracked(tracked, entry, status, at);
               break;
             }
           }
@@ -386,22 +487,22 @@ function applyLifecycleTool(
       const action = text(args.action)?.toLowerCase();
       const name = text(args.name);
       if (action === "kill" && name) {
-        for (const entry of tracked) {
+        for (const entry of tracked.entries) {
           if (!entry.done && entry.sourceTool === "swarm" && matchesTrackingId(entry, name)) {
-            finishTracked(entry, "cancelled", at);
+            finishTracked(tracked, entry, "cancelled", at);
           }
         }
         return;
       }
       if (action === "status") {
         const lines = combined.split(/\r?\n/);
-        for (const entry of tracked) {
+        for (const entry of tracked.entries) {
           if (entry.done || entry.sourceTool !== "swarm" || !entry.swarmName) continue;
           const line = lines.find((l) => l.includes(entry.swarmName!));
           if (!line) continue;
-          if (/\b(?:killed|stopped)\b/i.test(line)) finishTracked(entry, "cancelled", at);
-          else if (/\b(?:failed|error)\b/i.test(line)) finishTracked(entry, "failed", at);
-          else if (/\b(?:completed|done)\b/i.test(line)) finishTracked(entry, "completed", at);
+          if (/\b(?:killed|stopped)\b/i.test(line)) finishTracked(tracked, entry, "cancelled", at);
+          else if (/\b(?:failed|error)\b/i.test(line)) finishTracked(tracked, entry, "failed", at);
+          else if (/\b(?:completed|done)\b/i.test(line)) finishTracked(tracked, entry, "completed", at);
         }
       }
       return;
@@ -410,8 +511,8 @@ function applyLifecycleTool(
       const action = text(args.Action)?.toLowerCase();
       const taskId = text(args.TaskId) ?? text(args.taskId);
       if (action === "kill" && taskId) {
-        for (const entry of tracked) {
-          if (!entry.done && matchesTrackingId(entry, taskId)) finishTracked(entry, "cancelled", at);
+        for (const entry of tracked.entries) {
+          if (!entry.done && matchesTrackingId(entry, taskId)) finishTracked(tracked, entry, "cancelled", at);
         }
         return;
       }
@@ -419,21 +520,21 @@ function applyLifecycleTool(
         if (/\b(?:still running|status["']?\s*[:=]\s*["']?running)\b/i.test(combined)) return;
         const status = resolveTerminalStatus(combined);
         if (!status) return;
-        for (const entry of tracked) {
-          if (!entry.done && matchesTrackingId(entry, taskId)) finishTracked(entry, status, at);
+        for (const entry of tracked.entries) {
+          if (!entry.done && matchesTrackingId(entry, taskId)) finishTracked(tracked, entry, status, at);
         }
         return;
       }
       if (action === "list") {
         const lines = combined.split(/\r?\n/);
-        for (const entry of tracked) {
+        for (const entry of tracked.entries) {
           if (entry.done) continue;
           for (const id of entry.trackingIds) {
             const line = lines.find((l) => l.includes(id));
             if (!line || /\brunning\b/i.test(line)) continue;
             const status = resolveTerminalStatus(line);
             if (status) {
-              finishTracked(entry, status, at);
+              finishTracked(tracked, entry, status, at);
               break;
             }
           }
@@ -445,8 +546,8 @@ function applyLifecycleTool(
     case "KillShell": {
       const targetId = text(args.task_id) ?? text(args.taskId) ?? text(args.shell_id) ?? text(args.shellId) ?? text(args.id);
       if (!targetId) return;
-      for (const entry of tracked) {
-        if (!entry.done && matchesTrackingId(entry, targetId)) finishTracked(entry, "cancelled", at);
+      for (const entry of tracked.entries) {
+        if (!entry.done && matchesTrackingId(entry, targetId)) finishTracked(tracked, entry, "cancelled", at);
       }
       return;
     }
@@ -459,8 +560,8 @@ function applyLifecycleTool(
       const inferred = resolveTerminalStatus(combined);
       const status = inferred ?? (call.toolName === "TaskOutput" && args.block !== false ? "completed" : null);
       if (!status) return;
-      for (const entry of tracked) {
-        if (!entry.done && matchesTrackingId(entry, targetId)) finishTracked(entry, status, at);
+      for (const entry of tracked.entries) {
+        if (!entry.done && matchesTrackingId(entry, targetId)) finishTracked(tracked, entry, status, at);
       }
       return;
     }
@@ -482,16 +583,16 @@ export function extractTimelineSubagentsAndTasks(
   let latestTurnId: string | undefined;
   const active: AgentRow[] = [];
   const past: AgentRow[] = [];
-  const tracked: TrackedSubagent[] = [];
+  const tracked: TrackedState = { entries: [], pendingCount: 0 };
   const linked = new Set<string>();
   const peerId = activeSession && parsePeerScopedId(activeSession.session_id)?.peerId;
   const isImportSession = activeSession?.driver_id.startsWith("import:") ?? false;
 
-  const applyTaskCall = (call: ToolCallView, turnId: string) => {
+  const applyTaskCall = (call: ToolCallView, args: ToolArgs, turnId: string) => {
     if (call.status === "error") return;
     const snapshot = SNAPSHOT_TOOLS[call.toolName];
     if (snapshot) {
-      const list = parseArgs(call)[snapshot.list];
+      const list = args[snapshot.list];
       if (!Array.isArray(list)) return;
       tasks = (list as ToolArgs[]).map((item) => ({
         title: text(item[snapshot.title]) ?? "",
@@ -502,10 +603,9 @@ export function extractTimelineSubagentsAndTasks(
       createdTasks += 1;
       // 採番された ID は実行結果にだけ含まれる。
       const id = /Task #(\w+)/.exec(call.summary ?? call.output)?.[1] ?? String(createdTasks);
-      tasks.push({ id, title: text(parseArgs(call).subject) ?? "", status: "pending" });
+      tasks.push({ id, title: text(args.subject) ?? "", status: "pending" });
       lastTaskTurnId = turnId;
     } else if (call.toolName === "TaskUpdate") {
-      const args = parseArgs(call);
       const id = String(args.taskId);
       lastTaskTurnId = turnId;
       if (args.status === "deleted") {
@@ -544,19 +644,18 @@ export function extractTimelineSubagentsAndTasks(
     const turn = timeline?.turns[item.turnId];
     if (!turn) continue;
     latestTurnId = item.turnId;
-    applyMessageCompletion(turn.userMessage, tracked, turn.startedAtMs);
-    for (const part of turn.parts) {
-      if (part.kind === "text" || part.kind === "user") {
-        applyMessageCompletion(part.text, tracked, part.updatedAtMs ?? part.startedAtMs ?? turn.startedAtMs);
+    const digest = getTurnDigest(turn);
+    if (tracked.pendingCount === 0 && !digest.hasTools) continue;
+    for (const entry of digest.entries) {
+      if (entry.kind === "message") {
+        if (tracked.pendingCount > 0) {
+          applyMessageCompletion(entry.text, tracked, entry.at);
+        }
         continue;
       }
-      if (part.kind !== "tool") continue;
-      const call = turn.toolCalls[part.callId];
-      if (!call) continue;
-      applyTaskCall(call, item.turnId);
-      const args = parseArgs(call);
-      applyLifecycleTool(call, args, tracked, part.updatedAtMs ?? part.startedAtMs);
-      const subagent = describeSubagent(call, args);
+      const { call, args, subagent, launch, trackingIds } = entry;
+      applyTaskCall(call, args, item.turnId);
+      applyLifecycleTool(call, args, tracked, entry.updatedAtMs ?? entry.startedAtMs);
       if (!subagent) continue;
       const row: AgentRow = {
         id: `tool:${item.turnId}:${call.callId}`,
@@ -564,7 +663,7 @@ export function extractTimelineSubagentsAndTasks(
         status: "running",
         driverId: SHELL_TOOLS.has(call.toolName) ? "" : (activeSession?.driver_id ?? ""),
         model: subagent.model === "inherit" ? undefined : subagent.model,
-        startedAtMs: part.startedAtMs ?? turn.startedAtMs,
+        startedAtMs: entry.startedAtMs ?? turn.startedAtMs,
         timeline: { detail: subagent.detail, count: subagent.count },
       };
       if (call.status === "running") {
@@ -573,7 +672,7 @@ export function extractTimelineSubagentsAndTasks(
         } else {
           const fallbackStatus =
             activeSession?.status === "error" ? "failed" : isImportSession ? stopReasonToStatus(turn.stopReason) : "cancelled";
-          past.push({ ...row, status: fallbackStatus, finishedAtMs: turn.finishedAtMs ?? part.updatedAtMs });
+          past.push({ ...row, status: fallbackStatus, finishedAtMs: turn.finishedAtMs ?? entry.updatedAtMs });
         }
         continue;
       }
@@ -581,27 +680,27 @@ export function extractTimelineSubagentsAndTasks(
         past.push({
           ...row,
           status: call.status === "cancelled" ? "cancelled" : "failed",
-          finishedAtMs: part.updatedAtMs,
+          finishedAtMs: entry.updatedAtMs,
         });
         continue;
       }
-      const launch = isAsyncSubagentLaunch(subagent.sourceTool, call, args);
-      if (!launch.async) {
+      if (!launch?.async) {
         past.push({
           ...row,
-          status: launch.syncFailed ? "failed" : "completed",
-          finishedAtMs: part.updatedAtMs,
+          status: launch?.syncFailed ? "failed" : "completed",
+          finishedAtMs: entry.updatedAtMs,
         });
         continue;
       }
-      tracked.push({
+      tracked.entries.push({
         row,
         turnId: item.turnId,
         sourceTool: subagent.sourceTool,
-        trackingIds: extractTrackingIds(call, args, subagent.swarmName),
+        trackingIds: trackingIds ?? new Set<string>(),
         swarmName: subagent.swarmName,
         done: false,
       });
+      tracked.pendingCount += 1;
     }
   }
 
@@ -609,16 +708,17 @@ export function extractTimelineSubagentsAndTasks(
   const waitingIds = new Set<string>();
   const latestTurn = latestTurnId ? timeline?.turns[latestTurnId] : undefined;
   if (!isImportSession && latestTurn?.running && activeSession?.status === "running") {
-    for (const call of Object.values(latestTurn.toolCalls)) {
+    for (const entry of getTurnDigest(latestTurn).entries) {
+      if (entry.kind !== "tool") continue;
+      const { call, args } = entry;
       if (call.status !== "running") continue;
       if (call.toolName !== "TaskOutput" && call.toolName !== "manage_task") continue;
-      const args = parseArgs(call);
       addTrackingId(waitingIds, args.task_id ?? args.taskId ?? args.TaskId);
     }
   }
 
   // 非同期サブエージェントの最終配置（3 重の安全弁を適用）。
-  for (const entry of tracked) {
+  for (const entry of tracked.entries) {
     if (entry.done) {
       past.push(entry.row);
       continue;
@@ -626,13 +726,14 @@ export function extractTimelineSubagentsAndTasks(
     const originTurn = timeline?.turns[entry.turnId];
     // 安全弁 1: インポート履歴セッションは常に履歴扱い。
     if (isImportSession) {
-      finishTracked(entry, stopReasonToStatus(originTurn?.stopReason), originTurn?.finishedAtMs);
+      finishTracked(tracked, entry, stopReasonToStatus(originTurn?.stopReason), originTurn?.finishedAtMs);
       past.push(entry.row);
       continue;
     }
     // 安全弁 2: セッションが停止・エラーなら未解決の非同期項目を終了遷移させる。
     if (activeSession?.status === "stopped" || activeSession?.status === "error") {
       finishTracked(
+        tracked,
         entry,
         activeSession.status === "error" ? "failed" : "cancelled",
         originTurn?.finishedAtMs ?? activeSession.updated_at_ms,
@@ -646,7 +747,7 @@ export function extractTimelineSubagentsAndTasks(
     if (originRunning || isWaitingInLatest) {
       active.push(entry.row);
     } else {
-      finishTracked(entry, stopReasonToStatus(originTurn?.stopReason), originTurn?.finishedAtMs);
+      finishTracked(tracked, entry, stopReasonToStatus(originTurn?.stopReason), originTurn?.finishedAtMs);
       past.push(entry.row);
     }
   }
