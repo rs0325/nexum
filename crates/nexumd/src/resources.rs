@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -1183,6 +1184,228 @@ fn execute_verified_termination(
     }
 }
 
+fn normalize_path_for_match(raw: &str) -> String {
+    let trimmed = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"//?/"))
+        .unwrap_or(raw);
+    let unified = trimmed.replace('\\', "/");
+    let stripped = unified.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        stripped.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.to_owned()
+    }
+}
+
+fn cmd_matches_worker_dir(cmd_parts: &[OsString], expected_worker_dir: &Path) -> bool {
+    if cmd_parts.is_empty() {
+        return false;
+    }
+    let mut candidates = vec![normalize_path_for_match(
+        &expected_worker_dir.to_string_lossy(),
+    )];
+    if let Ok(canon) = std::fs::canonicalize(expected_worker_dir) {
+        let norm = normalize_path_for_match(&canon.to_string_lossy());
+        if !candidates.contains(&norm) {
+            candidates.push(norm);
+        }
+    }
+    candidates.retain(|c| !c.is_empty());
+    if candidates.is_empty() {
+        return false;
+    }
+
+    cmd_parts.iter().any(|part| {
+        let arg = part.to_string_lossy();
+        let value = arg.strip_prefix("--worker-dir=").unwrap_or(arg.as_ref());
+        let norm_arg = normalize_path_for_match(value);
+        candidates
+            .iter()
+            .any(|cand| norm_arg == *cand || norm_arg.contains(cand.as_str()))
+    })
+}
+
+/// 対象プロセスが指定ワーカーと同一身元であるかを検証する（PID 再利用による誤殺防止）。
+fn worker_identity_matches(
+    proc_start_time_secs: u64,
+    cmd_parts: &[OsString],
+    expected_started_at_ms: Option<u64>,
+    expected_worker_dir: Option<&Path>,
+) -> bool {
+    let mut verified_signal = false;
+
+    if let Some(started_at_ms) = expected_started_at_ms {
+        let expected_secs = started_at_ms / 1_000;
+        if proc_start_time_secs > 0 {
+            if proc_start_time_secs.abs_diff(expected_secs) > START_TIME_SKEW_TOLERANCE_SECS {
+                return false;
+            }
+            verified_signal = true;
+        }
+    }
+
+    if let Some(worker_dir) = expected_worker_dir
+        && !cmd_parts.is_empty()
+    {
+        if !cmd_matches_worker_dir(cmd_parts, worker_dir) {
+            return false;
+        }
+        verified_signal = true;
+    }
+
+    verified_signal
+}
+
+fn is_descendant_of(
+    candidate_pid: u32,
+    ancestor_pid: u32,
+    meta: &HashMap<u32, ProcessMeta>,
+) -> bool {
+    let mut current = candidate_pid;
+    let mut visited = HashSet::new();
+    while let Some(info) = meta.get(&current) {
+        if !visited.insert(current) {
+            return false;
+        }
+        let Some(ppid) = info.ppid else {
+            return false;
+        };
+        if ppid == ancestor_pid {
+            return true;
+        }
+        if ppid == 0 {
+            return false;
+        }
+        current = ppid;
+    }
+    false
+}
+
+/// 孤児化・異常切断されたワーカープロセスおよびその管理下サブツリーを強制終了する。
+///
+/// `sysinfo` で取得したプロセステーブルから `worker_pid` の身元（起動時刻および
+/// `worker_dir` 起動引数）と `daemon_pid`・祖先プロセス除外を検証した上で、
+/// 葉→根（Post-order）で終了する。PID 再利用等で身元不一致の場合は kill を中止する。
+pub fn terminate_worker_process_tree(
+    worker_pid: u32,
+    extra_root_pids: &[u32],
+    expected_started_at_ms: Option<u64>,
+    expected_worker_dir: Option<&Path>,
+) {
+    let daemon_pid = std::process::id();
+    let Ok(mut sys) = System::new() else {
+        return;
+    };
+    let refresh_kind = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::OnlyIfNotSet)
+        .without_tasks();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
+
+    let proc_meta = extract_lightweight_process_meta(&sys);
+    let daemon_ancestors = collect_daemon_ancestors(daemon_pid, &proc_meta);
+    let children_map = build_children_map_from_meta(&proc_meta);
+
+    let mut root_pids = Vec::with_capacity(extra_root_pids.len() + 1);
+    let mut verified_worker_pid: Option<u32> = None;
+
+    if worker_pid != 0
+        && worker_pid != 1
+        && worker_pid != daemon_pid
+        && !daemon_ancestors.contains(&worker_pid)
+        && let Some(proc_entry) = sys.process(Pid::from_u32(worker_pid))
+        && is_process_alive(proc_entry)
+    {
+        if !worker_identity_matches(
+            proc_entry.start_time(),
+            proc_entry.cmd(),
+            expected_started_at_ms,
+            expected_worker_dir,
+        ) {
+            // PID 再利用済みの無関係プロセスを誤殺しないよう即座に中止する。
+            return;
+        }
+        verified_worker_pid = Some(worker_pid);
+        root_pids.push(worker_pid);
+    }
+
+    let expected_start_secs = expected_started_at_ms.map(|ms| ms / 1_000);
+    for &pid in extra_root_pids {
+        if pid == 0
+            || pid == 1
+            || pid == daemon_pid
+            || daemon_ancestors.contains(&pid)
+            || root_pids.contains(&pid)
+        {
+            continue;
+        }
+        let Some(child_meta) = proc_meta.get(&pid) else {
+            continue;
+        };
+        let is_worker_descendant =
+            verified_worker_pid.is_some_and(|wpid| is_descendant_of(pid, wpid, &proc_meta));
+        let started_after_worker = expected_start_secs.is_some_and(|exp_secs| {
+            child_meta.start_time_secs > 0
+                && child_meta
+                    .start_time_secs
+                    .saturating_add(START_TIME_SKEW_TOLERANCE_SECS)
+                    >= exp_secs
+        });
+        if is_worker_descendant || started_after_worker {
+            root_pids.push(pid);
+        }
+    }
+
+    if root_pids.is_empty() {
+        return;
+    }
+
+    let owner = OwnerId::Session("abandoned-worker".to_owned());
+    let root_owner_map: BTreeMap<u32, OwnerId> =
+        root_pids.iter().map(|&p| (p, owner.clone())).collect();
+
+    let mut visited = HashSet::with_capacity(daemon_ancestors.len() + 3);
+    visited.insert(0);
+    visited.insert(1);
+    visited.insert(daemon_pid);
+    visited.extend(daemon_ancestors.iter().copied());
+
+    let mut targets: Vec<(u32, u64)> = Vec::new();
+    for &root_pid in &root_pids {
+        let sub = collect_post_order_subtree(
+            root_pid,
+            &owner,
+            &proc_meta,
+            &children_map,
+            &root_owner_map,
+            daemon_pid,
+            &daemon_ancestors,
+        );
+        for (pid, start_time) in sub {
+            if visited.insert(pid) {
+                targets.push((pid, start_time));
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return;
+    }
+
+    let pids: Vec<Pid> = targets.iter().map(|&(p, _)| Pid::from_u32(p)).collect();
+    let verify_refresh = ProcessRefreshKind::nothing().without_tasks();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, verify_refresh);
+
+    for &(sub_pid, expected_start) in &targets {
+        if let Some(proc_entry) = process_matches_expected_start(&sys, sub_pid, expected_start) {
+            let _ = proc_entry.kill();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1405,5 +1628,67 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!monitor.is_initialized().await);
+    }
+
+    #[test]
+    fn worker身元照合はpid再利用による起動時刻や引数の不一致を拒否する() {
+        let worker_dir = Path::new("/var/tmp/nexum/workers/wrk_target");
+        let matching_cmd = vec![
+            OsString::from("nexumd"),
+            OsString::from("worker"),
+            OsString::from("--worker-dir"),
+            OsString::from("/var/tmp/nexum/workers/wrk_target"),
+        ];
+        let other_cmd = vec![
+            OsString::from("unrelated-service"),
+            OsString::from("--config"),
+            OsString::from("/etc/other.conf"),
+        ];
+
+        // 起動時刻（許容誤差内）かつ引数一致 → 一致
+        assert!(worker_identity_matches(
+            1_700_000_001,
+            &matching_cmd,
+            Some(1_700_000_000_000),
+            Some(worker_dir),
+        ));
+
+        // PID 再利用で別時刻に起動されたプロセス → 不一致
+        assert!(!worker_identity_matches(
+            1_700_000_100,
+            &matching_cmd,
+            Some(1_700_000_000_000),
+            Some(worker_dir),
+        ));
+
+        // 時刻が近くても別コマンド（worker_dir 不一致）→ 不一致
+        assert!(!worker_identity_matches(
+            1_700_000_000,
+            &other_cmd,
+            Some(1_700_000_000_000),
+            Some(worker_dir),
+        ));
+
+        // worker.json 欠損時（started_at_ms なし）でも worker_dir 引数が一致すれば一致、別コマンドは不一致
+        assert!(worker_identity_matches(
+            1_700_000_000,
+            &matching_cmd,
+            None,
+            Some(worker_dir),
+        ));
+        assert!(!worker_identity_matches(
+            1_700_000_000,
+            &other_cmd,
+            None,
+            Some(worker_dir),
+        ));
+
+        // 身元情報が一切ない場合は誤殺防止のため不一致
+        assert!(!worker_identity_matches(
+            1_700_000_000,
+            &matching_cmd,
+            None,
+            None,
+        ));
     }
 }

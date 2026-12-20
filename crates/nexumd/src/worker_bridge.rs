@@ -27,7 +27,7 @@ use nexum_storage::SqliteStorage;
 use nexum_worker::{
     PtyAttachSnapshot, SecretSyncEntry, ShadowRuntimeManager, WorkerCallbackHandler,
     WorkerCallbackRequest, WorkerCallbackResponse, WorkerClient, WorkerClientEvent, WorkerError,
-    WorkerMetadata, WorkerMode, is_pid_alive, remove_worker_dir_safely,
+    WorkerMetadata, WorkerMode, is_pid_alive, read_worker_metadata, remove_worker_dir_safely,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -106,6 +106,14 @@ impl RemoteWorkerLiveSession {
         &self.client
     }
 
+    /// ワーカーから通知された直下子プロセス PID リストのスナップショットを返す。
+    pub fn reported_child_pids(&self) -> Vec<u32> {
+        self.reported_child_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// ワーカーから通知された直下子プロセス PID リストを更新する。
     pub fn update_reported_child_pids(&self, pids: Vec<u32>) {
         let mut guard = self
@@ -141,13 +149,23 @@ impl RemoteWorkerLiveSession {
 
     /// アイドル継続セッションのワーカーをグレースフル回収する。
     pub async fn retire_idle(&self) -> Result<(), WorkerError> {
-        match tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, self.client.retire_idle()).await {
-            Ok(res) => res,
-            Err(_) => {
-                self.client.close();
-                Ok(())
-            }
+        let res =
+            match tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, self.client.retire_idle()).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Ok(()),
+            };
+        self.client.close();
+        let child_pids = self.reported_child_pids();
+        if let Some(dir) = self.worker_dir.as_deref()
+            && (is_worker_pid_alive(self.worker_pid)
+                || child_pids
+                    .iter()
+                    .any(|&pid| pid != 0 && is_worker_pid_alive(pid)))
+        {
+            reap_abandoned_worker(dir, self.worker_pid, &child_pids).await;
         }
+        res
     }
 
     /// 内蔵ハーネスセッションの手動コンテキスト圧縮を IPC 経由で実行する。
@@ -229,18 +247,25 @@ impl LiveSession for RemoteWorkerLiveSession {
 
     fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         let client = Arc::clone(&self.client);
+        let worker_dir = self.worker_dir.clone();
+        let worker_pid = self.worker_pid;
+        let reported_child_pids = self.reported_child_pids();
         Box::pin(async move {
-            match tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, client.shutdown()).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(err)) => {
-                    client.close();
-                    Err(DriverError::Internal(err.to_string()))
-                }
-                Err(_) => {
-                    client.close();
-                    Ok(())
-                }
+            let res = match tokio::time::timeout(WORKER_SHUTDOWN_TIMEOUT, client.shutdown()).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => Err(DriverError::Internal(err.to_string())),
+                Err(_) => Ok(()),
+            };
+            client.close();
+            if let Some(dir) = worker_dir.as_deref()
+                && (is_worker_pid_alive(worker_pid)
+                    || reported_child_pids
+                        .iter()
+                        .any(|&pid| pid != 0 && is_worker_pid_alive(pid)))
+            {
+                reap_abandoned_worker(dir, worker_pid, &reported_child_pids).await;
             }
+            res
         })
     }
 }
@@ -819,16 +844,20 @@ impl DaemonPtyManager {
                                     .unwrap_or_else(|e| e.into_inner());
                                 info.alive = false;
                             }
-                            entry_for_pump.root_pid.store(0, Ordering::Release);
+                            let root_pid = entry_for_pump.root_pid.swap(0, Ordering::AcqRel);
+                            let child_pids = if root_pid != 0 {
+                                vec![root_pid]
+                            } else {
+                                Vec::new()
+                            };
                             let _ = entry_for_pump.exit_tx.send(Some(None));
                             let _ = lifecycle_tx.send(PtyLifecycleEvent::Exited {
                                 pty_id: pty_id_for_pump.clone(),
                                 exit_code: None,
                             });
-                            if let Some(dir) = entry_for_pump.worker_dir.as_deref()
-                                && !is_worker_pid_alive(entry_for_pump.worker_pid)
-                            {
-                                remove_worker_dir_safely(dir);
+                            if let Some(dir) = entry_for_pump.worker_dir.as_deref() {
+                                reap_abandoned_worker(dir, entry_for_pump.worker_pid, &child_pids)
+                                    .await;
                             }
                             mgr_for_gc.trigger_old_runtime_gc_if_needed(&runtime_key_for_pump);
                         }
@@ -1132,6 +1161,63 @@ fn is_zombie_process(pid: u32) -> bool {
 #[cfg(not(all(unix, not(target_os = "linux"))))]
 fn is_zombie_process(_pid: u32) -> bool {
     false
+}
+
+/// 異常切断・タイムアウトで放棄されたワーカープロセスツリーを確実に回収し、`worker_dir` を清掃する。
+///
+/// 1. `worker_pid` が生存かつ `worker.json` が読める場合、1 秒上限で一時再接続し `shutdown` を試みる。
+/// 2. その後も `worker_pid` または `reported_child_pids` が生存していれば、`worker.json` の起動時刻と
+///    `worker_dir` 引数による身元検証付きの `terminate_worker_process_tree` で強制終了する。
+/// 3. 最後に `remove_worker_dir_safely` でソケット・メタデータディレクトリを清掃する。
+pub async fn reap_abandoned_worker(
+    worker_dir: &Path,
+    worker_pid: u32,
+    reported_child_pids: &[u32],
+) {
+    let meta = read_worker_metadata(worker_dir).ok();
+    let expected_started_at_ms = meta.as_ref().map(|m| m.started_at_ms);
+
+    if is_worker_pid_alive(worker_pid)
+        && meta.is_some()
+        && let Ok(Ok((client, _, _))) = tokio::time::timeout(
+            Duration::from_secs(1),
+            WorkerClient::attach_existing_worker(worker_dir, 0, None),
+        )
+        .await
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(1), client.shutdown()).await;
+        client.close();
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        while is_worker_pid_alive(worker_pid) && tokio::time::Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let any_alive = is_worker_pid_alive(worker_pid)
+        || reported_child_pids
+            .iter()
+            .any(|&pid| pid != 0 && is_worker_pid_alive(pid));
+    if any_alive {
+        let child_pids = reported_child_pids.to_vec();
+        let worker_dir_owned = worker_dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::resources::terminate_worker_process_tree(
+                worker_pid,
+                &child_pids,
+                expected_started_at_ms,
+                Some(worker_dir_owned.as_path()),
+            );
+        })
+        .await;
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while is_worker_pid_alive(worker_pid) && tokio::time::Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    remove_worker_dir_safely(worker_dir);
 }
 
 /// シャットダウン対象ワーカー PID が OS 上から消滅するまで最大 `timeout` 待機する。

@@ -236,6 +236,16 @@ async fn handle_barrier_chat_completions(
         return build_sse_response(payload);
     }
 
+    // 異常切断後の復旧ターン応答
+    if raw_text.contains("WORKLOAD_RECOVERY_AFTER_DISCONNECT") {
+        let payload = format!(
+            "{}{}",
+            sse_content_frame(&model, "RECOVERY_TURN_OK"),
+            sse_finish_frame(&model, "stop")
+        );
+        return build_sse_response(payload);
+    }
+
     // ワークロード (B) Stage 1: 初回は shell_exec (ポリシー ask) を呼び出し、承認後に完了応答
     let call_idx = state.wf_stage1_calls.fetch_add(1, Ordering::AcqRel);
     let payload = if call_idx == 0 {
@@ -1905,4 +1915,308 @@ default_decision = "allow"
     }
 
     llm_handle.abort();
+}
+
+/// Issue #276 回帰テスト:
+/// デーモン稼働中に IPC クライアント接続のみ強制切断（異常切断模擬）された際、
+/// (1) セッションが `Error` に遷移し、
+/// (2) 旧 `worker_pid` が `LingeringUnacked` で残留せず終了して `worker_dir` が削除され、
+/// (3) 続く `session.send_turn` で新ワーカーが競合なく応答を返すことを実証する。
+#[tokio::test]
+async fn 異常切断されたワーカーが残留せず回収され次ターンで競合なく復旧する() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let workspace_dir = tmp.path().join("workspace");
+    fs::create_dir_all(&data_dir).expect("create data_dir");
+    fs::create_dir_all(&workspace_dir).expect("create workspace_dir");
+
+    let llm = BarrierLlmServer::start().await;
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    secret_store
+        .set_provider_key("openai", SecretString::new("sk-test-disconnect"))
+        .expect("set mock openai api key");
+
+    let daemon = start_detached_daemon(
+        data_dir.clone(),
+        Arc::clone(&secret_store),
+        llm.base_url(),
+        Vec::new(),
+    )
+    .await;
+    let mut daemon_guard = DaemonShutdownGuard::new(&daemon);
+    let addr = daemon.addr;
+    let token = daemon.token.clone();
+    let client = Client::new();
+
+    let ws_rec: WorkspaceRecord = rpc_ok(
+        &client,
+        addr,
+        &token,
+        "workspace.create",
+        Some(WorkspaceCreateParams {
+            name: Some("Disconnect Recovery WS".to_owned()),
+            root_path: workspace_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
+        }),
+    )
+    .await;
+
+    let harness_toml = r#"
+name = "disconnect-e2e"
+display_name = "Disconnect Recovery Harness"
+description = "E2E disconnect recovery agent"
+
+[prompt]
+include_environment_facts = false
+
+[models]
+primary = { provider_id = "openai", model_id = "gpt-4o-mini" }
+
+[tools]
+builtin = []
+mcp_allow = []
+mcp_deny = []
+
+[policy]
+default_decision = "allow"
+"#;
+    let _saved: HarnessSaveResult = rpc_ok(
+        &client,
+        addr,
+        &token,
+        "harness.save",
+        Some(HarnessSaveParams {
+            workspace_id: ws_rec.workspace_id.clone(),
+            name: "disconnect-e2e".to_owned(),
+            source: HarnessSaveSource::RawToml {
+                raw_toml: harness_toml.to_owned(),
+            },
+            validate_only: false,
+        }),
+    )
+    .await;
+
+    let session: SessionSummary = rpc_ok(
+        &client,
+        addr,
+        &token,
+        "session.create",
+        Some(SessionCreateParams {
+            workspace_id: Some(ws_rec.workspace_id.clone()),
+            driver_id: "nexum-harness".to_owned(),
+            title: Some("Disconnect Recovery Session".to_owned()),
+            worktree_path: None,
+            working_dir: None,
+            resume_external_id: None,
+            fork_session: None,
+            parent_session_id: None,
+            model_override: None,
+            reasoning_effort: None,
+            project_id: None,
+            harness_name: Some("disconnect-e2e".to_owned()),
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            permission_mode: None,
+        }),
+    )
+    .await;
+
+    // 1. バリア付きストリーミングターンを開始し、CHUNK_BEFORE_1 受信まで待機
+    let _turn1: SessionSendTurnResult = rpc_ok(
+        &client,
+        addr,
+        &token,
+        "session.send_turn",
+        Some(SessionSendTurnParams {
+            session_id: session.session_id.clone(),
+            prompt: "WORKLOAD_A_STREAM_BARRIER".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
+        }),
+    )
+    .await;
+
+    let chunk1_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let evs: SessionEventsResult = rpc_ok(
+            &client,
+            addr,
+            &token,
+            "session.events",
+            Some(SessionEventsParams {
+                session_id: session.session_id.clone(),
+                after_seq_id: None,
+                limit: Some(50),
+            }),
+        )
+        .await;
+        if evs.events.iter().any(|e| {
+            matches!(
+                &e.event,
+                NormalizedAgentEvent::TextDelta { delta, .. } if delta.contains("CHUNK_BEFORE_1")
+            )
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < chunk1_deadline,
+            "timed out waiting for CHUNK_BEFORE_1"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. 現在のセッションワーカーディレクトリと PID を記録し、別クライアント接続→即 close で
+    //    デーモン側 IPC 接続のみを強制切断（異常切断模擬）する。
+    let discovered = nexum_worker::scan_worker_dirs(&data_dir)
+        .expect("scan workers")
+        .into_iter()
+        .find(|d| {
+            d.metadata
+                .as_ref()
+                .is_some_and(|m| m.owner.id == session.session_id)
+        })
+        .expect("session worker dir must exist");
+    let old_worker_dir = discovered.worker_dir.clone();
+    let old_worker_pid = discovered.metadata.expect("worker metadata").pid;
+    assert!(
+        is_worker_pid_alive(old_worker_pid),
+        "old worker must be alive before forced disconnect"
+    );
+
+    let (hijack_client, _, _hijack_events) =
+        nexum_worker::WorkerClient::attach_existing_worker(&old_worker_dir, 0, None)
+            .await
+            .expect("attach to force-disconnect daemon IPC");
+    hijack_client.close();
+
+    // 3. (1) セッションが Error へ遷移することを検証
+    let error_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sl: SessionListResult = rpc_ok(
+            &client,
+            addr,
+            &token,
+            "session.list",
+            Some(SessionListParams {
+                workspace_id: Some(ws_rec.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
+            }),
+        )
+        .await;
+        if sl
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session.session_id)
+            .is_some_and(|s| s.status == SessionStatus::Error)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < error_deadline,
+            "timed out waiting for session to transition to Error after abnormal disconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 4. (2) 旧 worker_pid が LingeringUnacked で残留せず終了し、worker_dir も削除されていることを検証
+    let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if !is_worker_pid_alive(old_worker_pid) && !old_worker_dir.exists() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < reap_deadline,
+            "old worker was not reaped after abnormal disconnect: alive={}, dir_exists={}",
+            is_worker_pid_alive(old_worker_pid),
+            old_worker_dir.exists()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 5. (3) 続く session.send_turn で新ワーカーが競合なく応答を返すことを検証
+    let _turn2: SessionSendTurnResult = rpc_ok(
+        &client,
+        addr,
+        &token,
+        "session.send_turn",
+        Some(SessionSendTurnParams {
+            session_id: session.session_id.clone(),
+            prompt: "WORKLOAD_RECOVERY_AFTER_DISCONNECT".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
+        }),
+    )
+    .await;
+
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let sl: SessionListResult = rpc_ok(
+            &client,
+            addr,
+            &token,
+            "session.list",
+            Some(SessionListParams {
+                workspace_id: Some(ws_rec.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
+            }),
+        )
+        .await;
+        if sl
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session.session_id)
+            .is_some_and(|s| s.status == SessionStatus::Idle)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < recovery_deadline,
+            "timed out waiting for recovery turn to complete"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let evs2: SessionEventsResult = rpc_ok(
+        &client,
+        addr,
+        &token,
+        "session.events",
+        Some(SessionEventsParams {
+            session_id: session.session_id.clone(),
+            after_seq_id: None,
+            limit: Some(100),
+        }),
+    )
+    .await;
+    assert!(
+        evs2.events.iter().any(|e| {
+            matches!(
+                &e.event,
+                NormalizedAgentEvent::TextDelta { delta, .. } if delta.contains("RECOVERY_TURN_OK")
+            )
+        }),
+        "expected RECOVERY_TURN_OK from newly spawned worker"
+    );
+
+    // クリーンシャットダウン
+    let shutdown: SystemShutdownResult = rpc_ok(
+        &client,
+        addr,
+        &token,
+        "system.shutdown",
+        Some(SystemShutdownParams {
+            preserve_workers: Some(false),
+        }),
+    )
+    .await;
+    assert!(shutdown.shutting_down);
+
+    tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+        .await
+        .expect("daemon wait timeout")
+        .expect("daemon clean exit");
+    daemon_guard.disarm();
 }

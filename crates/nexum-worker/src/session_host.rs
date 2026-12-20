@@ -55,6 +55,7 @@ pub const DEFAULT_LINGERING_TTL: Duration = Duration::from_secs(30 * 60);
 
 const TRACKED_PIDS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DRIVER_EVENT_CHANNEL_CAPACITY: usize = 256;
+const INBOUND_QUEUE_CAPACITY: usize = 256;
 const OUTBOUND_QUEUE_CAPACITY: usize = 512;
 
 /// `SessionHost` の動作設定。
@@ -102,13 +103,34 @@ struct AuthenticatedConnection {
 }
 
 struct ActiveConnection {
-    read_half: IpcReadHalf,
+    inbound_rx: mpsc::Receiver<Result<IpcFrame, WorkerError>>,
+    reader_task: tokio::task::JoinHandle<()>,
     outbound_tx: mpsc::Sender<IpcFrame>,
     writer_task: tokio::task::JoinHandle<()>,
 }
 
 impl ActiveConnection {
     fn from_authenticated(conn: AuthenticatedConnection) -> Self {
+        let (inbound_tx, inbound_rx) =
+            mpsc::channel::<Result<IpcFrame, WorkerError>>(INBOUND_QUEUE_CAPACITY);
+        let mut read_half = conn.read_half;
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match read_half.read_frame().await {
+                    Ok(Some(frame)) => {
+                        if inbound_tx.send(Ok(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = inbound_tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            }
+        });
+
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<IpcFrame>(OUTBOUND_QUEUE_CAPACITY);
         let mut write_half = conn.write_half;
         let writer_task = tokio::spawn(async move {
@@ -123,7 +145,8 @@ impl ActiveConnection {
             }
         });
         Self {
-            read_half: conn.read_half,
+            inbound_rx,
+            reader_task,
             outbound_tx,
             writer_task,
         }
@@ -143,16 +166,21 @@ impl ActiveConnection {
     }
 
     fn close(self) {
+        self.reader_task.abort();
+        drop(self.inbound_rx);
         drop(self.outbound_tx);
         self.writer_task.abort();
     }
 
     async fn close_gracefully(self) {
         let Self {
+            inbound_rx,
+            reader_task,
             outbound_tx,
             mut writer_task,
-            ..
         } = self;
+        reader_task.abort();
+        drop(inbound_rx);
         drop(outbound_tx);
         if tokio::time::timeout(Duration::from_secs(1), &mut writer_task)
             .await
@@ -663,12 +691,12 @@ pub async fn run_session_host(
 
             maybe_frame = async {
                 match active_conn.as_mut() {
-                    Some(conn) => conn.read_half.read_frame().await,
+                    Some(conn) => conn.inbound_rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
                 match maybe_frame {
-                    Ok(Some(frame)) => {
+                    Some(Ok(frame)) => {
                         if frame.codec != FrameCodec::JsonControl {
                             continue;
                         }
@@ -1046,7 +1074,14 @@ pub async fn run_session_host(
                             }
                         }
                     }
-                    Ok(None) | Err(_) => {
+                    other => {
+                        if let Some(Err(err)) = other {
+                            tracing::warn!(
+                                worker_id = %config.worker_id,
+                                error = %err,
+                                "session worker IPC reader error; closing active connection"
+                            );
+                        }
                         // デーモン切断: 内部ドライバー・実行中ターン・承認待ちは一切停止しない。
                         pending_replay.clear();
                         if let Some(conn) = active_conn.take() {

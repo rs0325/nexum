@@ -1225,3 +1225,243 @@ async fn session_hostはstart_sessionとsend_turnのpermission_mode切替をド�
         .expect("host join")
         .expect("host ok");
 }
+
+struct BurstStressDriver {
+    delta_count: usize,
+}
+
+impl AgentDriver for BurstStressDriver {
+    fn driver_id(&self) -> &str {
+        "burst-stress-mock"
+    }
+
+    fn display_name(&self) -> &str {
+        "Burst Stress Mock"
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        test_driver_capabilities()
+    }
+
+    fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {
+        Box::pin(async { test_driver_availability() })
+    }
+
+    fn start_session(
+        &self,
+        _spec: SessionStartSpec,
+        event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> BoxFuture<'_, Result<Arc<dyn LiveSession>, DriverError>> {
+        let delta_count = self.delta_count;
+        Box::pin(async move {
+            Ok(Arc::new(BurstStressSession {
+                event_tx,
+                delta_count,
+            }) as Arc<dyn LiveSession>)
+        })
+    }
+}
+
+struct BurstStressSession {
+    event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    delta_count: usize,
+}
+
+impl LiveSession for BurstStressSession {
+    fn external_session_id(&self) -> Option<String> {
+        Some("ext_burst_stress".to_owned())
+    }
+
+    fn send_turn(&self, input: DriverTurnInput) -> BoxFuture<'_, Result<(), DriverError>> {
+        let tx = self.event_tx.clone();
+        let delta_count = self.delta_count;
+        Box::pin(async move {
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnStarted {
+                        turn_id: input.turn_id.clone(),
+                    })
+                    .await;
+                for i in 0..delta_count {
+                    if tx
+                        .send(NormalizedAgentEvent::TextDelta {
+                            turn_id: input.turn_id.clone(),
+                            delta: format!("chunk-{i:04}-payload-0123456789abcdef\n"),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnFinished {
+                        turn_id: input.turn_id,
+                        stop_reason: TurnStopReason::Completed,
+                    })
+                    .await;
+            });
+            Ok(())
+        })
+    }
+
+    fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resolve_attention(
+        &self,
+        _attention_id: &str,
+        _decision: AttentionDecision,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn session_hostは高頻度イベントバーストと同時ackおよびping双方向送信でフレーム破損しない() {
+    const DELTA_COUNT: usize = 3_000;
+    const PING_COUNT: usize = 200;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let workspace_dir = tmp.path().join("ws_burst");
+    std::fs::create_dir_all(&workspace_dir).expect("create ws");
+
+    let listener = IpcListener::bind_loopback_tcp().await.expect("bind");
+    let transport = listener.transport();
+    let token = WorkerToken::generate().expect("token");
+    let worker_id = "wrk_session_burst_stress";
+
+    let driver: Arc<dyn AgentDriver> = Arc::new(BurstStressDriver {
+        delta_count: DELTA_COUNT,
+    });
+    let host_config = SessionHostConfig::new(worker_id, tmp.path().to_path_buf());
+    let host_token = token.clone();
+    let host_task = tokio::spawn(async move {
+        run_session_host(listener, host_token, host_config, vec![driver]).await
+    });
+
+    let meta = make_metadata(
+        worker_id,
+        WorkerKind::Session,
+        "ses_burst",
+        Some("burst-stress-mock"),
+        transport,
+    );
+
+    let (client, _, mut events) = WorkerClient::connect_with_metadata(meta, &token, 0, None)
+        .await
+        .expect("connect");
+    let client = Arc::new(client);
+
+    client
+        .start_session(StartSessionParams {
+            session_id: "ses_burst".to_owned(),
+            driver_id: "burst-stress-mock".to_owned(),
+            target: ExecutionTarget::Local {
+                working_dir: workspace_dir.to_string_lossy().into_owned(),
+            },
+            resume_external_id: None,
+            fork_session: false,
+            model_override: None,
+            harness_name: None,
+            harness_role: None,
+            provider_endpoint_overrides: BTreeMap::new(),
+            workspace_roots: BTreeMap::new(),
+            builtin_mcp_tools: Vec::new(),
+        })
+        .await
+        .expect("start session");
+
+    client
+        .send_turn(DriverTurnInput {
+            turn_id: "turn_burst_1".to_owned(),
+            prompt: "burst stress".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
+        })
+        .await
+        .expect("send turn");
+
+    // 同時にクライアント側から高頻度 Ping を連射し、select! 競合を強制的に発生させる。
+    let ping_client = Arc::clone(&client);
+    let ping_task = tokio::spawn(async move {
+        for i in 0..PING_COUNT {
+            let resp = ping_client
+                .send_raw_command("ping", json!({ "seq": i }))
+                .await
+                .expect("ping command must not fail with protocol error");
+            assert!(!resp.ok);
+            assert_eq!(resp.error_code.as_deref(), Some("unsupported_capability"));
+        }
+    });
+
+    let mut expected_seq: u64 = 1;
+    let mut received_deltas: usize = 0;
+    let mut turn_finished = false;
+
+    while !turn_finished {
+        let ev = timeout(Duration::from_secs(15), events.recv())
+            .await
+            .expect("wait burst event timeout")
+            .expect("event channel unexpectedly closed");
+        match ev {
+            WorkerClientEvent::SessionEvent(seq_ev) => {
+                assert_eq!(
+                    seq_ev.worker_seq, expected_seq,
+                    "worker_seq gap or disorder detected"
+                );
+                expected_seq += 1;
+
+                // イベント受信ごとに高頻度で Ack を返送する。
+                client
+                    .ack(seq_ev.worker_seq)
+                    .await
+                    .expect("ack must succeed during burst");
+
+                match seq_ev.event {
+                    WorkerSessionEvent::Normalized {
+                        event: NormalizedAgentEvent::TextDelta { delta, .. },
+                    } => {
+                        let expected_prefix = format!("chunk-{received_deltas:04}-");
+                        assert!(
+                            delta.starts_with(&expected_prefix),
+                            "unexpected delta order: got {delta:?}, expected prefix {expected_prefix:?}"
+                        );
+                        received_deltas += 1;
+                    }
+                    WorkerSessionEvent::Normalized {
+                        event:
+                            NormalizedAgentEvent::TurnFinished {
+                                stop_reason: TurnStopReason::Completed,
+                                ..
+                            },
+                    } => {
+                        turn_finished = true;
+                    }
+                    _ => {}
+                }
+            }
+            WorkerClientEvent::Disconnected => {
+                panic!("worker disconnected unexpectedly at seq {expected_seq}");
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(received_deltas, DELTA_COUNT);
+    timeout(Duration::from_secs(10), ping_task)
+        .await
+        .expect("ping task timeout")
+        .expect("ping task join");
+
+    client.shutdown().await.expect("shutdown worker");
+    timeout(Duration::from_secs(5), host_task)
+        .await
+        .expect("host exit timeout")
+        .expect("host join")
+        .expect("host ok");
+}

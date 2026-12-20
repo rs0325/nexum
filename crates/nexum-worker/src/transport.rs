@@ -321,14 +321,12 @@ async fn write_frame_to<W: AsyncWrite + Unpin>(
     }
     let len_u32 = u32::try_from(payload.len())
         .map_err(|_| WorkerError::Protocol("frame length overflow".to_owned()))?;
-    let mut header = [0u8; 5];
-    header[..4].copy_from_slice(&len_u32.to_be_bytes());
-    header[4] = codec.as_byte();
+    let mut buf = Vec::with_capacity(5 + payload.len());
+    buf.extend_from_slice(&len_u32.to_be_bytes());
+    buf.push(codec.as_byte());
+    buf.extend_from_slice(payload);
 
-    writer.write_all(&header).await?;
-    if !payload.is_empty() {
-        writer.write_all(payload).await?;
-    }
+    writer.write_all(&buf).await?;
     writer.flush().await?;
     Ok(())
 }
