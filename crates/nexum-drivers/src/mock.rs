@@ -1,6 +1,6 @@
 //! テスト専用決定論的モックエージェントドライバー実装モジュール。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +44,8 @@ pub struct MockDriverConfig {
     pub require_secret: bool,
     /// 単体・統合テスト用に `tracked_pids()` から返却する OS PID 一覧。
     pub tracked_pids: Vec<u32>,
+    /// 実行中ターンへの途中ステアリング（`steer_turn`）をサポートするか。
+    pub supports_mid_turn_steer: bool,
 }
 
 impl Default for MockDriverConfig {
@@ -62,6 +64,7 @@ impl Default for MockDriverConfig {
             require_question: false,
             require_secret: false,
             tracked_pids: Vec::new(),
+            supports_mid_turn_steer: false,
         }
     }
 }
@@ -112,7 +115,7 @@ impl AgentDriver for MockDriver {
             supports_cancel: true,
             supports_remote_target: false,
             auth_layer: AuthLayer::Mock,
-            supports_mid_turn_steer: false,
+            supports_mid_turn_steer: self.config.supports_mid_turn_steer,
         }
     }
 
@@ -190,6 +193,7 @@ struct PendingMockAttention {
 struct ActiveMockTurn {
     turn_seq: u64,
     finishing: Arc<AtomicBool>,
+    steered_prompts: Arc<std::sync::Mutex<VecDeque<String>>>,
     cancel_tx: Option<oneshot::Sender<()>>,
     handle: JoinHandle<()>,
 }
@@ -258,6 +262,8 @@ impl LiveSession for MockLiveSession {
             let turn_seq = guard.next_turn_seq;
             let finishing = Arc::new(AtomicBool::new(false));
             let finishing_for_task = Arc::clone(&finishing);
+            let steered_prompts = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+            let steered_prompts_for_task = Arc::clone(&steered_prompts);
             let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
             let config = self.config.clone();
             let event_tx = self.event_tx.clone();
@@ -408,7 +414,16 @@ impl LiveSession for MockLiveSession {
                             delta,
                         })
                         .await;
+                    drain_steered_prompts(&steered_prompts_for_task, &turn_id, &event_tx).await;
                 }
+
+                // `steer_turn` とターン終了の境界を `state` ロックで線形化し、
+                // 受理済みプロンプトを取りこぼさず `TurnFinished` 前にすべて送出する。
+                {
+                    let _finish_guard = state.lock().await;
+                    finishing_for_task.store(true, Ordering::SeqCst);
+                }
+                drain_steered_prompts(&steered_prompts_for_task, &turn_id, &event_tx).await;
 
                 let _ = event_tx
                     .send(NormalizedAgentEvent::UsageReported {
@@ -420,7 +435,6 @@ impl LiveSession for MockLiveSession {
                         cost_microdollars: None,
                     })
                     .await;
-                finishing_for_task.store(true, Ordering::SeqCst);
                 let _ = event_tx
                     .send(NormalizedAgentEvent::TurnFinished {
                         turn_id,
@@ -433,9 +447,42 @@ impl LiveSession for MockLiveSession {
             guard.active_turn = Some(ActiveMockTurn {
                 turn_seq,
                 finishing,
+                steered_prompts,
                 cancel_tx: Some(cancel_tx),
                 handle,
             });
+            Ok(())
+        })
+    }
+
+    fn steer_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            if !self.config.supports_mid_turn_steer {
+                return Err(DriverError::Unsupported(
+                    "mid-turn steering is not supported by this mock driver".to_owned(),
+                ));
+            }
+            let guard = self.state.lock().await;
+            if guard.is_shutdown {
+                return Err(DriverError::InvalidState(
+                    "mock session is already shut down".to_owned(),
+                ));
+            }
+            let Some(active) = guard.active_turn.as_ref() else {
+                return Err(DriverError::InvalidState(
+                    "no active turn running in mock session".to_owned(),
+                ));
+            };
+            if active.finishing.load(Ordering::SeqCst) || active.handle.is_finished() {
+                return Err(DriverError::InvalidState(
+                    "active turn is already finishing in mock session".to_owned(),
+                ));
+            }
+            active
+                .steered_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(input.prompt);
             Ok(())
         })
     }
@@ -795,6 +842,25 @@ async fn run_mock_attention_scenario(
     TurnStopReason::Completed
 }
 
+async fn drain_steered_prompts(
+    queue: &Arc<std::sync::Mutex<VecDeque<String>>>,
+    turn_id: &str,
+    event_tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    let drained: Vec<String> = {
+        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain(..).collect()
+    };
+    for steered_prompt in drained {
+        let _ = event_tx
+            .send(NormalizedAgentEvent::TextDelta {
+                turn_id: turn_id.to_owned(),
+                delta: format!("[steered] {steered_prompt}"),
+            })
+            .await;
+    }
+}
+
 fn clear_all_pending_attentions(pending_attentions: &PendingMockAttentionMap) {
     let mut map = pending_attentions
         .lock()
@@ -871,5 +937,124 @@ mod tests {
         assert_eq!(session.tracked_pids(), vec![4242, 9999]);
         session.shutdown().await.expect("shutdown mock session");
         assert!(session.tracked_pids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mockドライバーの途中ステアリング対応と非対応およびidleエラーを検証する() {
+        let workdir = std::env::temp_dir().to_string_lossy().into_owned();
+
+        // 既定設定（supports_mid_turn_steer = false）は Unsupported を返す。
+        let unsupported_driver = MockDriver::new();
+        assert!(!unsupported_driver.capabilities().supports_mid_turn_steer);
+        let (tx_u, _rx_u) = mpsc::channel(16);
+        let sess_u = unsupported_driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_mock_steer_unsupported".to_owned(),
+                    driver_id: "mock".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: workdir.clone(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx_u,
+            )
+            .await
+            .expect("start unsupported mock session");
+        let err = sess_u
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_1".to_owned(),
+                prompt: "follow up".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("default mock driver must reject steer_turn");
+        assert!(matches!(err, DriverError::Unsupported(_)));
+        sess_u.shutdown().await.expect("shutdown unsupported");
+
+        // supports_mid_turn_steer = true: 実行中ターンなしは InvalidState、実行中は TextDelta 送出。
+        let driver = MockDriver::with_config(MockDriverConfig {
+            chunks: 4,
+            chunk_delay: Duration::from_millis(25),
+            supports_mid_turn_steer: true,
+            ..MockDriverConfig::default()
+        });
+        assert!(driver.capabilities().supports_mid_turn_steer);
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    session_id: "sess_mock_steer_ok".to_owned(),
+                    driver_id: "mock".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: workdir,
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start steerable mock session");
+
+        let idle_err = session
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_none".to_owned(),
+                prompt: "too early".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("steer without active turn must return InvalidState");
+        assert!(matches!(idle_err, DriverError::InvalidState(_)));
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_steer".to_owned(),
+                prompt: "initial prompt".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("start turn");
+
+        session
+            .steer_turn(DriverTurnInput {
+                turn_id: "turn_steer".to_owned(),
+                prompt: "mid-turn addition".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("steer active turn");
+
+        let mut text_deltas = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => text_deltas.push(delta),
+                NormalizedAgentEvent::TurnFinished { stop_reason, .. } => {
+                    assert_eq!(stop_reason, TurnStopReason::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            text_deltas
+                .iter()
+                .any(|d| d == "[steered] mid-turn addition"),
+            "expected steered text delta, got: {text_deltas:?}"
+        );
+        session.shutdown().await.expect("shutdown steerable");
     }
 }

@@ -10,8 +10,8 @@ use nexum_contracts::{
     AttentionCreateTaskParams, AttentionDecision, AttentionItem, AttentionKind, AttentionOption,
     AttentionOptionTone, AttentionStatus, DaemonEvent, DriverTurnInput, ErrorCode, ExecutionTarget,
     NormalizedAgentEvent, ProviderPresetDescriptor, SessionCompactionRecord, SessionSendTurnResult,
-    SessionStatus, SessionSummary, SessionUpdateParams, StagedAttachment, TurnStopReason,
-    WorkflowEdge, WorkflowEdgeKind,
+    SessionStatus, SessionSteerDelivery, SessionSteerResult, SessionSummary, SessionUpdateParams,
+    StagedAttachment, TurnStopReason, WorkflowEdge, WorkflowEdgeKind,
 };
 use nexum_core::driver::{DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
@@ -563,6 +563,293 @@ impl SessionOrchestrator {
         Ok(result)
     }
 
+    /// 実行中ターンへ途中入力を注入する（`Idle` や終了レース時は新規ターンへ自動昇格）。
+    pub async fn steer_turn(
+        &self,
+        session_id: &str,
+        prompt: String,
+    ) -> Result<SessionSteerResult, OrchestratorError> {
+        self.steer_turn_with_attachments(session_id, prompt, Vec::new(), None)
+            .await
+    }
+
+    /// 添付コンテキスト付きで実行中ターンへ途中入力を注入する。
+    ///
+    /// ロック順序不変条件: `session_lock(session_id)` を最初に獲得し、
+    /// その内側でのみ `attention_session_lock(session_id)` を短時間獲得する。
+    pub async fn steer_turn_with_attachments(
+        &self,
+        session_id: &str,
+        prompt: String,
+        attachments: Vec<StagedAttachment>,
+        attached_context_prefix: Option<String>,
+    ) -> Result<SessionSteerResult, OrchestratorError> {
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                "prompt must not be empty",
+            ));
+        }
+
+        let lock = self.session_lock(session_id).await;
+        let session_guard = Arc::clone(&lock).lock_owned().await;
+
+        let session = self
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("session not found: {session_id}"),
+                )
+            })?;
+
+        if session.driver_id == "system" || session.driver_id.starts_with("import:") {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                format!("{} sessions do not accept turn steering", session.driver_id),
+            ));
+        }
+
+        let existing = {
+            let guard = self.active_sessions.lock().await;
+            guard.get(session_id).cloned()
+        };
+
+        // ケース B: コールドスタート起動中または停止処理中はセッションを破壊せず Conflict を返す。
+        if let Some(ref entry) = existing
+            && (entry.starting.load(Ordering::Acquire) || entry.stopping.load(Ordering::Acquire))
+        {
+            return Err(OrchestratorError::new(
+                ErrorCode::Conflict,
+                "session is starting or stopping",
+            ));
+        }
+
+        // ケース A: 既に Idle またはエントリ不在なら同一 session_guard のまま新規ターンへ昇格する。
+        let Some(entry) = existing else {
+            return self
+                .promote_steer_to_new_turn_locked(
+                    session_id,
+                    prompt,
+                    attachments,
+                    attached_context_prefix,
+                    lock,
+                    session_guard,
+                )
+                .await;
+        };
+
+        if !entry.turn_in_progress.load(Ordering::Acquire) {
+            return self
+                .promote_steer_to_new_turn_locked(
+                    session_id,
+                    prompt,
+                    attachments,
+                    attached_context_prefix,
+                    lock,
+                    session_guard,
+                )
+                .await;
+        }
+
+        // ケース C: ターン実行中。active_turn_id / live 不在なら収束待ちのうえフォールバックする。
+        let active_turn_id = entry
+            .active_turn_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let live = entry.live();
+
+        let (Some(active_turn_id), Some(live)) = (active_turn_id, live) else {
+            if wait_for_turn_idle(&entry).await {
+                return self
+                    .promote_steer_to_new_turn_locked(
+                        session_id,
+                        prompt,
+                        attachments,
+                        attached_context_prefix,
+                        lock,
+                        session_guard,
+                    )
+                    .await;
+            }
+            return Err(OrchestratorError::new(
+                ErrorCode::Conflict,
+                "session turn is finishing",
+            ));
+        };
+
+        let driver_prompt = if let Some(ref att_prefix) = attached_context_prefix {
+            let mut combined = String::with_capacity(att_prefix.len() + prompt.len());
+            combined.push_str(att_prefix);
+            combined.push_str(&prompt);
+            combined
+        } else {
+            prompt.clone()
+        };
+
+        // 二重永続化防止: UserMessage を DB / EventBus へ永続化するより先に live.steer_turn を呼ぶ。
+        let steer_res = live
+            .steer_turn(DriverTurnInput {
+                turn_id: active_turn_id.clone(),
+                prompt: driver_prompt,
+                permission_mode: session.effective_permission_mode(),
+                attachments: attachments.clone(),
+            })
+            .await;
+
+        match steer_res {
+            Ok(()) => {
+                let user_attachments = if attachments.is_empty() {
+                    None
+                } else {
+                    Some(attachments)
+                };
+                let user_env = self
+                    .events
+                    .publish_agent_event(
+                        session_id,
+                        NormalizedAgentEvent::UserMessage {
+                            turn_id: active_turn_id.clone(),
+                            content: prompt.clone(),
+                            attachments: user_attachments,
+                        },
+                    )
+                    .await
+                    .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+                self.storage
+                    .insert_session_message(
+                        session_id,
+                        &active_turn_id,
+                        "user",
+                        &prompt,
+                        user_env.seq_id,
+                        user_env.timestamp_ms,
+                    )
+                    .await
+                    .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+                self.resolve_pending_reply_as_turn_attentions(session_id, None)
+                    .await;
+
+                Ok(SessionSteerResult {
+                    turn_id: active_turn_id,
+                    accepted_seq_id: user_env.seq_id,
+                    delivery: SessionSteerDelivery::Steered,
+                })
+            }
+            Err(DriverError::InvalidState(_)) => {
+                // ドライバー側でちょうどターンが終了したレース: コンシューマが turn_in_progress を
+                // 落とすのを短時間待機し、収束したら同一 session_guard のまま新規ターンへ昇格する。
+                // いずれの場合も shutdown_entry は呼ばず稼働中セッションを壊さない。
+                drop(live);
+                if wait_for_turn_idle(&entry).await {
+                    self.promote_steer_to_new_turn_locked(
+                        session_id,
+                        prompt,
+                        attachments,
+                        attached_context_prefix,
+                        lock,
+                        session_guard,
+                    )
+                    .await
+                } else {
+                    Err(OrchestratorError::new(
+                        ErrorCode::Conflict,
+                        "session turn state changed during steer",
+                    ))
+                }
+            }
+            Err(DriverError::Unsupported(msg)) => {
+                Err(OrchestratorError::new(ErrorCode::Conflict, msg))
+            }
+            Err(driver_err) => Err(OrchestratorError::new(
+                driver_err.error_code(),
+                driver_err.to_string(),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn promote_steer_to_new_turn_locked(
+        &self,
+        session_id: &str,
+        prompt: String,
+        attachments: Vec<StagedAttachment>,
+        attached_context_prefix: Option<String>,
+        session_lock: Arc<Mutex<()>>,
+        session_guard: OwnedMutexGuard<()>,
+    ) -> Result<SessionSteerResult, OrchestratorError> {
+        let (res, _session_guard) = self
+            .send_turn_with_attachments_locked(
+                session_id,
+                prompt,
+                attachments,
+                attached_context_prefix,
+                None,
+                session_lock,
+                session_guard,
+            )
+            .await?;
+        Ok(SessionSteerResult {
+            turn_id: res.turn_id,
+            accepted_seq_id: res.accepted_seq_id,
+            delivery: SessionSteerDelivery::StartedNewTurn,
+        })
+    }
+
+    /// チャット欄からの直接返信・途中ステアリング受理時に未解決の `reply_as_turn` 質問を自動クローズする。
+    /// ロック順序不変条件: 呼び出し元が `session_lock(session_id)` を保持していること。
+    async fn resolve_pending_reply_as_turn_attentions(
+        &self,
+        session_id: &str,
+        resolved_via_attention_id: Option<&str>,
+    ) {
+        let att_lock = self.attention_session_lock(session_id).await;
+        let _att_guard = att_lock.lock().await;
+        if let Ok(pending_items) = self
+            .storage
+            .list_attention_items(None, Some(session_id), Some(AttentionStatus::Pending), 100)
+            .await
+        {
+            let resolved_at = unix_time_ms();
+            for item in pending_items {
+                if is_reply_as_turn_attention(&item)
+                    && Some(item.attention_id.as_str()) != resolved_via_attention_id
+                    && let Ok(updated) = retry_sqlite_busy(|| {
+                        let storage = self.storage.clone();
+                        let att_id = item.attention_id.clone();
+                        async move {
+                            storage
+                                .resolve_attention_item(
+                                    &att_id,
+                                    AttentionStatus::Resolved,
+                                    Some("answered in session chat"),
+                                    resolved_at,
+                                )
+                                .await
+                        }
+                    })
+                    .await
+                {
+                    let _ = self
+                        .events
+                        .publish_daemon_event(
+                            Some(session_id),
+                            DaemonEvent::AttentionUpdated {
+                                item: Box::new(updated),
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn send_turn_with_attachments_locked(
         &self,
@@ -697,7 +984,7 @@ impl SessionOrchestrator {
         let user_attachments = if attachments.is_empty() {
             None
         } else {
-            Some(attachments)
+            Some(attachments.clone())
         };
         let user_env = match self
             .events
@@ -791,7 +1078,7 @@ impl SessionOrchestrator {
                 turn_id: turn_id.clone(),
                 prompt: driver_prompt,
                 permission_mode: session.effective_permission_mode(),
-                attachments: Vec::new(),
+                attachments,
             })
             .await
         {
@@ -849,47 +1136,8 @@ impl SessionOrchestrator {
 
         // チャット欄からの直接返信で次ターンが送信された場合、未解決の reply_as_turn 質問を自動クローズする。
         // ロック順序不変条件: session_guard 保持中 → attention_session_lock を短時間獲得。
-        {
-            let att_lock = self.attention_session_lock(session_id).await;
-            let _att_guard = att_lock.lock().await;
-            if let Ok(pending_items) = self
-                .storage
-                .list_attention_items(None, Some(session_id), Some(AttentionStatus::Pending), 100)
-                .await
-            {
-                let resolved_at = unix_time_ms();
-                for item in pending_items {
-                    if is_reply_as_turn_attention(&item)
-                        && Some(item.attention_id.as_str()) != resolved_via_attention_id
-                        && let Ok(updated) = retry_sqlite_busy(|| {
-                            let storage = self.storage.clone();
-                            let att_id = item.attention_id.clone();
-                            async move {
-                                storage
-                                    .resolve_attention_item(
-                                        &att_id,
-                                        AttentionStatus::Resolved,
-                                        Some("answered in session chat"),
-                                        resolved_at,
-                                    )
-                                    .await
-                            }
-                        })
-                        .await
-                    {
-                        let _ = self
-                            .events
-                            .publish_daemon_event(
-                                Some(session_id),
-                                DaemonEvent::AttentionUpdated {
-                                    item: Box::new(updated),
-                                },
-                            )
-                            .await;
-                    }
-                }
-            }
-        }
+        self.resolve_pending_reply_as_turn_attentions(session_id, resolved_via_attention_id)
+            .await;
 
         Ok((
             SessionSendTurnResult {
@@ -4134,6 +4382,23 @@ fn map_attention_driver_error(err: &DriverError, kind: AttentionKind) -> Orchest
     };
 
     OrchestratorError::new(code, message)
+}
+
+/// ターン終了直後レース時に、コンシューマが `turn_in_progress` を `false` に落とすのを最大 1 秒（10ms 間隔）待機する。
+async fn wait_for_turn_idle(entry: &ActiveSessionEntry) -> bool {
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const MAX_ATTEMPTS: usize = 100;
+
+    for _ in 0..MAX_ATTEMPTS {
+        if entry.stopping.load(Ordering::Acquire) {
+            return false;
+        }
+        if !entry.turn_in_progress.load(Ordering::Acquire) {
+            return true;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+    !entry.turn_in_progress.load(Ordering::Acquire) && !entry.stopping.load(Ordering::Acquire)
 }
 
 async fn shutdown_entry(entry: &ActiveSessionEntry) {

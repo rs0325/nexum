@@ -34,7 +34,7 @@ use nexum_contracts::{
     PeerGroupJoinParams, PeerGroupLeaveResult, PeerGroupRecord, PeerGroupRevokeMemberParams,
     PeerGroupRole, PeerGroupStatusResult, PeerGroupUpdateSettingsParams, PeerMemberStatus,
     PeerMemberSummary, PeerSessionRecord, PeerWorkspaceRecord, SessionSummary, WorkspaceRecord,
-    format_peer_scoped_id, is_valid_peer_id, parse_peer_scoped_id,
+    format_peer_scoped_id, is_valid_peer_id, parse_peer_scoped_id, rpc_methods,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::secrets::SecretString;
@@ -3438,6 +3438,7 @@ pub(crate) fn is_allowed_peer_rpc_method(method: &str) -> bool {
             // Interactive Mutations
             | "session.create"
             | "session.send_turn"
+            | rpc_methods::SESSION_STEER
             | "session.cancel_turn"
             | "session.stop"
             | "session.update"
@@ -3475,6 +3476,7 @@ pub(crate) fn extract_and_rewrite_peer_rpc_params(
         | "session.stage_attachment" => &["workspace_id", "session_id"],
         "session.events"
         | "session.send_turn"
+        | rpc_methods::SESSION_STEER
         | "session.cancel_turn"
         | "session.stop"
         | "session.update"
