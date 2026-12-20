@@ -4,22 +4,27 @@ import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { Icon } from "../components/icons";
 import { isSectionCollapsed, setSectionCollapsed, useRightPanePrefs, type RightPaneSection } from "./rightPanePrefs";
 
-/** 件数ピル・操作ボタン付きの折りたたみセクション。開閉は `Collapsible` で滑らかに切り替え、状態は `rightPanePrefs` に永続化する。 */
+/** 件数ピル・操作ボタン付きの折りたたみセクション。開閉は `Collapsible` で滑らかに切り替え、既定では `rightPanePrefs` に永続化する。 */
 export function InspectorSection({
   section,
   title,
   count,
   action,
+  collapsed: controlledCollapsed,
+  onToggle,
   children,
 }: {
   section: RightPaneSection;
   title: string;
   count?: number;
   action?: ReactNode;
+  collapsed?: boolean;
+  onToggle?: () => void;
   children: ReactNode;
 }) {
   const prefs = useRightPanePrefs();
-  const collapsed = isSectionCollapsed(prefs, section);
+  const collapsed = controlledCollapsed ?? isSectionCollapsed(prefs, section);
+  const toggle = onToggle ?? (() => setSectionCollapsed(section, !collapsed));
   const bodyId = `nx-ri-section-${section}`;
   return (
     <section className="nx-ri-section" data-section={section} data-collapsed={collapsed ? "true" : "false"}>
@@ -29,7 +34,7 @@ export function InspectorSection({
           className="nx-ri-section-toggle"
           aria-expanded={!collapsed}
           aria-controls={bodyId}
-          onClick={() => setSectionCollapsed(section, !collapsed)}
+          onClick={toggle}
         >
           <span className="nx-collapsible-chevron" data-open={collapsed ? "false" : "true"}>
             <Icon name="chevronRight" />

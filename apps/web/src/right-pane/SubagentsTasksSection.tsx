@@ -91,6 +91,47 @@ const SNAPSHOT_TOOLS: Record<string, { list: string; title: string }> = {
 
 const SHELL_TOOLS = new Set(["run_command", "Bash", "shell_exec", "exec_command", "command_execution"]);
 const WORKER_SCRIPT = /invoke_(?:agent|codex|api_worker)\.py\b/;
+const ASYNC_AGENT_LAUNCHED_RE = /\bAsync agent launched\b/i;
+const SYNC_EXIT_CODE_RE = /\bCommand exited with code (\d+)/i;
+const BG_SHELL_OUTPUT_RE =
+  /\b(?:running in background|started in background|background(?:ed)?\s+task|backgroundTaskId|background_task_id|task[_ ]?id\s*[:=]|command[_ ]?id\s*[:=])\b/i;
+const TRACKING_ID_KV_RE =
+  /(?:conversation[_ ]?id|agent[_ ]?id|background[_ ]?task[_ ]?id|task[_ ]?id|shell[_ ]?id|command[_ ]?id|session[_ ]?id)["']?\s*[:=]\s*["']?([A-Za-z0-9][A-Za-z0-9._:-]{1,})/gi;
+const TASK_ID_TAG_RE = /<task-id>\s*([^<\s]+)\s*<\/task-id>/gi;
+const BG_TASK_ID_PHRASE_RE = /\bbackground\s+task(?:\s+id)?\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9._:-]{5,})/gi;
+const TASK_NOTIFICATION_RE = /<task-notification>([\s\S]*?)<\/task-notification>/gi;
+const STATUS_TAG_RE = /<status>\s*([^<\s]+)\s*<\/status>/i;
+const IGNORED_TRACKING_IDS = new Set([
+  "true",
+  "false",
+  "null",
+  "undefined",
+  "none",
+  "ok",
+  "running",
+  "completed",
+  "failed",
+  "error",
+  "cancelled",
+  "canceled",
+]);
+const TRACKING_JSON_KEYS = [
+  "conversationId",
+  "conversation_id",
+  "agentId",
+  "agent_id",
+  "task_id",
+  "taskId",
+  "TaskId",
+  "backgroundTaskId",
+  "background_task_id",
+  "shell_id",
+  "shellId",
+  "commandId",
+  "command_id",
+];
+
+type SubagentSourceTool = "invoke_subagent" | "swarm" | "agent" | "shell";
 
 function parseArgs(call: ToolCallView): ToolArgs {
   try {
@@ -109,35 +150,321 @@ function taskStatus(value: unknown): TaskStatus {
   return TASK_STATUSES[String(value)] ?? "pending";
 }
 
-/** サブエージェント起動ツールの表示内容。起動ツールでなければ `null`。 */
-function describeSubagent(call: ToolCallView): (Pick<AgentRow, "title" | "model"> & { detail?: string; count?: number }) | null {
-  switch (call.toolName) {
-    case "invoke_subagent": {
-      const args = parseArgs(call);
-      return { title: text(args.Role) ?? text(args.TypeName) ?? "", model: text(args.Model) };
+function callOutputText(call: ToolCallView): string {
+  return [call.summary, call.output].filter(Boolean).join("\n");
+}
+
+function addTrackingId(target: Set<string>, raw: unknown): void {
+  const value = text(raw)?.replace(/[.,:;]+$/, "");
+  if (!value || value.length < 2 || IGNORED_TRACKING_IDS.has(value.toLowerCase())) return;
+  target.add(value);
+}
+
+function extractTrackingIds(call: ToolCallView, args: ToolArgs, swarmName?: string): Set<string> {
+  const ids = new Set<string>();
+  if (swarmName) {
+    ids.add(swarmName);
+    ids.add(`@${swarmName}`);
+  }
+  const combined = callOutputText(call);
+  for (const raw of [call.output, call.summary]) {
+    if (!raw) continue;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        const obj = parsed as Record<string, unknown>;
+        for (const key of TRACKING_JSON_KEYS) addTrackingId(ids, obj[key]);
+      }
+    } catch {
+      // JSON でない出力は正規表現抽出へフォールバックする。
     }
+  }
+  for (const re of [TRACKING_ID_KV_RE, TASK_ID_TAG_RE, BG_TASK_ID_PHRASE_RE]) {
+    re.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(combined)) !== null) addTrackingId(ids, match[1]);
+  }
+  // `swarm(add)` で tasks や n を指定した際のワーカー名も追跡対象に加える。
+  if (swarmName && call.toolName === "swarm") {
+    const count = Math.max(Number(args.n) || 1, Array.isArray(args.tasks) ? args.tasks.length : 1);
+    if (count > 1) {
+      for (let i = 1; i <= count; i++) {
+        ids.add(`${swarmName}-${i}`);
+        ids.add(`@${swarmName}-${i}`);
+      }
+    }
+  }
+  return ids;
+}
+
+function resolveTerminalStatus(content: string): "completed" | "failed" | "cancelled" | null {
+  const exitMatch = SYNC_EXIT_CODE_RE.exec(content);
+  if (exitMatch) return Number(exitMatch[1]) > 0 ? "failed" : "completed";
+  if (/\b(?:failed|error)\b/i.test(content) || content.includes("失敗")) return "failed";
+  if (/\b(?:killed|cancelled|canceled|stopped|terminated)\b/i.test(content) || content.includes("停止")) return "cancelled";
+  if (/\b(?:completed|finished|done|exited|success)\b/i.test(content) || content.includes("完了") || content.includes("終了")) {
+    return "completed";
+  }
+  return null;
+}
+
+function stopReasonToStatus(reason: string | undefined): "completed" | "failed" | "cancelled" {
+  if (reason === "error") return "failed";
+  if (reason === "cancelled") return "cancelled";
+  return "completed";
+}
+
+function isAsyncSubagentLaunch(
+  sourceTool: SubagentSourceTool,
+  call: ToolCallView,
+  args: ToolArgs,
+): { async: boolean; syncFailed?: boolean } {
+  const combined = callOutputText(call);
+  switch (sourceTool) {
+    case "invoke_subagent":
+    case "swarm":
+      return { async: true };
+    case "agent":
+      return { async: args.run_in_background === true || ASYNC_AGENT_LAUNCHED_RE.test(combined) };
+    case "shell": {
+      const exitMatch = SYNC_EXIT_CODE_RE.exec(combined);
+      if (exitMatch) return { async: false, syncFailed: Number(exitMatch[1]) > 0 };
+      const isBg = args.run_in_background === true || args.IsDaemon === true || BG_SHELL_OUTPUT_RE.test(combined);
+      return { async: isBg };
+    }
+  }
+}
+
+/** サブエージェント起動ツールの表示内容。起動ツールでなければ `null`。 */
+function describeSubagent(
+  call: ToolCallView,
+  args: ToolArgs,
+): (Pick<AgentRow, "title" | "model"> & { detail?: string; count?: number; sourceTool: SubagentSourceTool; swarmName?: string }) | null {
+  switch (call.toolName) {
+    case "invoke_subagent":
+      return {
+        title: text(args.Role) ?? text(args.TypeName) ?? "",
+        model: text(args.Model),
+        sourceTool: "invoke_subagent",
+      };
     case "swarm": {
-      const args = parseArgs(call);
       if (args.action !== "add") return null;
       const name = text(args.name);
       const count = Math.max(Number(args.n) || 1, Array.isArray(args.tasks) ? args.tasks.length : 1);
-      return { title: name ? `@${name}` : "", model: text(args.model), count: count > 1 ? count : undefined };
+      return {
+        title: name ? `@${name}` : "",
+        model: text(args.model),
+        count: count > 1 ? count : undefined,
+        sourceTool: "swarm",
+        swarmName: name,
+      };
     }
     case "Agent":
     case "Task": {
-      const args = parseArgs(call);
       const description = text(args.description);
       const type = text(args.subagent_type);
-      return { title: description ?? type ?? "", model: text(args.model), detail: description && type };
+      return {
+        title: description ?? type ?? "",
+        model: text(args.model),
+        detail: description && type,
+        sourceTool: "agent",
+      };
     }
   }
   if (!SHELL_TOOLS.has(call.toolName) || !WORKER_SCRIPT.test(call.argumentsJson)) return null;
-  const args = parseArgs(call);
   const command = text(args.command) ?? text(args.CommandLine) ?? "";
   // スクリプト名を含むだけの閲覧・検索コマンドは、起動に必須の引数がないため対象外になる。
   const worker = WORKER_SCRIPT.test(command) && /--(?:role|provider)[=\s]+["']?([\w-]+)/.exec(command);
   if (!worker) return null;
-  return { title: [worker[1], text(args.toolSummary) ?? text(args.description)].filter(Boolean).join(": ") };
+  return {
+    title: [worker[1], text(args.toolSummary) ?? text(args.description)].filter(Boolean).join(": "),
+    sourceTool: "shell",
+  };
+}
+
+interface TrackedSubagent {
+  row: AgentRow;
+  turnId: string;
+  sourceTool: SubagentSourceTool;
+  trackingIds: Set<string>;
+  swarmName?: string;
+  done: boolean;
+}
+
+function finishTracked(entry: TrackedSubagent, status: "completed" | "failed" | "cancelled", finishedAtMs?: number): void {
+  if (entry.done) return;
+  entry.done = true;
+  entry.row = { ...entry.row, status, finishedAtMs: finishedAtMs ?? entry.row.finishedAtMs ?? entry.row.startedAtMs };
+}
+
+function matchesTrackingId(entry: TrackedSubagent, id: string): boolean {
+  if (entry.trackingIds.has(id)) return true;
+  if (entry.swarmName && (id === entry.swarmName || id === `@${entry.swarmName}` || id.startsWith(`${entry.swarmName}-`))) {
+    return true;
+  }
+  return false;
+}
+
+function applyMessageCompletion(content: string | undefined, tracked: TrackedSubagent[], at: number | undefined): void {
+  if (!content) return;
+  TASK_NOTIFICATION_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = TASK_NOTIFICATION_RE.exec(content)) !== null) {
+    const block = match[1];
+    TASK_ID_TAG_RE.lastIndex = 0;
+    const idMatch = TASK_ID_TAG_RE.exec(block);
+    const statusMatch = STATUS_TAG_RE.exec(block);
+    if (!idMatch || !statusMatch) continue;
+    const targetId = idMatch[1].trim();
+    const status = resolveTerminalStatus(statusMatch[1]);
+    if (!status) continue;
+    for (const entry of tracked) {
+      if (!entry.done && matchesTrackingId(entry, targetId)) finishTracked(entry, status, at);
+    }
+  }
+
+  // 起動直後のテキスト（launched / started in background）での誤完了を避ける。
+  if (ASYNC_AGENT_LAUNCHED_RE.test(content) || /\b(?:running in background|started in background)\b/i.test(content)) return;
+  const lines = content.split(/\r?\n/);
+  for (const entry of tracked) {
+    if (entry.done) continue;
+    for (const id of entry.trackingIds) {
+      if (id.length < 6 || !content.includes(id)) continue;
+      const matchedLine = lines.find((line) => line.includes(id));
+      const status = (matchedLine && resolveTerminalStatus(matchedLine)) ?? resolveTerminalStatus(content);
+      if (status) {
+        finishTracked(entry, status, at);
+        break;
+      }
+    }
+  }
+}
+
+function applyLifecycleTool(
+  call: ToolCallView,
+  args: ToolArgs,
+  tracked: TrackedSubagent[],
+  at: number | undefined,
+): void {
+  if (call.status === "running" || call.status === "error") return;
+  const combined = callOutputText(call);
+  switch (call.toolName) {
+    case "manage_subagents": {
+      const action = text(args.Action)?.toLowerCase();
+      if (action === "kill_all") {
+        for (const entry of tracked) {
+          if (!entry.done && entry.sourceTool === "invoke_subagent") finishTracked(entry, "cancelled", at);
+        }
+        return;
+      }
+      if (action === "kill") {
+        const ids = Array.isArray(args.ConversationIds)
+          ? args.ConversationIds.map((v) => text(v)).filter((v): v is string => Boolean(v))
+          : [text(args.conversationId)].filter((v): v is string => Boolean(v));
+        for (const entry of tracked) {
+          if (!entry.done && ids.some((id) => matchesTrackingId(entry, id))) finishTracked(entry, "cancelled", at);
+        }
+        return;
+      }
+      if (action === "list") {
+        const lines = combined.split(/\r?\n/);
+        for (const entry of tracked) {
+          if (entry.done || entry.sourceTool !== "invoke_subagent") continue;
+          for (const id of entry.trackingIds) {
+            const line = lines.find((l) => l.includes(id));
+            const status = line ? resolveTerminalStatus(line) : null;
+            if (status) {
+              finishTracked(entry, status, at);
+              break;
+            }
+          }
+        }
+      }
+      return;
+    }
+    case "swarm": {
+      const action = text(args.action)?.toLowerCase();
+      const name = text(args.name);
+      if (action === "kill" && name) {
+        for (const entry of tracked) {
+          if (!entry.done && entry.sourceTool === "swarm" && matchesTrackingId(entry, name)) {
+            finishTracked(entry, "cancelled", at);
+          }
+        }
+        return;
+      }
+      if (action === "status") {
+        const lines = combined.split(/\r?\n/);
+        for (const entry of tracked) {
+          if (entry.done || entry.sourceTool !== "swarm" || !entry.swarmName) continue;
+          const line = lines.find((l) => l.includes(entry.swarmName!));
+          if (!line) continue;
+          if (/\b(?:killed|stopped)\b/i.test(line)) finishTracked(entry, "cancelled", at);
+          else if (/\b(?:failed|error)\b/i.test(line)) finishTracked(entry, "failed", at);
+          else if (/\b(?:completed|done)\b/i.test(line)) finishTracked(entry, "completed", at);
+        }
+      }
+      return;
+    }
+    case "manage_task": {
+      const action = text(args.Action)?.toLowerCase();
+      const taskId = text(args.TaskId) ?? text(args.taskId);
+      if (action === "kill" && taskId) {
+        for (const entry of tracked) {
+          if (!entry.done && matchesTrackingId(entry, taskId)) finishTracked(entry, "cancelled", at);
+        }
+        return;
+      }
+      if (action === "status" && taskId) {
+        if (/\b(?:still running|status["']?\s*[:=]\s*["']?running)\b/i.test(combined)) return;
+        const status = resolveTerminalStatus(combined);
+        if (!status) return;
+        for (const entry of tracked) {
+          if (!entry.done && matchesTrackingId(entry, taskId)) finishTracked(entry, status, at);
+        }
+        return;
+      }
+      if (action === "list") {
+        const lines = combined.split(/\r?\n/);
+        for (const entry of tracked) {
+          if (entry.done) continue;
+          for (const id of entry.trackingIds) {
+            const line = lines.find((l) => l.includes(id));
+            if (!line || /\brunning\b/i.test(line)) continue;
+            const status = resolveTerminalStatus(line);
+            if (status) {
+              finishTracked(entry, status, at);
+              break;
+            }
+          }
+        }
+      }
+      return;
+    }
+    case "TaskStop":
+    case "KillShell": {
+      const targetId = text(args.task_id) ?? text(args.taskId) ?? text(args.shell_id) ?? text(args.shellId) ?? text(args.id);
+      if (!targetId) return;
+      for (const entry of tracked) {
+        if (!entry.done && matchesTrackingId(entry, targetId)) finishTracked(entry, "cancelled", at);
+      }
+      return;
+    }
+    case "TaskOutput":
+    case "BashOutput": {
+      const targetId =
+        text(args.task_id) ?? text(args.taskId) ?? text(args.bash_id) ?? text(args.shell_id) ?? text(args.id);
+      if (!targetId) return;
+      if (/\b(?:still running|status["']?\s*[:=]\s*["']?(?:running|in_progress))\b/i.test(combined)) return;
+      const inferred = resolveTerminalStatus(combined);
+      const status = inferred ?? (call.toolName === "TaskOutput" && args.block !== false ? "completed" : null);
+      if (!status) return;
+      for (const entry of tracked) {
+        if (!entry.done && matchesTrackingId(entry, targetId)) finishTracked(entry, status, at);
+      }
+      return;
+    }
+  }
 }
 
 /**
@@ -148,15 +475,19 @@ export function extractTimelineSubagentsAndTasks(
   timeline: SessionTimeline | undefined,
   activeSession: SessionSummary | undefined,
   knownFamilySessionIds: ReadonlySet<string>,
-): { tasks: TaskEntry[]; active: AgentRow[]; past: AgentRow[] } {
+): { tasks: TaskEntry[]; openTasks: TaskEntry[]; closedTasks: TaskEntry[]; tasksArchived: boolean; active: AgentRow[]; past: AgentRow[] } {
   let tasks: (TaskEntry & { id?: string })[] = [];
   let createdTasks = 0;
+  let lastTaskTurnId: string | undefined;
+  let latestTurnId: string | undefined;
   const active: AgentRow[] = [];
   const past: AgentRow[] = [];
+  const tracked: TrackedSubagent[] = [];
   const linked = new Set<string>();
   const peerId = activeSession && parsePeerScopedId(activeSession.session_id)?.peerId;
+  const isImportSession = activeSession?.driver_id.startsWith("import:") ?? false;
 
-  const applyTaskCall = (call: ToolCallView) => {
+  const applyTaskCall = (call: ToolCallView, turnId: string) => {
     if (call.status === "error") return;
     const snapshot = SNAPSHOT_TOOLS[call.toolName];
     if (snapshot) {
@@ -166,14 +497,17 @@ export function extractTimelineSubagentsAndTasks(
         title: text(item[snapshot.title]) ?? "",
         status: taskStatus(item.status),
       }));
+      lastTaskTurnId = turnId;
     } else if (call.toolName === "TaskCreate") {
       createdTasks += 1;
       // 採番された ID は実行結果にだけ含まれる。
       const id = /Task #(\w+)/.exec(call.summary ?? call.output)?.[1] ?? String(createdTasks);
       tasks.push({ id, title: text(parseArgs(call).subject) ?? "", status: "pending" });
+      lastTaskTurnId = turnId;
     } else if (call.toolName === "TaskUpdate") {
       const args = parseArgs(call);
       const id = String(args.taskId);
+      lastTaskTurnId = turnId;
       if (args.status === "deleted") {
         tasks = tasks.filter((task) => task.id !== id);
         return;
@@ -209,12 +543,20 @@ export function extractTimelineSubagentsAndTasks(
     }
     const turn = timeline?.turns[item.turnId];
     if (!turn) continue;
+    latestTurnId = item.turnId;
+    applyMessageCompletion(turn.userMessage, tracked, turn.startedAtMs);
     for (const part of turn.parts) {
+      if (part.kind === "text") {
+        applyMessageCompletion(part.text, tracked, part.updatedAtMs ?? part.startedAtMs ?? turn.startedAtMs);
+        continue;
+      }
       if (part.kind !== "tool") continue;
       const call = turn.toolCalls[part.callId];
       if (!call) continue;
-      applyTaskCall(call);
-      const subagent = describeSubagent(call);
+      applyTaskCall(call, item.turnId);
+      const args = parseArgs(call);
+      applyLifecycleTool(call, args, tracked, part.updatedAtMs ?? part.startedAtMs);
+      const subagent = describeSubagent(call, args);
       if (!subagent) continue;
       const row: AgentRow = {
         id: `tool:${item.turnId}:${call.callId}`,
@@ -225,16 +567,103 @@ export function extractTimelineSubagentsAndTasks(
         startedAtMs: part.startedAtMs ?? turn.startedAtMs,
         timeline: { detail: subagent.detail, count: subagent.count },
       };
-      if (call.status !== "running") {
-        past.push({ ...row, status: call.status === "ok" ? "completed" : "failed", finishedAtMs: part.updatedAtMs });
-      } else if (turn.running && activeSession?.status === "running") {
-        active.push(row);
-      } else {
-        past.push({ ...row, status: "cancelled", finishedAtMs: turn.finishedAtMs ?? part.updatedAtMs });
+      if (call.status === "running") {
+        if (!isImportSession && turn.running && activeSession?.status === "running") {
+          active.push(row);
+        } else {
+          const fallbackStatus =
+            activeSession?.status === "error" ? "failed" : isImportSession ? stopReasonToStatus(turn.stopReason) : "cancelled";
+          past.push({ ...row, status: fallbackStatus, finishedAtMs: turn.finishedAtMs ?? part.updatedAtMs });
+        }
+        continue;
       }
+      if (call.status !== "ok") {
+        past.push({
+          ...row,
+          status: call.status === "cancelled" ? "cancelled" : "failed",
+          finishedAtMs: part.updatedAtMs,
+        });
+        continue;
+      }
+      const launch = isAsyncSubagentLaunch(subagent.sourceTool, call, args);
+      if (!launch.async) {
+        past.push({
+          ...row,
+          status: launch.syncFailed ? "failed" : "completed",
+          finishedAtMs: part.updatedAtMs,
+        });
+        continue;
+      }
+      tracked.push({
+        row,
+        turnId: item.turnId,
+        sourceTool: subagent.sourceTool,
+        trackingIds: extractTrackingIds(call, args, subagent.swarmName),
+        swarmName: subagent.swarmName,
+        done: false,
+      });
     }
   }
-  return { tasks: tasks.map(({ title, status }) => ({ title, status })), active, past };
+
+  // 現在進行中の最新ターンで待機中の追跡 ID（安全弁 3 の例外）を収集する。
+  const waitingIds = new Set<string>();
+  const latestTurn = latestTurnId ? timeline?.turns[latestTurnId] : undefined;
+  if (!isImportSession && latestTurn?.running && activeSession?.status === "running") {
+    for (const call of Object.values(latestTurn.toolCalls)) {
+      if (call.status !== "running") continue;
+      if (call.toolName !== "TaskOutput" && call.toolName !== "manage_task") continue;
+      const args = parseArgs(call);
+      addTrackingId(waitingIds, args.task_id ?? args.taskId ?? args.TaskId);
+    }
+  }
+
+  // 非同期サブエージェントの最終配置（3 重の安全弁を適用）。
+  for (const entry of tracked) {
+    if (entry.done) {
+      past.push(entry.row);
+      continue;
+    }
+    const originTurn = timeline?.turns[entry.turnId];
+    // 安全弁 1: インポート履歴セッションは常に履歴扱い。
+    if (isImportSession) {
+      finishTracked(entry, stopReasonToStatus(originTurn?.stopReason), originTurn?.finishedAtMs);
+      past.push(entry.row);
+      continue;
+    }
+    // 安全弁 2: セッションが停止・エラーなら未解決の非同期項目を終了遷移させる。
+    if (activeSession?.status === "stopped" || activeSession?.status === "error") {
+      finishTracked(
+        entry,
+        activeSession.status === "error" ? "failed" : "cancelled",
+        originTurn?.finishedAtMs ?? activeSession.updated_at_ms,
+      );
+      past.push(entry.row);
+      continue;
+    }
+    // 安全弁 3: 起動元ターンが終了していれば、最新ターンで待機中でない限り終了遷移させる。
+    const originRunning = Boolean(originTurn?.running) && activeSession?.status === "running";
+    const isWaitingInLatest = Array.from(entry.trackingIds).some((id) => waitingIds.has(id));
+    if (originRunning || isWaitingInLatest) {
+      active.push(entry.row);
+    } else {
+      finishTracked(entry, stopReasonToStatus(originTurn?.stopReason), originTurn?.finishedAtMs);
+      past.push(entry.row);
+    }
+  }
+
+  const plainTasks = tasks.map(({ title, status }) => ({ title, status }));
+  const lastTaskTurn = lastTaskTurnId ? timeline?.turns[lastTaskTurnId] : undefined;
+  const allTasksClosed = plainTasks.every((task) => task.status !== "in_progress" && task.status !== "pending");
+  const movedToNewTurn = lastTaskTurnId !== undefined && latestTurnId !== undefined && lastTaskTurnId !== latestTurnId;
+  const sessionStopped = activeSession?.status === "stopped" || activeSession?.status === "error";
+  const turnFinishedAllClosed = lastTaskTurn !== undefined && !lastTaskTurn.running && allTasksClosed;
+  const tasksArchived = isImportSession || sessionStopped || movedToNewTurn || turnFinishedAllClosed;
+  const openTasks = tasksArchived
+    ? []
+    : plainTasks.filter((task) => task.status === "in_progress" || task.status === "pending");
+  const closedTasks = tasksArchived ? plainTasks : plainTasks.filter((task) => !openTasks.includes(task));
+
+  return { tasks: plainTasks, openTasks, closedTasks, tasksArchived, active, past };
 }
 
 function sessionRow(session: SessionSummary): AgentRow {
@@ -371,13 +800,17 @@ export function SubagentsTasksSection({
   const clearErrorRef = useRef(action.clearError);
   clearErrorRef.current = action.clearError;
   const closeMenu = menu.close;
-  // セッション切替時は旧セッションの停止エラーとコンテキストメニューをリセットする。
+  const [pastOpenForSession, setPastOpenForSession] = useState<string | null>(null);
+  // セッション切替時は旧セッションの停止エラー・コンテキストメニュー・履歴展開状態をリセットする。
   useEffect(() => {
     clearErrorRef.current();
     closeMenu();
+    setPastOpenForSession(null);
   }, [activeSessionId, closeMenu]);
   const familyIds = useMemo(() => sessionFamilyIds(sessions, activeSessionId), [sessions, activeSessionId]);
   const activeSession = sessions.find((session) => session.session_id === activeSessionId);
+  const pastSessionKey = activeSession?.session_id ?? activeSessionId;
+  const pastCollapsed = pastOpenForSession !== pastSessionKey;
   const runId = activeSession?.workflow_run_id;
   const extracted = useMemo(
     () => extractTimelineSubagentsAndTasks(activeTimeline, activeSession, familyIds),
@@ -394,11 +827,10 @@ export function SubagentsTasksSection({
   );
   const active = [...rows.active, ...extracted.active].sort((a, b) => (a.startedAtMs ?? 0) - (b.startedAtMs ?? 0));
   const past = [...rows.past, ...extracted.past].sort((a, b) => (b.finishedAtMs ?? 0) - (a.finishedAtMs ?? 0));
-  const { tasks } = extracted;
-  const openTasks = tasks.filter((task) => task.status === "in_progress" || task.status === "pending");
-  const closedTasks = tasks.filter((task) => !openTasks.includes(task));
+  const { tasks, openTasks, closedTasks, tasksArchived } = extracted;
+  const showTasks = tasks.length > 0 && !tasksArchived;
   const doneCount = tasks.filter((task) => task.status === "done").length;
-  const activeCount = active.length + tasks.filter((task) => task.status === "in_progress").length;
+  const activeCount = active.length + openTasks.filter((task) => task.status === "in_progress").length;
   const collapsed = isSectionCollapsed(useRightPanePrefs(), "subagents");
   const now = useNow(active.some((row) => row.startedAtMs !== undefined) && !collapsed);
 
@@ -468,10 +900,10 @@ export function SubagentsTasksSection({
       <div className="nx-ri-subagents" data-idle={activeCount === 0}>
         <InspectorError error={action.error} />
         {active.length > 0 && <ul className="nx-ri-list">{active.map((row) => renderRow(row, true))}</ul>}
-        {active.length === 0 && tasks.length === 0 && (
+        {active.length === 0 && !showTasks && (
           <p className="nx-ri-empty">{t("rightPane.subagentsEmpty", { defaultValue: "稼働中のサブエージェントはありません。" })}</p>
         )}
-        {tasks.length > 0 && (
+        {showTasks && (
           <p className="nx-ri-task-heading">
             {t("inspector.subagents.tasksHeading", { done: doneCount, total: tasks.length })}
           </p>
@@ -489,6 +921,8 @@ export function SubagentsTasksSection({
             count: past.length + closedTasks.length,
             defaultValue: "以前のエージェント / 完了タスク ({{count}})",
           })}
+          collapsed={pastCollapsed}
+          onToggle={() => setPastOpenForSession((prev) => (prev === pastSessionKey ? null : pastSessionKey))}
         >
           {past.length + closedTasks.length === 0 ? (
             <p className="nx-ri-empty">{t("rightPane.pastAgentsEmpty", { defaultValue: "履歴はありません。" })}</p>
