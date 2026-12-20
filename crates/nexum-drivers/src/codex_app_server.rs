@@ -15,7 +15,7 @@ use std::time::Duration;
 use nexum_contracts::{
     AttentionDecision, AttentionKind, AttentionOption, AttentionOptionTone, AuthLayer,
     DriverAvailability, DriverCapabilities, DriverTurnInput, ExecutionTarget, NormalizedAgentEvent,
-    PermissionMode, TurnStopReason,
+    PermissionMode, PromptAttachmentKind, TurnStopReason,
 };
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::new_id;
@@ -26,7 +26,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::runtime_override::{
@@ -45,6 +45,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const INTERRUPT_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+const STEER_TURN_ID_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const ATTENTION_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_TOOL_SUMMARY_CHARS: usize = 240;
@@ -152,7 +153,7 @@ impl AgentDriver for CodexAppServerDriver {
             supports_cancel: true,
             supports_remote_target: false,
             auth_layer: self.auth_layer,
-            supports_mid_turn_steer: false,
+            supports_mid_turn_steer: true,
         }
     }
 
@@ -281,6 +282,7 @@ impl AgentDriver for CodexAppServerDriver {
 struct JsonRpcErrorPayload {
     code: i64,
     message: String,
+    data: Option<Value>,
 }
 
 enum RpcCallError {
@@ -394,6 +396,7 @@ struct ActiveTurnSignal {
     turn_seq: u64,
     client_turn_id: String,
     server_turn_id: Option<String>,
+    server_turn_id_tx: watch::Sender<Option<String>>,
     streamed_text_item_ids: HashSet<String>,
     done_tx: Option<oneshot::Sender<TurnStopReason>>,
 }
@@ -654,6 +657,101 @@ impl SharedTransport {
             let _ = tx.send(stop_reason);
         }
     }
+
+    fn set_server_turn_id(&self, expected_turn_seq: Option<u64>, server_tid: &str) {
+        let mut guard = self
+            .active_turn_signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sig) = guard.as_mut()
+            && expected_turn_seq.is_none_or(|seq| sig.turn_seq == seq)
+            && sig.server_turn_id.is_none()
+        {
+            let owned = server_tid.to_owned();
+            sig.server_turn_id = Some(owned.clone());
+            sig.server_turn_id_tx.send_replace(Some(owned));
+        }
+    }
+
+    fn is_turn_active(&self, turn_seq: u64) -> bool {
+        let guard = self
+            .active_turn_signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|sig| sig.turn_seq == turn_seq && sig.done_tx.is_some())
+    }
+}
+
+fn build_codex_user_input_items(input: &DriverTurnInput) -> Value {
+    let mut items = Vec::with_capacity(1 + input.attachments.len());
+    items.push(json!({ "type": "text", "text": input.prompt }));
+    for att in &input.attachments {
+        if att.kind == PromptAttachmentKind::Image && !att.staged_path.is_empty() {
+            items.push(json!({
+                "type": "localImage",
+                "path": att.staged_path,
+            }));
+        }
+    }
+    Value::Array(items)
+}
+
+fn json_value_contains_ascii_case_insensitive(value: &Value, needle_lower: &str) -> bool {
+    match value {
+        Value::String(s) => s.to_ascii_lowercase().contains(needle_lower),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|v| json_value_contains_ascii_case_insensitive(v, needle_lower)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            k.to_ascii_lowercase().contains(needle_lower)
+                || json_value_contains_ascii_case_insensitive(v, needle_lower)
+        }),
+        _ => false,
+    }
+}
+
+fn classify_steer_jsonrpc_error(
+    rpc_err: &JsonRpcErrorPayload,
+    turn_still_active: bool,
+) -> DriverError {
+    let msg_lower = rpc_err.message.to_ascii_lowercase();
+    let is_method_not_found = rpc_err.code == -32601;
+    let is_legacy_unknown_variant = (rpc_err.code == -32600 || rpc_err.code == -32602)
+        && msg_lower.contains("unknown variant")
+        && msg_lower.contains("turn/steer");
+    let is_not_steerable = msg_lower.contains("activeturnnotsteerable")
+        || rpc_err.data.as_ref().is_some_and(|d| {
+            json_value_contains_ascii_case_insensitive(d, "activeturnnotsteerable")
+        });
+
+    if is_method_not_found || is_legacy_unknown_variant || is_not_steerable {
+        return DriverError::Unsupported(format!(
+            "codex app-server 'turn/steer' unsupported (code {}): {}",
+            rpc_err.code, rpc_err.message
+        ));
+    }
+
+    let is_turn_ended_race = !turn_still_active
+        || msg_lower.contains("expectedturnid")
+        || msg_lower.contains("no active turn")
+        || rpc_err.data.as_ref().is_some_and(|d| {
+            json_value_contains_ascii_case_insensitive(d, "expectedturnid")
+                || json_value_contains_ascii_case_insensitive(d, "no active turn")
+        });
+
+    if is_turn_ended_race {
+        return DriverError::InvalidState(format!(
+            "codex turn ended before steer completed (code {}): {}",
+            rpc_err.code, rpc_err.message
+        ));
+    }
+
+    DriverError::ProtocolError(format!(
+        "codex app-server 'turn/steer' failed (code {}): {}",
+        rpc_err.code, rpc_err.message
+    ))
 }
 
 struct CodexAppServerLiveSession {
@@ -944,6 +1042,7 @@ impl LiveSession for CodexAppServerLiveSession {
             let finishing = Arc::new(AtomicBool::new(false));
             let finishing_for_task = Arc::clone(&finishing);
 
+            let user_input_items = build_codex_user_input_items(&input);
             let turn_id = input.turn_id;
             let turn_id_for_active = turn_id.clone();
             self.transport
@@ -963,6 +1062,7 @@ impl LiveSession for CodexAppServerLiveSession {
             }
 
             let (turn_done_tx, turn_done_rx) = oneshot::channel::<TurnStopReason>();
+            let (server_turn_id_tx, _server_turn_id_rx) = watch::channel(None);
             {
                 let mut sig_guard = self
                     .transport
@@ -973,6 +1073,7 @@ impl LiveSession for CodexAppServerLiveSession {
                     turn_seq,
                     client_turn_id: turn_id.clone(),
                     server_turn_id: None,
+                    server_turn_id_tx,
                     streamed_text_item_ids: HashSet::new(),
                     done_tx: Some(turn_done_tx),
                 });
@@ -994,17 +1095,13 @@ impl LiveSession for CodexAppServerLiveSession {
             let thread_id = self.external_session_id.clone();
             let model_override = self.model_override.clone();
             let state = Arc::downgrade(&self.state);
-            let prompt = input.prompt;
             let permission_mode = input.permission_mode;
 
             let handle = tokio::spawn(async move {
                 let (approval_policy, sandbox_policy) = map_turn_policies(permission_mode);
                 let mut params = Map::new();
                 params.insert("threadId".to_owned(), Value::String(thread_id.clone()));
-                params.insert(
-                    "input".to_owned(),
-                    json!([{ "type": "text", "text": prompt }]),
-                );
+                params.insert("input".to_owned(), user_input_items);
                 params.insert(
                     "approvalPolicy".to_owned(),
                     Value::String(approval_policy.to_owned()),
@@ -1028,12 +1125,8 @@ impl LiveSession for CodexAppServerLiveSession {
                             .and_then(|t| t.get("id"))
                             .and_then(Value::as_str)
                             .map(str::to_owned);
-                        if let Some(ref server_tid) = server_turn_id
-                            && let Ok(mut sig_guard) = transport.active_turn_signal.lock()
-                            && let Some(sig) = sig_guard.as_mut()
-                            && sig.turn_seq == turn_seq
-                        {
-                            sig.server_turn_id = Some(server_tid.clone());
+                        if let Some(ref server_tid) = server_turn_id {
+                            transport.set_server_turn_id(Some(turn_seq), server_tid);
                         }
 
                         if cancel_flag.load(Ordering::SeqCst)
@@ -1123,6 +1216,116 @@ impl LiveSession for CodexAppServerLiveSession {
                 handle,
             });
             Ok(())
+        })
+    }
+
+    fn steer_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            if self.transport.is_shutting_down.load(Ordering::SeqCst)
+                || self.transport.is_cancelling_turn.load(Ordering::SeqCst)
+            {
+                return Err(DriverError::InvalidState(
+                    "no active codex turn to steer".to_owned(),
+                ));
+            }
+
+            let active_snapshot = {
+                let sig_guard = self
+                    .transport
+                    .active_turn_signal
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                sig_guard
+                    .as_ref()
+                    .filter(|sig| sig.done_tx.is_some())
+                    .map(|sig| {
+                        (
+                            sig.turn_seq,
+                            sig.server_turn_id.clone(),
+                            sig.server_turn_id_tx.subscribe(),
+                        )
+                    })
+            };
+
+            let Some((turn_seq, initial_server_turn_id, mut server_turn_id_rx)) = active_snapshot
+            else {
+                return Err(DriverError::InvalidState(
+                    "no active codex turn to steer".to_owned(),
+                ));
+            };
+
+            let server_turn_id = match initial_server_turn_id {
+                Some(id) => id,
+                None => {
+                    let wait_fut = async {
+                        loop {
+                            if self.transport.is_shutting_down.load(Ordering::Acquire)
+                                || self.transport.is_cancelling_turn.load(Ordering::Acquire)
+                                || !self.transport.is_turn_active(turn_seq)
+                            {
+                                return Err(DriverError::InvalidState(
+                                    "no active codex turn to steer".to_owned(),
+                                ));
+                            }
+                            if let Some(id) = server_turn_id_rx.borrow_and_update().clone() {
+                                return Ok(id);
+                            }
+                            if server_turn_id_rx.changed().await.is_err() {
+                                return Err(DriverError::InvalidState(
+                                    "no active codex turn to steer".to_owned(),
+                                ));
+                            }
+                        }
+                    };
+                    match tokio::time::timeout(STEER_TURN_ID_WAIT_TIMEOUT, wait_fut).await {
+                        Ok(res) => res?,
+                        Err(_) => {
+                            return Err(DriverError::InvalidState(
+                                "timed out waiting for codex server turn id".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            };
+
+            if self.transport.is_shutting_down.load(Ordering::Acquire)
+                || self.transport.is_cancelling_turn.load(Ordering::Acquire)
+                || !self.transport.is_turn_active(turn_seq)
+            {
+                return Err(DriverError::InvalidState(
+                    "no active codex turn to steer".to_owned(),
+                ));
+            }
+
+            let params = json!({
+                "threadId": self.external_session_id,
+                "expectedTurnId": server_turn_id,
+                "input": build_codex_user_input_items(&input),
+            });
+            let res = self
+                .transport
+                .send_request_detailed("turn/steer", params, RPC_TIMEOUT)
+                .await;
+
+            let turn_still_active = !self.transport.is_shutting_down.load(Ordering::Acquire)
+                && !self.transport.is_cancelling_turn.load(Ordering::Acquire)
+                && self.transport.is_turn_active(turn_seq);
+
+            match res {
+                Ok(_) => Ok(()),
+                Err(RpcCallError::JsonRpc(rpc_err)) => {
+                    Err(classify_steer_jsonrpc_error(&rpc_err, turn_still_active))
+                }
+                Err(RpcCallError::Transport(err)) => {
+                    if !turn_still_active {
+                        Err(DriverError::InvalidState(
+                            "codex turn ended before steer completed".to_owned(),
+                        ))
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
         })
     }
 
@@ -1470,7 +1673,12 @@ fn handle_rpc_response(transport: &SharedTransport, resp_id: &Value, msg: &Value
             .and_then(Value::as_str)
             .unwrap_or("unknown JSON-RPC error")
             .to_owned();
-        let _ = tx.send(Err(JsonRpcErrorPayload { code, message }));
+        let data = err_obj.get("data").cloned();
+        let _ = tx.send(Err(JsonRpcErrorPayload {
+            code,
+            message,
+            data,
+        }));
     } else {
         let result = msg.get("result").cloned().unwrap_or(Value::Null);
         let _ = tx.send(Ok(result));
@@ -1486,11 +1694,8 @@ async fn handle_server_notification(transport: &SharedTransport, method: &str, p
                 .get("turn")
                 .and_then(|t| t.get("id"))
                 .and_then(Value::as_str)
-                && let Ok(mut guard) = transport.active_turn_signal.lock()
-                && let Some(sig) = guard.as_mut()
-                && sig.server_turn_id.is_none()
             {
-                sig.server_turn_id = Some(server_tid.to_owned());
+                transport.set_server_turn_id(None, server_tid);
             }
         }
         "item/agentMessage/delta" | "item/plan/delta" => {
@@ -5096,5 +5301,433 @@ mod tests {
         assert!(matches!(late_outcome, AttentionOutcome::Cancelled));
 
         session.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn capabilities_enables_mid_turn_steer() {
+        let driver =
+            CodexAppServerDriver::new("acp:codex", "Codex", "codex", vec!["app-server".to_owned()]);
+        assert!(driver.capabilities().supports_mid_turn_steer);
+    }
+
+    #[test]
+    fn build_codex_user_input_items_includes_local_images_and_filters_others() {
+        let plain = DriverTurnInput {
+            turn_id: "t-1".to_owned(),
+            prompt: "hello".to_owned(),
+            permission_mode: PermissionMode::Auto,
+            attachments: Vec::new(),
+        };
+        assert_eq!(
+            build_codex_user_input_items(&plain),
+            json!([{ "type": "text", "text": "hello" }])
+        );
+
+        let with_attachments = DriverTurnInput {
+            turn_id: "t-2".to_owned(),
+            prompt: "check image".to_owned(),
+            permission_mode: PermissionMode::Auto,
+            attachments: vec![
+                nexum_contracts::StagedAttachment {
+                    attachment_id: "att-1".to_owned(),
+                    kind: PromptAttachmentKind::Image,
+                    display_name: "shot.png".to_owned(),
+                    staged_path: "staged/shot.png".to_owned(),
+                    mime_type: Some("image/png".to_owned()),
+                    byte_length: 128,
+                },
+                nexum_contracts::StagedAttachment {
+                    attachment_id: "att-2".to_owned(),
+                    kind: PromptAttachmentKind::Image,
+                    display_name: "empty.png".to_owned(),
+                    staged_path: String::new(),
+                    mime_type: Some("image/png".to_owned()),
+                    byte_length: 0,
+                },
+                nexum_contracts::StagedAttachment {
+                    attachment_id: "att-3".to_owned(),
+                    kind: PromptAttachmentKind::TextFile,
+                    display_name: "notes.txt".to_owned(),
+                    staged_path: "staged/notes.txt".to_owned(),
+                    mime_type: Some("text/plain".to_owned()),
+                    byte_length: 64,
+                },
+            ],
+        };
+        assert_eq!(
+            build_codex_user_input_items(&with_attachments),
+            json!([
+                { "type": "text", "text": "check image" },
+                { "type": "localImage", "path": "staged/shot.png" }
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_turn_sends_jsonrpc_with_local_image_and_continues_stream() {
+        let spec = make_spec(PermissionMode::Auto, None, None);
+        let (session, mut rx, server_handle) =
+            spawn_mock_session(spec, Duration::from_secs(5), |mut srv| {
+                Box::pin(async move {
+                    perform_mock_handshake(&mut srv, "thr-steer-1", false).await;
+
+                    let turn_req = srv.read_msg().await;
+                    assert_eq!(turn_req["method"], "turn/start");
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": turn_req["id"],
+                        "result": { "turn": { "id": "srv-turn-steer-1", "status": "inProgress", "items": [] } }
+                    }))
+                    .await;
+
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": { "threadId": "thr-steer-1", "turnId": "srv-turn-steer-1", "itemId": "m1", "delta": "part1 " }
+                    }))
+                    .await;
+
+                    let steer_req = srv.read_msg().await;
+                    assert_eq!(steer_req["method"], "turn/steer");
+                    assert_eq!(steer_req["params"]["threadId"], "thr-steer-1");
+                    assert_eq!(steer_req["params"]["expectedTurnId"], "srv-turn-steer-1");
+                    assert_eq!(
+                        steer_req["params"]["input"],
+                        json!([
+                            { "type": "text", "text": "adjust direction" },
+                            { "type": "localImage", "path": "staged/diagram.png" }
+                        ])
+                    );
+
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": steer_req["id"],
+                        "result": {}
+                    }))
+                    .await;
+
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/agentMessage/delta",
+                        "params": { "threadId": "thr-steer-1", "turnId": "srv-turn-steer-1", "itemId": "m2", "delta": "part2" }
+                    }))
+                    .await;
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": { "threadId": "thr-steer-1", "turn": { "id": "srv-turn-steer-1", "status": "completed", "items": [] } }
+                    }))
+                    .await;
+                })
+            })
+            .await;
+
+        let _ = rx.recv().await.expect("ExternalSessionBound");
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "client-turn-1".to_owned(),
+                prompt: "initial".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send_turn");
+
+        // part1 受信で server_turn_id 確定後であることを確認
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, NormalizedAgentEvent::TextDelta { .. }) {
+                break;
+            }
+        }
+
+        session
+            .steer_turn(DriverTurnInput {
+                turn_id: "client-turn-steer".to_owned(),
+                prompt: "adjust direction".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: vec![nexum_contracts::StagedAttachment {
+                    attachment_id: "att-img".to_owned(),
+                    kind: PromptAttachmentKind::Image,
+                    display_name: "diagram.png".to_owned(),
+                    staged_path: "staged/diagram.png".to_owned(),
+                    mime_type: Some("image/png".to_owned()),
+                    byte_length: 256,
+                }],
+            })
+            .await
+            .expect("steer_turn");
+
+        let events = recv_until_turn_finished(&mut rx).await;
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            NormalizedAgentEvent::TextDelta { turn_id, delta }
+                if turn_id == "client-turn-1" && delta == "part2"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            NormalizedAgentEvent::TurnFinished {
+                turn_id,
+                stop_reason: TurnStopReason::Completed
+            } if turn_id == "client-turn-1"
+        )));
+
+        session.shutdown().await.expect("shutdown");
+        server_handle.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn steer_turn_waits_for_server_turn_id_during_turn_start_delay() {
+        let spec = make_spec(PermissionMode::Auto, None, None);
+        let (session, mut rx, server_handle) =
+            spawn_mock_session(spec, Duration::from_secs(5), |mut srv| {
+                Box::pin(async move {
+                    perform_mock_handshake(&mut srv, "thr-delay-1", false).await;
+
+                    let turn_req = srv.read_msg().await;
+                    assert_eq!(turn_req["method"], "turn/start");
+
+                    // turn/start 応答を遅延させ、steer_turn が watch で待機することを検証
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": turn_req["id"],
+                        "result": { "turn": { "id": "srv-turn-delayed", "status": "inProgress", "items": [] } }
+                    }))
+                    .await;
+
+                    let steer_req = srv.read_msg().await;
+                    assert_eq!(steer_req["method"], "turn/steer");
+                    assert_eq!(steer_req["params"]["expectedTurnId"], "srv-turn-delayed");
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": steer_req["id"],
+                        "result": {}
+                    }))
+                    .await;
+
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": { "threadId": "thr-delay-1", "turn": { "id": "srv-turn-delayed", "status": "completed", "items": [] } }
+                    }))
+                    .await;
+                })
+            })
+            .await;
+
+        let _ = rx.recv().await.expect("ExternalSessionBound");
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "client-delay".to_owned(),
+                prompt: "start".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send_turn");
+
+        // turn/start 応答前に即座に steer_turn を呼ぶ
+        session
+            .steer_turn(DriverTurnInput {
+                turn_id: "client-steer".to_owned(),
+                prompt: "follow up".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("steer_turn should wait for server_turn_id");
+
+        let events = recv_until_turn_finished(&mut rx).await;
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            NormalizedAgentEvent::TurnFinished {
+                turn_id,
+                stop_reason: TurnStopReason::Completed
+            } if turn_id == "client-delay"
+        )));
+
+        session.shutdown().await.expect("shutdown");
+        server_handle.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn steer_turn_classifies_unsupported_and_turn_ended_race_errors() {
+        // 1. 分類ヘルパーの網羅検証
+        assert!(matches!(
+            classify_steer_jsonrpc_error(
+                &JsonRpcErrorPayload {
+                    code: -32601,
+                    message: "Method not found".to_owned(),
+                    data: None,
+                },
+                true,
+            ),
+            DriverError::Unsupported(_)
+        ));
+        assert!(matches!(
+            classify_steer_jsonrpc_error(
+                &JsonRpcErrorPayload {
+                    code: -32602,
+                    message: "unknown variant `turn/steer`, expected one of ...".to_owned(),
+                    data: None,
+                },
+                true,
+            ),
+            DriverError::Unsupported(_)
+        ));
+        assert!(matches!(
+            classify_steer_jsonrpc_error(
+                &JsonRpcErrorPayload {
+                    code: -32000,
+                    message: "cannot steer".to_owned(),
+                    data: Some(json!({ "reason": "activeTurnNotSteerable" })),
+                },
+                true,
+            ),
+            DriverError::Unsupported(_)
+        ));
+        assert!(matches!(
+            classify_steer_jsonrpc_error(
+                &JsonRpcErrorPayload {
+                    code: -32000,
+                    message: "expectedTurnId mismatch".to_owned(),
+                    data: None,
+                },
+                true,
+            ),
+            DriverError::InvalidState(_)
+        ));
+        assert!(matches!(
+            classify_steer_jsonrpc_error(
+                &JsonRpcErrorPayload {
+                    code: -32000,
+                    message: "no active turn".to_owned(),
+                    data: None,
+                },
+                true,
+            ),
+            DriverError::InvalidState(_)
+        ));
+
+        // 2. 実セッション上の -32601 / activeTurnNotSteerable / expectedTurnId 不一致 / ターン未実行検証
+        let spec = make_spec(PermissionMode::Auto, None, None);
+        let (session, mut rx, server_handle) =
+            spawn_mock_session(spec, Duration::from_secs(5), |mut srv| {
+                Box::pin(async move {
+                    perform_mock_handshake(&mut srv, "thr-err-1", false).await;
+
+                    let turn_req = srv.read_msg().await;
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": turn_req["id"],
+                        "result": { "turn": { "id": "srv-turn-err-1", "status": "inProgress", "items": [] } }
+                    }))
+                    .await;
+
+                    // 1回目: -32601 Method not found -> Unsupported
+                    let req1 = srv.read_msg().await;
+                    assert_eq!(req1["method"], "turn/steer");
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req1["id"],
+                        "error": { "code": -32601, "message": "Method not found" }
+                    }))
+                    .await;
+
+                    // 2回目: activeTurnNotSteerable -> Unsupported
+                    let req2 = srv.read_msg().await;
+                    assert_eq!(req2["method"], "turn/steer");
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req2["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "turn is not steerable",
+                            "data": { "code": "activeTurnNotSteerable" }
+                        }
+                    }))
+                    .await;
+
+                    // 3回目: expectedTurnId 不一致 -> InvalidState
+                    let req3 = srv.read_msg().await;
+                    assert_eq!(req3["method"], "turn/steer");
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req3["id"],
+                        "error": { "code": -32000, "message": "expectedTurnId does not match active turn" }
+                    }))
+                    .await;
+
+                    srv.send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": { "threadId": "thr-err-1", "turn": { "id": "srv-turn-err-1", "status": "completed", "items": [] } }
+                    }))
+                    .await;
+                })
+            })
+            .await;
+
+        let _ = rx.recv().await.expect("ExternalSessionBound");
+
+        // ターン開始前は InvalidState
+        let no_turn_err = session
+            .steer_turn(DriverTurnInput {
+                turn_id: "s0".to_owned(),
+                prompt: "early".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("no active turn");
+        assert!(matches!(no_turn_err, DriverError::InvalidState(_)));
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "client-err".to_owned(),
+                prompt: "run".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send_turn");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let err1 = session
+            .steer_turn(DriverTurnInput {
+                turn_id: "s1".to_owned(),
+                prompt: "steer1".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("-32601 must fail");
+        assert!(matches!(err1, DriverError::Unsupported(_)));
+
+        let err2 = session
+            .steer_turn(DriverTurnInput {
+                turn_id: "s2".to_owned(),
+                prompt: "steer2".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("activeTurnNotSteerable must fail");
+        assert!(matches!(err2, DriverError::Unsupported(_)));
+
+        let err3 = session
+            .steer_turn(DriverTurnInput {
+                turn_id: "s3".to_owned(),
+                prompt: "steer3".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("expectedTurnId mismatch must fail");
+        assert!(matches!(err3, DriverError::InvalidState(_)));
+
+        let _ = recv_until_turn_finished(&mut rx).await;
+        session.shutdown().await.expect("shutdown");
+        server_handle.await.expect("server join");
     }
 }
