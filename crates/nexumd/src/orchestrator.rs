@@ -33,6 +33,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::assistant_request::detect_assistant_request;
 use crate::drivers::DriverRegistry;
 use crate::events::EventBus;
 use crate::m4::{DaemonSqlApprovalRequester, SharedLedgerStore, release_leases_for_session};
@@ -1299,9 +1300,12 @@ impl SessionOrchestrator {
     /// 待機中の注意項目を解決する（稼働中 `LiveSession` へのインメモリ直接配送を先行実行）。
     ///
     /// `SecretInput` / `SecretResponse` の平文は DB・イベント・ログへ一切保存しない。
-    /// `reply_as_turn` 型の `ClarificationQuestion`（ACP `ask_question`）の場合は、
-    /// `session_lock → attention_session_lock` の順序を守り、次ターンとして回答を送信成功した後に
-    /// `Resolved` へ遷移させる（送信失敗時は `Pending` のままエラーを返す）。
+    /// `reply_as_turn` 型の `ClarificationQuestion`（ACP `ask_question`）または `AgentTask`
+    /// （アシスタント応答テキスト自動検出）の場合は、`session_lock → attention_session_lock` の
+    /// 順序を守り、次ターン送信が必要な操作（`TextResponse` 等）のみ送信成功後に `Resolved` へ
+    /// 遷移させる（送信失敗時は `Pending` のままエラーを返す）。
+    /// `AgentTask` に対する確認済み（`SelectOption("acknowledge")` / `Approve` / `Deny`）は
+    /// 次ターンを送信せず即座に `Resolved` へ更新する。
     pub async fn resolve_attention(
         &self,
         attention_id: &str,
@@ -1348,38 +1352,51 @@ impl SessionOrchestrator {
 
                 validate_decision_for_item(&item, &decision)?;
 
-                match &decision {
-                    AttentionDecision::Deny { .. } => {
-                        let summary = decision.to_safe_resolution_summary(item.kind);
-                        let resolved_at = unix_time_ms();
-                        let updated = retry_sqlite_busy(|| {
-                            let storage = self.storage.clone();
-                            let summary = summary.clone();
-                            async move {
-                                storage
-                                    .resolve_attention_item(
-                                        attention_id,
-                                        AttentionStatus::Resolved,
-                                        Some(&summary),
-                                        resolved_at,
-                                    )
-                                    .await
-                            }
-                        })
-                        .await
-                        .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
-
-                        let _ = self
-                            .events
-                            .publish_daemon_event(
-                                Some(&updated.session_id),
-                                DaemonEvent::AttentionUpdated {
-                                    item: Box::new(updated.clone()),
-                                },
-                            )
-                            .await;
-                        return Ok(updated);
+                let immediate_summary = match (item.kind, &decision) {
+                    (_, AttentionDecision::Deny { .. }) => {
+                        Some(decision.to_safe_resolution_summary(item.kind))
                     }
+                    (
+                        AttentionKind::AgentTask,
+                        AttentionDecision::Approve
+                        | AttentionDecision::ApproveAlways
+                        | AttentionDecision::SelectOption { .. },
+                    ) => Some(decision.to_safe_resolution_summary(item.kind)),
+                    _ => None,
+                };
+
+                if let Some(summary) = immediate_summary {
+                    let resolved_at = unix_time_ms();
+                    let updated = retry_sqlite_busy(|| {
+                        let storage = self.storage.clone();
+                        let summary = summary.clone();
+                        async move {
+                            storage
+                                .resolve_attention_item(
+                                    attention_id,
+                                    AttentionStatus::Resolved,
+                                    Some(&summary),
+                                    resolved_at,
+                                )
+                                .await
+                        }
+                    })
+                    .await
+                    .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
+
+                    let _ = self
+                        .events
+                        .publish_daemon_event(
+                            Some(&updated.session_id),
+                            DaemonEvent::AttentionUpdated {
+                                item: Box::new(updated.clone()),
+                            },
+                        )
+                        .await;
+                    return Ok(updated);
+                }
+
+                match &decision {
                     AttentionDecision::SelectOption { option_id } => {
                         let selected = item
                             .options
@@ -1414,7 +1431,7 @@ impl SessionOrchestrator {
                     _ => {
                         return Err(OrchestratorError::new(
                             ErrorCode::InvalidParams,
-                            "decision kind is incompatible with clarification_question",
+                            "decision kind is incompatible with reply_as_turn attention",
                         ));
                     }
                 }
@@ -3116,6 +3133,20 @@ impl SessionOrchestrator {
                         )
                         .await;
 
+                        if stop == TurnStopReason::Completed
+                            && let Some(ref content) = pending_assistant_content
+                        {
+                            maybe_create_assistant_request_attention(
+                                &self.storage,
+                                &self.events,
+                                &self.attention_locks,
+                                session_id,
+                                &turn_id_owned,
+                                content,
+                            )
+                            .await;
+                        }
+
                         let _finalized = {
                             let _turn_gate = turn_gate.lock().await;
                             *active_turn_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -3586,9 +3617,10 @@ impl SessionOrchestrator {
                         let turn_id_owned = turn_id.clone();
                         let stop = *stop_reason;
 
-                        if let Some(content) = assistant_buffers.remove(&turn_id_owned)
-                            && !content.is_empty()
-                        {
+                        let pending_assistant_content = assistant_buffers
+                            .remove(&turn_id_owned)
+                            .filter(|c| !c.is_empty());
+                        if let Some(ref content) = pending_assistant_content {
                             let msg_seq = events.current_seq_id().saturating_add(1);
                             let output_ts = unix_time_ms();
                             let _ = storage
@@ -3596,7 +3628,7 @@ impl SessionOrchestrator {
                                     &session_id,
                                     &turn_id_owned,
                                     "assistant",
-                                    &content,
+                                    content,
                                     msg_seq,
                                     output_ts,
                                 )
@@ -3621,6 +3653,20 @@ impl SessionOrchestrator {
                             keep_reply_as_turn,
                         )
                         .await;
+
+                        if stop == TurnStopReason::Completed
+                            && let Some(ref content) = pending_assistant_content
+                        {
+                            maybe_create_assistant_request_attention(
+                                &storage,
+                                &events,
+                                &attention_locks,
+                                &session_id,
+                                &turn_id_owned,
+                                content,
+                            )
+                            .await;
+                        }
 
                         let is_stopping = stopping.load(Ordering::Acquire);
                         let status_update = if !is_stopping {
@@ -4209,15 +4255,115 @@ fn normalize_windows_key(path: &Path) -> String {
     }
 }
 
-/// 次ターン送信で回答する `ClarificationQuestion`（ACP `ask_question` 等）か判定する。
+/// アシスタント応答テキストからユーザーへの依頼・確認待ち・質問を検出し、
+/// 重複・ノイズ抑止条件を満たす場合のみ非ブロッキング `AgentTask` を Inbox へ自動起票する。
+async fn maybe_create_assistant_request_attention(
+    storage: &SqliteStorage,
+    events: &EventBus,
+    attention_locks: &KeyedLockMap,
+    session_id: &str,
+    turn_id: &str,
+    assistant_content: &str,
+) {
+    let Some(detected) = detect_assistant_request(assistant_content) else {
+        return;
+    };
+
+    let Ok(Some(session)) = storage.get_session(session_id).await else {
+        return;
+    };
+
+    // トップレベル対話セッションのみ対象とし、子サブエージェントおよびワークフロー実行は除外する。
+    if session.parent_session_id.is_some() || session.workflow_run_id.is_some() {
+        return;
+    }
+
+    let lock = acquire_weak_lock(attention_locks, session_id).await;
+    let _guard = lock.lock().await;
+
+    let Ok(pending_items) = storage
+        .list_attention_items(None, Some(session_id), Some(AttentionStatus::Pending), 100)
+        .await
+    else {
+        return;
+    };
+
+    // 同一 turn_id の未解決項目、または構造化質問・承認の Pending 項目が既にあれば起票しない。
+    let has_blocking_or_same_turn = pending_items.iter().any(|item| {
+        item.turn_id.as_deref() == Some(turn_id)
+            || matches!(
+                item.kind,
+                AttentionKind::ClarificationQuestion
+                    | AttentionKind::ToolApproval
+                    | AttentionKind::SecretInput
+                    | AttentionKind::StageOrBudgetGate
+                    | AttentionKind::LeaseConflict
+            )
+    });
+    if has_blocking_or_same_turn {
+        return;
+    }
+
+    let payload_json = serde_json::json!({
+        "non_blocking": true,
+        "reply_as_turn": true,
+        "source": "assistant_response",
+        "category": detected.category.as_str(),
+    })
+    .to_string();
+
+    let item = AttentionItem {
+        attention_id: new_id("att"),
+        workspace_id: session.workspace_id,
+        session_id: session.session_id,
+        turn_id: Some(turn_id.to_owned()),
+        kind: AttentionKind::AgentTask,
+        status: AttentionStatus::Pending,
+        title: detected.title,
+        description: Some(detected.description),
+        payload_json: Some(payload_json),
+        options: vec![AttentionOption {
+            option_id: "acknowledge".to_owned(),
+            label: "Acknowledge".to_owned(),
+            description: None,
+            tone: AttentionOptionTone::ApproveOnce,
+        }],
+        blocked_downstream_count: 0,
+        resolution_summary: None,
+        created_at_ms: unix_time_ms(),
+        resolved_at_ms: None,
+    };
+
+    if let Ok(created) = retry_sqlite_busy(|| {
+        let storage = storage.clone();
+        let item = item.clone();
+        async move { storage.create_attention_item(&item).await }
+    })
+    .await
+    {
+        let _ = events
+            .publish_daemon_event(
+                Some(session_id),
+                DaemonEvent::AttentionCreated {
+                    item: Box::new(created),
+                },
+            )
+            .await;
+    }
+}
+
+/// 次ターン送信で回答する `ClarificationQuestion`（ACP `ask_question` 等）または
+/// 非ブロッキング `AgentTask`（アシスタント応答テキスト自動起票）か判定する。
 fn is_reply_as_turn_attention(item: &AttentionItem) -> bool {
-    item.kind == AttentionKind::ClarificationQuestion
-        && item
-            .payload_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|v| v.get("reply_as_turn").and_then(serde_json::Value::as_bool))
-            == Some(true)
+    matches!(
+        item.kind,
+        AttentionKind::ClarificationQuestion | AttentionKind::AgentTask
+    ) && item
+        .payload_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.get("reply_as_turn").and_then(serde_json::Value::as_bool))
+        == Some(true)
 }
 
 /// デーモン側（LeaseConflict / SQL 承認ゲート / Workflow HumanGate / 非ブロッキング AgentTask /
@@ -4541,6 +4687,669 @@ mod tests {
                 .expect_err("invalid option must fail");
             assert_eq!(opt_err.code, ErrorCode::InvalidParams);
         }
+
+        storage.close().await;
+    }
+
+    struct ScriptedReplyDriver {
+        replies: Arc<StdMutex<std::collections::VecDeque<String>>>,
+        received_prompts: Arc<StdMutex<Vec<String>>>,
+    }
+
+    struct ScriptedReplySession {
+        event_tx: nexum_core::driver::DriverEventSender,
+        replies: Arc<StdMutex<std::collections::VecDeque<String>>>,
+        received_prompts: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl LiveSession for ScriptedReplySession {
+        fn external_session_id(&self) -> Option<String> {
+            None
+        }
+
+        fn send_turn<'a>(
+            &'a self,
+            input: DriverTurnInput,
+        ) -> nexum_core::driver::BoxFuture<'a, Result<(), DriverError>> {
+            let tx = self.event_tx.clone();
+            let replies = Arc::clone(&self.replies);
+            let received = Arc::clone(&self.received_prompts);
+            Box::pin(async move {
+                received
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(input.prompt.clone());
+                let reply = replies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front()
+                    .unwrap_or_else(|| "完了しました。".to_owned());
+                let turn_id = input.turn_id.clone();
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(NormalizedAgentEvent::TurnStarted {
+                            turn_id: turn_id.clone(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(NormalizedAgentEvent::TextDelta {
+                            turn_id: turn_id.clone(),
+                            delta: reply,
+                        })
+                        .await;
+                    let _ = tx
+                        .send(NormalizedAgentEvent::TurnFinished {
+                            turn_id,
+                            stop_reason: TurnStopReason::Completed,
+                        })
+                        .await;
+                });
+                Ok(())
+            })
+        }
+
+        fn cancel_turn(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn shutdown(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl nexum_core::driver::AgentDriver for ScriptedReplyDriver {
+        fn driver_id(&self) -> &str {
+            "scripted-test"
+        }
+
+        fn display_name(&self) -> &str {
+            "Scripted Test Driver"
+        }
+
+        fn capabilities(&self) -> nexum_contracts::DriverCapabilities {
+            nexum_contracts::DriverCapabilities {
+                supports_streaming: true,
+                supports_native_resume: false,
+                supports_fork_session: false,
+                supports_cancel: true,
+                supports_remote_target: false,
+                auth_layer: nexum_contracts::AuthLayer::Mock,
+            }
+        }
+
+        fn check_availability(
+            &self,
+        ) -> nexum_core::driver::BoxFuture<'_, nexum_contracts::DriverAvailability> {
+            Box::pin(async {
+                nexum_contracts::DriverAvailability {
+                    available: true,
+                    resolved_command: None,
+                    reason: None,
+                }
+            })
+        }
+
+        fn start_session<'a>(
+            &'a self,
+            _spec: SessionStartSpec,
+            event_tx: nexum_core::driver::DriverEventSender,
+        ) -> nexum_core::driver::BoxFuture<'a, Result<Arc<dyn LiveSession>, DriverError>> {
+            let replies = Arc::clone(&self.replies);
+            let received = Arc::clone(&self.received_prompts);
+            Box::pin(async move {
+                Ok(Arc::new(ScriptedReplySession {
+                    event_tx,
+                    replies,
+                    received_prompts: received,
+                }) as Arc<dyn LiveSession>)
+            })
+        }
+    }
+
+    async fn wait_until_idle(storage: &SqliteStorage, session_id: &str) {
+        for _ in 0..100 {
+            if let Ok(Some(s)) = storage.get_session(session_id).await
+                && s.status == SessionStatus::Idle
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("session {session_id} did not become idle in time");
+    }
+
+    #[tokio::test]
+    async fn assistant_request_auto_created_and_resolved_via_text_ack_and_chat() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let events = EventBus::new(storage.clone(), 0);
+        let replies = Arc::new(StdMutex::new(std::collections::VecDeque::from([
+            "準備完了です。以下のコマンドを実行してください。\n```bash\n./gradlew runClient\n```"
+                .to_owned(),
+            "修正を反映しました。実機確認をお願いします。".to_owned(),
+            "方式 A と方式 B のどちらにしますか？".to_owned(),
+            "完了しました。他にあればお知らせください。".to_owned(),
+        ])));
+        let received_prompts = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let driver = Arc::new(ScriptedReplyDriver {
+            replies,
+            received_prompts: Arc::clone(&received_prompts),
+        });
+        let drivers = DriverRegistry::with_builtin_and_extra(vec![driver]);
+        let orchestrator = SessionOrchestrator::new(storage.clone(), events, drivers);
+
+        let ws = nexum_contracts::WorkspaceRecord {
+            workspace_id: "ws_req".to_owned(),
+            name: "WS Req".to_owned(),
+            root_path: "/repos/ws-req".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws-req".to_owned(),
+        };
+        let ses = SessionSummary {
+            session_id: "ses_req".to_owned(),
+            workspace_id: "ws_req".to_owned(),
+            driver_id: "scripted-test".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "Req Session".to_owned(),
+            status: SessionStatus::Idle,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage
+            .create_session(&ses, &target, None, None)
+            .await
+            .expect("create session");
+
+        // 1. ターン 1: コマンド実行依頼が自動起票される
+        orchestrator
+            .send_turn("ses_req", "起動準備をして".to_owned())
+            .await
+            .expect("send turn 1");
+        wait_until_idle(&storage, "ses_req").await;
+
+        let pending_1 = storage
+            .list_attention_items(None, Some("ses_req"), Some(AttentionStatus::Pending), 10)
+            .await
+            .expect("list pending 1");
+        assert_eq!(pending_1.len(), 1);
+        let att_1 = &pending_1[0];
+        assert_eq!(att_1.kind, AttentionKind::AgentTask);
+        assert!(att_1.title.starts_with("コマンド実行依頼: "));
+        assert!(att_1.title.contains("./gradlew runClient"));
+        assert_eq!(att_1.options.len(), 1);
+        assert_eq!(att_1.options[0].option_id, "acknowledge");
+        let payload_1: serde_json::Value =
+            serde_json::from_str(att_1.payload_json.as_deref().expect("payload")).expect("json");
+        assert_eq!(payload_1["non_blocking"], true);
+        assert_eq!(payload_1["reply_as_turn"], true);
+        assert_eq!(payload_1["source"], "assistant_response");
+        assert_eq!(payload_1["category"], "command");
+
+        // 2. Inbox から TextResponse 返信 → 次ターン自動送信（ターン 2）され Resolved になる
+        let resolved_1 = orchestrator
+            .resolve_attention(
+                &att_1.attention_id,
+                AttentionDecision::TextResponse {
+                    text: "実行しました".to_owned(),
+                },
+            )
+            .await
+            .expect("resolve via TextResponse");
+        assert_eq!(resolved_1.status, AttentionStatus::Resolved);
+        wait_until_idle(&storage, "ses_req").await;
+
+        {
+            let prompts = received_prompts.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(prompts.len(), 2);
+            assert_eq!(prompts[1], "実行しました");
+        }
+
+        // ターン 2 の実機確認依頼が自動起票されている
+        let pending_2 = storage
+            .list_attention_items(None, Some("ses_req"), Some(AttentionStatus::Pending), 10)
+            .await
+            .expect("list pending 2");
+        assert_eq!(pending_2.len(), 1);
+        let att_2 = &pending_2[0];
+        assert!(att_2.title.starts_with("動作確認依頼: "));
+
+        // 3. 「確認済み」（SelectOption("acknowledge")）押下 → 次ターン送信せず即座に Resolved
+        let resolved_2 = orchestrator
+            .resolve_attention(
+                &att_2.attention_id,
+                AttentionDecision::SelectOption {
+                    option_id: "acknowledge".to_owned(),
+                },
+            )
+            .await
+            .expect("resolve via acknowledge");
+        assert_eq!(resolved_2.status, AttentionStatus::Resolved);
+        assert_eq!(
+            received_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            2,
+            "acknowledge must NOT send a new turn"
+        );
+
+        // 4. ターン 3: 質問が自動起票され、チャットからの直接送信で自動 Resolved になる
+        orchestrator
+            .send_turn("ses_req", "次の方針を教えて".to_owned())
+            .await
+            .expect("send turn 3");
+        wait_until_idle(&storage, "ses_req").await;
+
+        let pending_3 = storage
+            .list_attention_items(None, Some("ses_req"), Some(AttentionStatus::Pending), 10)
+            .await
+            .expect("list pending 3");
+        assert_eq!(pending_3.len(), 1);
+        let att_3 = &pending_3[0];
+        assert!(att_3.title.starts_with("確認・質問: "));
+
+        // チャット欄から直接返信（ターン 4: 定型クロージングのみの応答が返る）
+        orchestrator
+            .send_turn("ses_req", "方式 A でお願いします".to_owned())
+            .await
+            .expect("send turn 4");
+        wait_until_idle(&storage, "ses_req").await;
+
+        let att_3_after = storage
+            .get_attention_item(&att_3.attention_id)
+            .await
+            .expect("get att_3")
+            .expect("att_3 exists");
+        assert_eq!(att_3_after.status, AttentionStatus::Resolved);
+        assert_eq!(
+            att_3_after.resolution_summary.as_deref(),
+            Some("answered in session chat")
+        );
+
+        // ターン 4 は定型クロージングのみなので新規起票されない
+        let pending_4 = storage
+            .list_attention_items(None, Some("ses_req"), Some(AttentionStatus::Pending), 10)
+            .await
+            .expect("list pending 4");
+        assert!(pending_4.is_empty());
+
+        orchestrator.shutdown_all().await;
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn assistant_request_approve_deny_no_turn_and_manual_task_preserved_on_chat() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let events = EventBus::new(storage.clone(), 0);
+        let replies = Arc::new(StdMutex::new(std::collections::VecDeque::from([
+            "修正しました。実機確認をお願いします。".to_owned(),
+            "方式 A と方式 B のどちらにしますか？".to_owned(),
+            "完了しました。他にあればお知らせください。".to_owned(),
+        ])));
+        let received_prompts = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let driver = Arc::new(ScriptedReplyDriver {
+            replies,
+            received_prompts: Arc::clone(&received_prompts),
+        });
+        let drivers = DriverRegistry::with_builtin_and_extra(vec![driver]);
+        let orchestrator = SessionOrchestrator::new(storage.clone(), events, drivers);
+
+        let ws = nexum_contracts::WorkspaceRecord {
+            workspace_id: "ws_reg".to_owned(),
+            name: "WS Reg".to_owned(),
+            root_path: "/repos/ws-reg".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws-reg".to_owned(),
+        };
+        let ses = SessionSummary {
+            session_id: "ses_reg".to_owned(),
+            workspace_id: "ws_reg".to_owned(),
+            driver_id: "scripted-test".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "Reg Session".to_owned(),
+            status: SessionStatus::Idle,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage
+            .create_session(&ses, &target, None, None)
+            .await
+            .expect("create session");
+
+        // 手動 attention.create_task（reply_as_turn なし）を起票
+        let manual_task = orchestrator
+            .create_attention_task(AttentionCreateTaskParams {
+                session_id: "ses_reg".to_owned(),
+                title: "手動確認タスク".to_owned(),
+                description: Some("チャット返信で消えないこと".to_owned()),
+                options: None,
+                turn_id: None,
+            })
+            .await
+            .expect("create manual task");
+
+        // 1. ターン 1 で自動起票された AgentTask に Approve を送っても次ターンは送信されず Resolved になる
+        orchestrator
+            .send_turn("ses_reg", "確認して".to_owned())
+            .await
+            .expect("send turn 1");
+        wait_until_idle(&storage, "ses_reg").await;
+
+        let auto_1 = storage
+            .list_attention_items(None, Some("ses_reg"), Some(AttentionStatus::Pending), 10)
+            .await
+            .expect("list pending 1")
+            .into_iter()
+            .find(|i| i.attention_id != manual_task.attention_id)
+            .expect("auto attention 1 should exist");
+        let res_approve = orchestrator
+            .resolve_attention(&auto_1.attention_id, AttentionDecision::Approve)
+            .await
+            .expect("Approve should succeed");
+        assert_eq!(res_approve.status, AttentionStatus::Resolved);
+        assert_eq!(
+            received_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1,
+            "Approve on assistant_response AgentTask must NOT send a new turn"
+        );
+
+        // 2. ターン 2 で自動起票された AgentTask に Deny を送っても次ターンは送信されず Resolved になる
+        orchestrator
+            .send_turn("ses_reg", "次を確認".to_owned())
+            .await
+            .expect("send turn 2");
+        wait_until_idle(&storage, "ses_reg").await;
+
+        let auto_2 = storage
+            .list_attention_items(None, Some("ses_reg"), Some(AttentionStatus::Pending), 10)
+            .await
+            .expect("list pending 2")
+            .into_iter()
+            .find(|i| i.attention_id != manual_task.attention_id)
+            .expect("auto attention 2 should exist");
+        let res_deny = orchestrator
+            .resolve_attention(
+                &auto_2.attention_id,
+                AttentionDecision::Deny {
+                    reason: Some("不要".to_owned()),
+                },
+            )
+            .await
+            .expect("Deny should succeed");
+        assert_eq!(res_deny.status, AttentionStatus::Resolved);
+        assert_eq!(
+            received_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            2,
+            "Deny on assistant_response AgentTask must NOT send a new turn"
+        );
+
+        // 3. チャット直接返信（ターン 3）後も、手動 attention.create_task は Pending のまま保護される
+        orchestrator
+            .send_turn("ses_reg", "チャットから直接返信".to_owned())
+            .await
+            .expect("send turn 3");
+        wait_until_idle(&storage, "ses_reg").await;
+
+        let manual_after = storage
+            .get_attention_item(&manual_task.attention_id)
+            .await
+            .expect("get manual task")
+            .expect("manual task exists");
+        assert_eq!(
+            manual_after.status,
+            AttentionStatus::Pending,
+            "manual create_attention_task must NOT be auto-resolved by chat send_turn"
+        );
+
+        orchestrator.shutdown_all().await;
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn assistant_request_suppressed_for_subagent_workflow_and_existing_attention() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let events = EventBus::new(storage.clone(), 0);
+        let attention_locks: KeyedLockMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let ws = nexum_contracts::WorkspaceRecord {
+            workspace_id: "ws_sup".to_owned(),
+            name: "WS Sup".to_owned(),
+            root_path: "/repos/ws-sup".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws-sup".to_owned(),
+        };
+        let make_session =
+            |id: &str, parent: Option<&str>, workflow_run: Option<&str>| SessionSummary {
+                session_id: id.to_owned(),
+                workspace_id: "ws_sup".to_owned(),
+                driver_id: "mock".to_owned(),
+                external_session_id: None,
+                parent_session_id: parent.map(str::to_owned),
+                title: id.to_owned(),
+                status: SessionStatus::Idle,
+                target: target.clone(),
+                worktree_path: None,
+                model_override: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                project_id: None,
+                sort_order: 0,
+                project_sort_order: 0,
+                completed_at_ms: None,
+                last_turn_started_at_ms: None,
+                last_output_at_ms: None,
+                harness_name: None,
+                harness_role: None,
+                workflow_run_id: workflow_run.map(str::to_owned),
+                workflow_stage_id: None,
+                last_error: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+
+        let parent = make_session("ses_parent", None, None);
+        let child = make_session("ses_child", Some("ses_parent"), None);
+        let wf = make_session("ses_wf", None, Some("wfr_1"));
+        let top = make_session("ses_top", None, None);
+        storage
+            .create_session(&parent, &target, None, None)
+            .await
+            .expect("create parent");
+        storage
+            .create_session(&child, &target, Some("ses_parent"), None)
+            .await
+            .expect("create child");
+        storage
+            .create_session(&wf, &target, None, None)
+            .await
+            .expect("create wf");
+        storage
+            .create_session(&top, &target, None, None)
+            .await
+            .expect("create top");
+
+        let request_text = "修正しました。実機確認をお願いします。";
+
+        // 子サブエージェントは起票されない
+        maybe_create_assistant_request_attention(
+            &storage,
+            &events,
+            &attention_locks,
+            "ses_child",
+            "turn_1",
+            request_text,
+        )
+        .await;
+        assert!(
+            storage
+                .list_attention_items(None, Some("ses_child"), Some(AttentionStatus::Pending), 10)
+                .await
+                .expect("list child")
+                .is_empty()
+        );
+
+        // ワークフロー実行セッションは起票されない
+        maybe_create_assistant_request_attention(
+            &storage,
+            &events,
+            &attention_locks,
+            "ses_wf",
+            "turn_1",
+            request_text,
+        )
+        .await;
+        assert!(
+            storage
+                .list_attention_items(None, Some("ses_wf"), Some(AttentionStatus::Pending), 10)
+                .await
+                .expect("list wf")
+                .is_empty()
+        );
+
+        // トップレベルセッションで構造化 ClarificationQuestion が既にある場合は起票されない
+        let structured = AttentionItem {
+            attention_id: "att_structured".to_owned(),
+            workspace_id: "ws_sup".to_owned(),
+            session_id: "ses_top".to_owned(),
+            turn_id: Some("turn_prev".to_owned()),
+            kind: AttentionKind::ClarificationQuestion,
+            status: AttentionStatus::Pending,
+            title: "構造化質問".to_owned(),
+            description: None,
+            payload_json: Some(r#"{"reply_as_turn":true}"#.to_owned()),
+            options: Vec::new(),
+            blocked_downstream_count: 0,
+            resolution_summary: None,
+            created_at_ms: 10,
+            resolved_at_ms: None,
+        };
+        storage
+            .create_attention_item(&structured)
+            .await
+            .expect("create structured");
+
+        maybe_create_assistant_request_attention(
+            &storage,
+            &events,
+            &attention_locks,
+            "ses_top",
+            "turn_2",
+            request_text,
+        )
+        .await;
+        let top_items = storage
+            .list_attention_items(None, Some("ses_top"), Some(AttentionStatus::Pending), 10)
+            .await
+            .expect("list top");
+        assert_eq!(top_items.len(), 1);
+        assert_eq!(top_items[0].attention_id, "att_structured");
+
+        // 構造化質問を解決後、同一 turn_id の重複起票が抑止されることも確認
+        storage
+            .resolve_attention_item("att_structured", AttentionStatus::Resolved, Some("ok"), 20)
+            .await
+            .expect("resolve structured");
+        maybe_create_assistant_request_attention(
+            &storage,
+            &events,
+            &attention_locks,
+            "ses_top",
+            "turn_3",
+            request_text,
+        )
+        .await;
+        maybe_create_assistant_request_attention(
+            &storage,
+            &events,
+            &attention_locks,
+            "ses_top",
+            "turn_3",
+            request_text,
+        )
+        .await;
+        let top_after = storage
+            .list_attention_items(None, Some("ses_top"), Some(AttentionStatus::Pending), 10)
+            .await
+            .expect("list top after");
+        assert_eq!(top_after.len(), 1);
 
         storage.close().await;
     }
