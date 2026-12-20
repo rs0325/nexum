@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { resolveModelBrand } from "../components/icons";
+import { resolveModelBrand } from "../components/ModelIcon";
 import { safeRatio } from "../right-pane/UsageQuotaTab";
 
 /** 日別折れ線グラフの 1 系列。`values` は `dates` と同じ長さ・順序で並べる。 */

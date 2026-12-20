@@ -33,7 +33,8 @@ import {
 import type { DockPanelRef } from "../views/dockTypes";
 import { Collapsible } from "./Collapsible";
 import type { ContextMenuItem } from "./ContextMenu";
-import { Icon, ModelIcon } from "./icons";
+import { Icon } from "./icons";
+import { ModelIcon } from "./ModelIcon";
 import { PathPickerInput } from "./PathPickerInput";
 import { isBlockingPendingAttention, sessionTone } from "./sessionTone";
 import { useAction } from "./useAction";

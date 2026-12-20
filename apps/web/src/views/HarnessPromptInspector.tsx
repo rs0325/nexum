@@ -1,7 +1,7 @@
 import type { HarnessConfig, HarnessInspectPromptResult } from "@nexum/rpc-types";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ModelIcon } from "../components/icons";
+import { ModelIcon } from "../components/ModelIcon";
 import { useCore } from "../core-store";
 import { StudioError } from "./StudioError";
 

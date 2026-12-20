@@ -12,12 +12,8 @@ import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ComponentType, ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  getAppearanceSettings,
-  resetAppearanceSettingsForTests,
-  saveBackgroundImage,
-  setBackgroundMode,
-} from "../appearance/appearanceStore";
+import { saveBackgroundImage, setBackgroundMode } from "../appearance/appearanceActions";
+import { getAppearanceSettings, resetAppearanceSettingsForTests } from "../appearance/appearanceStore";
 import { CoreProvider, CoreStore } from "../core-store";
 import type { DaemonConnection, RpcCaller } from "../daemon-client";
 import { DaemonRpcError } from "../daemon-client/http";

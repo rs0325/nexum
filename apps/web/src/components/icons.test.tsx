@@ -1,6 +1,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { Icon, type IconName, ModelIcon, resolveModelBrand } from "./icons";
+import { Icon, type IconName } from "./icons";
+import { ModelIcon, resolveModelBrand } from "./ModelIcon";
 
 afterEach(cleanup);
 

@@ -36,9 +36,11 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { activeBackgroundSlot, setCanvasDotGrid, useAppearanceSettings } from "../appearance/appearanceStore";
+import { setCanvasDotGrid } from "../appearance/appearanceActions";
+import { activeBackgroundSlot, useAppearanceSettings } from "../appearance/appearanceStore";
 import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent, usesApproval } from "../components/attention";
-import { Icon, ModelIcon } from "../components/icons";
+import { Icon } from "../components/icons";
+import { ModelIcon } from "../components/ModelIcon";
 import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
 import { compareAttention, useCore, useCoreState } from "../core-store";

@@ -12,6 +12,8 @@ import {
   setBackgroundOpacity,
   setCanvasDotGrid,
   setPromptCardOpacity,
+} from "../appearance/appearanceActions";
+import {
   useAppearanceSettings,
   type BackgroundMode,
   type BackgroundSlot,

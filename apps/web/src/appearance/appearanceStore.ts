@@ -32,8 +32,6 @@ export interface AppearanceSettings {
 }
 
 export const BACKGROUND_SLOTS: readonly BackgroundSlot[] = ["unified", "dock", "canvas", "inbox"];
-export const BACKGROUND_IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"] as const;
-export const MAX_BACKGROUND_IMAGE_BYTES = 15 * 1024 * 1024;
 export const DEFAULT_BACKGROUND_OPACITY = 0.22;
 export const DEFAULT_BACKGROUND_POSITION = 50;
 export const DEFAULT_BACKGROUND_SCALE = 1;
@@ -41,7 +39,7 @@ export const MIN_BACKGROUND_SCALE = 0.5;
 export const MAX_BACKGROUND_SCALE = 3;
 export const DEFAULT_BACKGROUND_FIT: BackgroundFit = "cover";
 
-const DEFAULT_TRANSFORM = {
+export const DEFAULT_APPEARANCE_TRANSFORM = {
   positionX: DEFAULT_BACKGROUND_POSITION,
   positionY: DEFAULT_BACKGROUND_POSITION,
   scale: DEFAULT_BACKGROUND_SCALE,
@@ -53,35 +51,27 @@ const DB_NAME = `${brand.cliName}-appearance-v1`;
 const DB_STORE = "backgrounds";
 const BACKGROUND_MODES: readonly BackgroundMode[] = ["none", "unified", "per_view"];
 
-/** 画像の形式・サイズが背景として受け付けられないときに投げる。 */
-export class BackgroundImageError extends Error {
-  constructor(readonly code: "unsupported_type" | "too_large") {
-    super(code);
-    this.name = "BackgroundImageError";
-  }
-}
-
-function emptySlot(opacity = DEFAULT_BACKGROUND_OPACITY): BackgroundSlotSettings {
-  return { hasImage: false, opacity, ...DEFAULT_TRANSFORM };
+export function emptyAppearanceSlot(opacity = DEFAULT_BACKGROUND_OPACITY): BackgroundSlotSettings {
+  return { hasImage: false, opacity, ...DEFAULT_APPEARANCE_TRANSFORM };
 }
 
 function defaultSlots(): Record<BackgroundSlot, BackgroundSlotSettings> {
-  return { unified: emptySlot(), dock: emptySlot(), canvas: emptySlot(), inbox: emptySlot() };
+  return { unified: emptyAppearanceSlot(), dock: emptyAppearanceSlot(), canvas: emptyAppearanceSlot(), inbox: emptyAppearanceSlot() };
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
 }
 
-function clampOpacity(value: unknown, fallback = DEFAULT_BACKGROUND_OPACITY): number {
+export function clampAppearanceOpacity(value: unknown, fallback = DEFAULT_BACKGROUND_OPACITY): number {
   return clamp(value, 0, 1, fallback);
 }
 
-function clampPosition(value: unknown): number {
+export function clampAppearancePosition(value: unknown): number {
   return Math.round(clamp(value, 0, 100, DEFAULT_BACKGROUND_POSITION));
 }
 
-function clampScale(value: unknown): number {
+export function clampAppearanceScale(value: unknown): number {
   return Math.round(clamp(value, MIN_BACKGROUND_SCALE, MAX_BACKGROUND_SCALE, DEFAULT_BACKGROUND_SCALE) * 100) / 100;
 }
 
@@ -110,17 +100,17 @@ function loadFromStorage(): AppearanceSettings {
       settings.backgroundMode = parsed.backgroundMode as BackgroundMode;
     }
     if (typeof parsed.canvasDotGrid === "boolean") settings.canvasDotGrid = parsed.canvasDotGrid;
-    settings.promptCardOpacity = clampOpacity(parsed.promptCardOpacity, 1);
-    settings.assistantCardOpacity = clampOpacity(parsed.assistantCardOpacity, 1);
+    settings.promptCardOpacity = clampAppearanceOpacity(parsed.promptCardOpacity, 1);
+    settings.assistantCardOpacity = clampAppearanceOpacity(parsed.assistantCardOpacity, 1);
     for (const slot of BACKGROUND_SLOTS) {
       const stored = parsed.slots?.[slot];
       if (!stored || typeof stored !== "object") continue;
       settings.slots[slot] = {
         hasImage: stored.hasImage === true,
-        opacity: clampOpacity(stored.opacity),
-        positionX: clampPosition(stored.positionX),
-        positionY: clampPosition(stored.positionY),
-        scale: clampScale(stored.scale),
+        opacity: clampAppearanceOpacity(stored.opacity),
+        positionX: clampAppearancePosition(stored.positionX),
+        positionY: clampAppearancePosition(stored.positionY),
+        scale: clampAppearanceScale(stored.scale),
         fit: stored.fit === "contain" ? "contain" : "cover",
         ...(typeof stored.fileName === "string" ? { fileName: stored.fileName } : {}),
       };
@@ -153,7 +143,7 @@ export function applyCardOpacityVars(settings: AppearanceSettings = cachedSettin
 
 applyCardOpacityVars();
 
-function persist(next: AppearanceSettings): void {
+export function persistAppearanceSettings(next: AppearanceSettings): void {
   cachedSettings = next;
   try {
     getSafeStorage()?.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -164,17 +154,13 @@ function persist(next: AppearanceSettings): void {
   notify();
 }
 
-/** 画像を差し替え・削除したスロットは、前の画像に合わせた位置・拡大を引き継がず既定へ戻す。 */
-function setSlotImage(slot: BackgroundSlot, fileName: string | null): void {
-  const next = emptySlot(cachedSettings.slots[slot].opacity);
-  if (fileName !== null) Object.assign(next, { hasImage: true, fileName });
-  persist({ ...cachedSettings, slots: { ...cachedSettings.slots, [slot]: next } });
+export function setMemoryBackgroundBlob(slot: BackgroundSlot, file: Blob | null): void {
+  if (file) memoryBlobs.set(slot, file);
+  else memoryBlobs.delete(slot);
 }
 
-function updateSlot(slot: BackgroundSlot, patch: Partial<BackgroundSlotSettings>): void {
-  const current = cachedSettings.slots[slot];
-  if ((Object.keys(patch) as (keyof BackgroundSlotSettings)[]).every((key) => current[key] === patch[key])) return;
-  persist({ ...cachedSettings, slots: { ...cachedSettings.slots, [slot]: { ...current, ...patch } } });
+export function bumpBackgroundRevision(slot: BackgroundSlot): void {
+  revisions = { ...revisions, [slot]: revisions[slot] + 1 };
 }
 
 function openDb(): Promise<IDBDatabase | null> {
@@ -199,7 +185,7 @@ function openDb(): Promise<IDBDatabase | null> {
  * 1 件の IndexedDB 操作を行い、トランザクションの完了（commit）で結果を返す。
  * DB を開けない・操作や commit に失敗した（容量超過の abort を含む）ときは `false` を返す。
  */
-async function withStore<T>(
+export async function withAppearanceDbStore<T>(
   mode: IDBTransactionMode,
   op: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<{ ok: true; value: T } | { ok: false }> {
@@ -233,34 +219,6 @@ export function useAppearanceSettings(): AppearanceSettings {
   return useSyncExternalStore(subscribe, getAppearanceSettings, getAppearanceSettings);
 }
 
-export function setBackgroundMode(backgroundMode: BackgroundMode): void {
-  if (cachedSettings.backgroundMode === backgroundMode) return;
-  persist({ ...cachedSettings, backgroundMode });
-}
-
-export function setBackgroundOpacity(slot: BackgroundSlot, opacity: number): void {
-  updateSlot(slot, { opacity: clampOpacity(opacity) });
-}
-
-/** 表示位置を `0`〜`100` の整数 % に丸めて保存する。 */
-export function setBackgroundPosition(slot: BackgroundSlot, positionX: number, positionY: number): void {
-  updateSlot(slot, { positionX: clampPosition(positionX), positionY: clampPosition(positionY) });
-}
-
-/** 拡大率を `0.5`〜`3.0`、小数 2 桁に丸めて保存する。 */
-export function setBackgroundScale(slot: BackgroundSlot, scale: number): void {
-  updateSlot(slot, { scale: clampScale(scale) });
-}
-
-export function setBackgroundFit(slot: BackgroundSlot, fit: BackgroundFit): void {
-  updateSlot(slot, { fit });
-}
-
-/** 位置・拡大率・フィットを既定へ戻す。画像と不透明度は保つ。 */
-export function resetBackgroundTransform(slot: BackgroundSlot): void {
-  updateSlot(slot, DEFAULT_TRANSFORM);
-}
-
 /** スロット設定から背景画像要素のインラインスタイルを作る。拡大は表示位置を原点にする。 */
 export function buildBackgroundImageStyle(
   url: string,
@@ -277,52 +235,10 @@ export function buildBackgroundImageStyle(
   };
 }
 
-export function setCanvasDotGrid(canvasDotGrid: boolean): void {
-  if (cachedSettings.canvasDotGrid === canvasDotGrid) return;
-  persist({ ...cachedSettings, canvasDotGrid });
-}
-
-export function setPromptCardOpacity(opacity: number): void {
-  const promptCardOpacity = clampOpacity(opacity, 1);
-  if (cachedSettings.promptCardOpacity === promptCardOpacity) return;
-  persist({ ...cachedSettings, promptCardOpacity });
-}
-
-export function setAssistantCardOpacity(opacity: number): void {
-  const assistantCardOpacity = clampOpacity(opacity, 1);
-  if (cachedSettings.assistantCardOpacity === assistantCardOpacity) return;
-  persist({ ...cachedSettings, assistantCardOpacity });
-}
-
-export function resetCardOpacities(): void {
-  if (cachedSettings.promptCardOpacity === 1 && cachedSettings.assistantCardOpacity === 1) return;
-  persist({ ...cachedSettings, promptCardOpacity: 1, assistantCardOpacity: 1 });
-}
-
-/** 画像を検証してスロットへ保存する。IndexedDB へ書けないときはこのページの間だけメモリに保持する。 */
-export async function saveBackgroundImage(slot: BackgroundSlot, file: File): Promise<void> {
-  if (!(BACKGROUND_IMAGE_MIME_TYPES as readonly string[]).includes(file.type)) {
-    throw new BackgroundImageError("unsupported_type");
-  }
-  if (file.size > MAX_BACKGROUND_IMAGE_BYTES) throw new BackgroundImageError("too_large");
-  const stored = await withStore("readwrite", (store) => store.put(file, slot));
-  if (stored.ok) memoryBlobs.delete(slot);
-  else memoryBlobs.set(slot, file);
-  revisions = { ...revisions, [slot]: revisions[slot] + 1 };
-  setSlotImage(slot, file.name);
-}
-
-export async function removeBackgroundImage(slot: BackgroundSlot): Promise<void> {
-  memoryBlobs.delete(slot);
-  await withStore("readwrite", (store) => store.delete(slot));
-  revisions = { ...revisions, [slot]: revisions[slot] + 1 };
-  setSlotImage(slot, null);
-}
-
 export async function loadBackgroundBlob(slot: BackgroundSlot): Promise<Blob | null> {
   const memory = memoryBlobs.get(slot);
   if (memory) return memory;
-  const stored = await withStore<unknown>("readonly", (store) => store.get(slot));
+  const stored = await withAppearanceDbStore<unknown>("readonly", (store) => store.get(slot));
   return stored.ok && stored.value instanceof Blob ? stored.value : null;
 }
 

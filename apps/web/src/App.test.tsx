@@ -5,12 +5,12 @@ import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import {
-  resetAppearanceSettingsForTests,
   saveBackgroundImage,
   setAssistantCardOpacity,
   setBackgroundMode,
   setPromptCardOpacity,
-} from "./appearance/appearanceStore";
+} from "./appearance/appearanceActions";
+import { resetAppearanceSettingsForTests } from "./appearance/appearanceStore";
 import { DaemonConnection } from "./daemon-client";
 import { AUTO_UPDATE_INTERVAL_MS, AUTO_UPDATE_STARTUP_DELAY_MS, resetDesktopUpdaterForTest } from "./desktop-updater";
 import i18n, { LANGUAGE_STORAGE_KEY } from "./i18n";
