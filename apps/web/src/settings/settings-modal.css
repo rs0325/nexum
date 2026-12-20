@@ -268,13 +268,15 @@
   font-size: 12px;
 }
 
-.settings-bg-fit {
+.settings-bg-fit,
+.settings-font-presets {
   display: flex;
   flex-wrap: wrap;
   gap: var(--nx-space-1);
 }
 
-.settings-bg-fit .button[aria-pressed="true"] {
+.settings-bg-fit .button[aria-pressed="true"],
+.settings-font-presets .button[aria-pressed="true"] {
   border-color: var(--nx-accent);
   background: var(--nx-accent-soft);
 }

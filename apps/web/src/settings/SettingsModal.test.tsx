@@ -425,6 +425,37 @@ describe("SettingsModal", () => {
     expect(screen.getAllByText("100%")).toHaveLength(2);
   });
 
+  it("外観タブで文字サイズをプリセット・スライダーから即時反映し、リセットで既定へ戻す", () => {
+    renderModal({ initialTab: "appearance" });
+    const cssSize = () => document.documentElement.style.getPropertyValue("--nx-chat-font-size");
+    const group = within(screen.getByRole("group", { name: "プロンプト・応答の文字サイズ" }));
+    const slider = group.getByRole("slider") as HTMLInputElement;
+    const reset = group.getByRole("button", { name: "文字サイズを既定に戻す" }) as HTMLButtonElement;
+    const pressed = () => group.queryAllByRole("button", { pressed: true }).map((button) => button.textContent);
+    expect([slider.min, slider.max, slider.step, slider.value]).toEqual(["12", "18", "1", "14"]);
+    expect(pressed()).toEqual(["標準 14px"]);
+    expect(reset.disabled).toBe(true);
+
+    for (const [name, px] of [["小 12px", 12], ["標準 14px", 14], ["大 16px", 16], ["特大 18px", 18]] as const) {
+      fireEvent.click(group.getByRole("button", { name }));
+      expect(getAppearanceSettings().chatFontSize).toBe(px);
+      expect(cssSize()).toBe(`${px}px`);
+      expect(slider.value).toBe(String(px));
+      expect(pressed()).toEqual([name]);
+    }
+
+    fireEvent.change(slider, { target: { value: "15" } });
+    expect(cssSize()).toBe("15px");
+    expect(slider.getAttribute("aria-valuetext")).toBe("15px");
+    expect(group.getByText("15px")).toBeTruthy();
+    expect(pressed()).toEqual([]);
+
+    fireEvent.click(reset);
+    expect(getAppearanceSettings().chatFontSize).toBe(14);
+    expect(pressed()).toEqual(["標準 14px"]);
+    expect(reset.disabled).toBe(true);
+  });
+
   it("許可外の画像形式はエラーを表示して保存しない", async () => {
     renderModal({ initialTab: "appearance" });
     fireEvent.click(screen.getByLabelText("ビュー別"));

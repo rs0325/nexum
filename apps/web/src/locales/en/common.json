@@ -1386,7 +1386,13 @@
     "promptCardOpacity": "Prompt card opacity",
     "assistantCardOpacity": "Assistant card opacity",
     "cardOpacityHint": "Adjust message card opacity when a background image is enabled.",
-    "cardOpacityReset": "Reset card opacity"
+    "cardOpacityReset": "Reset card opacity",
+    "chatFontSize": "Prompt and response text size",
+    "chatFontSmall": "Small",
+    "chatFontStandard": "Standard",
+    "chatFontLarge": "Large",
+    "chatFontXLarge": "Extra large",
+    "chatFontReset": "Reset text size"
   },
   "closeConfirm": {
     "title": "Close window?",

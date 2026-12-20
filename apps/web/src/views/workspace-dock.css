@@ -306,12 +306,16 @@
 }
 
 .message-body {
+  font-size: var(--nx-chat-font-size, 14px);
+  line-height: 1.6;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
 
-/* リッチプレビュー内の略語注釈は段落の折り返し規則に従う。 */
+/* リッチプレビュー内の略語注釈は、見出し・段落の文字サイズと折り返し規則に従う。 */
 .rm-body .message-body {
+  font-size: inherit;
+  line-height: inherit;
   white-space: inherit;
 }
 
@@ -486,6 +490,7 @@
 .thought-body {
   padding: var(--nx-space-1) var(--nx-space-2) var(--nx-space-2);
   color: var(--nx-text-muted);
+  font-size: calc(var(--nx-chat-font-size, 14px) - 1px);
   font-style: italic;
   white-space: pre-wrap;
 }
@@ -532,6 +537,7 @@
 .tool-body .code {
   max-height: 240px;
   overflow: auto;
+  font-size: calc(var(--nx-chat-font-size, 14px) - 1px);
   white-space: pre-wrap;
 }
 
@@ -574,6 +580,7 @@
   min-height: 56px;
   max-height: 40vh;
   padding: var(--nx-space-2);
+  font-size: var(--nx-chat-font-size, 14px);
   line-height: 1.5;
 }
 

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +9,7 @@ import {
   removeBackgroundImage,
   resetBackgroundTransform,
   resetCardOpacities,
+  resetChatFontSize,
   saveBackgroundImage,
   setAssistantCardOpacity,
   setBackgroundFit,
@@ -16,6 +18,7 @@ import {
   setBackgroundPosition,
   setBackgroundScale,
   setCanvasDotGrid,
+  setChatFontSize,
   setPromptCardOpacity,
 } from "./appearanceActions";
 import {
@@ -167,6 +170,47 @@ describe("appearanceStore", () => {
     resetAppearanceSettingsForTests();
     expect(getAppearanceSettings().promptCardOpacity).toBe(0.5);
     expect(document.documentElement.style.getPropertyValue("--nx-prompt-card-opacity")).toBe("0.5");
+  });
+
+  it("文字サイズは既定 14px で、12〜18 の整数に丸めて保存し CSS 変数へ即時反映する", () => {
+    const cssSize = () => document.documentElement.style.getPropertyValue("--nx-chat-font-size");
+    expect(getAppearanceSettings().chatFontSize).toBe(14);
+    expect(cssSize()).toBe("14px");
+
+    setChatFontSize(15.6);
+    expect(cssSize()).toBe("16px");
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).chatFontSize).toBe(16);
+    const before = getAppearanceSettings();
+    setChatFontSize(16);
+    expect(getAppearanceSettings()).toBe(before);
+    setChatFontSize(40);
+    expect(cssSize()).toBe("18px");
+    setChatFontSize(1);
+    expect(cssSize()).toBe("12px");
+
+    resetChatFontSize();
+    expect(getAppearanceSettings().chatFontSize).toBe(14);
+    expect(cssSize()).toBe("14px");
+  });
+
+  it.each([
+    [undefined, 14],
+    ["16", 14],
+    [99, 18],
+    [12.4, 12],
+    [17, 17],
+  ])("保存済みの文字サイズ %s を %ipx として読み込む", (stored, expected) => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ promptCardOpacity: 0.5, chatFontSize: stored }));
+    resetAppearanceSettingsForTests();
+    expect(getAppearanceSettings()).toMatchObject({ promptCardOpacity: 0.5, chatFontSize: expected });
+    expect(document.documentElement.style.getPropertyValue("--nx-chat-font-size")).toBe(`${expected}px`);
+  });
+
+  it("リッチ表示の用語注釈は見出しの文字サイズと行間を継承する", () => {
+    const css = readFileSync("src/views/workspace-dock.css", "utf8");
+    const rule = css.match(/\.rm-body \.message-body\s*\{([^}]*)\}/)?.[1];
+    expect(rule).toContain("font-size: inherit");
+    expect(rule).toContain("line-height: inherit");
   });
 
   it("位置・拡大率のない旧保存データ・不正値・範囲外の値を既定へ戻すか丸めて読み込む", () => {
