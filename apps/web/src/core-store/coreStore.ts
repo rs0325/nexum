@@ -68,6 +68,8 @@ import type {
   SessionReorderParams,
   SessionSearchHit,
   SessionSendTurnParams,
+  SessionSteerParams,
+  SessionSteerResult,
   SessionSummary,
   SessionUpdateParams,
   SftpListDirParams,
@@ -1656,6 +1658,15 @@ export class CoreStore implements SyncHandler {
         this.patch({ pendingSends: omit(this.state.pendingSends, sessionId) });
       }
     }
+  }
+
+  /** 実行中ターンへ追加のユーザー発話を途中送信する。 */
+  steerTurn(
+    sessionId: string,
+    prompt: string,
+    options: Pick<SessionSteerParams, "attachments" | "reasoning_effort"> = {},
+  ): Promise<SessionSteerResult> {
+    return this.rpc("session.steer", { session_id: sessionId, prompt, ...options });
   }
 
   async cancelTurn(sessionId: string): Promise<void> {

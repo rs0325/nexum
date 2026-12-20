@@ -9,7 +9,14 @@ import type {
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
-import { applyAgentEvent, emptyTimeline, latestContextUsage, type SessionTimeline, type ToolCallView } from "../core-store";
+import {
+  applyAgentEvent,
+  emptyTimeline,
+  latestContextUsage,
+  type AssistantTurnPart,
+  type SessionTimeline,
+  type ToolCallView,
+} from "../core-store";
 import i18n from "../i18n";
 import { reloadKeybindsForTests, setKeybind, type KeyCombo } from "../keybindings/keybindStore";
 import { DaemonRpcError } from "../daemon-client/http";
@@ -622,6 +629,198 @@ describe("AgentSessionPanel", () => {
     fireEvent.click(await screen.findByRole("button", { name: "再開して送信" }));
     await waitFor(() => expect(callsOf("session.send_turn")).toHaveLength(2));
     expect(callsOf("session.send_turn")[1]).toEqual({ session_id: "s1", prompt: "二つ目" });
+  });
+
+  describe("途中ステアリング", () => {
+    const STEERED = { turn_id: "t1", accepted_seq_id: 1, delivery: "steered" };
+    const agentEvent = (event: NormalizedAgentEvent) => ({ type: "agent_event" as const, session_id: "s1", event });
+    const conflict = () => new DaemonRpcError({ code: "conflict", message: "turn is not steerable" });
+    const send = (prompt: HTMLTextAreaElement, text: string) => {
+      fireEvent.change(prompt, { target: { value: text } });
+      fireEvent.keyDown(prompt, { key: "Enter" });
+    };
+    const roles = () => [...document.querySelectorAll<HTMLElement>("article.turn .message")].map((m) => m.dataset.role);
+
+    /** 途中送信に対応するドライバーで、出力の始まった実行中ターン t1 を表示する。 */
+    async function mountRunning(handlers: Record<string, (params: unknown) => unknown>, supported = true) {
+      const mounted = await mount("claude-cli", {
+        overrides: { status: "running" },
+        handlers: {
+          "driver.list": () => ({
+            drivers: [
+              {
+                driver_id: "claude-cli",
+                display_name: "Claude Code",
+                capabilities: { supports_mid_turn_steer: supported },
+                availability: { available: true },
+              },
+            ],
+          }),
+          ...handlers,
+        },
+      });
+      mounted.emit(agentEvent({ kind: "user_message", turn_id: "t1", content: "初回" }));
+      mounted.emit(agentEvent({ kind: "turn_started", turn_id: "t1" }));
+      mounted.emit(agentEvent({ kind: "text_delta", turn_id: "t1", delta: "前半の出力" }));
+      return mounted;
+    }
+
+    it("待機キューへ積まず即座に入力欄を空けて発話を表示し、連続送信を送信順に 1 件ずつ session.steer で送る", async () => {
+      const steers = [deferred<unknown>(), deferred<unknown>()];
+      let index = 0;
+      const { prompt, callsOf, emit, store } = await mountRunning({ "session.steer": () => steers[index++].promise });
+      send(prompt, "追加1");
+      expect(prompt.value).toBe("");
+      expect(roles()).toEqual(["user", "assistant", "user", "assistant"]);
+      send(prompt, "追加2");
+      expect(roles()).toEqual(["user", "assistant", "user", "user", "assistant"]);
+      expect(store.getState().queuedPrompts.s1).toBeUndefined();
+      await waitFor(() => expect(callsOf("session.steer")).toEqual([{ session_id: "s1", prompt: "追加1" }]));
+
+      // イベントが RPC 応答より先に届いても、応答が先でも二重に表示しない。
+      emit(agentEvent({ kind: "user_message", turn_id: "t1", content: "追加1" }));
+      expect(screen.getAllByText("追加1")).toHaveLength(1);
+      expect(screen.getAllByText("追加2")).toHaveLength(1);
+      await act(async () => steers[0].resolve(STEERED));
+      await waitFor(() => expect(callsOf("session.steer")).toHaveLength(2));
+      expect(screen.getAllByText("追加1")).toHaveLength(1);
+      await act(async () => steers[1].resolve(STEERED));
+      expect(screen.getAllByText("追加2")).toHaveLength(1);
+      emit(agentEvent({ kind: "user_message", turn_id: "t1", content: "追加2" }));
+      expect(screen.getAllByText("追加2")).toHaveLength(1);
+
+      emit(agentEvent({ kind: "text_delta", turn_id: "t1", delta: "後半の出力" }));
+      expect(roles()).toEqual(["user", "assistant", "user", "user", "assistant"]);
+      const last = [...document.querySelectorAll<HTMLElement>("article.turn .message")].pop()!;
+      expect(last.textContent).toContain("後半の出力");
+      expect(document.querySelectorAll("article.turn .message .tone-dot")).toHaveLength(1);
+      expect(callsOf("session.send_turn")).toEqual([]);
+    });
+
+    it("ターン終了済みで新規ターンとして受理されても、仮表示と実ターンを二重に表示しない", async () => {
+      const steering = deferred<unknown>();
+      const { prompt, emit } = await mountRunning({ "session.steer": () => steering.promise });
+      send(prompt, "追加の指示");
+      emit(agentEvent({ kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }));
+      expect(screen.getAllByText("追加の指示")).toHaveLength(1);
+      emit(agentEvent({ kind: "user_message", turn_id: "t2", content: "追加の指示" }));
+      expect(screen.getAllByText("追加の指示")).toHaveLength(1);
+      await act(async () => steering.resolve({ turn_id: "t2", accepted_seq_id: 9, delivery: "started_new_turn" }));
+      expect(screen.getAllByText("追加の指示")).toHaveLength(1);
+      expect(document.querySelectorAll("article.turn")).toHaveLength(2);
+    });
+
+    it("履歴の再取得でも発話と出力を時系列に復元し、途中発話の折りたたみ・編集と末尾だけの終了表示が働く", async () => {
+      const { prompt } = await mount("claude-cli", {
+        events: [
+          persisted(1, { kind: "user_message", turn_id: "t1", content: "初回" }),
+          persisted(2, { kind: "turn_started", turn_id: "t1" }),
+          persisted(3, { kind: "text_delta", turn_id: "t1", delta: "前半の出力" }),
+          persisted(4, { kind: "user_message", turn_id: "t1", content: "途中の指示" }),
+          persisted(5, { kind: "text_delta", turn_id: "t1", delta: "後半の出力" }),
+          persisted(6, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+        ],
+      });
+      const items = [...document.querySelectorAll<HTMLElement>("article.turn .message")];
+      expect(items.map((item) => item.dataset.role)).toEqual(["user", "assistant", "user", "assistant"]);
+      ["初回", "前半の出力", "途中の指示", "後半の出力"].forEach((text, i) => expect(items[i].textContent).toContain(text));
+      expect(items.map((item) => item.querySelectorAll(".turn-meta").length)).toEqual([0, 0, 0, 1]);
+
+      fireEvent.click(within(items[2]).getByRole("button", { name: "編集（再送信）" }));
+      expect(prompt.value).toBe("途中の指示");
+      fireEvent.click(items[2].querySelector(".message-toggle")!);
+      expect(items.map((item) => item.dataset.collapsed)).toEqual([undefined, undefined, "true", undefined]);
+      fireEvent.click(screen.getByRole("button", { name: "すべて折りたたむ" }));
+      expect(items.every((item) => item.dataset.collapsed === "true")).toBe(true);
+    });
+
+    it("途中発話の後も続く先行区間のツールだけをライブ表示し、応答なしで終わったターンは出力のある区間へ終了理由を出す", async () => {
+      const { emit } = await mountRunning({});
+      emit(agentEvent({ kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "Bash", arguments_json: "{}" }));
+      emit(agentEvent({ kind: "user_message", turn_id: "t1", content: "追加" }));
+      const items = () => [...document.querySelectorAll<HTMLElement>("article.turn .message")];
+      expect(items()[1].querySelector('.work-group[data-live="true"]')).toBeTruthy();
+      emit(agentEvent({ kind: "tool_call_completed", turn_id: "t1", call_id: "c1", is_error: false }));
+      expect(items()[1].querySelector('.work-group[data-live="true"]')).toBeNull();
+      emit(agentEvent({ kind: "turn_finished", turn_id: "t1", stop_reason: "cancelled" }));
+      expect(roles()).toEqual(["user", "assistant", "user"]);
+      expect(items()[1].querySelector(".turn-meta")).toBeTruthy();
+    });
+
+    it("非対応ドライバーと、先に待機中のプロンプトがある場合は従来どおり待機キューへ積む", async () => {
+      const unsupported = await mountRunning({}, false);
+      send(unsupported.prompt, "待機");
+      expect(unsupported.store.getState().queuedPrompts.s1?.map((item) => item.prompt)).toEqual(["待機"]);
+      expect(unsupported.callsOf("session.steer")).toEqual([]);
+      cleanup();
+
+      const supported = await mountRunning({});
+      act(() => supported.store.enqueuePrompt("s1", { id: "q1", prompt: "先行", attachments: [], createdAtMs: 1 }));
+      send(supported.prompt, "後続");
+      expect(supported.store.getState().queuedPrompts.s1?.map((item) => item.prompt)).toEqual(["先行", "後続"]);
+      expect(supported.callsOf("session.steer")).toEqual([]);
+    });
+
+    it("起動待ちの間は対応ドライバーでも待機キューへ積む", async () => {
+      const sending = deferred<unknown>();
+      const { prompt, callsOf, store } = await mountRunning({ "session.send_turn": () => sending.promise });
+      let sent!: Promise<void>;
+      act(() => void (sent = store.sendTurn("s1", "起動")));
+      send(prompt, "後続");
+      expect(store.getState().queuedPrompts.s1?.map((item) => item.prompt)).toEqual(["後続"]);
+      expect(callsOf("session.steer")).toEqual([]);
+      await act(async () => {
+        sending.resolve({});
+        await sent;
+      });
+    });
+
+    it("実行中に conflict で拒否されたら待機キューへ退避し、後続の途中送信も順序を保って並べる", async () => {
+      const steering = deferred<unknown>();
+      const { prompt, callsOf, store } = await mountRunning({ "session.steer": () => steering.promise });
+      send(prompt, "追加1");
+      send(prompt, "追加2");
+      await act(async () => steering.reject(conflict()));
+      await waitFor(() =>
+        expect(store.getState().queuedPrompts.s1?.map((item) => item.prompt)).toEqual(["追加1", "追加2"]),
+      );
+      expect(callsOf("session.steer")).toHaveLength(1);
+      expect(roles()).toEqual(["user", "assistant"]);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(prompt.value).toBe("");
+    });
+
+    it.each([
+      ["セッションが待機中", true],
+      ["ターン終了だけが先に届いた", false],
+    ])("%s の状態で conflict になったら通常送信へ切り替える", async (_name, statusUpdated) => {
+      const steering = deferred<unknown>();
+      const { prompt, callsOf, emit, store } = await mountRunning({ "session.steer": () => steering.promise });
+      send(prompt, "追加");
+      emit(agentEvent({ kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }));
+      if (statusUpdated) emit({ type: "session_updated", session: session("s1", "claude-cli") });
+      await act(async () => steering.reject(conflict()));
+      await waitFor(() => expect(callsOf("session.send_turn")).toEqual([{ session_id: "s1", prompt: "追加" }]));
+      expect(store.getState().queuedPrompts.s1).toBeUndefined();
+    });
+
+    it("その他のエラーは表示し、入力欄が空なら復元、次の下書きがあれば待機キューへ退避する", async () => {
+      let steering = deferred<unknown>();
+      const { prompt, store } = await mountRunning({ "session.steer": () => steering.promise });
+      send(prompt, "追加");
+      await act(async () => steering.reject(new Error("steer failed")));
+      await waitFor(() => expect(prompt.value).toBe("追加"));
+      expect(screen.getByRole("alert").textContent).toContain("steer failed");
+      expect(roles()).toEqual(["user", "assistant"]);
+
+      steering = deferred<unknown>();
+      send(prompt, "追加");
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.change(prompt, { target: { value: "次の下書き" } });
+      await act(async () => steering.reject(new Error("steer failed")));
+      await waitFor(() => expect(store.getState().queuedPrompts.s1?.map((item) => item.prompt)).toEqual(["追加"]));
+      expect(prompt.value).toBe("次の下書き");
+    });
   });
 
   it("「今すぐ反映」は現行ターンを停止してから待機プロンプトを即時送信し、編集・取消もできる", async () => {
@@ -1475,7 +1674,7 @@ describe("AgentSessionPanel", () => {
     events.forEach((event, i) => (timeline = applyAgentEvent(timeline, i + 1, event, times[i])));
     const turn = timeline.turns.t1;
     expect(turn).toMatchObject({ startedAtMs: 1_000, finishedAtMs: 141_000 });
-    const [work, text] = groupTurnParts(turn.parts);
+    const [work, text] = groupTurnParts(turn.parts as AssistantTurnPart[]);
     expect(text).toMatchObject({ kind: "text", text: "結果です" });
     if (work.kind !== "work") throw new Error("work segment expected");
     expect(work.parts.map((part) => part.kind)).toEqual(["thought", "tool", "tool"]);

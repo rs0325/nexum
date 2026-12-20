@@ -44,7 +44,10 @@ export function conversationTerms(timeline: SessionTimeline | undefined): readon
     if (!turn || turn.running) continue;
     let extracted = turnTerms.get(turn);
     if (!extracted) {
-      const texts = [turn.userMessage ?? "", ...turn.parts.flatMap((part) => (part.kind === "text" ? [part.text] : []))];
+      const texts = [
+        turn.userMessage ?? "",
+        ...turn.parts.flatMap((part) => (part.kind === "text" || part.kind === "user" ? [part.text] : [])),
+      ];
       extracted = texts.flatMap((text) => (text ? extractConversationTerms(text) : []));
       turnTerms.set(turn, extracted);
     }

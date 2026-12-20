@@ -1002,6 +1002,26 @@ describe("RightInspectorPane", () => {
     ]);
   });
 
+  it("実行中ターンへ途中送信されたユーザー発話の task-notification でも終了遷移させる", () => {
+    const timeline = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, event: { kind: "turn_started", turn_id: "t1" }, timestampMs: NOW - 60_000 },
+      { seqId: 2, event: requested("ag1", "Agent", { description: "通知完了", run_in_background: true }, NOW - 50_000), timestampMs: NOW - 50_000 },
+      { seqId: 3, event: completed("ag1", NOW - 49_000, "task_id: task-notify-01"), timestampMs: NOW - 49_000 },
+      {
+        seqId: 4,
+        event: {
+          kind: "user_message",
+          turn_id: "t1",
+          content: "<task-notification><task-id>task-notify-01</task-id><status>completed</status></task-notification>",
+        },
+        timestampMs: NOW - 30_000,
+      },
+    ]);
+    const result = extractTimelineSubagentsAndTasks(timeline, runningParent, new Set(["p"]));
+    expect(result.active).toEqual([]);
+    expect(result.past.map((r) => [r.title, r.status])).toEqual([["通知完了", "completed"]]);
+  });
+
   it("3 重の安全弁（インポート履歴・セッション停止/エラー・起動元ターン終了と最新ターン待機例外）が機能する", () => {
     const runningLaunch = timelineOf([
       requested("sub1", "invoke_subagent", { Role: "残留候補" }, NOW - 30_000),

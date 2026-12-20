@@ -2476,6 +2476,25 @@ describe("CoreStore v1.6: ワークスペース消失回復・ワークツリー
     expect(store.getState().pendingSends).toEqual({});
   });
 
+  it("steerTurn は添付・推論レベルを付けて session.steer を呼び、送信中の保持を作らず結果と失敗をそのまま返す", async () => {
+    const result = { turn_id: "t1", accepted_seq_id: 7, delivery: "steered" };
+    let fails = false;
+    const { store, calls } = await liveStore(0, {
+      "session.steer": () => {
+        if (fails) throw new Error("steer failed");
+        return result;
+      },
+    });
+    const attachments = [{ source: "staged" as const, attachment_id: "att-1" }];
+    await expect(store.steerTurn("s1", "追加", { attachments, reasoning_effort: "high" })).resolves.toEqual(result);
+    expect(calls.filter((c) => c.method === "session.steer").map((c) => c.params)).toEqual([
+      { session_id: "s1", prompt: "追加", attachments, reasoning_effort: "high" },
+    ]);
+    expect(store.getState().pendingSends).toEqual({});
+    fails = true;
+    await expect(store.steerTurn("s1", "追加")).rejects.toThrow("steer failed");
+  });
+
   it("hydrate の孤児掃除・未知セッション無視・peer running 解除・cancelled ターン抑止が正しく動く", async () => {
     let sessionsResp: SessionSummary[] = [session];
     const { store } = await liveStore(1, {

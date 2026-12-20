@@ -142,6 +142,8 @@ import type {
   SessionSetCompletedParams,
   SessionSetCompletedResult,
   SessionStageAttachmentParams,
+  SessionSteerParams,
+  SessionSteerResult,
   SessionStopParams,
   SessionStopResult,
   SessionSummary,
@@ -245,6 +247,7 @@ export interface RpcMethods {
   "session.list": [SessionListParams, SessionListResult];
   "session.create": [SessionCreateParams, SessionSummary];
   "session.send_turn": [SessionSendTurnParams, SessionSendTurnResult];
+  "session.steer": [SessionSteerParams, SessionSteerResult];
   "session.cancel_turn": [SessionCancelTurnParams, SessionCancelTurnResult];
   "session.stop": [SessionStopParams, SessionStopResult];
   "session.events": [SessionEventsParams, SessionEventsResult];
