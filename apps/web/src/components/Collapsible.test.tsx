@@ -50,4 +50,52 @@ describe("Collapsible", () => {
     expect(root?.inert).toBe(true);
     expect(root?.hasAttribute("inert")).toBe(true);
   });
+
+  it("lazy 指定時は初回展開まで子要素をマウントせず、外枠属性を維持し、一度開いた後は閉じても DOM を保持する", () => {
+    const { rerender } = render(
+      <Collapsible open={false} lazy id="lazy-section" innerClassName="lazy-inner">
+        <button type="button">遅延ボタン</button>
+      </Collapsible>,
+    );
+
+    const root = document.getElementById("lazy-section") as HTMLDivElement | null;
+    expect(root).not.toBeNull();
+    expect(root?.getAttribute("data-open")).toBe("false");
+    expect(root?.getAttribute("aria-hidden")).toBe("true");
+    expect(root?.inert).toBe(true);
+    expect(root?.firstElementChild?.className).toContain("lazy-inner");
+    expect(screen.queryByRole("button", { name: "遅延ボタン" })).toBeNull();
+
+    rerender(
+      <Collapsible open lazy id="lazy-section" innerClassName="lazy-inner">
+        <button type="button">遅延ボタン</button>
+      </Collapsible>,
+    );
+
+    expect(root?.getAttribute("data-open")).toBe("true");
+    expect(root?.getAttribute("aria-hidden")).toBe("false");
+    expect(root?.inert).toBe(false);
+    expect(screen.getByRole("button", { name: "遅延ボタン" })).toBeTruthy();
+
+    rerender(
+      <Collapsible open={false} lazy id="lazy-section" innerClassName="lazy-inner">
+        <button type="button">遅延ボタン</button>
+      </Collapsible>,
+    );
+
+    expect(root?.getAttribute("data-open")).toBe("false");
+    expect(root?.getAttribute("aria-hidden")).toBe("true");
+    expect(root?.inert).toBe(true);
+    expect(screen.getByRole("button", { name: "遅延ボタン", hidden: true })).toBeTruthy();
+  });
+
+  it("lazy 指定でも初期 open={true} の場合は初回から子要素をマウントする", () => {
+    render(
+      <Collapsible open lazy id="lazy-open-section">
+        <button type="button">初期展開ボタン</button>
+      </Collapsible>,
+    );
+
+    expect(screen.getByRole("button", { name: "初期展開ボタン" })).toBeTruthy();
+  });
 });
