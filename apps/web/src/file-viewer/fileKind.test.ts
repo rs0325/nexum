@@ -40,6 +40,41 @@ describe("classifyFileKind", () => {
 
 type Rgb = [number, number, number];
 
+function parseHexRgb(hex: string): Rgb {
+  const clean = hex.startsWith("#") ? hex.slice(1) : hex;
+  return [0, 2, 4].map((offset) => parseInt(clean.slice(offset, offset + 2), 16)) as Rgb;
+}
+
+// フォーク境界 #1（branding/theme.css）の差し替えに依存しないよう、Nexum 標準テーマの基準色を定数で持つ。
+const STANDARD_THEME_TOKENS: Record<
+  "dark" | "light",
+  {
+    bg: Rgb;
+    surface: Rgb;
+    elevated: Rgb;
+    hover: Rgb;
+    selected: Rgb;
+    accent: Rgb;
+  }
+> = {
+  dark: {
+    bg: parseHexRgb("#09090b"),
+    surface: parseHexRgb("#111113"),
+    elevated: parseHexRgb("#18181b"),
+    hover: parseHexRgb("#222226"),
+    selected: parseHexRgb("#27272a"),
+    accent: parseHexRgb("#fafafa"),
+  },
+  light: {
+    bg: parseHexRgb("#f4f4f5"),
+    surface: parseHexRgb("#ffffff"),
+    elevated: parseHexRgb("#fafafa"),
+    hover: parseHexRgb("#e4e4e7"),
+    selected: parseHexRgb("#e4e4e7"),
+    accent: parseHexRgb("#18181b"),
+  },
+};
+
 /** `[data-theme="light"]` を境にダーク・ライトそれぞれの 16 進カラートークンを読む。 */
 function readTokens(path: string): Record<"dark" | "light", Record<string, Rgb>> {
   const [dark, light] = readFileSync(path, "utf8")
@@ -48,7 +83,7 @@ function readTokens(path: string): Record<"dark" | "light", Record<string, Rgb>>
       Object.fromEntries(
         [...css.matchAll(/(--[\w-]+):\s*#([0-9a-f]{6});/gi)].map(([, name, hex]): [string, Rgb] => [
           name,
-          [0, 2, 4].map((offset) => parseInt(hex.slice(offset, offset + 2), 16)) as Rgb,
+          parseHexRgb(hex),
         ]),
       ),
     );
@@ -69,20 +104,18 @@ function contrast(a: Rgb, b: Rgb): number {
 }
 
 describe("file-kind.css", () => {
-  const theme = readTokens("../../branding/theme.css");
   const colors = readTokens("src/file-viewer/file-kind.css");
 
   it.each(["dark", "light"] as const)("%s テーマの全種別が各背景で 4.5:1 以上のコントラストを保つ", (mode) => {
-    const tokens = theme[mode];
-    const surface = tokens["--nx-surface"];
+    const tokens = STANDARD_THEME_TOKENS[mode];
     const backgrounds: Record<string, Rgb> = {
-      bg: tokens["--nx-bg"],
-      surface,
-      elevated: tokens["--nx-surface-elevated"],
-      hover: tokens["--nx-surface-hover"],
-      selected: tokens["--nx-surface-selected"],
+      bg: tokens.bg,
+      surface: tokens.surface,
+      elevated: tokens.elevated,
+      hover: tokens.hover,
+      selected: tokens.selected,
       // `.nx-autocomplete-item.is-active` の背景（accent 16% を surface に重ねた色）。
-      autocompleteActive: surface.map((value, i) => value * 0.84 + tokens["--nx-accent"][i] * 0.16) as Rgb,
+      autocompleteActive: tokens.surface.map((value, i) => value * 0.84 + tokens.accent[i] * 0.16) as Rgb,
     };
     for (const kind of Object.keys(SAMPLES)) {
       for (const [name, background] of Object.entries(backgrounds)) {
