@@ -57,7 +57,9 @@ function load(): RightPanePrefs {
     if (parsed && typeof parsed === "object") {
       if (parsed.collapsed && typeof parsed.collapsed === "object") {
         collapsed = Object.fromEntries(
-          Object.entries(parsed.collapsed).filter(([, value]) => typeof value === "boolean"),
+          Object.entries(parsed.collapsed).filter(
+            ([key, value]) => key !== "pastAgents" && typeof value === "boolean",
+          ),
         );
       }
     }
@@ -72,12 +74,15 @@ function load(): RightPanePrefs {
 }
 
 function persist(next: RightPanePrefs): void {
-  cached = next;
+  const persistedCollapsed = Object.fromEntries(
+    Object.entries(next.collapsed).filter(([key]) => key !== "pastAgents"),
+  );
+  cached = { ...next, collapsed: persistedCollapsed };
   const storage = getSafeStorage();
   try {
-    storage?.setItem(LEFT_PANE_OPEN_KEY, String(next.leftOpen));
-    storage?.setItem(RIGHT_PANE_OPEN_KEY, String(next.rightOpen));
-    storage?.setItem(RIGHT_PANE_PREFS_KEY, JSON.stringify({ collapsed: next.collapsed }));
+    storage?.setItem(LEFT_PANE_OPEN_KEY, String(cached.leftOpen));
+    storage?.setItem(RIGHT_PANE_OPEN_KEY, String(cached.rightOpen));
+    storage?.setItem(RIGHT_PANE_PREFS_KEY, JSON.stringify({ collapsed: persistedCollapsed }));
   } catch {
     // 容量超過やプライベートモードではインメモリの値だけを維持する。
   }

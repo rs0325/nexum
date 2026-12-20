@@ -445,6 +445,20 @@ describe("rightPanePrefs", () => {
     });
   });
 
+  it("pastAgents は localStorage への永続化対象から除外し、過去の保存値が残っていても読み込まない", () => {
+    localStorage.setItem(
+      RIGHT_PANE_PREFS_KEY,
+      JSON.stringify({ collapsed: { pastAgents: false, worktrees: true } }),
+    );
+    resetRightPanePrefsForTests();
+    expect(getRightPanePrefs().collapsed).toEqual({ worktrees: true });
+
+    setSectionCollapsed("pastAgents", false);
+    expect(JSON.parse(localStorage.getItem(RIGHT_PANE_PREFS_KEY) ?? "{}")).toEqual({
+      collapsed: { worktrees: true },
+    });
+  });
+
   it("localStorage の読み書き例外と破損 JSON でも既定値で動作する", () => {
     localStorage.setItem(RIGHT_PANE_PREFS_KEY, "{broken");
     resetRightPanePrefsForTests();
@@ -773,7 +787,7 @@ describe("RightInspectorPane", () => {
     expect(setIntervalSpy).not.toHaveBeenCalled();
   });
 
-  it("TodoWrite と invoke_subagent を表示し、稼働中は経過時間つき、完了分は折りたたみに入れる", () => {
+  it("TodoWrite と同期 Agent・非同期 invoke_subagent を表示し、稼働中は経過時間つき、完了分は折りたたみに入れる", () => {
     vi.useFakeTimers({ now: NOW, toFake: ["Date", "setInterval", "clearInterval"] });
     const { container } = renderTimeline([
       requested("todo", "TodoWrite", {
@@ -783,9 +797,10 @@ describe("RightInspectorPane", () => {
         ],
       }),
       completed("todo"),
-      requested("done", "invoke_subagent", { Role: "調査担当", Model: "inherit" }, NOW - 60_000),
+      requested("done", "Agent", { description: "調査担当", model: "inherit" }, NOW - 60_000),
       completed("done", NOW - 50_000),
       requested("live", "invoke_subagent", { TypeName: "reviewer", Model: "gpt-5" }, NOW - 29_000),
+      completed("live", NOW - 28_000, '{"conversationId":"conv-reviewer-01"}'),
     ]);
     expect(screen.getByText("タスク進捗 (1/2)")).toBeTruthy();
     const past = sectionBody(container, "pastAgents");
@@ -801,6 +816,262 @@ describe("RightInspectorPane", () => {
     const done = within(past).getByText("調査担当").closest("[data-agent-row]") as HTMLElement;
     expect(within(done).getByText("10秒")).toBeTruthy();
     expect(within(done).queryByText("inherit")).toBeNull();
+  });
+
+  it("pastAgents は初期・再起動・セッション切替時に常に折りたたまれ、同一セッション内の開閉だけ保持する", () => {
+    localStorage.setItem(RIGHT_PANE_PREFS_KEY, JSON.stringify({ collapsed: { pastAgents: false } }));
+    resetRightPanePrefsForTests();
+    const { container, props, rerender } = renderPane();
+    const getPastButton = () =>
+      container.querySelector('[data-section="pastAgents"] > .nx-ri-section-header .nx-ri-section-toggle') as HTMLElement;
+    expect(getPastButton().getAttribute("aria-expanded")).toBe("false");
+
+    // 同一セッション内で手動展開・再折りたたみ（localStorage には永続化されない）
+    localStorage.clear();
+    fireEvent.click(getPastButton());
+    expect(getPastButton().getAttribute("aria-expanded")).toBe("true");
+    expect(localStorage.getItem(RIGHT_PANE_PREFS_KEY)).toBeNull();
+
+    // 別セッションへ切り替えると即座に折りたたまれる
+    rerender(<RightInspectorPane {...props} activeSessionId="other-root" />);
+    expect(getPastButton().getAttribute("aria-expanded")).toBe("false");
+
+    // 元のセッションに戻っても折りたたまれたまま
+    rerender(<RightInspectorPane {...props} activeSessionId="parent" />);
+    expect(getPastButton().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("後続ターン開始・セッション停止・全件完了後のターン終了で過去タスクを pastAgents へ整理する", () => {
+    const t1WithOpenTask = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, event: { kind: "turn_started", turn_id: "t1" }, timestampMs: NOW - 60_000 },
+      { seqId: 2, event: requested("u1", "update_steps", { steps: [{ title: "旧作業", status: "in_progress" }] }), timestampMs: NOW - 55_000 },
+      { seqId: 3, event: completed("u1"), timestampMs: NOW - 54_000 },
+      { seqId: 4, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }, timestampMs: NOW - 50_000 },
+      { seqId: 5, event: { kind: "turn_started", turn_id: "t2" }, timestampMs: NOW - 10_000 },
+    ]);
+    const { container, rerender, props } = renderPane({
+      activeSessionId: "p",
+      sessions: [runningParent],
+      workflowRuns: [],
+      activeTimeline: t1WithOpenTask,
+    });
+    const past = sectionBody(container, "pastAgents");
+    expect(within(past).getByText("旧作業")).toBeTruthy();
+    expect(screen.queryByText(/タスク進捗/)).toBeNull();
+    expect(pillOf(container)).toBe("1");
+
+    // セッション停止時も未完了タスクが pastAgents へ整理され activeCount に残留しない
+    const singleTurnOpen = timelineOf([
+      requested("u1", "update_steps", { steps: [{ title: "中断作業", status: "in_progress" }] }),
+      completed("u1"),
+    ]);
+    const stoppedExtracted = extractTimelineSubagentsAndTasks(
+      singleTurnOpen,
+      { ...runningParent, status: "stopped" },
+      new Set(["p"]),
+    );
+    expect(stoppedExtracted.openTasks).toEqual([]);
+    expect(stoppedExtracted.closedTasks).toEqual([{ title: "中断作業", status: "in_progress" }]);
+    expect(stoppedExtracted.tasksArchived).toBe(true);
+
+    // ターン完了時に未完了タスクが 0 件なら tasksArchived = true になる
+    const allDoneFinished = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, event: { kind: "turn_started", turn_id: "t1" }, timestampMs: NOW - 20_000 },
+      { seqId: 2, event: requested("u1", "update_steps", { steps: [{ title: "完了作業", status: "done" }] }), timestampMs: NOW - 15_000 },
+      { seqId: 3, event: completed("u1"), timestampMs: NOW - 14_000 },
+      { seqId: 4, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }, timestampMs: NOW - 10_000 },
+    ]);
+    rerender(
+      <RightInspectorPane
+        {...props}
+        activeSessionId="p"
+        sessions={[session({ session_id: "p", status: "idle" })]}
+        workflowRuns={[]}
+        activeTimeline={allDoneFinished}
+      />,
+    );
+    expect(screen.queryByText(/タスク進捗/)).toBeNull();
+    expect(within(sectionBody(container, "pastAgents")).getByText("完了作業")).toBeTruthy();
+  });
+
+  it("非同期バックグラウンド起動の各種ツールは status: ok 完了後も進行中ターンでは稼働中となり、同期起動は即完了/失敗になる", () => {
+    const timeline = timelineOf([
+      requested("sub1", "invoke_subagent", { Role: "設計担当" }, NOW - 50_000),
+      completed("sub1", NOW - 49_000, '{"conversationId":"conv-design-01"}'),
+      requested("sw1", "swarm", { action: "add", name: "builder" }, NOW - 45_000),
+      completed("sw1", NOW - 44_000, "spawned @builder"),
+      requested("agBg", "Agent", { description: "非同期調査", run_in_background: true }, NOW - 40_000),
+      completed("agBg", NOW - 39_000, "agentId: agent-bg-001"),
+      requested("agMsg", "Task", { description: "通知型非同期" }, NOW - 35_000),
+      completed("agMsg", NOW - 34_000, "Async agent launched (agentId: agent-bg-002)"),
+      requested("agSync", "Agent", { description: "同期調査" }, NOW - 30_000),
+      completed("agSync", NOW - 29_000, "done"),
+      requested(
+        "shBg1",
+        "Bash",
+        { command: "python3 invoke_agent.py --role worker --directory /repo", run_in_background: true },
+        NOW - 25_000,
+      ),
+      completed("shBg1", NOW - 24_000, "backgroundTaskId: task-bg-100"),
+      requested(
+        "shBg2",
+        "run_command",
+        { CommandLine: "python invoke_agent.py --role reviewer --directory /repo", toolSummary: "レビュー" },
+        NOW - 20_000,
+      ),
+      completed("shBg2", NOW - 19_000, "Command is running in background (task_id: task-bg-200)"),
+      requested(
+        "shFail",
+        "run_command",
+        { CommandLine: "python invoke_agent.py --role failed_worker --directory /repo" },
+        NOW - 15_000,
+      ),
+      completed("shFail", NOW - 14_000, "Command exited with code 1"),
+      requested(
+        "shOk",
+        "run_command",
+        { CommandLine: "python invoke_agent.py --role ok_worker --directory /repo" },
+        NOW - 10_000,
+      ),
+      completed("shOk", NOW - 9_000, "Command exited with code 0"),
+    ]);
+    const result = extractTimelineSubagentsAndTasks(timeline, runningParent, new Set(["p"]));
+    expect(result.active.map((r) => r.title)).toEqual([
+      "設計担当",
+      "@builder",
+      "非同期調査",
+      "通知型非同期",
+      "worker",
+      "reviewer: レビュー",
+    ]);
+    expect(result.past.map((r) => [r.title, r.status])).toEqual([
+      ["同期調査", "completed"],
+      ["failed_worker", "failed"],
+      ["ok_worker", "completed"],
+    ]);
+  });
+
+  it("管理ツール・task-notification・完了報告メッセージで非同期サブエージェントを終了遷移させる", () => {
+    const timeline = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, event: { kind: "turn_started", turn_id: "t1" }, timestampMs: NOW - 60_000 },
+      { seqId: 2, event: requested("sub1", "invoke_subagent", { Role: "担当A" }, NOW - 58_000), timestampMs: NOW - 58_000 },
+      { seqId: 3, event: completed("sub1", NOW - 57_000, '{"conversationId":"conv-kill-01"}'), timestampMs: NOW - 57_000 },
+      { seqId: 4, event: requested("sub2", "invoke_subagent", { Role: "担当B" }, NOW - 56_000), timestampMs: NOW - 56_000 },
+      { seqId: 5, event: completed("sub2", NOW - 55_000, '{"conversationId":"conv-killall-02"}'), timestampMs: NOW - 55_000 },
+      { seqId: 6, event: requested("sw1", "swarm", { action: "add", name: "coder" }, NOW - 54_000), timestampMs: NOW - 54_000 },
+      { seqId: 7, event: completed("sw1", NOW - 53_000, "added"), timestampMs: NOW - 53_000 },
+      { seqId: 8, event: requested("sh1", "run_command", { CommandLine: "python invoke_agent.py --role bg1", IsDaemon: true }, NOW - 52_000), timestampMs: NOW - 52_000 },
+      { seqId: 9, event: completed("sh1", NOW - 51_000, "TaskId: task-stop-01"), timestampMs: NOW - 51_000 },
+      { seqId: 10, event: requested("ag1", "Agent", { description: "通知完了", run_in_background: true }, NOW - 50_000), timestampMs: NOW - 50_000 },
+      { seqId: 11, event: completed("ag1", NOW - 49_000, "task_id: task-notify-01"), timestampMs: NOW - 49_000 },
+      { seqId: 12, event: requested("ag2", "Agent", { description: "TaskStop停止", run_in_background: true }, NOW - 48_000), timestampMs: NOW - 48_000 },
+      { seqId: 13, event: completed("ag2", NOW - 47_000, "task_id: task-ts-01"), timestampMs: NOW - 47_000 },
+      { seqId: 14, event: requested("ag3", "Agent", { description: "メッセージ報告", run_in_background: true }, NOW - 46_000), timestampMs: NOW - 46_000 },
+      { seqId: 15, event: completed("ag3", NOW - 45_000, "agentId: agent-msg-9999"), timestampMs: NOW - 45_000 },
+      // 明示的停止・完了突合
+      { seqId: 16, event: requested("k1", "manage_subagents", { Action: "kill", ConversationIds: ["conv-kill-01"] }, NOW - 40_000), timestampMs: NOW - 40_000 },
+      { seqId: 17, event: completed("k1", NOW - 39_000, "killed"), timestampMs: NOW - 39_000 },
+      { seqId: 18, event: requested("k2", "manage_subagents", { Action: "kill_all" }, NOW - 38_000), timestampMs: NOW - 38_000 },
+      { seqId: 19, event: completed("k2", NOW - 37_000, "killed all"), timestampMs: NOW - 37_000 },
+      { seqId: 20, event: requested("k3", "swarm", { action: "kill", name: "coder" }, NOW - 36_000), timestampMs: NOW - 36_000 },
+      { seqId: 21, event: completed("k3", NOW - 35_000, "killed"), timestampMs: NOW - 35_000 },
+      { seqId: 22, event: requested("k4", "manage_task", { Action: "kill", TaskId: "task-stop-01" }, NOW - 34_000), timestampMs: NOW - 34_000 },
+      { seqId: 23, event: completed("k4", NOW - 33_000, "killed"), timestampMs: NOW - 33_000 },
+      { seqId: 24, event: requested("k5", "TaskStop", { task_id: "task-ts-01" }, NOW - 32_000), timestampMs: NOW - 32_000 },
+      { seqId: 25, event: completed("k5", NOW - 31_000, "stopped"), timestampMs: NOW - 31_000 },
+      {
+        seqId: 26,
+        event: {
+          kind: "text_delta",
+          turn_id: "t1",
+          delta: "<task-notification><task-id>task-notify-01</task-id><status>completed</status></task-notification>\nagent-msg-9999 failed with error",
+        },
+        timestampMs: NOW - 30_000,
+      },
+    ]);
+    const result = extractTimelineSubagentsAndTasks(timeline, runningParent, new Set(["p"]));
+    expect(result.active).toEqual([]);
+    expect(result.past.map((r) => [r.title, r.status])).toEqual([
+      ["担当A", "cancelled"],
+      ["担当B", "cancelled"],
+      ["@coder", "cancelled"],
+      ["bg1", "cancelled"],
+      ["通知完了", "completed"],
+      ["TaskStop停止", "cancelled"],
+      ["メッセージ報告", "failed"],
+    ]);
+  });
+
+  it("3 重の安全弁（インポート履歴・セッション停止/エラー・起動元ターン終了と最新ターン待機例外）が機能する", () => {
+    const runningLaunch = timelineOf([
+      requested("sub1", "invoke_subagent", { Role: "残留候補" }, NOW - 30_000),
+      completed("sub1", NOW - 29_000, '{"conversationId":"conv-leak-01"}'),
+    ]);
+
+    // 安全弁 1: インポート履歴セッションは常に past 扱い
+    const imported = extractTimelineSubagentsAndTasks(
+      runningLaunch,
+      { ...runningParent, driver_id: "import:claude-code" },
+      new Set(["p"]),
+    );
+    expect(imported.active).toEqual([]);
+    expect(imported.past.map((r) => [r.title, r.status])).toEqual([["残留候補", "completed"]]);
+
+    // 安全弁 2: stopped -> cancelled, error -> failed
+    const stopped = extractTimelineSubagentsAndTasks(runningLaunch, { ...runningParent, status: "stopped" }, new Set(["p"]));
+    expect(stopped.active).toEqual([]);
+    expect(stopped.past.map((r) => [r.title, r.status])).toEqual([["残留候補", "cancelled"]]);
+
+    const errored = extractTimelineSubagentsAndTasks(runningLaunch, { ...runningParent, status: "error" }, new Set(["p"]));
+    expect(errored.active).toEqual([]);
+    expect(errored.past.map((r) => [r.title, r.status])).toEqual([["残留候補", "failed"]]);
+
+    // 安全弁 3: 起動元ターンが終了したら stopReason に従って終了遷移
+    const finishedTurn = applyAgentEventsBatch(runningLaunch, [
+      { seqId: 10, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }, timestampMs: NOW - 10_000 },
+    ]);
+    const afterFinish = extractTimelineSubagentsAndTasks(finishedTurn, runningParent, new Set(["p"]));
+    expect(afterFinish.active).toEqual([]);
+    expect(afterFinish.past.map((r) => [r.title, r.status, r.finishedAtMs])).toEqual([
+      ["残留候補", "completed", NOW - 10_000],
+    ]);
+
+    // 安全弁 3 の例外: 後続の進行中ターンで TaskOutput 待機中なら active を維持する
+    const waitingNextTurn = applyAgentEventsBatch(finishedTurn, [
+      { seqId: 11, event: { kind: "turn_started", turn_id: "t2" }, timestampMs: NOW - 5_000 },
+      {
+        seqId: 12,
+        event: {
+          kind: "tool_call_requested",
+          turn_id: "t2",
+          call_id: "wait1",
+          tool_name: "TaskOutput",
+          arguments_json: JSON.stringify({ task_id: "conv-leak-01" }),
+        },
+        timestampMs: NOW - 4_000,
+      },
+    ]);
+    const whileWaiting = extractTimelineSubagentsAndTasks(waitingNextTurn, runningParent, new Set(["p"]));
+    expect(whileWaiting.active.map((r) => r.title)).toEqual(["残留候補"]);
+    expect(whileWaiting.past).toEqual([]);
+
+    // 待機していた TaskOutput が完了したら past へ移る
+    const waitDone = applyAgentEventsBatch(waitingNextTurn, [
+      {
+        seqId: 13,
+        event: {
+          kind: "tool_call_completed",
+          turn_id: "t2",
+          call_id: "wait1",
+          is_error: false,
+          summary: "completed",
+        },
+        timestampMs: NOW - 2_000,
+      },
+    ]);
+    const afterWaitDone = extractTimelineSubagentsAndTasks(waitDone, runningParent, new Set(["p"]));
+    expect(afterWaitDone.active).toEqual([]);
+    expect(afterWaitDone.past.map((r) => [r.title, r.status])).toEqual([["残留候補", "completed"]]);
   });
 
   it("シェル実行は外部担当の起動だけをサブエージェントとして抽出する", () => {
