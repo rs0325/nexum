@@ -168,9 +168,25 @@ export type NormalizedAgentEvent = { "kind": "external_session_bound", external_
 
 export type PersistedSessionEvent = { seq_id: number, session_id: string, turn_id?: string, event: NormalizedAgentEvent, created_at_ms: number, };
 
-export type SessionEventsParams = { session_id: string, after_seq_id?: number, limit?: number, };
+export type SessionEventsParams = { session_id: string, after_seq_id?: number, 
+/**
+ * 指定時は `seq_id < before_seq_id` を対象とする過去チャンク取得上限カーソル。
+ */
+before_seq_id?: number, 
+/**
+ * 指定時は対象範囲の末尾側から指定アイテム数（ユニーク `turn_id` + タイムライン通知）を含むターン先頭境界へ開始位置を合わせる。
+ */
+tail_items?: number, limit?: number, };
 
-export type SessionEventsResult = { events: Array<PersistedSessionEvent>, has_more: boolean, };
+export type SessionEventsResult = { events: Array<PersistedSessionEvent>, has_more: boolean, 
+/**
+ * `tail_items` 適用時に開始境界より過去側に残っているタイムラインアイテム数。
+ */
+older_item_count?: number, 
+/**
+ * 今回の対象範囲の開始境界 `seq_id`（次回の `before_seq_id` に渡すカーソル）。
+ */
+oldest_seq_id?: number, };
 
 export type SessionSearchParams = { workspace_id?: string, query: string, limit?: number, };
 

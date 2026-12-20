@@ -874,6 +874,8 @@ async fn 実サブプロセスacpドライバーの承認ブリッジがe2eで�
         Some(SessionEventsParams {
             session_id: session.session_id.clone(),
             after_seq_id: None,
+            before_seq_id: None,
+            tail_items: None,
             limit: Some(100),
         }),
     )
@@ -1042,6 +1044,8 @@ async fn secret_input解決後のsqlite全ファイルおよびrpcとwsに平文
             serde_json::to_value(SessionEventsParams {
                 session_id: session.session_id.clone(),
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(100),
             })
             .expect("serialize events params"),

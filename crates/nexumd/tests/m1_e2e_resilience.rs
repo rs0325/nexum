@@ -805,6 +805,8 @@ async fn 並列2セッションの途中ws切断と再接続で欠損ゼロ重�
             Some(SessionEventsParams {
                 session_id: ses_id.clone(),
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(500),
             }),
         )

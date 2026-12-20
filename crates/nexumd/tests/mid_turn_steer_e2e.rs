@@ -341,6 +341,8 @@ async fn 実行中セッションへのsteerで同一turn_idに複数user_messag
             serde_json::to_value(SessionEventsParams {
                 session_id: session.session_id.clone(),
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(500),
             })
             .expect("serialize events"),
@@ -490,6 +492,8 @@ async fn idleおよびターン終了レース時のsteerが孤児や二重記�
             serde_json::to_value(SessionEventsParams {
                 session_id: race_session.session_id.clone(),
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(500),
             })
             .expect("serialize events"),
@@ -649,6 +653,8 @@ async fn 非対応ドライバーへのsteerはセッションを破壊せずcon
             serde_json::to_value(SessionEventsParams {
                 session_id: session.session_id.clone(),
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(200),
             })
             .expect("serialize events"),
@@ -908,6 +914,8 @@ async fn peer_groupリモートセッション経由のsession_steerが透過ル
             serde_json::to_value(SessionEventsParams {
                 session_id: scoped_session_id,
                 after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
                 limit: Some(500),
             })
             .expect("serialize events"),

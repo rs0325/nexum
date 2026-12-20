@@ -1097,3 +1097,283 @@ async fn migration_0009はv1_4既存データを無損失移行しfk整合性と
 
     pool.close().await;
 }
+
+#[tokio::test]
+async fn list_session_events_raw_tail_items_snaps_to_turn_boundary_and_counts_older_items() {
+    let storage = SqliteStorage::open_in_memory().await.expect("open db");
+    let ws = sample_workspace("ws_raw_tail", "/tmp/ws-raw-tail", 1_000);
+    storage.create_workspace(&ws).await.expect("create ws");
+    let target = ExecutionTarget::Local {
+        working_dir: ws.root_path.clone(),
+    };
+    let ses = sample_session(
+        "ses_raw_tail",
+        &ws.workspace_id,
+        SessionStatus::Idle,
+        target.clone(),
+        1_000,
+    );
+    storage
+        .create_session(&ses, &target, None, None)
+        .await
+        .expect("create session");
+
+    let events_to_insert: Vec<(u64, Option<&str>, NormalizedAgentEvent)> = vec![
+        (
+            1,
+            None,
+            NormalizedAgentEvent::ExternalSessionBound {
+                external_session_id: "ext-1".to_owned(),
+            },
+        ),
+        (
+            2,
+            Some("t1"),
+            NormalizedAgentEvent::UserMessage {
+                turn_id: "t1".to_owned(),
+                content: "hello 1".to_owned(),
+                attachments: None,
+            },
+        ),
+        (
+            3,
+            Some("t1"),
+            NormalizedAgentEvent::TextDelta {
+                turn_id: "t1".to_owned(),
+                delta: "reply 1".to_owned(),
+            },
+        ),
+        (
+            4,
+            Some("t1"),
+            NormalizedAgentEvent::TurnFinished {
+                turn_id: "t1".to_owned(),
+                stop_reason: TurnStopReason::Completed,
+            },
+        ),
+        (
+            5,
+            None,
+            NormalizedAgentEvent::ContextCompacted {
+                summary: "compacted".to_owned(),
+            },
+        ),
+        (
+            6,
+            Some("t2"),
+            NormalizedAgentEvent::UserMessage {
+                turn_id: "t2".to_owned(),
+                content: "hello 2".to_owned(),
+                attachments: None,
+            },
+        ),
+        (
+            7,
+            Some("t2"),
+            NormalizedAgentEvent::TextDelta {
+                turn_id: "t2".to_owned(),
+                delta: "reply 2".to_owned(),
+            },
+        ),
+        (
+            8,
+            Some("t3"),
+            NormalizedAgentEvent::UserMessage {
+                turn_id: "t3".to_owned(),
+                content: "hello 3".to_owned(),
+                attachments: None,
+            },
+        ),
+        (
+            9,
+            Some("t3"),
+            NormalizedAgentEvent::TextDelta {
+                turn_id: "t3".to_owned(),
+                delta: "reply 3".to_owned(),
+            },
+        ),
+        // t2 が t3 の後に再出現するインターリーブケース
+        (
+            10,
+            Some("t2"),
+            NormalizedAgentEvent::TurnFinished {
+                turn_id: "t2".to_owned(),
+                stop_reason: TurnStopReason::Completed,
+            },
+        ),
+        (
+            11,
+            Some("t3"),
+            NormalizedAgentEvent::TurnFinished {
+                turn_id: "t3".to_owned(),
+                stop_reason: TurnStopReason::Completed,
+            },
+        ),
+    ];
+
+    for (seq_id, turn_id, event) in events_to_insert {
+        let ts = 1_000 + seq_id;
+        let persisted = PersistedSessionEvent {
+            seq_id,
+            session_id: ses.session_id.clone(),
+            turn_id: turn_id.map(str::to_owned),
+            event: event.clone(),
+            created_at_ms: ts,
+        };
+        let env = sample_envelope(seq_id, ts, &ses.session_id, event);
+        storage
+            .append_session_event_with_replay(&persisted, &env)
+            .await
+            .expect("append event");
+    }
+
+    // 末尾 2 アイテム（t3 + t2）を取得。インターリーブされた t2 の先頭 seq 6 までスナップされること。
+    let tail_page = storage
+        .list_session_events_raw(
+            &ses.session_id,
+            None,
+            None,
+            Some(2),
+            100,
+            nexum_storage::DEFAULT_SESSION_EVENTS_MAX_BYTES,
+        )
+        .await
+        .expect("tail page");
+    let tail_seqs: Vec<u64> = tail_page.events.iter().map(|e| e.seq_id).collect();
+    assert_eq!(tail_seqs, vec![6, 7, 8, 9, 10, 11]);
+    assert!(!tail_page.has_more);
+    assert_eq!(tail_page.older_item_count, Some(2));
+    assert_eq!(tail_page.oldest_seq_id, Some(6));
+
+    // JSON スキーマが SessionEventsResult へ無損失でデシリアライズできること
+    let raw_json = serde_json::to_string(&tail_page).expect("serialize raw page");
+    let decoded: nexum_contracts::SessionEventsResult =
+        serde_json::from_str(&raw_json).expect("decode SessionEventsResult");
+    assert_eq!(decoded.events.len(), 6);
+    assert_eq!(decoded.older_item_count, Some(2));
+    assert_eq!(decoded.oldest_seq_id, Some(6));
+
+    // 次チャンク: before_seq_id = 6, tail_items = 2 -> older_item_count == 0 なので先頭メタ seq 1 も含める
+    let older_page = storage
+        .list_session_events_raw(
+            &ses.session_id,
+            None,
+            tail_page.oldest_seq_id,
+            Some(2),
+            100,
+            nexum_storage::DEFAULT_SESSION_EVENTS_MAX_BYTES,
+        )
+        .await
+        .expect("older page");
+    let older_seqs: Vec<u64> = older_page.events.iter().map(|e| e.seq_id).collect();
+    assert_eq!(older_seqs, vec![1, 2, 3, 4, 5]);
+    assert!(!older_page.has_more);
+    assert_eq!(older_page.older_item_count, Some(0));
+    assert_eq!(older_page.oldest_seq_id, Some(1));
+
+    // さらに過去（before_seq_id = 1）は空
+    let empty_page = storage
+        .list_session_events_raw(
+            &ses.session_id,
+            None,
+            older_page.oldest_seq_id,
+            Some(2),
+            100,
+            nexum_storage::DEFAULT_SESSION_EVENTS_MAX_BYTES,
+        )
+        .await
+        .expect("empty page");
+    assert!(empty_page.events.is_empty());
+    assert!(!empty_page.has_more);
+    assert_eq!(empty_page.older_item_count, Some(0));
+    assert_eq!(empty_page.oldest_seq_id, None);
+}
+
+#[tokio::test]
+async fn list_session_events_raw_enforces_max_bytes_and_single_oversized_event() {
+    let storage = SqliteStorage::open_in_memory().await.expect("open db");
+    let ws = sample_workspace("ws_raw_bytes", "/tmp/ws-raw-bytes", 2_000);
+    storage.create_workspace(&ws).await.expect("create ws");
+    let target = ExecutionTarget::Local {
+        working_dir: ws.root_path.clone(),
+    };
+    let ses = sample_session(
+        "ses_raw_bytes",
+        &ws.workspace_id,
+        SessionStatus::Idle,
+        target.clone(),
+        2_000,
+    );
+    storage
+        .create_session(&ses, &target, None, None)
+        .await
+        .expect("create session");
+
+    let payloads = [
+        (1u64, "a".repeat(600)),
+        (2u64, "b".repeat(600)),
+        (3u64, "c".repeat(2000)),
+        (4u64, "d".repeat(100)),
+    ];
+    for (seq_id, delta) in payloads {
+        let ev = NormalizedAgentEvent::TextDelta {
+            turn_id: "t1".to_owned(),
+            delta,
+        };
+        let persisted = PersistedSessionEvent {
+            seq_id,
+            session_id: ses.session_id.clone(),
+            turn_id: Some("t1".to_owned()),
+            event: ev.clone(),
+            created_at_ms: 2_000 + seq_id,
+        };
+        let env = sample_envelope(seq_id, 2_000 + seq_id, &ses.session_id, ev);
+        storage
+            .append_session_event_with_replay(&persisted, &env)
+            .await
+            .expect("append");
+    }
+
+    let p1 = storage
+        .list_session_events_raw(&ses.session_id, None, None, None, 100, 1024)
+        .await
+        .expect("p1");
+    assert_eq!(
+        p1.events.iter().map(|e| e.seq_id).collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert!(p1.has_more);
+    assert_eq!(p1.older_item_count, None);
+    assert_eq!(p1.oldest_seq_id, None);
+
+    let p2 = storage
+        .list_session_events_raw(&ses.session_id, Some(1), None, None, 100, 1024)
+        .await
+        .expect("p2");
+    assert_eq!(
+        p2.events.iter().map(|e| e.seq_id).collect::<Vec<_>>(),
+        vec![2]
+    );
+    assert!(p2.has_more);
+
+    // 単一イベントが max_bytes を超える場合でも最低 1 件返却し、後続は has_more = true
+    let p3 = storage
+        .list_session_events_raw(&ses.session_id, Some(2), None, None, 100, 1024)
+        .await
+        .expect("p3");
+    assert_eq!(
+        p3.events.iter().map(|e| e.seq_id).collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert!(p3.has_more);
+
+    let p4 = storage
+        .list_session_events_raw(&ses.session_id, Some(3), None, None, 100, 1024)
+        .await
+        .expect("p4");
+    assert_eq!(
+        p4.events.iter().map(|e| e.seq_id).collect::<Vec<_>>(),
+        vec![4]
+    );
+    assert!(!p4.has_more);
+}

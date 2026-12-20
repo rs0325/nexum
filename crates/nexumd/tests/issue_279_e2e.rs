@@ -428,6 +428,8 @@ async fn 異常終了とturn_finished未送出停止でturn_finishedが補完記
         Some(SessionEventsParams {
             session_id: crash_ses.session_id.clone(),
             after_seq_id: Some(0),
+            before_seq_id: None,
+            tail_items: None,
             limit: Some(100),
         }),
     )
@@ -502,6 +504,8 @@ async fn 異常終了とturn_finished未送出停止でturn_finishedが補完記
         Some(SessionEventsParams {
             session_id: stop_ses.session_id.clone(),
             after_seq_id: Some(0),
+            before_seq_id: None,
+            tail_items: None,
             limit: Some(100),
         }),
     )
