@@ -319,6 +319,85 @@ describe("CoreStore", () => {
     expect(store.getState().sessionTurns.s1.loaded).toBe(true);
   });
 
+  it("初回ロードは tail_items: 24 で末尾先行取得し、loadOlderSessionEvents で過去チャンクをライブ維持のまま先頭結合する", async () => {
+    let resolveOlder!: (value: unknown) => void;
+    const eventsHandler = vi.fn((params: unknown) => {
+      const p = params as SessionEventsParams;
+      if (p.before_seq_id !== undefined) {
+        return new Promise((resolve) => {
+          resolveOlder = resolve;
+        });
+      }
+      if (!p.after_seq_id) {
+        return {
+          events: [
+            persisted(50, { kind: "user_message", turn_id: "t5", content: "q5" }),
+            persisted(51, { kind: "text_delta", turn_id: "t5", delta: "a5" }),
+          ],
+          has_more: true,
+          oldest_seq_id: 50,
+          older_item_count: 4,
+        };
+      }
+      return {
+        events: [persisted(52, { kind: "turn_finished", turn_id: "t5", stop_reason: "completed" })],
+        has_more: false,
+      };
+    });
+    const fake = fakeRpc({ "session.events": eventsHandler });
+    const store = new CoreStore(fake.rpc);
+    store.onEnvelope(connected(52));
+    await flush();
+    await store.ensureSessionEvents("s1");
+
+    expect(eventsHandler).toHaveBeenNthCalledWith(1, { session_id: "s1", tail_items: 24, limit: 2000 });
+    expect(eventsHandler).toHaveBeenNthCalledWith(2, { session_id: "s1", after_seq_id: 51, limit: 2000 });
+    expect(store.getState().sessionTurns.s1).toMatchObject({
+      loaded: true,
+      lastSeqId: 52,
+      oldestSeqId: 50,
+      olderItemCount: 4,
+    });
+
+    // 過去チャンク取得開始と同時に二重呼び出ししても RPC は 1 回だけ。
+    const firstOlder = store.loadOlderSessionEvents("s1", 24);
+    const dupOlder = store.loadOlderSessionEvents("s1", 24);
+    expect(eventsHandler).toHaveBeenCalledTimes(3);
+    expect(eventsHandler).toHaveBeenNthCalledWith(3, {
+      session_id: "s1",
+      before_seq_id: 50,
+      tail_items: 24,
+      limit: 2000,
+    });
+
+    // 取得中にライブイベントが末尾へ到着しても上書き・消失しないこと。
+    store.onEnvelope(agent(53, { kind: "user_message", turn_id: "t6", content: "live-q" }));
+    store.onEnvelope(agent(54, { kind: "text_delta", turn_id: "t6", delta: "live-a" }));
+
+    resolveOlder({
+      events: [
+        persisted(10, { kind: "user_message", turn_id: "t1", content: "old-q" }),
+        persisted(11, { kind: "text_delta", turn_id: "t1", delta: "old-a" }),
+      ],
+      has_more: false,
+      oldest_seq_id: 10,
+      older_item_count: 0,
+    });
+    await Promise.all([firstOlder, dupOlder]);
+
+    const timeline = store.getState().sessionTurns.s1;
+    expect(timeline.items).toEqual([
+      { type: "turn", turnId: "t1" },
+      { type: "turn", turnId: "t5" },
+      { type: "turn", turnId: "t6" },
+    ]);
+    expect(timeline.lastSeqId).toBe(54);
+    expect(timeline.oldestSeqId).toBe(10);
+    expect(timeline.olderItemCount).toBe(0);
+    expect(textOf(store, "t1")).toBe("old-a");
+    expect(textOf(store, "t6")).toBe("live-a");
+  });
+
   it("履歴の created_at_ms と取得中に届いたライブイベントの timestamp_ms を作業経過の時刻へ伝える", async () => {
     let resolveEvents!: (value: unknown) => void;
     const fake = fakeRpc({ "session.events": () => new Promise((resolve) => (resolveEvents = resolve)) });
@@ -1944,6 +2023,54 @@ describe("CoreStore v1.6: PC グループ", () => {
     );
     const turn = store.getState().sessionTurns[id].turns.t1;
     expect(turn.parts.map((part) => (part.kind === "text" ? part.text : "")).join("")).toBe("live");
+  });
+
+  it("ピア会話は oldestSeqId を保持したまま lastSeqId のみ 0 に戻し、過去チャンク取得とライブ封筒を両立する", async () => {
+    const id = "peer::pc_b::s9";
+    const { store, calls } = await peerStore({
+      "session.events": (params) => {
+        const { session_id, before_seq_id } = params as SessionEventsParams;
+        if (session_id !== id) return { events: [], has_more: false };
+        if (before_seq_id === 10000) {
+          return {
+            events: [{ ...persisted(9000, { kind: "text_delta", turn_id: "t0", delta: "older" }), session_id: id }],
+            has_more: false,
+            oldest_seq_id: 9000,
+            older_item_count: 0,
+          };
+        }
+        return {
+          events: [{ ...persisted(10000, { kind: "turn_started", turn_id: "t1" }), session_id: id }],
+          has_more: false,
+          oldest_seq_id: 10000,
+          older_item_count: 1,
+        };
+      },
+    });
+    await store.ensureSessionEvents(id);
+    expect(store.getState().sessionTurns[id]).toMatchObject({
+      lastSeqId: 0,
+      oldestSeqId: 10000,
+      olderItemCount: 1,
+    });
+    store.onEnvelope(
+      envelope(12, { type: "peer_agent_event", peer_id: "pc_b", session_id: id, event: { kind: "text_delta", turn_id: "t1", delta: "live" } }),
+    );
+    await store.loadOlderSessionEvents(id);
+    expect(calls.filter((c) => c.method === "session.events").map((c) => c.params)).toContainEqual({
+      session_id: id,
+      before_seq_id: 10000,
+      tail_items: 24,
+      limit: 2000,
+    });
+    const timeline = store.getState().sessionTurns[id];
+    expect(timeline.lastSeqId).toBe(12);
+    expect(timeline.olderItemCount).toBe(0);
+    expect(timeline.items).toEqual([
+      { type: "turn", turnId: "t0" },
+      { type: "turn", turnId: "t1" },
+    ]);
+    expect(timeline.turns.t1.parts.map((part) => (part.kind === "text" ? part.text : "")).join("")).toBe("live");
   });
 
   it("失効・離脱・未知・自端末のピアの遅延イベントで記録を復活させない", async () => {

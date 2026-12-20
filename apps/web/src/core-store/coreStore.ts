@@ -93,7 +93,14 @@ import type {
 import brand from "virtual:nexum-brand";
 import type { RpcCaller, SyncHandler } from "../daemon-client";
 import { formatUserErrorMessage } from "../errors/formatUserError";
-import { applyAgentEvent, applyAgentEventsBatch, emptyTimeline, type BatchAgentEvent, type SessionTimeline } from "./timeline";
+import {
+  applyAgentEvent,
+  applyAgentEventsBatch,
+  emptyTimeline,
+  prependTimeline,
+  type BatchAgentEvent,
+  type SessionTimeline,
+} from "./timeline";
 
 /**
  * `offline`: WS 未接続 / `hydrating`: 初期取得中 / `replaying`: `last_seq_id` 以降のリプレイ受信中 /
@@ -216,6 +223,7 @@ export interface CoreState {
 }
 
 const EVENTS_PAGE_LIMIT = 2000;
+const INITIAL_TAIL_ITEMS = 24;
 export const REMOTE_AUDIT_LIMIT = 500;
 const ENDED_LEASE_LIMIT = 100;
 const ENDED_LEASE_STATES = new Set<LeaseState>(["expired", "released", "revoked"]);
@@ -776,6 +784,7 @@ export class CoreStore implements SyncHandler {
   /** `session.events` 取得中のセッションへ届いたイベント。 */
   private readonly pendingAgentEvents = new Map<string, { seqId: number; event: NormalizedAgentEvent; timestampMs: number }[]>();
   private readonly loadTokens = new Map<string, object>();
+  private readonly olderLoadTokens = new Map<string, object>();
   /** ワークスペースごとの最新の `canvas.save_layout` 要求。先行保存の遅延応答で後続保存を上書きしない。 */
   private readonly layoutSaveTokens = new Map<string, object>();
   /** ワークスペースごとの最新の `harness.list` 要求。先行要求の遅延応答で一覧を巻き戻さない。 */
@@ -831,6 +840,7 @@ export class CoreStore implements SyncHandler {
     );
     for (const sessionId of sessionIds) {
       this.loadTokens.delete(sessionId);
+      this.olderLoadTokens.delete(sessionId);
       this.pendingAgentEvents.delete(sessionId);
     }
     this.listTokens.delete(`db.profile.list:${workspaceId}`);
@@ -885,6 +895,7 @@ export class CoreStore implements SyncHandler {
       if (next.peerSessions[sessionId]) continue;
       removed.add(sessionId);
       this.loadTokens.delete(sessionId);
+      this.olderLoadTokens.delete(sessionId);
       this.pendingAgentEvents.delete(sessionId);
       this.suppressedUnreadSessions.delete(sessionId);
       state = removeSession(state, sessionId);
@@ -978,6 +989,7 @@ export class CoreStore implements SyncHandler {
   private async hydrate(generation: number, currentSeqId: number): Promise<void> {
     this.hydrationBuffer = [];
     this.loadTokens.clear();
+    this.olderLoadTokens.clear();
     this.pendingAgentEvents.clear();
     this.suppressedUnreadSessions.clear();
     this.harnessListTokens.clear();
@@ -1220,6 +1232,7 @@ export class CoreStore implements SyncHandler {
         return upsertSession(state, event.session);
       case "session_deleted":
         this.loadTokens.delete(event.session_id);
+        this.olderLoadTokens.delete(event.session_id);
         this.pendingAgentEvents.delete(event.session_id);
         this.suppressedUnreadSessions.delete(event.session_id);
         return removeSession(state, event.session_id);
@@ -1331,41 +1344,73 @@ export class CoreStore implements SyncHandler {
     return this.loadSessionEvents(sessionId);
   }
 
+  private async fetchEventsRange(
+    sessionId: string,
+    tailItems: number,
+    beforeSeqId: number | undefined,
+    isCurrent: () => boolean,
+  ): Promise<{ timeline: SessionTimeline; oldestSeqId?: number; olderItemCount?: number } | null> {
+    let timeline = emptyTimeline();
+    let persistedLastSeqId = 0;
+    let oldestSeqId: number | undefined;
+    let olderItemCount: number | undefined;
+    let firstPage = true;
+    for (;;) {
+      const page = await this.rpc("session.events", {
+        session_id: sessionId,
+        ...(firstPage ? { tail_items: tailItems } : { after_seq_id: persistedLastSeqId }),
+        ...(beforeSeqId !== undefined ? { before_seq_id: beforeSeqId } : {}),
+        limit: EVENTS_PAGE_LIMIT,
+      });
+      if (!isCurrent()) return null;
+      if (firstPage) {
+        firstPage = false;
+        oldestSeqId = page.oldest_seq_id;
+        olderItemCount = page.older_item_count;
+      }
+      const pageBatch: BatchAgentEvent[] = [];
+      for (const persisted of page.events) {
+        if (persisted.seq_id > persistedLastSeqId) {
+          pageBatch.push({
+            seqId: persisted.seq_id,
+            event: persisted.event,
+            timestampMs: persisted.created_at_ms,
+          });
+          persistedLastSeqId = persisted.seq_id;
+        }
+      }
+      if (pageBatch.length > 0) {
+        timeline = applyAgentEventsBatch(timeline, pageBatch);
+      }
+      if (!page.has_more || page.events.length === 0) break;
+    }
+    return { timeline, oldestSeqId, olderItemCount };
+  }
+
   private async loadSessionEvents(sessionId: string): Promise<void> {
     const token = {};
     this.loadTokens.set(sessionId, token);
+    this.olderLoadTokens.delete(sessionId);
     this.pendingAgentEvents.set(sessionId, []);
     this.patch({
       sessionTurns: { ...this.state.sessionTurns, [sessionId]: emptyTimeline() },
       sessionLoadErrors: omit(this.state.sessionLoadErrors, sessionId),
     });
     try {
-      let timeline = emptyTimeline();
-      let persistedLastSeqId = 0;
-      for (;;) {
-        const page = await this.rpc("session.events", {
-          session_id: sessionId,
-          ...(persistedLastSeqId > 0 ? { after_seq_id: persistedLastSeqId } : {}),
-          limit: EVENTS_PAGE_LIMIT,
-        });
-        if (this.loadTokens.get(sessionId) !== token) return;
-        const pageBatch: BatchAgentEvent[] = [];
-        for (const persisted of page.events) {
-          if (persisted.seq_id > persistedLastSeqId) {
-            pageBatch.push({
-              seqId: persisted.seq_id,
-              event: persisted.event,
-              timestampMs: persisted.created_at_ms,
-            });
-            persistedLastSeqId = persisted.seq_id;
-          }
-        }
-        if (pageBatch.length > 0) {
-          timeline = applyAgentEventsBatch(timeline, pageBatch);
-        }
-        if (!page.has_more || page.events.length === 0) break;
-      }
+      const fetched = await this.fetchEventsRange(
+        sessionId,
+        INITIAL_TAIL_ITEMS,
+        undefined,
+        () => this.loadTokens.get(sessionId) === token,
+      );
+      if (!fetched) return;
+      let timeline: SessionTimeline = {
+        ...fetched.timeline,
+        ...(fetched.oldestSeqId === undefined ? {} : { oldestSeqId: fetched.oldestSeqId }),
+        ...(fetched.olderItemCount === undefined ? {} : { olderItemCount: fetched.olderItemCount }),
+      };
       // ピアの永続 seq_id はピア側の採番で、以降の `peer_agent_event` は自端末の封筒 seq_id で並ぶため基準を戻す。
+      // 過去取得カーソル `oldestSeqId` はピア側採番のまま維持する。
       if (isPeerScopedId(sessionId)) timeline = { ...timeline, lastSeqId: 0 };
       const pendingBatch: BatchAgentEvent[] = [];
       let pendingLastSeqId = timeline.lastSeqId;
@@ -1389,6 +1434,35 @@ export class CoreStore implements SyncHandler {
       if (this.loadTokens.get(sessionId) === token) {
         this.loadTokens.delete(sessionId);
         this.pendingAgentEvents.delete(sessionId);
+      }
+    }
+  }
+
+  /** 未取得の過去チャンクを `before_seq_id` で取得し、最新のタイムライン先頭へ結合する。 */
+  async loadOlderSessionEvents(sessionId: string, tailItems = INITIAL_TAIL_ITEMS): Promise<void> {
+    if (this.olderLoadTokens.has(sessionId)) return;
+    const current = this.state.sessionTurns[sessionId];
+    if (!current?.loaded || !current.olderItemCount || current.oldestSeqId === undefined) return;
+    const token = {};
+    this.olderLoadTokens.set(sessionId, token);
+    try {
+      const fetched = await this.fetchEventsRange(
+        sessionId,
+        tailItems,
+        current.oldestSeqId,
+        () => this.olderLoadTokens.get(sessionId) === token,
+      );
+      if (!fetched) return;
+      const latest = this.state.sessionTurns[sessionId];
+      if (!latest) return;
+      const merged = prependTimeline(latest, fetched.timeline, {
+        oldestSeqId: fetched.oldestSeqId,
+        olderItemCount: fetched.olderItemCount ?? 0,
+      });
+      this.patch({ sessionTurns: { ...this.state.sessionTurns, [sessionId]: merged } });
+    } finally {
+      if (this.olderLoadTokens.get(sessionId) === token) {
+        this.olderLoadTokens.delete(sessionId);
       }
     }
   }
@@ -1703,6 +1777,7 @@ export class CoreStore implements SyncHandler {
   async deleteSession(sessionId: string, forceStop = false): Promise<void> {
     await this.rpc("session.delete", { session_id: sessionId, force_stop: forceStop });
     this.loadTokens.delete(sessionId);
+    this.olderLoadTokens.delete(sessionId);
     this.pendingAgentEvents.delete(sessionId);
     const state = this.state.peerSessions[sessionId]
       ? setPeerRecords(this.state, { peerSessions: omit(this.state.peerSessions, sessionId) })
