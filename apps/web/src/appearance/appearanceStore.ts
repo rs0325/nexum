@@ -29,8 +29,13 @@ export interface AppearanceSettings {
   promptCardOpacity: number;
   /** エージェント出力カード背景の不透明度（`0.0`〜`1.0`）。 */
   assistantCardOpacity: number;
+  /** プロンプト・応答・入力欄の文字サイズ（`12`〜`18` の整数 px、既定 `14`）。 */
+  chatFontSize: number;
 }
 
+export const DEFAULT_CHAT_FONT_SIZE = 14;
+export const MIN_CHAT_FONT_SIZE = 12;
+export const MAX_CHAT_FONT_SIZE = 18;
 export const BACKGROUND_SLOTS: readonly BackgroundSlot[] = ["unified", "dock", "canvas", "inbox"];
 export const DEFAULT_BACKGROUND_OPACITY = 0.22;
 export const DEFAULT_BACKGROUND_POSITION = 50;
@@ -75,6 +80,10 @@ export function clampAppearanceScale(value: unknown): number {
   return Math.round(clamp(value, MIN_BACKGROUND_SCALE, MAX_BACKGROUND_SCALE, DEFAULT_BACKGROUND_SCALE) * 100) / 100;
 }
 
+export function clampChatFontSize(value: unknown): number {
+  return Math.round(clamp(value, MIN_CHAT_FONT_SIZE, MAX_CHAT_FONT_SIZE, DEFAULT_CHAT_FONT_SIZE));
+}
+
 function getSafeStorage(): Storage | null {
   if (typeof window === "undefined") return null;
   try {
@@ -91,6 +100,7 @@ function loadFromStorage(): AppearanceSettings {
     canvasDotGrid: true,
     promptCardOpacity: 1,
     assistantCardOpacity: 1,
+    chatFontSize: DEFAULT_CHAT_FONT_SIZE,
   };
   try {
     const raw = getSafeStorage()?.getItem(STORAGE_KEY);
@@ -102,6 +112,7 @@ function loadFromStorage(): AppearanceSettings {
     if (typeof parsed.canvasDotGrid === "boolean") settings.canvasDotGrid = parsed.canvasDotGrid;
     settings.promptCardOpacity = clampAppearanceOpacity(parsed.promptCardOpacity, 1);
     settings.assistantCardOpacity = clampAppearanceOpacity(parsed.assistantCardOpacity, 1);
+    settings.chatFontSize = clampChatFontSize(parsed.chatFontSize);
     for (const slot of BACKGROUND_SLOTS) {
       const stored = parsed.slots?.[slot];
       if (!stored || typeof stored !== "object") continue;
@@ -133,12 +144,16 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
-/** カード不透明度を CSS 変数 `--nx-prompt-card-opacity` / `--nx-assistant-card-opacity` としてルート要素へ反映する。 */
+/**
+ * カード不透明度と文字サイズを CSS 変数 `--nx-prompt-card-opacity` / `--nx-assistant-card-opacity` /
+ * `--nx-chat-font-size` としてルート要素へ反映する。
+ */
 export function applyCardOpacityVars(settings: AppearanceSettings = cachedSettings): void {
   if (typeof document === "undefined") return;
   const { style } = document.documentElement;
   style.setProperty("--nx-prompt-card-opacity", String(settings.promptCardOpacity));
   style.setProperty("--nx-assistant-card-opacity", String(settings.assistantCardOpacity));
+  style.setProperty("--nx-chat-font-size", `${settings.chatFontSize}px`);
 }
 
 applyCardOpacityVars();

@@ -1386,7 +1386,13 @@
     "promptCardOpacity": "プロンプトカードの不透明度",
     "assistantCardOpacity": "応答カードの不透明度",
     "cardOpacityHint": "背景画像を設定しているとき、メッセージカードの透過度を調整できます。",
-    "cardOpacityReset": "不透明度を既定に戻す"
+    "cardOpacityReset": "不透明度を既定に戻す",
+    "chatFontSize": "プロンプト・応答の文字サイズ",
+    "chatFontSmall": "小",
+    "chatFontStandard": "標準",
+    "chatFontLarge": "大",
+    "chatFontXLarge": "特大",
+    "chatFontReset": "文字サイズを既定に戻す"
   },
   "closeConfirm": {
     "title": "ウィンドウを閉じますか？",

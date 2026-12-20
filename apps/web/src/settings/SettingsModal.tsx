@@ -6,14 +6,19 @@ import {
   BackgroundImageError,
   removeBackgroundImage,
   resetCardOpacities,
+  resetChatFontSize,
   saveBackgroundImage,
   setAssistantCardOpacity,
   setBackgroundMode,
   setBackgroundOpacity,
   setCanvasDotGrid,
+  setChatFontSize,
   setPromptCardOpacity,
 } from "../appearance/appearanceActions";
 import {
+  DEFAULT_CHAT_FONT_SIZE,
+  MAX_CHAT_FONT_SIZE,
+  MIN_CHAT_FONT_SIZE,
   useAppearanceSettings,
   type BackgroundMode,
   type BackgroundSlot,
@@ -89,6 +94,13 @@ const SLOT_LABELS: Record<BackgroundSlot, string> = {
   canvas: "views.canvas",
   inbox: "views.inbox",
 };
+
+const CHAT_FONT_PRESETS = [
+  { px: 12, label: "settings.chatFontSmall" },
+  { px: 14, label: "settings.chatFontStandard" },
+  { px: 16, label: "settings.chatFontLarge" },
+  { px: 18, label: "settings.chatFontXLarge" },
+];
 
 const SOUND_EVENTS: { kind: SoundKind; setting: "onComplete" | "onAttention" | "onError"; label: string }[] = [
   { kind: "complete", setting: "onComplete", label: "settings.soundOnComplete" },
@@ -219,6 +231,7 @@ function AppearanceTab() {
     settings.backgroundMode === "unified" ? ["unified"] : settings.backgroundMode === "per_view" ? ["dock", "canvas", "inbox"] : [];
   return (
     <>
+      <ChatFontSizeGroup value={settings.chatFontSize} />
       <RadioGroup
         name="settings-bg-mode"
         label={t("settings.bgMode", { defaultValue: i18n.resolvedLanguage?.startsWith("ja") ? "背景画像" : "Background image" })}
@@ -253,6 +266,40 @@ function AppearanceTab() {
         </div>
       </fieldset>
     </>
+  );
+}
+
+function ChatFontSizeGroup({ value }: { value: number }) {
+  const { t } = useTranslation();
+  return (
+    <fieldset className="settings-group">
+      <legend>{t("settings.chatFontSize")}</legend>
+      <div className="settings-font-presets">
+        {CHAT_FONT_PRESETS.map(({ px, label }) => (
+          <button key={px} type="button" className="button" aria-pressed={value === px} onClick={() => setChatFontSize(px)}>
+            {t(label)} <span className="mono">{px}px</span>
+          </button>
+        ))}
+      </div>
+      <label className="settings-range">
+        <span className="mono">{value}px</span>
+        <input
+          type="range"
+          min={MIN_CHAT_FONT_SIZE}
+          max={MAX_CHAT_FONT_SIZE}
+          step={1}
+          aria-label={t("settings.chatFontSize")}
+          aria-valuetext={`${value}px`}
+          value={value}
+          onChange={(e) => setChatFontSize(Number(e.target.value))}
+        />
+      </label>
+      <div className="settings-row">
+        <button type="button" className="button" disabled={value === DEFAULT_CHAT_FONT_SIZE} onClick={resetChatFontSize}>
+          {t("settings.chatFontReset")}
+        </button>
+      </div>
+    </fieldset>
   );
 }
 

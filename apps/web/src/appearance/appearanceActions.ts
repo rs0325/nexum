@@ -3,7 +3,9 @@ import {
   clampAppearanceOpacity,
   clampAppearancePosition,
   clampAppearanceScale,
+  clampChatFontSize,
   DEFAULT_APPEARANCE_TRANSFORM,
+  DEFAULT_CHAT_FONT_SIZE,
   emptyAppearanceSlot,
   getAppearanceSettings,
   persistAppearanceSettings,
@@ -94,6 +96,18 @@ export function resetCardOpacities(): void {
   const cached = getAppearanceSettings();
   if (cached.promptCardOpacity === 1 && cached.assistantCardOpacity === 1) return;
   persistAppearanceSettings({ ...cached, promptCardOpacity: 1, assistantCardOpacity: 1 });
+}
+
+/** 文字サイズを `12`〜`18` の整数 px に丸めて保存する。 */
+export function setChatFontSize(px: number): void {
+  const cached = getAppearanceSettings();
+  const chatFontSize = clampChatFontSize(px);
+  if (cached.chatFontSize === chatFontSize) return;
+  persistAppearanceSettings({ ...cached, chatFontSize });
+}
+
+export function resetChatFontSize(): void {
+  setChatFontSize(DEFAULT_CHAT_FONT_SIZE);
 }
 
 /** 画像を検証してスロットへ保存する。IndexedDB へ書けないときはこのページの間だけメモリに保持する。 */
