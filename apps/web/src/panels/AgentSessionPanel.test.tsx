@@ -9,7 +9,7 @@ import type {
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
-import { applyAgentEvent, emptyTimeline, latestContextUsage, type SessionTimeline } from "../core-store";
+import { applyAgentEvent, emptyTimeline, latestContextUsage, type SessionTimeline, type ToolCallView } from "../core-store";
 import i18n from "../i18n";
 import { reloadKeybindsForTests, setKeybind, type KeyCombo } from "../keybindings/keybindStore";
 import { DaemonRpcError } from "../daemon-client/http";
@@ -1249,6 +1249,8 @@ describe("AgentSessionPanel", () => {
     const thoughtToggle = screen.getByRole("button", { name: "思考プロセス" });
     const toolToggle = screen.getByRole("button", { name: /Bash/ });
     for (const toggle of [thoughtToggle, toolToggle]) {
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(toggle);
       expect(toggle.getAttribute("aria-expanded")).toBe("true");
       fireEvent.click(toggle);
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
@@ -1258,6 +1260,85 @@ describe("AgentSessionPanel", () => {
     }
     expect(document.querySelector(".thought-body")!.textContent).toBe("方針を考える");
     expect(document.querySelector(".tool-body")!.textContent).toContain("out");
+  });
+
+  const toolCall = (status: ToolCallView["status"], argumentsJson = "{}", summary?: string) => ({
+    c1: { callId: "c1", toolName: "Bash", argumentsJson, output: "", status, summary },
+  });
+  const TOOL_PARTS = [{ kind: "tool" as const, callId: "c1" }];
+
+  it.each(["ok", "error", "cancelled"] as const)(
+    "実行中のツールカードは開いて表示し、%s になると未操作なら閉じ、手動の開閉は維持する",
+    (status) => {
+      const view = render(<WorkProgressGroup parts={TOOL_PARTS} toolCalls={toolCall("running")} live />);
+      const toggle = screen.getByRole("button", { name: /^Bash/ });
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      view.rerender(<WorkProgressGroup parts={TOOL_PARTS} toolCalls={toolCall(status)} live />);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+      fireEvent.click(toggle);
+      view.rerender(<WorkProgressGroup parts={TOOL_PARTS} toolCalls={toolCall(status)} live={false} />);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    },
+  );
+
+  it("実行中に手動で閉じたツールカードは、出力の追加や完了後も閉じたままにする", () => {
+    const view = render(<WorkProgressGroup parts={TOOL_PARTS} toolCalls={toolCall("running")} live />);
+    const toggle = screen.getByRole("button", { name: /^Bash/ });
+    fireEvent.click(toggle);
+    const { c1 } = toolCall("running");
+    view.rerender(<WorkProgressGroup parts={TOOL_PARTS} toolCalls={{ c1: { ...c1, output: "out" } }} live />);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    view.rerender(<WorkProgressGroup parts={TOOL_PARTS} toolCalls={toolCall("ok")} live />);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it.each([
+    ["既存の要約を優先する", '{"command":"ls"}', "一覧を取得", "一覧を取得"],
+    ["説明をコマンドより優先する", '{"command":"ls","description":"一覧"}', undefined, "一覧"],
+    ["空白だけの値を飛ばして 1 行にする", '{"description":" ","command":"cd a\\n  ls"}', undefined, "cd a ls"],
+    ["80 文字で省略する", JSON.stringify({ path: "a".repeat(81) }), undefined, `${"a".repeat(80)}…`],
+    ["対象フィールドが無ければ出さない", '{"cmd":"ls"}', undefined, undefined],
+    ["不正な JSON では出さない", '{"command":', undefined, undefined],
+    ["null では出さない", "null", undefined, undefined],
+  ])("折りたたんだツールカードの要約: %s", (_, argumentsJson, summary, expected) => {
+    render(<WorkProgressGroup parts={TOOL_PARTS} toolCalls={toolCall("ok", argumentsJson, summary)} live />);
+    expect(document.querySelector(".tool-card .tool-summary")?.textContent).toBe(expected);
+  });
+
+  it("最新の思考だけを開き、後続のツールが届くと 1 行プレビューを残して閉じる", () => {
+    const thoughts = [
+      { kind: "thought" as const, text: "最初の\n  思考" },
+      ...TOOL_PARTS,
+      { kind: "thought" as const, text: "最新の思考" },
+    ];
+    const view = render(<WorkProgressGroup parts={thoughts} toolCalls={toolCall("ok")} live />);
+    const toggles = screen.getAllByRole("button", { name: "思考プロセス" });
+    const expanded = () => toggles.map((toggle) => toggle.getAttribute("aria-expanded"));
+    expect(expanded()).toEqual(["false", "true"]);
+    const preview = toggles[0].querySelector(".tool-summary")!;
+    expect(preview.textContent).toBe("最初の 思考");
+    expect(preview.getAttribute("aria-hidden")).toBe("true");
+    expect(toggles[1].querySelector(".tool-summary")).toBeNull();
+
+    const c2 = { ...toolCall("running").c1, callId: "c2" };
+    view.rerender(
+      <WorkProgressGroup parts={[...thoughts, { kind: "tool", callId: "c2" }]} toolCalls={{ ...toolCall("ok"), c2 }} live />,
+    );
+    expect(expanded()).toEqual(["false", "false"]);
+    expect(toggles[1].querySelector(".tool-summary")!.textContent).toBe("最新の思考");
+  });
+
+  it("手動で開いた思考は後続のツールやターン完了後も開いたままにする", () => {
+    const thought = { kind: "thought" as const, text: "考える" };
+    const view = render(<WorkProgressGroup parts={[thought]} toolCalls={{}} live />);
+    const toggle = screen.getByRole("button", { name: "思考プロセス" });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    view.rerender(<WorkProgressGroup parts={[thought, ...TOOL_PARTS]} toolCalls={toolCall("running")} live />);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    view.rerender(<WorkProgressGroup parts={[thought, ...TOOL_PARTS]} toolCalls={toolCall("ok")} live={false} />);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
   });
 
   /** 履歴より後の `seq_id` を持つライブイベント。 */
@@ -1306,6 +1387,32 @@ describe("AgentSessionPanel", () => {
     act(() => store.onEnvelope(live(21, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" })));
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(toggle.textContent).toContain("作業しました");
+  });
+
+  it("実行中ツールで作業区間がライブのままでも本文が続いた思考は閉じ、メッセージの一括開閉後も個別の状態を保つ", async () => {
+    const thought = { ...persisted(6, { kind: "thought_delta", turn_id: "t1", delta: "結果を待つ" }), created_at_ms: Date.now() };
+    const { store } = await mount("claude-cli", {
+      overrides: { status: "running" },
+      events: [...backgroundToolEvents().slice(0, 3), thought],
+    });
+    const toggle = await screen.findByRole("button", { name: "思考プロセス" });
+    const tool = screen.getByRole("button", { name: /^Bash/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+    act(() => store.onEnvelope(live(20, { kind: "text_delta", turn_id: "t1", delta: "待っています" })));
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(tool.getAttribute("aria-expanded")).toBe("true");
+
+    fireEvent.click(toggle);
+    fireEvent.click(tool);
+    const header = document.querySelector<HTMLElement>(".agent-header")!;
+    const assistant = document.querySelector<HTMLElement>('[data-role="assistant"]')!;
+    fireEvent.click(within(header).getByRole("button", { name: "すべて折りたたむ" }));
+    expect(assistant.dataset.collapsed).toBe("true");
+    fireEvent.click(within(header).getByRole("button", { name: "すべて展開" }));
+    expect(assistant.dataset.collapsed).toBeUndefined();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(tool.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("作業区間を手動で開閉した後は自動開閉より手動の状態を優先する", async () => {
