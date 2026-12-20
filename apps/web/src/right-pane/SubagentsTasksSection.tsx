@@ -2,7 +2,7 @@ import type { SessionSummary, WorkflowRunDetail } from "@nexum/rpc-types";
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { ContextMenuItem } from "../components/ContextMenu";
-import { ModelIcon } from "../components/icons";
+import { ModelIcon } from "../components/ModelIcon";
 import { useAction } from "../components/useAction";
 import { formatPeerScopedId, parsePeerScopedId, type SessionTimeline, type ToolCallView } from "../core-store";
 import { formatSessionModelEffort } from "../model-meta/modelMeta";

@@ -2,15 +2,17 @@ import "../appearance/appearance.css";
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  resetBackgroundTransform,
+  setBackgroundFit,
+  setBackgroundPosition,
+  setBackgroundScale,
+} from "../appearance/appearanceActions";
+import {
   DEFAULT_BACKGROUND_FIT,
   DEFAULT_BACKGROUND_POSITION,
   DEFAULT_BACKGROUND_SCALE,
   buildBackgroundImageStyle,
   getAppearanceSettings,
-  resetBackgroundTransform,
-  setBackgroundFit,
-  setBackgroundPosition,
-  setBackgroundScale,
   useAppearanceSettings,
   useSlotBackgroundUrl,
   type BackgroundFit,

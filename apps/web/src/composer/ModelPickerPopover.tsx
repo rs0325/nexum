@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { Icon, ModelIcon, resolveModelBrand } from "../components/icons";
+import { Icon } from "../components/icons";
+import { ModelIcon, resolveModelBrand } from "../components/ModelIcon";
 import { formatModelDisplayName } from "../model-meta/modelMeta";
 import "./composer.css";
 

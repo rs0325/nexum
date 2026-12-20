@@ -1,7 +1,8 @@
 import type { HarnessConfig, HarnessGetResult, HarnessSaveSource, HarnessSummary, WorkflowRunDetail } from "@nexum/rpc-types";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { Icon, ModelIcon } from "../components/icons";
+import { Icon } from "../components/icons";
+import { ModelIcon } from "../components/ModelIcon";
 import { useAction } from "../components/useAction";
 import { useCore, useCoreState } from "../core-store";
 import {

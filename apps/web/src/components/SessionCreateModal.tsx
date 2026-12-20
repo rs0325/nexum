@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from
 import { useTranslation } from "react-i18next";
 import { formatPeerScopedId, PEER_SCRATCH_WORKSPACE_SENTINEL, useCore, useCoreState } from "../core-store";
 import { providerStatus, type ProviderStatusTone } from "../settings/providerStatus";
-import { ModelIcon } from "./icons";
+import { ModelIcon } from "./ModelIcon";
 import { colorFor, Monogram } from "./Sidebar";
 import { useAction } from "./useAction";
 import "./sidebar.css";

@@ -121,3 +121,5 @@ export function MobileNav({
     </nav>
   );
 }
+
+export default MobileNav;

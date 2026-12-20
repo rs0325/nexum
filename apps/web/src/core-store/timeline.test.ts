@@ -81,6 +81,44 @@ describe("applyAgentEventsBatch", () => {
     expect(applyAgentEventsBatch(batched, [])).toBe(batched);
   });
 
+  const STARTED_TOOLS: BatchAgentEvent[] = [
+    { seqId: 1, timestampMs: 100, event: { kind: "turn_started", turn_id: "t1" } },
+    { seqId: 2, timestampMs: 110, event: { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "Bash", arguments_json: "{}" } },
+    { seqId: 3, timestampMs: 120, event: { kind: "tool_call_completed", turn_id: "t1", call_id: "c1", is_error: true } },
+    { seqId: 4, timestampMs: 130, event: { kind: "tool_call_requested", turn_id: "t1", call_id: "c2", tool_name: "Read", arguments_json: "{}" } },
+  ];
+
+  it.each([
+    ["completed", "ok"],
+    ["cancelled", "cancelled"],
+    ["error", "error"],
+  ] as const)("turn_finished(%s) で未完了ツールだけを %s で終了させ、入力を変更しない", (stopReason, status) => {
+    const base = applyAgentEventsBatch(emptyTimeline(), STARTED_TOOLS);
+    const snapshot = structuredClone(base);
+    const { t1 } = applyAgentEvent(base, 5, { kind: "turn_finished", turn_id: "t1", stop_reason: stopReason }, 500).turns;
+    expect(t1).toMatchObject({ running: false, stopReason, finishedAtMs: 500 });
+    expect(t1.toolCalls.c1.status).toBe("error");
+    expect(t1.toolCalls.c2.status).toBe(status);
+    expect(t1.parts[1]).toMatchObject({ callId: "c2", startedAtMs: 130, updatedAtMs: 500 });
+    expect(base).toEqual(snapshot);
+  });
+
+  it.each([
+    ["user_message", { kind: "user_message", turn_id: "t2", content: "次" }],
+    ["turn_started", { kind: "turn_started", turn_id: "t2" }],
+  ] satisfies [string, NormalizedAgentEvent][])("後続ターンの %s で turn_finished の欠落した先行ターンを閉じる", (_kind, event) => {
+    const base = applyAgentEventsBatch(emptyTimeline(), STARTED_TOOLS);
+    const closed = applyAgentEvent(base, 5, event, 900);
+    expect(closed.turns.t1).toMatchObject({ running: false, finishedAtMs: 900 });
+    expect(closed.turns.t1.toolCalls.c2.status).toBe("cancelled");
+    expect(base.turns.t1).toMatchObject({ running: true });
+    expect(applyAgentEventsBatch(emptyTimeline(), [...STARTED_TOOLS, { seqId: 5, timestampMs: 900, event }])).toEqual(closed);
+
+    // 遅れて届いた終了通知は終了理由だけを補い、閉じた時刻を変えない。
+    const late = applyAgentEvent(closed, 6, { kind: "turn_finished", turn_id: "t1", stop_reason: "error" }, 1_000);
+    expect(late.turns.t1).toMatchObject({ running: false, stopReason: "error", finishedAtMs: 900 });
+  });
+
   it("数千件の連続イベントを高速に一括投影できる", () => {
     const events: BatchAgentEvent[] = [];
     let seqId = 1;

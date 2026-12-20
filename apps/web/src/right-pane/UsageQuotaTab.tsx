@@ -10,7 +10,8 @@ import type {
 } from "@nexum/rpc-types";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Icon, ModelIcon } from "../components/icons";
+import { Icon } from "../components/icons";
+import { ModelIcon } from "../components/ModelIcon";
 import type { RpcCaller } from "../daemon-client/rpc-methods";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import {

@@ -2420,6 +2420,62 @@ describe("CoreStore v1.6: ワークスペース消失回復・ワークツリー
     expect(store.getState().unreadReplySessions[sid]).toBeUndefined();
   });
 
+  it("未処理の要対応があるセッションの返答待ちは Pending 件数へ二重に数えない", async () => {
+    const { store } = await liveStore(1);
+    store.onEnvelope(envelope(2, { type: "session_updated", session: { ...session, status: "running" } }));
+    store.onEnvelope(
+      envelope(3, {
+        type: "attention_created",
+        item: {
+          attention_id: "q1",
+          workspace_id: "w1",
+          session_id: "s1",
+          kind: "clarification_question",
+          status: "pending",
+          title: "確認",
+          options: [],
+          blocked_downstream_count: 0,
+          created_at_ms: 3,
+        },
+      }),
+    );
+    store.onEnvelope(envelope(4, { type: "session_updated", session: { ...session, status: "idle" } }));
+    expect(store.getState().unreadReplySessions).toEqual({ s1: 4 });
+    expect(selectPendingAttentionCount(store.getState())).toBe(1);
+  });
+
+  it.each([
+    ["user_message", { kind: "user_message", turn_id: "t1", content: "hello" }],
+    ["turn_started", { kind: "turn_started", turn_id: "t1" }],
+  ] satisfies [string, NormalizedAgentEvent][])("sendTurn は送信内容を即座に保持し、%s の到着と同じ更新で消す", async (_kind, event) => {
+    const sending = deferred<unknown>();
+    const { store } = await liveStore(0, { "session.send_turn": () => sending.promise });
+    const sent = store.sendTurn("s1", "hello");
+    expect(store.getState().pendingSends.s1).toMatchObject({ prompt: "hello", attachments: [] });
+
+    const snapshots: [boolean, number][] = [];
+    store.subscribe(() => {
+      const state = store.getState();
+      snapshots.push([state.pendingSends.s1 !== undefined, state.sessionTurns.s1.items.length]);
+    });
+    store.onEnvelope(agent(1, event));
+    expect(snapshots).toEqual([[false, 1]]);
+
+    sending.resolve({});
+    await sent;
+    expect(store.getState().pendingSends).toEqual({});
+  });
+
+  it("sendTurn が失敗したら送信中の保持を消してエラーを伝える", async () => {
+    const { store } = await liveStore(0, {
+      "session.send_turn": () => {
+        throw new Error("send failed");
+      },
+    });
+    await expect(store.sendTurn("s1", "hello")).rejects.toThrow("send failed");
+    expect(store.getState().pendingSends).toEqual({});
+  });
+
   it("hydrate の孤児掃除・未知セッション無視・peer running 解除・cancelled ターン抑止が正しく動く", async () => {
     let sessionsResp: SessionSummary[] = [session];
     const { store } = await liveStore(1, {

@@ -1,7 +1,8 @@
 import type { ProviderConnectionUpdateParams, ProviderConnectionView } from "@nexum/rpc-types";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { Icon, ModelIcon } from "../components/icons";
+import { Icon } from "../components/icons";
+import { ModelIcon } from "../components/ModelIcon";
 import { useAction } from "../components/useAction";
 import { useCore, useCoreState } from "../core-store";
 import { formatUserErrorMessage, isUnsafeInternalMessage } from "../errors/formatUserError";

@@ -4,17 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import brand from "virtual:nexum-brand";
 import {
   BackgroundImageError,
-  DEFAULT_BACKGROUND_OPACITY,
   MAX_BACKGROUND_IMAGE_BYTES,
-  buildBackgroundImageStyle,
-  getAppearanceSettings,
-  loadBackgroundBlob,
   removeBackgroundImage,
-  resetAppearanceSettingsForTests,
   resetBackgroundTransform,
   resetCardOpacities,
-  setAssistantCardOpacity,
   saveBackgroundImage,
+  setAssistantCardOpacity,
   setBackgroundFit,
   setBackgroundMode,
   setBackgroundOpacity,
@@ -22,6 +17,13 @@ import {
   setBackgroundScale,
   setCanvasDotGrid,
   setPromptCardOpacity,
+} from "./appearanceActions";
+import {
+  DEFAULT_BACKGROUND_OPACITY,
+  buildBackgroundImageStyle,
+  getAppearanceSettings,
+  loadBackgroundBlob,
+  resetAppearanceSettingsForTests,
   useSlotBackgroundUrl,
   useViewBackgroundUrl,
 } from "./appearanceStore";

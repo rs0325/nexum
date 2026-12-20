@@ -41,7 +41,8 @@ import { PromptQueueBar } from "../composer/PromptQueueBar";
 import { setComposerInputMode, usePromptSettings } from "../composer/promptSettingsStore";
 import { useVoiceInput } from "../composer/useVoiceInput";
 import { Collapsible } from "../components/Collapsible";
-import { Icon, ModelIcon } from "../components/icons";
+import { Icon } from "../components/icons";
+import { ModelIcon } from "../components/ModelIcon";
 import { isBlockingPendingAttention, sessionTone } from "../components/sessionTone";
 import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
@@ -169,13 +170,20 @@ function CollapseChevron({ open }: { open: boolean }) {
   );
 }
 
-function ToolCallCard({ call }: { call: ToolCallView }) {
+/** `live` でない区間に残った `running` は、完了通知が欠落したものとして中断表示にする。 */
+function ToolCallCard({ call, live }: { call: ToolCallView; live: boolean }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(true);
   const bodyId = useId();
-  const label = { running: "agent.toolRunning", ok: "agent.toolOk", error: "agent.toolError" }[call.status];
+  const status = call.status === "running" && !live ? "cancelled" : call.status;
+  const label = {
+    running: "agent.toolRunning",
+    ok: "agent.toolOk",
+    error: "agent.toolError",
+    cancelled: "agent.stopReason.cancelled",
+  }[status];
   return (
-    <div className="tool-card" data-status={call.status}>
+    <div className="tool-card" data-status={status}>
       <button
         type="button"
         className="card-toggle"
@@ -186,7 +194,7 @@ function ToolCallCard({ call }: { call: ToolCallView }) {
         <CollapseChevron open={open} />
         <span className="tool-name mono">{call.toolName}</span>
         {call.summary && <span className="tool-summary">{call.summary}</span>}
-        <span className="tool-badge" data-status={call.status}>
+        <span className="tool-badge" data-status={status}>
           {t(label)}
         </span>
       </button>
@@ -395,9 +403,25 @@ function shortDuration(ms: number, language: string | undefined): string {
   return minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
 }
 
+/** 思考・ツール・本文がまだ届いていない実行中ターンの経過表示。 */
+function WorkingIndicator({ startedAtMs }: { startedAtMs: number }) {
+  const { t, i18n } = useTranslation();
+  const now = useNow(1000);
+  return (
+    <div className="work-group" data-live="true">
+      <span className="work-group-toggle" style={{ cursor: "default" }}>
+        <span className="work-pulse" aria-hidden="true" />
+        <span className="work-group-label">
+          {t("agent.workInProgress", { time: shortDuration(now - startedAtMs, i18n.resolvedLanguage) })}
+        </span>
+      </span>
+    </div>
+  );
+}
+
 /**
- * 作業経過（思考・ツール実行）の折りたたみ表示。既定は閉じ、実行中は経過秒数、完了後は作業時間を示す。
- * 時刻が分からない場合は思考・ツールの件数で要約する。
+ * 作業経過（思考・ツール実行）の折りたたみ表示。実行中は開いて経過秒数を、完了後は閉じて作業時間を示す。
+ * 手動で開閉した後はその状態を優先する。時刻が分からない場合は思考・ツールの件数で要約する。
  */
 export function WorkProgressGroup({
   parts,
@@ -415,12 +439,13 @@ export function WorkProgressGroup({
   fallbackFinishedAtMs?: number;
 }) {
   const { t, i18n } = useTranslation();
-  const [open, setOpen] = useState(false);
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const bodyId = useId();
   const startedAtMs = parts[0].startedAtMs ?? fallbackStartedAtMs;
   const finishTimes = parts.flatMap((part) => (part.updatedAtMs === undefined ? [] : [part.updatedAtMs]));
   const finishedAtMs = finishTimes.length > 0 ? Math.max(...finishTimes) : fallbackFinishedAtMs;
   const activelyLive = live && !waitingForAttention;
+  const open = userOpen ?? activelyLive;
   const now = useNow(activelyLive && startedAtMs !== undefined ? 1000 : null);
   const calls = parts.flatMap((part) => (part.kind === "tool" && toolCalls[part.callId] ? [toolCalls[part.callId]] : []));
   const thoughts = parts.filter((part) => part.kind === "thought").length;
@@ -440,7 +465,7 @@ export function WorkProgressGroup({
         : t("agent.waitingForAnswer");
   } else if (activelyLive && startedAtMs !== undefined) {
     const time = shortDuration(now - startedAtMs, i18n.resolvedLanguage);
-    const latest = calls[calls.length - 1];
+    const latest = [...calls].reverse().find((call) => call.status === "running") ?? calls[calls.length - 1];
     label = latest
       ? t("agent.workInProgressDetail", { time, tools: calls.length, latest: latest.toolName })
       : t("agent.workInProgress", { time });
@@ -459,7 +484,7 @@ export function WorkProgressGroup({
         className="work-group-toggle"
         aria-expanded={open}
         aria-controls={bodyId}
-        onClick={() => setOpen((value) => !value)}
+        onClick={() => setUserOpen((prev) => !(prev ?? activelyLive))}
       >
         <CollapseChevron open={open} />
         {live && waitingForAttention ? (
@@ -479,7 +504,7 @@ export function WorkProgressGroup({
           {parts.map((part, index) => {
             if (part.kind === "thought") return <ThoughtCard key={`thought:${index}`} text={part.text} />;
             const call = toolCalls[part.callId];
-            return call ? <ToolCallCard key={`tool:${part.callId}`} call={call} /> : null;
+            return call ? <ToolCallCard key={`tool:${part.callId}`} call={call} live={live} /> : null;
           })}
         </div>
       </Collapsible>
@@ -489,6 +514,8 @@ export function WorkProgressGroup({
 
 interface TurnProps {
   turn: TurnView;
+  /** セッションが実行中の最新ターンか。`turn.running` が残っていても `false` なら終了済みとして描画する。 */
+  turnLive: boolean;
   /** 実行中ターンで断片時刻が無い場合の開始時刻。 */
   runningStartedAtMs?: number;
   /** このターンが現在ユーザー回答待ち（未処理のブロッキング要対応あり）か。 */
@@ -507,6 +534,7 @@ interface TurnProps {
 /** アシスタント応答カード。実際に応答が始まってからマウントし、一括折りたたみ後の新規応答は開いたまま出す。 */
 function AssistantMessage({
   turn,
+  turnLive,
   runningStartedAtMs,
   waitingForAttention = false,
   annotation,
@@ -520,13 +548,24 @@ function AssistantMessage({
   const bodyId = useId();
   const previewId = `${bodyId}-preview`;
   const segments = groupTurnParts(turn.parts);
+  const effectiveTurnRunning = turn.running && turnLive;
+  // バックグラウンドのツールは後続の本文が流れても実行が続くため、末尾以外の区間もライブになり得る。
+  const liveSegments = segments.map(
+    (segment, position) =>
+      effectiveTurnRunning &&
+      segment.kind === "work" &&
+      (position === segments.length - 1 ||
+        segment.parts.some((part) => part.kind === "tool" && turn.toolCalls[part.callId]?.status === "running")),
+  );
+  const lastActiveWorkPos = liveSegments.lastIndexOf(true);
+  const workingStartedAtMs = turn.startedAtMs ?? runningStartedAtMs;
   let preview = "";
   if (!open) {
     const firstText = segments.find((segment) => segment.kind === "text" && /\S/.test(segment.text));
     if (firstText?.kind === "text") {
       preview = toOneLinePreview(firstText.text);
     } else if (
-      !turn.running &&
+      !effectiveTurnRunning &&
       !segments.some((segment) => segment.kind === "work" && segment.parts.some((part) => part.kind === "thought")) &&
       turn.stopReason
     ) {
@@ -552,7 +591,7 @@ function AssistantMessage({
           <CollapseChevron open={open} />
           <span className="message-role">
             {t("agent.assistant")}
-            {turn.running && <span className="tone-dot" data-tone={waitingForAttention ? "attention" : "running"} />}
+            {effectiveTurnRunning && <span className="tone-dot" data-tone={waitingForAttention ? "attention" : "running"} />}
           </span>
           {preview && (
             <span id={previewId} className="message-preview">
@@ -562,27 +601,33 @@ function AssistantMessage({
         </button>
       </div>
       <Collapsible open={open} id={bodyId} innerClassName="message-sections">
+        {segments.length === 0 && effectiveTurnRunning && !waitingForAttention && workingStartedAtMs !== undefined && (
+          <WorkingIndicator startedAtMs={workingStartedAtMs} />
+        )}
         {segments.map((segment, position) => {
           if (segment.kind === "text") {
             return (
               <RichMessageView
                 key={segment.index}
                 text={segment.text}
-                running={turn.running}
+                running={effectiveTurnRunning}
                 renderText={annotation ? renderText : undefined}
                 previewImage={previewImage}
               />
             );
           }
           const last = position === segments.length - 1;
+          const segmentLive = liveSegments[position];
           return (
             <WorkProgressGroup
               key={segment.index}
               parts={segment.parts}
               toolCalls={turn.toolCalls}
-              live={turn.running && last}
-              waitingForAttention={turn.running && last && waitingForAttention}
-              fallbackStartedAtMs={(position === 0 ? turn.startedAtMs : undefined) ?? (last ? runningStartedAtMs : undefined)}
+              live={segmentLive}
+              waitingForAttention={waitingForAttention && position === lastActiveWorkPos}
+              fallbackStartedAtMs={
+                (position === 0 ? turn.startedAtMs : undefined) ?? (last || segmentLive ? runningStartedAtMs : undefined)
+              }
               fallbackFinishedAtMs={last ? turn.finishedAtMs : undefined}
             />
           );
@@ -616,6 +661,7 @@ function AssistantMessage({
 /** 完了済みターンは `TurnView` の参照が変わらないため、ストリーミング中も再描画・再注釈しない。 */
 const Turn = memo(function Turn({
   turn,
+  turnLive,
   runningStartedAtMs,
   waitingForAttention = false,
   annotation,
@@ -637,9 +683,10 @@ const Turn = memo(function Turn({
           initialOpen={initialOpen}
         />
       )}
-      {(turn.parts.length > 0 || turn.running) && (
+      {(turn.parts.length > 0 || (turn.running && turnLive)) && (
         <AssistantMessage
           turn={turn}
+          turnLive={turnLive}
           runningStartedAtMs={runningStartedAtMs}
           waitingForAttention={waitingForAttention}
           annotation={annotation}
@@ -866,6 +913,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const providerConnections = useCoreState((s) => s.providerConnections);
   const providerConnectionsLoaded = useCoreState((s) => s.providerConnectionsLoaded);
   const queue = useCoreState((s) => s.queuedPrompts[sessionId] ?? NO_QUEUE);
+  const pendingSend = useCoreState((s) => s.pendingSends[sessionId]);
   const prompt = useCoreState((s) => s.sessionDrafts[sessionId] ?? "");
   const setPrompt = useCallback((draft: string) => store.setSessionDraft(sessionId, draft), [store, sessionId]);
   const { composerInputMode } = usePromptSettings();
@@ -874,7 +922,17 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const workspaces = useCoreState((s) => s.workspaces);
   const workspace = useCoreState((s) => (session ? selectAnyWorkspace(s, session.workspace_id) : undefined));
   const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
-  const action = useAction();
+  // 起動中の送信が数秒続いても停止・キャンセルを押せるよう、送信と制御の実行状態を分ける。
+  const sendAction = useAction();
+  const controlAction = useAction();
+  const runSend = (operation: () => Promise<unknown>) => {
+    controlAction.clearError();
+    return sendAction.run(operation);
+  };
+  const runControl = (operation: () => Promise<unknown>) => {
+    sendAction.clearError();
+    return controlAction.run(operation);
+  };
   const settingAction = useAction();
   const recoveryAction = useAction();
   const worktreeAction = useAction();
@@ -936,6 +994,32 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       prevTotal: prev.sessionId === sessionId ? prev.prevTotal : totalItems,
     }));
   }, [sessionId, totalItems]);
+  const latestTurnId = useMemo(() => {
+    const items = timeline?.items ?? [];
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i];
+      if (item.type === "turn") return item.turnId;
+    }
+    return undefined;
+  }, [timeline]);
+  const sendInFlight = pendingSend !== undefined && session?.status !== "stopped";
+  /** 実ターンのイベントが届くまで末尾に出す、送信中プロンプトの仮ターン。 */
+  const optimisticTurn = useMemo<TurnView | null>(
+    () =>
+      pendingSend
+        ? {
+            turnId: pendingSend.tempTurnId,
+            userMessage: pendingSend.prompt,
+            parts: [],
+            toolCalls: {},
+            attention: [],
+            leases: [],
+            running: sendInFlight,
+            startedAtMs: pendingSend.startedAtMs,
+          }
+        : null,
+    [pendingSend, sendInFlight],
+  );
   const glossary = useGlossaryStore();
   const glossaryAnchor = useGlossaryAnchor();
   const workspaceId = session?.workspace_id;
@@ -1006,7 +1090,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       return;
     }
     if (stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [sessionId, timeline, effectiveVisibleCount]);
+  }, [sessionId, timeline, optimisticTurn, effectiveVisibleCount]);
 
   // 添付のプレビュー用 ObjectURL はアンマウント時にまとめて解放する。
   useEffect(() => {
@@ -1034,16 +1118,20 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     [reasoningEffort],
   );
 
-  /** 待機プロンプトを 1 件送る。`prepare` から送信完了までキュー操作をロックし、二重送信を防ぐ。 */
+  /**
+   * 待機プロンプトを 1 件送り、送信したかを返す。`prepare` から送信完了までキュー操作をロックし、二重送信を防ぐ。
+   * `prepare` が `false` を返したら送信せず、プロンプトをキューに残す。
+   */
   const sendQueued = useCallback(
-    async (item: QueuedPromptItem, prepare?: () => Promise<void>) => {
+    async (item: QueuedPromptItem, prepare?: () => Promise<boolean>): Promise<boolean> => {
       busyRef.current = item.id;
       setBusyItemId(item.id);
       try {
-        await prepare?.();
+        if (prepare && !(await prepare())) return false;
         stickToBottom.current = true;
         await store.sendTurn(sessionId, item.prompt, sendOptions(item.attachments));
         store.removeQueuedPrompt(sessionId, item.id);
+        return true;
       } finally {
         busyRef.current = null;
         setBusyItemId(null);
@@ -1058,7 +1146,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const sendNextRef = useRef<() => void>(() => {});
   sendNextRef.current = () => {
     const head = store.getState().queuedPrompts[sessionId]?.[0];
-    if (head && busyRef.current === null) void action.run(() => sendQueued(head));
+    if (head && busyRef.current === null) void runSend(() => sendQueued(head));
   };
   useEffect(
     () =>
@@ -1305,7 +1393,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     [shellActions, glossaryWorkspaceId, glossaryProjectId, glossarySessionId],
   );
   // 元の失敗が変わった・解消した・別セッションへ切り替わった時点で回復操作のエラーを消す。
-  const latestFailure = action.failure ?? settingAction.failure;
+  const latestFailure = sendAction.failure ?? controlAction.failure ?? settingAction.failure;
   useEffect(() => {
     recoveryAction.clearError();
   }, [latestFailure, sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -1326,6 +1414,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
 
   const tone = sessionTone(session, timeline, hasPendingAttention);
   const running = session.status === "running";
+  const effectivelyRunning = running || sendInFlight;
   const waitingForAttention = running && tone === "attention";
   const activelyWorking = running && tone === "running";
   const usage = timeline ? totalUsage(timeline) : null;
@@ -1376,19 +1465,27 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     harnessModel.providerId ??
     (!trimmedModelOverride && session.driver_id === HARNESS_DRIVER_ID ? effective.providerId ?? undefined : undefined);
 
+  const sendBlocked = sendAction.pending && !effectivelyRunning;
   const submit = async () => {
     const text = prompt.trim();
-    if (!text || action.pending || composerDisabled || staging) return;
+    if (!text || sendBlocked || composerDisabled || staging) return;
     const inputs = toAttachmentInputs(attachments.filter((item) => !item.error));
     voice.stop();
-    // 推論中は待機キューへ積み、入力欄を空けて続けて書けるようにする。
-    if (running) {
+    // 推論中・起動中は待機キューへ積み、入力欄を空けて続けて書けるようにする。
+    if (effectivelyRunning) {
       store.enqueuePrompt(sessionId, { id: newId(), prompt: text, attachments: inputs, createdAtMs: Date.now() });
       clearComposer();
       return;
     }
     stickToBottom.current = true;
-    if (await action.run(() => store.sendTurn(sessionId, text, sendOptions(inputs)))) clearComposer();
+    const savedAttachments = attachments;
+    clearComposer();
+    if (await runSend(() => store.sendTurn(sessionId, text, sendOptions(inputs)))) return;
+    // 起動中に積まれた後続が、失敗した送信を飛ばして自動送信されないよう止める。
+    if (store.getState().queuedPrompts[sessionId]) setQueuePaused(true);
+    if (store.getState().sessionDrafts[sessionId]) return;
+    setPrompt(text);
+    setAttachments((added) => [...savedAttachments, ...added]);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1404,14 +1501,17 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     if (!item || busyRef.current !== null) return;
     interrupting.current = true;
     try {
-      const ok = await action.run(() =>
-        sendQueued(item, async () => {
-          if (selectAnySession(store.getState(), sessionId)?.status !== "running") return;
-          await store.cancelTurn(sessionId);
+      await runSend(async () => {
+        const sent = await sendQueued(item, async () => {
+          if (selectAnySession(store.getState(), sessionId)?.status !== "running") return true;
+          if (!(await runControl(() => store.cancelTurn(sessionId)))) return false;
           if (!(await waitUntilIdle(store, sessionId, INTERRUPT_WAIT_MS))) throw new Error(t("agent.interruptTimeout"));
-        }),
-      );
-      if (ok) setQueuePaused(false);
+          // 待機中にユーザーが停止したセッションを送信で再起動しない。
+          const current = selectAnySession(store.getState(), sessionId);
+          return current !== undefined && current.status !== "stopped";
+        });
+        if (sent) setQueuePaused(false);
+      });
     } finally {
       interrupting.current = false;
     }
@@ -1477,7 +1577,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const code = attachError === null ? failureCode(actionFailure) : null;
   const localWorkspace = !isPeerSession && workspace && !workspace.is_scratch ? workspace : undefined;
   const clearFailures = () => {
-    action.clearError();
+    sendAction.clearError();
+    controlAction.clearError();
     settingAction.clearError();
   };
   const recoveryButtons =
@@ -1593,8 +1694,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
         <button
           type="button"
           className="button"
-          disabled={session.status === "stopped" || action.pending}
-          onClick={() => void action.run(() => store.stopSession(sessionId))}
+          disabled={session.status === "stopped" || controlAction.pending}
+          onClick={() => void runControl(() => store.stopSession(sessionId))}
         >
           <Icon name="stop" />
           {t("agent.stop")}
@@ -1646,7 +1747,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
             </div>
           ) : !timeline?.loaded ? (
             <p className="panel-placeholder">{t("agent.loading")}</p>
-          ) : timeline.items.length === 0 ? (
+          ) : timeline.items.length === 0 && !optimisticTurn ? (
             <p className="panel-placeholder">{t("agent.emptyTimeline")}</p>
           ) : (
             <>
@@ -1667,6 +1768,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                   <Turn
                     key={`${sessionId}:${item.turnId}`}
                     turn={timeline.turns[item.turnId]}
+                    turnLive={running && item.turnId === latestTurnId && pendingSend === undefined}
                     runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
                     waitingForAttention={timeline.turns[item.turnId].running && waitingForAttention}
                     annotation={annotation}
@@ -1680,6 +1782,18 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                 ) : (
                   <Notice key={`notice:${item.seqId}`} notice={item.notice} />
                 ),
+              )}
+              {optimisticTurn && (
+                <Turn
+                  key={`${sessionId}:${optimisticTurn.turnId}`}
+                  turn={optimisticTurn}
+                  turnLive
+                  annotation={annotation}
+                  renderText={renderText}
+                  previewImage={previewImage}
+                  editDisabled={composerDisabled}
+                  onEditPrompt={editPrompt}
+                />
               )}
             </>
           )}
@@ -1726,7 +1840,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
           onCancel={(itemId) => store.removeQueuedPrompt(sessionId, itemId)}
           onResume={() => {
             setQueuePaused(false);
-            if (!running) sendNextRef.current();
+            if (!effectivelyRunning) sendNextRef.current();
           }}
         />
         {error && (
@@ -1831,8 +1945,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                 })
               : t("composer.sendUnassignedHint", { newline: formatCombo("Enter") })}
           </span>
-          {running && (
-            <button type="button" className="button" onClick={() => void action.run(() => store.cancelTurn(sessionId))}>
+          {effectivelyRunning && (
+            <button type="button" className="button" onClick={() => void runControl(() => store.cancelTurn(sessionId))}>
               <Icon name="x" />
               {t("agent.cancel")}
             </button>
@@ -1845,7 +1959,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
             }
             aria-describedby={sendHintId}
             onClick={() => void submit()}
-            disabled={!prompt.trim() || action.pending || composerDisabled || staging}
+            disabled={!prompt.trim() || sendBlocked || composerDisabled || staging}
           >
             <Icon name="send" />
             {t("agent.send")}

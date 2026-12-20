@@ -23,7 +23,6 @@ import {
 import { setComposerInputMode, usePromptSettings } from "./composer/promptSettingsStore";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Icon, type IconName } from "./components/icons";
-import { MobileNav } from "./components/MobileNav";
 import {
   CoreProvider,
   CoreStore,
@@ -80,6 +79,7 @@ import type { DockOpenMode, DockOpenRequest, DockPanelRef } from "./views/dockTy
 import type { DockLayoutSessions, WorkspaceDockHandle } from "./views/WorkspaceDockView";
 
 const Sidebar = lazy(() => import("./components/Sidebar"));
+const MobileNav = lazy(() => import("./components/MobileNav"));
 const WorkspaceDockView = lazy(() => import("./views/WorkspaceDockView"));
 const WorkflowCanvasView = lazy(() => import("./views/WorkflowCanvasView"));
 const TriageInboxView = lazy(() => import("./views/TriageInboxView"));
@@ -1171,12 +1171,14 @@ function Workbench({
           />
         </Suspense>
       )}
-      <MobileNav
-        drawerOpen={sidebarOpen}
-        onToggleDrawer={() => onSidebarOpenChange(!sidebarOpen)}
-        onModal={onModal}
-        onOpenUpdater={onOpenUpdater}
-      />
+      <Suspense fallback={null}>
+        <MobileNav
+          drawerOpen={sidebarOpen}
+          onToggleDrawer={() => onSidebarOpenChange(!sidebarOpen)}
+          onModal={onModal}
+          onOpenUpdater={onOpenUpdater}
+        />
+      </Suspense>
     </div>
   );
 }
