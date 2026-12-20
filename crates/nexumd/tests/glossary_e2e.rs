@@ -422,6 +422,7 @@ impl AgentDriver for SpyGlossaryDriver {
             supports_cancel: true,
             supports_remote_target: false,
             auth_layer: self.auth_layer,
+            supports_mid_turn_steer: false,
         }
     }
 

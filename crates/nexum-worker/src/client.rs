@@ -690,6 +690,15 @@ impl WorkerClient {
         Ok(())
     }
 
+    /// 実行中のターンへ途中入力を注入する。
+    pub async fn steer_turn(&self, input: DriverTurnInput) -> Result<(), WorkerError> {
+        let resp = self
+            .send_command(WorkerCommand::SteerTurn { input })
+            .await?;
+        ensure_ok_response(resp)?;
+        Ok(())
+    }
+
     /// 現在実行中のターンを中断する。
     pub async fn cancel_turn(&self) -> Result<(), WorkerError> {
         let resp = self.send_command(WorkerCommand::CancelTurn).await?;

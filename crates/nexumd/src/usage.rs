@@ -5517,6 +5517,7 @@ mod tests {
                 supports_fork_session: false,
                 supports_cancel: true,
                 supports_remote_target: false,
+                supports_mid_turn_steer: false,
             },
             availability: DriverAvailability {
                 available,
@@ -6050,6 +6051,7 @@ mod tests {
                     supports_cancel: true,
                     supports_remote_target: false,
                     auth_layer: AuthLayer::PlanCli,
+                    supports_mid_turn_steer: false,
                 },
                 availability: DriverAvailability {
                     available: true,
@@ -6067,6 +6069,7 @@ mod tests {
                     supports_cancel: true,
                     supports_remote_target: false,
                     auth_layer: AuthLayer::PlanCli,
+                    supports_mid_turn_steer: false,
                 },
                 availability: DriverAvailability {
                     available: true,

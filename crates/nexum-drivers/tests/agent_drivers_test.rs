@@ -229,6 +229,7 @@ async fn acpドライバーがv1接続とストリーミングと複数ターン
             turn_id: "turn-1".to_owned(),
             prompt: "hello acp".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send turn 1");
@@ -288,6 +289,7 @@ async fn acpドライバーがv1接続とストリーミングと複数ターン
             turn_id: "turn-2".to_owned(),
             prompt: "second turn".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send turn 2");
@@ -304,6 +306,7 @@ async fn acpドライバーがv1接続とストリーミングと複数ターン
             turn_id: "turn-3".to_owned(),
             prompt: "SLOW_CANCEL".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send slow turn");
@@ -324,6 +327,7 @@ async fn acpドライバーがv1接続とストリーミングと複数ターン
             turn_id: "turn-after-shutdown".to_owned(),
             prompt: "should fail".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect_err("send_turn after shutdown must fail");
@@ -375,6 +379,7 @@ async fn claudeドライバーがストリーミングとresume継続と初回fo
             turn_id: "c-turn-1".to_owned(),
             prompt: "hello claude".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send claude turn 1");
@@ -433,6 +438,7 @@ async fn claudeドライバーがストリーミングとresume継続と初回fo
             turn_id: "c-turn-2".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send claude turn 2");
@@ -465,6 +471,7 @@ async fn claudeドライバーがストリーミングとresume継続と初回fo
             turn_id: "fork-1".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send fork turn 1");
@@ -483,6 +490,7 @@ async fn claudeドライバーがストリーミングとresume継続と初回fo
             turn_id: "fork-2".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send fork turn 2");
@@ -526,6 +534,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
             turn_id: "err-nonzero".to_owned(),
             prompt: "NONZERO_EXIT".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send nonzero turn");
@@ -542,6 +551,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
             turn_id: "err-missing".to_owned(),
             prompt: "MISSING_RESULT".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send missing-result turn");
@@ -558,6 +568,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
             turn_id: "err-result".to_owned(),
             prompt: "RESULT_ERROR".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send result-error turn");
@@ -575,6 +586,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
             turn_id: "cancel-turn".to_owned(),
             prompt: "SLOW_CANCEL".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send slow cancel turn");
@@ -599,6 +611,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
             turn_id: "after-cancel".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send turn after cancel");
@@ -643,6 +656,7 @@ async fn 定額プランcli起動時に従量apiキーとnexum環境変数がacp
             turn_id: "acp-env".to_owned(),
             prompt: "ENV_AUDIT".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send acp env audit");
@@ -668,6 +682,7 @@ async fn 定額プランcli起動時に従量apiキーとnexum環境変数がacp
             turn_id: "claude-env".to_owned(),
             prompt: "ENV_AUDIT".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send claude env audit");
@@ -708,6 +723,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
         turn_id: "m1".to_owned(),
         prompt: "alpha".to_owned(),
         permission_mode: nexum_contracts::PermissionMode::default(),
+        attachments: Vec::new(),
     })
     .await
     .expect("send m1");
@@ -715,6 +731,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
         turn_id: "m2".to_owned(),
         prompt: "beta".to_owned(),
         permission_mode: nexum_contracts::PermissionMode::default(),
+        attachments: Vec::new(),
     })
     .await
     .expect("send m2");
@@ -733,6 +750,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
         turn_id: "m-err".to_owned(),
         prompt: "[ERROR] trigger".to_owned(),
         permission_mode: nexum_contracts::PermissionMode::default(),
+        attachments: Vec::new(),
     })
     .await
     .expect("send error turn");
@@ -760,6 +778,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
             turn_id: "m-cancel".to_owned(),
             prompt: "slow".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send slow turn");
@@ -774,6 +793,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
                 turn_id: "after-stop".to_owned(),
                 prompt: "nope".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await,
         Err(DriverError::InvalidState(_))
@@ -892,6 +912,7 @@ async fn turnfinished受信直後の即時連続send_turnが全3ドライバー�
                 turn_id: tid.clone(),
                 prompt: format!("ping-{i}"),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("immediate next send_turn on mock must succeed");
@@ -919,6 +940,7 @@ async fn turnfinished受信直後の即時連続send_turnが全3ドライバー�
                 turn_id: tid.clone(),
                 prompt: format!("ping-{i}"),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("immediate next send_turn on claude must succeed");
@@ -946,6 +968,7 @@ async fn turnfinished受信直後の即時連続send_turnが全3ドライバー�
                 turn_id: tid.clone(),
                 prompt: format!("ping-{i}"),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("immediate next send_turn on acp must succeed");
@@ -980,6 +1003,7 @@ async fn claudeドライバーの即時終了brokenpipe時に実エラーを回�
             turn_id: "early-1".to_owned(),
             prompt: "x".repeat(256 * 1024),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send_turn must not fail synchronously on BrokenPipe");
@@ -1023,6 +1047,7 @@ async fn claudeドライバーの即時終了brokenpipe時に実エラーを回�
             turn_id: "args-1".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send ARGS_ECHO");
@@ -1044,6 +1069,7 @@ async fn claudeドライバーの即時終了brokenpipe時に実エラーを回�
             turn_id: "stream-tool-1".to_owned(),
             prompt: "STREAM_TOOL_AND_MULTI_STEP".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send STREAM_TOOL_AND_MULTI_STEP");
@@ -1072,6 +1098,7 @@ async fn claudeドライバーの即時終了brokenpipe時に実エラーを回�
             turn_id: "missing-is-error".to_owned(),
             prompt: "MISSING_IS_ERROR".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send MISSING_IS_ERROR");
@@ -1216,6 +1243,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
             turn_id: "perm-1".to_owned(),
             prompt: "[PERMISSION] allow once".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send perm-1");
@@ -1260,6 +1288,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
             turn_id: "perm-2".to_owned(),
             prompt: "[PERMISSION] allow always".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send perm-2");
@@ -1278,6 +1307,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
             turn_id: "perm-3".to_owned(),
             prompt: "[PERMISSION] deny".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send perm-3");
@@ -1301,6 +1331,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
             turn_id: "perm-4".to_owned(),
             prompt: "[PERMISSION] select option".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send perm-4");
@@ -1324,6 +1355,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
             turn_id: "perm-cancel".to_owned(),
             prompt: "[PERMISSION] cancel while waiting".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send perm-cancel");
@@ -1361,6 +1393,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
             turn_id: "perm-timeout".to_owned(),
             prompt: "[PERMISSION] wait timeout".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send perm-timeout");
@@ -1397,6 +1430,7 @@ async fn mockドライバーが3種attention待機と機密非漏洩とキャン
             turn_id: "m-att-1".to_owned(),
             prompt: "[APPROVAL] run tool".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send approval turn");
@@ -1442,6 +1476,7 @@ async fn mockドライバーが3種attention待機と機密非漏洩とキャン
             turn_id: "m-att-2".to_owned(),
             prompt: "[QUESTION] choose option".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send question turn");
@@ -1472,6 +1507,7 @@ async fn mockドライバーが3種attention待機と機密非漏洩とキャン
             turn_id: "m-att-3".to_owned(),
             prompt: "[SECRET] provide token".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send secret turn");
@@ -1516,6 +1552,7 @@ async fn mockドライバーが3種attention待機と機密非漏洩とキャン
             turn_id: "m-att-cancel".to_owned(),
             prompt: "[APPROVAL] cancel me".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send cancel attention turn");
@@ -1563,6 +1600,7 @@ async fn acpドライバーがゼロタイムアウト権限要求で喪失ハ�
                 turn_id: turn_id.clone(),
                 prompt: format!("[PERMISSION] zero timeout {i}"),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("send zero-timeout permission turn");
@@ -1620,6 +1658,7 @@ async fn acpドライバーのevent_tx満杯と受信側クローズ時に権限
             turn_id: "perm-full".to_owned(),
             prompt: "[PERMISSION] full channel".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send perm-full");
@@ -1643,6 +1682,7 @@ async fn acpドライバーのevent_tx満杯と受信側クローズ時に権限
             turn_id: "after-full".to_owned(),
             prompt: "alive".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send follow-up turn after full channel");
@@ -1667,6 +1707,7 @@ async fn acpドライバーのevent_tx満杯と受信側クローズ時に権限
             turn_id: "perm-closed".to_owned(),
             prompt: "[PERMISSION] closed channel".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send perm-closed");
@@ -1679,6 +1720,7 @@ async fn acpドライバーのevent_tx満杯と受信側クローズ時に権限
                 turn_id: "perm-closed-followup".to_owned(),
                 prompt: "still responsive".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
         {
@@ -1716,6 +1758,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
             turn_id: "flag-approval".to_owned(),
             prompt: "ordinary prompt without prefix".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send flag-approval");
@@ -1745,6 +1788,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
             turn_id: "flag-question".to_owned(),
             prompt: "ordinary prompt without prefix".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send flag-question");
@@ -1779,6 +1823,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
             turn_id: "flag-secret".to_owned(),
             prompt: "ordinary prompt without prefix".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send flag-secret");
@@ -1817,6 +1862,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
             turn_id: "flag-shutdown".to_owned(),
             prompt: "wait for shutdown".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
         })
         .await
         .expect("send flag-shutdown");
@@ -1841,6 +1887,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
                 turn_id: "after-shutdown".to_owned(),
                 prompt: "should fail".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await,
         Err(DriverError::InvalidState(_))
@@ -1873,6 +1920,7 @@ async fn acpのpermission_mode切替が自動承認と自動拒否と人間承�
             turn_id: "pm-full".to_owned(),
             prompt: "[PERMISSION] full access".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::FullAccess,
+            attachments: Vec::new(),
         })
         .await
         .expect("send pm-full");
@@ -1892,6 +1940,7 @@ async fn acpのpermission_mode切替が自動承認と自動拒否と人間承�
             turn_id: "pm-auto".to_owned(),
             prompt: "[PERMISSION] auto safe".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::Auto,
+            attachments: Vec::new(),
         })
         .await
         .expect("send pm-auto");
@@ -1911,6 +1960,7 @@ async fn acpのpermission_mode切替が自動承認と自動拒否と人間承�
             turn_id: "pm-plan".to_owned(),
             prompt: "[PERMISSION] plan reject".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::Plan,
+            attachments: Vec::new(),
         })
         .await
         .expect("send pm-plan");
@@ -1930,6 +1980,7 @@ async fn acpのpermission_mode切替が自動承認と自動拒否と人間承�
             turn_id: "pm-autoedit".to_owned(),
             prompt: "[PERMISSION] autoedit asks shell".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::AutoEdit,
+            attachments: Vec::new(),
         })
         .await
         .expect("send pm-autoedit");

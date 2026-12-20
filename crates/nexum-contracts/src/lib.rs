@@ -33,6 +33,8 @@ pub use resources::*;
 
 /// 全マイルストーン横断の JSON-RPC メソッド定数。
 pub mod rpc_methods {
+    pub const SESSION_STEER: &str = "session.steer";
+
     pub use crate::fs_browser::rpc_methods::*;
     pub use crate::glossary::rpc_methods::*;
     pub use crate::harness::rpc_methods::*;
@@ -240,6 +242,8 @@ pub struct DriverCapabilities {
     pub supports_fork_session: bool,
     pub supports_cancel: bool,
     pub supports_remote_target: bool,
+    #[serde(default)]
+    pub supports_mid_turn_steer: bool,
     pub auth_layer: AuthLayer,
 }
 
@@ -866,6 +870,8 @@ pub struct DriverTurnInput {
     pub prompt: String,
     #[serde(default)]
     pub permission_mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<StagedAttachment>,
 }
 
 /// エージェントセッション概要レコード。
@@ -1031,6 +1037,38 @@ pub struct SessionSendTurnResult {
     pub turn_id: String,
     #[ts(type = "number")]
     pub accepted_seq_id: u64,
+}
+
+/// `session.steer` RPC パラメータ型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionSteerParams {
+    pub session_id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub attachments: Option<Vec<PromptAttachmentInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning_effort: Option<String>,
+}
+
+/// `session.steer` の配送結果種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSteerDelivery {
+    /// 実行中の既存ターンへ途中注入された。
+    Steered,
+    /// 要求到達時点でターンが終了済みだったため新規ターンとして開始された。
+    StartedNewTurn,
+}
+
+/// `session.steer` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionSteerResult {
+    pub turn_id: String,
+    #[ts(type = "number")]
+    pub accepted_seq_id: u64,
+    pub delivery: SessionSteerDelivery,
 }
 
 /// `session.cancel_turn` RPC パラメータ型。
@@ -1656,6 +1694,9 @@ pub fn render_typescript_definitions() -> String {
         SessionCreateParams::decl(&config),
         SessionSendTurnParams::decl(&config),
         SessionSendTurnResult::decl(&config),
+        SessionSteerParams::decl(&config),
+        SessionSteerDelivery::decl(&config),
+        SessionSteerResult::decl(&config),
         SessionCancelTurnParams::decl(&config),
         SessionCancelTurnResult::decl(&config),
         SessionStopParams::decl(&config),
@@ -4440,5 +4481,75 @@ lease = { target_id = "dev-host", os_user = "worker", scope = "repo-build" }
         assert!(ts.contains("AttentionCreateTaskParams"));
         assert!(ts.contains("AttentionCreateTaskResult"));
         assert!(ts.contains("\"inbox_task\""));
+    }
+
+    #[test]
+    fn session_steer契約と後方互換フィールドがラウンドトリップしts定義へ出力される() {
+        assert_eq!(rpc_methods::SESSION_STEER, "session.steer");
+
+        let legacy_caps: DriverCapabilities = serde_json::from_str(
+            r#"{
+                "supports_streaming": true,
+                "supports_native_resume": false,
+                "supports_fork_session": false,
+                "supports_cancel": true,
+                "supports_remote_target": false,
+                "auth_layer": "mock"
+            }"#,
+        )
+        .expect("legacy DriverCapabilities");
+        assert!(!legacy_caps.supports_mid_turn_steer);
+
+        let legacy_turn: DriverTurnInput =
+            serde_json::from_str(r#"{"turn_id": "t-1", "prompt": "hi"}"#)
+                .expect("legacy DriverTurnInput");
+        assert!(legacy_turn.attachments.is_empty());
+        let encoded_turn = serde_json::to_string(&legacy_turn).expect("serialize DriverTurnInput");
+        assert!(!encoded_turn.contains("attachments"));
+
+        let steer_params = SessionSteerParams {
+            session_id: "ses_steer_1".to_owned(),
+            prompt: "途中で方針変更".to_owned(),
+            attachments: Some(vec![PromptAttachmentInput::HostPath {
+                path: "README.md".to_owned(),
+                kind: PromptAttachmentKind::TextFile,
+            }]),
+            reasoning_effort: Some("high".to_owned()),
+        };
+        let encoded_params =
+            serde_json::to_string(&steer_params).expect("serialize SessionSteerParams");
+        let decoded_params: SessionSteerParams =
+            serde_json::from_str(&encoded_params).expect("deserialize SessionSteerParams");
+        assert_eq!(decoded_params, steer_params);
+
+        for (delivery, expected_json) in [
+            (SessionSteerDelivery::Steered, "\"steered\""),
+            (SessionSteerDelivery::StartedNewTurn, "\"started_new_turn\""),
+        ] {
+            let s = serde_json::to_string(&delivery).expect("serialize SessionSteerDelivery");
+            assert_eq!(s, expected_json);
+            let res = SessionSteerResult {
+                turn_id: "turn_steer_1".to_owned(),
+                accepted_seq_id: 42,
+                delivery,
+            };
+            let rt: SessionSteerResult = serde_json::from_str(
+                &serde_json::to_string(&res).expect("serialize SessionSteerResult"),
+            )
+            .expect("deserialize SessionSteerResult");
+            assert_eq!(rt, res);
+        }
+
+        let ts = render_typescript_definitions();
+        for type_name in [
+            "SessionSteerParams",
+            "SessionSteerDelivery",
+            "SessionSteerResult",
+        ] {
+            assert!(
+                ts.contains(&format!("export type {type_name} =")),
+                "missing TS export for {type_name}"
+            );
+        }
     }
 }

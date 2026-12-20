@@ -146,6 +146,7 @@ impl AgentDriver for AcpDriver {
             supports_cancel: true,
             supports_remote_target: false,
             auth_layer: self.auth_layer,
+            supports_mid_turn_steer: false,
         }
     }
 
@@ -2890,6 +2891,7 @@ mod tests {
                 turn_id: "turn_model_1".to_owned(),
                 prompt: "MODEL_AUDIT".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("send MODEL_AUDIT");
@@ -2935,6 +2937,7 @@ mod tests {
                 turn_id: "turn_model_resume_1".to_owned(),
                 prompt: "MODEL_AUDIT".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("send MODEL_AUDIT on resumed session");
@@ -3028,6 +3031,7 @@ mod tests {
                 turn_id: "turn_auth_1".to_owned(),
                 prompt: "hello".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn");

@@ -67,6 +67,7 @@ impl AgentDriver for AcmeCustomDriver {
             supports_fork_session: false,
             supports_cancel: true,
             supports_remote_target: false,
+            supports_mid_turn_steer: false,
             auth_layer: AuthLayer::ApiKeyOrIam,
         }
     }

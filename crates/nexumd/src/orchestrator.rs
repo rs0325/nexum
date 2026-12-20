@@ -791,6 +791,7 @@ impl SessionOrchestrator {
                 turn_id: turn_id.clone(),
                 prompt: driver_prompt,
                 permission_mode: session.effective_permission_mode(),
+                attachments: Vec::new(),
             })
             .await
         {
@@ -4774,6 +4775,7 @@ mod tests {
                 supports_cancel: true,
                 supports_remote_target: false,
                 auth_layer: nexum_contracts::AuthLayer::Mock,
+                supports_mid_turn_steer: false,
             }
         }
 

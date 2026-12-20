@@ -1074,6 +1074,7 @@ impl AgentDriver for AttentionEmitDriver {
             supports_cancel: false,
             supports_remote_target: false,
             auth_layer: AuthLayer::PlanCli,
+            supports_mid_turn_steer: false,
         }
     }
     fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {
@@ -1460,6 +1461,7 @@ impl AgentDriver for PromptCaptureDriver {
             supports_cancel: false,
             supports_remote_target: false,
             auth_layer: AuthLayer::PlanCli,
+            supports_mid_turn_steer: false,
         }
     }
     fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {
@@ -1593,6 +1595,7 @@ async fn scenario_4_import_5_sources_fts5_and_cross_driver_fork_handover() {
                 supports_cancel: false,
                 supports_remote_target: false,
                 auth_layer: AuthLayer::PlanCli,
+                supports_mid_turn_steer: false,
             }
         }
         fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {
@@ -2165,6 +2168,7 @@ impl AgentDriver for FailOncePromptCaptureDriver {
             supports_cancel: false,
             supports_remote_target: false,
             auth_layer: AuthLayer::PlanCli,
+            supports_mid_turn_steer: false,
         }
     }
     fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {

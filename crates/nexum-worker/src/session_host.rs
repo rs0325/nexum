@@ -90,6 +90,7 @@ pub fn session_worker_capabilities() -> BTreeSet<String> {
         "harness.secrets.v1",
         "harness.callbacks.v1",
         "compact.v1",
+        "steer.v1",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -953,6 +954,30 @@ pub async fn run_session_host(
                                             }
                                         }
                                     }
+                                    WorkerCommand::SteerTurn { input } => {
+                                        let res = match live_session.as_ref() {
+                                            Some(live) => live.steer_turn(input).await,
+                                            None => Err(DriverError::InvalidState(
+                                                "session not started".to_owned(),
+                                            )),
+                                        };
+                                        if let Some(conn) = active_conn.as_ref() {
+                                            match res {
+                                                Ok(()) => {
+                                                    send_command_response(conn, raw.req_id, true, None, None, None).await;
+                                                }
+                                                Err(err) => {
+                                                    let code = match &err {
+                                                        DriverError::Unsupported(_) => {
+                                                            "unsupported_capability".to_owned()
+                                                        }
+                                                        _ => error_code_str(err.error_code()),
+                                                    };
+                                                    send_command_response(conn, raw.req_id, false, Some(&code), Some(err.to_string()), None).await;
+                                                }
+                                            }
+                                        }
+                                    }
                                     WorkerCommand::CancelTurn => {
                                         let res = match live_session.as_ref() {
                                             Some(live) => live.cancel_turn().await,
@@ -1299,6 +1324,7 @@ pub(crate) fn parse_worker_command(frame: &RawControlFrame) -> CommandParseResul
         "sync_secrets",
         "start_session",
         "send_turn",
+        "steer_turn",
         "cancel_turn",
         "resolve_attention",
         "manual_compact",

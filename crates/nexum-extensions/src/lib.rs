@@ -114,6 +114,7 @@ mod tests {
                     supports_cancel: true,
                     supports_remote_target: false,
                     auth_layer: AuthLayer::ApiKeyOrIam,
+                    supports_mid_turn_steer: false,
                 }
             }
 

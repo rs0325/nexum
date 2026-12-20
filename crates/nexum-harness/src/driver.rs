@@ -336,6 +336,7 @@ impl AgentDriver for NexumHarnessDriver {
             supports_cancel: true,
             supports_remote_target: self.remote_exec_port.is_some(),
             auth_layer: AuthLayer::ApiKeyOrIam,
+            supports_mid_turn_steer: false,
         }
     }
 
@@ -2381,6 +2382,7 @@ mcp_allow = []
                 turn_id: format!("turn_{harness_name}"),
                 prompt: "run db tool".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");

@@ -152,6 +152,7 @@ impl AgentDriver for CodexAppServerDriver {
             supports_cancel: true,
             supports_remote_target: false,
             auth_layer: self.auth_layer,
+            supports_mid_turn_steer: false,
         }
     }
 
@@ -3364,6 +3365,7 @@ mod tests {
                 turn_id: "turn-1".to_owned(),
                 prompt: "hello codex".to_owned(),
                 permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");
@@ -3518,6 +3520,7 @@ mod tests {
                 turn_id: "turn-cmd".to_owned(),
                 prompt: "run commands".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");
@@ -3675,6 +3678,7 @@ mod tests {
                 turn_id: "t1".to_owned(),
                 prompt: "edit".to_owned(),
                 permission_mode: PermissionMode::AutoEdit,
+                attachments: Vec::new(),
             })
             .await
             .expect("turn 1");
@@ -3690,6 +3694,7 @@ mod tests {
                 turn_id: "t2".to_owned(),
                 prompt: "plan".to_owned(),
                 permission_mode: PermissionMode::Plan,
+                attachments: Vec::new(),
             })
             .await
             .expect("turn 2");
@@ -3705,6 +3710,7 @@ mod tests {
                 turn_id: "t3".to_owned(),
                 prompt: "ask".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("turn 3");
@@ -3791,6 +3797,7 @@ mod tests {
                 turn_id: "turn-ui".to_owned(),
                 prompt: "deploy".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");
@@ -3890,6 +3897,7 @@ mod tests {
                 turn_id: "turn-unk".to_owned(),
                 prompt: "test unknown".to_owned(),
                 permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");
@@ -3944,6 +3952,7 @@ mod tests {
                 turn_id: "turn-c".to_owned(),
                 prompt: "long work".to_owned(),
                 permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");
@@ -4017,6 +4026,7 @@ mod tests {
                 turn_id: "turn-to".to_owned(),
                 prompt: "timeout".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");
@@ -4215,6 +4225,7 @@ mod tests {
                 turn_id: "tp-1".to_owned(),
                 prompt: "p1".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("tp-1");
@@ -4261,6 +4272,7 @@ mod tests {
                 turn_id: "tp-2".to_owned(),
                 prompt: "p2".to_owned(),
                 permission_mode: PermissionMode::Plan,
+                attachments: Vec::new(),
             })
             .await
             .expect("tp-2");
@@ -4276,6 +4288,7 @@ mod tests {
                 turn_id: "tp-3".to_owned(),
                 prompt: "p3".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
+                attachments: Vec::new(),
             })
             .await
             .expect("tp-3");
@@ -4367,6 +4380,7 @@ mod tests {
                 turn_id: "turn-res".to_owned(),
                 prompt: "race".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");
@@ -4511,6 +4525,7 @@ mod tests {
                 turn_id: "u-turn-1".to_owned(),
                 prompt: "u1".to_owned(),
                 permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
             })
             .await
             .expect("u-turn-1");
@@ -4534,6 +4549,7 @@ mod tests {
                 turn_id: "u-turn-2".to_owned(),
                 prompt: "u2".to_owned(),
                 permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
             })
             .await
             .expect("u-turn-2");
@@ -4631,6 +4647,7 @@ mod tests {
                 turn_id: "turn-uis".to_owned(),
                 prompt: "questions".to_owned(),
                 permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");
@@ -4791,6 +4808,7 @@ mod tests {
                 turn_id: "turn-misc".to_owned(),
                 prompt: "misc".to_owned(),
                 permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
             })
             .await
             .expect("send_turn");
@@ -4953,6 +4971,7 @@ mod tests {
                 turn_id: "turn_1".to_owned(),
                 prompt: "ask".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn");
@@ -5026,6 +5045,7 @@ mod tests {
                 turn_id: "turn_eof".to_owned(),
                 prompt: "ask".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
             })
             .await
             .expect("send turn");
