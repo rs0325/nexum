@@ -1,5 +1,5 @@
 import "../appearance/appearance.css";
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 import {
   resetBackgroundTransform,
@@ -11,7 +11,10 @@ import {
   DEFAULT_BACKGROUND_FIT,
   DEFAULT_BACKGROUND_POSITION,
   DEFAULT_BACKGROUND_SCALE,
+  MAX_BACKGROUND_SCALE,
+  MIN_BACKGROUND_SCALE,
   buildBackgroundImageStyle,
+  effectiveBackgroundScale,
   getAppearanceSettings,
   useAppearanceSettings,
   useSlotBackgroundUrl,
@@ -46,8 +49,18 @@ interface DragStart {
   height: number;
 }
 
+/** 表示中の倍率を基準に拡大・縮小する。`cover` では等倍より小さくしない。 */
 function zoomBy(slot: BackgroundSlot, delta: number): void {
-  setBackgroundScale(slot, getAppearanceSettings().slots[slot].scale + delta);
+  const settings = getAppearanceSettings().slots[slot];
+  const scale = effectiveBackgroundScale(settings) + delta;
+  setBackgroundScale(slot, effectiveBackgroundScale({ fit: settings.fit, scale }));
+}
+
+/** 表示中のビュー領域の縦横比。ビューがない・寸法を測れないときは 16:9 とする。 */
+function readViewRatio(): number {
+  const rect = document.querySelector(".workbench-layer:not([hidden])")?.getBoundingClientRect();
+  if (!rect || rect.width <= 0 || rect.height <= 0) return 16 / 9;
+  return Math.min(2.4, Math.max(0.75, rect.width / rect.height));
 }
 
 /**
@@ -61,7 +74,9 @@ export function BackgroundPreviewControl({ slot, label }: { slot: BackgroundSlot
   const stageRef = useRef<HTMLDivElement>(null);
   const drag = useRef<DragStart | null>(null);
   const [dragging, setDragging] = useState(false);
-  const scalePercent = Math.round(settings.scale * 100);
+  const [viewRatio] = useState(readViewRatio);
+  const scale = effectiveBackgroundScale(settings);
+  const scalePercent = Math.round(scale * 100);
   const isDefault =
     settings.positionX === DEFAULT_BACKGROUND_POSITION &&
     settings.positionY === DEFAULT_BACKGROUND_POSITION &&
@@ -105,7 +120,7 @@ export function BackgroundPreviewControl({ slot, label }: { slot: BackgroundSlot
     const start = drag.current;
     if (!start || start.pointerId !== event.pointerId) return;
     // 拡大中または画面を覆う表示では画像を掴んで動かす向き、枠内に収まる縮小・等倍 contain では画像自体を動かす向きにする。
-    const direction = settings.scale > 1 || (settings.fit === "cover" && settings.scale === 1) ? -1 : 1;
+    const direction = settings.fit === "cover" || scale > 1 ? -1 : 1;
     setBackgroundPosition(
       slot,
       start.positionX + (direction * (event.clientX - start.x) * 100) / start.width,
@@ -159,6 +174,7 @@ export function BackgroundPreviewControl({ slot, label }: { slot: BackgroundSlot
       <div
         ref={stageRef}
         className={`settings-bg-stage${dragging ? " is-dragging" : ""}`}
+        style={{ "--bg-stage-ratio": viewRatio } as CSSProperties}
         role="group"
         tabIndex={0}
         aria-label={`${label}: ${t("settings.bgPreview")}`}
@@ -199,8 +215,8 @@ export function BackgroundPreviewControl({ slot, label }: { slot: BackgroundSlot
             </span>
             <input
               type="range"
-              min={50}
-              max={300}
+              min={effectiveBackgroundScale({ fit: settings.fit, scale: MIN_BACKGROUND_SCALE }) * 100}
+              max={MAX_BACKGROUND_SCALE * 100}
               step={5}
               aria-label={`${label}: ${t("settings.bgScale")}`}
               value={scalePercent}

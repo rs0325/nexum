@@ -218,8 +218,9 @@
   position: relative;
   overflow: hidden;
   width: 100%;
-  max-width: 420px;
-  aspect-ratio: 16 / 9;
+  /* 縦長の比率でも高さを 320px に抑え、下の操作欄を見失わないようにする。 */
+  max-width: min(420px, calc(320px * var(--bg-stage-ratio)));
+  aspect-ratio: var(--bg-stage-ratio);
   border: 1px solid var(--nx-border);
   border-radius: var(--nx-radius-md);
   background: var(--nx-bg);

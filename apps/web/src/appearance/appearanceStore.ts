@@ -219,19 +219,25 @@ export function useAppearanceSettings(): AppearanceSettings {
   return useSyncExternalStore(subscribe, getAppearanceSettings, getAppearanceSettings);
 }
 
+/** 表示に使う倍率。`cover` は縮小すると端に余白が出るため、保存値が 1 未満でも等倍を下限にする。 */
+export function effectiveBackgroundScale(slot: Pick<BackgroundSlotSettings, "scale" | "fit">): number {
+  return slot.fit === "cover" ? Math.max(1, slot.scale) : slot.scale;
+}
+
 /** スロット設定から背景画像要素のインラインスタイルを作る。拡大は表示位置を原点にする。 */
 export function buildBackgroundImageStyle(
   url: string,
   slot: Pick<BackgroundSlotSettings, "opacity" | "positionX" | "positionY" | "scale" | "fit">,
 ): CSSProperties {
   const position = `${slot.positionX}% ${slot.positionY}%`;
+  const scale = effectiveBackgroundScale(slot);
   return {
     backgroundImage: `url("${url}")`,
     opacity: slot.opacity,
     backgroundSize: slot.fit,
     backgroundPosition: position,
     transformOrigin: position,
-    ...(slot.scale !== 1 ? { transform: `scale(${slot.scale})` } : {}),
+    ...(scale !== 1 ? { transform: `scale(${scale})` } : {}),
   };
 }
 
