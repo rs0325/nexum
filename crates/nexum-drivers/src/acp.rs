@@ -1,6 +1,6 @@
 //! ACP (`agent-client-protocol`) 外部エージェントドライバー実装モジュール。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -263,9 +263,13 @@ impl AgentDriver for AcpDriver {
             let is_cancelling_turn = Arc::new(AtomicBool::new(false));
             let pending_permissions: PendingPermissionMap =
                 Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let emitted_ask_question_calls = Arc::new(std::sync::Mutex::new(HashSet::new()));
+            let tool_call_names = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
             let notif_turn_id = Arc::clone(&active_turn_id);
             let notif_event_tx = event_tx.clone();
+            let notif_emitted_ask_questions = Arc::clone(&emitted_ask_question_calls);
+            let notif_tool_call_names = Arc::clone(&tool_call_names);
             let req_turn_id = Arc::clone(&active_turn_id);
             let req_permission_mode = Arc::clone(&current_permission_mode);
             let req_shutting_down = Arc::clone(&is_shutting_down);
@@ -301,6 +305,8 @@ impl AgentDriver for AcpDriver {
                             handle_session_update(
                                 notif.update,
                                 turn_id.as_deref(),
+                                &notif_emitted_ask_questions,
+                                &notif_tool_call_names,
                                 &notif_event_tx,
                             )
                             .await;
@@ -436,6 +442,8 @@ impl AgentDriver for AcpDriver {
                 is_shutting_down,
                 is_cancelling_turn,
                 pending_permissions,
+                emitted_ask_question_calls,
+                tool_call_names,
                 event_tx,
                 child_pid,
                 state: Arc::new(Mutex::new(AcpSessionState {
@@ -591,6 +599,8 @@ struct AcpLiveSession {
     is_shutting_down: Arc<AtomicBool>,
     is_cancelling_turn: Arc<AtomicBool>,
     pending_permissions: PendingPermissionMap,
+    emitted_ask_question_calls: Arc<std::sync::Mutex<HashSet<String>>>,
+    tool_call_names: Arc<std::sync::Mutex<HashMap<String, String>>>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     child_pid: Arc<AtomicU32>,
     state: Arc<Mutex<AcpSessionState>>,
@@ -644,6 +654,7 @@ impl LiveSession for AcpLiveSession {
 
             let turn_id = input.turn_id;
             self.is_cancelling_turn.store(false, Ordering::SeqCst);
+            clear_ask_question_turn_state(&self.emitted_ask_question_calls, &self.tool_call_names);
             if let Ok(mut perm_guard) = self.current_permission_mode.write() {
                 *perm_guard = input.permission_mode;
             }
@@ -667,6 +678,8 @@ impl LiveSession for AcpLiveSession {
             let active_turn_id = Arc::clone(&self.active_turn_id);
             let is_cancelling_turn = Arc::clone(&self.is_cancelling_turn);
             let pending_permissions = Arc::clone(&self.pending_permissions);
+            let emitted_ask_question_calls = Arc::clone(&self.emitted_ask_question_calls);
+            let tool_call_names = Arc::clone(&self.tool_call_names);
             let event_tx = self.event_tx.clone();
             let state = Arc::downgrade(&self.state);
             let prompt_blocks = vec![ContentBlock::from(input.prompt)];
@@ -680,6 +693,7 @@ impl LiveSession for AcpLiveSession {
                     biased;
                     _ = force_cancel_rx => {
                         clear_active_turn_id(&active_turn_id);
+                        clear_ask_question_turn_state(&emitted_ask_question_calls, &tool_call_names);
                         cancel_all_pending_permissions(&pending_permissions);
                         finishing_for_task.store(true, Ordering::SeqCst);
                         let _ = event_tx
@@ -691,6 +705,7 @@ impl LiveSession for AcpLiveSession {
                     }
                     result = prompt_fut => {
                         clear_active_turn_id(&active_turn_id);
+                        clear_ask_question_turn_state(&emitted_ask_question_calls, &tool_call_names);
                         cancel_all_pending_permissions(&pending_permissions);
                         match result {
                             Ok(response) => {
@@ -1839,9 +1854,227 @@ async fn reap_child(child: &mut Child) {
     }
 }
 
+fn clear_ask_question_turn_state(
+    emitted_ask_question_calls: &Arc<std::sync::Mutex<HashSet<String>>>,
+    tool_call_names: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+) {
+    emitted_ask_question_calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    tool_call_names
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+fn is_ask_question_tool_name(tool_name: &str) -> bool {
+    let trimmed = tool_name.trim();
+    trimmed == "ask_question" || trimmed.ends_with(":ask_question")
+}
+
+#[derive(Debug, Clone)]
+struct ParsedAskOption {
+    label: String,
+    description: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedAskQuestion {
+    question: String,
+    options: Vec<ParsedAskOption>,
+    is_multi_select: bool,
+}
+
+fn parse_ask_question_items(raw_input: &serde_json::Value) -> Option<Vec<ParsedAskQuestion>> {
+    let raw_questions = raw_input.get("questions")?.as_array()?;
+    if raw_questions.is_empty() {
+        return None;
+    }
+
+    let mut parsed = Vec::with_capacity(raw_questions.len());
+    for item in raw_questions {
+        let Some(question) = item
+            .get("question")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let mut options = Vec::new();
+        if let Some(raw_opts) = item.get("options").and_then(serde_json::Value::as_array) {
+            for opt in raw_opts {
+                match opt {
+                    serde_json::Value::String(s) => {
+                        let label = s.trim();
+                        if !label.is_empty() {
+                            options.push(ParsedAskOption {
+                                label: label.to_owned(),
+                                description: None,
+                            });
+                        }
+                    }
+                    serde_json::Value::Object(map) => {
+                        if let Some(label) = map
+                            .get("label")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let description = map
+                                .get("description")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            options.push(ParsedAskOption {
+                                label: label.to_owned(),
+                                description,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let is_multi_select = item
+            .get("is_multi_select")
+            .or_else(|| item.get("multiSelect"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        parsed.push(ParsedAskQuestion {
+            question: question.to_owned(),
+            options,
+            is_multi_select,
+        });
+    }
+
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+fn build_ask_question_attention_event(
+    turn_id: &str,
+    call_id: &str,
+    questions: &[ParsedAskQuestion],
+) -> NormalizedAgentEvent {
+    let attention_id = new_id("att");
+    let normalized_questions_json: Vec<serde_json::Value> = questions
+        .iter()
+        .map(|q| {
+            let opts: Vec<serde_json::Value> = q
+                .options
+                .iter()
+                .map(|o| {
+                    serde_json::json!({
+                        "label": o.label,
+                        "description": o.description,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "question": q.question,
+                "options": opts,
+                "is_multi_select": q.is_multi_select,
+            })
+        })
+        .collect();
+
+    let payload_json = serde_json::to_string(&serde_json::json!({
+        "source": "acp_ask_question",
+        "reply_as_turn": true,
+        "tool_call_id": call_id,
+        "questions": normalized_questions_json,
+    }))
+    .ok();
+
+    let (title, description, options) = if questions.len() == 1 {
+        let q = &questions[0];
+        let desc = if q.is_multi_select {
+            Some("Multiple selections allowed. You can also type a custom answer.".to_owned())
+        } else {
+            None
+        };
+        let opts: Vec<AttentionOption> = q
+            .options
+            .iter()
+            .enumerate()
+            .map(|(idx, o)| AttentionOption {
+                option_id: format!("opt_{idx}"),
+                label: o.label.clone(),
+                description: o.description.clone(),
+                tone: AttentionOptionTone::Neutral,
+            })
+            .collect();
+        (q.question.clone(), desc, opts)
+    } else {
+        let title = format!("{} (+{})", questions[0].question, questions.len() - 1);
+        let mut lines = Vec::new();
+        for (idx, q) in questions.iter().enumerate() {
+            lines.push(format!("{}. {}", idx + 1, q.question));
+            for opt in &q.options {
+                if let Some(d) = opt.description.as_deref() {
+                    lines.push(format!("  - {}: {d}", opt.label));
+                } else {
+                    lines.push(format!("  - {}", opt.label));
+                }
+            }
+        }
+        (title, Some(lines.join("\n")), Vec::new())
+    };
+
+    NormalizedAgentEvent::AttentionRequired {
+        turn_id: turn_id.to_owned(),
+        attention_id,
+        reason: title.clone(),
+        kind: Some(AttentionKind::ClarificationQuestion),
+        title: Some(title),
+        description,
+        payload_json,
+        options,
+    }
+}
+
+async fn maybe_emit_ask_question_attention(
+    turn_id: &str,
+    call_id: &str,
+    tool_name: &str,
+    raw_input: Option<&serde_json::Value>,
+    emitted_ask_question_calls: &Arc<std::sync::Mutex<HashSet<String>>>,
+    event_tx: &mpsc::Sender<NormalizedAgentEvent>,
+) {
+    if !is_ask_question_tool_name(tool_name) {
+        return;
+    }
+    let Some(raw_input) = raw_input else {
+        return;
+    };
+    let Some(questions) = parse_ask_question_items(raw_input) else {
+        return;
+    };
+    let newly_inserted = emitted_ask_question_calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(call_id.to_owned());
+    if !newly_inserted {
+        return;
+    }
+    let event = build_ask_question_attention_event(turn_id, call_id, &questions);
+    let _ = event_tx.send(event).await;
+}
+
 async fn handle_session_update(
     update: SessionUpdate,
     turn_id: Option<&str>,
+    emitted_ask_question_calls: &Arc<std::sync::Mutex<HashSet<String>>>,
+    tool_call_names: &Arc<std::sync::Mutex<HashMap<String, String>>>,
     event_tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) {
     match update {
@@ -1887,14 +2120,29 @@ async fn handle_session_update(
                 .map(ToString::to_string)
                 .unwrap_or_else(|| "{}".to_owned());
 
+            tool_call_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(call_id.clone(), tool_name.clone());
+
             let _ = event_tx
                 .send(NormalizedAgentEvent::ToolCallRequested {
                     turn_id: turn_id.to_owned(),
                     call_id: call_id.clone(),
-                    tool_name,
+                    tool_name: tool_name.clone(),
                     arguments_json,
                 })
                 .await;
+
+            maybe_emit_ask_question_attention(
+                turn_id,
+                &call_id,
+                &tool_name,
+                tc.raw_input.as_ref(),
+                emitted_ask_question_calls,
+                event_tx,
+            )
+            .await;
 
             for item in &tc.content {
                 if let Some(delta) = extract_tool_call_content_text(item) {
@@ -1933,6 +2181,34 @@ async fn handle_session_update(
             };
             let call_id = update.tool_call_id.to_string();
             let mut last_content_text = None;
+
+            if let Some(raw_input) = update.fields.raw_input.as_ref() {
+                let resolved_tool_name = update
+                    .fields
+                    .title
+                    .as_deref()
+                    .filter(|t| is_ask_question_tool_name(t))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        tool_call_names
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&call_id)
+                            .cloned()
+                    })
+                    .or_else(|| update.fields.title.clone());
+                if let Some(tool_name) = resolved_tool_name {
+                    maybe_emit_ask_question_attention(
+                        turn_id,
+                        &call_id,
+                        &tool_name,
+                        Some(raw_input),
+                        emitted_ask_question_calls,
+                        event_tx,
+                    )
+                    .await;
+                }
+            }
 
             if let Some(contents) = update.fields.content.as_ref() {
                 for item in contents {
@@ -2477,7 +2753,9 @@ mod tests {
             serde_json::from_value(future_chunk_json).expect("deserialize SessionUpdate");
 
         let (tx, mut rx) = mpsc::channel(8);
-        handle_session_update(update, Some("turn-acp-1"), &tx).await;
+        let emitted = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let tool_names = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        handle_session_update(update, Some("turn-acp-1"), &emitted, &tool_names, &tx).await;
 
         // 3. 補助的な通知（available_commands_update 等）もエラーなく無視される
         let aux_update_json = serde_json::json!({
@@ -2487,7 +2765,7 @@ mod tests {
         });
         let aux_update: SessionUpdate =
             serde_json::from_value(aux_update_json).expect("deserialize aux SessionUpdate");
-        handle_session_update(aux_update, Some("turn-acp-1"), &tx).await;
+        handle_session_update(aux_update, Some("turn-acp-1"), &emitted, &tool_names, &tx).await;
         drop(tx);
 
         let mut events = Vec::new();
@@ -2774,5 +3052,283 @@ mod tests {
             DEFAULT_PERMISSION_TIMEOUT.is_none(),
             "default ACP permission timeout must be None so approval prompts do not auto-cancel"
         );
+    }
+
+    #[tokio::test]
+    async fn acp_ask_questionが単一質問・複数質問・遅延入力・重複更新で1回だけattention起票される()
+    {
+        use agent_client_protocol::v1::schema::{
+            ToolCall, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
+        };
+
+        let emitted = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let tool_names = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (tx, mut rx) = mpsc::channel(32);
+
+        // 1. 単一質問（ToolCall に raw_input が直接載るケース + 同一 call_id 重複更新）
+        let mut tc_single = ToolCall::new(ToolCallId::new("call_single"), "ask_question");
+        tc_single.name = Some("ask_question".to_owned());
+        tc_single.raw_input = Some(serde_json::json!({
+            "questions": [
+                {
+                    "question": "どのデータベースを使用しますか？",
+                    "options": [
+                        { "label": "SQLite", "description": "ローカル単体向け" },
+                        { "label": "PostgreSQL", "description": "チーム共有向け" }
+                    ],
+                    "is_multi_select": false
+                }
+            ]
+        }));
+        handle_session_update(
+            SessionUpdate::ToolCall(tc_single),
+            Some("turn_1"),
+            &emitted,
+            &tool_names,
+            &tx,
+        )
+        .await;
+
+        // 同一 call_id で ToolCallUpdate が再度来ても重複起票されないこと
+        let mut dup_fields = ToolCallUpdateFields::new();
+        dup_fields.raw_input = Some(serde_json::json!({
+            "questions": [
+                {
+                    "question": "どのデータベースを使用しますか？",
+                    "options": ["SQLite", "PostgreSQL"]
+                }
+            ]
+        }));
+        handle_session_update(
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                ToolCallId::new("call_single"),
+                dup_fields,
+            )),
+            Some("turn_1"),
+            &emitted,
+            &tool_names,
+            &tx,
+        )
+        .await;
+
+        let mut single_attentions = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let NormalizedAgentEvent::AttentionRequired { .. } = ev {
+                single_attentions.push(ev);
+            }
+        }
+        assert_eq!(single_attentions.len(), 1);
+        match &single_attentions[0] {
+            NormalizedAgentEvent::AttentionRequired {
+                attention_id,
+                kind,
+                title,
+                description,
+                payload_json,
+                options,
+                ..
+            } => {
+                assert!(
+                    attention_id.starts_with("att_"),
+                    "attention_id must use globally unique new_id(\"att\"), got: {attention_id}"
+                );
+                assert_eq!(*kind, Some(AttentionKind::ClarificationQuestion));
+                assert_eq!(title.as_deref(), Some("どのデータベースを使用しますか？"));
+                assert_eq!(description.as_deref(), None);
+                assert_eq!(options.len(), 2);
+                assert_eq!(options[0].option_id, "opt_0");
+                assert_eq!(options[0].label, "SQLite");
+                assert_eq!(options[0].description.as_deref(), Some("ローカル単体向け"));
+                assert_eq!(options[1].option_id, "opt_1");
+                assert_eq!(options[1].label, "PostgreSQL");
+                assert_eq!(options[1].description.as_deref(), Some("チーム共有向け"));
+                let payload: serde_json::Value =
+                    serde_json::from_str(payload_json.as_deref().expect("payload_json")).unwrap();
+                assert_eq!(payload["source"], "acp_ask_question");
+                assert_eq!(payload["reply_as_turn"], true);
+                assert_eq!(payload["tool_call_id"], "call_single");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 2. 複数質問（ToolCallUpdate 遅延入力ケース: 初回 ToolCall は raw_input なし、後続 Update に載る）
+        let mut tc_multi = ToolCall::new(ToolCallId::new("call_multi"), "default_api:ask_question");
+        tc_multi.name = Some("default_api:ask_question".to_owned());
+        tc_multi.raw_input = None;
+        handle_session_update(
+            SessionUpdate::ToolCall(tc_multi),
+            Some("turn_1"),
+            &emitted,
+            &tool_names,
+            &tx,
+        )
+        .await;
+
+        // 初回は raw_input が空なのでまだ AttentionRequired は出ない
+        let mut early_attentions = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, NormalizedAgentEvent::AttentionRequired { .. }) {
+                early_attentions += 1;
+            }
+        }
+        assert_eq!(early_attentions, 0);
+
+        let mut delayed_fields = ToolCallUpdateFields::new();
+        delayed_fields.raw_input = Some(serde_json::json!({
+            "questions": [
+                { "question": "言語は？", "options": ["Rust", "TypeScript"] },
+                { "question": "ライセンスは？", "options": ["MIT"] }
+            ]
+        }));
+        handle_session_update(
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                ToolCallId::new("call_multi"),
+                delayed_fields,
+            )),
+            Some("turn_1"),
+            &emitted,
+            &tool_names,
+            &tx,
+        )
+        .await;
+
+        let mut multi_attentions = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let NormalizedAgentEvent::AttentionRequired { .. } = ev {
+                multi_attentions.push(ev);
+            }
+        }
+        assert_eq!(multi_attentions.len(), 1);
+        match &multi_attentions[0] {
+            NormalizedAgentEvent::AttentionRequired {
+                attention_id,
+                title,
+                description,
+                options,
+                ..
+            } => {
+                assert!(
+                    attention_id.starts_with("att_"),
+                    "attention_id must use globally unique new_id(\"att\"), got: {attention_id}"
+                );
+                assert_eq!(title.as_deref(), Some("言語は？ (+1)"));
+                assert!(options.is_empty());
+                let desc = description.as_deref().expect("multi description");
+                assert!(desc.contains("1. 言語は？"));
+                assert!(desc.contains("2. ライセンスは？"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_ask_questionのエッジケースと複数ターン同一call_idの一意id発行を検証する() {
+        use agent_client_protocol::v1::schema::{ToolCall, ToolCallId};
+
+        let emitted = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let tool_names = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (tx, mut rx) = mpsc::channel(32);
+
+        // 1. 空 questions / 不正形式 JSON は AttentionRequired を起票しない
+        for (idx, raw) in [
+            serde_json::json!({ "questions": [] }),
+            serde_json::json!({ "questions": "not-an-array" }),
+            serde_json::json!({ "questions": [{ "question": "   " }] }),
+            serde_json::json!({ "unexpected": 123 }),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut tc = ToolCall::new(ToolCallId::new(format!("call_bad_{idx}")), "ask_question");
+            tc.name = Some("ask_question".to_owned());
+            tc.raw_input = Some(raw);
+            handle_session_update(
+                SessionUpdate::ToolCall(tc),
+                Some("turn_edge_1"),
+                &emitted,
+                &tool_names,
+                &tx,
+            )
+            .await;
+        }
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, NormalizedAgentEvent::AttentionRequired { .. }),
+                "invalid or empty questions must not emit AttentionRequired: {ev:?}"
+            );
+        }
+
+        // 2. 空 options + is_multi_select: true はヒント description 付き・options 空で起票される
+        let mut tc_multi_sel = ToolCall::new(ToolCallId::new("call_ms"), "ask_question");
+        tc_multi_sel.name = Some("ask_question".to_owned());
+        tc_multi_sel.raw_input = Some(serde_json::json!({
+            "questions": [
+                {
+                    "question": "追加したい機能をすべて挙げてください",
+                    "options": [],
+                    "is_multi_select": true
+                }
+            ]
+        }));
+        handle_session_update(
+            SessionUpdate::ToolCall(tc_multi_sel),
+            Some("turn_edge_1"),
+            &emitted,
+            &tool_names,
+            &tx,
+        )
+        .await;
+
+        let mut ms_events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let NormalizedAgentEvent::AttentionRequired { .. } = ev {
+                ms_events.push(ev);
+            }
+        }
+        assert_eq!(ms_events.len(), 1);
+        match &ms_events[0] {
+            NormalizedAgentEvent::AttentionRequired {
+                description,
+                options,
+                ..
+            } => {
+                assert!(
+                    description
+                        .as_deref()
+                        .is_some_and(|d| d.contains("Multiple selections allowed"))
+                );
+                assert!(options.is_empty());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 3. 複数ターンで同一 call_id が再利用されても、ターン終了クリア後に互いに異なる att_* ID が発行される
+        clear_ask_question_turn_state(&emitted, &tool_names);
+        let mut ids = Vec::new();
+        for turn in ["turn_a", "turn_b"] {
+            let mut tc = ToolCall::new(ToolCallId::new("call_reused"), "ask_question");
+            tc.name = Some("ask_question".to_owned());
+            tc.raw_input = Some(serde_json::json!({
+                "questions": [{ "question": "続行しますか？", "options": ["はい"] }]
+            }));
+            handle_session_update(
+                SessionUpdate::ToolCall(tc),
+                Some(turn),
+                &emitted,
+                &tool_names,
+                &tx,
+            )
+            .await;
+            while let Ok(ev) = rx.try_recv() {
+                if let NormalizedAgentEvent::AttentionRequired { attention_id, .. } = ev {
+                    ids.push(attention_id);
+                }
+            }
+            clear_ask_question_turn_state(&emitted, &tool_names);
+        }
+        assert_eq!(ids.len(), 2);
+        assert!(ids[0].starts_with("att_"));
+        assert!(ids[1].starts_with("att_"));
+        assert_ne!(ids[0], ids[1]);
     }
 }

@@ -38,6 +38,12 @@ impl DetachedWorkerChild {
     pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, WorkerError> {
         Ok(self.child.try_wait()?)
     }
+
+    /// 起動キャンセル・失敗時に自分が起動した子プロセスのみを強制終了して回収する。
+    pub fn kill_and_wait(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// シャドウバイナリから `<daemon_bin> worker --worker-dir <worker_dir>` をデタッチ起動する。

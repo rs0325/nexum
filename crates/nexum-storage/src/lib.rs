@@ -1565,8 +1565,32 @@ impl SqliteStorage {
         summary: &str,
         include_persistent_tasks: bool,
     ) -> Result<Vec<AttentionItem>, StorageError> {
+        self.expire_pending_attentions_with_policy(
+            session_id,
+            resolved_at_ms,
+            summary,
+            include_persistent_tasks,
+            false,
+        )
+        .await
+    }
+
+    /// 指定セッションの未解決（`pending`）注意項目をポリシー付きで一括 `expired` 化する。
+    ///
+    /// - `include_persistent_tasks == false` の場合、非ブロッキング `agent_task` を除外する。
+    /// - `keep_reply_as_turn == true` の場合、次ターン返信型の `clarification_question`
+    ///   （`payload_json.reply_as_turn == true`）を除外する。
+    pub async fn expire_pending_attentions_with_policy(
+        &self,
+        session_id: &str,
+        resolved_at_ms: u64,
+        summary: &str,
+        include_persistent_tasks: bool,
+        keep_reply_as_turn: bool,
+    ) -> Result<Vec<AttentionItem>, StorageError> {
         let resolved_at = u64_to_i64(resolved_at_ms, "attention.resolved_at_ms")?;
         let include_persistent: i64 = if include_persistent_tasks { 1 } else { 0 };
+        let keep_reply: i64 = if keep_reply_as_turn { 1 } else { 0 };
 
         let mut rows: Vec<AttentionItemRow> = sqlx::query_as(
             "UPDATE attention_items \
@@ -1580,6 +1604,12 @@ impl SqliteStorage {
                  AND json_valid(payload_json) \
                  AND COALESCE(json_extract(payload_json, '$.non_blocking'), 0) = 1 \
                )) \
+               AND (?5 = 0 OR NOT ( \
+                 kind = 'clarification_question' \
+                 AND payload_json IS NOT NULL \
+                 AND json_valid(payload_json) \
+                 AND COALESCE(json_extract(payload_json, '$.reply_as_turn'), 0) = 1 \
+               )) \
              RETURNING attention_id, workspace_id, session_id, turn_id, kind, status, title, \
                        description, payload_json, options_json, blocked_downstream_count, \
                        resolution_summary, created_at_ms, resolved_at_ms",
@@ -1588,6 +1618,7 @@ impl SqliteStorage {
         .bind(resolved_at)
         .bind(session_id)
         .bind(include_persistent)
+        .bind(keep_reply)
         .fetch_all(&self.pool)
         .await?;
 
@@ -1637,6 +1668,17 @@ impl SqliteStorage {
                  AND payload_json IS NOT NULL \
                  AND json_valid(payload_json) \
                  AND COALESCE(json_extract(payload_json, '$.non_blocking'), 0) = 1 \
+               ) \
+               AND NOT ( \
+                 kind = 'clarification_question' \
+                 AND payload_json IS NOT NULL \
+                 AND json_valid(payload_json) \
+                 AND COALESCE(json_extract(payload_json, '$.reply_as_turn'), 0) = 1 \
+                 AND EXISTS ( \
+                   SELECT 1 FROM sessions s \
+                   WHERE s.session_id = attention_items.session_id \
+                     AND s.status != 'stopped' \
+                 ) \
                ) \
              RETURNING attention_id, workspace_id, session_id, turn_id, kind, status, title, \
                        description, payload_json, options_json, blocked_downstream_count, \
@@ -4012,6 +4054,119 @@ mod tests {
             resolved.resolution_summary.as_deref(),
             Some("selected:acknowledge")
         );
+
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn reply_as_turn質問がkeepポリシーと起動時リカバリで適切に保持・失効される() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+
+        let ws = rebind_test_workspace("ws_rat", "/repos/rat", true);
+        storage.create_workspace(&ws).await.expect("create ws");
+
+        let ses_idle = rebind_test_session(
+            "ses_idle",
+            "ws_rat",
+            ExecutionTarget::Local {
+                working_dir: "/repos/rat".to_owned(),
+            },
+            None,
+        );
+        storage
+            .create_session(&ses_idle, &ses_idle.target, None, None)
+            .await
+            .expect("create idle session");
+
+        let mut ses_stopped = rebind_test_session(
+            "ses_stopped",
+            "ws_rat",
+            ExecutionTarget::Local {
+                working_dir: "/repos/rat".to_owned(),
+            },
+            None,
+        );
+        ses_stopped.status = SessionStatus::Stopped;
+        storage
+            .create_session(&ses_stopped, &ses_stopped.target, None, None)
+            .await
+            .expect("create stopped session");
+
+        let reply_payload =
+            Some(r#"{"source":"acp_ask_question","reply_as_turn":true}"#.to_owned());
+
+        let att_idle = AttentionItem {
+            attention_id: "att_rat_idle".to_owned(),
+            workspace_id: "ws_rat".to_owned(),
+            session_id: "ses_idle".to_owned(),
+            turn_id: Some("turn_1".to_owned()),
+            kind: AttentionKind::ClarificationQuestion,
+            status: AttentionStatus::Pending,
+            title: "続行しますか？".to_owned(),
+            description: None,
+            payload_json: reply_payload.clone(),
+            options: Vec::new(),
+            blocked_downstream_count: 0,
+            resolution_summary: None,
+            created_at_ms: 100,
+            resolved_at_ms: None,
+        };
+        let att_stopped = AttentionItem {
+            attention_id: "att_rat_stopped".to_owned(),
+            session_id: "ses_stopped".to_owned(),
+            ..att_idle.clone()
+        };
+        storage
+            .create_attention_item(&att_idle)
+            .await
+            .expect("create att_idle");
+        storage
+            .create_attention_item(&att_stopped)
+            .await
+            .expect("create att_stopped");
+
+        // 1. keep_reply_as_turn = true のとき Pending のまま残る
+        let expired_keep = storage
+            .expire_pending_attentions_with_policy("ses_idle", 200, "turn finished", false, true)
+            .await
+            .expect("expire with keep=true");
+        assert!(expired_keep.is_empty());
+        assert_eq!(
+            storage
+                .get_attention_item("att_rat_idle")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            AttentionStatus::Pending
+        );
+
+        // 2. 起動時リカバリでは status != 'stopped' の reply_as_turn は保持され、stopped 側は失効する
+        let recovered = storage
+            .recover_pending_attentions_on_startup(300)
+            .await
+            .expect("recover on startup");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].attention_id, "att_rat_stopped");
+        assert_eq!(
+            storage
+                .get_attention_item("att_rat_idle")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            AttentionStatus::Pending
+        );
+
+        // 3. keep_reply_as_turn = false のときは失効する
+        let expired_drop = storage
+            .expire_pending_attentions_with_policy("ses_idle", 400, "session stopped", false, false)
+            .await
+            .expect("expire with keep=false");
+        assert_eq!(expired_drop.len(), 1);
+        assert_eq!(expired_drop[0].attention_id, "att_rat_idle");
 
         storage.close().await;
     }

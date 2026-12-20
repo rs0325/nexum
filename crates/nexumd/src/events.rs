@@ -415,6 +415,11 @@ impl EventBus {
             return Err(err);
         }
 
+        let _ = self
+            .storage
+            .set_session_active_turn(session_id, None, unix_time_ms())
+            .await;
+
         // Step B: 必要に応じてセッション状態を SQLite へ書き込み、更新後サマリを取得
         let updated_summary = if let Some((next_status, next_error)) = status_update {
             let _ = self
