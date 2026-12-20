@@ -1565,6 +1565,14 @@ async fn handle_session_create(
         .sync_workspace_roots_to_active_workers()
         .await;
 
+    if let Some(rt_mgr) = state.orchestrator.shadow_runtime_manager()
+        && rt_mgr.cached_runtime_key().is_none()
+    {
+        tokio::spawn(async move {
+            let _ = rt_mgr.ensure_staged().await;
+        });
+    }
+
     to_json_value(persisted)
 }
 

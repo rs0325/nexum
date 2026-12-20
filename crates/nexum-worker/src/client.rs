@@ -167,12 +167,52 @@ impl WorkerClient {
         ),
         WorkerError,
     > {
+        Self::spawn_session_worker_cancellable(
+            data_dir,
+            runtime_manager,
+            session_id,
+            driver_id,
+            callback_handler,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    /// キャンセル Future 付きで新規 Session ワーカーをデタッチ起動し、認証接続する。
+    ///
+    /// キャンセルされた場合は自分が起動した子プロセスと `<worker_dir>` のみを確実に終了・清掃して
+    /// エラーを返す（同一セッションの他ワーカーへは干渉しない）。
+    pub async fn spawn_session_worker_cancellable<F>(
+        data_dir: &Path,
+        runtime_manager: &ShadowRuntimeManager,
+        session_id: impl Into<String>,
+        driver_id: impl Into<String>,
+        callback_handler: Option<Arc<dyn WorkerCallbackHandler>>,
+        cancel: F,
+    ) -> Result<
+        (
+            Self,
+            WorkerAttachInfo,
+            mpsc::UnboundedReceiver<WorkerClientEvent>,
+        ),
+        WorkerError,
+    >
+    where
+        F: std::future::Future<Output = ()>,
+    {
         let owner = WorkerOwner {
             kind: WorkerKind::Session,
             id: session_id.into(),
             driver_id: Some(driver_id.into()),
         };
-        Self::spawn_worker_internal(data_dir, runtime_manager, owner, callback_handler).await
+        Self::spawn_worker_internal_cancellable(
+            data_dir,
+            runtime_manager,
+            owner,
+            callback_handler,
+            cancel,
+        )
+        .await
     }
 
     /// シャドウランタイム経由で新規 PTY ワーカーをデタッチ起動し、認証接続する。
@@ -194,14 +234,22 @@ impl WorkerClient {
             id: pty_id.into(),
             driver_id: None,
         };
-        Self::spawn_worker_internal(data_dir, runtime_manager, owner, callback_handler).await
+        Self::spawn_worker_internal_cancellable(
+            data_dir,
+            runtime_manager,
+            owner,
+            callback_handler,
+            std::future::pending(),
+        )
+        .await
     }
 
-    async fn spawn_worker_internal(
+    async fn spawn_worker_internal_cancellable<F>(
         data_dir: &Path,
         runtime_manager: &ShadowRuntimeManager,
         owner: WorkerOwner,
         callback_handler: Option<Arc<dyn WorkerCallbackHandler>>,
+        cancel: F,
     ) -> Result<
         (
             Self,
@@ -209,8 +257,19 @@ impl WorkerClient {
             mpsc::UnboundedReceiver<WorkerClientEvent>,
         ),
         WorkerError,
-    > {
-        let staged = runtime_manager.ensure_staged().await?;
+    >
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        tokio::pin!(cancel);
+
+        let staged = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                return Err(WorkerError::Protocol("worker startup cancelled".to_owned()));
+            }
+            res = runtime_manager.ensure_staged() => res?,
+        };
         let worker_id = format!("wrk_{}", Uuid::new_v4());
         let worker_dir = workers_root_dir(data_dir).join(&worker_id);
         ensure_private_dir(&worker_dir)?;
@@ -241,25 +300,42 @@ impl WorkerClient {
             }
         };
 
-        let metadata = match wait_for_worker_metadata(&worker_dir, &mut child).await {
-            Ok(meta) => meta,
-            Err(err) => {
+        let metadata = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                child.kill_and_wait();
                 remove_worker_dir_safely(&worker_dir);
-                return Err(err);
+                return Err(WorkerError::Protocol("worker startup cancelled".to_owned()));
             }
-        };
-
-        // 起動確認が完了したら child ハンドルを手放す（Rust Child は Drop 時に終了させない）。
-        drop(child);
-
-        let (mut client, info, events) =
-            match Self::connect_with_metadata(metadata, &token, 0, callback_handler).await {
-                Ok(connected) => connected,
+            res = wait_for_worker_metadata(&worker_dir, &mut child) => match res {
+                Ok(meta) => meta,
                 Err(err) => {
+                    child.kill_and_wait();
                     remove_worker_dir_safely(&worker_dir);
                     return Err(err);
                 }
-            };
+            }
+        };
+
+        let (mut client, info, events) = tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                child.kill_and_wait();
+                remove_worker_dir_safely(&worker_dir);
+                return Err(WorkerError::Protocol("worker startup cancelled".to_owned()));
+            }
+            res = Self::connect_with_metadata(metadata, &token, 0, callback_handler) => match res {
+                Ok(connected) => connected,
+                Err(err) => {
+                    child.kill_and_wait();
+                    remove_worker_dir_safely(&worker_dir);
+                    return Err(err);
+                }
+            }
+        };
+
+        // 起動および認証接続が完了したら child ハンドルを手放す（Rust Child は Drop 時に終了させない）。
+        drop(child);
         client.worker_dir = Some(worker_dir);
         Ok((client, info, events))
     }
