@@ -28,15 +28,16 @@ use nexum_contracts::{
     SessionCompactParams, SessionCompactResult, SessionCompactionsParams, SessionCompactionsResult,
     SessionCreateParams, SessionEventsParams, SessionEventsResult, SessionListParams,
     SessionListResult, SessionSearchParams, SessionSearchResult, SessionSendTurnParams,
-    SessionStatus, SessionStopParams, SessionStopResult, SessionSummary, SystemInfoResult,
-    SystemPingResult, SystemProcessTerminateParams, SystemResourcesSnapshotParams,
-    SystemShutdownParams, SystemShutdownResult, WorkflowCancelParams, WorkflowCancelResult,
-    WorkflowEdge, WorkflowEdgeKind, WorkflowListParams, WorkflowListResult, WorkflowNode,
-    WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult, WorkflowStatusParams,
-    WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceDeleteResult,
-    WorkspaceListResult, WorkspaceRebindParams, WorkspaceRecord, WorkspaceUpdateLayoutParams,
-    WorkspaceUpdateLayoutResult, WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams,
-    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, rpc_methods,
+    SessionStatus, SessionSteerParams, SessionStopParams, SessionStopResult, SessionSummary,
+    SystemInfoResult, SystemPingResult, SystemProcessTerminateParams,
+    SystemResourcesSnapshotParams, SystemShutdownParams, SystemShutdownResult,
+    WorkflowCancelParams, WorkflowCancelResult, WorkflowEdge, WorkflowEdgeKind, WorkflowListParams,
+    WorkflowListResult, WorkflowNode, WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult,
+    WorkflowStatusParams, WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams,
+    WorkspaceDeleteResult, WorkspaceListResult, WorkspaceRebindParams, WorkspaceRecord,
+    WorkspaceUpdateLayoutParams, WorkspaceUpdateLayoutResult, WorktreeCreateParams,
+    WorktreeDiffParams, WorktreeListParams, WorktreeListResult, WorktreeRemoveParams,
+    WorktreeRemoveResult, rpc_methods,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::secrets::{SecretStoreError, SecretString, validate_provider_id};
@@ -420,6 +421,7 @@ async fn dispatch_method_core(
         "session.list" => handle_session_list(state, parse_optional_params(params)?).await,
         "session.create" => handle_session_create(state, parse_params(params)?).await,
         "session.send_turn" => handle_session_send_turn(state, parse_params(params)?).await,
+        rpc_methods::SESSION_STEER => handle_session_steer(state, parse_params(params)?).await,
         "session.cancel_turn" => handle_session_cancel_turn(state, parse_params(params)?).await,
         "session.stop" => handle_session_stop(state, parse_params(params)?).await,
         "session.events" => handle_session_events(state, parse_params(params)?).await,
@@ -1576,48 +1578,93 @@ async fn handle_session_create(
     to_json_value(persisted)
 }
 
+async fn validate_and_resolve_turn_input(
+    state: &Arc<AppState>,
+    session_id: &str,
+    prompt: &str,
+    attachments: Option<Vec<nexum_contracts::PromptAttachmentInput>>,
+    reasoning_effort: Option<&str>,
+) -> Result<
+    (
+        Option<String>,
+        Vec<nexum_contracts::StagedAttachment>,
+        Option<String>,
+    ),
+    RpcError,
+> {
+    let attachment_inputs = attachments.unwrap_or_default();
+    if prompt.trim().is_empty() && attachment_inputs.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "prompt must not be empty",
+        ));
+    }
+
+    let validated_reasoning_effort = nexum_storage::validate_reasoning_effort(reasoning_effort)?;
+
+    let (resolved_attachments, attached_context_prefix) =
+        crate::rpc_v15::resolve_turn_attachments(state, session_id, &attachment_inputs).await?;
+
+    Ok((
+        validated_reasoning_effort,
+        resolved_attachments,
+        attached_context_prefix,
+    ))
+}
+
+async fn persist_reasoning_effort_update(
+    state: &Arc<AppState>,
+    session_id: &str,
+    effort: String,
+) -> Result<(), RpcError> {
+    let update_params = nexum_contracts::SessionUpdateParams {
+        session_id: session_id.to_owned(),
+        title: None,
+        update_project: false,
+        project_id: None,
+        update_model: false,
+        model_override: None,
+        update_reasoning_effort: true,
+        reasoning_effort: Some(effort),
+        update_permission_mode: None,
+        permission_mode: None,
+        clear_worktree_path: None,
+        driver_id: None,
+    };
+    let updated = state
+        .orchestrator
+        .update_session_with_runtime_sync(&update_params)
+        .await?;
+    let updated_session_id = updated.session_id.clone();
+    let _ = state
+        .events
+        .publish_daemon_event(
+            Some(&updated_session_id),
+            DaemonEvent::SessionUpdated {
+                session: Box::new(updated),
+            },
+        )
+        .await;
+    Ok(())
+}
+
 async fn handle_session_send_turn(
     state: &Arc<AppState>,
     params: SessionSendTurnParams,
 ) -> Result<Value, RpcError> {
-    let validated_reasoning_effort =
-        nexum_storage::validate_reasoning_effort(params.reasoning_effort.as_deref())?;
+    let (validated_reasoning_effort, resolved_attachments, attached_context_prefix) =
+        validate_and_resolve_turn_input(
+            state,
+            &params.session_id,
+            &params.prompt,
+            params.attachments,
+            params.reasoning_effort.as_deref(),
+        )
+        .await?;
 
-    let attachment_inputs = params.attachments.unwrap_or_default();
-    let (resolved_attachments, attached_context_prefix) =
-        crate::rpc_v15::resolve_turn_attachments(state, &params.session_id, &attachment_inputs)
-            .await?;
-
-    // 添付の解決・境界検証がすべて成功した後にのみ `reasoning_effort` を永続化・配信する。
+    // 空入力・添付の解決・境界検証がすべて成功した後にのみ `reasoning_effort` を永続化・配信する。
     if let Some(effort) = validated_reasoning_effort {
-        let update_params = nexum_contracts::SessionUpdateParams {
-            session_id: params.session_id.clone(),
-            title: None,
-            update_project: false,
-            project_id: None,
-            update_model: false,
-            model_override: None,
-            update_reasoning_effort: true,
-            reasoning_effort: Some(effort),
-            update_permission_mode: None,
-            permission_mode: None,
-            clear_worktree_path: None,
-            driver_id: None,
-        };
-        let updated = state
-            .orchestrator
-            .update_session_with_runtime_sync(&update_params)
-            .await?;
-        let updated_session_id = updated.session_id.clone();
-        let _ = state
-            .events
-            .publish_daemon_event(
-                Some(&updated_session_id),
-                DaemonEvent::SessionUpdated {
-                    session: Box::new(updated),
-                },
-            )
-            .await;
+        persist_reasoning_effort_update(state, &params.session_id, effort).await?;
     }
 
     let result = state
@@ -1629,6 +1676,38 @@ async fn handle_session_send_turn(
             attached_context_prefix,
         )
         .await?;
+    to_json_value(result)
+}
+
+async fn handle_session_steer(
+    state: &Arc<AppState>,
+    params: SessionSteerParams,
+) -> Result<Value, RpcError> {
+    let (validated_reasoning_effort, resolved_attachments, attached_context_prefix) =
+        validate_and_resolve_turn_input(
+            state,
+            &params.session_id,
+            &params.prompt,
+            params.attachments,
+            params.reasoning_effort.as_deref(),
+        )
+        .await?;
+
+    let result = state
+        .orchestrator
+        .steer_turn_with_attachments(
+            &params.session_id,
+            params.prompt,
+            resolved_attachments,
+            attached_context_prefix,
+        )
+        .await?;
+
+    // 拒否経路で DB / WS 副作用を残さないよう、steer 受理確定後にのみ reasoning_effort を永続化・配信する。
+    if let Some(effort) = validated_reasoning_effort {
+        persist_reasoning_effort_update(state, &params.session_id, effort).await?;
+    }
+
     to_json_value(result)
 }
 
