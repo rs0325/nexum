@@ -1,6 +1,6 @@
 import type { NormalizedAgentEvent } from "@nexum/rpc-types";
 import { describe, expect, it } from "vitest";
-import { applyAgentEvent, applyAgentEventsBatch, emptyTimeline, type BatchAgentEvent } from "./timeline";
+import { applyAgentEvent, applyAgentEventsBatch, emptyTimeline, prependTimeline, totalUsage, type BatchAgentEvent } from "./timeline";
 
 describe("applyAgentEventsBatch", () => {
   it("全イベント種別で applyAgentEvent の逐次適用と完全に一致し、元のスナップショットを変更しない", () => {
@@ -184,5 +184,94 @@ describe("applyAgentEventsBatch", () => {
       expect.objectContaining({ kind: "text", text: "a".repeat(97) }),
     ]);
     expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it("ライブイベント適用後も oldestSeqId と olderItemCount を保持する", () => {
+    const base = {
+      ...applyAgentEventsBatch(emptyTimeline(), [
+        { seqId: 50, event: { kind: "user_message", turn_id: "t5", content: "既存" } },
+      ]),
+      loaded: true,
+      oldestSeqId: 50,
+      olderItemCount: 4,
+    };
+    const next = applyAgentEvent(base, 51, { kind: "text_delta", turn_id: "t5", delta: "追記" });
+    expect(next.oldestSeqId).toBe(50);
+    expect(next.olderItemCount).toBe(4);
+    expect(next.lastSeqId).toBe(51);
+  });
+});
+
+describe("prependTimeline", () => {
+  it("過去チャンクを先頭へ重複なく結合し、ライブ状態・lastSeqId・最新使用量を保持する", () => {
+    const current = {
+      ...applyAgentEventsBatch(emptyTimeline(), [
+        { seqId: 100, event: { kind: "user_message", turn_id: "t2", content: "最新質問" } },
+        { seqId: 101, event: { kind: "turn_started", turn_id: "t2" } },
+        { seqId: 102, event: { kind: "text_delta", turn_id: "t2", delta: "進行中" } },
+        { seqId: 103, event: { kind: "context_compacted", summary: "要約2" } },
+        { seqId: 104, event: { kind: "usage_reported", turn_id: "t2", input_tokens: 300, output_tokens: 50 } },
+      ]),
+      loaded: true,
+      oldestSeqId: 100,
+      olderItemCount: 3,
+    };
+    const older = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, event: { kind: "external_session_bound", external_session_id: "ext-older" } },
+      { seqId: 10, event: { kind: "user_message", turn_id: "t1", content: "過去質問" } },
+      { seqId: 11, event: { kind: "text_delta", turn_id: "t1", delta: "過去回答" } },
+      { seqId: 12, event: { kind: "usage_reported", turn_id: "t1", input_tokens: 100, output_tokens: 20 } },
+      { seqId: 20, event: { kind: "context_compacted", summary: "要約1" } },
+      // 万一の重複ターン・重複通知は current 側を優先して排除されること
+      { seqId: 100, event: { kind: "user_message", turn_id: "t2", content: "古いコピー" } },
+      { seqId: 103, event: { kind: "context_compacted", summary: "重複要約" } },
+    ]);
+
+    const merged = prependTimeline(current, older, { oldestSeqId: 10, olderItemCount: 1 });
+    expect(merged.loaded).toBe(true);
+    expect(merged.lastSeqId).toBe(104);
+    expect(merged.oldestSeqId).toBe(10);
+    expect(merged.olderItemCount).toBe(1);
+    expect(merged.externalSessionId).toBe("ext-older");
+    expect(merged.items).toEqual([
+      { type: "turn", turnId: "t1" },
+      { type: "notice", seqId: 20, notice: { kind: "context_compacted", summary: "要約1" } },
+      { type: "turn", turnId: "t2" },
+      { type: "notice", seqId: 103, notice: { kind: "context_compacted", summary: "要約2" } },
+    ]);
+    expect(merged.turns.t2.userMessage).toBe("最新質問");
+    expect(merged.turns.t2.running).toBe(true);
+    expect(merged.latestUsage).toEqual({ inputTokens: 300, outputTokens: 50 });
+    expect(totalUsage(merged)).toEqual({ inputTokens: 400, outputTokens: 70 });
+  });
+
+  it("ピアセッションで current.lastSeqId が older.lastSeqId より小さくても上書きしない", () => {
+    const current = {
+      ...applyAgentEventsBatch(emptyTimeline(), [
+        { seqId: 5, event: { kind: "text_delta", turn_id: "t2", delta: "peer-live" } },
+      ]),
+      loaded: true,
+      lastSeqId: 5,
+      oldestSeqId: 10000,
+      olderItemCount: 1,
+    };
+    const older = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 9000, event: { kind: "text_delta", turn_id: "t1", delta: "peer-old" } },
+    ]);
+    const merged = prependTimeline(current, older, { oldestSeqId: 9000, olderItemCount: 0 });
+    expect(merged.lastSeqId).toBe(5);
+    expect(merged.olderItemCount).toBe(0);
+    expect(merged.items.map((item) => (item.type === "turn" ? item.turnId : ""))).toEqual(["t1", "t2"]);
+  });
+});
+
+describe("totalUsage", () => {
+  it("ターン使用量とセッション使用量を合算する", () => {
+    const timeline = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, event: { kind: "usage_reported", turn_id: "t1", input_tokens: 100, output_tokens: 30 } },
+      { seqId: 2, event: { kind: "usage_reported", turn_id: "t2", input_tokens: 250, output_tokens: 70 } },
+      { seqId: 3, event: { kind: "usage_reported", input_tokens: 50, output_tokens: 10 } },
+    ]);
+    expect(totalUsage(timeline)).toEqual({ inputTokens: 400, outputTokens: 110 });
   });
 });

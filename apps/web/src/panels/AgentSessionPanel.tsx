@@ -1145,48 +1145,86 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const stickToBottom = useRef(true);
   const pendingScrollAdjustRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
   const totalItems = timeline?.items.length ?? 0;
-  const [visibleState, setVisibleState] = useState<{ sessionId: string; count: number; prevTotal: number }>({
+  const remoteOlderCount = timeline?.olderItemCount ?? 0;
+  const knownTotalItems = totalItems + remoteOlderCount;
+  const [loadingOlderSessionId, setLoadingOlderSessionId] = useState<string | null>(null);
+  const loadingOlder = loadingOlderSessionId === sessionId;
+  const [visibleState, setVisibleState] = useState<{
+    sessionId: string;
+    count: number;
+    prevTotal: number;
+    prevOlderCount: number;
+  }>({
     sessionId,
     count: INITIAL_VISIBLE_ITEMS,
     prevTotal: totalItems,
+    prevOlderCount: remoteOlderCount,
   });
   let effectiveVisibleCount = visibleState.sessionId === sessionId ? visibleState.count : INITIAL_VISIBLE_ITEMS;
   if (visibleState.sessionId !== sessionId) {
-    setVisibleState({ sessionId, count: INITIAL_VISIBLE_ITEMS, prevTotal: totalItems });
-  } else if (totalItems !== visibleState.prevTotal) {
+    setVisibleState({
+      sessionId,
+      count: INITIAL_VISIBLE_ITEMS,
+      prevTotal: totalItems,
+      prevOlderCount: remoteOlderCount,
+    });
+  } else if (totalItems !== visibleState.prevTotal || remoteOlderCount !== visibleState.prevOlderCount) {
     const delta = totalItems - visibleState.prevTotal;
-    // 上へスクロールして過去を読んでいる最中に新規アイテムが届いた場合、先頭の表示ターンが押し出されないよう表示枠を広げる。
-    const shouldExpand = delta > 0 && visibleState.prevTotal > 0 && !stickToBottom.current && totalItems > visibleState.count;
+    const olderPrepended = visibleState.prevTotal > 0 && delta > 0 && remoteOlderCount < visibleState.prevOlderCount;
+    if (olderPrepended) {
+      const el = scrollRef.current;
+      if (el && el.scrollHeight > el.clientHeight) {
+        pendingScrollAdjustRef.current ??= { prevScrollHeight: el.scrollHeight, prevScrollTop: el.scrollTop };
+      }
+    }
+    // 過去チャンクが先頭結合された場合、または上へスクロールして過去を読んでいる最中に新規アイテムが届いた場合、
+    // 先頭の表示ターンが押し出されないよう表示枠を広げる。
+    const shouldExpand =
+      olderPrepended || (delta > 0 && visibleState.prevTotal > 0 && !stickToBottom.current && totalItems > visibleState.count);
     const nextCount = shouldExpand ? visibleState.count + delta : visibleState.count;
     effectiveVisibleCount = nextCount;
-    setVisibleState({ sessionId, count: nextCount, prevTotal: totalItems });
+    setVisibleState({ sessionId, count: nextCount, prevTotal: totalItems, prevOlderCount: remoteOlderCount });
   }
-  const hiddenCount = Math.max(0, totalItems - effectiveVisibleCount);
+  const localHiddenCount = Math.max(0, totalItems - effectiveVisibleCount);
+  const totalHiddenCount = localHiddenCount + remoteOlderCount;
   const visibleItems = useMemo(() => {
     if (!timeline) return [];
-    return hiddenCount > 0 ? timeline.items.slice(hiddenCount) : timeline.items;
-  }, [timeline, hiddenCount]);
+    return localHiddenCount > 0 ? timeline.items.slice(localHiddenCount) : timeline.items;
+  }, [timeline, localHiddenCount]);
   // 表示中の末尾スライスだけを用語集の会話内定義抽出へ渡し、長大セッションでの全履歴走査を避ける
   // （未展開の過去ターン内の定義は「以前の件数を表示」で展開された時点で反映される）。
   const glossaryTimeline = useMemo(() => {
-    if (!timeline || hiddenCount === 0) return timeline;
+    if (!timeline || localHiddenCount === 0) return timeline;
     return { ...timeline, items: visibleItems };
-  }, [timeline, hiddenCount, visibleItems]);
+  }, [timeline, localHiddenCount, visibleItems]);
   const loadOlderItems = useCallback(() => {
-    const el = scrollRef.current;
-    if (el) {
-      const wasOverflowing = el.scrollHeight > el.clientHeight;
-      pendingScrollAdjustRef.current = wasOverflowing
-        ? { prevScrollHeight: el.scrollHeight, prevScrollTop: el.scrollTop }
-        : null;
-      stickToBottom.current = false;
+    if (localHiddenCount > 0) {
+      const el = scrollRef.current;
+      if (el) {
+        const wasOverflowing = el.scrollHeight > el.clientHeight;
+        pendingScrollAdjustRef.current = wasOverflowing
+          ? { prevScrollHeight: el.scrollHeight, prevScrollTop: el.scrollTop }
+          : null;
+        stickToBottom.current = false;
+      }
+      setVisibleState((prev) => ({
+        sessionId,
+        count: (prev.sessionId === sessionId ? prev.count : INITIAL_VISIBLE_ITEMS) + OLDER_ITEMS_CHUNK,
+        prevTotal: prev.sessionId === sessionId ? prev.prevTotal : totalItems,
+        prevOlderCount: prev.sessionId === sessionId ? prev.prevOlderCount : remoteOlderCount,
+      }));
+      return;
     }
-    setVisibleState((prev) => ({
-      sessionId,
-      count: (prev.sessionId === sessionId ? prev.count : INITIAL_VISIBLE_ITEMS) + OLDER_ITEMS_CHUNK,
-      prevTotal: prev.sessionId === sessionId ? prev.prevTotal : totalItems,
-    }));
-  }, [sessionId, totalItems]);
+    if (remoteOlderCount <= 0 || loadingOlder) return;
+    stickToBottom.current = false;
+    setLoadingOlderSessionId(sessionId);
+    void store
+      .loadOlderSessionEvents(sessionId, OLDER_ITEMS_CHUNK)
+      .catch(() => {})
+      .finally(() => {
+        setLoadingOlderSessionId((prev) => (prev === sessionId ? null : prev));
+      });
+  }, [localHiddenCount, remoteOlderCount, loadingOlder, sessionId, totalItems, store]);
   const latestTurnId = useMemo(() => findLatestTurnId(timeline), [timeline]);
   const [pendingSteers, setPendingSteers] = useState<PendingSteer[]>(NO_STEERS);
   /** 途中送信を送信順に 1 件ずつ処理するための直列化チェーン。 */
@@ -1951,7 +1989,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                   sessionId,
                   open: wasCollapsed,
                   version: prev.version + 1,
-                  collapsedUpTo: wasCollapsed ? 0 : totalItems,
+                  collapsedUpTo: wasCollapsed ? 0 : knownTotalItems,
                 };
               })
             }
@@ -2019,15 +2057,16 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
             <p className="panel-placeholder">{t("agent.emptyTimeline")}</p>
           ) : (
             <>
-              {hiddenCount > 0 && (
+              {totalHiddenCount > 0 && (
                 <div className="timeline-load-older" style={{ display: "flex", justifyContent: "center", padding: "8px 0" }}>
                   <button
                     type="button"
                     className="button"
                     data-load-older-turns="true"
+                    disabled={loadingOlder}
                     onClick={loadOlderItems}
                   >
-                    {t("agent.loadOlderTurns", { count: hiddenCount })}
+                    {t("agent.loadOlderTurns", { count: totalHiddenCount })}
                   </button>
                 </div>
               )}
@@ -2046,7 +2085,9 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                     editDisabled={composerDisabled}
                     onEditPrompt={editPrompt}
                     collapseCommand={activeCollapseCommand}
-                    initialOpen={!(allCollapsed && hiddenCount + localIndex < activeCollapseCommand.collapsedUpTo)}
+                    initialOpen={
+                      !(allCollapsed && remoteOlderCount + localHiddenCount + localIndex < activeCollapseCommand.collapsedUpTo)
+                    }
                   />
                 ) : (
                   <Notice key={`notice:${item.seqId}`} notice={item.notice} />

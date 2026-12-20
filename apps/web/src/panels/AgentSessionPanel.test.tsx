@@ -2286,6 +2286,131 @@ describe("AgentSessionPanel", () => {
       expect(timelineEl.scrollTop).toBe(0);
     });
 
+    it("末尾先行ロード時は未取得 olderItemCount を合算表示し、押下で過去チャンク取得しつつ一括折りたたみと新規ターン展開を両立する", async () => {
+      const olderEvents = [
+        persisted(10, { kind: "user_message", turn_id: "t1", content: "過去質問-1" }),
+        persisted(11, { kind: "turn_started", turn_id: "t1" }),
+        persisted(12, { kind: "text_delta", turn_id: "t1", delta: "過去回答-1" }),
+        persisted(13, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+        persisted(20, { kind: "user_message", turn_id: "t2", content: "過去質問-2" }),
+        persisted(21, { kind: "turn_started", turn_id: "t2" }),
+        persisted(22, { kind: "text_delta", turn_id: "t2", delta: "過去回答-2" }),
+        persisted(23, { kind: "turn_finished", turn_id: "t2", stop_reason: "completed" }),
+      ];
+      const recentEvents = [
+        persisted(100, { kind: "user_message", turn_id: "t3", content: "最新質問-3" }),
+        persisted(101, { kind: "turn_started", turn_id: "t3" }),
+        persisted(102, { kind: "text_delta", turn_id: "t3", delta: "最新回答-3" }),
+        persisted(103, { kind: "turn_finished", turn_id: "t3", stop_reason: "completed" }),
+      ];
+      const { store, callsOf } = await mount("claude-cli", {
+        handlers: {
+          "session.events": (params) => {
+            const p = params as { before_seq_id?: number };
+            if (p.before_seq_id === 100) {
+              return { events: olderEvents, has_more: false, oldest_seq_id: 10, older_item_count: 0 };
+            }
+            return { events: recentEvents, has_more: false, oldest_seq_id: 100, older_item_count: 2 };
+          },
+        },
+      });
+
+      const loadOlderBtn = await screen.findByRole("button", { name: "以前の 2 件を表示" });
+      expect(document.querySelectorAll("article.turn")).toHaveLength(1);
+      expect(screen.getByText("最新質問-3")).toBeTruthy();
+
+      // すべて折りたたむ
+      fireEvent.click(screen.getByRole("button", { name: "すべて折りたたむ" }));
+      expect(screen.getByRole("button", { name: "すべて展開" })).toBeTruthy();
+
+      // 過去チャンクを取得すると、先頭結合された過去 2 件は閉じた状態でマウントされる
+      fireEvent.click(loadOlderBtn);
+      await waitFor(() => expect(document.querySelectorAll("article.turn")).toHaveLength(3));
+      expect(callsOf("session.events")).toContainEqual({
+        session_id: "s1",
+        before_seq_id: 100,
+        tail_items: 24,
+        limit: 2000,
+      });
+      expect(screen.queryByRole("button", { name: /以前の .* 件を表示/ })).toBeNull();
+      const turnsAfterOlder = document.querySelectorAll<HTMLElement>("article.turn");
+      for (const message of turnsAfterOlder[0].querySelectorAll<HTMLElement>(".message")) {
+        expect(message.getAttribute("data-collapsed")).toBe("true");
+      }
+      for (const message of turnsAfterOlder[1].querySelectorAll<HTMLElement>(".message")) {
+        expect(message.getAttribute("data-collapsed")).toBe("true");
+      }
+
+      // その後に届く新規ライブターンは開いたまま表示される
+      act(() => {
+        store.onEnvelope({
+          seq_id: 104,
+          timestamp_ms: 104,
+          event: { type: "agent_event", session_id: "s1", event: { kind: "user_message", turn_id: "t4", content: "新規質問-4" } },
+        });
+        store.onEnvelope({
+          seq_id: 105,
+          timestamp_ms: 105,
+          event: { type: "agent_event", session_id: "s1", event: { kind: "turn_started", turn_id: "t4" } },
+        });
+        store.onEnvelope({
+          seq_id: 106,
+          timestamp_ms: 106,
+          event: { type: "agent_event", session_id: "s1", event: { kind: "text_delta", turn_id: "t4", delta: "新規回答-4" } },
+        });
+      });
+      await waitFor(() => expect(document.querySelectorAll("article.turn")).toHaveLength(4));
+      const newestTurn = document.querySelectorAll<HTMLElement>("article.turn")[3];
+      for (const message of newestTurn.querySelectorAll<HTMLElement>(".message")) {
+        expect(message.getAttribute("data-collapsed")).toBeNull();
+      }
+    });
+
+    it("手元の未表示アイテムがある場合は先にローカル展開し、出し切った後に loadOlderSessionEvents でリモート過去チャンクを取得する", async () => {
+      const recentEvents: PersistedSessionEvent[] = [];
+      let seq = 100;
+      for (let i = 1; i <= 26; i += 1) {
+        recentEvents.push(persisted(seq++, { kind: "user_message", turn_id: `r${i}`, content: `直近-${i}` }));
+        recentEvents.push(persisted(seq++, { kind: "turn_started", turn_id: `r${i}` }));
+        recentEvents.push(persisted(seq++, { kind: "text_delta", turn_id: `r${i}`, delta: `直近回答-${i}` }));
+        recentEvents.push(persisted(seq++, { kind: "turn_finished", turn_id: `r${i}`, stop_reason: "completed" }));
+      }
+      const olderEvents = [
+        persisted(10, { kind: "user_message", turn_id: "old1", content: "リモート過去-1" }),
+        persisted(11, { kind: "turn_started", turn_id: "old1" }),
+        persisted(12, { kind: "text_delta", turn_id: "old1", delta: "リモート過去回答-1" }),
+        persisted(13, { kind: "turn_finished", turn_id: "old1", stop_reason: "completed" }),
+      ];
+      const { callsOf } = await mount("claude-cli", {
+        handlers: {
+          "session.events": (params) => {
+            const p = params as { before_seq_id?: number };
+            if (p.before_seq_id === 100) {
+              return { events: olderEvents, has_more: false, oldest_seq_id: 10, older_item_count: 0 };
+            }
+            return { events: recentEvents, has_more: false, oldest_seq_id: 100, older_item_count: 1 };
+          },
+        },
+      });
+
+      // ローカル未表示 2 件 + リモート未取得 1 件 = 3 件
+      const firstBtn = await screen.findByRole("button", { name: "以前の 3 件を表示" });
+      expect(callsOf("session.events")).toHaveLength(1);
+
+      // 1 回目の押下では手元の 2 件をローカル展開（リモート RPC はまだ呼ばない）
+      fireEvent.click(firstBtn);
+      expect(document.querySelectorAll("article.turn")).toHaveLength(26);
+      expect(callsOf("session.events")).toHaveLength(1);
+      const secondBtn = screen.getByRole("button", { name: "以前の 1 件を表示" });
+
+      // 2 回目の押下でリモート過去チャンクを取得
+      fireEvent.click(secondBtn);
+      await waitFor(() => expect(document.querySelectorAll("article.turn")).toHaveLength(27));
+      expect(callsOf("session.events")).toHaveLength(2);
+      expect(screen.getByText("リモート過去-1")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /以前の .* 件を表示/ })).toBeNull();
+    });
+
     it("質問の回答待ち中はヘッダと作業経過を「作業中」にせず「回答待ち / 要対応」とし、回答後に作業中へ戻す", async () => {
       const baseMs = Date.now() - 12_000;
       const events = [

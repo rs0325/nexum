@@ -85,6 +85,10 @@ export interface SessionTimeline {
   sessionUsage?: UsageView;
   /** 最後に報告された使用量（ターン単位・セッション単位を問わない）。 */
   latestUsage?: UsageView;
+  /** 現在の先頭境界 `seq_id`（次回の過去取得で `before_seq_id` に渡すカーソル）。 */
+  oldestSeqId?: number;
+  /** 現在の先頭より過去側に未取得のまま残っているアイテム数。 */
+  olderItemCount?: number;
 }
 
 export function emptyTimeline(): SessionTimeline {
@@ -384,18 +388,57 @@ export function applyAgentEventsBatch(
     ...(externalSessionId === undefined ? {} : { externalSessionId }),
     ...(sessionUsage === undefined ? {} : { sessionUsage }),
     ...(latestUsage === undefined ? {} : { latestUsage }),
+    ...(base.oldestSeqId === undefined ? {} : { oldestSeqId: base.oldestSeqId }),
+    ...(base.olderItemCount === undefined ? {} : { olderItemCount: base.olderItemCount }),
+  };
+}
+
+/** 過去チャンクのタイムラインを `current` の先頭へ重複なく結合し、ライブ状態と `lastSeqId` を保持する。 */
+export function prependTimeline(
+  current: SessionTimeline,
+  older: SessionTimeline,
+  meta?: { oldestSeqId?: number; olderItemCount?: number },
+): SessionTimeline {
+  const noticeSeqIds = new Set<number>();
+  for (const item of current.items) {
+    if (item.type === "notice") noticeSeqIds.add(item.seqId);
+  }
+  const olderItems = older.items.filter((item) =>
+    item.type === "turn" ? !(item.turnId in current.turns) : !noticeSeqIds.has(item.seqId),
+  );
+  const externalSessionId = current.externalSessionId ?? older.externalSessionId;
+  const sessionUsage = current.sessionUsage ?? older.sessionUsage;
+  const latestUsage = current.latestUsage ?? older.latestUsage;
+  const oldestSeqId = meta?.oldestSeqId ?? older.oldestSeqId;
+  const olderItemCount = meta?.olderItemCount ?? older.olderItemCount;
+  return {
+    loaded: current.loaded,
+    lastSeqId: current.lastSeqId,
+    items: olderItems.length > 0 ? [...olderItems, ...current.items] : current.items,
+    turns: olderItems.length > 0 ? { ...older.turns, ...current.turns } : current.turns,
+    ...(externalSessionId === undefined ? {} : { externalSessionId }),
+    ...(sessionUsage === undefined ? {} : { sessionUsage }),
+    ...(latestUsage === undefined ? {} : { latestUsage }),
+    ...(oldestSeqId === undefined ? {} : { oldestSeqId }),
+    ...(olderItemCount === undefined ? {} : { olderItemCount }),
   };
 }
 
 /** ターン使用量とセッション単位の使用量を合算する。 */
 export function totalUsage(timeline: SessionTimeline): UsageView {
-  const total = { inputTokens: 0, outputTokens: 0 };
-  for (const usage of [...Object.values(timeline.turns).map((turn) => turn.usage), timeline.sessionUsage]) {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  for (const key in timeline.turns) {
+    const usage = timeline.turns[key].usage;
     if (!usage) continue;
-    total.inputTokens += usage.inputTokens;
-    total.outputTokens += usage.outputTokens;
+    inputTokens += usage.inputTokens;
+    outputTokens += usage.outputTokens;
   }
-  return total;
+  if (timeline.sessionUsage) {
+    inputTokens += timeline.sessionUsage.inputTokens;
+    outputTokens += timeline.sessionUsage.outputTokens;
+  }
+  return { inputTokens, outputTokens };
 }
 
 /**
