@@ -336,13 +336,17 @@ function TerminalSection({
 export function WorktreeTerminalTab({
   workspace,
   activeSessionId,
+  activeTimeline,
   worktrees,
   terminals,
   sessions,
   workflowRuns,
   actions,
   peerName,
-}: Pick<RightInspectorPaneProps, "workspace" | "worktrees" | "terminals" | "sessions" | "workflowRuns" | "actions" | "peerName"> & {
+}: Pick<
+  RightInspectorPaneProps,
+  "workspace" | "activeTimeline" | "worktrees" | "terminals" | "sessions" | "workflowRuns" | "actions" | "peerName"
+> & {
   activeSessionId: string;
 }) {
   const { t } = useTranslation();
@@ -370,6 +374,7 @@ export function WorktreeTerminalTab({
       <SubagentsTasksSection
         workspaceId={workspace.workspace_id}
         activeSessionId={activeSessionId}
+        activeTimeline={activeTimeline}
         sessions={sessions}
         workflowRuns={workflowRuns}
         actions={actions}

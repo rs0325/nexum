@@ -571,6 +571,10 @@ function InspectorPane({ workspaceId, activeSessionId, onOpen, onNewSession }: I
   const ptys = useCoreState((s) => s.ptys);
   const sessionMap = useCoreState((s) => s.sessions);
   const runsByWorkspace = useCoreState((s) => s.workflowRunsByWorkspace);
+  const activeTimeline = useCoreState((s) => (activeSessionId ? s.sessionTurns[activeSessionId] : undefined));
+  useEffect(() => {
+    if (activeSessionId) void store.ensureSessionEvents(activeSessionId);
+  }, [store, activeSessionId]);
   const terminals = useMemo(
     () => Object.values(ptys).filter((pty) => pty.info.workspace_id === workspaceId),
     [ptys, workspaceId],
@@ -614,6 +618,7 @@ function InspectorPane({ workspaceId, activeSessionId, onOpen, onNewSession }: I
       <RightInspectorPane
         workspace={activeWorkspace}
         activeSessionId={activeSessionId}
+        activeTimeline={activeTimeline}
         worktrees={workspaceId ? (worktreesByWorkspace[workspaceId] ?? []) : []}
         terminals={terminals}
         sessions={sessions}
