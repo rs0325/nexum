@@ -26,7 +26,8 @@ use nexum_lease::LeaseEngine;
 use nexum_storage::{SessionMessageEntry, SqliteStorage, StorageError};
 use nexum_worker::{
     SecretSyncEntry, ShadowRuntimeManager, WorkerClient, WorkerClientEvent, WorkerError,
-    WorkerMetadata, WorkerMode, WorkerSequencedEvent, WorkerSessionEvent, remove_worker_dir_safely,
+    WorkerKind, WorkerMetadata, WorkerMode, WorkerSequencedEvent, WorkerSessionEvent,
+    remove_worker_dir_safely, scan_worker_dirs,
 };
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -37,11 +38,13 @@ use crate::m4::{DaemonSqlApprovalRequester, SharedLedgerStore, release_leases_fo
 use crate::rpc_m4::is_sql_write_approval;
 use crate::worker_bridge::{
     DaemonWorkerCallbackHandler, OldRuntimeExitHook, RemoteWorkerLiveSession, is_worker_pid_alive,
-    parse_worker_error_code, wait_for_workers_to_exit, worker_error_code,
+    parse_worker_error_code, reap_abandoned_worker, wait_for_workers_to_exit, worker_error_code,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
-const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+// `RemoteWorkerLiveSession::shutdown` の内部 IPC タイムアウト（3 秒）と回収処理が
+// 先に完走できるよう、外側の `SESSION_SHUTDOWN_TIMEOUT` は余裕を持たせる。
+const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 const CONSUMER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 const REATTACH_REPLAY_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 const IDLE_WORKER_RETIRE_TTL: Duration = Duration::from_secs(15 * 60);
@@ -2045,6 +2048,23 @@ impl SessionOrchestrator {
             && let Some(runtime_manager) = ctx.runtime_manager.as_ref()
             && self.worker_capable_driver_ids.contains(&session.driver_id)
         {
+            // 二重防御: 同一セッションに紐づく孤児ワーカーが残留していれば回収してから起動する。
+            let is_active = self
+                .active_sessions
+                .lock()
+                .await
+                .contains_key(&session.session_id);
+            if !is_active && let Ok(discovered_dirs) = scan_worker_dirs(&ctx.data_dir) {
+                for discovered in discovered_dirs {
+                    if let Some(meta) = discovered.metadata.as_ref()
+                        && meta.owner.kind == WorkerKind::Session
+                        && meta.owner.id == session.session_id
+                    {
+                        reap_abandoned_worker(&discovered.worker_dir, meta.pid, &[]).await;
+                    }
+                }
+            }
+
             let callback_handler = self.build_callback_handler();
             let (client, attach_info, worker_event_rx) = WorkerClient::spawn_session_worker(
                 &ctx.data_dir,
@@ -2701,14 +2721,24 @@ impl SessionOrchestrator {
             }
 
             let runtime_key = remote_worker.runtime_key().to_owned();
-            if let Some(dir) = remote_worker.worker_dir()
-                && !is_worker_pid_alive(remote_worker.worker_pid())
+            let worker_pid = remote_worker.worker_pid();
+            let is_stopping = stopping.load(Ordering::Acquire);
+
+            // 正常停止（is_stopping == true）時の残留回収は shutdown_entry / retire_idle に一本化し、
+            // ここでは予期しない異常切断（!is_stopping）のみ即時回収を行う。
+            if !is_stopping {
+                let child_pids = remote_worker.reported_child_pids();
+                if let Some(dir) = remote_worker.worker_dir() {
+                    reap_abandoned_worker(dir, worker_pid, &child_pids).await;
+                }
+            } else if let Some(dir) = remote_worker.worker_dir()
+                && !is_worker_pid_alive(worker_pid)
             {
                 remove_worker_dir_safely(dir);
             }
             orchestrator.trigger_old_runtime_gc_if_needed(&runtime_key);
 
-            if !stopping.load(Ordering::Acquire) {
+            if !is_stopping {
                 expire_session_attentions_inner(
                     &storage,
                     &events,
@@ -3430,10 +3460,25 @@ async fn shutdown_entry(entry: &ActiveSessionEntry) {
     entry.turn_in_progress.store(false, Ordering::Release);
 
     let live = entry.live.lock().await.take();
-    if let Some(live) = live {
-        let _ = tokio::time::timeout(SESSION_SHUTDOWN_TIMEOUT, live.shutdown()).await;
+    let shutdown_failed_or_timed_out = if let Some(live) = live {
+        let outcome = tokio::time::timeout(SESSION_SHUTDOWN_TIMEOUT, live.shutdown()).await;
         // event_tx 参照を即座に解放し、コンシューマの event_rx を正常クローズさせる。
         drop(live);
+        !matches!(outcome, Ok(Ok(())))
+    } else {
+        false
+    };
+
+    if shutdown_failed_or_timed_out && let Some(rw) = entry.remote_worker.as_ref() {
+        rw.client().close();
+        let worker_pid = rw.worker_pid();
+        let child_pids = rw.reported_child_pids();
+        if let Some(dir) = rw.worker_dir()
+            && (is_worker_pid_alive(worker_pid)
+                || child_pids.iter().any(|&p| p != 0 && is_worker_pid_alive(p)))
+        {
+            reap_abandoned_worker(dir, worker_pid, &child_pids).await;
+        }
     }
 
     let handle = entry.consumer_handle.lock().await.take();

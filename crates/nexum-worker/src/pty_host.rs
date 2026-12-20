@@ -38,6 +38,7 @@ use crate::transport::{
 const WRITER_QUEUE_CAPACITY: usize = 256;
 const READ_BUFFER_BYTES: usize = 4096;
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+const INBOUND_QUEUE_CAPACITY: usize = 256;
 const OUTBOUND_QUEUE_CAPACITY: usize = 512;
 
 /// `PtyHost` の動作設定。
@@ -186,13 +187,34 @@ struct AuthenticatedPtyConn {
 }
 
 struct ActivePtyConn {
-    read_half: IpcReadHalf,
+    inbound_rx: mpsc::Receiver<Result<IpcFrame, WorkerError>>,
+    reader_task: tokio::task::JoinHandle<()>,
     outbound_tx: mpsc::Sender<IpcFrame>,
     writer_task: tokio::task::JoinHandle<()>,
 }
 
 impl ActivePtyConn {
     fn from_authenticated(conn: AuthenticatedPtyConn) -> Self {
+        let (inbound_tx, inbound_rx) =
+            mpsc::channel::<Result<IpcFrame, WorkerError>>(INBOUND_QUEUE_CAPACITY);
+        let mut read_half = conn.read_half;
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match read_half.read_frame().await {
+                    Ok(Some(frame)) => {
+                        if inbound_tx.send(Ok(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let _ = inbound_tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            }
+        });
+
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<IpcFrame>(OUTBOUND_QUEUE_CAPACITY);
         let mut write_half = conn.write_half;
         let writer_task = tokio::spawn(async move {
@@ -207,7 +229,8 @@ impl ActivePtyConn {
             }
         });
         Self {
-            read_half: conn.read_half,
+            inbound_rx,
+            reader_task,
             outbound_tx,
             writer_task,
         }
@@ -228,16 +251,21 @@ impl ActivePtyConn {
     }
 
     fn close(self) {
+        self.reader_task.abort();
+        drop(self.inbound_rx);
         drop(self.outbound_tx);
         self.writer_task.abort();
     }
 
     async fn close_gracefully(self) {
         let Self {
+            inbound_rx,
+            reader_task,
             outbound_tx,
             mut writer_task,
-            ..
         } = self;
+        reader_task.abort();
+        drop(inbound_rx);
         drop(outbound_tx);
         if tokio::time::timeout(Duration::from_secs(1), &mut writer_task)
             .await
@@ -348,12 +376,12 @@ pub async fn run_pty_host(
 
             maybe_frame = async {
                 match active_conn.as_mut() {
-                    Some(conn) => conn.read_half.read_frame().await,
+                    Some(conn) => conn.inbound_rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
                 match maybe_frame {
-                    Ok(Some(frame)) => {
+                    Some(Ok(frame)) => {
                         match frame.codec {
                             FrameCodec::BinaryPtyInput => {
                                 if let Some(pty) = running_pty.as_ref() {
@@ -507,7 +535,14 @@ pub async fn run_pty_host(
                             FrameCodec::BinaryPtyChunk => {}
                         }
                     }
-                    Ok(None) | Err(_) => {
+                    other => {
+                        if let Some(Err(err)) = other {
+                            tracing::warn!(
+                                worker_id = %config.worker_id,
+                                error = %err,
+                                "PTY worker IPC reader error; closing active connection"
+                            );
+                        }
                         // デーモン切断: シェルと 64 KiB スクロールバックは維持する。
                         if let Some(conn) = active_conn.take() {
                             conn.close();
