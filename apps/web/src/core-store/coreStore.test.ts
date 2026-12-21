@@ -18,6 +18,7 @@ import type {
 } from "@nexum/rpc-types";
 import { describe, expect, it, vi } from "vitest";
 import type { RpcCaller, RpcMethod } from "../daemon-client";
+import { DaemonRpcError } from "../daemon-client/http";
 import { auditLog, dbProfile, deferred, lease, target } from "../panels/remoteTestSupport";
 import {
   CoreStore,
@@ -1389,6 +1390,173 @@ describe("CoreStore v1.5: プロジェクト・並べ替え・待機キュー・
     store.removeQueuedPrompt("s1", "q2");
     expect(store.getState().queuedPrompts.s1).toBeUndefined();
     expect(store.shiftQueuedPrompt("s1")).toBeUndefined();
+  });
+
+  it("常駐キューランナーがパネル未マウント時も添付・reasoningEffortを保持して自動送出し、空キューではpausedをラッチしない", async () => {
+    const sendCalls: unknown[] = [];
+    const runningSession = { ...session, status: "running" as const };
+    const { store } = await liveStore(0, {
+      "session.list": () => ({ sessions: [runningSession] }),
+      "session.send_turn": (params) => {
+        sendCalls.push(params);
+        return { turn_id: `t-${sendCalls.length}`, accepted_seq_id: sendCalls.length };
+      },
+    });
+
+    // 空キュー時の cancelled/error では pausedQueueSessions を立てない
+    store.onEnvelope(agent(1, { kind: "turn_finished", turn_id: "t0", stop_reason: "cancelled" }));
+    expect(store.getState().pausedQueueSessions.s1).toBeUndefined();
+
+    // 添付と reasoningEffort を保持してキュー投入し、直後に completed が届いても取りこぼさない（初回動的 import キャッチアップ）
+    store.enqueuePrompt("s1", {
+      id: "q1",
+      prompt: "後続プロンプト",
+      attachments: [{ source: "staged", attachment_id: "att-1" }],
+      reasoningEffort: "high",
+      createdAtMs: 100,
+    });
+    store.onEnvelope(agent(2, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }));
+    // 直後に session_updated(idle) が重複して届いても排他ロックで二重送信しない
+    store.onEnvelope(envelope(3, { type: "session_updated", session: { ...session, status: "idle" } }));
+
+    await vi.waitFor(() => expect(sendCalls).toHaveLength(1));
+    expect(sendCalls[0]).toEqual({
+      session_id: "s1",
+      prompt: "後続プロンプト",
+      attachments: [{ source: "staged", attachment_id: "att-1" }],
+      reasoning_effort: "high",
+    });
+    await vi.waitFor(() => expect(store.getState().queuedPrompts.s1).toBeUndefined());
+  });
+
+  it("TurnFinished(cancelled)直後のSessionUpdated(idle)では一時停止を維持し、手動再開または空キューからの再投入で解除する", async () => {
+    const sendCalls: unknown[] = [];
+    const runningSession = { ...session, status: "running" as const };
+    const { store } = await liveStore(0, {
+      "session.list": () => ({ sessions: [runningSession] }),
+      "session.send_turn": (params) => {
+        sendCalls.push(params);
+        return { turn_id: `t-${sendCalls.length}`, accepted_seq_id: sendCalls.length };
+      },
+    });
+
+    store.enqueuePrompt("s1", { id: "q1", prompt: "保持される指示", createdAtMs: 100 });
+    store.onEnvelope(agent(1, { kind: "turn_finished", turn_id: "t1", stop_reason: "cancelled" }));
+    expect(store.getState().pausedQueueSessions.s1).toBe(true);
+
+    // 直後の SessionUpdated(idle) でも自動送信されない
+    store.onEnvelope(envelope(2, { type: "session_updated", session: { ...session, status: "idle" } }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sendCalls).toEqual([]);
+    expect(store.getState().queuedPrompts.s1?.map((q) => q.id)).toEqual(["q1"]);
+
+    // 手動再開で先頭が送信され、キューが空になると paused もクリアされる
+    await (await store.getQueueRunner()).resumeSession("s1");
+    expect(sendCalls).toEqual([{ session_id: "s1", prompt: "保持される指示" }]);
+    expect(store.getState().queuedPrompts.s1).toBeUndefined();
+    expect(store.getState().pausedQueueSessions.s1).toBeUndefined();
+  });
+
+  it("conflict時は先頭保持のまま指数バックオフで再試行し、非conflictエラー時はpaused+queueErrorsへ遷移する", async () => {
+    let attempt = 0;
+    const sendCalls: unknown[] = [];
+    const runningSession = { ...session, status: "running" as const };
+    const { store } = await liveStore(0, {
+      "session.list": () => ({ sessions: [runningSession] }),
+      "session.send_turn": (params) => {
+        attempt += 1;
+        sendCalls.push(params);
+        if (attempt === 1) {
+          return Promise.reject(new DaemonRpcError({ code: "conflict", message: "still busy" }));
+        }
+        if (attempt === 2) {
+          return Promise.resolve({ turn_id: "t2", accepted_seq_id: 2 });
+        }
+        return Promise.reject(new Error("fatal backend error"));
+      },
+    });
+
+    store.enqueuePrompt("s1", { id: "q1", prompt: "再試行テスト", createdAtMs: 100 });
+    store.enqueuePrompt("s1", { id: "q2", prompt: "エラーテスト", createdAtMs: 200 });
+    await store.getQueueRunner();
+
+    vi.useFakeTimers();
+    try {
+      store.onEnvelope(agent(1, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }));
+      store.onEnvelope(envelope(2, { type: "session_updated", session: { ...session, status: "idle" } }));
+
+      // 初回送信は conflict で失敗し、先頭項目は残る
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sendCalls).toHaveLength(1);
+      expect(store.getState().queuedPrompts.s1?.map((q) => q.id)).toEqual(["q1", "q2"]);
+      expect(store.getState().pausedQueueSessions.s1).toBeUndefined();
+
+      // 250ms 後の再試行で q1 が成功・削除される
+      await vi.advanceTimersByTimeAsync(250);
+      expect(sendCalls).toHaveLength(2);
+      expect(store.getState().queuedPrompts.s1?.map((q) => q.id)).toEqual(["q2"]);
+
+      // 次ターン完了で q2 を送信し、非 conflict エラーで paused + queueErrors が設定される
+      store.onEnvelope(agent(3, { kind: "turn_finished", turn_id: "t2", stop_reason: "completed" }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sendCalls).toHaveLength(3);
+      expect(store.getState().queuedPrompts.s1?.map((q) => q.id)).toEqual(["q2"]);
+      expect(store.getState().pausedQueueSessions.s1).toBe(true);
+      expect(store.getState().queueErrors.s1).toContain("fatal backend error");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("既に idle のセッションへ初回キュー追加された場合、新たなイベント無しでも自動送出される", async () => {
+    const sendCalls: unknown[] = [];
+    const { store } = await liveStore(0, {
+      "session.list": () => ({ sessions: [session] }),
+      "session.send_turn": (params) => {
+        sendCalls.push(params);
+        return { turn_id: "t1", accepted_seq_id: 1 };
+      },
+    });
+
+    store.enqueuePrompt("s1", { id: "q-idle", prompt: "idle初回投入", createdAtMs: 100 });
+    await vi.waitFor(() => expect(sendCalls).toEqual([{ session_id: "s1", prompt: "idle初回投入" }]));
+    await vi.waitFor(() => expect(store.getState().queuedPrompts.s1).toBeUndefined());
+  });
+
+  it("sendTurn応答前にturn_finished(cancelled)が届いても後発のpausedQueueSessionsを上書き解除せず直後のidleで次キューを送出しない", async () => {
+    const firstSend = deferred<{ turn_id: string; accepted_seq_id: number }>();
+    const sendCalls: unknown[] = [];
+    const runningSession = { ...session, status: "running" as const };
+    const { store } = await liveStore(0, {
+      "session.list": () => ({ sessions: [runningSession] }),
+      "session.send_turn": (params) => {
+        sendCalls.push(params);
+        if (sendCalls.length === 1) return firstSend.promise;
+        return Promise.resolve({ turn_id: "t-unexpected", accepted_seq_id: 99 });
+      },
+    });
+
+    store.enqueuePrompt("s1", { id: "q1", prompt: "一件目", createdAtMs: 100 });
+    store.enqueuePrompt("s1", { id: "q2", prompt: "二件目", createdAtMs: 200 });
+    await store.getQueueRunner();
+
+    store.onEnvelope(agent(1, { kind: "turn_finished", turn_id: "t0", stop_reason: "completed" }));
+    await vi.waitFor(() => expect(sendCalls).toHaveLength(1));
+
+    // sendTurn RPC 応答より先に後発キャンセルが届いて pausedQueueSessions が true になる
+    store.onEnvelope(agent(2, { kind: "turn_finished", turn_id: "t1", stop_reason: "cancelled" }));
+    expect(store.getState().pausedQueueSessions.s1).toBe(true);
+
+    // その後 sendTurn RPC 応答が返っても pausedQueueSessions を解除しない
+    firstSend.resolve({ turn_id: "t1", accepted_seq_id: 1 });
+    await vi.waitFor(() => expect(store.getState().queuedPrompts.s1?.map((q) => q.id)).toEqual(["q2"]));
+    expect(store.getState().pausedQueueSessions.s1).toBe(true);
+
+    // 直後の SessionUpdated(idle) でも二件目は自動送出されない
+    store.onEnvelope(envelope(3, { type: "session_updated", session: { ...session, status: "idle" } }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sendCalls).toHaveLength(1);
+    expect(store.getState().queuedPrompts.s1?.map((q) => q.id)).toEqual(["q2"]);
   });
 
   it("ライブイベント購読者へは受信時点で新しい封筒だけを渡し、リプレイ・重複・ハイドレーション補完は渡さない", async () => {

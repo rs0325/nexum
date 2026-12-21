@@ -1125,6 +1125,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const providerConnections = useCoreState((s) => s.providerConnections);
   const providerConnectionsLoaded = useCoreState((s) => s.providerConnectionsLoaded);
   const queue = useCoreState((s) => s.queuedPrompts[sessionId] ?? NO_QUEUE);
+  const queuePaused = useCoreState((s) => Boolean(s.pausedQueueSessions[sessionId]));
+  const queueError = useCoreState((s) => s.queueErrors[sessionId] ?? null);
   const pendingSend = useCoreState((s) => s.pendingSends[sessionId]);
   const prompt = useCoreState((s) => s.sessionDrafts[sessionId] ?? "");
   const setPrompt = useCallback((draft: string) => store.setSessionDraft(sessionId, draft), [store, sessionId]);
@@ -1139,6 +1141,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const controlAction = useAction();
   const runSend = (operation: () => Promise<unknown>) => {
     controlAction.clearError();
+    if (store.getState().queueErrors[sessionId]) store.setQueuePaused(sessionId, queuePaused, null);
     return sendAction.run(operation);
   };
   const runControl = (operation: () => Promise<unknown>) => {
@@ -1152,10 +1155,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const [attachError, setAttachError] = useState<string | null>(null);
   const [browsingFolder, setBrowsingFolder] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
-  const [queuePaused, setQueuePaused] = useState(false);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const busyRef = useRef<string | null>(null);
-  const interrupting = useRef(false);
   /** 追加した添付（キューへ移した分を含む）。キュー表示・編集時の表示名解決とプレビュー URL の解放に使う。 */
   const attachmentRegistry = useRef(new Map<string, ComposerAttachmentItem>());
   const editorRef = useRef<ComposerMarkdownEditorHandle>(null);
@@ -1398,50 +1399,15 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     [store, sessionId, sendOptions],
   );
 
-  /**
-   * 待機プロンプトを 1 件送り、送信したかを返す。`prepare` から送信完了までキュー操作をロックし、二重送信を防ぐ。
-   * `prepare` が `false` を返したら送信せず、プロンプトをキューに残す。
-   */
-  const sendQueued = useCallback(
-    async (item: QueuedPromptItem, prepare?: () => Promise<boolean>): Promise<boolean> => {
-      busyRef.current = item.id;
-      setBusyItemId(item.id);
-      try {
-        if (prepare && !(await prepare())) return false;
-        stickToBottom.current = true;
-        if (!(await trySend(item.prompt, item.attachments))) return false;
-        store.removeQueuedPrompt(sessionId, item.id);
-        return true;
-      } finally {
-        busyRef.current = null;
-        setBusyItemId(null);
-      }
-    },
-    [store, sessionId, trySend],
-  );
-
-  // 現行ターンが正常完了したら待機キューの先頭を送る。エラー・手動キャンセル後は自動送信を止める。
-  const queuePausedRef = useRef(queuePaused);
-  queuePausedRef.current = queuePaused;
-  const sendNextRef = useRef<() => void>(() => {});
-  sendNextRef.current = () => {
-    const head = store.getState().queuedPrompts[sessionId]?.[0];
-    if (head && busyRef.current === null) void runSend(() => sendQueued(head));
-  };
-  useEffect(
-    () =>
-      store.subscribeLiveEvents((event) => {
-        if (
-          (event.type !== "agent_event" && event.type !== "peer_agent_event") ||
-          event.session_id !== sessionId ||
-          event.event.kind !== "turn_finished"
-        )
-          return;
-        if (interrupting.current) return;
-        if (event.event.stop_reason !== "completed") setQueuePaused(true);
-        else if (!queuePausedRef.current) sendNextRef.current();
-      }),
-    [store, sessionId],
+  const buildQueuedItem = useCallback(
+    (id: string, text: string, inputs: PromptAttachmentInput[], createdAtMs: number): QueuedPromptItem => ({
+      id,
+      prompt: text,
+      ...(inputs.length > 0 ? { attachments: inputs } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      createdAtMs,
+    }),
+    [reasoningEffort],
   );
 
   const updateAttachment = (id: string, patch: Partial<ComposerAttachmentItem>) => {
@@ -1747,9 +1713,9 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
 
   const shouldQueue = effectivelyRunning || (latestTurnId !== undefined && timeline?.turns[latestTurnId].running);
   const sendBlocked = sendAction.pending && !shouldQueue;
-  const sendOrQueue = (text: string, inputs: PromptAttachmentInput[], enqueue: () => void) =>
+  const sendOrQueue = (text: string, inputs: PromptAttachmentInput[], enqueue: (autoDrainIfIdle?: boolean) => void) =>
     runSend(async () => {
-      if (!(await trySend(text, inputs))) enqueue();
+      if (!(await trySend(text, inputs))) enqueue(false);
     });
   /** 途中送信を 1 件処理する。受理されなければ待機キュー・通常送信・入力欄のいずれかへ移し、入力を失わない。 */
   const steer = async (
@@ -1757,8 +1723,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     inputs: PromptAttachmentInput[],
     savedAttachments: ComposerAttachmentItem[],
   ) => {
-    const enqueue = () =>
-      store.enqueuePrompt(sessionId, { id, prompt: text, attachments: inputs, createdAtMs: startedAtMs });
+    const enqueue = (autoDrainIfIdle = true) =>
+      store.enqueuePrompt(sessionId, buildQueuedItem(id, text, inputs, startedAtMs), autoDrainIfIdle);
     const discardPending = () =>
       setPendingSteers((prev) => {
         const index = prev.findIndex((entry) => entry.id === id);
@@ -1798,7 +1764,9 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     if (store.getState().sessionDrafts[sessionId]) {
       enqueue();
       // 実行中でなければ自動送信の契機が無いため、再開操作を出す。
-      if (selectAnySession(store.getState(), sessionId)?.status !== "running") setQueuePaused(true);
+      if (selectAnySession(store.getState(), sessionId)?.status !== "running") {
+        store.setQueuePaused(sessionId, true);
+      }
       return;
     }
     setPrompt(text);
@@ -1828,8 +1796,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       return;
     }
     // 推論中・起動中は待機キューへ積み、入力欄を空けて続けて書けるようにする。
-    const enqueue = () =>
-      store.enqueuePrompt(sessionId, { id: newId(), prompt: text, attachments: inputs, createdAtMs: Date.now() });
+    const enqueue = (autoDrainIfIdle = true) =>
+      store.enqueuePrompt(sessionId, buildQueuedItem(newId(), text, inputs, Date.now()), autoDrainIfIdle);
     if (shouldQueue) {
       enqueue();
       clearComposer();
@@ -1840,7 +1808,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     clearComposer();
     if (await sendOrQueue(text, inputs, enqueue)) return;
     // 起動中に積まれた後続が、失敗した送信を飛ばして自動送信されないよう止める。
-    if (store.getState().queuedPrompts[sessionId]) setQueuePaused(true);
+    if (store.getState().queuedPrompts[sessionId]) store.setQueuePaused(sessionId, true);
     if (store.getState().sessionDrafts[sessionId]) return;
     setPrompt(text);
     setAttachments((added) => [...savedAttachments, ...added]);
@@ -1857,10 +1825,12 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const interruptNow = async (itemId: string) => {
     const item = queue.find((entry) => entry.id === itemId);
     if (!item || busyRef.current !== null) return;
-    interrupting.current = true;
+    busyRef.current = item.id;
+    setBusyItemId(item.id);
     try {
       await runSend(async () => {
-        const sent = await sendQueued(item, async () => {
+        const runner = await store.getQueueRunner();
+        const sent = await runner.sendItemExclusive(sessionId, item.id, async () => {
           if (selectAnySession(store.getState(), sessionId)?.status !== "running") return true;
           if (!(await runControl(() => store.cancelTurn(sessionId)))) return false;
           if (!(await waitUntilIdle(store, sessionId, INTERRUPT_WAIT_MS))) throw new Error(t("agent.interruptTimeout"));
@@ -1868,10 +1838,11 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
           const current = selectAnySession(store.getState(), sessionId);
           return current !== undefined && current.status !== "stopped";
         });
-        if (sent) setQueuePaused(false);
+        if (sent) stickToBottom.current = true;
       });
     } finally {
-      interrupting.current = false;
+      busyRef.current = null;
+      setBusyItemId(null);
     }
   };
 
@@ -1931,6 +1902,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const error =
     attachError ??
     (actionFailure === null ? null : formatUserErrorMessage(actionFailure)) ??
+    queueError ??
     (voice.error ? formatUserErrorMessage(voice.error) : null);
   const code = attachError === null ? failureCode(actionFailure) : null;
   const localWorkspace = !isPeerSession && workspace && !workspace.is_scratch ? workspace : undefined;
@@ -1938,6 +1910,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     sendAction.clearError();
     controlAction.clearError();
     settingAction.clearError();
+    if (store.getState().queueErrors[sessionId]) store.setQueuePaused(sessionId, queuePaused, null);
   };
   const recoveryButtons =
     code === null
@@ -2197,13 +2170,14 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
         <PromptQueueBar
           items={queueItems}
           paused={queuePaused}
-          busyItemId={busyItemId}
+          waitingTurnCompletion={running && !supportsMidTurnSteer}
+          busyItemId={busyItemId ?? (pendingSend && queue[0]?.prompt === pendingSend.prompt ? queue[0].id : null)}
           onInterruptNow={(itemId) => void interruptNow(itemId)}
           onEdit={editQueued}
           onCancel={(itemId) => store.removeQueuedPrompt(sessionId, itemId)}
           onResume={() => {
-            setQueuePaused(false);
-            if (!effectivelyRunning) sendNextRef.current();
+            store.setQueuePaused(sessionId, false);
+            void store.getQueueRunner().then((runner) => runner.resumeSession(sessionId));
           }}
         />
         {error && (
