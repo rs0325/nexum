@@ -142,10 +142,115 @@ const TRACKING_JSON_KEYS = [
   "command_id",
 ];
 
+const DYNAMIC_TOOL = /^(?:mcp_dynamic_agents_|mcp__dynamic_agents__|mcp:dynamic_agents:|dynamic_agents\/)(\w+)$/;
+const WORKER_OPS = new Set([
+  "start_worker", "focused_audit", "continue_worker", "poll_worker", "reply_worker_request", "worker_status", "stop_worker",
+]);
+
+function parseDynamicAgentsCall(toolName: string, outerArgs: ToolArgs) {
+  const wrapped = toolName === "call_mcp_tool";
+  if (wrapped && outerArgs.ServerName !== "dynamic_agents") return;
+  const op = wrapped ? text(outerArgs.ToolName) : DYNAMIC_TOOL.exec(toolName)?.[1];
+  if (!op || !WORKER_OPS.has(op)) return;
+  let args = wrapped ? outerArgs.Arguments : outerArgs;
+  if (typeof args === "string") {
+    try {
+      args = JSON.parse(args);
+    } catch {
+      args = {};
+    }
+  }
+  const innerArgs = args && typeof args === "object" ? (args as ToolArgs) : {};
+  return { op, innerArgs, outerArgs };
+}
+
+function workerResult(call: ToolCallView): ToolArgs {
+  let fragment = "";
+  for (const raw of [call.output, call.summary]) {
+    if (!raw?.trimStart().startsWith("{")) continue;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      if (raw.length > fragment.length) fragment = raw;
+    }
+  }
+  // 途中で切れた応答では閉じ引用符まで残った値だけを同じオブジェクト内で拾う。
+  const fields = (part: string): ToolArgs =>
+    Object.fromEntries(
+      Array.from(part.matchAll(/(?:^|[,{])\s*"(job_id|state|provider|model|effort)"\s*:\s*"([^"\\]+)"/g), (m) => [m[1], m[2]]),
+    );
+  const jobs = /"jobs"\s*:\s*\[/.exec(fragment);
+  if (!jobs) return fields(fragment);
+  return { jobs: fragment.slice(jobs.index + jobs[0].length).split(/[{}]/).map(fields) };
+}
+
+function applyWorkerCall(
+  dynamic: NonNullable<ReturnType<typeof parseDynamicAgentsCall>>,
+  result: ToolArgs,
+  call: ToolCallView,
+  workers: Map<string, TrackedSubagent>,
+  tracked: TrackedState,
+  turnId: string,
+  startedAtMs?: number,
+  at?: number,
+) {
+  const { op, innerArgs, outerArgs } = dynamic;
+  const launch = op === "start_worker" || op === "focused_audit";
+  const failed = call.status === "error" || result.isError === true || result.status === "error";
+  if (!launch && (call.status !== "ok" || failed)) return;
+
+  const list: ToolArgs[] | undefined = op === "worker_status" && Array.isArray(result.jobs) ? result.jobs : undefined;
+  for (const job of list ?? [result]) {
+    if (!job || (list && !text(job.state))) continue;
+    const id = list ? text(job.job_id) : text(innerArgs.job_id) ?? text(job.job_id);
+    if (!launch && !id) continue;
+    const key = id ? "job:" + id : "call:" + call.callId;
+    let entry = workers.get(key);
+    if (launch) {
+      const provider = text(job.provider) ?? text(innerArgs.provider);
+      const previous = entry?.row;
+      const row: AgentRow = {
+        id: "dynamic_agents:" + key,
+        title: text(innerArgs.toolSummary) ?? text(outerArgs.toolSummary) ?? text(innerArgs.owner) ??
+          (op === "focused_audit" ? op : text(innerArgs.decision_id) ?? previous?.title ?? "dynamic_agents"),
+        driverId: provider === "codex" ? "acp:codex" : provider === "antigravity" ? "acp:agy" : previous?.driverId ?? "",
+        model: text(job.model) ?? text(innerArgs.model) ?? previous?.model,
+        effort: text(job.effort) ?? text(innerArgs.effort) ?? previous?.effort,
+        status: previous?.status ?? "running",
+        startedAtMs: previous?.startedAtMs ?? startedAtMs,
+        finishedAtMs: previous?.finishedAtMs,
+        timeline: {},
+      };
+      if (entry) {
+        entry.row = row;
+      } else {
+        entry = { row, turnId, sourceTool: "dynamic_agents", trackingIds: new Set(), done: false };
+        workers.set(key, entry);
+        tracked.entries.push(entry);
+        tracked.pendingCount++;
+      }
+    }
+    if (!entry) continue;
+    if (op === "continue_worker") {
+      if (entry.done) tracked.pendingCount++;
+      entry.done = false;
+      entry.turnId = turnId;
+      entry.row = { ...entry.row, status: "running", startedAtMs, finishedAtMs: undefined };
+    }
+    if (entry.done) continue;
+    const state = failed ? "failed" : op === "stop_worker" || call.status === "cancelled" ? "cancelled" : job.state;
+    if (state === "completed" || state === "failed") finishTracked(tracked, entry, state, at);
+    else if (state === "stopped" || state === "cancelled") finishTracked(tracked, entry, "cancelled", at);
+    else if (state === "approval_pending" || state === "input_pending") entry.row.status = "waiting_gate";
+    else if (state === "starting" || state === "running") entry.row.status = "running";
+  }
+}
+
 type SubagentSourceTool = "invoke_subagent" | "swarm" | "agent" | "shell";
 
 function isRelevantTool(call: ToolCallView): boolean {
   const name = call.toolName;
+  if (name === "call_mcp_tool" || DYNAMIC_TOOL.test(name)) return true;
   if (TASK_TOOL_NAMES.has(name) || SUBAGENT_TOOL_NAMES.has(name) || LIFECYCLE_TOOL_NAMES.has(name)) {
     return true;
   }
@@ -304,7 +409,7 @@ function describeSubagent(
 interface TrackedSubagent {
   row: AgentRow;
   turnId: string;
-  sourceTool: SubagentSourceTool;
+  sourceTool: SubagentSourceTool | "dynamic_agents";
   trackingIds: Set<string>;
   swarmName?: string;
   done: boolean;
@@ -321,6 +426,8 @@ type TurnDigestEntry =
       kind: "tool";
       call: ToolCallView;
       args: ToolArgs;
+      dynamic?: ReturnType<typeof parseDynamicAgentsCall>;
+      result?: ToolArgs;
       startedAtMs?: number;
       updatedAtMs?: number;
       subagent: ReturnType<typeof describeSubagent>;
@@ -355,6 +462,7 @@ function getTurnDigest(turn: TurnView): TurnDigest {
     if (!call || !isRelevantTool(call)) continue;
     hasTools = true;
     const args = parseArgs(call);
+    const dynamic = parseDynamicAgentsCall(call.toolName, args);
     const subagent = describeSubagent(call, args);
     const launch = subagent && call.status === "ok" ? isAsyncSubagentLaunch(subagent.sourceTool, call, args) : undefined;
     const trackingIds =
@@ -363,6 +471,8 @@ function getTurnDigest(turn: TurnView): TurnDigest {
       kind: "tool",
       call,
       args,
+      dynamic,
+      result: dynamic ? workerResult(call) : undefined,
       startedAtMs: part.startedAtMs,
       updatedAtMs: part.updatedAtMs,
       subagent,
@@ -584,6 +694,7 @@ export function extractTimelineSubagentsAndTasks(
   const active: AgentRow[] = [];
   const past: AgentRow[] = [];
   const tracked: TrackedState = { entries: [], pendingCount: 0 };
+  const workers = new Map<string, TrackedSubagent>();
   const linked = new Set<string>();
   const peerId = activeSession && parsePeerScopedId(activeSession.session_id)?.peerId;
   const isImportSession = activeSession?.driver_id.startsWith("import:") ?? false;
@@ -654,6 +765,11 @@ export function extractTimelineSubagentsAndTasks(
         continue;
       }
       const { call, args, subagent, launch, trackingIds } = entry;
+      if (entry.dynamic && entry.result) {
+        applyWorkerCall(entry.dynamic, entry.result, call, workers, tracked, item.turnId,
+          entry.startedAtMs ?? turn.startedAtMs, entry.updatedAtMs);
+        continue;
+      }
       applyTaskCall(call, args, item.turnId);
       applyLifecycleTool(call, args, tracked, entry.updatedAtMs ?? entry.startedAtMs);
       if (!subagent) continue;
@@ -726,7 +842,7 @@ export function extractTimelineSubagentsAndTasks(
       continue;
     }
     // 親ターンの正常終了後も、追跡可能な子は後続の終了通知を待つ。
-    const untrackable = entry.trackingIds.size === 0 && !entry.swarmName;
+    const untrackable = entry.sourceTool !== "dynamic_agents" && entry.trackingIds.size === 0 && !entry.swarmName;
     const claudeInterrupted =
       activeSession?.driver_id === "claude-cli" &&
       (originTurn?.stopReason === "cancelled" || originTurn?.stopReason === "error");

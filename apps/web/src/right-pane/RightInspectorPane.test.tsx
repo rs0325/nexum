@@ -787,6 +787,103 @@ describe("RightInspectorPane", () => {
     expect(setIntervalSpy).not.toHaveBeenCalled();
   });
 
+  describe("dynamic_agents のワーカー", () => {
+    const extract = (events: TimedEvent[]) =>
+      extractTimelineSubagentsAndTasks(timelineOf(events), runningParent, new Set(["p"]));
+    const start = (id: string, state = "starting") => [
+      requested(id, "dynamic_agents/start_worker", { owner: id }, NOW - 5000),
+      completed(id, NOW - 4000, JSON.stringify({ job_id: id, state })),
+    ];
+
+    it("各ドライバーの起動を表示し、経路選択と他サーバーを除外する", () => {
+      const args = { owner: "監査" };
+      const wrapper = { ServerName: "dynamic_agents", ToolName: "focused_audit", Arguments: args };
+      const { container } = renderTimeline([
+        requested("a", "mcp_dynamic_agents_start_worker", { decision_id: "設計" }),
+        completed("a", NOW, '{"state":"starting"}'),
+        requested("b", "call_mcp_tool", wrapper),
+        completed("b"),
+        requested("c", "call_mcp_tool", { ...wrapper, Arguments: JSON.stringify(args), toolSummary: "検証" }),
+        completed("c"),
+        requested("d", "mcp__dynamic_agents__focused_audit", {}),
+        completed("d"),
+        requested("e", "mcp:dynamic_agents:start_worker", { toolSummary: "調査" }),
+        completed("e"),
+        ...start("実装", "running"),
+        requested("f", "dynamic_agents/route_task", {}),
+        requested("g", "call_mcp_tool", { ...wrapper, ServerName: "other" }),
+      ]);
+      expect(pillOf(container)).toBe("6");
+      for (const title of ["設計", "監査", "検証", "focused_audit", "調査", "実装"]) {
+        expect(screen.getByText(title)).toBeTruthy();
+      }
+    });
+
+    it("切れた要約のジョブを待機、再開、完了まで追跡する", () => {
+      const summary = JSON.stringify({
+        job_id: "worker-1", state: "approval_pending", provider: "codex", model: "gpt-5", effort: "high", detail: "x".repeat(200),
+      }).slice(0, 200);
+      const events = [requested("a", "dynamic_agents/start_worker", {}), completed("a", NOW, summary)];
+      expect(extract(events).active).toMatchObject([
+        { status: "waiting_gate", driverId: "acp:codex", model: "gpt-5", effort: "high" },
+      ]);
+      const args = { job_id: "worker-1" };
+      events.push(requested("b", "dynamic_agents/reply_worker_request", args), completed("b", NOW, '{"state":"running"}'));
+      expect(extract(events).active[0].status).toBe("running");
+      events.push(requested("c", "dynamic_agents/poll_worker", args), completed("c", NOW + 1000, '{"state":"completed"}'));
+      expect(extract(events)).toMatchObject({ active: [], past: [{ status: "completed", finishedAtMs: NOW + 1000 }] });
+    });
+
+    it("複数ジョブの状態を個別に照合し、不完全な組を無視する", () => {
+      const events = [
+        ...start("a"), ...start("b"), ...start("c"),
+        requested("list", "dynamic_agents/worker_status", {}),
+      ];
+      const summary = '{"jobs":[{"job_id":"b","state":"failed"},{"job_id":"a","state":"input_pending"},{"job_id":"c"},{"state":"completed"}]}';
+      for (const raw of [summary, summary.slice(0, -2)]) {
+        expect(extract([...events, completed("list", NOW, raw)])).toMatchObject({
+          active: [{ title: "a", status: "waiting_gate" }, { title: "c", status: "running" }],
+          past: [{ title: "b", status: "failed", finishedAtMs: NOW }],
+        });
+      }
+    });
+
+    it("途中で切れたジョブ ID や起動時の呼び出し ID から停止対象を推測しない", () => {
+      const events = [
+        requested("a", "dynamic_agents/start_worker", {}),
+        completed("a", NOW, '{"job_id":"worker'),
+        requested("stop", "dynamic_agents/stop_worker", { job_id: "a" }),
+        completed("stop"),
+        requested("poll", "dynamic_agents/poll_worker", { job_id: "worker" }),
+        completed("poll", NOW, '{"state":"completed"}'),
+      ];
+      expect(extract(events)).toMatchObject({ active: [{ status: "running" }], past: [] });
+    });
+
+    it("同期完了後に同じジョブを重複なく再開し、停止成功時だけ終了する", () => {
+      const args = { job_id: "a" };
+      const events = [
+        ...start("a", "completed"), ...start("b", "failed"),
+        requested("again", "dynamic_agents/start_worker", { ...args, provider: "antigravity" }),
+        completed("again"),
+      ];
+      expect(extract(events).past).toMatchObject([{ status: "completed", driverId: "acp:agy" }, { status: "failed" }]);
+      events.push(requested("resume", "dynamic_agents/continue_worker", args), completed("resume"));
+      events.push(requested("stop", "dynamic_agents/stop_worker", args));
+      for (const result of [
+        completed("stop", NOW, '{"isError":true}'),
+        { kind: "tool_call_completed", turn_id: "t1", call_id: "stop", is_error: true, at: NOW } as TimedEvent,
+      ]) {
+        const { active, past } = extract([...events, result]);
+        expect(active).toMatchObject([{ status: "running", finishedAtMs: undefined }]);
+        expect(past).toHaveLength(1);
+      }
+      expect(extract([...events, completed("stop")])).toMatchObject({
+        active: [], past: [{ status: "cancelled", finishedAtMs: NOW }, { status: "failed" }],
+      });
+    });
+  });
+
   it("TodoWrite と同期 Agent・非同期 invoke_subagent を表示し、稼働中は経過時間つき、完了分は折りたたみに入れる", () => {
     vi.useFakeTimers({ now: NOW, toFake: ["Date", "setInterval", "clearInterval"] });
     const { container } = renderTimeline([
