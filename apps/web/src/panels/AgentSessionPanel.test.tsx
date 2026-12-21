@@ -753,6 +753,46 @@ describe("AgentSessionPanel", () => {
       expect(items()[1].querySelector(".turn-meta")).toBeTruthy();
     });
 
+    it("後続送信中も別ターンの開始後も先行の作業とツールを開いたままにする", async () => {
+      const pending = deferred<unknown>();
+      const { store, emit } = await mountRunning({ "session.send_turn": () => pending.promise }, false);
+      emit(agentEvent({ kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "Bash", arguments_json: "{}" }));
+      const tool = screen.getByRole("button", { name: /^Bash/ });
+      const group = document.querySelector(".work-group-toggle")!;
+      let sending: Promise<void>;
+      act(() => {
+        sending = store.sendTurn("s1", "後続");
+      });
+      expect(group.getAttribute("aria-expanded")).toBe("true");
+      expect(tool.getAttribute("aria-expanded")).toBe("true");
+      await act(async () => {
+        pending.resolve({});
+        await sending;
+      });
+      emit(agentEvent({ kind: "turn_started", turn_id: "t2" }));
+      expect(group.getAttribute("aria-expanded")).toBe("true");
+      expect(tool.getAttribute("aria-expanded")).toBe("true");
+    });
+
+    it("セッションが idle でも最新ターンの実行中は通常送信を待機させる", async () => {
+      const { store, prompt, callsOf, emit } = await mountRunning({}, false);
+      emit({ type: "session_updated", session: session("s1", "claude-cli") });
+      send(prompt, "後続");
+      expect(callsOf("session.send_turn")).toHaveLength(0);
+      expect(store.getState().queuedPrompts.s1?.map((item) => item.prompt)).toEqual(["後続"]);
+    });
+
+    it("通常送信の conflict は入力を待機キューに残し、正常終了後に再送する", async () => {
+      const rpc = vi.fn().mockRejectedValueOnce(conflict()).mockResolvedValue({});
+      const { prompt, store, emit } = await mount("claude-cli", { handlers: { "session.send_turn": rpc } });
+      send(prompt, "追加");
+      await waitFor(() => expect(store.getState().queuedPrompts.s1?.map((item) => item.prompt)).toEqual(["追加"]));
+      expect(prompt.value).toBe("");
+      emit(agentEvent({ kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }));
+      await waitFor(() => expect(rpc).toHaveBeenCalledTimes(2));
+      expect(store.getState().queuedPrompts.s1).toBeUndefined();
+    });
+
     it("非対応ドライバーと、先に待機中のプロンプトがある場合は従来どおり待機キューへ積む", async () => {
       const unsupported = await mountRunning({}, false);
       send(unsupported.prompt, "待機");
@@ -1636,6 +1676,39 @@ describe("AgentSessionPanel", () => {
     fireEvent.click(toggle);
     act(() => store.onEnvelope(live(21, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" })));
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("idle でも次ターン返信型の質問だけを回答待ちとし、他の未完了ツールと区別する", async () => {
+    await mount("claude-cli", {
+      overrides: { status: "idle" },
+      events: [
+        persisted(1, { kind: "turn_started", turn_id: "t1" }),
+        persisted(2, { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "Bash", arguments_json: "{}" }),
+        persisted(3, { kind: "tool_call_requested", turn_id: "t1", call_id: "c2", tool_name: "acp:ask_question", arguments_json: "{}" }),
+        persisted(4, { kind: "text_delta", turn_id: "t1", delta: "確認してください" }),
+        persisted(5, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+      ],
+      handlers: {
+        "attention.list": () => ({
+          items: [{
+            attention_id: "a1",
+            workspace_id: "w1",
+            session_id: "s1",
+            turn_id: "t1",
+            kind: "clarification_question",
+            status: "pending",
+            title: "確認",
+            payload_json: JSON.stringify({ reply_as_turn: true, tool_call_id: "c2" }),
+            options: [],
+            blocked_downstream_count: 0,
+            created_at_ms: 3,
+          }],
+        }),
+      },
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "回答待ち（ツール 2 件）" }));
+    expect(screen.getByRole("button", { name: /^Bash.*未完了/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^acp:ask_question.*回答待ち/ })).toBeTruthy();
   });
 
   it("ツール要求の後に本文が流れても回答待ち表示を維持する", async () => {

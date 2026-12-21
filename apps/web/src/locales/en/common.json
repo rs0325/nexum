@@ -154,6 +154,7 @@
     "toolArguments": "Arguments",
     "toolOutput": "Output",
     "toolRunning": "Running",
+    "toolIncomplete": "Incomplete",
     "toolOk": "Succeeded",
     "toolError": "Error",
     "usage": "{{input}} input / {{output}} output tokens",

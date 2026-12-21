@@ -154,6 +154,7 @@
     "toolArguments": "引数",
     "toolOutput": "出力",
     "toolRunning": "実行中",
+    "toolIncomplete": "未完了",
     "toolOk": "成功",
     "toolError": "エラー",
     "usage": "入力 {{input}} / 出力 {{output}} トークン",
