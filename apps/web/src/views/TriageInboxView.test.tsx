@@ -1,5 +1,5 @@
 import type { AttentionItem, PeerGroupStatusResult, SessionSummary } from "@nexum/rpc-types";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import brand from "virtual:nexum-brand";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
@@ -59,6 +59,8 @@ async function setup(
         return { drivers: [] };
       case "session.list":
         return { sessions };
+      case "session.events":
+        return { events: [], has_more: false };
       case "pty.list":
         return { ptys: [] };
       case "attention.list":
@@ -84,10 +86,13 @@ async function setup(
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   const view = render(
-    <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
+    <CoreProvider value={{ store, connection: { callRpc: rpc } as DaemonConnection }}>
       <TriageInboxView onOpenSession={onOpenSession} />
     </CoreProvider>,
   );
+  await waitFor(() => {
+    expect(view.container.querySelector(".inbox-detail-pane > article, .inbox-detail-pane > .panel-placeholder")).toBeTruthy();
+  });
   return { store, resolved, view };
 }
 
@@ -473,6 +478,8 @@ describe("TriageInboxView", () => {
     });
 
     expect(within(listPane()).getByText("背景調査セッション")).toBeTruthy();
+    await act(async () => store.ensureSessionEvents("s_bg"));
+    expect(detail().querySelector("p.inbox-description")).toBeTruthy();
     expect(within(detail()).getByText("返答待ち")).toBeTruthy();
 
     fireEvent.click(within(detail()).getByRole("button", { name: "セッションを開く" }));
@@ -484,9 +491,20 @@ describe("TriageInboxView", () => {
       store.onEnvelope({
         seq_id: 3,
         timestamp_ms: Date.now(),
+        event: { type: "agent_event", session_id: "s_bg", event: { kind: "turn_started", turn_id: "t1" } },
+      });
+      store.onEnvelope({
+        seq_id: 4,
+        timestamp_ms: Date.now(),
+        event: { type: "agent_event", session_id: "s_bg", event: { kind: "text_delta", turn_id: "t1", delta: "**完了**" } },
+      });
+      store.onEnvelope({
+        seq_id: 5,
+        timestamp_ms: Date.now(),
         event: { type: "agent_event", session_id: "s_bg", event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" } },
       });
     });
+    expect((await screen.findByText("完了")).closest(".inbox-rich-description strong")).toBeTruthy();
     expect(within(detail()).getByText("返答待ち")).toBeTruthy();
     fireEvent.click(within(detail()).getByRole("button", { name: "確認済みにする" }));
     expect(store.getState().unreadReplySessions).toEqual({});
@@ -577,6 +595,25 @@ describe("TriageInboxView", () => {
     expect(screen.queryByText("項目を選択してください。")).toBeNull();
   });
 
+  it("一覧は一行のテキストにし、詳細では生 HTML と危険なリンクを無効にする", async () => {
+    await setup([
+      attention("md", {
+        title: "**確認**\n[資料](https://example.org)",
+        description: "**説明** [資料](https://example.org) [危険](javascript:alert(1))\n\n<script>alert(1)</script>\n\n<div>本文</div>",
+      }),
+    ]);
+    const card = listPane().querySelector("button.inbox-item")!;
+    expect(card.querySelector(".inbox-item-title")?.textContent?.trim()).toBe("確認 資料");
+    expect(card.querySelector("a, button")).toBeNull();
+    const body = detail().querySelector(".inbox-rich-description")!;
+    expect(body.querySelector("strong")?.textContent).toBe("説明");
+    expect(body.querySelector("script, a[href^='javascript:']")).toBeNull();
+    expect(body.textContent).toContain("<script>alert(1)</script>");
+    expect(body.textContent).toContain("<div>本文</div>");
+    expect(body.querySelector(".rm-blocked-link")?.textContent).toContain("危険");
+    expect(body.querySelector("a.rm-link")?.textContent).toBe("資料");
+  });
+
   it("確認質問では AskUserQuestion 等の内部 payload_json を生 JSON 表示せず、選択肢の説明を読みやすく表示する", async () => {
     const { resolved } = await setup([
       attention("ask_1", {
@@ -591,7 +628,7 @@ describe("TriageInboxView", () => {
           question: { header: "水車", question: "水車を回せるようにしますか？" },
         }),
         options: [
-          { option_id: "no", label: "回らない (推奨)", description: "流れのある水のみで回転します", tone: "approve_once" },
+          { option_id: "no", label: "回らない (推奨)", description: "**流れのある水のみで回転します**", tone: "approve_once" },
           { option_id: "yes", label: "回る", description: "静水面でも回転を許可します", tone: "neutral" },
         ],
       }),
@@ -601,7 +638,9 @@ describe("TriageInboxView", () => {
     expect(detail().textContent).not.toContain("request_id");
     expect(detail().textContent).not.toContain("AskUserQuestion");
     expect(within(detail()).getByText("Question 1/3")).toBeTruthy();
-    expect(within(detail()).getByText("流れのある水のみで回転します")).toBeTruthy();
+    expect(detail().querySelector(".inbox-rich-option-desc strong")?.textContent).toBe("流れのある水のみで回転します");
+    expect(detail().querySelectorAll(".rm-toolbar")).toHaveLength(1);
+    expect(detail().querySelector(".inbox-rich-option-desc .rm-toolbar")).toBeNull();
     expect(within(detail()).getByText("静水面でも回転を許可します")).toBeTruthy();
 
     fireEvent.click(within(detail()).getByRole("button", { name: /回らない \(推奨\)/ }));

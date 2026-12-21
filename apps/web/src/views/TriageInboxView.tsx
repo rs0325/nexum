@@ -1,11 +1,12 @@
 import "./triage-inbox.css";
 import type { AttentionDecision, AttentionItem, SessionSummary } from "@nexum/rpc-types";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import brand from "virtual:nexum-brand";
 import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent, usesApproval } from "../components/attention";
 import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
+import { markdownToPlainText } from "../rich-message/clipboardFormatters";
 import {
   selectAnySession,
   selectAnyWorkspace,
@@ -15,6 +16,10 @@ import {
   type SessionTimeline,
 } from "../core-store";
 import { extractAttentionDetails, type AttentionDetailView } from "./attentionPayload";
+
+const loadRichMessage = () => import("../rich-message/RichMessageView");
+const RichMessageView = lazy(async () => ({ default: (await loadRichMessage()).RichMessageView }));
+const LinkActionProvider = lazy(async () => ({ default: (await loadRichMessage()).LinkActionContext.Provider }));
 
 const ALL_WORKSPACES = "";
 const REPLY_ID_PREFIX = "reply:";
@@ -262,7 +267,11 @@ function ReadyReplyDetail({
           {modelInfo ? ` · ${modelInfo}` : ""} · <Elapsed since={completedAtMs} now={now} />
         </span>
       </header>
-      <p className="inbox-description">{preview ?? t("inbox.replyCompletedHint")}</p>
+      {preview === null ? (
+        <p className="inbox-description">{t("inbox.replyCompletedHint")}</p>
+      ) : (
+        <RichMessageView text={preview} defaultMode="preview" className="inbox-rich-description" />
+      )}
       <div className="inbox-reply-actions">
         {onOpenSession && (
           <button
@@ -344,7 +353,7 @@ function AttentionDetail({
         )}
       </header>
       {item.description && !payloadDetails?.hideRawJsonDescription && (
-        <p className="inbox-description">{item.description}</p>
+        <RichMessageView text={item.description} defaultMode="preview" className="inbox-rich-description" />
       )}
       {payloadDetails && <AttentionStructuredPayload key={item.attention_id} details={payloadDetails} />}
       {error && (
@@ -370,7 +379,14 @@ function AttentionDetail({
                     return (
                       <div key={`${option.option_id}:${index}`} className="inbox-option-note">
                         <dt>{label}</dt>
-                        <dd>{option.description}</dd>
+                        <dd>
+                          <RichMessageView
+                            text={option.description!}
+                            defaultMode="preview"
+                            showToolbar={false}
+                            className="inbox-rich-option-desc"
+                          />
+                        </dd>
                       </div>
                     );
                   })}
@@ -409,7 +425,7 @@ export default function TriageInboxView({
   onOpenSession?: (workspaceId: string, sessionId: string) => void;
 }) {
   const { t } = useTranslation();
-  const { store } = useCore();
+  const { store, connection } = useCore();
   const sorted = useCoreState(selectSortedAttentionItems);
   const unreadReplySessions = useCoreState((s) => s.unreadReplySessions);
   const workspaces = useCoreState((s) => s.workspaces);
@@ -489,6 +505,11 @@ export default function TriageInboxView({
   const exactReply = replyItems.find((entry) => entry.id === selectedId);
   const selectedAttention = exactAttention ?? (exactReply ? undefined : items[0]);
   const selectedReply = exactReply ?? (!selectedAttention ? replyItems[0] : undefined);
+  const selection = selectedAttention ?? selectedReply?.session;
+  const workspaceId = selection?.workspace_id;
+  const sessionId = selection?.session_id;
+  const session = useCoreState((s) => sessionId ? selectAnySession(s, sessionId) : undefined);
+  const workspace = useCoreState((s) => workspaceId ? selectAnyWorkspace(s, workspaceId) : undefined);
   const activeSelectionId = selectedAttention?.attention_id ?? selectedReply?.id ?? null;
   const { clearError } = action;
 
@@ -628,7 +649,7 @@ export default function TriageInboxView({
                 >
                   <span className="inbox-item-title">
                     <span className="tone-dot" data-tone={item.status === "pending" ? "attention" : "idle"} />
-                    {item.title}
+                    {markdownToPlainText(item.title).replace(/\s+/g, " ").trim()}
                   </span>
                   <span className="inbox-item-sub">
                     {t(`attention.kind.${item.kind}`)} ·{" "}
@@ -697,31 +718,42 @@ export default function TriageInboxView({
             {pendingCount > 0 && <span className="inbox-expand-count">{pendingCount}</span>}
           </button>
         )}
-        {selectedAttention ? (
-          <AttentionDetail
-            key={selectedAttention.attention_id}
-            item={selectedAttention}
-            pending={action.pending}
-            error={action.error}
-            now={now}
-            onDecide={(decision) => decide(selectedAttention, decision)}
-            onDismiss={() => void dismiss(selectedAttention)}
-            onOpenSession={handleOpenSession}
-            onBack={() => setShowDetail(false)}
-          />
-        ) : selectedReply ? (
-          <ReadyReplyDetail
-            key={selectedReply.id}
-            session={selectedReply.session}
-            completedAtMs={selectedReply.completedAtMs}
-            now={now}
-            onOpenSession={handleOpenSession}
-            onMarkRead={() => handleMarkRead(selectedReply.session.session_id)}
-            onBack={() => setShowDetail(false)}
-          />
-        ) : (
-          <p className="panel-placeholder">{t("inbox.noSelection")}</p>
-        )}
+        <Suspense fallback={null}>
+          <LinkActionProvider
+            value={{
+              rpc: connection.callRpc,
+              workspaceId,
+              workspaceRoot: session?.worktree_path ?? session?.target.working_dir ?? workspace?.root_path,
+              sessionId,
+            }}
+          >
+            {selectedAttention ? (
+              <AttentionDetail
+                key={selectedAttention.attention_id}
+                item={selectedAttention}
+                pending={action.pending}
+                error={action.error}
+                now={now}
+                onDecide={(decision) => decide(selectedAttention, decision)}
+                onDismiss={() => void dismiss(selectedAttention)}
+                onOpenSession={handleOpenSession}
+                onBack={() => setShowDetail(false)}
+              />
+            ) : selectedReply ? (
+              <ReadyReplyDetail
+                key={selectedReply.id}
+                session={selectedReply.session}
+                completedAtMs={selectedReply.completedAtMs}
+                now={now}
+                onOpenSession={handleOpenSession}
+                onMarkRead={() => handleMarkRead(selectedReply.session.session_id)}
+                onBack={() => setShowDetail(false)}
+              />
+            ) : (
+              <p className="panel-placeholder">{t("inbox.noSelection")}</p>
+            )}
+          </LinkActionProvider>
+        </Suspense>
       </section>
     </div>
   );
