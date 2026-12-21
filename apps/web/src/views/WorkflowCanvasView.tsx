@@ -38,6 +38,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { setCanvasDotGrid } from "../appearance/appearanceActions";
 import { activeBackgroundSlot, useAppearanceSettings } from "../appearance/appearanceStore";
+import { formQuestions } from "./attentionQuestions";
 import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent, usesApproval } from "../components/attention";
 import { Icon } from "../components/icons";
 import { ModelIcon } from "../components/ModelIcon";
@@ -269,7 +270,7 @@ function NodeAttention({ item }: { item: AttentionItem }) {
         <button type="button" className="button attention-button" onClick={() => actions.openInbox(item.attention_id)}>
           {t("canvas.openSecretInInbox")}
         </button>
-      ) : !usesApproval(item) && item.options.length === 0 ? (
+      ) : formQuestions(item) || (!usesApproval(item) && item.options.length === 0) ? (
         <button type="button" className="button attention-button" onClick={() => actions.openInbox(item.attention_id)}>
           {t("canvas.replyInInbox")}
         </button>

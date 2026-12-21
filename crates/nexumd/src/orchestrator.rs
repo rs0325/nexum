@@ -2012,10 +2012,13 @@ impl SessionOrchestrator {
                     }
                     (
                         AttentionKind::AgentTask,
-                        AttentionDecision::Approve
-                        | AttentionDecision::ApproveAlways
-                        | AttentionDecision::SelectOption { .. },
+                        AttentionDecision::Approve | AttentionDecision::ApproveAlways,
                     ) => Some(decision.to_safe_resolution_summary(item.kind)),
+                    (AttentionKind::AgentTask, AttentionDecision::SelectOption { option_id })
+                        if option_id == "acknowledge" || !is_reply_as_turn_attention(&item) =>
+                    {
+                        Some(decision.to_safe_resolution_summary(item.kind))
+                    }
                     _ => None,
                 };
 
@@ -2059,9 +2062,7 @@ impl SessionOrchestrator {
                             .ok_or_else(|| {
                                 OrchestratorError::new(
                                     ErrorCode::InvalidParams,
-                                    format!(
-                                        "unknown option_id '{option_id}' for clarification_question"
-                                    ),
+                                    format!("unknown option_id '{option_id}' for reply"),
                                 )
                             })?;
                         (
@@ -5430,12 +5431,26 @@ async fn maybe_create_assistant_request_attention(
         title: detected.title,
         description: Some(detected.description),
         payload_json: Some(payload_json),
-        options: vec![AttentionOption {
-            option_id: "acknowledge".to_owned(),
-            label: "Acknowledge".to_owned(),
-            description: None,
-            tone: AttentionOptionTone::ApproveOnce,
-        }],
+        options: if detected.options.is_empty() {
+            vec![AttentionOption {
+                option_id: "acknowledge".to_owned(),
+                label: "Acknowledge".to_owned(),
+                description: None,
+                tone: AttentionOptionTone::ApproveOnce,
+            }]
+        } else {
+            detected
+                .options
+                .into_iter()
+                .enumerate()
+                .map(|(idx, opt)| AttentionOption {
+                    option_id: format!("opt_{idx}"),
+                    label: opt.label,
+                    description: opt.description,
+                    tone: AttentionOptionTone::Neutral,
+                })
+                .collect()
+        },
         blocked_downstream_count: 0,
         resolution_summary: None,
         created_at_ms: unix_time_ms(),
@@ -5939,6 +5954,8 @@ mod tests {
             "修正を反映しました。実機確認をお願いします。".to_owned(),
             "方式 A と方式 B のどちらにしますか？".to_owned(),
             "完了しました。他にあればお知らせください。".to_owned(),
+            "どちらにしますか？\n- 方式甲：短期\n- 方式乙：長期".to_owned(),
+            "完了しました。".to_owned(),
         ])));
         let received_prompts = Arc::new(StdMutex::new(Vec::<String>::new()));
         let driver = Arc::new(ScriptedReplyDriver {
@@ -6110,6 +6127,29 @@ mod tests {
             .await
             .expect("list pending 4");
         assert!(pending_4.is_empty());
+
+        orchestrator
+            .send_turn("ses_req", "候補を教えて".to_owned())
+            .await
+            .unwrap();
+        wait_until_idle(&storage, "ses_req").await;
+        let pending = storage
+            .list_attention_items(None, Some("ses_req"), Some(AttentionStatus::Pending), 10)
+            .await
+            .unwrap();
+        assert_eq!(pending[0].options[1].description.as_deref(), Some("長期"));
+        let resolved = orchestrator
+            .resolve_attention(
+                &pending[0].attention_id,
+                AttentionDecision::SelectOption {
+                    option_id: "opt_1".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, AttentionStatus::Resolved);
+        wait_until_idle(&storage, "ses_req").await;
+        assert_eq!(received_prompts.lock().unwrap().last().unwrap(), "方式乙");
 
         orchestrator.shutdown_all().await;
         storage.close().await;

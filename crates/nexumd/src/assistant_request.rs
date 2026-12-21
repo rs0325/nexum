@@ -44,6 +44,13 @@ pub struct DetectedAssistantRequest {
     pub title: String,
     /// 最大 280 文字の末尾要約。
     pub description: String,
+    pub options: Vec<ExtractedChoiceOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedChoiceOption {
+    pub label: String,
+    pub description: Option<String>,
 }
 
 const TAIL_WINDOW_MAX_LINES: usize = 8;
@@ -193,6 +200,7 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
                 let description =
                     build_description(&summary_fragments, sentence, Some(&primary_cmd));
                 return Some(DetectedAssistantRequest {
+                    options: Vec::new(),
                     category: AssistantRequestCategory::CommandExecution,
                     title,
                     description,
@@ -210,6 +218,7 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
             let title = build_title(AssistantRequestCategory::Verification, sentence);
             let description = build_description(&summary_fragments, sentence, None);
             return Some(DetectedAssistantRequest {
+                options: Vec::new(),
                 category: AssistantRequestCategory::Verification,
                 title,
                 description,
@@ -226,6 +235,7 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
             let title = build_title(AssistantRequestCategory::UserAction, sentence);
             let description = build_description(&summary_fragments, sentence, None);
             return Some(DetectedAssistantRequest {
+                options: Vec::new(),
                 category: AssistantRequestCategory::UserAction,
                 title,
                 description,
@@ -242,6 +252,7 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
             let title = build_title(AssistantRequestCategory::DecisionOrQuestion, sentence);
             let description = build_description(&summary_fragments, sentence, None);
             return Some(DetectedAssistantRequest {
+                options: extract_choices(trimmed),
                 category: AssistantRequestCategory::DecisionOrQuestion,
                 title,
                 description,
@@ -250,6 +261,139 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
     }
 
     None
+}
+
+fn choice_signal(line: &str) -> bool {
+    let text = mask_quoted_and_inline_code(line).to_ascii_lowercase();
+    [
+        "どちら",
+        "どれ",
+        "どの案",
+        "どの方式",
+        "どの方針",
+        "いずれか",
+        "選んで",
+        "選択",
+        "番号で",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+        || text
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|word| matches!(word, "which" | "choose" | "select" | "prefer"))
+}
+
+fn list_entry(line: &str) -> Option<(char, &str)> {
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let marker = rest.chars().next()?;
+    if !matches!(
+        (rest.len() == line.len(), marker),
+        (true, '-' | '*' | '+') | (false, '.' | ')' | '、' | '）')
+    ) {
+        return None;
+    }
+    let body = &rest[marker.len_utf8()..];
+    if marker.is_ascii() && !body.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some((marker, body.trim()))
+}
+
+fn parse_choice(body: &str) -> Option<ExtractedChoiceOption> {
+    if body.chars().count() > 200 || is_completion_report_only(body) {
+        return None;
+    }
+    let (label, description) = [":", "：", " — ", " - "]
+        .into_iter()
+        .filter_map(|sep| body.split_once(sep))
+        .min_by_key(|(label, _)| label.len())
+        .map_or((body, None), |(l, d)| {
+            (l.trim(), Some(d.trim()).filter(|s| !s.is_empty()))
+        });
+    if label.is_empty()
+        || label.chars().count() > 80
+        || looks_like_command(label.trim_matches('`'))
+        || description.is_some_and(|s| {
+            looks_like_command(s.trim_matches('`')) || is_completion_report_only(s)
+        })
+    {
+        return None;
+    }
+    Some(ExtractedChoiceOption {
+        label: label.to_owned(),
+        description: description.map(str::to_owned),
+    })
+}
+
+fn extract_choices(content: &str) -> Vec<ExtractedChoiceOption> {
+    // ウィンドウより前に始まったフェンスと長いリストも途中から拾わない。
+    let start = content.lines().count().saturating_sub(16);
+    let mut fence = None;
+    let mut tail = Vec::new();
+    let cutoff = content
+        .char_indices()
+        .rev()
+        .nth(TAIL_WINDOW_MAX_CHARS - 1)
+        .map_or(0, |(i, _)| i);
+    let mut offset = 0;
+    for (i, line) in content.split_inclusive('\n').enumerate() {
+        let text = line.trim();
+        let visible = if let Some((ch, len)) = fence {
+            if is_closing_fence(text, ch, len) {
+                fence = None;
+            }
+            false
+        } else if let Some((ch, len, _)) = detect_opening_fence(text) {
+            fence = Some((ch, len));
+            false
+        } else {
+            !text.starts_with('>') && !is_markdown_heading(text) && !text.contains('|')
+        };
+        if i >= start.saturating_sub(1) {
+            let in_window = i >= start && offset >= cutoff;
+            // 除外行は空行と区別し、選択要求との隣接を遮る。
+            tail.push((visible.then_some(text), in_window));
+        }
+        offset += line.len();
+    }
+    let adjacent_signal = |index: usize| {
+        let (line, in_window) = tail[index];
+        in_window && line.is_some_and(|text| list_entry(text).is_none() && choice_signal(text))
+    };
+    let mut end = tail.len();
+    while end > 0 {
+        let Some((marker, _)) = tail[end - 1].0.and_then(list_entry) else {
+            end -= 1;
+            continue;
+        };
+        let mut begin = end - 1;
+        while begin > 0
+            && tail[begin - 1]
+                .0
+                .and_then(list_entry)
+                .is_some_and(|(m, _)| m == marker)
+        {
+            begin -= 1;
+        }
+        if tail[begin].1
+            && (2..=6).contains(&(end - begin))
+            && ((0..begin)
+                .rev()
+                .find(|&i| tail[i].0 != Some(""))
+                .is_some_and(adjacent_signal)
+                || (end..tail.len())
+                    .find(|&i| tail[i].0 != Some(""))
+                    .is_some_and(adjacent_signal))
+        {
+            return tail[begin..end]
+                .iter()
+                .map(|&(line, _)| parse_choice(list_entry(line?)?.1))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default();
+        }
+        end = begin;
+    }
+    Vec::new()
 }
 
 fn preprocess_response(content: &str) -> PreprocessedResponse {
@@ -1403,6 +1547,47 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 選択要求の連続リストだけを抽出する() {
+        for body in [
+            "どちらにしますか？\n\n- 案1\n- 案2",
+            "- 案1\n- 案2\n  \nどの方式にしますか？",
+        ] {
+            assert_eq!(
+                detect_assistant_request(body).unwrap().options.len(),
+                2,
+                "{body}"
+            );
+        }
+        let request =
+            detect_assistant_request("1. 甲: 早い\n2. 乙 — 安い\nどちらにしますか？").unwrap();
+        assert_eq!(request.options.len(), 2);
+        assert_eq!(request.options[1].description.as_deref(), Some("安い"));
+        for body in [
+            "- 案1\n- 案2\n別件の説明です。\nどちらにしますか？",
+            "どちらにしますか？\n別件の説明です。\n- 案1\n- 案2",
+            "- 案1\n- 案2\nこの方針で進めてよいですか？",
+            "- 案1\n- 案2\nどの部分を確認しますか？",
+            "どちらにしますか？\n## 別件\n- 案1\n- 案2",
+            "- 案1\n- 案2\n~~~\n~~~\nどちらにしますか？",
+            "どれにしますか？\n- 甲\n- 乙\n- 丙\n- 丁\n- 戊\n- 己\n- 庚",
+            "どれにしますか？\n> - 甲\n> - 乙",
+            "どれにしますか？\n- 甲 | A\n- 乙 | B",
+            &format!("どれにしますか？\n- 甲\n- {}", "長".repeat(81)),
+            &format!("どれにしますか？\n- 甲\n- 乙：{}", "長".repeat(199)),
+            "- 甲\n- 乙\n進めてよいですか？",
+            "どちらにしますか？\n- 甲\n- cargo test",
+            "どれにしますか？\n~~~\n- 甲\n- 乙\n~~~",
+            "どれにしますか？\n- 甲\n- 修正しました。",
+            "どれにしますか？\n- 甲\n1. 乙",
+        ] {
+            assert!(
+                detect_assistant_request(body).is_none_or(|r| r.options.is_empty()),
+                "{body}"
+            );
+        }
+    }
 
     #[test]
     fn detects_command_execution_with_fenced_block_and_inline_command() {

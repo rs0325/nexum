@@ -2198,8 +2198,17 @@ fn clear_ask_question_turn_state(
 }
 
 fn is_ask_question_tool_name(tool_name: &str) -> bool {
-    let trimmed = tool_name.trim();
-    trimmed == "ask_question" || trimmed.ends_with(":ask_question")
+    let tail = tool_name
+        .trim()
+        .rsplit([':', '.', '/'])
+        .next()
+        .unwrap_or_default()
+        .rsplit("__")
+        .next()
+        .unwrap_or_default();
+    ["ask_question", "ask_user", "ask_user_question"]
+        .iter()
+        .any(|name| tail.eq_ignore_ascii_case(name))
 }
 
 #[derive(Debug, Clone)]
@@ -2216,10 +2225,22 @@ struct ParsedAskQuestion {
 }
 
 fn parse_ask_question_items(raw_input: &serde_json::Value) -> Option<Vec<ParsedAskQuestion>> {
-    let raw_questions = raw_input.get("questions")?.as_array()?;
-    if raw_questions.is_empty() {
-        return None;
+    let mut input = raw_input;
+    let mut decoded;
+    for _ in 0..4 {
+        if let Some(s) = input.as_str() {
+            decoded = serde_json::from_str(s).ok()?;
+            input = &decoded;
+        } else if let Some(inner) = input.get("input").or_else(|| input.get("arguments")) {
+            input = inner;
+        } else {
+            break;
+        }
     }
+    let raw_questions = match input.get("questions") {
+        Some(list) => list.as_array()?.as_slice(),
+        None => std::slice::from_ref(input),
+    };
 
     let mut parsed = Vec::with_capacity(raw_questions.len());
     for item in raw_questions {
@@ -2246,11 +2267,11 @@ fn parse_ask_question_items(raw_input: &serde_json::Value) -> Option<Vec<ParsedA
                         }
                     }
                     serde_json::Value::Object(map) => {
-                        if let Some(label) = map
-                            .get("label")
-                            .and_then(serde_json::Value::as_str)
+                        if let Some(label) = ["label", "title", "value", "text"]
+                            .iter()
+                            .filter_map(|key| map.get(*key)?.as_str())
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .find(|s| !s.is_empty())
                         {
                             let description = map
                                 .get("description")
@@ -2272,6 +2293,8 @@ fn parse_ask_question_items(raw_input: &serde_json::Value) -> Option<Vec<ParsedA
         let is_multi_select = item
             .get("is_multi_select")
             .or_else(|| item.get("multiSelect"))
+            .or_else(|| item.get("multiple"))
+            .or_else(|| item.get("isMultiSelect"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
 
@@ -3702,6 +3725,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn 質問の別名とラップされた単一質問を扱う() {
+        assert!(is_ask_question_tool_name("mcp__ASK_USER"));
+        assert!(!is_ask_question_tool_name("unask_user"));
+        let list=parse_ask_question_items(&serde_json::json!({"input":{"arguments":serde_json::json!({"question":"Q","multiple":true,"options":["A",{"title":"B"}]}).to_string()}})).unwrap();
+        assert!(list[0].is_multi_select);
+        assert_eq!(list[0].options[1].label, "B");
+    }
     #[tokio::test]
     async fn acp_ask_questionが単一質問・複数質問・遅延入力・重複更新で1回だけattention起票される()
     {

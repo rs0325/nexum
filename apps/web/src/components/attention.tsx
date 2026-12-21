@@ -1,4 +1,6 @@
 import "./attention.css";
+import { formQuestions } from "../views/attentionQuestions";
+import type { ReactNode } from "react";
 import type { AttentionDecision, AttentionItem } from "@nexum/rpc-types";
 import { useTranslation } from "react-i18next";
 import { formatCombo, matchesKeybind, useKeybindStore } from "../keybindings/keybindStore";
@@ -28,6 +30,7 @@ export function allowsApproveAlways(item: AttentionItem): boolean {
  * `allowed` に含まれないキーは無視する。
  */
 export function oneKeyDecision(item: AttentionItem, key: string, allowed = "yan123456789"): AttentionDecision | null {
+  if (formQuestions(item)) return null;
   if (item.status !== "pending" || item.kind === "secret_input" || key.length !== 1 || !allowed.includes(key)) {
     return null;
   }
@@ -70,11 +73,13 @@ export function AttentionQuickActions({
   pending,
   onDecide,
   showKeys = false,
+  renderDescription,
 }: {
   item: AttentionItem;
   pending: boolean;
   onDecide: (decision: AttentionDecision) => void;
   showKeys?: boolean;
+  renderDescription?: (text: string) => ReactNode;
 }) {
   const { t } = useTranslation();
   const keybinds = useKeybindStore();
@@ -107,7 +112,7 @@ export function AttentionQuickActions({
     );
   }
   return (
-    <div className="attention-actions">
+    <div className={renderDescription ? "attention-actions inbox-choices" : "attention-actions"}>
       {item.options.map((option, index) => {
         const label =
           item.kind === "agent_task" &&
@@ -125,8 +130,13 @@ export function AttentionQuickActions({
             disabled={pending}
             onClick={() => onDecide({ kind: "select_option", option_id: option.option_id })}
           >
-            {label}
             {showKeys && index < 9 && <kbd>{index + 1}</kbd>}
+            {renderDescription ? (
+              <span>
+                <strong>{label}</strong>
+                {option.description?.trim() && option.description.trim() !== label.trim() && renderDescription(option.description)}
+              </span>
+            ) : label}
           </button>
         );
       })}
