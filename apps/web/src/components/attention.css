@@ -34,3 +34,13 @@
   background: transparent;
   color: var(--nx-text-muted);
 }
+
+.attention-button[data-decision="neutral"] {
+  border-color: var(--nx-border-strong);
+  background: var(--nx-surface-elevated);
+}
+
+.attention-button[data-decision="neutral"]:enabled:hover {
+  border-color: var(--nx-accent);
+  background: color-mix(in srgb, var(--nx-accent) 12%, var(--nx-surface-elevated));
+}

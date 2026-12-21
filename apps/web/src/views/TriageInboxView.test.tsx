@@ -138,6 +138,82 @@ describe("TriageInboxView", () => {
     expect(titles()).toHaveLength(3);
   });
 
+  it("同じ質問の再描画では回答を保ち、選択肢が短縮されたら初期化する", async () => {
+    const question = attention("q", {
+      kind: "clarification_question",
+      payload_json: JSON.stringify({ is_multi_select: true, question: "色は？" }),
+      options: [
+        { option_id: "a", label: "赤", description: " 赤 ", tone: "neutral" },
+        { option_id: "b", label: "青", tone: "neutral" },
+      ],
+    });
+    const { store, resolved } = await setup([question]);
+    const update = (seq: number, options: AttentionItem["options"]) =>
+      act(() => store.onEnvelope({
+        seq_id: seq, timestamp_ms: seq,
+        event: { type: "attention_updated", item: { ...question, options } },
+      }));
+    const form = within(detail());
+    expect(form.getAllByText("赤")).toHaveLength(1);
+    fireEvent.click(form.getAllByRole("checkbox")[1]);
+    fireEvent.change(form.getByRole("textbox"), { target: { value: "緑" } });
+    update(2, [...question.options]);
+    expect(form.getByRole("checkbox", { checked: true })).toBeTruthy();
+    update(3, question.options.slice(0, 1));
+    expect(form.getAllByRole("checkbox")).toHaveLength(1);
+    expect(form.queryByRole("checkbox", { checked: true })).toBeNull();
+    expect((form.getByRole("textbox") as HTMLInputElement).value).toBe("");
+    expect((form.getByRole("button", { name: "回答を送信" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(resolved).toEqual([]);
+  });
+
+  it("確認済み単独のタスクは3行、選択肢付きの質問は1行で自由入力する", async () => {
+    await setup([
+      attention("task", {
+        kind: "agent_task", blocked_downstream_count: 2,
+        options: [{ option_id: "acknowledge", label: "Acknowledge", tone: "approve_once" }],
+      }),
+      attention("q", {
+        kind: "clarification_question",
+        options: [{ option_id: "a", label: "赤", tone: "neutral" }],
+      }),
+    ]);
+    const rows = () => (within(detail()).getByRole("textbox") as HTMLTextAreaElement).rows;
+    expect(rows()).toBe(3);
+    fireEvent.click(screen.getByRole("button", { name: /^item q/ }));
+    expect(rows()).toBe(1);
+  });
+
+  it("複数選択の改行境界を守り、数字キーでは確定しない", async () => {
+    const { resolved } = await setup([attention("q", {
+      kind: "clarification_question",
+      payload_json: JSON.stringify({ is_multi_select: true, question: "色は？" }),
+      options: [{ option_id: "a", label: "青\n緑", tone: "neutral" }],
+    })]);
+    await press("1");
+    expect(resolved).toEqual([]);
+    fireEvent.click(within(detail()).getByRole("checkbox"));
+    fireEvent.paste(within(detail()).getByRole("textbox"), { clipboardData: { getData: () => "赤\r\n白" } });
+    fireEvent.click(within(detail()).getByRole("button", { name: "回答を送信" }));
+    await waitFor(() => expect(resolved).toEqual([{ attention_id: "q", decision: { kind: "text_response", text: "青 緑\n赤 白" } }]));
+  });
+
+  it("複数質問は全問をまとめて送信する", async () => {
+    const { resolved } = await setup([attention("q", {
+      kind: "clarification_question", description: "重複説明",
+      payload_json: JSON.stringify({ questions: [
+        { question: "Q1", options: [{ label: "A" }] },
+        { question: "Q2", options: [{ label: "B" }], is_multi_select: true },
+      ] }),
+    })]);
+    expect(detail().textContent).not.toContain("重複説明");
+    fireEvent.click(within(detail()).getByRole("radio"));
+    fireEvent.click(within(detail()).getByRole("checkbox"));
+    fireEvent.change(within(detail()).getAllByRole("textbox")[1], { target: { value: "C" } });
+    fireEvent.click(within(detail()).getByRole("button", { name: "回答を送信" }));
+    await waitFor(() => expect(resolved).toEqual([{ attention_id: "q", decision: { kind: "text_response", text: "1. Q1\n回答: A\n2. Q2\n回答: B, C" } }]));
+  });
+
   it("y / a / n / 1-9 のワンキーで回答する", async () => {
     const { resolved } = await setup([
       attention("t1", { blocked_downstream_count: 3 }),

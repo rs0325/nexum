@@ -3,7 +3,9 @@ import type { AttentionDecision, AttentionItem, SessionSummary } from "@nexum/rp
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import brand from "virtual:nexum-brand";
-import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent, usesApproval } from "../components/attention";
+import { AttentionQuickActions, isOneKeyBlocked, oneKeyDecision, oneKeyFromEvent } from "../components/attention";
+import { formQuestions } from "./attentionQuestions";
+import { InboxQuestionForm } from "./InboxQuestionForm";
 import { Icon } from "../components/icons";
 import { useAction } from "../components/useAction";
 import { markdownToPlainText } from "../rich-message/clipboardFormatters";
@@ -185,8 +187,8 @@ function SecretInput({ onSubmit }: { onSubmit: (value: string) => Promise<boolea
   );
 }
 
-function TextReply({ onSubmit, pending }: { onSubmit: (text: string) => Promise<boolean>; pending: boolean }) {
-  const { t } = useTranslation();
+function TextReply({ onSubmit, pending, secondary }: { onSubmit: (text: string) => Promise<boolean>; pending: boolean; secondary: boolean }) {
+  const { t, i18n } = useTranslation();
   const [text, setText] = useState("");
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -195,10 +197,10 @@ function TextReply({ onSubmit, pending }: { onSubmit: (text: string) => Promise<
   return (
     <form className="inbox-reply" onSubmit={submit}>
       <label>
-        <span>{t("inbox.textLabel")}</span>
-        <textarea rows={3} value={text} disabled={pending} onChange={(e) => setText(e.target.value)} />
+        <span>{secondary ? (i18n.resolvedLanguage === "en" ? "Other (free text)" : "その他（自由入力）") : t("inbox.textLabel")}</span>
+        <textarea rows={secondary ? 1 : 3} value={text} disabled={pending} onChange={(e) => setText(e.target.value)} />
       </label>
-      <button type="submit" className="button primary" disabled={!text.trim() || pending}>
+      <button type="submit" className={secondary ? "button" : "button primary"} disabled={!text.trim() || pending}>
         {t("inbox.textSubmit")}
       </button>
     </form>
@@ -315,15 +317,9 @@ function AttentionDetail({
   const peerRecord = useCoreState((s) => s.peerAttentions[item.attention_id]);
   const isPending = item.status === "pending";
   const payloadDetails = useMemo(() => extractAttentionDetails(item), [item]);
-  const optionNotes = useMemo(
-    () =>
-      !usesApproval(item)
-        ? item.options.filter((option) => {
-            const desc = option.description?.trim();
-            return Boolean(desc && desc !== option.label.trim());
-          })
-        : [],
-    [item],
+  const questions = isPending && formQuestions(item);
+  const renderDescription = (text: string) => (
+    <RichMessageView text={text} defaultMode="preview" showToolbar={false} className="inbox-rich-option-desc" />
   );
   return (
     <article className="inbox-detail" aria-label={item.title}>
@@ -352,7 +348,7 @@ function AttentionDetail({
           <span className="tag accent">{t("inbox.blocked", { count: item.blocked_downstream_count })}</span>
         )}
       </header>
-      {item.description && !payloadDetails?.hideRawJsonDescription && (
+      {!questions && item.description && !payloadDetails?.hideRawJsonDescription && (
         <RichMessageView text={item.description} defaultMode="preview" className="inbox-rich-description" />
       )}
       {payloadDetails && <AttentionStructuredPayload key={item.attention_id} details={payloadDetails} />}
@@ -365,36 +361,19 @@ function AttentionDetail({
         <div className="inbox-answer">
           {item.kind === "secret_input" ? (
             <SecretInput key={item.attention_id} onSubmit={(value) => onDecide({ kind: "secret_response", value })} />
+          ) : questions ? (
+            <InboxQuestionForm key={`${item.attention_id}:${JSON.stringify(questions)}`} questions={questions} pending={pending}
+              renderDescription={renderDescription} onSubmit={text => void onDecide({ kind: "text_response", text })} />
           ) : (
             <>
-              {optionNotes.length > 0 && (
-                <dl className="inbox-option-notes">
-                  {optionNotes.map((option, index) => {
-                    const label =
-                      item.kind === "agent_task" &&
-                      option.option_id === "acknowledge" &&
-                      (!option.label || option.label === "Acknowledge" || option.label === "確認済み")
-                        ? t("attention.acknowledge")
-                        : option.label;
-                    return (
-                      <div key={`${option.option_id}:${index}`} className="inbox-option-note">
-                        <dt>{label}</dt>
-                        <dd>
-                          <RichMessageView
-                            text={option.description!}
-                            defaultMode="preview"
-                            showToolbar={false}
-                            className="inbox-rich-option-desc"
-                          />
-                        </dd>
-                      </div>
-                    );
-                  })}
-                </dl>
-              )}
-              <AttentionQuickActions item={item} pending={pending} onDecide={(d) => void onDecide(d)} showKeys />
+              <AttentionQuickActions item={item} pending={pending} onDecide={(d) => void onDecide(d)} showKeys renderDescription={renderDescription} />
               {(item.kind === "clarification_question" || item.kind === "agent_task") && (
-                <TextReply key={item.attention_id} pending={pending} onSubmit={(text) => onDecide({ kind: "text_response", text })} />
+                <TextReply
+                  key={item.attention_id}
+                  secondary={item.options.some((option) => option.option_id !== "acknowledge")}
+                  pending={pending}
+                  onSubmit={(text) => onDecide({ kind: "text_response", text })}
+                />
               )}
             </>
           )}

@@ -2935,12 +2935,15 @@ async fn handle_control_request(
 }
 
 fn parse_ask_user_questions(input: &Value) -> (Value, Vec<ParsedAskQuestion>) {
-    let raw_questions = input
+    let mut raw_questions = input
         .get("questions")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
 
+    if raw_questions.is_empty() && input.get("question").is_some() {
+        raw_questions.push(input.clone());
+    }
     if !raw_questions.is_empty() {
         let mut parsed = Vec::with_capacity(raw_questions.len());
         for q in &raw_questions {
@@ -2972,6 +2975,7 @@ fn parse_ask_user_questions(input: &Value) -> (Value, Vec<ParsedAskQuestion>) {
                             let label = opt
                                 .get("label")
                                 .and_then(Value::as_str)
+                                .or_else(|| opt.as_str())
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())?
                                 .to_owned();
@@ -3001,27 +3005,6 @@ fn parse_ask_user_questions(input: &Value) -> (Value, Vec<ParsedAskQuestion>) {
             });
         }
         return (Value::Array(raw_questions), parsed);
-    }
-
-    // 単一 question フィールドのみ渡された場合のフォールバック
-    if let Some(raw_question) = input
-        .get("question")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        let question_text = raw_question.trim();
-        let fallback_raw = serde_json::json!({ "question": raw_question });
-        return (
-            Value::Array(vec![fallback_raw.clone()]),
-            vec![ParsedAskQuestion {
-                raw_question: raw_question.to_owned(),
-                question: question_text.to_owned(),
-                header: None,
-                options: Vec::new(),
-                multi_select: false,
-                raw: fallback_raw,
-            }],
-        );
     }
 
     (Value::Array(Vec::new()), Vec::new())
@@ -3109,6 +3092,12 @@ async fn handle_ask_user_question(
                 .find(|opt| opt.option_id == option_id || opt.label == option_id)
                 .map(|opt| opt.label.clone())
                 .unwrap_or(option_id),
+            Ok(AttentionDecision::TextResponse { text }) if q.multi_select => text
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", "),
             Ok(AttentionDecision::TextResponse { text }) => text,
             Ok(AttentionDecision::Approve | AttentionDecision::ApproveAlways) => q
                 .options
@@ -5834,6 +5823,15 @@ fn main() {
 
         session.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn 単一質問でも文字列の選択肢と複数選択を保持する() {
+        let (_, questions) = parse_ask_user_questions(
+            &serde_json::json!({"question":"Q","multiSelect":true,"options":["A","B"]}),
+        );
+        assert!(questions[0].multi_select);
+        assert_eq!(questions[0].options[1].label, "B");
     }
 
     #[tokio::test]

@@ -2490,6 +2490,8 @@ async fn handle_tool_request_user_input(
         let header = q
             .get("header")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("ユーザーへの確認")
             .to_owned();
         let question_text = q
@@ -2499,11 +2501,20 @@ async fn handle_tool_request_user_input(
             .to_owned();
         let is_other = q.get("isOther").and_then(Value::as_bool).unwrap_or(false);
         let is_secret = q.get("isSecret").and_then(Value::as_bool).unwrap_or(false);
-
+        let multi = q
+            .get("multiSelect")
+            .or_else(|| q.get("isMultiSelect"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut options = Vec::new();
         if let Some(raw_opts) = q.get("options").and_then(Value::as_array) {
             for opt in raw_opts {
-                let Some(label) = opt.get("label").and_then(Value::as_str) else {
+                let Some(label) = opt
+                    .as_str()
+                    .or_else(|| opt.get("label")?.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
                 let description = opt
@@ -2519,7 +2530,25 @@ async fn handle_tool_request_user_input(
                 });
             }
         }
-        let first_option_id = options.first().map(|o| o.option_id.clone());
+        // ラベルで回答するクライアントのため、生成 ID は全ラベルと衝突させない。
+        let mut reserved: std::collections::HashSet<_> =
+            options.iter().map(|opt| opt.label.clone()).collect();
+        if reserved.len() != options.len() {
+            let mut seen = std::collections::HashSet::new();
+            let mut suffix = 0;
+            for opt in &mut options {
+                if seen.insert(&opt.label) {
+                    continue;
+                }
+                loop {
+                    opt.option_id = format!("opt_{suffix}");
+                    suffix += 1;
+                    if reserved.insert(opt.option_id.clone()) {
+                        break;
+                    }
+                }
+            }
+        }
 
         let payload_json = json!({
             "request_method": "item/tool/requestUserInput",
@@ -2528,6 +2557,7 @@ async fn handle_tool_request_user_input(
             "question": question_text,
             "is_other": is_other,
             "is_secret": is_secret,
+            "is_multi_select": multi,
         })
         .to_string();
 
@@ -2539,7 +2569,7 @@ async fn handle_tool_request_user_input(
             Some(header),
             Some(question_text),
             Some(payload_json),
-            options,
+            options.clone(),
             PendingAttentionKind::UserInputQuestion,
         )
         .await;
@@ -2560,14 +2590,32 @@ async fn handle_tool_request_user_input(
                 break;
             }
             AttentionOutcome::Decision(AttentionDecision::SelectOption { option_id }) => {
-                vec![option_id]
+                vec![
+                    options
+                        .iter()
+                        .find(|o| o.option_id == option_id)
+                        .or_else(|| options.iter().find(|o| o.label == option_id))
+                        .map(|o| o.label.clone())
+                        .unwrap_or(option_id),
+                ]
             }
+            AttentionOutcome::Decision(AttentionDecision::TextResponse { text }) if multi => text
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
             AttentionOutcome::Decision(AttentionDecision::TextResponse { text }) => vec![text],
             AttentionOutcome::Decision(AttentionDecision::SecretResponse { value }) => vec![value],
             AttentionOutcome::Decision(
                 AttentionDecision::Approve | AttentionDecision::ApproveAlways,
             ) => {
-                vec![first_option_id.unwrap_or_else(|| "yes".to_owned())]
+                vec![
+                    options
+                        .first()
+                        .map(|o| o.label.clone())
+                        .unwrap_or_else(|| "yes".to_owned()),
+                ]
             }
         };
 
@@ -4013,12 +4061,12 @@ mod tests {
                                     "question": "Which environment?",
                                     "options": [
                                         { "label": "staging", "description": "Staging cluster" },
-                                        { "label": "prod", "description": "Production cluster" }
+                                        "staging", "opt_0"
                                     ]
                                 },
                                 {
                                     "id": "q_note",
-                                    "header": "Release Note",
+                                    "header": " ", "isMultiSelect": true,
                                     "question": "Enter release note",
                                     "options": null
                                 }
@@ -4030,7 +4078,7 @@ mod tests {
                     let resp = srv.read_msg().await;
                     assert_eq!(resp["id"], "ui-req-1");
                     assert_eq!(resp["result"]["answers"]["q_target"]["answers"], json!(["staging"]));
-                    assert_eq!(resp["result"]["answers"]["q_note"]["answers"], json!(["M14 release"]));
+                    assert_eq!(resp["result"]["answers"]["q_note"]["answers"], json!(["M14", "release"]));
 
                     srv.send_msg(&json!({
                         "jsonrpc": "2.0",
@@ -4066,12 +4114,15 @@ mod tests {
         else {
             panic!("expected ClarificationQuestion 1, got {q1:?}");
         };
-        assert_eq!(opts1.len(), 2);
+        assert_eq!(opts1.len(), 3);
+        assert_eq!(opts1[2].option_id, "opt_0");
+        assert_ne!(opts1[1].option_id, opts1[2].option_id);
+        assert_ne!(opts1[0].option_id, opts1[1].option_id);
         session
             .resolve_attention(
                 &id1,
                 AttentionDecision::SelectOption {
-                    option_id: "staging".to_owned(),
+                    option_id: opts1[1].option_id.clone(),
                 },
             )
             .await
@@ -4091,7 +4142,7 @@ mod tests {
             .resolve_attention(
                 &id2,
                 AttentionDecision::TextResponse {
-                    text: "M14 release".to_owned(),
+                    text: " M14 \n\n release ".to_owned(),
                 },
             )
             .await
