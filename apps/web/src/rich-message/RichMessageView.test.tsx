@@ -49,6 +49,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("ツールバーを省略しても Markdown 本文を整形する", () => {
+  const { container } = render(<RichMessageView text="**補足**" defaultMode="preview" showToolbar={false} />);
+  expect(container.querySelector(".rm-toolbar")).toBeNull();
+  expect(container.querySelector("strong")?.textContent).toBe("補足");
+});
+
 describe("clipboardFormatters", () => {
   it("RFC 4180 CSV / TSV パースと変換を正確に行う", () => {
     const csv = 'Name,Note,Value\n"Alice, Jr.","He said ""hi""\nLine2",42\nBob,Plain,7\n';

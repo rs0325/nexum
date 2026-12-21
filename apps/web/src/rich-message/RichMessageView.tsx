@@ -103,6 +103,7 @@ export interface RichMessageViewProps {
   previewImage?: (path: string) => Promise<FsPreviewImageResult>;
   /** 初期表示モードの上書き（未指定時は `promptSettingsStore.defaultMessageViewMode` に連動）。 */
   defaultMode?: MessageViewMode;
+  showToolbar?: boolean;
   className?: string;
 }
 
@@ -422,6 +423,7 @@ export function RichMessageView({
   renderText,
   previewImage,
   defaultMode,
+  showToolbar = true,
   className,
 }: RichMessageViewProps) {
   const { t } = useTranslation();
@@ -780,28 +782,29 @@ export function RichMessageView({
       data-rich-message-root="true"
       data-view-mode={activeMode}
     >
-      <div className="rm-toolbar">
-        <button
-          type="button"
-          className="rm-action-btn"
-          aria-pressed={activeMode === "raw"}
-          onClick={toggleMode}
-        >
-          <Icon name={activeMode === "preview" ? "code" : "eye"} />
-          <span>
-            {activeMode === "preview" ? t("richMessage.rawMode") : t("richMessage.previewMode")}
-          </span>
-        </button>
-        <button type="button" className="rm-action-btn" onClick={() => void handleCopyMarkdown()}>
-          <Icon name={copiedKind === "md" ? "check" : "copy"} />
-          <span>{t("richMessage.copyMarkdown")}</span>
-        </button>
-        <button type="button" className="rm-action-btn" onClick={() => void handleCopyPlainText()}>
-          <Icon name={copiedKind === "text" ? "check" : "copy"} />
-          <span>{t("richMessage.copyText")}</span>
-        </button>
-      </div>
-
+      {showToolbar && (
+        <div className="rm-toolbar">
+          <button
+            type="button"
+            className="rm-action-btn"
+            aria-pressed={activeMode === "raw"}
+            onClick={toggleMode}
+          >
+            <Icon name={activeMode === "preview" ? "code" : "eye"} />
+            <span>
+              {activeMode === "preview" ? t("richMessage.rawMode") : t("richMessage.previewMode")}
+            </span>
+          </button>
+          <button type="button" className="rm-action-btn" onClick={() => void handleCopyMarkdown()}>
+            <Icon name={copiedKind === "md" ? "check" : "copy"} />
+            <span>{t("richMessage.copyMarkdown")}</span>
+          </button>
+          <button type="button" className="rm-action-btn" onClick={() => void handleCopyPlainText()}>
+            <Icon name={copiedKind === "text" ? "check" : "copy"} />
+            <span>{t("richMessage.copyText")}</span>
+          </button>
+        </div>
+      )}
       {activeMode === "raw" ? (
         <pre className="rm-raw-pre">{text}</pre>
       ) : (

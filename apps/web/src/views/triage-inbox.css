@@ -274,9 +274,50 @@
 }
 
 .inbox-option-note dd {
+  min-width: 0;
   margin: 0;
   color: var(--nx-text-muted);
+}
+
+.inbox-rich-description {
+  --nx-chat-font-size: 14px;
+}
+
+.inbox-rich-option-desc {
+  --nx-chat-font-size: 12px;
+}
+
+.inbox-rich-option-desc .rm-body {
+  gap: var(--nx-space-1);
+  line-height: 1.5;
+}
+
+:is(.inbox-rich-description, .inbox-rich-option-desc) .rm-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+
+:is(.inbox-rich-description, .inbox-rich-option-desc) .rm-list {
+  padding-inline-start: 1.5em;
+  gap: var(--nx-space-1);
+}
+
+:is(.inbox-rich-description, .inbox-rich-option-desc) .rm-code-pre {
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre;
+  padding: var(--nx-space-2);
+}
+
+:is(.inbox-rich-description, .inbox-rich-option-desc) .rm-inline-code {
+  font-size: 0.95em;
   white-space: pre-wrap;
+}
+
+:is(.inbox-rich-description, .inbox-rich-option-desc) .rm-link {
+  color: var(--nx-accent);
+  text-underline-offset: 0.18em;
 }
 
 .inbox-answer {
