@@ -118,6 +118,10 @@ function fakeRpc(overrides: Handlers = {}) {
       updated: p.session_ids.map((id, i) => ({ session_id: id, sort_order: i, project_sort_order: i })),
     }),
     "session.delete": () => ({ deleted: true }),
+    "session.restart": (p: { session_id: string }) => ({
+      session: { ...(sessions.find((s) => s.session_id === p.session_id) ?? session(p.session_id, "w1", "Restarted")), status: "idle" as const },
+      restarted_runtime: true,
+    }),
     "session.create": (p: { workspace_id: string; driver_id: string; project_id?: string }) =>
       session("s-new", p.workspace_id, "New session", { driver_id: p.driver_id, ...(p.project_id ? { project_id: p.project_id } : {}) }),
     ...overrides,
@@ -144,7 +148,7 @@ async function renderSidebar(overrides: Handlers = {}, props: Partial<SidebarPro
   const onOpen = vi.fn();
   const onOpenGlossary = vi.fn();
   render(
-    <CoreProvider value={{ store, connection: {} as DaemonConnection }}>
+    <CoreProvider value={{ store, connection: { callRpc: fake.rpc } as unknown as DaemonConnection }}>
       <Sidebar onOpen={onOpen} onOpenGlossary={onOpenGlossary} {...props} />
     </CoreProvider>,
   );
@@ -1273,5 +1277,94 @@ describe("Sidebar PC グループ", () => {
     });
     expect(within(fix).queryByText("回答待ち")).toBeNull();
     expect(within(fix).getByText(/^作業中 /)).toBeTruthy();
+  });
+
+  it("ランタイム再起動メニュー: idle/stopped/error は即時実行、running は確認後実行、import:* は非表示、peer でも実行可能", async () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const extraSessions: SessionSummary[] = [
+      ...sessions,
+      session("s-err", "w1", "Broken session", { status: "error", sort_order: 2 }),
+      session("s-stop", "w1", "Stopped session", { status: "stopped", sort_order: 3 }),
+      session("s-imp", "w1", "Imported session", { driver_id: "import:claude", sort_order: 4 }),
+    ];
+    const { sent } = await renderSidebar(
+      { "session.list": () => ({ sessions: extraSessions }) },
+      { peerGroup: peerStatus() },
+    );
+
+    // 1. idle (Refactor api) は確認ダイアログなしで即時実行
+    fireEvent.contextMenu(card("Refactor api"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "ランタイムを再起動" }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(sent("session.restart")).toEqual([{ session_id: "s2" }]);
+
+    // 2. error / stopped も確認ダイアログなしで即時実行
+    fireEvent.contextMenu(card("Broken session"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "ランタイムを再起動" }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    fireEvent.contextMenu(card("Stopped session"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "ランタイムを再起動" }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(sent("session.restart")).toEqual([{ session_id: "s2" }, { session_id: "s-err" }, { session_id: "s-stop" }]);
+
+    // 3. running (Fix login) は確認ダイアログを表示し、キャンセル時は RPC を送らない
+    confirmSpy.mockReturnValueOnce(false);
+    fireEvent.contextMenu(card("Fix login"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "ランタイムを再起動" }));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(sent("session.restart")).toHaveLength(3);
+
+    // OK なら RPC 送信
+    confirmSpy.mockReturnValueOnce(true);
+    fireEvent.contextMenu(card("Fix login"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "ランタイムを再起動" }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(sent("session.restart")).toHaveLength(4);
+    expect(sent("session.restart")[3]).toEqual({ session_id: "s1" });
+
+    // 4. import:* セッションにはメニュー項目を出さない
+    fireEvent.contextMenu(card("Imported session"));
+    await screen.findByRole("menuitem", { name: "開く" });
+    expect(screen.queryByRole("menuitem", { name: "ランタイムを再起動" })).toBeNull();
+
+    // 5. Peer セッション (Remote review: idle) からも再起動できる
+    fireEvent.contextMenu(card("Remote review"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "ランタイムを再起動" }));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(sent("session.restart")[4]).toEqual({ session_id: "ps2" });
+  });
+
+  it("ランタイム再起動中は二重クリックを防止し、失敗時は FormError に表示する", async () => {
+    let rejectRestart!: (err: Error) => void;
+    const { sent } = await renderSidebar({
+      "session.restart": () =>
+        new Promise((_, reject) => {
+          rejectRestart = reject;
+        }),
+    });
+
+    fireEvent.contextMenu(card("Refactor api"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "ランタイムを再起動" }));
+    expect(sent("session.restart")).toEqual([{ session_id: "s2" }]);
+
+    // 再起動中に再度メニューを開くと「再起動中…」かつ disabled
+    fireEvent.contextMenu(card("Refactor api"));
+    const item = await screen.findByRole("menuitem", { name: "再起動中…" });
+    expect((item as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(item);
+    expect(sent("session.restart")).toHaveLength(1);
+
+    // 失敗すると FormError (role="alert") に表示され、再操作可能に戻る
+    await act(async () => {
+      rejectRestart(new Error("MCP server failed to start"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByRole("alert").textContent).toContain("MCP server failed to start");
+
+    fireEvent.contextMenu(card("Refactor api"));
+    const retryItem = await screen.findByRole("menuitem", { name: "ランタイムを再起動" });
+    expect((retryItem as HTMLButtonElement).disabled).toBe(false);
   });
 });

@@ -27,16 +27,17 @@ use nexum_contracts::{
     SecretSetProviderKeyResult, SessionCancelTurnParams, SessionCancelTurnResult,
     SessionCompactParams, SessionCompactResult, SessionCompactionsParams, SessionCompactionsResult,
     SessionCreateParams, SessionEventsParams, SessionListParams, SessionListResult,
-    SessionSearchParams, SessionSearchResult, SessionSendTurnParams, SessionStatus,
-    SessionSteerParams, SessionStopParams, SessionStopResult, SessionSummary, SystemInfoResult,
-    SystemPingResult, SystemProcessTerminateParams, SystemResourcesSnapshotParams,
-    SystemShutdownParams, SystemShutdownResult, WorkflowCancelParams, WorkflowCancelResult,
-    WorkflowEdge, WorkflowEdgeKind, WorkflowListParams, WorkflowListResult, WorkflowNode,
-    WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult, WorkflowStatusParams,
-    WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams, WorkspaceDeleteResult,
-    WorkspaceListResult, WorkspaceRebindParams, WorkspaceRecord, WorkspaceUpdateLayoutParams,
-    WorkspaceUpdateLayoutResult, WorktreeCreateParams, WorktreeDiffParams, WorktreeListParams,
-    WorktreeListResult, WorktreeRemoveParams, WorktreeRemoveResult, rpc_methods,
+    SessionRestartParams, SessionSearchParams, SessionSearchResult, SessionSendTurnParams,
+    SessionStatus, SessionSteerParams, SessionStopParams, SessionStopResult, SessionSummary,
+    SystemInfoResult, SystemPingResult, SystemProcessTerminateParams,
+    SystemResourcesSnapshotParams, SystemShutdownParams, SystemShutdownResult,
+    WorkflowCancelParams, WorkflowCancelResult, WorkflowEdge, WorkflowEdgeKind, WorkflowListParams,
+    WorkflowListResult, WorkflowNode, WorkflowNodeTone, WorkflowRunParams, WorkflowRunResult,
+    WorkflowStatusParams, WorkflowStatusResult, WorkspaceCreateParams, WorkspaceDeleteParams,
+    WorkspaceDeleteResult, WorkspaceListResult, WorkspaceRebindParams, WorkspaceRecord,
+    WorkspaceUpdateLayoutParams, WorkspaceUpdateLayoutResult, WorktreeCreateParams,
+    WorktreeDiffParams, WorktreeListParams, WorktreeListResult, WorktreeRemoveParams,
+    WorktreeRemoveResult, rpc_methods,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::secrets::{SecretStoreError, SecretString, validate_provider_id};
@@ -504,6 +505,7 @@ async fn dispatch_value_method(
         rpc_methods::SESSION_STEER => handle_session_steer(state, parse_params(params)?).await,
         "session.cancel_turn" => handle_session_cancel_turn(state, parse_params(params)?).await,
         "session.stop" => handle_session_stop(state, parse_params(params)?).await,
+        rpc_methods::SESSION_RESTART => handle_session_restart(state, parse_params(params)?).await,
         "session.search" => handle_session_search(state, parse_params(params)?).await,
 
         // ローカル PTY 管理
@@ -1804,6 +1806,17 @@ async fn handle_session_stop(
 ) -> Result<Value, RpcError> {
     let stopped = state.orchestrator.stop_session(&params.session_id).await?;
     to_json_value(SessionStopResult { stopped })
+}
+
+async fn handle_session_restart(
+    state: &Arc<AppState>,
+    params: SessionRestartParams,
+) -> Result<Value, RpcError> {
+    let result = state
+        .orchestrator
+        .restart_session(&params.session_id)
+        .await?;
+    to_json_value(result)
 }
 
 async fn handle_session_events(

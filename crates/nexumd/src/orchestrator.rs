@@ -9,11 +9,12 @@ use std::time::Duration;
 use nexum_contracts::{
     AttentionCreateTaskParams, AttentionDecision, AttentionItem, AttentionKind, AttentionOption,
     AttentionOptionTone, AttentionStatus, DaemonEvent, DriverTurnInput, ErrorCode, ExecutionTarget,
-    NormalizedAgentEvent, ProviderPresetDescriptor, SessionCompactionRecord, SessionSendTurnResult,
-    SessionStatus, SessionSteerDelivery, SessionSteerResult, SessionSummary, SessionUpdateParams,
-    StagedAttachment, TurnStopReason, WorkflowEdge, WorkflowEdgeKind,
+    NormalizedAgentEvent, ProviderPresetDescriptor, SessionCompactionRecord, SessionRestartResult,
+    SessionSendTurnResult, SessionStatus, SessionSteerDelivery, SessionSteerResult, SessionSummary,
+    SessionUpdateParams, StagedAttachment, TurnStopReason, WorkflowEdge, WorkflowEdgeKind,
+    WorkflowRunStatus,
 };
-use nexum_core::driver::{DriverError, LiveSession, SessionStartSpec};
+use nexum_core::driver::{AgentDriver, DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::lease::RemoteTargetExecPort;
 use nexum_core::presets::load_builtin_external_agents;
@@ -172,6 +173,7 @@ pub struct SessionOrchestrator {
     attention_locks: KeyedLockMap,
     pending_forks: Arc<Mutex<HashSet<String>>>,
     pending_handover_forks: Arc<Mutex<HashSet<String>>>,
+    pending_self_handover_upto_seq: Arc<Mutex<HashMap<String, u64>>>,
     lease_context: Option<(Arc<LeaseEngine>, SharedLedgerStore)>,
     sql_approval_context: Option<(Arc<DaemonSqlApprovalRequester>, Arc<DbInspectorService>)>,
     worker_ctx: Option<WorkerRuntimeContext>,
@@ -201,6 +203,7 @@ impl SessionOrchestrator {
             attention_locks: Arc::new(Mutex::new(HashMap::new())),
             pending_forks: Arc::new(Mutex::new(HashSet::new())),
             pending_handover_forks: Arc::new(Mutex::new(HashSet::new())),
+            pending_self_handover_upto_seq: Arc::new(Mutex::new(HashMap::new())),
             lease_context: None,
             sql_approval_context: None,
             worker_ctx: None,
@@ -946,7 +949,7 @@ impl SessionOrchestrator {
             .lock()
             .await
             .contains(session_id);
-        let self_handover_upto_seq = match self
+        let db_self_handover_upto_seq = match self
             .storage
             .get_session_self_handover_upto_seq(session_id)
             .await
@@ -956,6 +959,16 @@ impl SessionOrchestrator {
                 entry.turn_in_progress.store(false, Ordering::Release);
                 return Err(OrchestratorError::new(err.error_code(), err.to_string()));
             }
+        };
+        let mem_self_handover_upto_seq = self
+            .pending_self_handover_upto_seq
+            .lock()
+            .await
+            .get(session_id)
+            .copied();
+        let self_handover_upto_seq = match (db_self_handover_upto_seq, mem_self_handover_upto_seq) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
         };
 
         let prior_messages = if is_pending_handover
@@ -1225,6 +1238,10 @@ impl SessionOrchestrator {
             self.pending_handover_forks.lock().await.remove(session_id);
         }
         if self_handover_upto_seq.is_some() {
+            self.pending_self_handover_upto_seq
+                .lock()
+                .await
+                .remove(session_id);
             let _ = self
                 .storage
                 .clear_session_self_handover(session_id, unix_time_ms())
@@ -1401,6 +1418,285 @@ impl SessionOrchestrator {
             .await;
 
         Ok(true)
+    }
+
+    async fn validate_session_restartable(
+        &self,
+        session_id: &str,
+    ) -> Result<Arc<dyn AgentDriver>, OrchestratorError> {
+        let session = self
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("session not found: {session_id}"),
+                )
+            })?;
+
+        if session.driver_id == "system" || session.driver_id.starts_with("import:") {
+            return Err(OrchestratorError::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "sessions using driver '{}' cannot be restarted",
+                    session.driver_id
+                ),
+            ));
+        }
+
+        if let Some(run_id) = session.workflow_run_id.as_deref()
+            && let Some(run) = self
+                .storage
+                .get_workflow_run_detail(run_id)
+                .await
+                .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            && !matches!(
+                run.status,
+                WorkflowRunStatus::Completed
+                    | WorkflowRunStatus::Failed
+                    | WorkflowRunStatus::Cancelled
+            )
+        {
+            return Err(OrchestratorError::new(
+                ErrorCode::Conflict,
+                format!("session {session_id} belongs to active workflow run {run_id}"),
+            ));
+        }
+
+        if !self.drivers.is_enabled(&session.driver_id) {
+            return Err(OrchestratorError::new(
+                ErrorCode::DriverUnavailable,
+                format!(
+                    "driver '{}' is disabled in provider connection settings",
+                    session.driver_id
+                ),
+            ));
+        }
+        let driver = self.drivers.get(&session.driver_id).ok_or_else(|| {
+            OrchestratorError::new(
+                ErrorCode::DriverUnavailable,
+                format!("driver not registered: {}", session.driver_id),
+            )
+        })?;
+        let availability = driver.check_availability().await;
+        if !availability.available {
+            return Err(OrchestratorError::new(
+                ErrorCode::DriverUnavailable,
+                availability.reason.unwrap_or_else(|| {
+                    format!("driver '{}' is currently unavailable", session.driver_id)
+                }),
+            ));
+        }
+        Ok(driver)
+    }
+
+    /// セッション個別の背後ランタイム（ワーカー／外部 CLI／内蔵ハーネス）を再起動し、
+    /// MCP 設定や CLI 環境の変更を会話履歴・`external_session_id` を維持したまま反映する。
+    pub async fn restart_session(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionRestartResult, OrchestratorError> {
+        // コールドスタート中断を発火する前に再起動可否を事前検証し、
+        // 拒否されるべき RPC で進行中の起動処理を誤中断しないようにする。
+        let _ = self.validate_session_restartable(session_id).await?;
+
+        // コールドスタート待機中であれば session_lock 獲得前に即座に起動キャンセルを発火する。
+        {
+            let starting_entry = {
+                let guard = self.active_sessions.lock().await;
+                guard.get(session_id).cloned()
+            };
+            if let Some(entry) = starting_entry
+                && entry.starting.load(Ordering::Acquire)
+            {
+                entry.stopping.store(true, Ordering::SeqCst);
+                entry.starting_cancel.cancel();
+            }
+        }
+
+        let lock = self.session_lock(session_id).await;
+        let session_guard = Arc::clone(&lock).lock_owned().await;
+
+        // session_lock 獲得後に変動し得る条件（セッション・workflow_run・ドライバー状態）を再確認する。
+        let driver = self.validate_session_restartable(session_id).await?;
+
+        // 既存ランタイムがある場合は停止順序を厳守し、旧ワーカー／外部 CLI の完全終了を確認する。
+        let existing = {
+            let guard = self.active_sessions.lock().await;
+            guard.get(session_id).cloned()
+        };
+        if let Some(entry) = existing {
+            let was_turn_in_progress = entry.turn_in_progress.load(Ordering::Acquire)
+                || entry
+                    .active_turn_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+
+            entry.stopping.store(true, Ordering::SeqCst);
+            entry.starting_cancel.cancel();
+
+            // 実行中ターン中断時はブロッキング Pending Attention のみを失効し、
+            // Idle 中の reply_as_turn 質問と非ブロッキング AgentTask は保持する。
+            if was_turn_in_progress {
+                expire_session_attentions_inner(
+                    &self.storage,
+                    &self.events,
+                    &self.attention_locks,
+                    self.sql_approval_context.as_ref(),
+                    session_id,
+                    "session restarted",
+                    false,
+                    true,
+                    None,
+                    true,
+                )
+                .await;
+            }
+
+            self.remove_entry_if_same(session_id, &entry).await;
+            shutdown_entry(&entry).await;
+
+            // 旧ランタイム終了確認後、未終了ターンがあれば TurnFinished(Cancelled) を厳密に 1 回だけ記録する。
+            let leftover_turn = entry
+                .active_turn_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(tid) = leftover_turn {
+                let _gate = entry.turn_gate.lock().await;
+                let _ = self
+                    .events
+                    .finalize_turn_and_publish(
+                        session_id,
+                        NormalizedAgentEvent::TurnFinished {
+                            turn_id: tid.clone(),
+                            stop_reason: TurnStopReason::Cancelled,
+                        },
+                        Some(&tid),
+                        None,
+                        None,
+                        false,
+                        Some(&entry.turn_in_progress),
+                    )
+                    .await;
+            }
+
+            if was_turn_in_progress {
+                expire_session_attentions_inner(
+                    &self.storage,
+                    &self.events,
+                    &self.attention_locks,
+                    self.sql_approval_context.as_ref(),
+                    session_id,
+                    "session restarted",
+                    false,
+                    true,
+                    None,
+                    true,
+                )
+                .await;
+            }
+        }
+
+        if let Some((lease_engine, ledger)) = &self.lease_context {
+            release_leases_for_session(
+                lease_engine,
+                ledger,
+                &self.events,
+                session_id,
+                "session restarted",
+            )
+            .await;
+        }
+
+        let now = unix_time_ms();
+        let _ = self
+            .storage
+            .set_session_active_turn(session_id, None, now)
+            .await;
+        let _ = self
+            .storage
+            .bind_session_worker(session_id, None, now)
+            .await;
+
+        // 旧ランタイム終了直前に更新された external_session_id を含め最新スナップショットを再取得する。
+        let latest_session = self
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("session not found: {session_id}"),
+                )
+            })?;
+
+        // 非ネイティブ再開ドライバー（内蔵ハーネス等）で既存会話がある場合は次ターンへの自己ハンドオーバーを予約する。
+        // ネイティブ再開対応かつ external_session_id 保有時は二重注入を防ぐため設定しない。
+        let caps = driver.capabilities();
+        if !caps.supports_native_resume
+            && latest_session.harness_role.is_none()
+            && latest_session.workflow_run_id.is_none()
+            && let Ok((events, _)) = self.storage.list_session_events(session_id, None, 1).await
+            && let Some(first_event) = events.first()
+        {
+            let latest_seq = self.events.current_seq_id().max(first_event.seq_id);
+            self.pending_self_handover_upto_seq
+                .lock()
+                .await
+                .insert(session_id.to_owned(), latest_seq);
+        }
+
+        // 常駐ランタイム型（acp:*, codex, nexum-harness 等）は即時ウォーム起動して MCP/CLI 設定を即検証し、
+        // ターン都度起動型（claude-cli 等）は外部 CLI のダミー起動をせず新ワーカー／設定状態の再準備のみ行う。
+        let (new_entry, _session_guard) = match self
+            .start_fresh_entry_locked(&latest_session, lock, session_guard, false)
+            .await
+        {
+            Ok(started) => started,
+            Err(err) => {
+                if err.code != ErrorCode::Conflict {
+                    let _ = self
+                        .update_and_emit_status(
+                            session_id,
+                            SessionStatus::Error,
+                            Some(err.message.as_str()),
+                        )
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+
+        self.schedule_idle_worker_retirement(
+            session_id.to_owned(),
+            Arc::downgrade(&new_entry),
+            Arc::clone(&new_entry.idle_generation),
+        );
+
+        self.update_and_emit_status(session_id, SessionStatus::Idle, None)
+            .await?;
+
+        let updated = self
+            .storage
+            .get_session(session_id)
+            .await
+            .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?
+            .ok_or_else(|| {
+                OrchestratorError::new(
+                    ErrorCode::NotFound,
+                    format!("session not found: {session_id}"),
+                )
+            })?;
+
+        Ok(SessionRestartResult {
+            session: updated,
+            restarted_runtime: true,
+        })
     }
 
     /// 親子セッションのワークフローエッジを登録し、上流の未解決注意項目の下流ブロック数を再計算・配信する。
@@ -2864,6 +3160,17 @@ impl SessionOrchestrator {
                 .await;
         }
 
+        self.start_fresh_entry_locked(session, session_lock, session_guard, true)
+            .await
+    }
+
+    async fn start_fresh_entry_locked(
+        &self,
+        session: &nexum_contracts::SessionSummary,
+        session_lock: Arc<Mutex<()>>,
+        session_guard: OwnedMutexGuard<()>,
+        initial_turn_in_progress: bool,
+    ) -> Result<(Arc<ActiveSessionEntry>, OwnedMutexGuard<()>), OrchestratorError> {
         let driver = self.drivers.get(&session.driver_id).ok_or_else(|| {
             OrchestratorError::new(
                 ErrorCode::DriverUnavailable,
@@ -2888,7 +3195,7 @@ impl SessionOrchestrator {
                 && self.worker_capable_driver_ids.contains(&session.driver_id)
         });
 
-        let turn_in_progress = Arc::new(AtomicBool::new(true));
+        let turn_in_progress = Arc::new(AtomicBool::new(initial_turn_in_progress));
         let turn_gate = Arc::new(Mutex::new(()));
         let active_turn_id = Arc::new(StdMutex::new(None));
         let pending_send_turn_id = Arc::new(StdMutex::new(None));

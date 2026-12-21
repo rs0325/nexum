@@ -3441,6 +3441,7 @@ pub(crate) fn is_allowed_peer_rpc_method(method: &str) -> bool {
             | rpc_methods::SESSION_STEER
             | "session.cancel_turn"
             | "session.stop"
+            | rpc_methods::SESSION_RESTART
             | "session.update"
             | "session.delete"
             | "session.set_completed"
@@ -3479,6 +3480,7 @@ pub(crate) fn extract_and_rewrite_peer_rpc_params(
         | rpc_methods::SESSION_STEER
         | "session.cancel_turn"
         | "session.stop"
+        | rpc_methods::SESSION_RESTART
         | "session.update"
         | "session.delete"
         | "session.set_completed" => &["session_id"],
@@ -4496,6 +4498,16 @@ mod tests {
         assert_eq!(p_att, "pc2");
         assert_eq!(rw_att["workspace_id"], "ws-1");
         assert_eq!(rw_att["session_id"], "sess-1");
+
+        // session.restart: アローリスト許可 + session_id 書き換え
+        assert!(is_allowed_peer_rpc_method(rpc_methods::SESSION_RESTART));
+        let restart_params = Some(json!({ "session_id": "peer::pc2::sess-9" }));
+        let (p_restart, rw_restart) =
+            extract_and_rewrite_peer_rpc_params(rpc_methods::SESSION_RESTART, &restart_params)
+                .unwrap()
+                .unwrap();
+        assert_eq!(p_restart, "pc2");
+        assert_eq!(rw_restart["session_id"], "sess-9");
     }
 
     #[test]
