@@ -98,6 +98,7 @@ fn run_acp_mode(args: &[String]) {
     let advertise_model = has_flag(args, "--acp-advertise-model");
     let reject_model = has_flag(args, "--acp-reject-model");
     let ignore_model = has_flag(args, "--acp-ignore-model");
+    let return_model = find_flag_value(args, "--acp-return-model");
     let advertise_thought = has_flag(args, "--acp-advertise-thought-level");
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_for_reader = Arc::clone(&cancelled);
@@ -228,6 +229,8 @@ fn run_acp_mode(args: &[String]) {
                 if let Some(val) = msg.get("params").and_then(|p| p.get_str("value")) {
                     if config_id == "thought_level" {
                         current_thought = val.to_owned();
+                    } else if let Some(ref forced_model) = return_model {
+                        current_model = forced_model.clone();
                     } else if !ignore_model {
                         current_model = val.to_owned();
                     }
