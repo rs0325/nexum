@@ -3362,6 +3362,7 @@ mod tests {
     ) -> SessionStartSpec {
         let dir = std::env::temp_dir();
         SessionStartSpec {
+            reasoning_effort: None,
             session_id: "sess-test".to_owned(),
             driver_id: "acp:codex".to_owned(),
             target: ExecutionTarget::Local {
@@ -3567,6 +3568,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn-1".to_owned(),
                 prompt: "hello codex".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -3722,6 +3724,7 @@ mod tests {
         let _ = rx.recv().await; // ExternalSessionBound
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn-cmd".to_owned(),
                 prompt: "run commands".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -3880,6 +3883,7 @@ mod tests {
         // Turn 1: AutoEdit
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "t1".to_owned(),
                 prompt: "edit".to_owned(),
                 permission_mode: PermissionMode::AutoEdit,
@@ -3896,6 +3900,7 @@ mod tests {
         // Turn 2: Plan
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "t2".to_owned(),
                 prompt: "plan".to_owned(),
                 permission_mode: PermissionMode::Plan,
@@ -3912,6 +3917,7 @@ mod tests {
         // Turn 3: ApprovalRequired
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "t3".to_owned(),
                 prompt: "ask".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -3999,6 +4005,7 @@ mod tests {
         let _ = rx.recv().await; // ExternalSessionBound
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn-ui".to_owned(),
                 prompt: "deploy".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
@@ -4099,6 +4106,7 @@ mod tests {
         let _ = rx.recv().await;
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn-unk".to_owned(),
                 prompt: "test unknown".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -4154,6 +4162,7 @@ mod tests {
         let _ = rx.recv().await;
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn-c".to_owned(),
                 prompt: "long work".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -4228,6 +4237,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn-to".to_owned(),
                 prompt: "timeout".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -4427,6 +4437,7 @@ mod tests {
         // Turn 1
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "tp-1".to_owned(),
                 prompt: "p1".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -4474,6 +4485,7 @@ mod tests {
         // Turn 2: Plan
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "tp-2".to_owned(),
                 prompt: "p2".to_owned(),
                 permission_mode: PermissionMode::Plan,
@@ -4490,6 +4502,7 @@ mod tests {
         // Turn 3: FullAccess
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "tp-3".to_owned(),
                 prompt: "p3".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
@@ -4582,6 +4595,7 @@ mod tests {
         let _ = rx.recv().await; // ExternalSessionBound
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn-res".to_owned(),
                 prompt: "race".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -4727,6 +4741,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "u-turn-1".to_owned(),
                 prompt: "u1".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -4751,6 +4766,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "u-turn-2".to_owned(),
                 prompt: "u2".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -4849,6 +4865,7 @@ mod tests {
         let _ = rx.recv().await; // ExternalSessionBound
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn-uis".to_owned(),
                 prompt: "questions".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5010,6 +5027,7 @@ mod tests {
         let _ = rx.recv().await; // ExternalSessionBound
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn-misc".to_owned(),
                 prompt: "misc".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5173,6 +5191,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_1".to_owned(),
                 prompt: "ask".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -5247,6 +5266,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_eof".to_owned(),
                 prompt: "ask".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -5313,6 +5333,7 @@ mod tests {
     #[test]
     fn build_codex_user_input_items_includes_local_images_and_filters_others() {
         let plain = DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "t-1".to_owned(),
             prompt: "hello".to_owned(),
             permission_mode: PermissionMode::Auto,
@@ -5324,6 +5345,7 @@ mod tests {
         );
 
         let with_attachments = DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "t-2".to_owned(),
             prompt: "check image".to_owned(),
             permission_mode: PermissionMode::Auto,
@@ -5425,6 +5447,7 @@ mod tests {
         let _ = rx.recv().await.expect("ExternalSessionBound");
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "client-turn-1".to_owned(),
                 prompt: "initial".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5442,6 +5465,7 @@ mod tests {
 
         session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "client-turn-steer".to_owned(),
                 prompt: "adjust direction".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5518,6 +5542,7 @@ mod tests {
         let _ = rx.recv().await.expect("ExternalSessionBound");
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "client-delay".to_owned(),
                 prompt: "start".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5529,6 +5554,7 @@ mod tests {
         // turn/start 応答前に即座に steer_turn を呼ぶ
         session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "client-steer".to_owned(),
                 prompt: "follow up".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5673,6 +5699,7 @@ mod tests {
         // ターン開始前は InvalidState
         let no_turn_err = session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "s0".to_owned(),
                 prompt: "early".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5684,6 +5711,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "client-err".to_owned(),
                 prompt: "run".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5695,6 +5723,7 @@ mod tests {
 
         let err1 = session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "s1".to_owned(),
                 prompt: "steer1".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5706,6 +5735,7 @@ mod tests {
 
         let err2 = session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "s2".to_owned(),
                 prompt: "steer2".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5717,6 +5747,7 @@ mod tests {
 
         let err3 = session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "s3".to_owned(),
                 prompt: "steer3".to_owned(),
                 permission_mode: PermissionMode::Auto,

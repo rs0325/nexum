@@ -48,6 +48,89 @@ fn make_metadata(
     }
 }
 
+#[test]
+fn セッション開始時の推論強度は旧形式で省略され指定時に往復する() {
+    use nexum_worker::WorkerCommand;
+
+    let mut frame = json!({
+        "command": "start_session", "session_id": "s", "driver_id": "mock",
+        "target": ExecutionTarget::Local { working_dir: ".".into() }
+    });
+    let old: WorkerCommand = serde_json::from_value(frame.clone()).unwrap();
+    assert!(matches!(
+        old,
+        WorkerCommand::StartSession {
+            reasoning_effort: None,
+            ..
+        }
+    ));
+    assert!(
+        serde_json::to_value(old)
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none()
+    );
+
+    frame["reasoning_effort"] = json!("high");
+    let command: WorkerCommand = serde_json::from_value(frame).unwrap();
+    assert_eq!(
+        serde_json::to_value(command).unwrap()["reasoning_effort"],
+        "high"
+    );
+}
+
+#[tokio::test]
+async fn 不正なセッションイベントで切断し後続の連番を配信しない() {
+    let listener = IpcListener::bind_loopback_tcp().await.unwrap();
+    let token = WorkerToken::generate().unwrap();
+    let id = "wrk_decode";
+    let meta = make_metadata(
+        id,
+        WorkerKind::Session,
+        "ses_decode",
+        None,
+        listener.transport(),
+    );
+    let server = async {
+        let mut stream = listener.accept().await.unwrap();
+        nexum_worker::perform_server_handshake(
+            &mut stream,
+            &token,
+            id,
+            std::process::id(),
+            Default::default(),
+            |_, _| (None, 1, 2),
+        )
+        .await
+        .unwrap();
+        stream
+    };
+    let (mut stream, client) = tokio::join!(
+        server,
+        WorkerClient::connect_with_metadata(meta, &token, 0, None)
+    );
+    let (_client, _, mut events) = client.unwrap();
+    for (seq, kind) in [(1, "unknown"), (2, "tracked_pids_updated")] {
+        let frame = json!({
+            "kind": "session_event",
+            "payload": {"worker_seq": seq, "created_at_ms": 0, "event": {"kind": kind, "pids": []}}
+        });
+        stream
+            .write_frame(
+                nexum_worker::FrameCodec::JsonControl,
+                &serde_json::to_vec(&frame).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap(),
+        Some(WorkerClientEvent::Disconnected)
+    ));
+}
+
 #[tokio::test]
 async fn session_hostはデタッチ不在中のイベントを欠損ゼロでリプレイし未知コマンドを非切断処理する()
 {
@@ -122,6 +205,7 @@ async fn session_hostはデタッチ不在中のイベントを欠損ゼロで�
 
     client1
         .start_session(StartSessionParams {
+            reasoning_effort: None,
             session_id: "ses_replay".to_owned(),
             driver_id: "slow-mock".to_owned(),
             target: ExecutionTarget::Local {
@@ -141,6 +225,7 @@ async fn session_hostはデタッチ不在中のイベントを欠損ゼロで�
 
     client1
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_detach_1".to_owned(),
             prompt: "hello zero downtime".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -273,6 +358,7 @@ async fn session_hostは承認待ちをデタッチ跨ぎで保持し再アタ�
 
     client1
         .start_session(StartSessionParams {
+            reasoning_effort: None,
             session_id: "ses_approval".to_owned(),
             driver_id: "approval-mock".to_owned(),
             target: ExecutionTarget::Local {
@@ -292,6 +378,7 @@ async fn session_hostは承認待ちをデタッチ跨ぎで保持し再アタ�
 
     client1
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_approval_1".to_owned(),
             prompt: "run tool needing approval".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -539,9 +626,10 @@ impl AgentDriver for TerminatingDriver {
 
     fn start_session(
         &self,
-        _spec: SessionStartSpec,
+        spec: SessionStartSpec,
         event_tx: mpsc::Sender<NormalizedAgentEvent>,
     ) -> BoxFuture<'_, Result<Arc<dyn LiveSession>, DriverError>> {
+        assert_eq!(spec.reasoning_effort.as_deref(), Some("high"));
         let release_close = Arc::clone(&self.release_close);
         Box::pin(async move {
             let live: Arc<dyn LiveSession> = Arc::new(TerminatingLiveSession {
@@ -559,6 +647,7 @@ impl LiveSession for TerminatingLiveSession {
     }
 
     fn send_turn(&self, input: DriverTurnInput) -> BoxFuture<'_, Result<(), DriverError>> {
+        assert_eq!(input.reasoning_effort.as_deref(), Some("low"));
         let event_tx = Arc::clone(&self.event_tx);
         let release_close = Arc::clone(&self.release_close);
         Box::pin(async move {
@@ -636,6 +725,7 @@ async fn session_hostはlingering_unacked中に終了しても再アタッチと
 
     client1
         .start_session(StartSessionParams {
+            reasoning_effort: Some("high".into()),
             session_id: "ses_lingering".to_owned(),
             driver_id: "terminating-mock".to_owned(),
             target: ExecutionTarget::Local {
@@ -655,6 +745,7 @@ async fn session_hostはlingering_unacked中に終了しても再アタッチと
 
     client1
         .send_turn(DriverTurnInput {
+            reasoning_effort: Some("low".into()),
             turn_id: "turn_linger".to_owned(),
             prompt: "finish while detached".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -861,6 +952,7 @@ async fn session_hostは600件超の未ackリプレイ中にsync_secretsを先�
 
     client1
         .start_session(StartSessionParams {
+            reasoning_effort: None,
             session_id: "ses_burst".to_owned(),
             driver_id: "burst-mock".to_owned(),
             target: ExecutionTarget::Local {
@@ -880,6 +972,7 @@ async fn session_hostは600件超の未ackリプレイ中にsync_secretsを先�
 
     client1
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_burst".to_owned(),
             prompt: "emit 650 chunks while detached".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1181,6 +1274,7 @@ async fn session_hostはstart_sessionとsend_turnのpermission_mode切替をド�
     ] {
         client
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: turn_id.to_owned(),
                 prompt: format!("prompt for {turn_id}"),
                 permission_mode: mode,
@@ -1366,6 +1460,7 @@ async fn session_hostは高頻度イベントバーストと同時ackおよびpi
 
     client
         .start_session(StartSessionParams {
+            reasoning_effort: None,
             session_id: "ses_burst".to_owned(),
             driver_id: "burst-stress-mock".to_owned(),
             target: ExecutionTarget::Local {
@@ -1385,6 +1480,7 @@ async fn session_hostは高頻度イベントバーストと同時ackおよびpi
 
     client
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_burst_1".to_owned(),
             prompt: "burst stress".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1613,6 +1709,7 @@ async fn worker_client_steer_turnがsession_hostと往復し成功_unsupported_i
     // セッション開始前は InvalidState (conflict)
     let before_start = client
         .steer_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_0".to_owned(),
             prompt: "before start".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1629,6 +1726,7 @@ async fn worker_client_steer_turnがsession_hostと往復し成功_unsupported_i
 
     client
         .start_session(StartSessionParams {
+            reasoning_effort: None,
             session_id: "ses_steer_rt".to_owned(),
             driver_id: "steer-test".to_owned(),
             target: ExecutionTarget::Local {
@@ -1648,6 +1746,7 @@ async fn worker_client_steer_turnがsession_hostと往復し成功_unsupported_i
 
     // 1. 成功往復
     let ok_input = DriverTurnInput {
+        reasoning_effort: None,
         turn_id: "turn_1".to_owned(),
         prompt: "steer ok".to_owned(),
         permission_mode: nexum_contracts::PermissionMode::AutoEdit,
@@ -1660,6 +1759,7 @@ async fn worker_client_steer_turnがsession_hostと往復し成功_unsupported_i
     *behavior.lock().unwrap() = SteerBehavior::Unsupported;
     let unsupported_err = client
         .steer_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_2".to_owned(),
             prompt: "steer unsupported".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1679,6 +1779,7 @@ async fn worker_client_steer_turnがsession_hostと往復し成功_unsupported_i
     *behavior.lock().unwrap() = SteerBehavior::InvalidState;
     let invalid_state_err = client
         .steer_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_3".to_owned(),
             prompt: "steer invalid state".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),

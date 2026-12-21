@@ -136,7 +136,7 @@ export type TurnStopReason = "completed" | "cancelled" | "error";
 
 export type PermissionMode = "approval_required" | "auto_edit" | "auto" | "full_access" | "plan";
 
-export type DriverTurnInput = { turn_id: string, prompt: string, permission_mode: PermissionMode, attachments?: Array<StagedAttachment>, };
+export type DriverTurnInput = { turn_id: string, prompt: string, reasoning_effort?: string, permission_mode: PermissionMode, attachments?: Array<StagedAttachment>, };
 
 export type SessionSummary = { session_id: string, workspace_id: string, driver_id: string, external_session_id?: string, parent_session_id?: string, title: string, status: SessionStatus, target: ExecutionTarget, worktree_path?: string, model_override?: string, reasoning_effort?: string, permission_mode?: PermissionMode, project_id?: string, sort_order: number, project_sort_order: number, completed_at_ms?: number, last_turn_started_at_ms?: number, last_output_at_ms?: number, harness_name?: string, harness_role?: string, workflow_run_id?: string, workflow_stage_id?: string, last_error?: string, created_at_ms: number, updated_at_ms: number, };
 

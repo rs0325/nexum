@@ -3861,6 +3861,7 @@ mod tests {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_claude_pid".to_owned(),
                     driver_id: "claude-test".to_owned(),
                     target: ExecutionTarget::Local {
@@ -3884,6 +3885,7 @@ mod tests {
         // SLOW_CANCEL ターン実行中は非ゼロ PID を返す
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_slow".to_owned(),
                 prompt: "SLOW_CANCEL".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -3903,6 +3905,7 @@ mod tests {
         // 通常ターン完了後も空に戻る
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_normal".to_owned(),
                 prompt: "hello".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -4747,6 +4750,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_ctrl_1".to_owned(),
                     driver_id: "claude-ctrl-test".to_owned(),
                     target: ExecutionTarget::Local {
@@ -4778,6 +4782,7 @@ fn main() {
         // ターン 1: Approve
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_approve".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_ONCE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -4816,6 +4821,7 @@ fn main() {
         // ターン 2: Deny
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_deny".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_ONCE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -4864,6 +4870,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_ctrl_always".to_owned(),
                     driver_id: "claude-ctrl-always".to_owned(),
                     target: ExecutionTarget::Local {
@@ -4884,6 +4891,7 @@ fn main() {
         // 1 ターン目: 1 回目を approve_always で承認すると 2 回目は自動承認される
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_always_1".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_TWICE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -4911,6 +4919,7 @@ fn main() {
         // 2 ターン目: 通常の Bash はセッション記憶により自動承認される
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_always_2".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_ONCE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -4927,6 +4936,7 @@ fn main() {
         // 3 ターン目: 危険コマンドは approve_always 済みでも必ず確認を求める
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_danger".to_owned(),
                 prompt: "CTRL_DANGEROUS_BASH".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -4972,6 +4982,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_ctrl_ask".to_owned(),
                     driver_id: "claude-ctrl-ask".to_owned(),
                     target: ExecutionTarget::Local {
@@ -4992,6 +5003,7 @@ fn main() {
         // 単一質問 + FullAccess でも必ず AttentionRequired(ClarificationQuestion) が発火する
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_ask_single".to_owned(),
                 prompt: "CTRL_ASK_USER_SINGLE".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
@@ -5042,6 +5054,7 @@ fn main() {
         // 複数質問: SelectOption + TextResponse
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_ask_multi".to_owned(),
                 prompt: "CTRL_ASK_USER_MULTI".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
@@ -5099,6 +5112,7 @@ fn main() {
         // 質問を Deny すると behavior: "deny" が返却される
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_ask_deny".to_owned(),
                 prompt: "CTRL_ASK_USER_SINGLE".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
@@ -5146,6 +5160,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_ctrl_modes".to_owned(),
                     driver_id: "claude-ctrl-modes".to_owned(),
                     target: ExecutionTarget::Local {
@@ -5166,6 +5181,7 @@ fn main() {
         // Auto モード: 通常 Bash は自動許可
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_auto_safe".to_owned(),
                 prompt: "CTRL_TOOL_APPROVAL_ONCE".to_owned(),
                 permission_mode: PermissionMode::Auto,
@@ -5182,6 +5198,7 @@ fn main() {
         // Plan モード: Read 自動許可、Edit 自動拒否、WebFetch のみユーザー確認
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_plan".to_owned(),
                 prompt: "CTRL_PLAN_TOOLS".to_owned(),
                 permission_mode: PermissionMode::Plan,
@@ -5267,6 +5284,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_ctrl_cleanup".to_owned(),
                     driver_id: "claude-ctrl-cleanup".to_owned(),
                     target: ExecutionTarget::Local {
@@ -5287,6 +5305,7 @@ fn main() {
         // 1. タイムアウト: 未応答のまま放置すると deny が返りターンが正常終了する
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_timeout".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -5320,6 +5339,7 @@ fn main() {
         let session2 = driver_long
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_ctrl_cancel".to_owned(),
                     driver_id: "claude-ctrl-cancel".to_owned(),
                     target: ExecutionTarget::Local {
@@ -5339,6 +5359,7 @@ fn main() {
 
         session2
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_cancel_wait".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -5361,6 +5382,7 @@ fn main() {
         // 3. shutdown: 承認待ち中に shutdown してもハングせず子プロセスを回収する
         session2
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_shutdown_wait".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -5397,6 +5419,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_ctrl_proto".to_owned(),
                     driver_id: "claude-ctrl-proto".to_owned(),
                     target: ExecutionTarget::Local {
@@ -5417,6 +5440,7 @@ fn main() {
         // 1. 未知 subtype は subtype: "error" の control_response を返しターンが正常完了する
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_unknown_subtype".to_owned(),
                 prompt: "CTRL_UNKNOWN_SUBTYPE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -5448,6 +5472,7 @@ fn main() {
         // 2. control_cancel_request で待機中の権限要求がクリーンに中断・除去される
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_cancel_inflight".to_owned(),
                 prompt: "CTRL_CANCEL_INFLIGHT".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -5487,6 +5512,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_ctrl_ask_edge".to_owned(),
                     driver_id: "claude-ctrl-ask-edge".to_owned(),
                     target: ExecutionTarget::Local {
@@ -5507,6 +5533,7 @@ fn main() {
         // 1. 空の質問テキストは AttentionRequired を出さずに deny を返す
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_ask_empty".to_owned(),
                 prompt: "CTRL_ASK_USER_EMPTY".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
@@ -5530,6 +5557,7 @@ fn main() {
         // 2. 前後空白付き質問の raw キー保持、追加 input フィールド保持、ヘッダーなし単一質問の description=None、Approve フォールバック
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_ask_raw".to_owned(),
                 prompt: "CTRL_ASK_USER_RAW_KEY_AND_EXTRA".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
@@ -5586,6 +5614,7 @@ fn main() {
         // 3. 複数質問の途中 Deny で全体が deny となる
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_ask_mid_deny".to_owned(),
                 prompt: "CTRL_ASK_USER_MULTI".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
@@ -5629,6 +5658,7 @@ fn main() {
         // 4. 選択肢なし質問への ApproveAlways フォールバックは "yes" を返す
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_ask_approve_always_fallback".to_owned(),
                 prompt: "CTRL_ASK_USER_MULTI".to_owned(),
                 permission_mode: PermissionMode::FullAccess,
@@ -5758,6 +5788,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_ctrl_no_timeout".to_owned(),
                     driver_id: "claude-ctrl-no-timeout".to_owned(),
                     target: ExecutionTarget::Local {
@@ -5777,6 +5808,7 @@ fn main() {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_wait".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -5799,6 +5831,7 @@ fn main() {
         // 2 ターン目: タイムアウト無制限のまま待機中に cancel_turn() で即時解放されること
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_wait_cancel".to_owned(),
                 prompt: "CTRL_HANG_AFTER_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -6319,6 +6352,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_bg_pipes".to_owned(),
                     driver_id: "claude-bg-pipes".to_owned(),
                     target: ExecutionTarget::Local {
@@ -6339,6 +6373,7 @@ fn main() {
         // 1. 孫プロセスがパイプを無音で保持し続けるケース
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_grandchild".to_owned(),
                 prompt: "BG_GRANDCHILD_INHERIT_PIPES".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -6387,6 +6422,7 @@ fn main() {
         // 2. 孫プロセスがパイプへ連続非 JSON ログを出力し続けるケース（select! 餓死・ドレイン無限ループしない）
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_grandchild_spam".to_owned(),
                 prompt: "BG_GRANDCHILD_SPAM_STDOUT".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -6453,6 +6489,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_bg_resume".to_owned(),
                     driver_id: "claude-bg-resume".to_owned(),
                     target: ExecutionTarget::Local {
@@ -6472,6 +6509,7 @@ fn main() {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_bg_resume".to_owned(),
                 prompt: "BG_RESUME_WITH_CONTROL_REQUEST".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -6515,6 +6553,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_bg_hang".to_owned(),
                     driver_id: "claude-bg-hang".to_owned(),
                     target: ExecutionTarget::Local {
@@ -6535,6 +6574,7 @@ fn main() {
         // 1. pending_bg_tasks なしでの result 後ハング → POST_RESULT_EXIT_GRACE (100ms) でエラーなく Completed
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_hang_no_bg".to_owned(),
                 prompt: "BG_HANG_AFTER_RESULT_NO_PENDING".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -6568,6 +6608,7 @@ fn main() {
         // 2. result 後に非 JSON ノイズを連続出力してハングしてもタイマーが延長されず ExitGrace で回収される
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_hang_noise".to_owned(),
                 prompt: "BG_HANG_WITH_NOISE_AFTER_RESULT".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -6612,6 +6653,7 @@ fn main() {
         // 3. pending_bg_tasks ありで復帰通知が来ないまま放置された場合 → BG_IDLE_TIMEOUT (350ms) で安全回収
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_hang_with_bg".to_owned(),
                 prompt: "BG_IDLE_TIMEOUT_SAFETY".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -6656,6 +6698,7 @@ fn main() {
         // 4. pending_bg_tasks が残った状態で stdout が EOF になりプロセスだけハングしても ExitGrace で回収される
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_eof_bg_hang".to_owned(),
                 prompt: "BG_EOF_WITH_PENDING_HANG".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -6699,6 +6742,7 @@ fn main() {
         let session_err = driver_err
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_bg_err".to_owned(),
                     driver_id: "claude-bg-err".to_owned(),
                     target: ExecutionTarget::Local {
@@ -6718,6 +6762,7 @@ fn main() {
 
         session_err
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_bg_err_result".to_owned(),
                 prompt: "BG_ERROR_RESULT_WITH_PENDING".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -6891,6 +6936,7 @@ fn main() {
 
         // 1. 添付なしは従来どおり文字列形式
         let plain_line = build_claude_user_payload_line(&DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "t1".to_owned(),
             prompt: "hello".to_owned(),
             permission_mode: PermissionMode::ApprovalRequired,
@@ -6907,6 +6953,7 @@ fn main() {
         let png_bytes = b"\x89PNG\r\n\x1a\nhello";
         std::fs::write(&png_path, png_bytes).expect("write sample png");
         let img_line = build_claude_user_payload_line(&DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "t2".to_owned(),
             prompt: "describe this".to_owned(),
             permission_mode: PermissionMode::ApprovalRequired,
@@ -6935,6 +6982,7 @@ fn main() {
         // 3. 非対応 MIME や存在しない画像はクラッシュせず <attached_context> パス参照へフォールバック
         let missing_path = tmp_dir.join("missing.png");
         let fallback_line = build_claude_user_payload_line(&DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "t3".to_owned(),
             prompt: "check fallback".to_owned(),
             permission_mode: PermissionMode::ApprovalRequired,
@@ -6968,6 +7016,7 @@ fn main() {
         drop(oversized_file);
 
         let guard_line = build_claude_user_payload_line(&DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "t4".to_owned(),
             prompt: "guard check".to_owned(),
             permission_mode: PermissionMode::ApprovalRequired,
@@ -7000,6 +7049,7 @@ fn main() {
 
         // 5. 空プロンプト + 画像の場合は空 text ブロックを追加しない
         let image_only_line = build_claude_user_payload_line(&DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "t5".to_owned(),
             prompt: String::new(),
             permission_mode: PermissionMode::ApprovalRequired,
@@ -7026,6 +7076,7 @@ fn main() {
         std::fs::write(&second_png, png_bytes).expect("write second png");
         let total_limit_line = build_claude_user_payload_line_with_limits(
             &DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "t6".to_owned(),
                 prompt: "two images".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7097,6 +7148,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_steer_multi".to_owned(),
                     driver_id: "claude-steer-multi".to_owned(),
                     target: ExecutionTarget::Local {
@@ -7117,6 +7169,7 @@ fn main() {
         // アイドル中の steer_turn は InvalidState
         let idle_err = session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_idle".to_owned(),
                 prompt: "idle".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7129,6 +7182,7 @@ fn main() {
         // 1. ステアリングなしターン: result 後に stdin.shutdown() され 5 秒待たずに即終了する
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_no_steer".to_owned(),
                 prompt: "STEER_IMMEDIATE_EOF_NO_STEER".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7167,6 +7221,7 @@ fn main() {
         // 2. 実行中ターンへの 2 回連続 steer_turn（テキスト + 画像添付）
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_steer_multi".to_owned(),
                 prompt: "STEER_MULTI_AND_IMAGE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7190,6 +7245,7 @@ fn main() {
 
         session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_steer_multi".to_owned(),
                 prompt: "FIRST_STEER_MSG".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7200,6 +7256,7 @@ fn main() {
 
         session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_steer_multi".to_owned(),
                 prompt: "SECOND_IMAGE_STEER".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7277,6 +7334,7 @@ fn main() {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_steer_bg_race".to_owned(),
                     driver_id: "claude-steer-bg-race".to_owned(),
                     target: ExecutionTarget::Local {
@@ -7297,6 +7355,7 @@ fn main() {
         // 1. BG タスク待機中（BgIdleTimeout 中）に steer_turn を送るとタイマーが解除されて完走する
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_bg_steer".to_owned(),
                 prompt: "STEER_BG_IDLE_RESUME".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7319,6 +7378,7 @@ fn main() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_bg_steer".to_owned(),
                 prompt: "BG_FOLLOWUP_PROMPT".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7335,6 +7395,7 @@ fn main() {
         // 2. result 受信直後・ExitGrace 中のレースタイミングで steer_turn がハングせず InvalidState を返す
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_race_exit".to_owned(),
                 prompt: "STEER_RACE_EXIT_GRACE".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7357,6 +7418,7 @@ fn main() {
         let race_res = tokio::time::timeout(
             Duration::from_secs(2),
             session.steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_race_exit".to_owned(),
                 prompt: "LATE_STEER".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,
@@ -7377,6 +7439,7 @@ fn main() {
         session.shutdown().await.expect("shutdown");
         let after_shutdown = session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_after_shutdown".to_owned(),
                 prompt: "after shutdown".to_owned(),
                 permission_mode: PermissionMode::ApprovalRequired,

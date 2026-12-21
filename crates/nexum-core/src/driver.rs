@@ -31,6 +31,7 @@ pub struct SessionStartSpec {
     /// フォーク再開フラグ（Claude `--fork-session` 等）。
     pub fork_session: bool,
     pub model_override: Option<String>,
+    pub reasoning_effort: Option<String>,
     /// 内蔵ハーネス利用時のハーネス名（外部 CLI ドライバーでは `None`）。
     pub harness_name: Option<String>,
     /// 内蔵ハーネス利用時の役割名（外部 CLI ドライバーでは `None`）。
@@ -255,6 +256,7 @@ mod tests {
         let session: Arc<dyn LiveSession> = Arc::new(DummySession);
         let err = session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "t1".to_owned(),
                 prompt: "steer".to_owned(),
                 permission_mode: PermissionMode::default(),

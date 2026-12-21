@@ -355,6 +355,7 @@ mod tests {
         assert!(!claude.check_availability().await.available);
 
         let spec = SessionStartSpec {
+            reasoning_effort: None,
             session_id: "sess-1".to_owned(),
             driver_id: "acp:codex".to_owned(),
             target: ExecutionTarget::Local {

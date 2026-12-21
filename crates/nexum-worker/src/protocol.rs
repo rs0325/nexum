@@ -263,6 +263,8 @@ pub enum WorkerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_override: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         harness_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         harness_role: Option<String>,
