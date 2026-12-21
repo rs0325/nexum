@@ -704,33 +704,17 @@ export function extractTimelineSubagentsAndTasks(
     }
   }
 
-  // 現在進行中の最新ターンで待機中の追跡 ID（安全弁 3 の例外）を収集する。
-  const waitingIds = new Set<string>();
-  const latestTurn = latestTurnId ? timeline?.turns[latestTurnId] : undefined;
-  if (!isImportSession && latestTurn?.running && activeSession?.status === "running") {
-    for (const entry of getTurnDigest(latestTurn).entries) {
-      if (entry.kind !== "tool") continue;
-      const { call, args } = entry;
-      if (call.status !== "running") continue;
-      if (call.toolName !== "TaskOutput" && call.toolName !== "manage_task") continue;
-      addTrackingId(waitingIds, args.task_id ?? args.taskId ?? args.TaskId);
-    }
-  }
-
-  // 非同期サブエージェントの最終配置（3 重の安全弁を適用）。
   for (const entry of tracked.entries) {
     if (entry.done) {
       past.push(entry.row);
       continue;
     }
     const originTurn = timeline?.turns[entry.turnId];
-    // 安全弁 1: インポート履歴セッションは常に履歴扱い。
     if (isImportSession) {
       finishTracked(tracked, entry, stopReasonToStatus(originTurn?.stopReason), originTurn?.finishedAtMs);
       past.push(entry.row);
       continue;
     }
-    // 安全弁 2: セッションが停止・エラーなら未解決の非同期項目を終了遷移させる。
     if (activeSession?.status === "stopped" || activeSession?.status === "error") {
       finishTracked(
         tracked,
@@ -741,14 +725,16 @@ export function extractTimelineSubagentsAndTasks(
       past.push(entry.row);
       continue;
     }
-    // 安全弁 3: 起動元ターンが終了していれば、最新ターンで待機中でない限り終了遷移させる。
-    const originRunning = Boolean(originTurn?.running) && activeSession?.status === "running";
-    const isWaitingInLatest = Array.from(entry.trackingIds).some((id) => waitingIds.has(id));
-    if (originRunning || isWaitingInLatest) {
-      active.push(entry.row);
-    } else {
-      finishTracked(tracked, entry, stopReasonToStatus(originTurn?.stopReason), originTurn?.finishedAtMs);
+    // 親ターンの正常終了後も、追跡可能な子は後続の終了通知を待つ。
+    const untrackable = entry.trackingIds.size === 0 && !entry.swarmName;
+    const claudeInterrupted =
+      activeSession?.driver_id === "claude-cli" &&
+      (originTurn?.stopReason === "cancelled" || originTurn?.stopReason === "error");
+    if (originTurn && !originTurn.running && (untrackable || claudeInterrupted)) {
+      finishTracked(tracked, entry, originTurn.stopReason === "error" ? "failed" : "cancelled", originTurn.finishedAtMs);
       past.push(entry.row);
+    } else {
+      active.push(entry.row);
     }
   }
 
