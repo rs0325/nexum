@@ -557,26 +557,156 @@ fn looks_like_command(snippet: &str) -> bool {
     valid_bin && looks_like_arg
 }
 
+/// `chars[start]` が対象引用・インラインコードの開始記号である場合、
+/// 同一行内の対応する閉じ記号のインデックスを返す。閉じ記号がなければ `None`。
+fn find_matching_quote_end(chars: &[char], start: usize) -> Option<usize> {
+    match chars[start] {
+        '「' => {
+            let mut depth = 1usize;
+            for (idx, &ch) in chars.iter().enumerate().skip(start + 1) {
+                if ch == '「' {
+                    depth += 1;
+                } else if ch == '」' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(idx);
+                    }
+                }
+            }
+            None
+        }
+        '『' => {
+            let mut depth = 1usize;
+            for (idx, &ch) in chars.iter().enumerate().skip(start + 1) {
+                if ch == '『' {
+                    depth += 1;
+                } else if ch == '』' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(idx);
+                    }
+                }
+            }
+            None
+        }
+        '"' | '`' => {
+            let delim = chars[start];
+            chars
+                .iter()
+                .enumerate()
+                .skip(start + 1)
+                .find_map(|(idx, &ch)| (ch == delim).then_some(idx))
+        }
+        _ => None,
+    }
+}
+
+/// 同一行内の対になる `「...」`・`『...』`・`"..."`・`` `...` `` をスペースへ置換する。
+/// 閉じ記号がない未閉鎖引用や単一引用符 `'` はそのまま残す。
+fn mask_quoted_and_inline_code(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(end) = find_matching_quote_end(&chars, i) {
+            out.push(' ');
+            i = end + 1;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 日本語の待機キーワード直後が、名詞修飾ではなくステータス終端・ステータス述語であるかを判定する。
+fn is_valid_waiting_suffix_ja(after: &str) -> bool {
+    let mut rest = after.trim_start();
+    rest = rest.trim_start_matches(['*', '_']).trim_start();
+
+    if let Some(next) = rest
+        .strip_prefix("状態")
+        .or_else(|| rest.strip_prefix('中'))
+    {
+        rest = next.trim_start();
+        rest = rest.trim_start_matches(['*', '_']).trim_start();
+    }
+
+    // 閉じ括弧がある場合も、括弧の外側が終端・述語であることを要求する（`（承認待ち）の〜` を除外）。
+    while let Some(next) = rest.strip_prefix([')', '）', ']', '】']) {
+        rest = next.trim_start();
+        rest = rest.trim_start_matches(['*', '_']).trim_start();
+    }
+
+    if rest.is_empty() || rest.starts_with(['|', '。', '.', '!', '！', '?', '？']) {
+        return true;
+    }
+
+    const STATUS_PREDICATES_JA: &[&str] = &[
+        "です",
+        "となっています",
+        "になってます",
+        "になっています",
+        "となっております",
+        "になっております",
+        "となります",
+        "になります",
+        "のまま",
+    ];
+    if let Some(pred) = STATUS_PREDICATES_JA.iter().find(|&&p| rest.starts_with(p)) {
+        if *pred == "のまま" {
+            let after_mama = rest["のまま".len()..].trim_start();
+            return after_mama.is_empty()
+                || after_mama.starts_with(['|', '。', '.', '!', '！', '?', '？', 'で']);
+        }
+        return true;
+    }
+
+    false
+}
+
+fn contains_waiting_keyword_ja(masked: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|kw| {
+        masked
+            .match_indices(kw)
+            .any(|(idx, matched)| is_valid_waiting_suffix_ja(&masked[idx + matched.len()..]))
+    })
+}
+
 /// 「あなたの〜待ち」（例: `あなたの建築待ち` / `あなたの操作待ち`）を検出する。
-fn contains_your_waiting_ja(line: &str) -> bool {
-    let Some(pos) = line.find("あなたの") else {
-        return false;
-    };
-    line[pos + "あなたの".len()..].contains("待ち")
+fn contains_your_waiting_ja(masked: &str) -> bool {
+    for (pos, _) in masked.match_indices("あなたの") {
+        let after_your = &masked[pos + "あなたの".len()..];
+        for (wait_pos, matched) in after_your.match_indices("待ち") {
+            let between = &after_your[..wait_pos];
+            if between.contains(['。', '！', '？', '|', '\n']) {
+                break;
+            }
+            if is_valid_waiting_suffix_ja(&after_your[wait_pos + matched.len()..]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_explicit_waiting_status(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    if is_negated_waiting_status(line, &lower) {
+    let masked = mask_quoted_and_inline_code(line);
+    has_explicit_waiting_status_masked(&masked)
+}
+
+fn has_explicit_waiting_status_masked(masked: &str) -> bool {
+    let lower = masked.to_ascii_lowercase();
+    if is_negated_waiting_status(masked, &lower) {
         return false;
     }
-    if contains_your_waiting_ja(line) {
+    if contains_your_waiting_ja(masked) {
         return true;
     }
-    if WAITING_COMMAND_JA.iter().any(|kw| line.contains(kw))
-        || WAITING_VERIFY_JA.iter().any(|kw| line.contains(kw))
-        || WAITING_ACTION_JA.iter().any(|kw| line.contains(kw))
-        || WAITING_DECISION_JA.iter().any(|kw| line.contains(kw))
+    if contains_waiting_keyword_ja(masked, WAITING_COMMAND_JA)
+        || contains_waiting_keyword_ja(masked, WAITING_VERIFY_JA)
+        || contains_waiting_keyword_ja(masked, WAITING_ACTION_JA)
+        || contains_waiting_keyword_ja(masked, WAITING_DECISION_JA)
     {
         return true;
     }
@@ -625,6 +755,14 @@ fn extract_non_closing_sentences(line: &str) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
     while i < chars.len() {
+        // 閉じた引用・インラインコード内の句点や疑問符で文を分断しない。
+        if let Some(end) = find_matching_quote_end(&chars, i) {
+            for &qch in &chars[i..=end] {
+                current.push(qch);
+            }
+            i = end + 1;
+            continue;
+        }
         let ch = chars[i];
         current.push(ch);
         let is_sentence_end = match ch {
@@ -646,7 +784,8 @@ fn extract_non_closing_sentences(line: &str) -> Vec<String> {
         };
         if is_sentence_end {
             let trimmed = current.trim();
-            if !trimmed.is_empty() && !is_boilerplate_closing(trimmed) {
+            if !trimmed.is_empty() && !is_boilerplate_closing(&mask_quoted_and_inline_code(trimmed))
+            {
                 results.push(trimmed.to_owned());
             }
             current.clear();
@@ -654,7 +793,7 @@ fn extract_non_closing_sentences(line: &str) -> Vec<String> {
         i += 1;
     }
     let tail = current.trim();
-    if !tail.is_empty() && !is_boilerplate_closing(tail) {
+    if !tail.is_empty() && !is_boilerplate_closing(&mask_quoted_and_inline_code(tail)) {
         results.push(tail.to_owned());
     }
     results
@@ -770,14 +909,23 @@ fn is_boilerplate_closing(sentence: &str) -> bool {
     false
 }
 
-/// 完了報告のみの文（過去形・完了形）かどうかを判定する。
+/// 完了報告・修正報告のみの文（過去形・完了形・体言止め報告）かどうかを判定する。
 fn is_completion_report_only(sentence: &str) -> bool {
-    let trimmed = sentence.trim().trim_end_matches(['。', '.', '!', '！']);
+    let masked = mask_quoted_and_inline_code(sentence);
+    let trimmed = masked.trim().trim_end_matches(['。', '.', '!', '！']);
     if trimmed.is_empty() {
         return true;
     }
-    // 疑問符で終わる文や待機ステータスを含む文は完了報告のみではない。
-    if trimmed.ends_with('?') || trimmed.ends_with('？') || has_explicit_waiting_status(trimmed) {
+    let lower = trimmed.to_ascii_lowercase();
+    // 疑問符・依頼語尾・有効な待機ステータスを含む文は完了報告のみではない。
+    if trimmed.ends_with('?')
+        || trimmed.ends_with('？')
+        || has_request_ending_ja(trimmed)
+        || lower.contains("please ")
+        || lower.contains("could you ")
+        || lower.contains("can you ")
+        || has_explicit_waiting_status_masked(trimmed)
+    {
         return false;
     }
 
@@ -795,6 +943,32 @@ fn is_completion_report_only(sentence: &str) -> bool {
         "ありませんでした",
         "いませんでした",
         "でした",
+        "修正",
+        "追加",
+        "実装",
+        "解消",
+        "解決",
+        "対応",
+        "改善",
+        "維持",
+        "保護",
+        "防止",
+        "分離",
+        "伝達",
+        "禁止",
+        "更新",
+        "削除",
+        "完了",
+        "済み",
+        "折りたたみ",
+        "確認済み",
+        "通過済み",
+        "実装済み",
+        "修正済み",
+        "対応済み",
+        "整理済み",
+        "調整",
+        "撤廃",
     ];
     if COMPLETION_ENDINGS_JA
         .iter()
@@ -803,7 +977,6 @@ fn is_completion_report_only(sentence: &str) -> bool {
         return true;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
     const COMPLETION_PREFIXES_EN: &[&str] = &[
         "i have completed",
         "i've completed",
@@ -823,16 +996,14 @@ fn is_completion_report_only(sentence: &str) -> bool {
     COMPLETION_PREFIXES_EN
         .iter()
         .any(|prefix| lower.starts_with(prefix))
-        && !lower.contains("please ")
-        && !lower.contains("could you ")
-        && !lower.contains("can you ")
 }
 
 fn is_command_execution_request(sentence: &str, is_waiting_line: bool) -> bool {
-    let lower = sentence.to_ascii_lowercase();
+    let masked = mask_quoted_and_inline_code(sentence);
+    let lower = masked.to_ascii_lowercase();
     if is_waiting_line
-        && !is_negated_waiting_status(sentence, &lower)
-        && (WAITING_COMMAND_JA.iter().any(|kw| sentence.contains(kw))
+        && !is_negated_waiting_status(&masked, &lower)
+        && (contains_waiting_keyword_ja(&masked, WAITING_COMMAND_JA)
             || WAITING_COMMAND_EN.iter().any(|kw| lower.contains(kw)))
     {
         return true;
@@ -861,11 +1032,11 @@ fn is_command_execution_request(sentence: &str, is_waiting_line: bool) -> bool {
         "コマンドを打って",
         "コマンドを試して",
     ];
-    if JA_PATTERNS.iter().any(|kw| sentence.contains(kw)) {
+    if JA_PATTERNS.iter().any(|kw| masked.contains(kw)) {
         return true;
     }
 
-    if sentence.contains("コマンド") && has_request_ending_ja(sentence) {
+    if masked.contains("コマンド") && has_request_ending_ja(&masked) {
         return true;
     }
 
@@ -881,9 +1052,9 @@ fn is_command_execution_request(sentence: &str, is_waiting_line: bool) -> bool {
         "回して",
         "試して",
     ];
-    if LOCAL_ENV_HINTS.iter().any(|kw| sentence.contains(kw))
-        && has_request_ending_ja(sentence)
-        && (EXEC_ACTION_HINTS.iter().any(|kw| sentence.contains(kw))
+    if LOCAL_ENV_HINTS.iter().any(|kw| masked.contains(kw))
+        && has_request_ending_ja(&masked)
+        && (EXEC_ACTION_HINTS.iter().any(|kw| masked.contains(kw))
             || !extract_inline_commands(sentence).is_empty())
     {
         return true;
@@ -905,10 +1076,11 @@ fn is_command_execution_request(sentence: &str, is_waiting_line: bool) -> bool {
 }
 
 fn is_verification_request(sentence: &str, is_waiting_line: bool) -> bool {
-    let lower = sentence.to_ascii_lowercase();
-    let negated_waiting = is_negated_waiting_status(sentence, &lower);
+    let masked = mask_quoted_and_inline_code(sentence);
+    let lower = masked.to_ascii_lowercase();
+    let negated_waiting = is_negated_waiting_status(&masked, &lower);
     if is_waiting_line && !negated_waiting {
-        if WAITING_VERIFY_JA.iter().any(|kw| sentence.contains(kw))
+        if contains_waiting_keyword_ja(&masked, WAITING_VERIFY_JA)
             || WAITING_VERIFY_EN.iter().any(|kw| lower.contains(kw))
         {
             return true;
@@ -940,8 +1112,8 @@ fn is_verification_request(sentence: &str, is_waiting_line: bool) -> bool {
     ];
     if VERIFY_TARGETS_JA
         .iter()
-        .any(|kw| lower.contains(kw) || sentence.contains(kw))
-        && (has_request_ending_ja(sentence) || (sentence.contains("待ち") && !negated_waiting))
+        .any(|kw| lower.contains(kw) || masked.contains(kw))
+        && has_request_ending_ja(&masked)
     {
         return true;
     }
@@ -963,11 +1135,12 @@ fn is_verification_request(sentence: &str, is_waiting_line: bool) -> bool {
 }
 
 fn is_user_action_request(sentence: &str, is_waiting_line: bool) -> bool {
-    let lower = sentence.to_ascii_lowercase();
-    let negated_waiting = is_negated_waiting_status(sentence, &lower);
+    let masked = mask_quoted_and_inline_code(sentence);
+    let lower = masked.to_ascii_lowercase();
+    let negated_waiting = is_negated_waiting_status(&masked, &lower);
     if is_waiting_line && !negated_waiting {
-        if WAITING_ACTION_JA.iter().any(|kw| sentence.contains(kw))
-            || contains_your_waiting_ja(sentence)
+        if contains_waiting_keyword_ja(&masked, WAITING_ACTION_JA)
+            || contains_your_waiting_ja(&masked)
         {
             return true;
         }
@@ -1020,9 +1193,7 @@ fn is_user_action_request(sentence: &str, is_waiting_line: bool) -> bool {
         "共有",
         "提供",
     ];
-    if ACTION_VERBS_JA.iter().any(|kw| sentence.contains(kw))
-        && (has_request_ending_ja(sentence) || (sentence.contains("待ち") && !negated_waiting))
-    {
+    if ACTION_VERBS_JA.iter().any(|kw| masked.contains(kw)) && has_request_ending_ja(&masked) {
         return true;
     }
 
@@ -1055,16 +1226,17 @@ fn is_user_action_request(sentence: &str, is_waiting_line: bool) -> bool {
 }
 
 fn is_decision_or_question(sentence: &str, is_waiting_line: bool) -> bool {
-    let lower = sentence.to_ascii_lowercase();
+    let masked = mask_quoted_and_inline_code(sentence);
+    let lower = masked.to_ascii_lowercase();
     if is_waiting_line
-        && !is_negated_waiting_status(sentence, &lower)
-        && (WAITING_DECISION_JA.iter().any(|kw| sentence.contains(kw))
+        && !is_negated_waiting_status(&masked, &lower)
+        && (contains_waiting_keyword_ja(&masked, WAITING_DECISION_JA)
             || WAITING_DECISION_EN.iter().any(|kw| lower.contains(kw)))
     {
         return true;
     }
 
-    let trimmed_end = sentence
+    let trimmed_end = masked
         .trim()
         .trim_end_matches(['"', '\'', '」', '』', ')', '）']);
     if trimmed_end.ends_with('?') || trimmed_end.ends_with('？') {
@@ -1106,7 +1278,7 @@ fn is_decision_or_question(sentence: &str, is_waiting_line: bool) -> bool {
         "選択してください",
         "指定してください",
     ];
-    if QUESTION_JA.iter().any(|kw| sentence.contains(kw)) {
+    if QUESTION_JA.iter().any(|kw| masked.contains(kw)) {
         return true;
     }
 
@@ -1449,5 +1621,83 @@ mod tests {
         assert_eq!(res_huge.category, AssistantRequestCategory::Verification);
         assert!(res_huge.title.chars().count() <= TITLE_MAX_CHARS);
         assert!(res_huge.description.chars().count() <= DESCRIPTION_MAX_CHARS);
+    }
+
+    #[test]
+    fn ignores_release_summary_quoted_labels_and_waiting_modifiers() {
+        let v1_11_summary = "\
+## v1.11 修正サマリ
+
+### ツール・承認表示の修正
+- 未完了ツール・質問待機の誤「成功」表示解消（#323, #324）: 完了イベント未達の ask_question 等が偽の「成功 (ok)」にならず「回答待ち / 未完了」として表示されるよう修正。
+- 承認待ちの不具合を修正しました。
+- ツール承認待ちで偽完了しないよう改善。
+- 確認待ち表示のトーンを調整。
+
+### 入力・タイムアウト・カード表示
+- 入力待ちのタイムアウトを撤廃。
+- `approval_pending`（承認待ち）の遷移条件を修正しました。
+- 完了済みツール・思考カードのデフォルト折りたたみ。";
+
+        assert_eq!(
+            detect_assistant_request(v1_11_summary),
+            None,
+            "must NOT trigger for v1.11 fix summary"
+        );
+
+        let negatives = [
+            "承認待ちの不具合を修正しました。",
+            "ツール承認待ちで偽完了しないよう改善。",
+            "確認待ち表示のトーンを調整。",
+            "入力待ちのタイムアウトを撤廃。",
+            "`approval_pending`（承認待ち）の遷移条件を修正しました。",
+            "「進めてよいですか？」という確認文言を更新しました。",
+            "完了済みツール・思考カードのデフォルト折りたたみ。",
+            "確認待ち状態のカードを整理済み。",
+            "\"Waiting for your approval\" ラベルの文言を更新しました。",
+        ];
+        for text in negatives {
+            assert_eq!(
+                detect_assistant_request(text),
+                None,
+                "must NOT trigger for fix report or quoted/modified waiting text: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_valid_waiting_predicates_and_quoted_target_requests() {
+        let verif_desu = detect_assistant_request("現在は実機確認待ちです。")
+            .expect("should detect waiting predicate です");
+        assert_eq!(verif_desu.category, AssistantRequestCategory::Verification);
+
+        let verif_natteimasu = detect_assistant_request("ビルドはユーザー確認待ちとなっています。")
+            .expect("should detect waiting predicate となっています");
+        assert_eq!(
+            verif_natteimasu.category,
+            AssistantRequestCategory::Verification
+        );
+
+        let quoted_action = detect_assistant_request("「設定」画面を開いて変更してください。")
+            .expect("should detect request with quoted label");
+        assert_eq!(quoted_action.category, AssistantRequestCategory::UserAction);
+        assert!(quoted_action.title.contains("「設定」画面"));
+
+        let approval_q = detect_assistant_request("承認待ちです。進めてよいかお知らせください。")
+            .expect("should detect approval waiting and question");
+        assert_eq!(
+            approval_q.category,
+            AssistantRequestCategory::DecisionOrQuestion
+        );
+
+        // 単一引用符（英語アポストロフィ）や未閉鎖引用を壊さないことを確認
+        assert_eq!(
+            mask_quoted_and_inline_code("Don't skip `cmd` or 「ラベル」"),
+            "Don't skip   or  "
+        );
+        assert_eq!(
+            mask_quoted_and_inline_code("未閉鎖の「確認をお願いします。"),
+            "未閉鎖の「確認をお願いします。"
+        );
     }
 }
