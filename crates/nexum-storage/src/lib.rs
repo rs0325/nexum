@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use nexum_contracts::{
     AttentionItem, AttentionKind, AttentionOption, AttentionStatus, CanvasLayout, CanvasPosition,
-    CanvasViewport, CompactionStrategy, CompactionTriggerKind, ExecutionTarget,
+    CanvasViewport, CompactionStrategy, CompactionTriggerKind, DaemonEvent, ExecutionTarget,
     NormalizedAgentEvent, PermissionMode, PersistedSessionEvent, ScratchFileRef,
     SessionCompactionRecord, SessionSearchHit, SessionStatus, SessionSummary, WorkflowEdge,
     WorkflowEdgeKind, WorkflowRunDetail, WorkflowRunStatus, WorkflowStageKind,
@@ -79,6 +79,47 @@ pub struct RawPersistedSessionEvent {
     pub turn_id: Option<String>,
     pub event: Box<RawValue>,
     pub created_at_ms: u64,
+}
+
+/// `finalize_worker_turn_atomic` の実行結果。
+#[derive(Debug, Clone)]
+pub struct FinalizeWorkerTurnOutcome {
+    /// 新規イベントとして永続化されたか（`false` の場合は重複リプレイ）。
+    pub inserted: bool,
+    /// `status_update` が指定された場合の更新後セッションサマリ。
+    pub updated_summary: Option<SessionSummary>,
+}
+
+/// 起動フェーズ②の未アタッチセッション復旧対象。
+#[derive(Debug, Clone)]
+pub struct StartupRecoveryCandidate {
+    pub session_id: String,
+    /// 未終了ターンが存在する場合のターン ID（`active_turn_id` または `turn_finished` 未記録の最新ターン）。
+    pub unfinished_turn_id: Option<String>,
+}
+
+async fn retry_sqlite_busy<T, F, Fut>(mut op: F) -> Result<T, StorageError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, StorageError>>,
+{
+    const MAX_ATTEMPTS: usize = 20;
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(StorageError::Database(msg))
+                if attempt + 1 < MAX_ATTEMPTS
+                    && (msg.contains("database is locked")
+                        || msg.contains("database table is locked")) =>
+            {
+                attempt += 1;
+                let delay_ms = 5u64.saturating_mul((attempt as u64).min(5));
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// `list_session_events_raw` のページ結果（`SessionEventsResult` と同一の JSON スキーマ）。
@@ -483,6 +524,431 @@ impl SqliteStorage {
 
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// 単一 `BEGIN IMMEDIATE ... COMMIT` トランザクションでインプロセス経路の `TurnFinished` 永続化・
+    /// 任意の assistant メッセージ冪等保存・条件付き `active_turn_id = NULL`・`status`/`last_error` 更新を一括実行する。
+    ///
+    /// SQLite の一時ロック競合は `retry_sqlite_busy` で自動再試行する。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_turn_atomic(
+        &self,
+        event: &PersistedSessionEvent,
+        envelope: &WsServerEnvelope,
+        clear_active_turn_if_matches: Option<&str>,
+        status_update: Option<(SessionStatus, Option<&str>)>,
+        assistant_content: Option<&str>,
+        update_last_output_at: bool,
+        updated_at_ms: u64,
+    ) -> Result<Option<SessionSummary>, StorageError> {
+        if event.seq_id == 0 || envelope.seq_id == 0 || event.seq_id != envelope.seq_id {
+            return Err(StorageError::InvalidData(format!(
+                "event.seq_id ({}) and envelope.seq_id ({}) must be positive and equal",
+                event.seq_id, envelope.seq_id
+            )));
+        }
+
+        let event_seq_id = u64_to_i64(event.seq_id, "event.seq_id")?;
+        let event_created_at_ms = u64_to_i64(event.created_at_ms, "event.created_at_ms")?;
+        let event_kind = event.event.kind_name();
+        let event_turn_id = event.turn_id.as_deref().or_else(|| event.event.turn_id());
+        let event_json = serde_json::to_string(&event.event)?;
+
+        let envelope_seq_id = u64_to_i64(envelope.seq_id, "envelope.seq_id")?;
+        let envelope_created_at_ms = u64_to_i64(envelope.timestamp_ms, "envelope.timestamp_ms")?;
+        let envelope_json = serde_json::to_string(envelope)?;
+        let updated_at = u64_to_i64(updated_at_ms, "updated_at_ms")?;
+        let assistant_text = assistant_content
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        retry_sqlite_busy(|| {
+            let pool = self.pool.clone();
+            let session_id = event.session_id.clone();
+            let event_turn_id = event_turn_id.map(str::to_owned);
+            let event_json = event_json.clone();
+            let envelope_json = envelope_json.clone();
+            let clear_match = clear_active_turn_if_matches.map(str::to_owned);
+            let status_upd =
+                status_update.map(|(st, err)| (session_status_to_str(st), err.map(str::to_owned)));
+            let assistant_text = assistant_text.clone();
+            async move {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+                if let (Some(tid), Some(content)) =
+                    (event_turn_id.as_deref(), assistant_text.as_deref())
+                {
+                    sqlx::query(
+                        "INSERT INTO session_messages (session_id, turn_id, role, content, seq_id, created_at_ms) \
+                         SELECT ?1, ?2, 'assistant', ?3, ?4, ?5 \
+                         WHERE NOT EXISTS ( \
+                           SELECT 1 FROM session_messages \
+                           WHERE session_id = ?1 AND turn_id = ?2 AND role = 'assistant' \
+                         )",
+                    )
+                    .bind(&session_id)
+                    .bind(tid)
+                    .bind(content)
+                    .bind(event_seq_id)
+                    .bind(updated_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
+                sqlx::query(
+                    "INSERT INTO session_events (seq_id, session_id, turn_id, event_kind, event_json, created_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .bind(event_seq_id)
+                .bind(&session_id)
+                .bind(event_turn_id.as_deref())
+                .bind(event_kind)
+                .bind(&event_json)
+                .bind(event_created_at_ms)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    "INSERT INTO ws_replay_log (seq_id, session_id, envelope_json, created_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .bind(envelope_seq_id)
+                .bind(Some(session_id.as_str()))
+                .bind(&envelope_json)
+                .bind(envelope_created_at_ms)
+                .execute(&mut *tx)
+                .await?;
+
+                if update_last_output_at && assistant_text.is_some() {
+                    sqlx::query(
+                        "UPDATE sessions \
+                         SET last_output_at_ms = CASE \
+                           WHEN last_output_at_ms IS NULL OR last_output_at_ms < ?1 THEN ?1 \
+                           ELSE last_output_at_ms END \
+                         WHERE session_id = ?2",
+                    )
+                    .bind(updated_at)
+                    .bind(&session_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
+                let updated_summary = match (clear_match.as_deref(), status_upd) {
+                    (Some(match_tid), Some((next_status, next_error))) => {
+                        let row: Option<SessionRow> = sqlx::query_as(
+                            "UPDATE sessions \
+                             SET active_turn_id = CASE WHEN active_turn_id = ?1 THEN NULL ELSE active_turn_id END, \
+                                 status = ?2, last_error = ?3, updated_at_ms = ?4 \
+                             WHERE session_id = ?5 \
+                             RETURNING session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
+                                       title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                                       permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
+                                       last_turn_started_at_ms, last_output_at_ms, harness_name, \
+                                       harness_role, workflow_run_id, workflow_stage_id, last_error, \
+                                       created_at_ms, updated_at_ms",
+                        )
+                        .bind(match_tid)
+                        .bind(next_status)
+                        .bind(next_error.as_deref())
+                        .bind(updated_at)
+                        .bind(&session_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        row.map(TryInto::try_into).transpose()?
+                    }
+                    (Some(match_tid), None) => {
+                        sqlx::query(
+                            "UPDATE sessions \
+                             SET active_turn_id = CASE WHEN active_turn_id = ?1 THEN NULL ELSE active_turn_id END, \
+                                 updated_at_ms = ?2 \
+                             WHERE session_id = ?3",
+                        )
+                        .bind(match_tid)
+                        .bind(updated_at)
+                        .bind(&session_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        None
+                    }
+                    (None, Some((next_status, next_error))) => {
+                        let row: Option<SessionRow> = sqlx::query_as(
+                            "UPDATE sessions \
+                             SET status = ?1, last_error = ?2, updated_at_ms = ?3 \
+                             WHERE session_id = ?4 \
+                             RETURNING session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
+                                       title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                                       permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
+                                       last_turn_started_at_ms, last_output_at_ms, harness_name, \
+                                       harness_role, workflow_run_id, workflow_stage_id, last_error, \
+                                       created_at_ms, updated_at_ms",
+                        )
+                        .bind(next_status)
+                        .bind(next_error.as_deref())
+                        .bind(updated_at)
+                        .bind(&session_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        row.map(TryInto::try_into).transpose()?
+                    }
+                    (None, None) => None,
+                };
+
+                tx.commit().await?;
+                Ok(updated_summary)
+            }
+        })
+        .await
+    }
+
+    /// 単一 `BEGIN IMMEDIATE ... COMMIT` トランザクションでワーカー経路の `TurnFinished` 永続化・
+    /// 任意の assistant メッセージ冪等保存・`last_acked_worker_seq` 更新・条件付き `active_turn_id = NULL`・
+    /// `status`/`last_error` 更新を一括実行する。
+    ///
+    /// - 対象セッションが存在しない場合は `StorageError::NotFound`。
+    /// - `active_worker_id != Some(worker_id)` の場合は `StorageError::Conflict`。
+    /// - `worker_seq <= last_acked_worker_seq` の重複リプレイ時は `inserted = false` を返す。
+    /// - SQLite の一時ロック競合は `retry_sqlite_busy` で自動再試行する。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_worker_turn_atomic(
+        &self,
+        worker_id: &str,
+        worker_seq: u64,
+        event: &PersistedSessionEvent,
+        envelope: &WsServerEnvelope,
+        clear_active_turn_if_matches: Option<&str>,
+        status_update: Option<(SessionStatus, Option<&str>)>,
+        assistant_content: Option<&str>,
+        update_last_output_at: bool,
+        updated_at_ms: u64,
+    ) -> Result<FinalizeWorkerTurnOutcome, StorageError> {
+        if worker_id.trim().is_empty() {
+            return Err(StorageError::InvalidData(
+                "worker_id must not be empty".to_owned(),
+            ));
+        }
+        if worker_seq == 0 {
+            return Err(StorageError::InvalidData(
+                "worker_seq must be positive".to_owned(),
+            ));
+        }
+        if event.seq_id == 0 || envelope.seq_id == 0 || event.seq_id != envelope.seq_id {
+            return Err(StorageError::InvalidData(format!(
+                "event.seq_id ({}) and envelope.seq_id ({}) must be positive and equal",
+                event.seq_id, envelope.seq_id
+            )));
+        }
+
+        let worker_seq_i64 = u64_to_i64(worker_seq, "worker_seq")?;
+        let event_seq_id = u64_to_i64(event.seq_id, "event.seq_id")?;
+        let event_created_at_ms = u64_to_i64(event.created_at_ms, "event.created_at_ms")?;
+        let event_kind = event.event.kind_name();
+        let event_turn_id = event.turn_id.as_deref().or_else(|| event.event.turn_id());
+        let event_json = serde_json::to_string(&event.event)?;
+
+        let envelope_seq_id = u64_to_i64(envelope.seq_id, "envelope.seq_id")?;
+        let envelope_created_at_ms = u64_to_i64(envelope.timestamp_ms, "envelope.timestamp_ms")?;
+        let envelope_json = serde_json::to_string(envelope)?;
+        let updated_at = u64_to_i64(updated_at_ms, "updated_at_ms")?;
+        let assistant_text = assistant_content
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        retry_sqlite_busy(|| {
+            let pool = self.pool.clone();
+            let worker_id = worker_id.to_owned();
+            let session_id = event.session_id.clone();
+            let event_turn_id = event_turn_id.map(str::to_owned);
+            let event_json = event_json.clone();
+            let envelope_json = envelope_json.clone();
+            let clear_match = clear_active_turn_if_matches.map(str::to_owned);
+            let status_upd =
+                status_update.map(|(st, err)| (session_status_to_str(st), err.map(str::to_owned)));
+            let assistant_text = assistant_text.clone();
+            async move {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+                let cursor_row: Option<(Option<String>, i64)> = sqlx::query_as(
+                    "SELECT active_worker_id, last_acked_worker_seq \
+                     FROM sessions WHERE session_id = ?1",
+                )
+                .bind(&session_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                let Some((active_worker_id, last_acked_i64)) = cursor_row else {
+                    let _ = tx.rollback().await;
+                    return Err(StorageError::NotFound(format!(
+                        "session not found: {session_id}"
+                    )));
+                };
+
+                if active_worker_id.as_deref() != Some(worker_id.as_str()) {
+                    let _ = tx.rollback().await;
+                    return Err(StorageError::Conflict(format!(
+                        "session {session_id} is bound to worker {active_worker_id:?}, not {worker_id}"
+                    )));
+                }
+
+                let last_acked_worker_seq =
+                    match i64_to_u64(last_acked_i64, "sessions.last_acked_worker_seq") {
+                        Ok(seq) => seq,
+                        Err(err) => {
+                            let _ = tx.rollback().await;
+                            return Err(err);
+                        }
+                    };
+                if worker_seq <= last_acked_worker_seq {
+                    tx.rollback().await?;
+                    return Ok(FinalizeWorkerTurnOutcome {
+                        inserted: false,
+                        updated_summary: None,
+                    });
+                }
+
+                if let (Some(tid), Some(content)) =
+                    (event_turn_id.as_deref(), assistant_text.as_deref())
+                {
+                    sqlx::query(
+                        "INSERT INTO session_messages (session_id, turn_id, role, content, seq_id, created_at_ms) \
+                         SELECT ?1, ?2, 'assistant', ?3, ?4, ?5 \
+                         WHERE NOT EXISTS ( \
+                           SELECT 1 FROM session_messages \
+                           WHERE session_id = ?1 AND turn_id = ?2 AND role = 'assistant' \
+                         )",
+                    )
+                    .bind(&session_id)
+                    .bind(tid)
+                    .bind(content)
+                    .bind(event_seq_id)
+                    .bind(updated_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
+                sqlx::query(
+                    "INSERT INTO session_events (seq_id, session_id, turn_id, event_kind, event_json, created_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .bind(event_seq_id)
+                .bind(&session_id)
+                .bind(event_turn_id.as_deref())
+                .bind(event_kind)
+                .bind(&event_json)
+                .bind(event_created_at_ms)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    "INSERT INTO ws_replay_log (seq_id, session_id, envelope_json, created_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .bind(envelope_seq_id)
+                .bind(Some(session_id.as_str()))
+                .bind(&envelope_json)
+                .bind(envelope_created_at_ms)
+                .execute(&mut *tx)
+                .await?;
+
+                if update_last_output_at && assistant_text.is_some() {
+                    sqlx::query(
+                        "UPDATE sessions \
+                         SET last_output_at_ms = CASE \
+                           WHEN last_output_at_ms IS NULL OR last_output_at_ms < ?1 THEN ?1 \
+                           ELSE last_output_at_ms END \
+                         WHERE session_id = ?2",
+                    )
+                    .bind(updated_at)
+                    .bind(&session_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
+                let updated_summary = match (clear_match.as_deref(), status_upd) {
+                    (Some(match_tid), Some((next_status, next_error))) => {
+                        let row: Option<SessionRow> = sqlx::query_as(
+                            "UPDATE sessions \
+                             SET last_acked_worker_seq = ?1, \
+                                 active_turn_id = CASE WHEN active_turn_id = ?2 THEN NULL ELSE active_turn_id END, \
+                                 status = ?3, last_error = ?4, updated_at_ms = ?5 \
+                             WHERE session_id = ?6 \
+                             RETURNING session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
+                                       title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                                       permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
+                                       last_turn_started_at_ms, last_output_at_ms, harness_name, \
+                                       harness_role, workflow_run_id, workflow_stage_id, last_error, \
+                                       created_at_ms, updated_at_ms",
+                        )
+                        .bind(worker_seq_i64)
+                        .bind(match_tid)
+                        .bind(next_status)
+                        .bind(next_error.as_deref())
+                        .bind(updated_at)
+                        .bind(&session_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        row.map(TryInto::try_into).transpose()?
+                    }
+                    (Some(match_tid), None) => {
+                        sqlx::query(
+                            "UPDATE sessions \
+                             SET last_acked_worker_seq = ?1, \
+                                 active_turn_id = CASE WHEN active_turn_id = ?2 THEN NULL ELSE active_turn_id END, \
+                                 updated_at_ms = ?3 \
+                             WHERE session_id = ?4",
+                        )
+                        .bind(worker_seq_i64)
+                        .bind(match_tid)
+                        .bind(updated_at)
+                        .bind(&session_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        None
+                    }
+                    (None, Some((next_status, next_error))) => {
+                        let row: Option<SessionRow> = sqlx::query_as(
+                            "UPDATE sessions \
+                             SET last_acked_worker_seq = ?1, \
+                                 status = ?2, last_error = ?3, updated_at_ms = ?4 \
+                             WHERE session_id = ?5 \
+                             RETURNING session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
+                                       title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                                       permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
+                                       last_turn_started_at_ms, last_output_at_ms, harness_name, \
+                                       harness_role, workflow_run_id, workflow_stage_id, last_error, \
+                                       created_at_ms, updated_at_ms",
+                        )
+                        .bind(worker_seq_i64)
+                        .bind(next_status)
+                        .bind(next_error.as_deref())
+                        .bind(updated_at)
+                        .bind(&session_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        row.map(TryInto::try_into).transpose()?
+                    }
+                    (None, None) => {
+                        sqlx::query(
+                            "UPDATE sessions \
+                             SET last_acked_worker_seq = ?1, updated_at_ms = ?2 \
+                             WHERE session_id = ?3",
+                        )
+                        .bind(worker_seq_i64)
+                        .bind(updated_at)
+                        .bind(&session_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        None
+                    }
+                };
+
+                tx.commit().await?;
+                Ok(FinalizeWorkerTurnOutcome {
+                    inserted: true,
+                    updated_summary,
+                })
+            }
+        })
+        .await
     }
 
     /// 指定範囲 `(after_seq_id, up_to_seq_id]` の再送封筒を昇順で取得する。
@@ -1180,6 +1646,220 @@ impl SqliteStorage {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    /// 起動フェーズ②用: 再アタッチ済みセッションを除外した上で、`status = 'running'` または
+    /// `active_turn_id IS NOT NULL` のセッションを列挙し、未終了ターン ID の有無を判定する。
+    pub async fn list_unattached_sessions_for_startup_recovery(
+        &self,
+        exclude_session_ids: &HashSet<String>,
+    ) -> Result<Vec<StartupRecoveryCandidate>, StorageError> {
+        let exclude_sessions_json = serde_json::to_string(exclude_session_ids)?;
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT session_id, active_turn_id \
+             FROM sessions \
+             WHERE (status = 'running' OR active_turn_id IS NOT NULL) \
+               AND session_id NOT IN (SELECT value FROM json_each(?1)) \
+             ORDER BY session_id ASC",
+        )
+        .bind(exclude_sessions_json)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut candidates = Vec::with_capacity(rows.len());
+        for (session_id, active_turn_id) in rows {
+            let unfinished_turn_id = if let Some(tid) = active_turn_id {
+                let already_finished: Option<i64> = sqlx::query_scalar(
+                    "SELECT 1 FROM session_events \
+                     WHERE session_id = ?1 AND turn_id = ?2 AND event_kind = 'turn_finished' \
+                     LIMIT 1",
+                )
+                .bind(&session_id)
+                .bind(&tid)
+                .fetch_optional(&self.pool)
+                .await?;
+                if already_finished.is_none() {
+                    Some(tid)
+                } else {
+                    None
+                }
+            } else {
+                let latest_turn: Option<String> = sqlx::query_scalar(
+                    "SELECT turn_id FROM session_events \
+                     WHERE session_id = ?1 AND turn_id IS NOT NULL \
+                     ORDER BY seq_id DESC LIMIT 1",
+                )
+                .bind(&session_id)
+                .fetch_optional(&self.pool)
+                .await?;
+                if let Some(tid) = latest_turn {
+                    let already_finished: Option<i64> = sqlx::query_scalar(
+                        "SELECT 1 FROM session_events \
+                         WHERE session_id = ?1 AND turn_id = ?2 AND event_kind = 'turn_finished' \
+                         LIMIT 1",
+                    )
+                    .bind(&session_id)
+                    .bind(&tid)
+                    .fetch_optional(&self.pool)
+                    .await?;
+                    if already_finished.is_none() {
+                        Some(tid)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            candidates.push(StartupRecoveryCandidate {
+                session_id,
+                unfinished_turn_id,
+            });
+        }
+
+        Ok(candidates)
+    }
+
+    /// 指定セッション・ターンのアシスタントメッセージが既に `session_messages` に存在するか確認する。
+    pub async fn has_assistant_message_for_turn(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, StorageError> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM session_messages \
+             WHERE session_id = ?1 AND turn_id = ?2 AND role = 'assistant' \
+             LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(turn_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// 起動フェーズ②用: 未終了ターンが残る未アタッチセッションに対し、単一 `BEGIN IMMEDIATE ... COMMIT`
+    /// トランザクションで `TurnFinished(Error)`（`turn_seq_id`）、`SessionStatus::Error` 更新、および
+    /// `SessionUpdated` 封筒（`updated_seq_id = turn_seq_id + 1`）を原子補完する。
+    pub async fn recover_unfinished_turn_on_startup_atomic(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        turn_seq_id: u64,
+        updated_seq_id: u64,
+        recovery_ts: u64,
+    ) -> Result<(WsServerEnvelope, WsServerEnvelope), StorageError> {
+        if turn_seq_id == 0 || updated_seq_id != turn_seq_id.saturating_add(1) {
+            return Err(StorageError::InvalidData(format!(
+                "invalid startup recovery seq_ids: turn={turn_seq_id}, updated={updated_seq_id}"
+            )));
+        }
+
+        let turn_event = NormalizedAgentEvent::TurnFinished {
+            turn_id: turn_id.to_owned(),
+            stop_reason: nexum_contracts::TurnStopReason::Error,
+        };
+        let turn_envelope = WsServerEnvelope {
+            seq_id: turn_seq_id,
+            timestamp_ms: recovery_ts,
+            event: DaemonEvent::AgentEvent {
+                session_id: session_id.to_owned(),
+                event: turn_event.clone(),
+            },
+        };
+
+        let turn_seq_i64 = u64_to_i64(turn_seq_id, "turn_seq_id")?;
+        let updated_seq_i64 = u64_to_i64(updated_seq_id, "updated_seq_id")?;
+        let ts_i64 = u64_to_i64(recovery_ts, "recovery_ts")?;
+        let event_kind = turn_event.kind_name();
+        let event_json = serde_json::to_string(&turn_event)?;
+        let turn_envelope_json = serde_json::to_string(&turn_envelope)?;
+
+        retry_sqlite_busy(|| {
+            let pool = self.pool.clone();
+            let session_id = session_id.to_owned();
+            let turn_id = turn_id.to_owned();
+            let event_json = event_json.clone();
+            let turn_envelope = turn_envelope.clone();
+            let turn_envelope_json = turn_envelope_json.clone();
+            async move {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+                sqlx::query(
+                    "INSERT INTO session_events (seq_id, session_id, turn_id, event_kind, event_json, created_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .bind(turn_seq_i64)
+                .bind(&session_id)
+                .bind(&turn_id)
+                .bind(event_kind)
+                .bind(&event_json)
+                .bind(ts_i64)
+                .execute(&mut *tx)
+                .await?;
+
+                sqlx::query(
+                    "INSERT INTO ws_replay_log (seq_id, session_id, envelope_json, created_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .bind(turn_seq_i64)
+                .bind(Some(session_id.as_str()))
+                .bind(&turn_envelope_json)
+                .bind(ts_i64)
+                .execute(&mut *tx)
+                .await?;
+
+                let row: Option<SessionRow> = sqlx::query_as(
+                    "UPDATE sessions \
+                     SET status = 'error', last_error = ?1, active_worker_id = NULL, \
+                         last_acked_worker_seq = 0, active_turn_id = NULL, updated_at_ms = ?2 \
+                     WHERE session_id = ?3 \
+                     RETURNING session_id, workspace_id, driver_id, external_session_id, parent_session_id, \
+                               title, status, target_json, worktree_path, model_override, reasoning_effort, \
+                               permission_mode, project_id, sort_order, project_sort_order, completed_at_ms, \
+                               last_turn_started_at_ms, last_output_at_ms, harness_name, \
+                               harness_role, workflow_run_id, workflow_stage_id, last_error, \
+                               created_at_ms, updated_at_ms",
+                )
+                .bind(RECOVERY_REASON)
+                .bind(ts_i64)
+                .bind(&session_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                let Some(row) = row else {
+                    let _ = tx.rollback().await;
+                    return Err(StorageError::NotFound(format!(
+                        "session not found: {session_id}"
+                    )));
+                };
+                let summary: SessionSummary = row.try_into()?;
+                let updated_envelope = WsServerEnvelope {
+                    seq_id: updated_seq_id,
+                    timestamp_ms: recovery_ts,
+                    event: DaemonEvent::SessionUpdated {
+                        session: Box::new(summary),
+                    },
+                };
+                let updated_envelope_json = serde_json::to_string(&updated_envelope)?;
+
+                sqlx::query(
+                    "INSERT INTO ws_replay_log (seq_id, session_id, envelope_json, created_at_ms) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .bind(updated_seq_i64)
+                .bind(Some(session_id.as_str()))
+                .bind(&updated_envelope_json)
+                .bind(ts_i64)
+                .execute(&mut *tx)
+                .await?;
+
+                tx.commit().await?;
+                Ok((turn_envelope, updated_envelope))
+            }
+        })
+        .await
+    }
+
     // -------------------------------------------------------------------------
     // Session Events 取得
     // -------------------------------------------------------------------------
@@ -1815,9 +2495,38 @@ impl SqliteStorage {
         include_persistent_tasks: bool,
         keep_reply_as_turn: bool,
     ) -> Result<Vec<AttentionItem>, StorageError> {
+        self.expire_pending_attentions_with_policy_and_turn(
+            session_id,
+            resolved_at_ms,
+            summary,
+            include_persistent_tasks,
+            keep_reply_as_turn,
+            None,
+            true,
+        )
+        .await
+    }
+
+    /// 指定セッションの未解決（`pending`）注意項目をポリシーおよび対象 `turn_id` 条件付きで `expired` 化する。
+    ///
+    /// - `target_turn_id == Some(tid)` かつ `include_unscoped_turn == false`: `turn_id = tid` のみ対象（旧ターン遅延終了時）。
+    /// - `target_turn_id == Some(tid)` かつ `include_unscoped_turn == true`: `turn_id = tid OR turn_id IS NULL` を対象。
+    /// - `target_turn_id == None`: 全ターン対象。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn expire_pending_attentions_with_policy_and_turn(
+        &self,
+        session_id: &str,
+        resolved_at_ms: u64,
+        summary: &str,
+        include_persistent_tasks: bool,
+        keep_reply_as_turn: bool,
+        target_turn_id: Option<&str>,
+        include_unscoped_turn: bool,
+    ) -> Result<Vec<AttentionItem>, StorageError> {
         let resolved_at = u64_to_i64(resolved_at_ms, "attention.resolved_at_ms")?;
         let include_persistent: i64 = if include_persistent_tasks { 1 } else { 0 };
         let keep_reply: i64 = if keep_reply_as_turn { 1 } else { 0 };
+        let include_unscoped: i64 = if include_unscoped_turn { 1 } else { 0 };
 
         let mut rows: Vec<AttentionItemRow> = sqlx::query_as(
             "UPDATE attention_items \
@@ -1837,6 +2546,7 @@ impl SqliteStorage {
                  AND json_valid(payload_json) \
                  AND COALESCE(json_extract(payload_json, '$.reply_as_turn'), 0) = 1 \
                )) \
+               AND (?6 IS NULL OR turn_id = ?6 OR (?7 = 1 AND turn_id IS NULL)) \
              RETURNING attention_id, workspace_id, session_id, turn_id, kind, status, title, \
                        description, payload_json, options_json, blocked_downstream_count, \
                        resolution_summary, created_at_ms, resolved_at_ms",
@@ -1846,6 +2556,8 @@ impl SqliteStorage {
         .bind(session_id)
         .bind(include_persistent)
         .bind(keep_reply)
+        .bind(target_turn_id)
+        .bind(include_unscoped)
         .fetch_all(&self.pool)
         .await?;
 

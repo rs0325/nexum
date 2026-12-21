@@ -2136,3 +2136,170 @@ async fn session_createのworktree_pathとworking_dir不整合がpath_deniedで�
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");
 }
+
+#[tokio::test]
+async fn r3_再起動時に未終了ターンがfts補完と連続seq_idのturn_finished_errorで復旧する() {
+    let tmp = TempDirGuard::new("restart-unfinished-turn-recovery");
+    let data_dir = tmp.path.join("data");
+    let ws_dir = tmp.path.join("workspace");
+    fs::create_dir_all(&ws_dir).expect("create workspace dir");
+
+    // 1. 1 回目の起動でワークスペースとセッションを作成して終了
+    let mock1: Arc<dyn AgentDriver> = Arc::new(MockDriver::default());
+    let daemon1 = start_daemon_with_drivers(server_config(data_dir.clone()), vec![mock1])
+        .await
+        .expect("start daemon1");
+    let ws: WorkspaceRecord = rpc_ok(
+        daemon1.addr,
+        &daemon1.token,
+        "workspace.create",
+        Some(WorkspaceCreateParams {
+            name: Some("Unfinished Recovery WS".to_owned()),
+            root_path: ws_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
+        }),
+    )
+    .await;
+    let session: SessionSummary = rpc_ok(
+        daemon1.addr,
+        &daemon1.token,
+        "session.create",
+        Some(SessionCreateParams {
+            workspace_id: Some(ws.workspace_id.clone()),
+            driver_id: "mock".to_owned(),
+            title: Some("Unfinished Turn Session".to_owned()),
+            working_dir: None,
+            worktree_path: None,
+            resume_external_id: None,
+            fork_session: None,
+            model_override: None,
+            reasoning_effort: None,
+            project_id: None,
+            parent_session_id: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            permission_mode: None,
+        }),
+    )
+    .await;
+    daemon1.request_shutdown();
+    daemon1.wait().await.expect("daemon1 shutdown");
+
+    // 2. クラッシュ直前の未終了ターン状態（running + active_turn_id + text_delta 蓄積済み）を DB へ模擬
+    let prev_max_seq = {
+        let storage = SqliteStorage::open(data_dir.join("state.db"))
+            .await
+            .expect("open state.db");
+        let base_seq = storage.current_max_seq_id().await.expect("max seq") + 1;
+        let delta_ev = nexum_contracts::PersistedSessionEvent {
+            seq_id: base_seq,
+            session_id: session.session_id.clone(),
+            turn_id: Some("turn_crashed_r3".to_owned()),
+            event: NormalizedAgentEvent::TextDelta {
+                turn_id: "turn_crashed_r3".to_owned(),
+                delta: "CRASH_PARTIAL_FTS_TOKEN_R3".to_owned(),
+            },
+            created_at_ms: unix_time_ms(),
+        };
+        let delta_env = WsServerEnvelope {
+            seq_id: base_seq,
+            timestamp_ms: delta_ev.created_at_ms,
+            event: DaemonEvent::AgentEvent {
+                session_id: session.session_id.clone(),
+                event: delta_ev.event.clone(),
+            },
+        };
+        storage
+            .append_session_event_with_replay(&delta_ev, &delta_env)
+            .await
+            .expect("append text delta");
+        storage
+            .update_session_status(
+                &session.session_id,
+                SessionStatus::Running,
+                None,
+                unix_time_ms(),
+            )
+            .await
+            .expect("set running");
+        storage
+            .set_session_active_turn(&session.session_id, Some("turn_crashed_r3"), unix_time_ms())
+            .await
+            .expect("set active_turn_id");
+        storage.close().await;
+        base_seq
+    };
+
+    // 3. 2 回目の起動: 未終了ターンが FTS 補完 + 連続 seq_id の TurnFinished(Error) + SessionStatus::Error へ復旧
+    let mock2: Arc<dyn AgentDriver> = Arc::new(MockDriver::default());
+    let daemon2 = start_daemon_with_drivers(server_config(data_dir.clone()), vec![mock2])
+        .await
+        .expect("start daemon2");
+
+    let list_after: SessionListResult = rpc_ok(
+        daemon2.addr,
+        &daemon2.token,
+        "session.list",
+        Some(SessionListParams {
+            workspace_id: Some(ws.workspace_id.clone()),
+            project_id: None,
+            include_completed: None,
+        }),
+    )
+    .await;
+    assert_eq!(list_after.sessions.len(), 1);
+    assert_eq!(list_after.sessions[0].status, SessionStatus::Error);
+
+    let events_res: SessionEventsResult = rpc_ok(
+        daemon2.addr,
+        &daemon2.token,
+        "session.events",
+        Some(SessionEventsParams {
+            session_id: session.session_id.clone(),
+            after_seq_id: None,
+            before_seq_id: None,
+            tail_items: None,
+            limit: Some(50),
+        }),
+    )
+    .await;
+    let tf = events_res
+        .events
+        .iter()
+        .find(|e| {
+            matches!(
+                &e.event,
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: TurnStopReason::Error,
+                } if turn_id == "turn_crashed_r3"
+            )
+        })
+        .expect("TurnFinished(Error) must be synthesized");
+    assert_eq!(tf.seq_id, prev_max_seq + 1);
+
+    // FTS 検索でクラッシュ前の蓄積済み text_delta がヒットすること
+    let search_res: SessionSearchResult = rpc_ok(
+        daemon2.addr,
+        &daemon2.token,
+        "session.search",
+        Some(SessionSearchParams {
+            query: "CRASH_PARTIAL_FTS_TOKEN_R3".to_owned(),
+            workspace_id: Some(ws.workspace_id.clone()),
+            limit: Some(10),
+        }),
+    )
+    .await;
+    assert!(
+        search_res
+            .hits
+            .iter()
+            .any(|h| h.session_id == session.session_id),
+        "accumulated text_delta must be flushed to FTS on startup recovery"
+    );
+
+    daemon2.request_shutdown();
+    daemon2.wait().await.expect("daemon2 shutdown");
+}
