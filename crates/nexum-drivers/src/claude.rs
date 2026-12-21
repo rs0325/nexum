@@ -263,12 +263,16 @@ impl AgentDriver for ClaudeCliDriver {
             if let Some(resume_id) = spec.resume_external_id.as_deref() {
                 validate_cli_arg_value("resume_external_id", resume_id)?;
             }
+            let reasoning_effort =
+                normalize_claude_reasoning_effort(spec.reasoning_effort.as_deref())?
+                    .map(str::to_owned);
 
             let pending_fork_session = spec.fork_session && spec.resume_external_id.is_some();
             let session = ClaudeLiveSession {
                 config,
                 working_dir,
                 model_override: spec.model_override,
+                reasoning_effort,
                 external_session_id: Arc::new(RwLock::new(spec.resume_external_id)),
                 announced_external_session_id: Arc::new(Mutex::new(None)),
                 event_tx,
@@ -343,6 +347,7 @@ struct ClaudeLiveSession {
     config: ClaudeSessionConfig,
     working_dir: PathBuf,
     model_override: Option<String>,
+    reasoning_effort: Option<String>,
     external_session_id: Arc<RwLock<Option<String>>>,
     announced_external_session_id: Arc<Mutex<Option<String>>>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
@@ -411,6 +416,10 @@ impl LiveSession for ClaudeLiveSession {
             if let Some(model) = self.model_override.as_deref() {
                 validate_cli_arg_value("model_override", model)?;
             }
+            let turn_reasoning_effort = match input.reasoning_effort.as_deref() {
+                Some(raw) => normalize_claude_reasoning_effort(Some(raw))?,
+                None => self.reasoning_effort.as_deref(),
+            };
 
             let use_fork = guard.pending_fork_session && resume_id.is_some();
             let turn_args = build_claude_turn_args(
@@ -418,6 +427,7 @@ impl LiveSession for ClaudeLiveSession {
                 resume_id.as_deref(),
                 use_fork,
                 self.model_override.as_deref(),
+                turn_reasoning_effort,
                 input.permission_mode,
             );
 
@@ -708,11 +718,34 @@ pub fn permission_mode_cli_value(mode: PermissionMode) -> Option<&'static str> {
     }
 }
 
+fn normalize_claude_reasoning_effort(
+    raw: Option<&str>,
+) -> Result<Option<&'static str>, DriverError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    validate_cli_arg_value("reasoning_effort", trimmed)?;
+    let mapped = match trimmed.to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "extra" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    };
+    Ok(mapped)
+}
+
 fn build_claude_turn_args(
     preset_args: &[String],
     resume_id: Option<&str>,
     use_fork: bool,
     model_override: Option<&str>,
+    reasoning_effort: Option<&str>,
     permission_mode: PermissionMode,
 ) -> Vec<String> {
     let permission_cli_value = permission_mode_cli_value(permission_mode);
@@ -721,6 +754,7 @@ fn build_claude_turn_args(
         resume_id.is_some(),
         use_fork || resume_id.is_some(),
         model_override.is_some(),
+        reasoning_effort.is_some(),
         true,
         true,
     );
@@ -734,6 +768,10 @@ fn build_claude_turn_args(
     if let Some(model) = model_override {
         args.push("--model".to_owned());
         args.push(model.to_owned());
+    }
+    if let Some(effort) = reasoning_effort {
+        args.push("--effort".to_owned());
+        args.push(effort.to_owned());
     }
     if let Some(perm) = permission_cli_value {
         args.push("--permission-mode".to_owned());
@@ -749,6 +787,7 @@ fn filter_preset_args(
     strip_resume: bool,
     strip_fork: bool,
     strip_model: bool,
+    strip_effort: bool,
     strip_permission_mode: bool,
     strip_permission_prompt_tool: bool,
 ) -> Vec<String> {
@@ -778,6 +817,15 @@ fn filter_preset_args(
                 continue;
             }
             if arg.starts_with("--model=") {
+                continue;
+            }
+        }
+        if strip_effort {
+            if arg == "--effort" {
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with("--effort=") {
                 continue;
             }
         }
@@ -1223,7 +1271,7 @@ enum PostResultTimerMode {
 enum TurnLoopExit {
     StdoutEof,
     ChildExited(std::io::Result<std::process::ExitStatus>),
-    PostResultTimeout,
+    PostResultTimeout(PostResultTimerMode),
 }
 
 fn is_bg_capable_tool(tool_name: &str) -> bool {
@@ -1643,14 +1691,15 @@ async fn run_claude_turn(
                 emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Cancelled).await;
                 return;
             }
-            _ = async {
-                if let Some((_, ref mut sleep)) = post_result_timer {
+            mode = async {
+                if let Some((mode, ref mut sleep)) = post_result_timer {
                     sleep.as_mut().await;
+                    mode
                 } else {
-                    std::future::pending::<()>().await;
+                    std::future::pending::<PostResultTimerMode>().await
                 }
             } => {
-                break TurnLoopExit::PostResultTimeout;
+                break TurnLoopExit::PostResultTimeout(mode);
             }
             status_res = child.wait() => {
                 break TurnLoopExit::ChildExited(status_res);
@@ -1963,13 +2012,35 @@ async fn run_claude_turn(
             drop(stdout_reader);
             Some(status_res)
         }
-        TurnLoopExit::PostResultTimeout => {
+        TurnLoopExit::PostResultTimeout(PostResultTimerMode::ExitGrace) => {
             drop(stdout_reader);
             let _ = child.start_kill();
             killed_after_result = true;
             tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait())
                 .await
                 .ok()
+        }
+        TurnLoopExit::PostResultTimeout(PostResultTimerMode::BgIdleTimeout) => {
+            drop(stdout_reader);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
+            let _ = join_stdin_with_timeout(stdin_handle).await;
+            let stderr_text = drain_stderr_with_timeout(stderr_handle).await;
+            let mut message = "background task did not complete before idle timeout".to_owned();
+            let stderr_trimmed = stderr_text.trim();
+            if !stderr_trimmed.is_empty() {
+                message.push_str(": ");
+                message.push_str(stderr_trimmed);
+            }
+            let _ = event_tx
+                .send(NormalizedAgentEvent::SessionError {
+                    code: "claude_cli_bg_timeout".to_owned(),
+                    message,
+                })
+                .await;
+            drop(_active_pid_guard);
+            emit_turn_finished(&event_tx, &finishing, turn_id, TurnStopReason::Error).await;
+            return;
         }
     };
 
@@ -3945,6 +4016,7 @@ mod tests {
             None,
             false,
             None,
+            None,
             PermissionMode::ApprovalRequired,
         );
         assert_eq!(
@@ -3953,8 +4025,14 @@ mod tests {
         );
         assert!(!approval_args.iter().any(|a| a == "--permission-mode"));
 
-        let auto_edit_args =
-            build_claude_turn_args(&base_args, None, false, None, PermissionMode::AutoEdit);
+        let auto_edit_args = build_claude_turn_args(
+            &base_args,
+            None,
+            false,
+            None,
+            None,
+            PermissionMode::AutoEdit,
+        );
         assert_eq!(
             auto_edit_args,
             vec![
@@ -3967,7 +4045,8 @@ mod tests {
             ]
         );
 
-        let auto_args = build_claude_turn_args(&base_args, None, false, None, PermissionMode::Auto);
+        let auto_args =
+            build_claude_turn_args(&base_args, None, false, None, None, PermissionMode::Auto);
         assert_eq!(
             auto_args,
             vec![
@@ -3980,8 +4059,14 @@ mod tests {
             ]
         );
 
-        let full_access_args =
-            build_claude_turn_args(&base_args, None, false, None, PermissionMode::FullAccess);
+        let full_access_args = build_claude_turn_args(
+            &base_args,
+            None,
+            false,
+            None,
+            None,
+            PermissionMode::FullAccess,
+        );
         assert_eq!(
             full_access_args,
             vec![
@@ -3994,7 +4079,8 @@ mod tests {
             ]
         );
 
-        let plan_args = build_claude_turn_args(&base_args, None, false, None, PermissionMode::Plan);
+        let plan_args =
+            build_claude_turn_args(&base_args, None, false, None, None, PermissionMode::Plan);
         assert_eq!(
             plan_args,
             vec![
@@ -4016,12 +4102,16 @@ mod tests {
             "--permission-prompt-tool".to_owned(),
             "custom".to_owned(),
             "--permission-prompt-tool=stdio".to_owned(),
+            "--effort".to_owned(),
+            "low".to_owned(),
+            "--effort=medium".to_owned(),
         ];
         let overridden = build_claude_turn_args(
             &preset_with_perm,
             Some("ext-1"),
             true,
             Some("claude-sonnet-4-5"),
+            Some("xhigh"),
             PermissionMode::FullAccess,
         );
         assert_eq!(
@@ -4033,6 +4123,8 @@ mod tests {
                 "--fork-session",
                 "--model",
                 "claude-sonnet-4-5",
+                "--effort",
+                "xhigh",
                 "--permission-mode",
                 "bypassPermissions",
                 "--permission-prompt-tool",
@@ -4054,6 +4146,7 @@ mod tests {
             None,
             false,
             None,
+            None,
             PermissionMode::ApprovalRequired,
         );
         assert_eq!(
@@ -4063,7 +4156,15 @@ mod tests {
         // 末尾に値なしの --permission-prompt-tool が置かれていても安全に除去される
         let trailing_prompt_tool = vec!["-p".to_owned(), "--permission-prompt-tool".to_owned()];
         assert_eq!(
-            filter_preset_args(&trailing_prompt_tool, false, false, false, false, true),
+            filter_preset_args(
+                &trailing_prompt_tool,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
             vec!["-p"]
         );
         assert_eq!(
@@ -4072,10 +4173,45 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
                 PermissionMode::ApprovalRequired,
             ),
             vec!["-p", "--permission-prompt-tool", "stdio"]
         );
+
+        // R8: reasoning_effort 正規化（extra -> xhigh、default/空 -> None、不正値拒否）
+        assert_eq!(normalize_claude_reasoning_effort(None).unwrap(), None);
+        assert_eq!(normalize_claude_reasoning_effort(Some("")).unwrap(), None);
+        assert_eq!(
+            normalize_claude_reasoning_effort(Some("default")).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_claude_reasoning_effort(Some("low")).unwrap(),
+            Some("low")
+        );
+        assert_eq!(
+            normalize_claude_reasoning_effort(Some("MEDIUM")).unwrap(),
+            Some("medium")
+        );
+        assert_eq!(
+            normalize_claude_reasoning_effort(Some("high")).unwrap(),
+            Some("high")
+        );
+        assert_eq!(
+            normalize_claude_reasoning_effort(Some("extra")).unwrap(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalize_claude_reasoning_effort(Some("xhigh")).unwrap(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalize_claude_reasoning_effort(Some("max")).unwrap(),
+            Some("max")
+        );
+        assert!(normalize_claude_reasoning_effort(Some("--bad")).is_err());
+        assert!(normalize_claude_reasoning_effort(Some("high low")).is_err());
     }
 
     #[tokio::test]
@@ -5729,6 +5865,7 @@ fn main() {
             },
             working_dir: std::env::temp_dir(),
             model_override: None,
+            reasoning_effort: None,
             external_session_id: Arc::new(RwLock::new(None)),
             announced_external_session_id: Arc::new(Mutex::new(None)),
             event_tx,
@@ -6650,7 +6787,8 @@ fn main() {
         );
         assert!(session.tracked_pids().is_empty());
 
-        // 3. pending_bg_tasks ありで復帰通知が来ないまま放置された場合 → BG_IDLE_TIMEOUT (350ms) で安全回収
+        // 3. R6: pending_bg_tasks ありで復帰通知が来ないまま放置された場合 → BG_IDLE_TIMEOUT (350ms) で
+        // claude_cli_bg_timeout エラーと TurnStopReason::Error を送出する（ExitGrace とは区別）
         session
             .send_turn(DriverTurnInput {
                 reasoning_effort: None,
@@ -6687,8 +6825,12 @@ fn main() {
         let bg_elapsed = result_bg_at
             .expect("expected UsageReported on bg idle turn")
             .elapsed();
-        assert_eq!(saw_error_bg, None, "must not emit error after valid result");
-        assert_eq!(stop_reason_bg, Some(TurnStopReason::Completed));
+        assert_eq!(
+            saw_error_bg.as_ref().map(|(code, _)| code.as_str()),
+            Some("claude_cli_bg_timeout"),
+            "BG_IDLE_TIMEOUT must emit claude_cli_bg_timeout SessionError, got: {saw_error_bg:?}"
+        );
+        assert_eq!(stop_reason_bg, Some(TurnStopReason::Error));
         assert!(
             bg_elapsed >= Duration::from_millis(250),
             "expected BG_IDLE_TIMEOUT (350ms) path rather than ExitGrace (100ms), got {bg_elapsed:?}"

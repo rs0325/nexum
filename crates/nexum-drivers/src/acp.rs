@@ -13,10 +13,10 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, Implementation, InitializeRequest, LoadSessionRequest,
     NewSessionRequest, PermissionOption, PermissionOptionKind, PromptRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionId, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, StopReason, ToolCallContent, ToolCallStatus,
-    ToolKind,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, StopReason, ToolCallContent, ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use nexum_contracts::{
@@ -212,6 +212,8 @@ impl AgentDriver for AcpDriver {
             if let Some(resume_id) = spec.resume_external_id.as_deref() {
                 validate_cli_arg_value("resume_external_id", resume_id)?;
             }
+            let session_reasoning_effort =
+                normalize_reasoning_effort_input(spec.reasoning_effort.as_deref())?;
 
             let resolved_command =
                 find_executable(&command).unwrap_or_else(|| PathBuf::from(&command));
@@ -271,6 +273,28 @@ impl AgentDriver for AcpDriver {
             let notif_event_tx = event_tx.clone();
             let notif_emitted_ask_questions = Arc::clone(&emitted_ask_question_calls);
             let notif_tool_call_names = Arc::clone(&tool_call_names);
+            let (notif_tx, mut notif_rx) = mpsc::channel::<AcpNotificationCommand>(256);
+            let notif_tx_for_conn = notif_tx.clone();
+            let notif_handle = tokio::spawn(async move {
+                while let Some(cmd) = notif_rx.recv().await {
+                    match cmd {
+                        AcpNotificationCommand::SessionUpdate(update) => {
+                            let turn_id = notif_turn_id.read().ok().and_then(|guard| guard.clone());
+                            handle_session_update(
+                                *update,
+                                turn_id.as_deref(),
+                                &notif_emitted_ask_questions,
+                                &notif_tool_call_names,
+                                &notif_event_tx,
+                            )
+                            .await;
+                        }
+                        AcpNotificationCommand::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
             let req_turn_id = Arc::clone(&active_turn_id);
             let req_permission_mode = Arc::clone(&current_permission_mode);
             let req_shutting_down = Arc::clone(&is_shutting_down);
@@ -280,12 +304,19 @@ impl AgentDriver for AcpDriver {
             let conn_pending_permissions = Arc::clone(&pending_permissions);
 
             let (ready_tx, ready_rx) = oneshot::channel::<
-                Result<(String, agent_client_protocol::v1::ConnectionTo<Agent>), DriverError>,
+                Result<
+                    (
+                        EstablishedAcpSession,
+                        agent_client_protocol::v1::ConnectionTo<Agent>,
+                    ),
+                    DriverError,
+                >,
             >();
             let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
             let resume_external_id = spec.resume_external_id.clone();
             let model_override = spec.model_override.clone();
+            let initial_reasoning_effort = session_reasoning_effort.clone();
             let cwd_for_init = working_dir.clone();
             let client_name = BrandConfig::load().cli_name;
             let acp_client_name = format!("{client_name}-acp-client");
@@ -302,15 +333,11 @@ impl AgentDriver for AcpDriver {
                     .name(acp_client_name)
                     .on_receive_notification(
                         async move |notif: SessionNotification, _cx| {
-                            let turn_id = notif_turn_id.read().ok().and_then(|guard| guard.clone());
-                            handle_session_update(
-                                notif.update,
-                                turn_id.as_deref(),
-                                &notif_emitted_ask_questions,
-                                &notif_tool_call_names,
-                                &notif_event_tx,
-                            )
-                            .await;
+                            let _ = notif_tx_for_conn
+                                .send(AcpNotificationCommand::SessionUpdate(Box::new(
+                                    notif.update,
+                                )))
+                                .await;
                             Ok(())
                         },
                         agent_client_protocol::on_receive_notification!(),
@@ -357,23 +384,24 @@ impl AgentDriver for AcpDriver {
                             }
                         };
 
-                        let external_session_id = establish_acp_session(
+                        let established = establish_acp_session(
                             &cx,
                             &init_resp.agent_capabilities,
                             resume_external_id.as_deref(),
                             model_override.as_deref(),
+                            initial_reasoning_effort.as_deref(),
                             &cwd_for_init,
                         )
                         .await;
 
-                        match external_session_id {
-                            Ok(session_id) => {
+                        match established {
+                            Ok(session_info) => {
                                 if let Some(tx) = inner_ready_tx
                                     .lock()
                                     .ok()
                                     .and_then(|mut guard| guard.take())
                                 {
-                                    let _ = tx.send(Ok((session_id, cx.clone())));
+                                    let _ = tx.send(Ok((session_info, cx.clone())));
                                 }
                                 tokio::select! {
                                     _ = shutdown_rx => {}
@@ -417,18 +445,22 @@ impl AgentDriver for AcpDriver {
                 )),
             };
 
-            let (external_session_id, connection) = match init_result {
+            let (established, connection) = match init_result {
                 Ok(pair) => pair,
                 Err(err) => {
                     let _ = shutdown_tx.send(());
                     conn_handle.abort();
                     let _ = conn_handle.await;
+                    drop(notif_tx);
+                    notif_handle.abort();
+                    let _ = notif_handle.await;
                     reap_child(&mut child).await;
                     let _ = drain_stderr_with_timeout(stderr_handle).await;
                     return Err(err);
                 }
             };
 
+            let external_session_id = established.session_id;
             let _ = event_tx
                 .send(NormalizedAgentEvent::ExternalSessionBound {
                     external_session_id: external_session_id.clone(),
@@ -438,6 +470,8 @@ impl AgentDriver for AcpDriver {
             let session = AcpLiveSession {
                 external_session_id,
                 connection,
+                session_reasoning_effort,
+                notif_tx,
                 active_turn_id,
                 current_permission_mode,
                 is_shutting_down,
@@ -451,8 +485,10 @@ impl AgentDriver for AcpDriver {
                     is_shutdown: false,
                     next_turn_seq: 0,
                     active_turn: None,
+                    thought_level: established.thought_level,
                     shutdown_tx: Some(shutdown_tx),
                     conn_handle: Some(conn_handle),
+                    notif_handle: Some(notif_handle),
                     child: Some(child),
                     stderr_handle: Some(stderr_handle),
                 })),
@@ -474,7 +510,50 @@ fn map_acp_rpc_error(stage: &str, err: &agent_client_protocol::Error) -> DriverE
     }
 }
 
-fn find_model_config_id(options: Option<&[SessionConfigOption]>) -> Option<SessionConfigId> {
+enum AcpNotificationCommand {
+    SessionUpdate(Box<SessionUpdate>),
+    Flush(oneshot::Sender<()>),
+}
+
+async fn flush_acp_notifications(notif_tx: &mpsc::Sender<AcpNotificationCommand>) {
+    let (ack_tx, ack_rx) = oneshot::channel();
+    if notif_tx
+        .send(AcpNotificationCommand::Flush(ack_tx))
+        .await
+        .is_ok()
+    {
+        let _ = ack_rx.await;
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AcpThoughtLevelConfig {
+    config_id: SessionConfigId,
+    default_value: String,
+    current_value: String,
+    available_values: Vec<String>,
+}
+
+struct EstablishedAcpSession {
+    session_id: String,
+    thought_level: Option<AcpThoughtLevelConfig>,
+}
+
+fn normalize_reasoning_effort_input(raw: Option<&str>) -> Result<Option<String>, DriverError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    validate_cli_arg_value("reasoning_effort", trimmed)?;
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+fn find_model_config_option(
+    options: Option<&[SessionConfigOption]>,
+) -> Option<&SessionConfigOption> {
     let opts = options?;
     opts.iter()
         .find(|opt| matches!(opt.category, Some(SessionConfigOptionCategory::Model)))
@@ -482,7 +561,138 @@ fn find_model_config_id(options: Option<&[SessionConfigOption]>) -> Option<Sessi
             opts.iter()
                 .find(|opt| opt.id.0.as_ref().eq_ignore_ascii_case("model"))
         })
-        .map(|opt| opt.id.clone())
+}
+
+fn find_model_config_id(options: Option<&[SessionConfigOption]>) -> Option<SessionConfigId> {
+    find_model_config_option(options).map(|opt| opt.id.clone())
+}
+
+fn is_thought_level_config_id(id: &str) -> bool {
+    matches!(
+        id.to_ascii_lowercase().as_str(),
+        "thought_level" | "reasoning_effort" | "thinking_level" | "effort"
+    )
+}
+
+fn find_thought_level_config_option(
+    options: Option<&[SessionConfigOption]>,
+) -> Option<&SessionConfigOption> {
+    let opts = options?;
+    opts.iter()
+        .find(|opt| {
+            matches!(
+                opt.category,
+                Some(SessionConfigOptionCategory::ThoughtLevel)
+            )
+        })
+        .or_else(|| {
+            opts.iter()
+                .find(|opt| is_thought_level_config_id(opt.id.0.as_ref()))
+        })
+}
+
+fn collect_select_option_values(options: &SessionConfigSelectOptions) -> Vec<String> {
+    match options {
+        SessionConfigSelectOptions::Ungrouped(items) => {
+            items.iter().map(|opt| opt.value.0.to_string()).collect()
+        }
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter().map(|opt| opt.value.0.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_thought_level_config(
+    options: Option<&[SessionConfigOption]>,
+) -> Option<AcpThoughtLevelConfig> {
+    let opt = find_thought_level_config_option(options)?;
+    let SessionConfigKind::Select(select) = &opt.kind else {
+        return None;
+    };
+    let current = select.current_value.0.to_string();
+    Some(AcpThoughtLevelConfig {
+        config_id: opt.id.clone(),
+        default_value: current.clone(),
+        current_value: current,
+        available_values: collect_select_option_values(&select.options),
+    })
+}
+
+fn resolve_acp_thought_level_value(requested: &str, available: &[String]) -> Option<String> {
+    if available.is_empty() {
+        return None;
+    }
+    let normalized = requested.trim().to_ascii_lowercase();
+    if let Some(exact) = available
+        .iter()
+        .find(|val| val.eq_ignore_ascii_case(&normalized))
+    {
+        return Some(exact.clone());
+    }
+    let aliases: &[&str] = match normalized.as_str() {
+        "extra" => &["xhigh", "max"],
+        "xhigh" => &["extra", "max"],
+        "max" => &["xhigh", "extra"],
+        _ => &[],
+    };
+    for alias in aliases {
+        if let Some(matched) = available.iter().find(|val| val.eq_ignore_ascii_case(alias)) {
+            return Some(matched.clone());
+        }
+    }
+    None
+}
+
+async fn apply_acp_thought_level(
+    cx: &agent_client_protocol::v1::ConnectionTo<Agent>,
+    session_id: &str,
+    config: &mut AcpThoughtLevelConfig,
+    requested_effort: Option<&str>,
+) -> Result<(), DriverError> {
+    let target_value = match requested_effort {
+        Some(effort) => resolve_acp_thought_level_value(effort, &config.available_values),
+        None => Some(config.default_value.clone()),
+    };
+    let Some(target) = target_value else {
+        return Ok(());
+    };
+    if target == config.current_value {
+        return Ok(());
+    }
+
+    match cx
+        .send_request(SetSessionConfigOptionRequest::new(
+            SessionId::new(session_id.to_owned()),
+            config.config_id.clone(),
+            SessionConfigOptionValue::value_id(target.clone()),
+        ))
+        .block_task()
+        .await
+    {
+        Ok(resp) => {
+            if let Some(updated_opt) = resp
+                .config_options
+                .iter()
+                .find(|opt| opt.id == config.config_id)
+                && let SessionConfigKind::Select(select) = &updated_opt.kind
+            {
+                config.current_value = select.current_value.0.to_string();
+                let updated_values = collect_select_option_values(&select.options);
+                if !updated_values.is_empty() {
+                    config.available_values = updated_values;
+                }
+            } else {
+                config.current_value = target;
+            }
+            Ok(())
+        }
+        Err(err) if err.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED => {
+            Err(map_acp_rpc_error("session/set_config_option", &err))
+        }
+        Err(_) => Ok(()),
+    }
 }
 
 async fn establish_acp_session(
@@ -490,8 +700,9 @@ async fn establish_acp_session(
     capabilities: &agent_client_protocol::v1::schema::AgentCapabilities,
     resume_external_id: Option<&str>,
     model_override: Option<&str>,
+    initial_reasoning_effort: Option<&str>,
     cwd: &Path,
-) -> Result<String, DriverError> {
+) -> Result<EstablishedAcpSession, DriverError> {
     let mut established: Option<(String, Option<Vec<SessionConfigOption>>)> = None;
 
     if let Some(resume_id) = resume_external_id {
@@ -528,7 +739,7 @@ async fn establish_acp_session(
         }
     }
 
-    let (session_id, config_options) = match established {
+    let (session_id, mut config_options) = match established {
         Some(pair) => pair,
         None => {
             let response = cx
@@ -540,30 +751,72 @@ async fn establish_acp_session(
         }
     };
 
-    // エージェントが `config_options` にモデル項目を明示公開している場合のみ `session/set_config_option` を呼ぶ
-    // （`config_options: None` のエージェントへ投機的 RPC を送って非対応エラーを起こさないため）。
-    if let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty())
-        && let Some(config_id) = find_model_config_id(config_options.as_deref())
-    {
-        match cx
+    // R9: 明示的な model_override 指定時はモデル設定項目の公開・適用成功・反映値一致を厳格検証し、
+    // 未公開や拒否時に無断で既定モデルへフォールバックしない。
+    if let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty()) {
+        let Some(config_id) = find_model_config_id(config_options.as_deref()) else {
+            return Err(DriverError::Coded {
+                code: ErrorCode::InvalidParams,
+                message: format!(
+                    "ACP agent does not advertise a model config option; cannot apply explicit model '{model}'"
+                ),
+            });
+        };
+
+        let resp = match cx
             .send_request(SetSessionConfigOptionRequest::new(
                 SessionId::new(session_id.clone()),
-                config_id,
+                config_id.clone(),
                 SessionConfigOptionValue::value_id(model.to_owned()),
             ))
             .block_task()
             .await
         {
-            Ok(_) => {}
+            Ok(resp) => resp,
             Err(err) if err.code == agent_client_protocol::ErrorCode::AUTH_REQUIRED => {
                 return Err(map_acp_rpc_error("session/set_config_option", &err));
             }
-            // モデル設定の反映失敗（未対応モデル等）でセッション起動自体は阻害しない。
-            Err(_) => {}
+            Err(err) => {
+                return Err(DriverError::Coded {
+                    code: ErrorCode::InvalidParams,
+                    message: format!("ACP agent rejected explicit model '{model}': {err}"),
+                });
+            }
+        };
+
+        if let Some(model_opt) = resp
+            .config_options
+            .iter()
+            .find(|opt| opt.id == config_id)
+            .or_else(|| find_model_config_option(Some(&resp.config_options)))
+            && let SessionConfigKind::Select(select) = &model_opt.kind
+            && select.current_value.0.as_ref() != model
+        {
+            return Err(DriverError::Coded {
+                code: ErrorCode::InvalidParams,
+                message: format!(
+                    "ACP agent did not apply explicit model '{model}' (current value: '{}')",
+                    select.current_value
+                ),
+            });
+        }
+
+        if !resp.config_options.is_empty() {
+            config_options = Some(resp.config_options);
         }
     }
 
-    Ok(session_id)
+    let mut thought_level = extract_thought_level_config(config_options.as_deref());
+    if let Some(ref mut cfg) = thought_level
+        && initial_reasoning_effort.is_some()
+    {
+        apply_acp_thought_level(cx, &session_id, cfg, initial_reasoning_effort).await?;
+    }
+
+    Ok(EstablishedAcpSession {
+        session_id,
+        thought_level,
+    })
 }
 
 type PendingPermissionMap = Arc<std::sync::Mutex<HashMap<String, PendingAcpPermission>>>;
@@ -586,8 +839,10 @@ struct AcpSessionState {
     is_shutdown: bool,
     next_turn_seq: u64,
     active_turn: Option<ActiveAcpTurn>,
+    thought_level: Option<AcpThoughtLevelConfig>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     conn_handle: Option<JoinHandle<()>>,
+    notif_handle: Option<JoinHandle<()>>,
     child: Option<Child>,
     stderr_handle: Option<JoinHandle<String>>,
 }
@@ -595,6 +850,8 @@ struct AcpSessionState {
 struct AcpLiveSession {
     external_session_id: String,
     connection: agent_client_protocol::v1::ConnectionTo<Agent>,
+    session_reasoning_effort: Option<String>,
+    notif_tx: mpsc::Sender<AcpNotificationCommand>,
     active_turn_id: Arc<RwLock<Option<String>>>,
     current_permission_mode: Arc<RwLock<PermissionMode>>,
     is_shutting_down: Arc<AtomicBool>,
@@ -622,6 +879,15 @@ impl LiveSession for AcpLiveSession {
 
     fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
         Box::pin(async move {
+            let turn_effort_override = match input.reasoning_effort.as_deref() {
+                Some(raw) => Some(normalize_reasoning_effort_input(Some(raw))?),
+                None => None,
+            };
+            let effective_effort: Option<&str> = match turn_effort_override.as_ref() {
+                Some(override_val) => override_val.as_deref(),
+                None => self.session_reasoning_effort.as_deref(),
+            };
+
             let mut guard = loop {
                 let mut guard = self.state.lock().await;
                 if guard.is_shutdown {
@@ -647,6 +913,16 @@ impl LiveSession for AcpLiveSession {
                 }
                 break guard;
             };
+
+            if let Some(ref mut thought_cfg) = guard.thought_level {
+                apply_acp_thought_level(
+                    &self.connection,
+                    &self.external_session_id,
+                    thought_cfg,
+                    effective_effort,
+                )
+                .await?;
+            }
 
             guard.next_turn_seq += 1;
             let turn_seq = guard.next_turn_seq;
@@ -675,6 +951,7 @@ impl LiveSession for AcpLiveSession {
             let (force_cancel_tx, force_cancel_rx) = oneshot::channel::<()>();
 
             let connection = self.connection.clone();
+            let notif_tx = self.notif_tx.clone();
             let session_id = SessionId::new(self.external_session_id.clone());
             let active_turn_id = Arc::clone(&self.active_turn_id);
             let is_cancelling_turn = Arc::clone(&self.is_cancelling_turn);
@@ -693,7 +970,7 @@ impl LiveSession for AcpLiveSession {
                 tokio::select! {
                     biased;
                     _ = force_cancel_rx => {
-                        clear_active_turn_id(&active_turn_id);
+                        clear_active_turn_id_if_matches(&active_turn_id, &turn_id);
                         clear_ask_question_turn_state(&emitted_ask_question_calls, &tool_call_names);
                         cancel_all_pending_permissions(&pending_permissions);
                         finishing_for_task.store(true, Ordering::SeqCst);
@@ -705,7 +982,10 @@ impl LiveSession for AcpLiveSession {
                             .await;
                     }
                     result = prompt_fut => {
-                        clear_active_turn_id(&active_turn_id);
+                        // R6: 直前に到着した session/update 通知（ask_question 等）が
+                        // event_tx へ完全に送出された後にのみターン終了処理へ進む。
+                        flush_acp_notifications(&notif_tx).await;
+                        clear_active_turn_id_if_matches(&active_turn_id, &turn_id);
                         clear_ask_question_turn_state(&emitted_ask_question_calls, &tool_call_names);
                         cancel_all_pending_permissions(&pending_permissions);
                         match result {
@@ -805,12 +1085,13 @@ impl LiveSession for AcpLiveSession {
                     // セッションを使用不可にして子プロセスを回収する。
                     self.is_shutting_down.store(true, Ordering::SeqCst);
                     cancel_all_pending_permissions(&self.pending_permissions);
-                    let (shutdown_tx, conn_handle, child, stderr_handle) = {
+                    let (shutdown_tx, conn_handle, notif_handle, child, stderr_handle) = {
                         let mut guard = self.state.lock().await;
                         guard.is_shutdown = true;
                         (
                             guard.shutdown_tx.take(),
                             guard.conn_handle.take(),
+                            guard.notif_handle.take(),
                             guard.child.take(),
                             guard.stderr_handle.take(),
                         )
@@ -818,6 +1099,7 @@ impl LiveSession for AcpLiveSession {
                     teardown_session_resources(
                         shutdown_tx,
                         conn_handle,
+                        notif_handle,
                         child,
                         stderr_handle,
                         &self.child_pid,
@@ -880,13 +1162,14 @@ impl LiveSession for AcpLiveSession {
             self.is_shutting_down.store(true, Ordering::SeqCst);
             cancel_all_pending_permissions(&self.pending_permissions);
 
-            let (active, shutdown_tx, conn_handle, child, stderr_handle) = {
+            let (active, shutdown_tx, conn_handle, notif_handle, child, stderr_handle) = {
                 let mut guard = self.state.lock().await;
                 guard.is_shutdown = true;
                 (
                     guard.active_turn.take(),
                     guard.shutdown_tx.take(),
                     guard.conn_handle.take(),
+                    guard.notif_handle.take(),
                     guard.child.take(),
                     guard.stderr_handle.take(),
                 )
@@ -905,6 +1188,7 @@ impl LiveSession for AcpLiveSession {
             teardown_session_resources(
                 shutdown_tx,
                 conn_handle,
+                notif_handle,
                 child,
                 stderr_handle,
                 &self.child_pid,
@@ -920,6 +1204,7 @@ impl LiveSession for AcpLiveSession {
 async fn teardown_session_resources(
     shutdown_tx: Option<oneshot::Sender<()>>,
     conn_handle: Option<JoinHandle<()>>,
+    notif_handle: Option<JoinHandle<()>>,
     child: Option<Child>,
     stderr_handle: Option<JoinHandle<String>>,
     child_pid: &AtomicU32,
@@ -933,6 +1218,11 @@ async fn teardown_session_resources(
             .await
             .is_err()
     {
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    if let Some(handle) = notif_handle {
         handle.abort();
         let _ = handle.await;
     }
@@ -2298,8 +2588,13 @@ fn format_json_summary(value: &serde_json::Value) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-fn clear_active_turn_id(active_turn_id: &Arc<RwLock<Option<String>>>) {
-    if let Ok(mut guard) = active_turn_id.write() {
+fn clear_active_turn_id_if_matches(
+    active_turn_id: &Arc<RwLock<Option<String>>>,
+    expected_turn_id: &str,
+) {
+    if let Ok(mut guard) = active_turn_id.write()
+        && guard.as_deref() == Some(expected_turn_id)
+    {
         *guard = None;
     }
 }
@@ -2854,7 +3149,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acpのmodel_overrideがconfig_options経由で適用され拒否時もセッション起動を継続する() {
+    async fn acpのmodel_overrideがconfig_options経由で適用され未公開や拒否や不一致時はinvalid_paramsで失敗する()
+     {
         let (tmp_dir, bin) = compile_mock_agent_cli("acp-model");
 
         // 1. model configOption を公開するエージェントへ model_override が適用される
@@ -2959,7 +3255,7 @@ mod tests {
         assert_eq!(resumed_text, "model:model-custom-pro");
         resumed_session.shutdown().await.expect("shutdown resumed");
 
-        // 3. session/set_config_option が無効モデルで拒否されてもセッション自体は起動できる
+        // 3. R9: session/set_config_option が無効モデルで拒否された場合は InvalidParams で失敗する
         let reject_driver = AcpDriver::new(
             "acp-model-reject",
             "ACP Model Reject",
@@ -2972,7 +3268,7 @@ mod tests {
             ],
         );
         let (tx2, _rx2) = mpsc::channel(16);
-        let fallback_session = reject_driver
+        let reject_err = reject_driver
             .start_session(
                 SessionStartSpec {
                     reasoning_effort: None,
@@ -2991,12 +3287,312 @@ mod tests {
                 tx2,
             )
             .await
-            .expect("rejected model override must fall back cleanly");
-        fallback_session
-            .shutdown()
-            .await
-            .expect("shutdown fallback");
+            .err()
+            .expect("rejected model override must fail with InvalidParams");
+        assert_eq!(reject_err.error_code(), ErrorCode::InvalidParams);
 
+        // 4. R9: モデル項目未公開エージェントへの明示 model_override は InvalidParams で失敗する
+        let no_model_driver = AcpDriver::new(
+            "acp-no-model",
+            "ACP No Model",
+            bin.to_string_lossy().into_owned(),
+            vec!["--mode".to_owned(), "acp".to_owned()],
+        );
+        let (tx3, _rx3) = mpsc::channel(16);
+        let missing_opt_err = no_model_driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_no_model".to_owned(),
+                    driver_id: "acp-no-model".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: Some("model-custom-pro".to_owned()),
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx3,
+            )
+            .await
+            .err()
+            .expect("missing model config option must fail with InvalidParams");
+        assert_eq!(missing_opt_err.error_code(), ErrorCode::InvalidParams);
+
+        // 5. R9: 成功応答でも current_value が指定モデルと一致しない場合は InvalidParams で失敗する
+        let ignore_driver = AcpDriver::new(
+            "acp-model-ignore",
+            "ACP Model Ignore",
+            bin.to_string_lossy().into_owned(),
+            vec![
+                "--mode".to_owned(),
+                "acp".to_owned(),
+                "--acp-advertise-model".to_owned(),
+                "--acp-ignore-model".to_owned(),
+            ],
+        );
+        let (tx4, _rx4) = mpsc::channel(16);
+        let mismatch_err = ignore_driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_model_mismatch".to_owned(),
+                    driver_id: "acp-model-ignore".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: Some("model-custom-pro".to_owned()),
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx4,
+            )
+            .await
+            .err()
+            .expect("mismatched current_value must fail with InvalidParams");
+        assert_eq!(mismatch_err.error_code(), ErrorCode::InvalidParams);
+
+        // 6. model_override が None の場合はモデル項目未公開でも既定モデルで起動できる
+        let (tx5, _rx5) = mpsc::channel(16);
+        let default_session = no_model_driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_default_model".to_owned(),
+                    driver_id: "acp-no-model".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx5,
+            )
+            .await
+            .expect("None model_override must succeed");
+        default_session.shutdown().await.expect("shutdown default");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn acpのreasoning_effortがthought_level項目へ初期適用およびターン間切替と既定復元される()
+    {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-thought");
+        let driver = AcpDriver::new(
+            "acp-thought-test",
+            "ACP Thought Test",
+            bin.to_string_lossy().into_owned(),
+            vec![
+                "--mode".to_owned(),
+                "acp".to_owned(),
+                "--acp-advertise-thought-level".to_owned(),
+            ],
+        );
+
+        // 不正な reasoning_effort は起動時に拒否される
+        let (tx_bad, _rx_bad) = mpsc::channel(8);
+        let bad_err = driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: Some("--malicious".to_owned()),
+                    session_id: "sess_acp_bad_effort".to_owned(),
+                    driver_id: "acp-thought-test".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx_bad,
+            )
+            .await
+            .err()
+            .expect("leading '-' reasoning_effort must be rejected");
+        assert!(matches!(bad_err, DriverError::InvalidState(_)));
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: Some("high".to_owned()),
+                    session_id: "sess_acp_thought".to_owned(),
+                    driver_id: "acp-thought-test".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start acp session with thought_level");
+
+        let audit_thought = |turn_id: &str, effort: Option<&str>| DriverTurnInput {
+            reasoning_effort: effort.map(str::to_owned),
+            turn_id: turn_id.to_owned(),
+            prompt: "THOUGHT_AUDIT".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
+        };
+
+        // 1. セッション初期値 "high" が適用されていること
+        session
+            .send_turn(audit_thought("turn_t1", None))
+            .await
+            .expect("turn 1");
+        let mut t1 = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => t1.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(t1, "thought:high");
+
+        // 2. ターン指定 "extra" が公開選択肢 "xhigh" へ照合・適用されること
+        session
+            .send_turn(audit_thought("turn_t2", Some("extra")))
+            .await
+            .expect("turn 2");
+        let mut t2 = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => t2.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(t2, "thought:xhigh");
+
+        // 3. ターン指定 "default" で初期既定値 "medium" へ復元されること
+        session
+            .send_turn(audit_thought("turn_t3", Some("default")))
+            .await
+            .expect("turn 3");
+        let mut t3 = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => t3.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(t3, "thought:medium");
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn acpのask_question直後終了で通知順序が保証され偽のtool_call_completedが出ない() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-ask-eof");
+        let driver = AcpDriver::new(
+            "acp-ask-eof",
+            "ACP Ask EOF",
+            bin.to_string_lossy().into_owned(),
+            vec!["--mode".to_owned(), "acp".to_owned()],
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_ask_eof".to_owned(),
+                    driver_id: "acp-ask-eof".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        session
+            .send_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_ask_eof".to_owned(),
+                prompt: "ASK_QUESTION_EOF".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send turn");
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let done = matches!(
+                ev,
+                NormalizedAgentEvent::TurnFinished { ref turn_id, .. } if turn_id == "turn_ask_eof"
+            );
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+
+        let attention_pos = events.iter().position(|ev| {
+            matches!(
+                ev,
+                NormalizedAgentEvent::AttentionRequired {
+                    turn_id,
+                    kind: Some(AttentionKind::ClarificationQuestion),
+                    ..
+                } if turn_id == "turn_ask_eof"
+            )
+        });
+        let finished_pos = events.iter().position(|ev| {
+            matches!(
+                ev,
+                NormalizedAgentEvent::TurnFinished { turn_id, .. } if turn_id == "turn_ask_eof"
+            )
+        });
+        assert!(
+            attention_pos.is_some() && finished_pos.is_some() && attention_pos < finished_pos,
+            "AttentionRequired must arrive before TurnFinished, events: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, NormalizedAgentEvent::ToolCallCompleted { .. })),
+            "must not emit synthetic ToolCallCompleted for ask_question without completion update: {events:?}"
+        );
+
+        // clear_active_turn_id_if_matches は一致する turn_id のみクリアする
+        let turn_slot = Arc::new(RwLock::new(Some("turn_new".to_owned())));
+        clear_active_turn_id_if_matches(&turn_slot, "turn_old");
+        assert_eq!(turn_slot.read().unwrap().as_deref(), Some("turn_new"));
+        clear_active_turn_id_if_matches(&turn_slot, "turn_new");
+        assert_eq!(turn_slot.read().unwrap().as_deref(), None);
+
+        session.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

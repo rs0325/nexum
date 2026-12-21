@@ -97,6 +97,8 @@ fn run_acp_mode(args: &[String]) {
     let prompt_auth_required = has_flag(args, "--acp-prompt-auth-required");
     let advertise_model = has_flag(args, "--acp-advertise-model");
     let reject_model = has_flag(args, "--acp-reject-model");
+    let ignore_model = has_flag(args, "--acp-ignore-model");
+    let advertise_thought = has_flag(args, "--acp-advertise-thought-level");
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel_for_reader = Arc::clone(&cancelled);
     let (tx, rx) = mpsc::channel::<JsonValue>();
@@ -133,7 +135,29 @@ fn run_acp_mode(args: &[String]) {
 
     let mut current_session_id = "acp-sess-001".to_owned();
     let mut current_model = "model-default".to_owned();
+    let mut current_thought = "medium".to_owned();
     let mut next_perm_req_id: u64 = 9001;
+
+    let build_config_options_json = |model: &str, thought: &str| -> Option<String> {
+        let mut items = Vec::new();
+        if advertise_model {
+            items.push(format!(
+                r#"{{"id":"model","name":"Model","category":"model","type":"select","currentValue":{},"options":[{{"value":"model-default","name":"Default"}},{{"value":"model-custom-pro","name":"Custom Pro"}}]}}"#,
+                json_escape(model)
+            ));
+        }
+        if advertise_thought {
+            items.push(format!(
+                r#"{{"id":"thought_level","name":"Thought Level","category":"thought_level","type":"select","currentValue":{},"options":[{{"value":"low","name":"Low"}},{{"value":"medium","name":"Medium"}},{{"value":"high","name":"High"}},{{"value":"xhigh","name":"Extra High"}}]}}"#,
+                json_escape(thought)
+            ));
+        }
+        if items.is_empty() {
+            None
+        } else {
+            Some(format!("[{}]", items.join(",")))
+        }
+    };
 
     while let Ok(msg) = rx.recv() {
         let Some(method) = msg.get_str("method") else {
@@ -158,11 +182,11 @@ fn run_acp_mode(args: &[String]) {
                     continue;
                 }
                 current_session_id = "acp-sess-001".to_owned();
-                if advertise_model {
+                if let Some(opts_json) = build_config_options_json(&current_model, &current_thought)
+                {
                     write_json_line(&format!(
-                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"sessionId":{},"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":{},"options":[{{"value":"model-default","name":"Default"}},{{"value":"model-custom-pro","name":"Custom Pro"}}]}}]}}}}"#,
-                        json_escape(&current_session_id),
-                        json_escape(&current_model)
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"sessionId":{},"configOptions":{opts_json}}}}}"#,
+                        json_escape(&current_session_id)
                     ));
                 } else {
                     write_json_line(&format!(
@@ -181,28 +205,37 @@ fn run_acp_mode(args: &[String]) {
                 if let Some(sid) = msg.get("params").and_then(|p| p.get_str("sessionId")) {
                     current_session_id = sid.to_owned();
                 }
-                if advertise_model {
+                if let Some(opts_json) = build_config_options_json(&current_model, &current_thought)
+                {
                     write_json_line(&format!(
-                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":{},"options":[{{"value":"model-default","name":"Default"}},{{"value":"model-custom-pro","name":"Custom Pro"}}]}}]}}}}"#,
-                        json_escape(&current_model)
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"configOptions":{opts_json}}}}}"#
                     ));
                 } else {
                     write_json_line(&format!(r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{}}}}"#));
                 }
             }
             "session/set_config_option" => {
-                if reject_model {
+                let config_id = msg
+                    .get("params")
+                    .and_then(|p| p.get_str("configId"))
+                    .unwrap_or("model");
+                if config_id == "model" && reject_model {
                     write_json_line(&format!(
                         r#"{{"jsonrpc":"2.0","id":{id_raw},"error":{{"code":-32602,"message":"Unsupported model value"}}}}"#
                     ));
                     continue;
                 }
                 if let Some(val) = msg.get("params").and_then(|p| p.get_str("value")) {
-                    current_model = val.to_owned();
+                    if config_id == "thought_level" {
+                        current_thought = val.to_owned();
+                    } else if !ignore_model {
+                        current_model = val.to_owned();
+                    }
                 }
+                let opts_json = build_config_options_json(&current_model, &current_thought)
+                    .unwrap_or_else(|| "[]".to_owned());
                 write_json_line(&format!(
-                    r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":{},"options":[{{"value":"model-default","name":"Default"}},{{"value":"model-custom-pro","name":"Custom Pro"}}]}}]}}}}"#,
-                    json_escape(&current_model)
+                    r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"configOptions":{opts_json}}}}}"#
                 ));
             }
             "session/prompt" => {
@@ -227,6 +260,28 @@ fn run_acp_mode(args: &[String]) {
                     write_json_line(&format!(
                         r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{}}}}}}}}}"#,
                         json_escape(&report)
+                    ));
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"end_turn"}}}}"#
+                    ));
+                    continue;
+                }
+
+                if prompt_text.contains("THOUGHT_AUDIT") {
+                    let report = format!("thought:{current_thought}");
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{}}}}}}}}}"#,
+                        json_escape(&report)
+                    ));
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"end_turn"}}}}"#
+                    ));
+                    continue;
+                }
+
+                if prompt_text.contains("ASK_QUESTION_EOF") {
+                    write_json_line(&format!(
+                        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"tool_call","toolCallId":"tc-ask-eof","title":"ask_question","name":"ask_question","status":"in_progress","rawInput":{{"questions":[{{"question":"続行しますか？","options":["はい","いいえ"]}}]}}}}}}}}"#
                     ));
                     write_json_line(&format!(
                         r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"end_turn"}}}}"#

@@ -219,6 +219,7 @@ impl AgentDriver for CodexAppServerDriver {
             if let Some(resume_id) = spec.resume_external_id.as_deref() {
                 validate_cli_arg_value("resume_external_id", resume_id)?;
             }
+            let _ = normalize_codex_reasoning_effort(spec.reasoning_effort.as_deref())?;
 
             let resolved_command =
                 find_executable(&command).unwrap_or_else(|| PathBuf::from(&command));
@@ -757,6 +758,7 @@ fn classify_steer_jsonrpc_error(
 struct CodexAppServerLiveSession {
     external_session_id: String,
     model_override: Option<String>,
+    reasoning_effort: Option<String>,
     transport: Arc<SharedTransport>,
     child_pid: Arc<AtomicU32>,
     state: Arc<Mutex<SessionRuntimeState>>,
@@ -798,6 +800,8 @@ impl CodexAppServerLiveSession {
             .model_override
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let reasoning_effort =
+            normalize_codex_reasoning_effort(spec.reasoning_effort.as_deref())?.map(str::to_owned);
         let resume_external_id = spec
             .resume_external_id
             .map(|s| s.trim().to_owned())
@@ -865,6 +869,7 @@ impl CodexAppServerLiveSession {
         Ok(Self {
             external_session_id,
             model_override,
+            reasoning_effort,
             transport,
             child_pid: Arc::new(AtomicU32::new(child_pid_val)),
             state: Arc::new(Mutex::new(SessionRuntimeState {
@@ -1011,6 +1016,11 @@ impl LiveSession for CodexAppServerLiveSession {
 
     fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
         Box::pin(async move {
+            let turn_reasoning_effort = match input.reasoning_effort.as_deref() {
+                Some(raw) => normalize_codex_reasoning_effort(Some(raw))?.map(str::to_owned),
+                None => self.reasoning_effort.clone(),
+            };
+
             let mut guard = loop {
                 let mut guard = self.state.lock().await;
                 if guard.is_shutdown {
@@ -1109,6 +1119,9 @@ impl LiveSession for CodexAppServerLiveSession {
                 params.insert("sandboxPolicy".to_owned(), sandbox_policy);
                 if let Some(model) = model_override {
                     params.insert("model".to_owned(), Value::String(model));
+                }
+                if let Some(effort) = turn_reasoning_effort {
+                    params.insert("effort".to_owned(), Value::String(effort));
                 }
 
                 let start_res = tokio::select! {
@@ -3295,6 +3308,33 @@ fn validate_local_target(target: &ExecutionTarget) -> Result<PathBuf, DriverErro
             format!("ssh_lease target '{target_id}' is not supported by codex app-server driver"),
         )),
     }
+}
+
+fn normalize_codex_reasoning_effort(
+    raw: Option<&str>,
+) -> Result<Option<&'static str>, DriverError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    validate_cli_arg_value("reasoning_effort", trimmed)?;
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(DriverError::InvalidState(
+            "reasoning_effort must not contain whitespace characters".to_owned(),
+        ));
+    }
+    let mapped = match trimmed.to_ascii_lowercase().as_str() {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "extra" | "max" => Some("xhigh"),
+        _ => None,
+    };
+    Ok(mapped)
 }
 
 fn validate_cli_arg_value(field: &str, value: &str) -> Result<(), DriverError> {
@@ -5758,6 +5798,154 @@ mod tests {
         assert!(matches!(err3, DriverError::InvalidState(_)));
 
         let _ = recv_until_turn_finished(&mut rx).await;
+        session.shutdown().await.expect("shutdown");
+        server_handle.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn turn_start_propagates_and_normalizes_reasoning_effort() {
+        assert_eq!(normalize_codex_reasoning_effort(None).unwrap(), None);
+        assert_eq!(normalize_codex_reasoning_effort(Some("")).unwrap(), None);
+        assert_eq!(
+            normalize_codex_reasoning_effort(Some("default")).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_codex_reasoning_effort(Some("minimal")).unwrap(),
+            Some("minimal")
+        );
+        assert_eq!(
+            normalize_codex_reasoning_effort(Some("extra")).unwrap(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalize_codex_reasoning_effort(Some("max")).unwrap(),
+            Some("xhigh")
+        );
+        assert!(normalize_codex_reasoning_effort(Some("--bad")).is_err());
+        assert!(normalize_codex_reasoning_effort(Some("high low")).is_err());
+
+        let mut spec = make_spec(PermissionMode::Auto, None, Some("gpt-5.4".to_owned()));
+        spec.reasoning_effort = Some("high".to_owned());
+
+        let (session, mut rx, server_handle) = spawn_mock_session(spec, None, |mut server| {
+            Box::pin(async move {
+                perform_mock_handshake(&mut server, "thr-effort-1", false).await;
+
+                // ターン 1: SessionStartSpec の "high" が引き継がれる
+                let t1 = server.read_msg().await;
+                assert_eq!(t1["method"], "turn/start");
+                assert_eq!(t1["params"]["effort"], "high");
+                server
+                    .send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": t1["id"],
+                        "result": { "turn": { "id": "srv-t1", "status": "inProgress", "items": [] } }
+                    }))
+                    .await;
+                server
+                    .send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": { "threadId": "thr-effort-1", "turn": { "id": "srv-t1", "status": "completed", "items": [] } }
+                    }))
+                    .await;
+
+                // ターン 2: "extra" が "xhigh" に写像される
+                let t2 = server.read_msg().await;
+                assert_eq!(t2["method"], "turn/start");
+                assert_eq!(t2["params"]["effort"], "xhigh");
+                server
+                    .send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": t2["id"],
+                        "result": { "turn": { "id": "srv-t2", "status": "inProgress", "items": [] } }
+                    }))
+                    .await;
+                server
+                    .send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": { "threadId": "thr-effort-1", "turn": { "id": "srv-t2", "status": "completed", "items": [] } }
+                    }))
+                    .await;
+
+                // ターン 3: "default" 指定時は effort パラメータを省略する
+                let t3 = server.read_msg().await;
+                assert_eq!(t3["method"], "turn/start");
+                assert!(t3["params"].get("effort").is_none());
+                server
+                    .send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "id": t3["id"],
+                        "result": { "turn": { "id": "srv-t3", "status": "inProgress", "items": [] } }
+                    }))
+                    .await;
+                server
+                    .send_msg(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": { "threadId": "thr-effort-1", "turn": { "id": "srv-t3", "status": "completed", "items": [] } }
+                    }))
+                    .await;
+            })
+        })
+        .await;
+
+        let _ = rx.recv().await.expect("ExternalSessionBound");
+
+        // ターン 1
+        session
+            .send_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "client-e1".to_owned(),
+                prompt: "t1".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send t1");
+        let _ = recv_until_turn_finished(&mut rx).await;
+
+        // ターン 2
+        session
+            .send_turn(DriverTurnInput {
+                reasoning_effort: Some("extra".to_owned()),
+                turn_id: "client-e2".to_owned(),
+                prompt: "t2".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send t2");
+        let _ = recv_until_turn_finished(&mut rx).await;
+
+        // ターン 3
+        session
+            .send_turn(DriverTurnInput {
+                reasoning_effort: Some("default".to_owned()),
+                turn_id: "client-e3".to_owned(),
+                prompt: "t3".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send t3");
+        let _ = recv_until_turn_finished(&mut rx).await;
+
+        // 不正値は send_turn で拒否
+        let bad = session
+            .send_turn(DriverTurnInput {
+                reasoning_effort: Some("--inject".to_owned()),
+                turn_id: "client-bad".to_owned(),
+                prompt: "bad".to_owned(),
+                permission_mode: PermissionMode::Auto,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("leading '-' reasoning_effort must fail");
+        assert!(matches!(bad, DriverError::InvalidState(_)));
+
         session.shutdown().await.expect("shutdown");
         server_handle.await.expect("server join");
     }
