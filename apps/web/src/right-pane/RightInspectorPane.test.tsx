@@ -899,7 +899,7 @@ describe("RightInspectorPane", () => {
       requested("sub1", "invoke_subagent", { Role: "設計担当" }, NOW - 50_000),
       completed("sub1", NOW - 49_000, '{"conversationId":"conv-design-01"}'),
       requested("sw1", "swarm", { action: "add", name: "builder" }, NOW - 45_000),
-      completed("sw1", NOW - 44_000, "spawned @builder"),
+      completed("sw1", NOW - 44_000, "added"),
       requested("agBg", "Agent", { description: "非同期調査", run_in_background: true }, NOW - 40_000),
       completed("agBg", NOW - 39_000, "agentId: agent-bg-001"),
       requested("agMsg", "Task", { description: "通知型非同期" }, NOW - 35_000),
@@ -949,6 +949,36 @@ describe("RightInspectorPane", () => {
       ["failed_worker", "failed"],
       ["ok_worker", "completed"],
     ]);
+
+    const finished = applyAgentEventsBatch(timeline, [
+      { seqId: 30, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }, timestampMs: NOW },
+    ]);
+    const idle = { ...runningParent, status: "idle" } as const;
+    const afterFinish = extractTimelineSubagentsAndTasks(finished, idle, new Set(["p"]));
+    expect(afterFinish.active).toEqual(result.active);
+    expect(afterFinish.past).toEqual(result.past);
+
+    const next = applyAgentEventsBatch(finished, [
+      { seqId: 31, event: { kind: "turn_started", turn_id: "t2" }, timestampMs: NOW + 1000 },
+    ]);
+    expect(extractTimelineSubagentsAndTasks(next, runningParent, new Set(["p"])).active).toEqual(result.active);
+
+    const notified = applyAgentEventsBatch(next, [
+      {
+        seqId: 32,
+        event: {
+          kind: "text_delta",
+          turn_id: "t2",
+          delta: "<task-notification><task-id>agent-bg-001</task-id><status>completed</status></task-notification>",
+        },
+        timestampMs: NOW + 2000,
+      },
+    ]);
+    const afterNotification = extractTimelineSubagentsAndTasks(notified, runningParent, new Set(["p"]));
+    expect(afterNotification.active).toEqual(result.active.filter((row) => row.title !== "非同期調査"));
+    expect(afterNotification.past).toContainEqual(
+      expect.objectContaining({ title: "非同期調査", status: "completed", finishedAtMs: NOW + 2000 }),
+    );
   });
 
   it("管理ツール・task-notification・完了報告メッセージで非同期サブエージェントを終了遷移させる", () => {
@@ -1022,13 +1052,44 @@ describe("RightInspectorPane", () => {
     expect(result.past.map((r) => [r.title, r.status])).toEqual([["通知完了", "completed"]]);
   });
 
-  it("3 重の安全弁（インポート履歴・セッション停止/エラー・起動元ターン終了と最新ターン待機例外）が機能する", () => {
+  it.each([
+    ["completed", "cancelled"],
+    ["cancelled", "cancelled"],
+    ["error", "failed"],
+  ] as const)("親ターンが %s の場合に追跡不能な子と claude-cli の中断を区別する", (reason, status) => {
+    const timeline = timelineOf([
+      requested("unknown", "invoke_subagent", { Role: "追跡不能" }),
+      completed("unknown", NOW - 2000, "launched"),
+      requested("known", "invoke_subagent", { Role: "追跡可能" }),
+      completed("known", NOW - 1000, '{"conversationId":"conv-known-01"}'),
+    ]);
+    const finished = applyAgentEventsBatch(timeline, [
+      { seqId: 10, event: { kind: "turn_finished", turn_id: "t1", stop_reason: reason }, timestampMs: NOW },
+    ]);
+    const idle = { ...runningParent, status: "idle", driver_id: "acp:codex" } as const;
+    const result = extractTimelineSubagentsAndTasks(finished, idle, new Set(["p"]));
+    expect(result.active).toMatchObject([{ title: "追跡可能", status: "running" }]);
+    expect(result.past).toMatchObject([{ title: "追跡不能", status }]);
+
+    const claude = extractTimelineSubagentsAndTasks(finished, { ...idle, driver_id: "claude-cli" }, new Set(["p"]));
+    if (reason === "completed") {
+      expect(claude.active).toMatchObject([{ title: "追跡可能", status: "running" }]);
+      expect(claude.past).toMatchObject([{ title: "追跡不能", status }]);
+    } else {
+      expect(claude.active).toEqual([]);
+      expect(claude.past).toMatchObject([{ title: "追跡不能", status }, { title: "追跡可能", status }]);
+    }
+  });
+
+  it("インポート履歴・セッション停止/エラー・後続ターンの TaskOutput 完了で非同期の子を履歴に移す", () => {
     const runningLaunch = timelineOf([
       requested("sub1", "invoke_subagent", { Role: "残留候補" }, NOW - 30_000),
       completed("sub1", NOW - 29_000, '{"conversationId":"conv-leak-01"}'),
     ]);
 
-    // 安全弁 1: インポート履歴セッションは常に past 扱い
+    const finishedTurn = applyAgentEventsBatch(runningLaunch, [
+      { seqId: 10, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }, timestampMs: NOW - 10_000 },
+    ]);
     const imported = extractTimelineSubagentsAndTasks(
       runningLaunch,
       { ...runningParent, driver_id: "import:claude-code" },
@@ -1037,26 +1098,14 @@ describe("RightInspectorPane", () => {
     expect(imported.active).toEqual([]);
     expect(imported.past.map((r) => [r.title, r.status])).toEqual([["残留候補", "completed"]]);
 
-    // 安全弁 2: stopped -> cancelled, error -> failed
-    const stopped = extractTimelineSubagentsAndTasks(runningLaunch, { ...runningParent, status: "stopped" }, new Set(["p"]));
+    const stopped = extractTimelineSubagentsAndTasks(finishedTurn, { ...runningParent, status: "stopped" }, new Set(["p"]));
     expect(stopped.active).toEqual([]);
     expect(stopped.past.map((r) => [r.title, r.status])).toEqual([["残留候補", "cancelled"]]);
 
-    const errored = extractTimelineSubagentsAndTasks(runningLaunch, { ...runningParent, status: "error" }, new Set(["p"]));
+    const errored = extractTimelineSubagentsAndTasks(finishedTurn, { ...runningParent, status: "error" }, new Set(["p"]));
     expect(errored.active).toEqual([]);
     expect(errored.past.map((r) => [r.title, r.status])).toEqual([["残留候補", "failed"]]);
 
-    // 安全弁 3: 起動元ターンが終了したら stopReason に従って終了遷移
-    const finishedTurn = applyAgentEventsBatch(runningLaunch, [
-      { seqId: 10, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }, timestampMs: NOW - 10_000 },
-    ]);
-    const afterFinish = extractTimelineSubagentsAndTasks(finishedTurn, runningParent, new Set(["p"]));
-    expect(afterFinish.active).toEqual([]);
-    expect(afterFinish.past.map((r) => [r.title, r.status, r.finishedAtMs])).toEqual([
-      ["残留候補", "completed", NOW - 10_000],
-    ]);
-
-    // 安全弁 3 の例外: 後続の進行中ターンで TaskOutput 待機中なら active を維持する
     const waitingNextTurn = applyAgentEventsBatch(finishedTurn, [
       { seqId: 11, event: { kind: "turn_started", turn_id: "t2" }, timestampMs: NOW - 5_000 },
       {
@@ -1218,7 +1267,7 @@ describe("RightInspectorPane", () => {
     try {
       const first = extractTimelineSubagentsAndTasks(initial, runningParent, new Set(["p"]));
       expect(first.tasks).toEqual([{ title: "完了手順", status: "done" }]);
-      expect(first.past.map((r) => [r.title, r.status])).toEqual([["過去担当", "completed"]]);
+      expect(first.active).toMatchObject([{ title: "過去担当", status: "running" }]);
       // 初回は t1 の update_steps と invoke_subagent のみパースされる（read_file はスキップ）
       expect(parseSpy.mock.calls.length).toBeGreaterThan(0);
 
@@ -1230,7 +1279,7 @@ describe("RightInspectorPane", () => {
 
       const second = extractTimelineSubagentsAndTasks(withLiveDelta, runningParent, new Set(["p"]));
       expect(second.tasks).toEqual([{ title: "完了手順", status: "done" }]);
-      expect(second.past.map((r) => [r.title, r.status])).toEqual([["過去担当", "completed"]]);
+      expect(second.active).toEqual(first.active);
       expect(parseSpy).not.toHaveBeenCalled();
     } finally {
       parseSpy.mockRestore();
