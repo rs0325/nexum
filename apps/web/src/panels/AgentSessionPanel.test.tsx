@@ -637,6 +637,43 @@ describe("AgentSessionPanel", () => {
     expect(callsOf("session.send_turn")[1]).toEqual({ session_id: "s1", prompt: "二つ目" });
   });
 
+  it("パネルをアンマウントした後も待機キューの添付・reasoning_effortが保持されたままターン完了で自動送信される", async () => {
+    const { prompt, callsOf, emit, store, view } = await mount("claude-cli", {
+      overrides: { status: "running", reasoning_effort: "high" },
+      handlers: {
+        "driver.list": () => ({
+          drivers: [
+            {
+              driver_id: "claude-cli",
+              display_name: "Claude Code",
+              capabilities: { supports_mid_turn_steer: false },
+              availability: { available: true },
+            },
+          ],
+        }),
+      },
+    });
+    fireEvent.change(prompt, { target: { value: "背景送出テスト" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    expect(store.getState().queuedPrompts.s1?.[0]).toMatchObject({
+      prompt: "背景送出テスト",
+      reasoningEffort: "high",
+    });
+    // 非ステア実行中の待機表示が出ていること
+    expect(document.querySelector('[data-queue-waiting="true"]')).toBeTruthy();
+
+    // 別ビュー/別セッションへ切り替わってパネルがアンマウントされる
+    view.unmount();
+
+    emit({ type: "agent_event", session_id: "s1", event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" } });
+    await waitFor(() =>
+      expect(callsOf("session.send_turn")).toEqual([
+        { session_id: "s1", prompt: "背景送出テスト", reasoning_effort: "high" },
+      ]),
+    );
+    await waitFor(() => expect(store.getState().queuedPrompts.s1).toBeUndefined());
+  });
+
   describe("途中ステアリング", () => {
     const STEERED = { turn_id: "t1", accepted_seq_id: 1, delivery: "steered" };
     const agentEvent = (event: NormalizedAgentEvent) => ({ type: "agent_event" as const, session_id: "s1", event });

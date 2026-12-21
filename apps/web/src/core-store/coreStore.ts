@@ -91,6 +91,7 @@ import type {
   WsServerEnvelope,
 } from "@nexum/rpc-types";
 import brand from "virtual:nexum-brand";
+import type { PromptQueueRunner } from "../composer/promptQueueRunner";
 import type { RpcCaller, SyncHandler } from "../daemon-client";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import {
@@ -119,6 +120,7 @@ export interface QueuedPromptItem {
   id: string;
   prompt: string;
   attachments?: PromptAttachmentInput[];
+  reasoningEffort?: string;
   createdAtMs: number;
 }
 
@@ -165,6 +167,10 @@ export interface CoreState {
   sessionDrafts: Record<string, string>;
   /** セッションごとの推論中待機キュー。先頭から順に送る。 */
   queuedPrompts: Record<string, QueuedPromptItem[]>;
+  /** エラーや手動キャンセル後に自動送出を一時停止しているセッション。 */
+  pausedQueueSessions: Record<string, true>;
+  /** 待機キュー自動送出時の非 conflict エラー通知（セッション単位）。 */
+  queueErrors: Record<string, string>;
   /** セッションごとの送信中ターン。実ターンのイベント到着か送信要求の完了で消える。 */
   pendingSends: Record<string, PendingTurnSend>;
   sidebarGroupMode: SidebarGroupMode;
@@ -275,6 +281,8 @@ function initialState(): CoreState {
     canvasGraphs: {},
     sessionDrafts: {},
     queuedPrompts: {},
+    pausedQueueSessions: {},
+    queueErrors: {},
     pendingSends: {},
     sidebarGroupMode: storedSidebarGroupMode(),
     harnessesByWorkspace: {},
@@ -726,6 +734,8 @@ function removeSession(state: CoreState, sessionId: string): CoreState {
     sessionLoadErrors: omit(state.sessionLoadErrors, sessionId),
     sessionDrafts: omit(state.sessionDrafts, sessionId),
     queuedPrompts: omit(state.queuedPrompts, sessionId),
+    pausedQueueSessions: omit(state.pausedQueueSessions, sessionId),
+    queueErrors: omit(state.queueErrors, sessionId),
     pendingSends: omit(state.pendingSends, sessionId),
     unreadReplySessions: omit(state.unreadReplySessions, sessionId),
     searchResults: state.searchResults.filter((hit) => hit.session_id !== sessionId),
@@ -798,9 +808,10 @@ export class CoreStore implements SyncHandler {
   private providerConnectionsToken = 0;
   /** リプレイ中に届いた `provider_connections_changed`。完了時に 1 回だけ取り直す。 */
   private staleProviderConnections = false;
-  /** 現在 Dock ビューで開いているセッション ID。完了時の返答待ち計上を抑止する。 */
   private focusedSessionId: string | null = null;
   private suppressedUnreadSessions = new Set<string>();
+  private queueRunnerPromise: Promise<PromptQueueRunner> | null = null;
+  private pendingQueueDrains: Set<string> | null = new Set();
 
   constructor(private readonly rpc: RpcCaller) {}
 
@@ -842,6 +853,7 @@ export class CoreStore implements SyncHandler {
       this.loadTokens.delete(sessionId);
       this.olderLoadTokens.delete(sessionId);
       this.pendingAgentEvents.delete(sessionId);
+      this.pendingQueueDrains?.delete(sessionId);
     }
     this.listTokens.delete(`db.profile.list:${workspaceId}`);
     this.listTokens.delete(`remote.target.list:${workspaceId}`);
@@ -871,6 +883,8 @@ export class CoreStore implements SyncHandler {
       canvasGraphs: omit(state.canvasGraphs, workspaceId),
       sessionDrafts: omitKeys(state.sessionDrafts, sessionIds),
       queuedPrompts: omitKeys(state.queuedPrompts, sessionIds),
+      pausedQueueSessions: omitKeys(state.pausedQueueSessions, sessionIds),
+      queueErrors: omitKeys(state.queueErrors, sessionIds),
       pendingSends: omitKeys(state.pendingSends, sessionIds),
       harnessesByWorkspace: omit(state.harnessesByWorkspace, workspaceId),
       workflowRunsByWorkspace: omit(state.workflowRunsByWorkspace, workspaceId),
@@ -991,6 +1005,7 @@ export class CoreStore implements SyncHandler {
     this.loadTokens.clear();
     this.olderLoadTokens.clear();
     this.pendingAgentEvents.clear();
+    this.pendingQueueDrains?.clear();
     this.suppressedUnreadSessions.clear();
     this.harnessListTokens.clear();
     this.staleHarnessWorkspaces.clear();
@@ -1041,6 +1056,9 @@ export class CoreStore implements SyncHandler {
         ? applyPeerGroupStatus({ ...this.state, ...emptyPeerState() }, peerStatus)
         : { ...this.state, ...emptyPeerState() };
       const known = (id: string) => !!sessions[id] || !!peerState.peerSessions[id];
+      const hasQueue = (id: string) => known(id) && (this.state.queuedPrompts[id]?.length ?? 0) > 0;
+      const filterRec = <T>(rec: Record<string, T>, pred: (id: string) => boolean) =>
+        Object.fromEntries(Object.entries(rec).filter(([id]) => pred(id)));
       this.set({
         ...peerState,
         workspaces,
@@ -1057,11 +1075,11 @@ export class CoreStore implements SyncHandler {
         attentionItems: Object.fromEntries(
           attentionList.items.filter((item) => workspaces[item.workspace_id]).map((item) => [item.attention_id, item]),
         ),
-        sessionDrafts: Object.fromEntries(Object.entries(this.state.sessionDrafts).filter(([id]) => known(id))),
-        queuedPrompts: Object.fromEntries(Object.entries(this.state.queuedPrompts).filter(([id]) => known(id))),
-        unreadReplySessions: Object.fromEntries(
-          Object.entries(this.state.unreadReplySessions).filter(([id]) => known(id)),
-        ),
+        sessionDrafts: filterRec(this.state.sessionDrafts, known),
+        queuedPrompts: filterRec(this.state.queuedPrompts, known),
+        pausedQueueSessions: filterRec(this.state.pausedQueueSessions, hasQueue),
+        queueErrors: filterRec(this.state.queueErrors, hasQueue),
+        unreadReplySessions: filterRec(this.state.unreadReplySessions, known),
         lastConfirmedSeqId: currentSeqId,
         highestSeenSeqId: currentSeqId,
         hydrated: true,
@@ -1148,6 +1166,15 @@ export class CoreStore implements SyncHandler {
     nextStatus: SessionSummary["status"],
     timestampMs: number,
   ): CoreState {
+    if (
+      !state.isReplaying &&
+      nextStatus === "idle" &&
+      this.pendingQueueDrains &&
+      state.queuedPrompts[sessionId]?.length &&
+      !state.pausedQueueSessions[sessionId]
+    ) {
+      this.pendingQueueDrains.add(sessionId);
+    }
     if (nextStatus === "running") {
       this.suppressedUnreadSessions.delete(sessionId);
       return state.unreadReplySessions[sessionId] !== undefined
@@ -1234,6 +1261,7 @@ export class CoreStore implements SyncHandler {
         this.loadTokens.delete(event.session_id);
         this.olderLoadTokens.delete(event.session_id);
         this.pendingAgentEvents.delete(event.session_id);
+        this.pendingQueueDrains?.delete(event.session_id);
         this.suppressedUnreadSessions.delete(event.session_id);
         return removeSession(state, event.session_id);
       case "sessions_reordered":
@@ -1269,11 +1297,19 @@ export class CoreStore implements SyncHandler {
           next = { ...next, pendingSends: omit(next.pendingSends, event.session_id) };
         }
         if (event.event.kind === "turn_finished") {
+          const sid = event.session_id;
           if (event.event.stop_reason === "completed") {
-            this.suppressedUnreadSessions.delete(event.session_id);
-            return this.markUnreadReply(next, event.session_id, timestampMs);
+            if (!next.isReplaying && next.queuedPrompts[sid]?.length && !next.pausedQueueSessions[sid]) {
+              this.pendingQueueDrains?.add(sid);
+            }
+            this.suppressedUnreadSessions.delete(sid);
+            return this.markUnreadReply(next, sid, timestampMs);
           }
-          this.suppressedUnreadSessions.add(event.session_id);
+          this.pendingQueueDrains?.delete(sid);
+          this.suppressedUnreadSessions.add(sid);
+          if (next.queuedPrompts[sid]?.length && !next.pausedQueueSessions[sid]) {
+            return { ...next, pausedQueueSessions: { ...next.pausedQueueSessions, [sid]: true } };
+          }
         }
         return next;
       }
@@ -1798,10 +1834,50 @@ export class CoreStore implements SyncHandler {
 
   // --- 推論中待機キュー -------------------------------------------------------------
 
-  enqueuePrompt(sessionId: string, item: QueuedPromptItem): void {
+  /** 初回 `enqueuePrompt` 時に遅延ロードする待機キューランナーを取得する。 */
+  getQueueRunner(): Promise<PromptQueueRunner> {
+    return (this.queueRunnerPromise ??= import("../composer/promptQueueRunner").then((m) =>
+      m.attachPromptQueueRunner(this, this.pendingQueueDrains),
+    ).then((r) => {
+      this.pendingQueueDrains = null;
+      return r;
+    }));
+  }
+
+  setQueuePaused(sessionId: string, paused: boolean, error?: string | null): void {
+    const { pausedQueueSessions, queueErrors, queuedPrompts } = this.state;
+    const nextPaused = paused
+      ? queuedPrompts[sessionId]?.length
+        ? { ...pausedQueueSessions, [sessionId]: true as const }
+        : pausedQueueSessions
+      : omit(pausedQueueSessions, sessionId);
+    if (paused) this.pendingQueueDrains?.delete(sessionId);
+    const nextErrors =
+      paused && error
+        ? { ...queueErrors, [sessionId]: error }
+        : !paused || error === null
+          ? omit(queueErrors, sessionId)
+          : queueErrors;
+    this.patch({ pausedQueueSessions: nextPaused, queueErrors: nextErrors });
+  }
+
+  enqueuePrompt(sessionId: string, item: QueuedPromptItem, autoDrainIfIdle = true): void {
+    const existing = this.state.queuedPrompts[sessionId];
+    const clear = !existing?.length;
     this.patch({
-      queuedPrompts: { ...this.state.queuedPrompts, [sessionId]: [...(this.state.queuedPrompts[sessionId] ?? []), item] },
+      queuedPrompts: { ...this.state.queuedPrompts, [sessionId]: [...(existing ?? []), item] },
+      ...(clear ? { pausedQueueSessions: omit(this.state.pausedQueueSessions, sessionId), queueErrors: omit(this.state.queueErrors, sessionId) } : {}),
     });
+    const idleReady =
+      autoDrainIfIdle &&
+      selectAnySession(this.state, sessionId)?.status === "idle" &&
+      !this.state.pausedQueueSessions[sessionId];
+    if (idleReady) this.pendingQueueDrains?.add(sessionId);
+    void this.getQueueRunner()
+      .then((r) => {
+        if (idleReady) void r.drainSession(sessionId);
+      })
+      .catch(() => {});
   }
 
   updateQueuedPrompt(sessionId: string, itemId: string, patch: Partial<Omit<QueuedPromptItem, "id">>): void {
@@ -1830,10 +1906,11 @@ export class CoreStore implements SyncHandler {
 
   /** 空になったキューは保持しない。 */
   private setQueue(sessionId: string, queue: QueuedPromptItem[]): void {
+    const empty = queue.length === 0;
+    if (empty) this.pendingQueueDrains?.delete(sessionId);
     this.patch({
-      queuedPrompts: queue.length
-        ? { ...this.state.queuedPrompts, [sessionId]: queue }
-        : omit(this.state.queuedPrompts, sessionId),
+      queuedPrompts: empty ? omit(this.state.queuedPrompts, sessionId) : { ...this.state.queuedPrompts, [sessionId]: queue },
+      ...(empty ? { pausedQueueSessions: omit(this.state.pausedQueueSessions, sessionId), queueErrors: omit(this.state.queueErrors, sessionId) } : {}),
     });
   }
 

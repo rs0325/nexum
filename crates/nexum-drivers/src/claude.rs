@@ -306,11 +306,19 @@ struct ClaudeSessionConfig {
     runtime_override: Arc<RwLock<DriverRuntimeOverride>>,
 }
 
+type SteerWriteDoneMsg = (
+    u64,
+    Result<(), String>,
+    oneshot::Sender<Result<(), DriverError>>,
+);
+
 enum StdinWriteItem {
     FireAndForget(String),
-    WithAck {
+    Steer {
         line: String,
-        ack: oneshot::Sender<Result<(), String>>,
+        steer_gen: u64,
+        steer_ack: oneshot::Sender<Result<(), DriverError>>,
+        done_tx: mpsc::UnboundedSender<SteerWriteDoneMsg>,
     },
 }
 
@@ -1049,27 +1057,45 @@ async fn run_stdin_writer(
     mut rx: mpsc::Receiver<StdinWriteItem>,
 ) -> std::io::Result<()> {
     while let Some(item) = rx.recv().await {
-        let (mut line, ack) = match item {
-            StdinWriteItem::FireAndForget(line) => (line, None),
-            StdinWriteItem::WithAck { line, ack } => (line, Some(ack)),
-        };
-        if !line.ends_with('\n') {
-            line.push('\n');
-        }
-        if let Err(err) = stdin.write_all(line.as_bytes()).await {
-            if let Some(ack) = ack {
-                let _ = ack.send(Err(err.to_string()));
+        match item {
+            StdinWriteItem::FireAndForget(mut line) => {
+                if !line.ends_with('\n') {
+                    line.push('\n');
+                }
+                stdin.write_all(line.as_bytes()).await?;
+                stdin.flush().await?;
             }
-            return Err(err);
-        }
-        if let Err(err) = stdin.flush().await {
-            if let Some(ack) = ack {
-                let _ = ack.send(Err(err.to_string()));
+            StdinWriteItem::Steer {
+                mut line,
+                steer_gen,
+                steer_ack,
+                done_tx,
+            } => {
+                if !line.ends_with('\n') {
+                    line.push('\n');
+                }
+                if let Err(err) = stdin.write_all(line.as_bytes()).await {
+                    let _ = done_tx.send((
+                        steer_gen,
+                        Err(format!(
+                            "failed to write steer payload to claude stdin: {err}"
+                        )),
+                        steer_ack,
+                    ));
+                    return Err(err);
+                }
+                if let Err(err) = stdin.flush().await {
+                    let _ = done_tx.send((
+                        steer_gen,
+                        Err(format!(
+                            "failed to write steer payload to claude stdin: {err}"
+                        )),
+                        steer_ack,
+                    ));
+                    return Err(err);
+                }
+                let _ = done_tx.send((steer_gen, Ok(()), steer_ack));
             }
-            return Err(err);
-        }
-        if let Some(ack) = ack {
-            let _ = ack.send(Ok(()));
         }
     }
     stdin.shutdown().await?;
@@ -1208,12 +1234,17 @@ enum TrackedBgToolCall {
 struct TurnParseState {
     streamed_text: bool,
     streamed_thought: bool,
+    saw_message_start: bool,
     pending_tool_blocks: HashMap<u64, PendingToolUse>,
     emitted_tool_calls: HashSet<String>,
     tracked_tool_calls: HashMap<String, TrackedBgToolCall>,
     pending_bg_task_ids: HashSet<String>,
     completed_bg_task_ids: HashSet<String>,
     pending_bg_anon_count: usize,
+    in_flight_steer_writes: usize,
+    next_steer_gen: u64,
+    last_written_steer_gen: u64,
+    responded_steer_gen: u64,
     result_received: bool,
     result_is_error: bool,
     result_error_message: Option<String>,
@@ -1222,6 +1253,35 @@ struct TurnParseState {
 impl TurnParseState {
     fn has_pending_bg_tasks(&self) -> bool {
         !self.pending_bg_task_ids.is_empty() || self.pending_bg_anon_count > 0
+    }
+
+    fn begin_steer_write(&mut self) -> u64 {
+        self.in_flight_steer_writes = self.in_flight_steer_writes.saturating_add(1);
+        self.next_steer_gen = self.next_steer_gen.saturating_add(1);
+        self.next_steer_gen
+    }
+
+    fn finish_steer_write(&mut self, steer_gen: u64, ok: bool) {
+        self.in_flight_steer_writes = self.in_flight_steer_writes.saturating_sub(1);
+        if ok && steer_gen > self.last_written_steer_gen {
+            self.last_written_steer_gen = steer_gen;
+        }
+    }
+
+    fn mark_assistant_activity(&mut self, is_new_message_boundary: bool, was_post_result: bool) {
+        if is_new_message_boundary {
+            self.saw_message_start = true;
+        }
+        if self.next_steer_gen <= self.responded_steer_gen {
+            return;
+        }
+        if was_post_result || is_new_message_boundary || !self.saw_message_start {
+            self.responded_steer_gen = self.next_steer_gen;
+        }
+    }
+
+    fn has_unresponded_steer(&self) -> bool {
+        self.in_flight_steer_writes > 0 || self.last_written_steer_gen > self.responded_steer_gen
     }
 
     fn register_bg_task(&mut self, task_id: Option<String>) {
@@ -1652,6 +1712,8 @@ async fn run_claude_turn(
     is_cancelling_turn: Arc<AtomicBool>,
 ) {
     let (stdin_tx, stdin_rx) = mpsc::channel::<StdinWriteItem>(STDIN_CHANNEL_CAPACITY);
+    let (steer_write_done_tx, mut steer_write_done_rx) =
+        mpsc::unbounded_channel::<SteerWriteDoneMsg>();
     let stdin_handle = tokio::spawn(run_stdin_writer(stdin, stdin_rx));
     let _ = stdin_tx
         .send(StdinWriteItem::FireAndForget(initial_user_line))
@@ -1704,6 +1766,40 @@ async fn run_claude_turn(
             status_res = child.wait() => {
                 break TurnLoopExit::ChildExited(status_res);
             }
+            Some((steer_gen, write_res, steer_ack)) = steer_write_done_rx.recv() => {
+                parse_state.finish_steer_write(steer_gen, write_res.is_ok());
+                let ack_result = match write_res {
+                    Ok(()) => Ok(()),
+                    Err(msg) => Err(DriverError::InvalidState(msg)),
+                };
+                let _ = steer_ack.send(ack_result);
+                if parse_state.result_received
+                    && !parse_state.result_is_error
+                    && !parse_state.has_pending_bg_tasks()
+                    && !parse_state.has_unresponded_steer()
+                {
+                    if stdin_tx_opt.is_some() {
+                        cleanup_control_tasks(
+                            &mut control_tasks,
+                            &pending_attentions,
+                            turn_seq,
+                            "Turn completed",
+                        )
+                        .await;
+                        let _ = stdin_tx_opt.take();
+                        close_and_drain_steer_rx(&mut steer_rx);
+                    }
+                    if !matches!(
+                        post_result_timer.as_ref(),
+                        Some((PostResultTimerMode::ExitGrace, _))
+                    ) {
+                        post_result_timer = Some((
+                            PostResultTimerMode::ExitGrace,
+                            Box::pin(tokio::time::sleep(post_result_exit_grace)),
+                        ));
+                    }
+                }
+            }
             line_res = read_bounded_line(&mut stdout_reader, &mut stdout_line_buf, MAX_STDOUT_LINE_BYTES) => {
                 match line_res {
                     Ok(Some(line)) => {
@@ -1719,7 +1815,11 @@ async fn run_claude_turn(
                                 if value.get("type").and_then(Value::as_str) == Some("control_request")
                                     && stdin_tx_opt.is_some()
                                 {
+                                    let was_post_result = parse_state.result_received;
                                     parse_state.reset_result_on_activity();
+                                    if was_post_result {
+                                        parse_state.mark_assistant_activity(false, true);
+                                    }
                                     post_result_timer = None;
                                 }
                                 if let Some(session_id) = value.get("session_id").and_then(Value::as_str) {
@@ -1817,9 +1917,10 @@ async fn run_claude_turn(
                             .await;
 
                             if parse_state.result_received {
-                                let desired_mode = if !parse_state.has_pending_bg_tasks()
-                                    || parse_state.result_is_error
-                                {
+                                let should_wait_post_result = !parse_state.result_is_error
+                                    && (parse_state.has_pending_bg_tasks()
+                                        || parse_state.has_unresponded_steer());
+                                let desired_mode = if !should_wait_post_result {
                                     if stdin_tx_opt.is_some() {
                                         cleanup_control_tasks(
                                             &mut control_tasks,
@@ -1892,42 +1993,36 @@ async fn run_claude_turn(
                 && !is_shutting_down.load(Ordering::Acquire) =>
             {
                 if let Some(stdin_tx) = stdin_tx_opt.as_ref() {
-                    let (write_ack_tx, write_ack_rx) = oneshot::channel::<Result<(), String>>();
-                    match stdin_tx.try_send(StdinWriteItem::WithAck {
+                    let steer_gen = parse_state.begin_steer_write();
+                    match stdin_tx.try_send(StdinWriteItem::Steer {
                         line: req.payload_line,
-                        ack: write_ack_tx,
+                        steer_gen,
+                        steer_ack: req.ack,
+                        done_tx: steer_write_done_tx.clone(),
                     }) {
                         Ok(()) => {
                             if parse_state.result_received {
                                 parse_state.reset_result_on_activity();
                                 post_result_timer = None;
                             }
-                            let steer_ack = req.ack;
-                            tokio::spawn(async move {
-                                let result = match write_ack_rx.await {
-                                    Ok(Ok(())) => Ok(()),
-                                    Ok(Err(msg)) => Err(DriverError::InvalidState(format!(
-                                        "failed to write steer payload to claude stdin: {msg}"
-                                    ))),
-                                    Err(_) => Err(DriverError::InvalidState(
-                                        "claude stdin writer closed before acknowledging steer"
-                                            .to_owned(),
-                                    )),
-                                };
-                                let _ = steer_ack.send(result);
-                            });
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            let _ = req.ack.send(Err(DriverError::InvalidState(
-                                "claude stdin writer is closed".to_owned(),
-                            )));
+                        Err(mpsc::error::TrySendError::Closed(item)) => {
+                            parse_state.finish_steer_write(steer_gen, false);
+                            if let StdinWriteItem::Steer { steer_ack, .. } = item {
+                                let _ = steer_ack.send(Err(DriverError::InvalidState(
+                                    "claude stdin writer is closed".to_owned(),
+                                )));
+                            }
                             let _ = stdin_tx_opt.take();
                             close_and_drain_steer_rx(&mut steer_rx);
                         }
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            let _ = req.ack.send(Err(DriverError::InvalidState(
-                                "claude stdin queue is full".to_owned(),
-                            )));
+                        Err(mpsc::error::TrySendError::Full(item)) => {
+                            parse_state.finish_steer_write(steer_gen, false);
+                            if let StdinWriteItem::Steer { steer_ack, .. } = item {
+                                let _ = steer_ack.send(Err(DriverError::InvalidState(
+                                    "claude stdin queue is full".to_owned(),
+                                )));
+                            }
                         }
                     }
                 } else {
@@ -2026,7 +2121,19 @@ async fn run_claude_turn(
             let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
             let _ = join_stdin_with_timeout(stdin_handle).await;
             let stderr_text = drain_stderr_with_timeout(stderr_handle).await;
-            let mut message = "background task did not complete before idle timeout".to_owned();
+            let (code, mut message) = if !parse_state.has_pending_bg_tasks()
+                && parse_state.has_unresponded_steer()
+            {
+                (
+                    "claude_cli_steer_timeout",
+                    "steered follow-up did not receive a response before idle timeout".to_owned(),
+                )
+            } else {
+                (
+                    "claude_cli_bg_timeout",
+                    "background task did not complete before idle timeout".to_owned(),
+                )
+            };
             let stderr_trimmed = stderr_text.trim();
             if !stderr_trimmed.is_empty() {
                 message.push_str(": ");
@@ -2034,7 +2141,7 @@ async fn run_claude_turn(
             }
             let _ = event_tx
                 .send(NormalizedAgentEvent::SessionError {
-                    code: "claude_cli_bg_timeout".to_owned(),
+                    code: code.to_owned(),
                     message,
                 })
                 .await;
@@ -2222,7 +2329,9 @@ async fn process_stream_json_line(
                     "message_start" | "content_block_start" | "content_block_delta"
                 )
             {
+                let was_post_result = state.result_received;
                 state.reset_result_on_activity();
+                state.mark_assistant_activity(event_type == "message_start", was_post_result);
             }
             match event_type {
                 "content_block_delta" => {
@@ -2336,7 +2445,9 @@ async fn process_stream_json_line(
         }
         "assistant" => {
             if allow_result_reset {
+                let was_post_result = state.result_received;
                 state.reset_result_on_activity();
+                state.mark_assistant_activity(false, was_post_result);
             }
             let Some(blocks) = value
                 .get("message")
@@ -7012,6 +7123,58 @@ fn main() {
         return;
     }
 
+    if first_line.contains("STEER_BOUNDARY_TWO_RESULTS") {
+        emit_text_delta("READY_BOUNDARY");
+        let steered = lines.next().and_then(Result::ok).unwrap_or_default();
+        // 1通目の result が steer 書込直後に届き、後続応答が ExitGrace より遅れて開始する境界レースを再現する。
+        emit_result();
+        std::thread::sleep(Duration::from_millis(180));
+        emit_text_delta(&format!("|BOUNDARY_FOLLOWUP:{steered}"));
+        emit_result();
+        wait_stdin_eof(&mut lines);
+        return;
+    }
+
+    if first_line.contains("STEER_TURN1_TRAILING_DELTA") {
+        emit(r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","role":"assistant"}}}"#);
+        emit_text_delta("TURN1_HEAD");
+        let steered = lines.next().and_then(Result::ok).unwrap_or_default();
+        // steer 受付後に既存 Turn 1 の残り text_delta と assistant フレームが続いてから Turn 1 の result が届く順序を再現する。
+        emit_text_delta("|TURN1_TAIL");
+        emit(r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"TURN1_HEAD|TURN1_TAIL"}]}}"#);
+        emit_result();
+        std::thread::sleep(Duration::from_millis(180));
+        emit(r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","role":"assistant"}}}"#);
+        emit_text_delta(&format!("|TURN2_FOLLOWUP:{steered}"));
+        emit_result();
+        wait_stdin_eof(&mut lines);
+        return;
+    }
+
+    if first_line.contains("STEER_BOUNDARY_MULTI_RESULTS") {
+        emit_text_delta("READY_MULTI_BOUNDARY");
+        let steer1 = lines.next().and_then(Result::ok).unwrap_or_default();
+        emit_result();
+        std::thread::sleep(Duration::from_millis(80));
+        emit_text_delta(&format!("|RESP1:{steer1}"));
+        let steer2 = lines.next().and_then(Result::ok).unwrap_or_default();
+        emit_result();
+        std::thread::sleep(Duration::from_millis(80));
+        emit_text_delta(&format!("|RESP2:{steer2}"));
+        emit_result();
+        wait_stdin_eof(&mut lines);
+        return;
+    }
+
+    if first_line.contains("STEER_BOUNDARY_TIMEOUT") {
+        emit_text_delta("READY_STEER_TIMEOUT");
+        let _steered = lines.next().and_then(Result::ok).unwrap_or_default();
+        emit_result();
+        // 後続応答を出さずに待機し、BgIdleTimeout フォールバックを検証する。
+        wait_stdin_eof(&mut lines);
+        return;
+    }
+
     emit_text_delta("DEFAULT_OK");
     emit_result();
 }
@@ -7591,6 +7754,290 @@ fn main() {
             .expect_err("steer_turn after shutdown must fail");
         assert!(matches!(after_shutdown, DriverError::InvalidState(_)));
 
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[tokio::test]
+    async fn 境界result直前のsteerと複数連続steerが2通目応答完了まで完走しタイムアウトフォールバックも動作する()
+     {
+        let bin = shared_steer_mock_cli_bin();
+        let work_dir = std::env::temp_dir().join(format!(
+            "nexum-claude-steer-boundary-{}-{}",
+            std::process::id(),
+            nexum_core::id::new_id("tmp")
+        ));
+        std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+        // (a) 1通目 result 直前の steer が ExitGrace(80ms) を超えても stdin を閉じず 2通目応答完了まで完走する
+        let driver = ClaudeCliDriver::new(
+            "claude-steer-boundary",
+            "Claude Steer Boundary",
+            bin.to_string_lossy().into_owned(),
+            vec![],
+        )
+        .with_post_result_exit_grace(Duration::from_millis(80))
+        .with_post_result_bg_idle_timeout(Duration::from_secs(5));
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_steer_boundary".to_owned(),
+                    driver_id: "claude-steer-boundary".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: work_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        session
+            .send_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_boundary_single".to_owned(),
+                prompt: "STEER_BOUNDARY_TWO_RESULTS".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send boundary turn");
+
+        let mut text = String::new();
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(ready_deadline, rx.recv()).await {
+            if let NormalizedAgentEvent::TextDelta { delta, .. } = ev {
+                text.push_str(&delta);
+                if text.contains("READY_BOUNDARY") {
+                    break;
+                }
+            }
+        }
+        assert!(text.contains("READY_BOUNDARY"));
+
+        session
+            .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_boundary_single".to_owned(),
+                prompt: "FOLLOWUP_AFTER_RESULT1".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("steer before result1");
+
+        let (rest_text, stop_reason, _) =
+            collect_turn_text_and_stop(&mut rx, "turn_boundary_single").await;
+        assert_eq!(stop_reason, TurnStopReason::Completed);
+        assert!(rest_text.contains("BOUNDARY_FOLLOWUP:"));
+        assert!(rest_text.contains("FOLLOWUP_AFTER_RESULT1"));
+
+        // (a2) Turn 1 が message_start 後に text_delta 出力中に steer を受け、残り text_delta・assistant・result_1 の後で
+        // ExitGrace(80ms) を超えて Turn 2 が応答する場合も、Turn 1 の残り出力で誤解除せず Turn 2 完了まで完走する
+        session
+            .send_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_trailing_delta".to_owned(),
+                prompt: "STEER_TURN1_TRAILING_DELTA".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send trailing delta turn");
+
+        let mut trailing_text = String::new();
+        let trailing_ready_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(trailing_ready_deadline, rx.recv()).await {
+            if let NormalizedAgentEvent::TextDelta { delta, .. } = ev {
+                trailing_text.push_str(&delta);
+                if trailing_text.contains("TURN1_HEAD") {
+                    break;
+                }
+            }
+        }
+        assert!(trailing_text.contains("TURN1_HEAD"));
+
+        session
+            .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_trailing_delta".to_owned(),
+                prompt: "FOLLOWUP_DURING_TURN1_STREAM".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("steer during turn1 trailing stream");
+
+        let (trailing_rest, trailing_stop, _) =
+            collect_turn_text_and_stop(&mut rx, "turn_trailing_delta").await;
+        assert_eq!(trailing_stop, TurnStopReason::Completed);
+        assert!(trailing_rest.contains("TURN1_TAIL"));
+        assert!(trailing_rest.contains("TURN2_FOLLOWUP:"));
+        assert!(trailing_rest.contains("FOLLOWUP_DURING_TURN1_STREAM"));
+
+        // (b) 複数連続 steer で各 result をまたいで全応答が完走する
+        session
+            .send_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_boundary_multi".to_owned(),
+                prompt: "STEER_BOUNDARY_MULTI_RESULTS".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send multi boundary turn");
+
+        let mut multi_text = String::new();
+        let ready_multi_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(ready_multi_deadline, rx.recv()).await {
+            if let NormalizedAgentEvent::TextDelta { delta, .. } = ev {
+                multi_text.push_str(&delta);
+                if multi_text.contains("READY_MULTI_BOUNDARY") {
+                    break;
+                }
+            }
+        }
+        assert!(multi_text.contains("READY_MULTI_BOUNDARY"));
+
+        session
+            .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_boundary_multi".to_owned(),
+                prompt: "MULTI_STEER_1".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("first multi steer");
+
+        // 1通目の応答 RESP1 が始まった直後に 2通目の steer を送る
+        let resp1_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(resp1_deadline, rx.recv()).await {
+            if let NormalizedAgentEvent::TextDelta { delta, .. } = ev {
+                multi_text.push_str(&delta);
+                if multi_text.contains("RESP1:") {
+                    break;
+                }
+            }
+        }
+        assert!(multi_text.contains("MULTI_STEER_1"));
+
+        session
+            .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_boundary_multi".to_owned(),
+                prompt: "MULTI_STEER_2".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("second multi steer");
+
+        let (multi_rest, multi_stop, _) =
+            collect_turn_text_and_stop(&mut rx, "turn_boundary_multi").await;
+        assert_eq!(multi_stop, TurnStopReason::Completed);
+        assert!(multi_rest.contains("RESP2:"));
+        assert!(multi_rest.contains("MULTI_STEER_2"));
+
+        // (d) 後続応答が来ない場合は BgIdleTimeout でエラー終了しプロセスを回収する
+        let timeout_driver = ClaudeCliDriver::new(
+            "claude-steer-timeout",
+            "Claude Steer Timeout",
+            bin.to_string_lossy().into_owned(),
+            vec![],
+        )
+        .with_post_result_exit_grace(Duration::from_millis(80))
+        .with_post_result_bg_idle_timeout(Duration::from_millis(200));
+        let (tx_to, mut rx_to) = mpsc::channel(64);
+        let timeout_session = timeout_driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_steer_timeout".to_owned(),
+                    driver_id: "claude-steer-timeout".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: work_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: PermissionMode::ApprovalRequired,
+                },
+                tx_to,
+            )
+            .await
+            .expect("start timeout session");
+
+        timeout_session
+            .send_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_steer_timeout".to_owned(),
+                prompt: "STEER_BOUNDARY_TIMEOUT".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send timeout turn");
+
+        let ready_to_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut ready_to = String::new();
+        while let Ok(Some(ev)) = tokio::time::timeout_at(ready_to_deadline, rx_to.recv()).await {
+            if let NormalizedAgentEvent::TextDelta { delta, .. } = ev {
+                ready_to.push_str(&delta);
+                if ready_to.contains("READY_STEER_TIMEOUT") {
+                    break;
+                }
+            }
+        }
+        assert!(ready_to.contains("READY_STEER_TIMEOUT"));
+
+        timeout_session
+            .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_steer_timeout".to_owned(),
+                prompt: "NO_FOLLOWUP".to_owned(),
+                permission_mode: PermissionMode::ApprovalRequired,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("steer for timeout test");
+
+        let mut err_code = None;
+        let mut timeout_stop = None;
+        let timeout_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(timeout_deadline, rx_to.recv()).await {
+            match ev {
+                NormalizedAgentEvent::SessionError { code, .. } => {
+                    err_code = Some(code);
+                }
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason,
+                } if turn_id == "turn_steer_timeout" => {
+                    timeout_stop = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(err_code.as_deref(), Some("claude_cli_steer_timeout"));
+        assert_eq!(timeout_stop, Some(TurnStopReason::Error));
+        assert!(timeout_session.tracked_pids().is_empty());
+
+        timeout_session
+            .shutdown()
+            .await
+            .expect("shutdown timeout session");
+        session.shutdown().await.expect("shutdown session");
         let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

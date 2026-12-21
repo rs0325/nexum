@@ -658,6 +658,34 @@ describe("PromptQueueBar", () => {
     const cancelButtons = screen.getAllByRole("button", { name: "取消" });
     fireEvent.click(cancelButtons[0]);
     expect(onCancel).toHaveBeenCalledWith("q-1");
+
+    // 実行中かつ途中ステアリング非対応の待機状態表示（paused=false のときのみ表示）
+    rerender(
+      <PromptQueueBar
+        items={items}
+        waitingTurnCompletion
+        onInterruptNow={onInterruptNow}
+        onEdit={onEdit}
+        onCancel={onCancel}
+      />,
+    );
+    const waitingEl = screen.getByRole("status");
+    expect(waitingEl.getAttribute("data-queue-waiting")).toBe("true");
+    expect(waitingEl.textContent).toContain("実行中");
+    expect(waitingEl.textContent).toContain("今すぐ反映");
+
+    rerender(
+      <PromptQueueBar
+        items={items}
+        paused
+        waitingTurnCompletion
+        onInterruptNow={onInterruptNow}
+        onEdit={onEdit}
+        onCancel={onCancel}
+        onResume={onResume}
+      />,
+    );
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });
 

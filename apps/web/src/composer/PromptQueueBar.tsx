@@ -20,6 +20,8 @@ export interface PromptQueueBarProps {
   items: QueuedPromptItem[];
   /** エラーや手動キャンセル後に自動デキューが一時停止している場合 true。 */
   paused?: boolean;
+  /** 実行中かつ途中ステアリング非対応のセッションで、ターン完了後の自動送信待ち状態にある場合 true。 */
+  waitingTurnCompletion?: boolean;
   /** 「今すぐ反映（割り込み）」処理中の項目 ID。 */
   busyItemId?: string | null;
   onInterruptNow: (itemId: string) => void;
@@ -32,6 +34,7 @@ export interface PromptQueueBarProps {
 export function PromptQueueBar({
   items,
   paused = false,
+  waitingTurnCompletion = false,
   busyItemId = null,
   onInterruptNow,
   onEdit,
@@ -44,16 +47,30 @@ export function PromptQueueBar({
     return null;
   }
 
+  const showWaitingHint = waitingTurnCompletion && !paused;
+
   return (
     <section
       className="nx-queue-bar"
       data-prompt-queue-bar="true"
+      data-waiting-turn-completion={showWaitingHint ? "true" : undefined}
       aria-label={t("composer.queueTitle", { count: items.length })}
     >
       <header className="nx-queue-header">
         <span className="nx-queue-title">
           {t("composer.queueTitle", { count: items.length })}
         </span>
+        {showWaitingHint && (
+          <span
+            className="nx-queue-title"
+            data-queue-waiting="true"
+            role="status"
+            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+          >
+            <span className="tone-dot" data-tone="running" aria-hidden="true" />
+            <span>{`${t("sessionStatus.running")} · ${t("leases.state.queued")} (${t("composer.queueInterrupt")})`}</span>
+          </span>
+        )}
         {paused && onResume && (
           <button
             type="button"
