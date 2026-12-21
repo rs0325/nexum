@@ -2049,3 +2049,80 @@ async fn acpのpermission_mode切替が自動承認と自動拒否と人間承�
 
     session.shutdown().await.expect("shutdown acp session");
 }
+
+#[tokio::test]
+async fn claudeドライバーがreasoning_effortをeffort引数へ写像しターン上書きとdefaultリセットを行う()
+{
+    let _env_read = ENV_LOCK.read().await;
+    let workdir = make_temp_workdir("claude-effort");
+    let driver = ClaudeCliDriver::new(
+        "claude-cli",
+        "Mock Claude CLI",
+        mock_cli_binary().to_string_lossy().into_owned(),
+        vec![
+            "--mode".to_owned(),
+            "claude".to_owned(),
+            "--effort".to_owned(),
+            "low".to_owned(),
+        ],
+    );
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut spec = local_spec("claude-cli", &workdir);
+    spec.reasoning_effort = Some("high".to_owned());
+    let session = driver
+        .start_session(spec, tx)
+        .await
+        .expect("start claude session with reasoning_effort");
+
+    // 1. セッション既定値 "high" がプリセット内 "--effort low" を置換して付与される
+    session
+        .send_turn(DriverTurnInput {
+            reasoning_effort: None,
+            turn_id: "ce-1".to_owned(),
+            prompt: "ARGS_ECHO".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("send ce-1");
+    let (ev1, stop1) = collect_until_turn_finished(&mut rx, "ce-1").await;
+    assert_eq!(stop1, TurnStopReason::Completed);
+    let args1 = collect_text(&ev1);
+    assert!(args1.contains("--effort high"), "got: {args1}");
+    assert!(!args1.contains("--effort low"), "got: {args1}");
+
+    // 2. ターン指定 "extra" が "--effort xhigh" へ写像される
+    session
+        .send_turn(DriverTurnInput {
+            reasoning_effort: Some("extra".to_owned()),
+            turn_id: "ce-2".to_owned(),
+            prompt: "ARGS_ECHO".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("send ce-2");
+    let (ev2, stop2) = collect_until_turn_finished(&mut rx, "ce-2").await;
+    assert_eq!(stop2, TurnStopReason::Completed);
+    let args2 = collect_text(&ev2);
+    assert!(args2.contains("--effort xhigh"), "got: {args2}");
+
+    // 3. ターン指定 "default" でセッション既定値を使わず --effort high を付与しない
+    session
+        .send_turn(DriverTurnInput {
+            reasoning_effort: Some("default".to_owned()),
+            turn_id: "ce-3".to_owned(),
+            prompt: "ARGS_ECHO".to_owned(),
+            permission_mode: nexum_contracts::PermissionMode::default(),
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("send ce-3");
+    let (ev3, stop3) = collect_until_turn_finished(&mut rx, "ce-3").await;
+    assert_eq!(stop3, TurnStopReason::Completed);
+    let args3 = collect_text(&ev3);
+    assert!(!args3.contains("--effort high"), "got: {args3}");
+
+    session.shutdown().await.expect("shutdown claude session");
+}
