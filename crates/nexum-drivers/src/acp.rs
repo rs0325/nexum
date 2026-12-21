@@ -461,6 +461,8 @@ impl AgentDriver for AcpDriver {
             };
 
             let external_session_id = established.session_id;
+            let session_reasoning_effort =
+                session_reasoning_effort.or(established.inferred_reasoning_effort);
             let _ = event_tx
                 .send(NormalizedAgentEvent::ExternalSessionBound {
                     external_session_id: external_session_id.clone(),
@@ -537,6 +539,25 @@ struct AcpThoughtLevelConfig {
 struct EstablishedAcpSession {
     session_id: String,
     thought_level: Option<AcpThoughtLevelConfig>,
+    inferred_reasoning_effort: Option<String>,
+}
+
+fn split_effort_suffixed_model(model: &str) -> Option<(&str, &str)> {
+    let (base, raw_suffix) = model.rsplit_once('-')?;
+    if base.is_empty() {
+        return None;
+    }
+    let suffix = match raw_suffix.to_ascii_lowercase().as_str() {
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        "xhigh" => "xhigh",
+        "extra" => "extra",
+        "max" => "max",
+        _ => return None,
+    };
+    Some((base, suffix))
 }
 
 fn normalize_reasoning_effort_input(raw: Option<&str>) -> Result<Option<String>, DriverError> {
@@ -751,8 +772,11 @@ async fn establish_acp_session(
         }
     };
 
+    let mut inferred_effort: Option<String> = None;
+
     // R9: 明示的な model_override 指定時はモデル設定項目の公開・適用成功・反映値一致を厳格検証し、
     // 未公開や拒否時に無断で既定モデルへフォールバックしない。
+    // effort サフィックス付きモデル ID をベース ID へ正規化して返す応答のみ正規化適用として許容する。
     if let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty()) {
         let Some(config_id) = find_model_config_id(config_options.as_deref()) else {
             return Err(DriverError::Coded {
@@ -790,15 +814,23 @@ async fn establish_acp_session(
             .find(|opt| opt.id == config_id)
             .or_else(|| find_model_config_option(Some(&resp.config_options)))
             && let SessionConfigKind::Select(select) = &model_opt.kind
-            && select.current_value.0.as_ref() != model
         {
-            return Err(DriverError::Coded {
-                code: ErrorCode::InvalidParams,
-                message: format!(
-                    "ACP agent did not apply explicit model '{model}' (current value: '{}')",
-                    select.current_value
-                ),
-            });
+            let applied = select.current_value.0.as_ref();
+            if applied != model {
+                match split_effort_suffixed_model(model) {
+                    Some((base, suffix)) if applied == base => {
+                        inferred_effort = Some(suffix.to_owned());
+                    }
+                    _ => {
+                        return Err(DriverError::Coded {
+                            code: ErrorCode::InvalidParams,
+                            message: format!(
+                                "ACP agent did not apply explicit model '{model}' (current value: '{applied}')"
+                            ),
+                        });
+                    }
+                }
+            }
         }
 
         if !resp.config_options.is_empty() {
@@ -806,16 +838,22 @@ async fn establish_acp_session(
         }
     }
 
+    let effective_initial_effort = initial_reasoning_effort.or(inferred_effort.as_deref());
     let mut thought_level = extract_thought_level_config(config_options.as_deref());
     if let Some(ref mut cfg) = thought_level
-        && initial_reasoning_effort.is_some()
+        && effective_initial_effort.is_some()
     {
-        apply_acp_thought_level(cx, &session_id, cfg, initial_reasoning_effort).await?;
+        apply_acp_thought_level(cx, &session_id, cfg, effective_initial_effort).await?;
     }
 
     Ok(EstablishedAcpSession {
         session_id,
         thought_level,
+        inferred_reasoning_effort: if initial_reasoning_effort.is_none() {
+            inferred_effort
+        } else {
+            None
+        },
     })
 }
 
@@ -3940,5 +3978,222 @@ mod tests {
         assert!(ids[0].starts_with("att_"));
         assert!(ids[1].starts_with("att_"));
         assert_ne!(ids[0], ids[1]);
+    }
+
+    #[test]
+    fn split_effort_suffixed_modelが既知サフィックスのみを分解し不正入力を拒否する() {
+        for suffix in ["minimal", "low", "medium", "high", "xhigh", "extra", "max"] {
+            let input = format!("claude-sonnet-5-5-{suffix}");
+            assert_eq!(
+                split_effort_suffixed_model(&input),
+                Some(("claude-sonnet-5-5", suffix))
+            );
+        }
+        assert_eq!(
+            split_effort_suffixed_model("gemini-4-neon-HIGH"),
+            Some(("gemini-4-neon", "high"))
+        );
+        assert_eq!(split_effort_suffixed_model("-low"), None);
+        assert_eq!(split_effort_suffixed_model("low"), None);
+        assert_eq!(split_effort_suffixed_model("claude-sonnet-5-5"), None);
+        assert_eq!(
+            split_effort_suffixed_model("claude-sonnet-5-5-invalid"),
+            None
+        );
+        assert_eq!(split_effort_suffixed_model("claude-sonnet-5-5-"), None);
+    }
+
+    #[tokio::test]
+    async fn acpのeffortサフィックス付きモデルがベースid正規化応答で受理されthought_levelと拒否条件が正しく動作する()
+     {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-model-effort");
+
+        let normalized_driver = AcpDriver::new(
+            "acp-model-normalized",
+            "ACP Model Normalized",
+            bin.to_string_lossy().into_owned(),
+            vec![
+                "--mode".to_owned(),
+                "acp".to_owned(),
+                "--acp-advertise-model".to_owned(),
+                "--acp-advertise-thought-level".to_owned(),
+                "--acp-return-model".to_owned(),
+                "claude-sonnet-5-5".to_owned(),
+            ],
+        );
+
+        // 1. claude-sonnet-5-5-low -> claude-sonnet-5-5 正規化応答を受理し、ThoughtLevel を low に揃えて維持する
+        let (tx1, mut rx1) = mpsc::channel(32);
+        let sess1 = normalized_driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_norm_1".to_owned(),
+                    driver_id: "acp-model-normalized".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: Some("claude-sonnet-5-5-low".to_owned()),
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx1,
+            )
+            .await
+            .expect("effort-suffixed model normalized to base id must be accepted");
+
+        sess1
+            .send_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_norm_model".to_owned(),
+                prompt: "MODEL_AUDIT".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("MODEL_AUDIT");
+        let mut model_out = String::new();
+        while let Some(ev) = rx1.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => model_out.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(model_out, "model:claude-sonnet-5-5");
+
+        sess1
+            .send_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_norm_thought".to_owned(),
+                prompt: "THOUGHT_AUDIT".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("THOUGHT_AUDIT");
+        let mut thought_out = String::new();
+        while let Some(ev) = rx1.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => thought_out.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(thought_out, "thought:low");
+        sess1.shutdown().await.expect("shutdown sess1");
+
+        // 2. initial_reasoning_effort = Some("high") がある場合は明示値が優先される
+        let (tx2, mut rx2) = mpsc::channel(32);
+        let sess2 = normalized_driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: Some("high".to_owned()),
+                    session_id: "sess_acp_norm_2".to_owned(),
+                    driver_id: "acp-model-normalized".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: Some("claude-sonnet-5-5-low".to_owned()),
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx2,
+            )
+            .await
+            .expect("explicit reasoning_effort must coexist with suffixed model");
+
+        sess2
+            .send_turn(DriverTurnInput {
+                reasoning_effort: None,
+                turn_id: "turn_norm_explicit_thought".to_owned(),
+                prompt: "THOUGHT_AUDIT".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("THOUGHT_AUDIT explicit");
+        let mut explicit_thought_out = String::new();
+        while let Some(ev) = rx2.recv().await {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => {
+                    explicit_thought_out.push_str(&delta)
+                }
+                NormalizedAgentEvent::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(explicit_thought_out, "thought:high");
+        sess2.shutdown().await.expect("shutdown sess2");
+
+        // 3. 未知サフィックス（claude-sonnet-5-5-invalid -> claude-sonnet-5-5）は InvalidParams で拒否される
+        let (tx3, _rx3) = mpsc::channel(16);
+        let unknown_suffix_err = normalized_driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_norm_unknown_suffix".to_owned(),
+                    driver_id: "acp-model-normalized".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: Some("claude-sonnet-5-5-invalid".to_owned()),
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx3,
+            )
+            .await
+            .err()
+            .expect("unknown suffix must be rejected");
+        assert_eq!(unknown_suffix_err.error_code(), ErrorCode::InvalidParams);
+
+        // 4. 別モデル返却（claude-sonnet-5-5-low -> gemini-4-neon）は InvalidParams で拒否される
+        let wrong_model_driver = AcpDriver::new(
+            "acp-model-wrong",
+            "ACP Model Wrong",
+            bin.to_string_lossy().into_owned(),
+            vec![
+                "--mode".to_owned(),
+                "acp".to_owned(),
+                "--acp-advertise-model".to_owned(),
+                "--acp-return-model".to_owned(),
+                "gemini-4-neon".to_owned(),
+            ],
+        );
+        let (tx4, _rx4) = mpsc::channel(16);
+        let wrong_model_err = wrong_model_driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_norm_wrong_model".to_owned(),
+                    driver_id: "acp-model-wrong".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: Some("claude-sonnet-5-5-low".to_owned()),
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx4,
+            )
+            .await
+            .err()
+            .expect("fallback to another model must be rejected");
+        assert_eq!(wrong_model_err.error_code(), ErrorCode::InvalidParams);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
