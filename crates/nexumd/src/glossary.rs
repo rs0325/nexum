@@ -705,6 +705,7 @@ impl GlossaryExplainer {
             mpsc::channel::<NormalizedAgentEvent>(EXTERNAL_EVENT_CHANNEL_CAPACITY);
 
         let spec = SessionStartSpec {
+            reasoning_effort: None,
             session_id: ephemeral_session_id.clone(),
             driver_id: driver_id.to_owned(),
             target: ExecutionTarget::Local {
@@ -743,6 +744,7 @@ impl GlossaryExplainer {
             tokio::time::timeout_at(
                 deadline,
                 live.send_turn(DriverTurnInput {
+                    reasoning_effort: None,
                     turn_id,
                     prompt: combined_prompt,
                     permission_mode: nexum_contracts::PermissionMode::default(),

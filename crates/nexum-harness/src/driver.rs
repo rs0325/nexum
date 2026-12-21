@@ -2470,6 +2470,7 @@ mcp_allow = []
             let live = driver
                 .start_session(
                     SessionStartSpec {
+                        reasoning_effort: None,
                         session_id: format!("ses_{harness_name}"),
                         driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
                         target: ExecutionTarget::Local {
@@ -2488,6 +2489,7 @@ mcp_allow = []
                 .expect("start_session");
 
             live.send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: format!("turn_{harness_name}"),
                 prompt: "run db tool".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -2855,6 +2857,7 @@ mcp_allow = ["*"]
         let live = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "ses_steer_multi_tool".to_owned(),
                     driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
                     target: ExecutionTarget::Local {
@@ -2873,6 +2876,7 @@ mcp_allow = ["*"]
             .expect("start_session");
 
         live.send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_steer_1".to_owned(),
             prompt: "run two tools".to_owned(),
             permission_mode: PermissionMode::default(),
@@ -2884,6 +2888,7 @@ mcp_allow = ["*"]
         // 1 つ目のツール実行中に steer_turn を注入し、その後にツール完了を許可する
         first_call_started.notified().await;
         live.steer_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_steer_1".to_owned(),
             prompt: "steered mid-tool-batch".to_owned(),
             permission_mode: PermissionMode::default(),
@@ -3010,6 +3015,7 @@ mcp_allow = ["*"]
         let live = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "ses_steer_mid_stream".to_owned(),
                     driver_id: BUILTIN_HARNESS_DRIVER_ID.to_owned(),
                     target: ExecutionTarget::Local {
@@ -3030,6 +3036,7 @@ mcp_allow = ["*"]
         // ターン開始前の steer_turn は InvalidState
         let pre_err = live
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_none".to_owned(),
                 prompt: "too early".to_owned(),
                 permission_mode: PermissionMode::default(),
@@ -3040,6 +3047,7 @@ mcp_allow = ["*"]
         assert!(matches!(pre_err, DriverError::InvalidState(_)));
 
         live.send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_stream_1".to_owned(),
             prompt: "initial question".to_owned(),
             permission_mode: PermissionMode::default(),
@@ -3050,6 +3058,7 @@ mcp_allow = ["*"]
 
         streaming_started.notified().await;
         live.steer_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn_stream_1".to_owned(),
             prompt: "follow-up steer".to_owned(),
             permission_mode: PermissionMode::default(),
@@ -3091,6 +3100,7 @@ mcp_allow = ["*"]
         // ターン終了後の steer_turn は InvalidState
         let post_err = live
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_stream_1".to_owned(),
                 prompt: "too late".to_owned(),
                 permission_mode: PermissionMode::default(),
@@ -3109,6 +3119,7 @@ mcp_allow = ["*"]
         {
             let mut guard = inbox.lock().unwrap();
             guard.queue.push_back(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "t1".to_owned(),
                 prompt: "pending".to_owned(),
                 permission_mode: PermissionMode::default(),

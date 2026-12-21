@@ -119,6 +119,7 @@ pub struct StartSessionParams {
     pub resume_external_id: Option<String>,
     pub fork_session: bool,
     pub model_override: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub harness_name: Option<String>,
     pub harness_role: Option<String>,
     pub provider_endpoint_overrides: BTreeMap<String, String>,
@@ -439,11 +440,16 @@ impl WorkerClient {
                                 }
                             }
                             "session_event" => {
-                                if let Ok(ev) =
+                                let Ok(ev) =
                                     serde_json::from_value::<WorkerSequencedEvent>(raw.payload)
-                                {
-                                    let _ = event_tx.send(WorkerClientEvent::SessionEvent(ev));
-                                }
+                                else {
+                                    // 後続の累積 ACK で未処理イベントを消さない。
+                                    tracing::warn!(
+                                        "session_event のデコードに失敗したため受信を終了します"
+                                    );
+                                    break;
+                                };
+                                let _ = event_tx.send(WorkerClientEvent::SessionEvent(ev));
                             }
                             "pty_exited" => {
                                 let worker_seq = raw
@@ -665,6 +671,7 @@ impl WorkerClient {
                 resume_external_id: params.resume_external_id,
                 fork_session: params.fork_session,
                 model_override: params.model_override,
+                reasoning_effort: params.reasoning_effort,
                 harness_name: params.harness_name,
                 harness_role: params.harness_role,
                 provider_endpoint_overrides: params.provider_endpoint_overrides,

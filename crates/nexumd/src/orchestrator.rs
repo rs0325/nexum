@@ -694,6 +694,7 @@ impl SessionOrchestrator {
         // 二重永続化防止: UserMessage を DB / EventBus へ永続化するより先に live.steer_turn を呼ぶ。
         let steer_res = live
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: active_turn_id.clone(),
                 prompt: driver_prompt,
                 permission_mode: session.effective_permission_mode(),
@@ -1075,6 +1076,7 @@ impl SessionOrchestrator {
 
         if let Err(driver_err) = live
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: turn_id.clone(),
                 prompt: driver_prompt,
                 permission_mode: session.effective_permission_mode(),
@@ -3000,6 +3002,7 @@ impl SessionOrchestrator {
         // インプロセス経路 Phase 2（session_lock 非保持）
         let (event_tx, event_rx) = mpsc::channel::<NormalizedAgentEvent>(EVENT_CHANNEL_CAPACITY);
         let spec = SessionStartSpec {
+            reasoning_effort: None,
             session_id: session.session_id.clone(),
             driver_id: session.driver_id.clone(),
             target: session.target.clone(),

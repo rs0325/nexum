@@ -96,6 +96,7 @@ fn make_temp_workdir(label: &str) -> TempWorkdir {
 
 fn local_spec(driver_id: &str, workdir: &Path) -> SessionStartSpec {
     SessionStartSpec {
+        reasoning_effort: None,
         session_id: new_id("sess"),
         driver_id: driver_id.to_owned(),
         target: ExecutionTarget::Local {
@@ -226,6 +227,7 @@ async fn acpドライバーがv1接続とストリーミングと複数ターン
     // 1 ターン目: 思考・ツール呼び出し・複数テキストチャンク・使用量・正常完了
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn-1".to_owned(),
             prompt: "hello acp".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -286,6 +288,7 @@ async fn acpドライバーがv1接続とストリーミングと複数ターン
     // 2 ターン目
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn-2".to_owned(),
             prompt: "second turn".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -303,6 +306,7 @@ async fn acpドライバーがv1接続とストリーミングと複数ターン
     // 3 ターン目: 遅延モードで cancel_turn
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn-3".to_owned(),
             prompt: "SLOW_CANCEL".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -324,6 +328,7 @@ async fn acpドライバーがv1接続とストリーミングと複数ターン
     session.shutdown().await.expect("shutdown acp session");
     let err = session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "turn-after-shutdown".to_owned(),
             prompt: "should fail".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -376,6 +381,7 @@ async fn claudeドライバーがストリーミングとresume継続と初回fo
     // 1 ターン目: stream-json ストリーミング・重複防止・tool_result・UsageReported・完了
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "c-turn-1".to_owned(),
             prompt: "hello claude".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -435,6 +441,7 @@ async fn claudeドライバーがストリーミングとresume継続と初回fo
     // 2 ターン目: --resume claude-sess-001 が付与されること
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "c-turn-2".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -468,6 +475,7 @@ async fn claudeドライバーがストリーミングとresume継続と初回fo
 
     fork_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "fork-1".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -487,6 +495,7 @@ async fn claudeドライバーがストリーミングとresume継続と初回fo
 
     fork_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "fork-2".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -531,6 +540,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
     // (a) 非ゼロ終了
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "err-nonzero".to_owned(),
             prompt: "NONZERO_EXIT".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -548,6 +558,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
     // (b) exit 0 だが type: result 未着
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "err-missing".to_owned(),
             prompt: "MISSING_RESULT".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -565,6 +576,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
     // (c) is_error: true
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "err-result".to_owned(),
             prompt: "RESULT_ERROR".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -583,6 +595,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
     // キャンセル時に TurnFinished(Cancelled) となり external_session_id が保持され次ターンで --resume 継続できる
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "cancel-turn".to_owned(),
             prompt: "SLOW_CANCEL".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -608,6 +621,7 @@ async fn claudeドライバーの複合終了判定3パターンとキャンセ�
 
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "after-cancel".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -653,6 +667,7 @@ async fn 定額プランcli起動時に従量apiキーとnexum環境変数がacp
         .expect("start acp env session");
     acp_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "acp-env".to_owned(),
             prompt: "ENV_AUDIT".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -679,6 +694,7 @@ async fn 定額プランcli起動時に従量apiキーとnexum環境変数がacp
         .expect("start claude env session");
     claude_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "claude-env".to_owned(),
             prompt: "ENV_AUDIT".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -720,6 +736,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
         .expect("start mock session 2");
 
     s1.send_turn(DriverTurnInput {
+        reasoning_effort: None,
         turn_id: "m1".to_owned(),
         prompt: "alpha".to_owned(),
         permission_mode: nexum_contracts::PermissionMode::default(),
@@ -728,6 +745,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
     .await
     .expect("send m1");
     s2.send_turn(DriverTurnInput {
+        reasoning_effort: None,
         turn_id: "m2".to_owned(),
         prompt: "beta".to_owned(),
         permission_mode: nexum_contracts::PermissionMode::default(),
@@ -747,6 +765,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
 
     // エラー模擬
     s1.send_turn(DriverTurnInput {
+        reasoning_effort: None,
         turn_id: "m-err".to_owned(),
         prompt: "[ERROR] trigger".to_owned(),
         permission_mode: nexum_contracts::PermissionMode::default(),
@@ -775,6 +794,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
         .expect("start slow mock");
     slow_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "m-cancel".to_owned(),
             prompt: "slow".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -790,6 +810,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
     assert!(matches!(
         slow_session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "after-stop".to_owned(),
                 prompt: "nope".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -818,6 +839,7 @@ async fn mockドライバーの並列ストリーミングとキャンセルと�
     assert!(missing_avail.resolved_command.is_none());
 
     let ssh_spec = SessionStartSpec {
+        reasoning_effort: None,
         session_id: new_id("sess"),
         driver_id: "any".to_owned(),
         target: ExecutionTarget::SshLease {
@@ -909,6 +931,7 @@ async fn turnfinished受信直後の即時連続send_turnが全3ドライバー�
         let tid = format!("mock-rapid-{i}");
         mock_session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: tid.clone(),
                 prompt: format!("ping-{i}"),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -937,6 +960,7 @@ async fn turnfinished受信直後の即時連続send_turnが全3ドライバー�
         let tid = format!("claude-rapid-{i}");
         claude_session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: tid.clone(),
                 prompt: format!("ping-{i}"),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -965,6 +989,7 @@ async fn turnfinished受信直後の即時連続send_turnが全3ドライバー�
         let tid = format!("acp-rapid-{i}");
         acp_session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: tid.clone(),
                 prompt: format!("ping-{i}"),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1000,6 +1025,7 @@ async fn claudeドライバーの即時終了brokenpipe時に実エラーを回�
         .expect("start early-exit session");
     early_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "early-1".to_owned(),
             prompt: "x".repeat(256 * 1024),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1044,6 +1070,7 @@ async fn claudeドライバーの即時終了brokenpipe時に実エラーを回�
     // プリセットの重複フラグが除去され動的フラグが適用されること
     custom_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "args-1".to_owned(),
             prompt: "ARGS_ECHO".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1066,6 +1093,7 @@ async fn claudeドライバーの即時終了brokenpipe時に実エラーを回�
     // input_json_delta 蓄積と assistant 後の streamed_text リセット
     custom_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "stream-tool-1".to_owned(),
             prompt: "STREAM_TOOL_AND_MULTI_STEP".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1095,6 +1123,7 @@ async fn claudeドライバーの即時終了brokenpipe時に実エラーを回�
     // is_error フィールド欠落時はエラー扱い
     custom_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "missing-is-error".to_owned(),
             prompt: "MISSING_IS_ERROR".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1240,6 +1269,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
     // 1. Approve (AllowOnce)
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "perm-1".to_owned(),
             prompt: "[PERMISSION] allow once".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1285,6 +1315,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
     // 2. ApproveAlways
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "perm-2".to_owned(),
             prompt: "[PERMISSION] allow always".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1304,6 +1335,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
     // 3. Deny (RejectOnce へ写像)
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "perm-3".to_owned(),
             prompt: "[PERMISSION] deny".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1328,6 +1360,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
     // 4. SelectOption
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "perm-4".to_owned(),
             prompt: "[PERMISSION] select option".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1352,6 +1385,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
     // 5. 承認待ち中の cancel_turn でハングせず Cancelled 終了する
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "perm-cancel".to_owned(),
             prompt: "[PERMISSION] cancel while waiting".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1390,6 +1424,7 @@ async fn acpドライバーの双方向承認ブリッジが承認と拒否と�
         .expect("start timeout acp session");
     to_session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "perm-timeout".to_owned(),
             prompt: "[PERMISSION] wait timeout".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1427,6 +1462,7 @@ async fn mockドライバーが3種attention待機と機密非漏洩とキャン
     // 1. ToolApproval
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "m-att-1".to_owned(),
             prompt: "[APPROVAL] run tool".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1473,6 +1509,7 @@ async fn mockドライバーが3種attention待機と機密非漏洩とキャン
     // 2. ClarificationQuestion
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "m-att-2".to_owned(),
             prompt: "[QUESTION] choose option".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1504,6 +1541,7 @@ async fn mockドライバーが3種attention待機と機密非漏洩とキャン
     let secret_plaintext = "SUPER_SECRET_CREDENTIAL_99887766";
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "m-att-3".to_owned(),
             prompt: "[SECRET] provide token".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1549,6 +1587,7 @@ async fn mockドライバーが3種attention待機と機密非漏洩とキャン
     // 4. 待機中 cancel_turn で即座に Cancelled 終了する
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "m-att-cancel".to_owned(),
             prompt: "[APPROVAL] cancel me".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1597,6 +1636,7 @@ async fn acpドライバーがゼロタイムアウト権限要求で喪失ハ�
         let turn_id = format!("perm-zero-{i}");
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: turn_id.clone(),
                 prompt: format!("[PERMISSION] zero timeout {i}"),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1655,6 +1695,7 @@ async fn acpドライバーのevent_tx満杯と受信側クローズ時に権限
     // send_turn が TurnStarted を 1 件投入してチャネルを満杯にする
     session_full
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "perm-full".to_owned(),
             prompt: "[PERMISSION] full channel".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1679,6 +1720,7 @@ async fn acpドライバーのevent_tx満杯と受信側クローズ時に権限
     // dispatch ループが生存しており後続の通常ターンを処理できること
     session_full
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "after-full".to_owned(),
             prompt: "alive".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1704,6 +1746,7 @@ async fn acpドライバーのevent_tx満杯と受信側クローズ時に権限
 
     session_closed
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "perm-closed".to_owned(),
             prompt: "[PERMISSION] closed channel".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1717,6 +1760,7 @@ async fn acpドライバーのevent_tx満杯と受信側クローズ時に権限
     loop {
         match session_closed
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "perm-closed-followup".to_owned(),
                 prompt: "still responsive".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1755,6 +1799,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
         .expect("start require_approval mock");
     sess_a
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "flag-approval".to_owned(),
             prompt: "ordinary prompt without prefix".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1785,6 +1830,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
         .expect("start require_question mock");
     sess_q
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "flag-question".to_owned(),
             prompt: "ordinary prompt without prefix".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1820,6 +1866,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
         .expect("start require_secret mock");
     sess_s
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "flag-secret".to_owned(),
             prompt: "ordinary prompt without prefix".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1859,6 +1906,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
         .expect("start shutdown-during-attention mock");
     sess_sd
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "flag-shutdown".to_owned(),
             prompt: "wait for shutdown".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1884,6 +1932,7 @@ async fn mockドライバーの設定フラグ経由3種attention待機と待機
     assert!(matches!(
         sess_sd
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "after-shutdown".to_owned(),
                 prompt: "should fail".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1917,6 +1966,7 @@ async fn acpのpermission_mode切替が自動承認と自動拒否と人間承�
     // 1. FullAccess: AttentionRequired を出さずに AllowAlways で自動応答
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "pm-full".to_owned(),
             prompt: "[PERMISSION] full access".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::FullAccess,
@@ -1937,6 +1987,7 @@ async fn acpのpermission_mode切替が自動承認と自動拒否と人間承�
     // 2. Auto: 安全な echo hi は AttentionRequired なしで AllowOnce で自動応答
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "pm-auto".to_owned(),
             prompt: "[PERMISSION] auto safe".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::Auto,
@@ -1957,6 +2008,7 @@ async fn acpのpermission_mode切替が自動承認と自動拒否と人間承�
     // 3. Plan: コマンド実行は AttentionRequired なしで RejectOnce 応答
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "pm-plan".to_owned(),
             prompt: "[PERMISSION] plan reject".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::Plan,
@@ -1977,6 +2029,7 @@ async fn acpのpermission_mode切替が自動承認と自動拒否と人間承�
     // 4. AutoEdit: run_shell_command はコマンド実行なので AttentionRequired を送出
     session
         .send_turn(DriverTurnInput {
+            reasoning_effort: None,
             turn_id: "pm-autoedit".to_owned(),
             prompt: "[PERMISSION] autoedit asks shell".to_owned(),
             permission_mode: nexum_contracts::PermissionMode::AutoEdit,

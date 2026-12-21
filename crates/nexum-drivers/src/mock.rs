@@ -917,6 +917,7 @@ mod tests {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_mock_pid".to_owned(),
                     driver_id: "mock".to_owned(),
                     target: ExecutionTarget::Local {
@@ -950,6 +951,7 @@ mod tests {
         let sess_u = unsupported_driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_mock_steer_unsupported".to_owned(),
                     driver_id: "mock".to_owned(),
                     target: ExecutionTarget::Local {
@@ -968,6 +970,7 @@ mod tests {
             .expect("start unsupported mock session");
         let err = sess_u
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_1".to_owned(),
                 prompt: "follow up".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -990,6 +993,7 @@ mod tests {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_mock_steer_ok".to_owned(),
                     driver_id: "mock".to_owned(),
                     target: ExecutionTarget::Local {
@@ -1009,6 +1013,7 @@ mod tests {
 
         let idle_err = session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_none".to_owned(),
                 prompt: "too early".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1020,6 +1025,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_steer".to_owned(),
                 prompt: "initial prompt".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -1030,6 +1036,7 @@ mod tests {
 
         session
             .steer_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_steer".to_owned(),
                 prompt: "mid-turn addition".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),

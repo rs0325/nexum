@@ -868,6 +868,9 @@ impl PermissionMode {
 pub struct DriverTurnInput {
     pub turn_id: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub permission_mode: PermissionMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2079,6 +2082,27 @@ pub fn render_typescript_definitions() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ターンの推論強度は旧形式で省略され指定時に往復する() {
+        let old = serde_json::json!({"turn_id": "t", "prompt": "test"});
+        let mut input: DriverTurnInput = serde_json::from_value(old).unwrap();
+        assert_eq!(input.reasoning_effort, None);
+        assert!(
+            serde_json::to_value(&input)
+                .unwrap()
+                .get("reasoning_effort")
+                .is_none()
+        );
+
+        input.reasoning_effort = Some("high".into());
+        let json = serde_json::to_value(&input).unwrap();
+        assert_eq!(json["reasoning_effort"], "high");
+        assert_eq!(
+            serde_json::from_value::<DriverTurnInput>(json).unwrap(),
+            input
+        );
+    }
 
     #[test]
     fn エラーコードがスネークケースでシリアライズされる() {

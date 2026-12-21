@@ -2409,6 +2409,7 @@ mod tests {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_acp_pid".to_owned(),
                     driver_id: "acp-test".to_owned(),
                     target: ExecutionTarget::Local {
@@ -2798,6 +2799,7 @@ mod tests {
         let err = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_acp_auth".to_owned(),
                     driver_id: "acp-auth-test".to_owned(),
                     target: ExecutionTarget::Local {
@@ -2828,6 +2830,7 @@ mod tests {
         let missing_err = missing_driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_acp_missing".to_owned(),
                     driver_id: "acp-missing-test".to_owned(),
                     target: ExecutionTarget::Local {
@@ -2869,6 +2872,7 @@ mod tests {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_acp_model".to_owned(),
                     driver_id: "acp-model-test".to_owned(),
                     target: ExecutionTarget::Local {
@@ -2888,6 +2892,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_model_1".to_owned(),
                 prompt: "MODEL_AUDIT".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -2912,6 +2917,7 @@ mod tests {
         let resumed_session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_acp_model_resume".to_owned(),
                     driver_id: "acp-model-test".to_owned(),
                     target: ExecutionTarget::Local {
@@ -2934,6 +2940,7 @@ mod tests {
         );
         resumed_session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_model_resume_1".to_owned(),
                 prompt: "MODEL_AUDIT".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
@@ -2968,6 +2975,7 @@ mod tests {
         let fallback_session = reject_driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_acp_model_reject".to_owned(),
                     driver_id: "acp-model-reject".to_owned(),
                     target: ExecutionTarget::Local {
@@ -3009,6 +3017,7 @@ mod tests {
         let session = driver
             .start_session(
                 SessionStartSpec {
+                    reasoning_effort: None,
                     session_id: "sess_acp_prompt_auth".to_owned(),
                     driver_id: "acp-prompt-auth".to_owned(),
                     target: ExecutionTarget::Local {
@@ -3028,6 +3037,7 @@ mod tests {
 
         session
             .send_turn(DriverTurnInput {
+                reasoning_effort: None,
                 turn_id: "turn_auth_1".to_owned(),
                 prompt: "hello".to_owned(),
                 permission_mode: nexum_contracts::PermissionMode::default(),
