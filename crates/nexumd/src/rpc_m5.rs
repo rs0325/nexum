@@ -177,8 +177,56 @@ async fn handle_remote_access_status(
 /// ローカル OS の `tailscale status --json` から `Self.DNSName` を短タイムアウトで検出し、
 /// 有効な `https://<dns_name>` RP Origin を返す（未導入・タイムアウト・失敗時は無エラーで `None`）。
 async fn detect_tailscale_rp_origin() -> Option<String> {
-    let mut cmd = tokio::process::Command::new("tailscale");
-    cmd.args(["status", "--json"])
+    for cli in [
+        "tailscale",
+        #[cfg(target_os = "macos")]
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        #[cfg(target_os = "macos")]
+        "/opt/homebrew/bin/tailscale",
+        #[cfg(target_os = "macos")]
+        "/usr/local/bin/tailscale",
+        #[cfg(windows)]
+        r"C:\Program Files\Tailscale\tailscale.exe",
+    ] {
+        let Some(status) = tailscale_json(cli, &["status", "--json"]).await else {
+            continue;
+        };
+        let Some(dns) = status.pointer("/Self/DNSName").and_then(Value::as_str) else {
+            continue;
+        };
+        let dns = dns.trim().trim_end_matches('.');
+        if dns.is_empty() {
+            continue;
+        }
+        let serve = tailscale_json(cli, &["serve", "status", "--json"]).await;
+        let port = serve.as_ref().and_then(https_port).unwrap_or(443);
+        let candidate = if port == 443 {
+            format!("https://{dns}")
+        } else {
+            format!("https://{dns}:{port}")
+        };
+        return remote_auth::validate_rp_origin(&candidate)
+            .ok()
+            .map(|normalized| normalized.origin);
+    }
+    None
+}
+
+fn https_port(serve: &Value) -> Option<u16> {
+    serve
+        .get("TCP")?
+        .as_object()?
+        .iter()
+        .filter_map(|(port, config)| {
+            let port = port.parse::<u16>().ok()?;
+            (port != 0 && config.get("HTTPS")?.as_bool()?).then_some(port)
+        })
+        .min_by_key(|port| (*port != 443, *port))
+}
+
+async fn tailscale_json(cli: &str, args: &[&str]) -> Option<Value> {
+    let mut cmd = tokio::process::Command::new(cli);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -198,21 +246,19 @@ async fn detect_tailscale_rp_origin() -> Option<String> {
         return None;
     }
 
-    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let dns_name = parsed
-        .get("Self")
-        .and_then(|s| s.get("DNSName"))
-        .and_then(Value::as_str)?
-        .trim()
-        .trim_end_matches('.');
-    if dns_name.is_empty() {
-        return None;
-    }
+    serde_json::from_slice(&output.stdout).ok()
+}
 
-    let candidate = format!("https://{dns_name}");
-    remote_auth::validate_rp_origin(&candidate)
-        .ok()
-        .map(|normalized| normalized.origin)
+#[test]
+fn serve_https_port_selection() {
+    let mut serve = serde_json::json!({"TCP":{"80":{"HTTP":true},"8443":{"HTTPS":true}}});
+    assert_eq!(https_port(&serve), Some(8443));
+    serve["TCP"]["443"] = serde_json::json!({"HTTPS":true});
+    assert_eq!(https_port(&serve), Some(443));
+    assert_eq!(
+        https_port(&serde_json::json!({"TCP":{"80":{"HTTP":true}}})),
+        None
+    );
 }
 
 async fn handle_remote_access_pairing_start(

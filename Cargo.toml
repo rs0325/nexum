@@ -23,6 +23,8 @@ license = "MIT"
 repository = "https://github.com/rs0325/nexum"
 
 [workspace.dependencies]
+flate2 = "1.1"
+percent-encoding = "2"
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "getrandom"] }
 agent-client-protocol = "5.9.0"
 async-trait = "0.1"
