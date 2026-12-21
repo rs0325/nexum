@@ -531,3 +531,405 @@ async fn 選択的起動リカバリの空集合除外で全孤児が回復しla
     assert_eq!(expired_attentions[0].attention_id, "att_orphan");
     assert_eq!(expired_attentions[0].status, AttentionStatus::Expired);
 }
+
+#[tokio::test]
+async fn finalize_turn_atomicとfinalize_worker_turn_atomicが原子永続化と条件付きクリアを保証する() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open(&dir.path().join("state.db"))
+        .await
+        .expect("open storage");
+
+    storage
+        .create_workspace(&make_workspace("ws_1"))
+        .await
+        .expect("create workspace");
+    let session = make_session("ws_1", "ses_atomic");
+    storage
+        .create_session(&session, &session.target, None, None)
+        .await
+        .expect("create session");
+    storage
+        .update_session_status("ses_atomic", SessionStatus::Running, None, 1_100)
+        .await
+        .expect("set running");
+    storage
+        .set_session_active_turn("ses_atomic", Some("turn_2"), 1_100)
+        .await
+        .expect("set active_turn_id = turn_2");
+    storage
+        .bind_session_worker("ses_atomic", Some("wrk_1"), 1_100)
+        .await
+        .expect("bind wrk_1");
+
+    // 1. 旧ターン (turn_1) の遅延到着: clear_active_turn_if_matches = None, status_update = None
+    //    -> TurnFinished と last_acked_worker_seq のみ更新され、active_turn_id=turn_2 と Running は保持される。
+    let stale_ev = PersistedSessionEvent {
+        seq_id: 1,
+        session_id: "ses_atomic".to_owned(),
+        turn_id: Some("turn_1".to_owned()),
+        event: NormalizedAgentEvent::TurnFinished {
+            turn_id: "turn_1".to_owned(),
+            stop_reason: nexum_contracts::TurnStopReason::Completed,
+        },
+        created_at_ms: 1_200,
+    };
+    let stale_env = WsServerEnvelope {
+        seq_id: 1,
+        timestamp_ms: 1_200,
+        event: DaemonEvent::AgentEvent {
+            session_id: "ses_atomic".to_owned(),
+            event: stale_ev.event.clone(),
+        },
+    };
+    let stale_out = storage
+        .finalize_worker_turn_atomic(
+            "wrk_1",
+            1,
+            &stale_ev,
+            &stale_env,
+            None,
+            None,
+            Some("stale assistant content"),
+            false,
+            1_200,
+        )
+        .await
+        .expect("stale worker finalize");
+    assert!(stale_out.inserted);
+    assert!(stale_out.updated_summary.is_none());
+    assert_eq!(
+        storage
+            .get_session_worker_cursor("ses_atomic")
+            .await
+            .expect("cursor after stale"),
+        Some((Some("wrk_1".to_owned()), 1, Some("turn_2".to_owned())))
+    );
+    assert_eq!(
+        storage
+            .get_session("ses_atomic")
+            .await
+            .expect("get session")
+            .expect("exists")
+            .status,
+        SessionStatus::Running
+    );
+
+    // 2. 重複 worker_seq (1 <= 1) は inserted=false でスキップされ assistant メッセージも重複しない
+    let dup_out = storage
+        .finalize_worker_turn_atomic(
+            "wrk_1",
+            1,
+            &stale_ev,
+            &stale_env,
+            None,
+            None,
+            Some("stale assistant content"),
+            false,
+            1_250,
+        )
+        .await
+        .expect("duplicate worker finalize");
+    assert!(!dup_out.inserted);
+
+    // 3. ワーカー不一致時は Conflict で完全ロールバックされ、イベントも状態も assistant メッセージも残らない
+    let wrong_ev = PersistedSessionEvent {
+        seq_id: 2,
+        session_id: "ses_atomic".to_owned(),
+        turn_id: Some("turn_2".to_owned()),
+        event: NormalizedAgentEvent::TurnFinished {
+            turn_id: "turn_2".to_owned(),
+            stop_reason: nexum_contracts::TurnStopReason::Completed,
+        },
+        created_at_ms: 1_300,
+    };
+    let wrong_env = WsServerEnvelope {
+        seq_id: 2,
+        timestamp_ms: 1_300,
+        event: DaemonEvent::AgentEvent {
+            session_id: "ses_atomic".to_owned(),
+            event: wrong_ev.event.clone(),
+        },
+    };
+    let wrong_err = storage
+        .finalize_worker_turn_atomic(
+            "wrk_other",
+            2,
+            &wrong_ev,
+            &wrong_env,
+            Some("turn_2"),
+            Some((SessionStatus::Idle, None)),
+            Some("ATOMIC_TURN2_ASSISTANT_TOKEN"),
+            true,
+            1_300,
+        )
+        .await
+        .expect_err("wrong worker must conflict");
+    assert!(matches!(wrong_err, StorageError::Conflict(_)));
+    assert!(
+        !storage
+            .has_assistant_message_for_turn("ses_atomic", "turn_2")
+            .await
+            .expect("rollback must not leave assistant message")
+    );
+    assert_eq!(
+        storage
+            .get_session_worker_cursor("ses_atomic")
+            .await
+            .expect("cursor unchanged after conflict"),
+        Some((Some("wrk_1".to_owned()), 1, Some("turn_2".to_owned())))
+    );
+
+    // 4. 正規ワーカーで現在ターン (turn_2) を原子完了 -> active_turn_id=NULL, status=Idle, last_acked=2, FTS 保存
+    let ok_out = storage
+        .finalize_worker_turn_atomic(
+            "wrk_1",
+            2,
+            &wrong_ev,
+            &wrong_env,
+            Some("turn_2"),
+            Some((SessionStatus::Idle, None)),
+            Some("ATOMIC_TURN2_ASSISTANT_TOKEN"),
+            true,
+            1_400,
+        )
+        .await
+        .expect("normal worker finalize");
+    assert!(ok_out.inserted);
+    let summary = ok_out.updated_summary.expect("summary returned");
+    assert_eq!(summary.status, SessionStatus::Idle);
+    assert_eq!(
+        storage
+            .get_session_worker_cursor("ses_atomic")
+            .await
+            .expect("cursor cleared"),
+        Some((Some("wrk_1".to_owned()), 2, None))
+    );
+    let hits = storage
+        .search_messages(Some("ws_1"), "ATOMIC_TURN2_ASSISTANT_TOKEN", 10)
+        .await
+        .expect("fts search turn_2");
+    assert_eq!(
+        hits.len(),
+        1,
+        "assistant message must be persisted once without duplicates"
+    );
+
+    // 5. インプロセス finalize_turn_atomic: active_turn_id 不一致ならクリアしない & 同一 turn_id の冪等性
+    storage
+        .set_session_active_turn("ses_atomic", Some("turn_4"), 1_500)
+        .await
+        .expect("set active_turn_id = turn_4");
+    let inproc_ev = PersistedSessionEvent {
+        seq_id: 3,
+        session_id: "ses_atomic".to_owned(),
+        turn_id: Some("turn_3".to_owned()),
+        event: NormalizedAgentEvent::TurnFinished {
+            turn_id: "turn_3".to_owned(),
+            stop_reason: nexum_contracts::TurnStopReason::Completed,
+        },
+        created_at_ms: 1_550,
+    };
+    let inproc_env = WsServerEnvelope {
+        seq_id: 3,
+        timestamp_ms: 1_550,
+        event: DaemonEvent::AgentEvent {
+            session_id: "ses_atomic".to_owned(),
+            event: inproc_ev.event.clone(),
+        },
+    };
+    let _ = storage
+        .finalize_turn_atomic(
+            &inproc_ev,
+            &inproc_env,
+            Some("turn_3"),
+            None,
+            Some("INPROC_TURN3_UNIQUE"),
+            false,
+            1_550,
+        )
+        .await
+        .expect("inproc finalize with mismatched clear target");
+    // 同じ turn_id (turn_3) で再挿入を試みても assistant メッセージが重複しない
+    let inproc_ev2 = PersistedSessionEvent {
+        seq_id: 4,
+        ..inproc_ev.clone()
+    };
+    let inproc_env2 = WsServerEnvelope {
+        seq_id: 4,
+        ..inproc_env.clone()
+    };
+    let _ = storage
+        .finalize_turn_atomic(
+            &inproc_ev2,
+            &inproc_env2,
+            None,
+            None,
+            Some("INPROC_TURN3_UNIQUE"),
+            false,
+            1_560,
+        )
+        .await
+        .expect("idempotent assistant message insert");
+    let hits3 = storage
+        .search_messages(Some("ws_1"), "INPROC_TURN3_UNIQUE", 10)
+        .await
+        .expect("fts search turn_3");
+    assert_eq!(hits3.len(), 1);
+    assert_eq!(
+        storage
+            .get_session_worker_cursor("ses_atomic")
+            .await
+            .expect("turn_4 must remain active")
+            .and_then(|(_, _, tid)| tid),
+        Some("turn_4".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn expire_pending_attentions_with_policy_and_turnは旧ターン分のみ失効し進行中ターン分を保持する()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open(&dir.path().join("state.db"))
+        .await
+        .expect("open storage");
+
+    storage
+        .create_workspace(&make_workspace("ws_1"))
+        .await
+        .expect("create workspace");
+    let session = make_session("ws_1", "ses_att");
+    storage
+        .create_session(&session, &session.target, None, None)
+        .await
+        .expect("create session");
+
+    let mut att_old = make_attention("att_old", "ws_1", "ses_att", AttentionKind::ToolApproval);
+    att_old.turn_id = Some("turn_old".to_owned());
+    let mut att_cur = make_attention("att_cur", "ws_1", "ses_att", AttentionKind::ToolApproval);
+    att_cur.turn_id = Some("turn_cur".to_owned());
+    let mut att_unscoped = make_attention(
+        "att_unscoped",
+        "ws_1",
+        "ses_att",
+        AttentionKind::ToolApproval,
+    );
+    att_unscoped.turn_id = None;
+
+    for item in [&att_old, &att_cur, &att_unscoped] {
+        storage
+            .create_attention_item(item)
+            .await
+            .expect("create attention");
+    }
+
+    // 旧ターン遅延終了（include_unscoped_turn = false）: turn_old のみ失効し、turn_cur と NULL は保持
+    let expired = storage
+        .expire_pending_attentions_with_policy_and_turn(
+            "ses_att",
+            2_000,
+            "stale turn finished",
+            false,
+            false,
+            Some("turn_old"),
+            false,
+        )
+        .await
+        .expect("expire stale turn attentions");
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].attention_id, "att_old");
+
+    assert_eq!(
+        storage
+            .get_attention_item("att_cur")
+            .await
+            .expect("get att_cur")
+            .expect("exists")
+            .status,
+        AttentionStatus::Pending
+    );
+    assert_eq!(
+        storage
+            .get_attention_item("att_unscoped")
+            .await
+            .expect("get att_unscoped")
+            .expect("exists")
+            .status,
+        AttentionStatus::Pending
+    );
+}
+
+#[tokio::test]
+async fn 起動フェーズ2の未終了ターン検出とturn_finished_error原子補完が連続seq_idで動作する() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = SqliteStorage::open(&dir.path().join("state.db"))
+        .await
+        .expect("open storage");
+
+    storage
+        .create_workspace(&make_workspace("ws_1"))
+        .await
+        .expect("create workspace");
+    for sid in ["ses_unfinished", "ses_plain_running"] {
+        let mut s = make_session("ws_1", sid);
+        s.status = SessionStatus::Running;
+        storage
+            .create_session(&s, &s.target, None, None)
+            .await
+            .expect("create session");
+    }
+    storage
+        .set_session_active_turn("ses_unfinished", Some("turn_open"), 1_100)
+        .await
+        .expect("set active_turn_id");
+
+    let candidates = storage
+        .list_unattached_sessions_for_startup_recovery(&HashSet::new())
+        .await
+        .expect("list recovery candidates");
+    assert_eq!(candidates.len(), 2);
+    let unfinished = candidates
+        .iter()
+        .find(|c| c.session_id == "ses_unfinished")
+        .expect("ses_unfinished present");
+    assert_eq!(unfinished.unfinished_turn_id.as_deref(), Some("turn_open"));
+    let plain = candidates
+        .iter()
+        .find(|c| c.session_id == "ses_plain_running")
+        .expect("ses_plain_running present");
+    assert!(plain.unfinished_turn_id.is_none());
+
+    let (turn_env, updated_env) = storage
+        .recover_unfinished_turn_on_startup_atomic("ses_unfinished", "turn_open", 10, 11, 2_000)
+        .await
+        .expect("recover unfinished turn atomic");
+    assert_eq!(turn_env.seq_id, 10);
+    assert_eq!(updated_env.seq_id, 11);
+    assert!(matches!(
+        turn_env.event,
+        DaemonEvent::AgentEvent {
+            event: NormalizedAgentEvent::TurnFinished {
+                ref turn_id,
+                stop_reason: nexum_contracts::TurnStopReason::Error,
+            },
+            ..
+        } if turn_id == "turn_open"
+    ));
+    assert!(matches!(
+        updated_env.event,
+        DaemonEvent::SessionUpdated { ref session } if session.status == SessionStatus::Error
+    ));
+
+    let ses_after = storage
+        .get_session("ses_unfinished")
+        .await
+        .expect("get ses_unfinished")
+        .expect("exists");
+    assert_eq!(ses_after.status, SessionStatus::Error);
+    assert_eq!(
+        storage
+            .get_session_worker_cursor("ses_unfinished")
+            .await
+            .expect("cursor cleared"),
+        Some((None, 0, None))
+    );
+}

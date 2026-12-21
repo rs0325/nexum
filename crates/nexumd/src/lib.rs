@@ -77,7 +77,7 @@ use crate::m4::{
     spawn_postgres_lease_listener,
 };
 use crate::orchestrator::{SessionOrchestrator, WorkerRuntimeContext};
-use crate::worker_bridge::{DaemonPtyManager, is_worker_pid_alive};
+use crate::worker_bridge::{DaemonPtyManager, is_worker_pid_alive, reap_abandoned_worker};
 use crate::workflow::{
     DaemonSubagentSpawner, StorageCompactionRecorder, StorageWorkspaceRootResolver,
     WorkflowCoordinator,
@@ -721,6 +721,7 @@ pub async fn start_daemon_with_options(
             }
             let orch_clone = orchestrator.clone();
             let pty_clone = pty_manager.clone();
+            let storage_clone = storage.clone();
             join_set.spawn(async move {
                 match meta.owner.kind {
                     WorkerKind::Session => {
@@ -737,11 +738,43 @@ pub async fn start_daemon_with_options(
                                     None
                                 }
                             }
-                            Ok(Err(_)) | Err(_) => {
+                            Ok(Err(err)) => {
                                 if !is_worker_pid_alive(meta.pid) {
                                     remove_worker_dir_safely(&worker_dir);
+                                    None
+                                } else if is_abandoned_reattach_error(&err) {
+                                    reap_abandoned_worker(&worker_dir, meta.pid, &[]).await;
+                                    None
+                                } else {
+                                    // 一時的な DB 障害等で回収を見送った生存ワーカーは、
+                                    // フェーズ②の未アタッチリカバリ対象から除外して保護する。
+                                    Some(meta.owner.id.clone())
                                 }
-                                None
+                            }
+                            Err(_) => {
+                                if !is_worker_pid_alive(meta.pid) {
+                                    remove_worker_dir_safely(&worker_dir);
+                                    None
+                                } else {
+                                    // 単なる応答遅延タイムアウトでは正常稼働ワーカーを誤停止しない。
+                                    // DB 上の所有権が別ワーカーまたは不在の孤児確定時のみ回収する。
+                                    let confirmed_orphan = match storage_clone
+                                        .get_session_worker_cursor(&meta.owner.id)
+                                        .await
+                                    {
+                                        Ok(None) => true,
+                                        Ok(Some((Some(bound_id), _, _))) => {
+                                            bound_id != meta.worker_id
+                                        }
+                                        Ok(Some((None, _, _))) | Err(_) => false,
+                                    };
+                                    if confirmed_orphan {
+                                        reap_abandoned_worker(&worker_dir, meta.pid, &[]).await;
+                                        None
+                                    } else {
+                                        Some(meta.owner.id.clone())
+                                    }
+                                }
                             }
                         }
                     }
@@ -772,6 +805,78 @@ pub async fn start_daemon_with_options(
     }
 
     // 4.3 起動フェーズ②: 未アタッチ孤児のみの選択的リカバリを実行する。
+    // 未終了ターンが残るセッションは蓄積済み text_delta を FTS 補完した上で
+    // TurnFinished(Error) + SessionStatus::Error（SessionUpdated 封筒含む）を連続 seq_id で原子補完し、
+    // 未終了ターンが存在しない単なる running 残存セッションのみ SessionStatus::Idle へ戻す。
+    let recovery_candidates = match storage
+        .list_unattached_sessions_for_startup_recovery(&reattached_session_ids)
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            ledger.close_postgres_if_shared().await;
+            storage.close().await;
+            return Err(io::Error::other(format!("startup recovery failed: {err}")));
+        }
+    };
+    for candidate in recovery_candidates {
+        let Some(turn_id) = candidate.unfinished_turn_id else {
+            continue;
+        };
+        let has_assistant_msg = storage
+            .has_assistant_message_for_turn(&candidate.session_id, &turn_id)
+            .await
+            .unwrap_or(false);
+        if !has_assistant_msg
+            && let Ok(deltas) = storage
+                .list_session_text_deltas_for_turn(&candidate.session_id, &turn_id)
+                .await
+            && !deltas.is_empty()
+        {
+            const MAX_RECOVERY_ASSISTANT_BYTES: usize = 4 * 1024 * 1024;
+            let mut combined = String::new();
+            for d in deltas {
+                if combined.len() >= MAX_RECOVERY_ASSISTANT_BYTES {
+                    break;
+                }
+                let remaining = MAX_RECOVERY_ASSISTANT_BYTES - combined.len();
+                if d.len() <= remaining {
+                    combined.push_str(&d);
+                } else {
+                    let mut end = remaining;
+                    while end > 0 && !d.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    combined.push_str(&d[..end]);
+                }
+            }
+            if !combined.is_empty() {
+                let msg_seq = events.current_seq_id().saturating_add(1);
+                let _ = storage
+                    .insert_session_message(
+                        &candidate.session_id,
+                        &turn_id,
+                        "assistant",
+                        &combined,
+                        msg_seq,
+                        recovery_ts,
+                    )
+                    .await;
+            }
+        }
+
+        if let Err(err) = events
+            .recover_unfinished_turn_on_startup(&candidate.session_id, &turn_id, recovery_ts)
+            .await
+        {
+            ledger.close_postgres_if_shared().await;
+            storage.close().await;
+            return Err(io::Error::other(format!(
+                "startup unfinished turn recovery failed: {err}"
+            )));
+        }
+    }
+
     if let Err(err) = storage
         .recover_unattached_running_sessions_on_startup(recovery_ts, &reattached_session_ids)
         .await
@@ -1183,4 +1288,162 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<HealthRespons
         pid: std::process::id(),
         uptime_ms: state.uptime_ms(),
     })
+}
+
+/// 再アタッチ失敗が孤児ワーカーまたは通信破綻の確定を示すか判定する。
+/// DB 側の一時障害や一時的なタイムアウトでは正常稼働中ワーカーを誤停止しない。
+fn is_abandoned_reattach_error(err: &nexum_worker::WorkerError) -> bool {
+    match err {
+        nexum_worker::WorkerError::AuthFailed(_) => true,
+        nexum_worker::WorkerError::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::NotFound
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+        ),
+        nexum_worker::WorkerError::Protocol(msg) => {
+            if msg.starts_with("storage error") || msg.contains("failed to persist") {
+                return false;
+            }
+            msg.starts_with("session not found in DB")
+                || msg.starts_with("worker_id mismatch")
+                || msg.contains("unexpected handshake")
+                || msg.contains("invalid frame")
+                || msg.contains("malformed")
+                || msg.contains("eof")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod startup_recovery_tests {
+    use super::*;
+    use nexum_contracts::{
+        ExecutionTarget, NormalizedAgentEvent, SessionStatus, SessionSummary, WorkspaceRecord,
+    };
+
+    #[test]
+    fn r3_is_abandoned_reattach_errorは一時障害を除外し孤児や通信破綻確定のみtrueを返す() {
+        assert!(!is_abandoned_reattach_error(
+            &nexum_worker::WorkerError::Protocol("storage error loading session: busy".to_owned())
+        ));
+        assert!(!is_abandoned_reattach_error(
+            &nexum_worker::WorkerError::Protocol(
+                "failed to persist replayed worker event".to_owned()
+            )
+        ));
+        assert!(!is_abandoned_reattach_error(
+            &nexum_worker::WorkerError::Io(io::Error::new(io::ErrorKind::TimedOut, "slow"))
+        ));
+
+        assert!(is_abandoned_reattach_error(
+            &nexum_worker::WorkerError::Protocol(
+                "worker_id mismatch for session ses_1: db=a, dir=b".to_owned()
+            )
+        ));
+        assert!(is_abandoned_reattach_error(&nexum_worker::WorkerError::Io(
+            io::Error::new(io::ErrorKind::ConnectionRefused, "refused")
+        )));
+        assert!(is_abandoned_reattach_error(
+            &nexum_worker::WorkerError::AuthFailed("bad token".to_owned())
+        ));
+    }
+
+    #[tokio::test]
+    async fn r3_回収見送りの生存ワーカーセッションはフェーズ2でturn_finished_errorを書き込まれない()
+    {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let ws = WorkspaceRecord {
+            workspace_id: "ws_skip".to_owned(),
+            name: "WS Skip".to_owned(),
+            root_path: "/repos/ws-skip".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws-skip".to_owned(),
+        };
+        let ses = SessionSummary {
+            session_id: "ses_alive_skipped".to_owned(),
+            workspace_id: "ws_skip".to_owned(),
+            driver_id: "mock".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "Alive Skipped".to_owned(),
+            status: SessionStatus::Running,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage
+            .create_session(&ses, &target, None, None)
+            .await
+            .expect("create session");
+        storage
+            .set_session_active_turn("ses_alive_skipped", Some("turn_live"), 100)
+            .await
+            .expect("set active_turn_id");
+
+        // フェーズ①で回収見送りとなった生存ワーカーのセッション ID を保護集合へ登録した想定
+        let protected: HashSet<String> = ["ses_alive_skipped".to_owned()].into_iter().collect();
+        let candidates = storage
+            .list_unattached_sessions_for_startup_recovery(&protected)
+            .await
+            .expect("list candidates");
+        assert!(
+            candidates.is_empty(),
+            "protected live-worker session must not be selected for unfinished-turn error recovery"
+        );
+        let recovered_idle = storage
+            .recover_unattached_running_sessions_on_startup(200, &protected)
+            .await
+            .expect("recover running");
+        assert!(recovered_idle.is_empty());
+
+        let still_running = storage
+            .get_session("ses_alive_skipped")
+            .await
+            .expect("get session")
+            .expect("exists");
+        assert_eq!(still_running.status, SessionStatus::Running);
+        let (evs, _) = storage
+            .list_session_events("ses_alive_skipped", None, 10)
+            .await
+            .expect("list events");
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e.event, NormalizedAgentEvent::TurnFinished { .. })),
+            "TurnFinished(Error) must not be written for protected live-worker session"
+        );
+
+        storage.close().await;
+    }
 }

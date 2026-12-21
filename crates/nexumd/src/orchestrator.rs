@@ -29,7 +29,7 @@ use nexum_worker::{
     WorkerKind, WorkerMetadata, WorkerMode, WorkerSequencedEvent, WorkerSessionEvent,
     remove_worker_dir_safely, scan_worker_dirs,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -77,6 +77,8 @@ struct ActiveSessionEntry {
     workspace_id: String,
     driver_id: String,
     model_override: Option<String>,
+    reasoning_effort: StdRwLock<Option<String>>,
+    needs_runtime_recreate: Arc<AtomicBool>,
     working_dir: String,
     worktree_path: Option<String>,
     is_detached_worker: bool,
@@ -85,6 +87,8 @@ struct ActiveSessionEntry {
     starting: Arc<AtomicBool>,
     starting_cancel: CancellationToken,
     active_turn_id: Arc<StdMutex<Option<String>>>,
+    pending_send_turn_id: Arc<StdMutex<Option<String>>>,
+    pending_send_settled: Arc<Notify>,
     turn_in_progress: Arc<AtomicBool>,
     turn_gate: Arc<Mutex<()>>,
     stopping: Arc<AtomicBool>,
@@ -94,6 +98,20 @@ struct ActiveSessionEntry {
 }
 
 impl ActiveSessionEntry {
+    fn reasoning_effort(&self) -> Option<String> {
+        self.reasoning_effort
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_reasoning_effort(&self, effort: Option<String>) {
+        *self
+            .reasoning_effort
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = effort;
+    }
+
     fn live(&self) -> Option<Arc<dyn LiveSession>> {
         self.live.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -694,7 +712,7 @@ impl SessionOrchestrator {
         // 二重永続化防止: UserMessage を DB / EventBus へ永続化するより先に live.steer_turn を呼ぶ。
         let steer_res = live
             .steer_turn(DriverTurnInput {
-                reasoning_effort: None,
+                reasoning_effort: session.reasoning_effort.clone(),
                 turn_id: active_turn_id.clone(),
                 prompt: driver_prompt,
                 permission_mode: session.effective_permission_mode(),
@@ -704,6 +722,9 @@ impl SessionOrchestrator {
 
         match steer_res {
             Ok(()) => {
+                if session.reasoning_effort.is_some() {
+                    entry.set_reasoning_effort(session.reasoning_effort.clone());
+                }
                 let user_attachments = if attachments.is_empty() {
                     None
                 } else {
@@ -734,7 +755,7 @@ impl SessionOrchestrator {
                     .await
                     .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()))?;
 
-                self.resolve_pending_reply_as_turn_attentions(session_id, None)
+                self.resolve_pending_reply_as_turn_attentions(session_id, None, None)
                     .await;
 
                 Ok(SessionSteerResult {
@@ -809,6 +830,7 @@ impl SessionOrchestrator {
         &self,
         session_id: &str,
         resolved_via_attention_id: Option<&str>,
+        exclude_turn_id: Option<&str>,
     ) {
         let att_lock = self.attention_session_lock(session_id).await;
         let _att_guard = att_lock.lock().await;
@@ -821,6 +843,7 @@ impl SessionOrchestrator {
             for item in pending_items {
                 if is_reply_as_turn_attention(&item)
                     && Some(item.attention_id.as_str()) != resolved_via_attention_id
+                    && (exclude_turn_id.is_none() || item.turn_id.as_deref() != exclude_turn_id)
                     && let Ok(updated) = retry_sqlite_busy(|| {
                         let storage = self.storage.clone();
                         let att_id = item.attention_id.clone();
@@ -982,108 +1005,53 @@ impl SessionOrchestrator {
         };
 
         let turn_id = new_id("turn");
-        let user_attachments = if attachments.is_empty() {
-            None
-        } else {
-            Some(attachments.clone())
-        };
-        let user_env = match self
-            .events
-            .publish_agent_event(
-                session_id,
-                NormalizedAgentEvent::UserMessage {
-                    turn_id: turn_id.clone(),
-                    content: prompt.clone(),
-                    attachments: user_attachments,
-                },
-            )
-            .await
-        {
-            Ok(env) => env,
-            Err(err) => {
-                entry.turn_in_progress.store(false, Ordering::Release);
-                return Err(OrchestratorError::new(err.error_code(), err.to_string()));
-            }
-        };
-
-        if let Err(err) = self
-            .storage
-            .insert_session_message(
-                session_id,
-                &turn_id,
-                "user",
-                &prompt,
-                user_env.seq_id,
-                user_env.timestamp_ms,
-            )
-            .await
-        {
-            entry.turn_in_progress.store(false, Ordering::Release);
-            return Err(OrchestratorError::new(err.error_code(), err.to_string()));
-        }
-
-        // アイドル自動回収タイマーを無効化する。
-        entry.idle_generation.fetch_add(1, Ordering::AcqRel);
-
-        let turn_started_ts = unix_time_ms();
-        *entry
-            .active_turn_id
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(turn_id.clone());
-        let _ = self
-            .storage
-            .set_session_active_turn(session_id, Some(&turn_id), turn_started_ts)
-            .await;
-        let _ = self
-            .storage
-            .touch_session_turn_started(session_id, turn_started_ts)
-            .await;
-
-        if let Err(err) = self
-            .update_and_emit_status(session_id, SessionStatus::Running, None)
-            .await
-        {
-            entry.turn_in_progress.store(false, Ordering::Release);
-            *entry
-                .active_turn_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            let _ = self
-                .storage
-                .set_session_active_turn(session_id, None, unix_time_ms())
-                .await;
-            return Err(err);
-        }
 
         if entry.starting_cancel.is_cancelled() {
             entry.turn_in_progress.store(false, Ordering::Release);
-            *entry
-                .active_turn_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            let _ = self
-                .storage
-                .set_session_active_turn(session_id, None, unix_time_ms())
-                .await;
-            let _ = self
-                .update_and_emit_status(session_id, SessionStatus::Idle, None)
-                .await;
             return Err(OrchestratorError::new(
                 ErrorCode::Conflict,
                 "session startup cancelled",
             ));
         }
 
+        // アイドル自動回収タイマーを無効化する。
+        entry.idle_generation.fetch_add(1, Ordering::AcqRel);
+
+        // R2 + R4: turn_gate を保持しない状態で pending_send_turn_id をセットしてドライバー受理を先行実行する。
+        // これにより (a) デッドロックを回避しつつ、(b) 対象ターンの早着 TextDelta/TurnFinished を
+        // UserMessage 永続化完了まで待機させ、(c) 旧ターン遅延 TurnFinished を is_stale_turn と厳密判定する。
+        let pending_guard = PendingSendGuard::new(
+            Arc::clone(&entry.pending_send_turn_id),
+            Arc::clone(&entry.pending_send_settled),
+            turn_id.clone(),
+        );
+
         if let Err(driver_err) = live
             .send_turn(DriverTurnInput {
-                reasoning_effort: None,
+                reasoning_effort: session.reasoning_effort.clone(),
                 turn_id: turn_id.clone(),
                 prompt: driver_prompt,
                 permission_mode: session.effective_permission_mode(),
-                attachments,
+                attachments: attachments.clone(),
             })
             .await
         {
+            pending_guard.settle();
+            let msg = driver_err.to_string();
+            // 実行中競合（未 shutdown の InvalidState / Conflict）はセッションを破棄せず
+            // SessionStatus::Error へも遷移させず、稼働中セッションを維持したまま Conflict を返す。
+            if is_driver_busy_conflict(&driver_err) {
+                let has_active_turn = entry
+                    .active_turn_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if !has_active_turn {
+                    entry.turn_in_progress.store(false, Ordering::Release);
+                }
+                return Err(OrchestratorError::new(ErrorCode::Conflict, msg));
+            }
+
             drop(live);
             self.remove_entry_if_same(session_id, &entry).await;
             shutdown_entry(&entry).await;
@@ -1091,9 +1059,6 @@ impl SessionOrchestrator {
                 .storage
                 .bind_session_worker(session_id, None, unix_time_ms())
                 .await;
-            let msg = driver_err.to_string();
-            // shutdown_entry 完了後に残存 active_turn_id を確認し、コンシューマ側で
-            // 既に TurnFinished が永続化済みなら二重発火させず Error 状態同期のみ行う。
             let leftover_turn = entry
                 .active_turn_id
                 .lock()
@@ -1106,11 +1071,14 @@ impl SessionOrchestrator {
                     .finalize_turn_and_publish(
                         session_id,
                         NormalizedAgentEvent::TurnFinished {
-                            turn_id: failed_turn_id,
+                            turn_id: failed_turn_id.clone(),
                             stop_reason: TurnStopReason::Error,
                         },
+                        Some(&failed_turn_id),
                         Some((SessionStatus::Error, Some(&msg))),
-                        &entry.turn_in_progress,
+                        None,
+                        false,
+                        Some(&entry.turn_in_progress),
                     )
                     .await;
             } else {
@@ -1125,6 +1093,133 @@ impl SessionOrchestrator {
             return Err(OrchestratorError::new(driver_err.error_code(), msg));
         }
 
+        if session.reasoning_effort.is_some() {
+            entry.set_reasoning_effort(session.reasoning_effort.clone());
+        }
+
+        // ドライバー受理成功後に turn_gate 下で UserMessage 永続化・active_turn_id 設定・Running 遷移を行う。
+        // 完了後に pending_guard.settle() で待機中コンシューマを起床させ、UserMessage.seq_id < TextDelta/TurnFinished.seq_id を保証する。
+        let user_attachments = if attachments.is_empty() {
+            None
+        } else {
+            Some(attachments)
+        };
+        let mut user_persisted = false;
+        let persist_result: Result<nexum_contracts::WsServerEnvelope, OrchestratorError> = {
+            let _turn_gate = entry.turn_gate.lock().await;
+
+            let user_env = self
+                .events
+                .publish_agent_event(
+                    session_id,
+                    NormalizedAgentEvent::UserMessage {
+                        turn_id: turn_id.clone(),
+                        content: prompt.clone(),
+                        attachments: user_attachments,
+                    },
+                )
+                .await
+                .map_err(|err| OrchestratorError::new(err.error_code(), err.to_string()));
+
+            match user_env {
+                Ok(env) => {
+                    user_persisted = true;
+                    if let Err(err) = self
+                        .storage
+                        .insert_session_message(
+                            session_id,
+                            &turn_id,
+                            "user",
+                            &prompt,
+                            env.seq_id,
+                            env.timestamp_ms,
+                        )
+                        .await
+                    {
+                        Err(OrchestratorError::new(err.error_code(), err.to_string()))
+                    } else {
+                        let turn_started_ts = unix_time_ms();
+                        *entry
+                            .active_turn_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(turn_id.clone());
+                        if let Err(err) = self
+                            .storage
+                            .set_session_active_turn(session_id, Some(&turn_id), turn_started_ts)
+                            .await
+                        {
+                            Err(OrchestratorError::new(err.error_code(), err.to_string()))
+                        } else {
+                            let _ = self
+                                .storage
+                                .touch_session_turn_started(session_id, turn_started_ts)
+                                .await;
+                            match self
+                                .update_and_emit_status(session_id, SessionStatus::Running, None)
+                                .await
+                            {
+                                Ok(()) => Ok(env),
+                                Err(err) => Err(err),
+                            }
+                        }
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        let user_env = match persist_result {
+            Ok(env) => {
+                pending_guard.settle();
+                env
+            }
+            Err(persist_err) => {
+                // R4: live.send_turn 受理後の DB 永続化失敗時は、新規送信を禁止（turn_in_progress=true）
+                // したまま当該ターンのキャンセル・セッション停止・状態回復を確実に実施する。
+                let _ = live.cancel_turn().await;
+                drop(live);
+                self.remove_entry_if_same(session_id, &entry).await;
+                shutdown_entry(&entry).await;
+                pending_guard.settle();
+                *entry
+                    .active_turn_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                let _ = self
+                    .storage
+                    .bind_session_worker(session_id, None, unix_time_ms())
+                    .await;
+                if user_persisted {
+                    // UserMessage 永続化済みの場合は TurnFinished(Error) + SessionStatus::Error +
+                    // active_turn_id クリアを原子補完する。補完自体も失敗した場合は R3 起動回収で
+                    // 検出できるよう DB 上の active_turn_id を消去せず残す。
+                    let _gate = entry.turn_gate.lock().await;
+                    let _ = self
+                        .events
+                        .finalize_turn_and_publish(
+                            session_id,
+                            NormalizedAgentEvent::TurnFinished {
+                                turn_id: turn_id.clone(),
+                                stop_reason: TurnStopReason::Error,
+                            },
+                            Some(&turn_id),
+                            Some((SessionStatus::Error, Some(&persist_err.message))),
+                            None,
+                            false,
+                            None,
+                        )
+                        .await;
+                } else {
+                    let _ = self
+                        .storage
+                        .set_session_active_turn(session_id, None, unix_time_ms())
+                        .await;
+                }
+                entry.turn_in_progress.store(false, Ordering::Release);
+                return Err(persist_err);
+            }
+        };
+
         // 初回ターン送信が成功した後にのみ引き継ぎ待機マークを解除する（送信失敗時の再送で履歴を失わないため）。
         if is_pending_handover {
             self.pending_handover_forks.lock().await.remove(session_id);
@@ -1136,10 +1231,15 @@ impl SessionOrchestrator {
                 .await;
         }
 
-        // チャット欄からの直接返信で次ターンが送信された場合、未解決の reply_as_turn 質問を自動クローズする。
+        // チャット欄からの直接返信で次ターンが送信された場合、前ターン以前の未解決 reply_as_turn 質問を自動クローズする。
+        // 当該ターン自身が早着起票した質問は誤クローズしないよう turn_id で除外する。
         // ロック順序不変条件: session_guard 保持中 → attention_session_lock を短時間獲得。
-        self.resolve_pending_reply_as_turn_attentions(session_id, resolved_via_attention_id)
-            .await;
+        self.resolve_pending_reply_as_turn_attentions(
+            session_id,
+            resolved_via_attention_id,
+            Some(&turn_id),
+        )
+        .await;
 
         Ok((
             SessionSendTurnResult {
@@ -1259,11 +1359,14 @@ impl SessionOrchestrator {
                     .finalize_turn_and_publish(
                         session_id,
                         NormalizedAgentEvent::TurnFinished {
-                            turn_id: tid,
+                            turn_id: tid.clone(),
                             stop_reason: TurnStopReason::Cancelled,
                         },
+                        Some(&tid),
                         None,
-                        &entry.turn_in_progress,
+                        None,
+                        false,
+                        Some(&entry.turn_in_progress),
                     )
                     .await;
             }
@@ -1366,6 +1469,8 @@ impl SessionOrchestrator {
             reason,
             false,
             false,
+            None,
+            true,
         )
         .await;
     }
@@ -1381,6 +1486,8 @@ impl SessionOrchestrator {
             reason,
             true,
             false,
+            None,
+            true,
         )
         .await;
     }
@@ -2050,6 +2157,14 @@ impl SessionOrchestrator {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 != existing.model_override.as_deref();
+        let next_reasoning_effort = params
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effort_reset_to_default = params.update_reasoning_effort
+            && existing.reasoning_effort.is_some()
+            && next_reasoning_effort.is_none();
         if (driver_changed || clearing_worktree || model_changed) && is_running {
             return Err(OrchestratorError::new(
                 ErrorCode::Conflict,
@@ -2082,7 +2197,11 @@ impl SessionOrchestrator {
                 handover_forks.insert(session_id.to_owned());
             }
         }
-        if driver_changed || clearing_worktree || model_changed {
+        if driver_changed
+            || clearing_worktree
+            || model_changed
+            || (effort_reset_to_default && !is_running)
+        {
             let evicted = self.active_sessions.lock().await.remove(session_id);
             if let Some(entry) = evicted {
                 shutdown_entry(&entry).await;
@@ -2090,6 +2209,11 @@ impl SessionOrchestrator {
                     .storage
                     .bind_session_worker(session_id, None, unix_time_ms())
                     .await;
+            }
+        } else if effort_reset_to_default && is_running {
+            let guard = self.active_sessions.lock().await;
+            if let Some(entry) = guard.get(session_id) {
+                entry.needs_runtime_recreate.store(true, Ordering::Release);
             }
         }
         Ok(updated)
@@ -2317,6 +2441,8 @@ impl SessionOrchestrator {
         let turn_in_progress = Arc::new(AtomicBool::new(session.status == SessionStatus::Running));
         let turn_gate = Arc::new(Mutex::new(()));
         let active_turn_id_state = Arc::new(StdMutex::new(active_turn_id.clone()));
+        let pending_send_turn_id = Arc::new(StdMutex::new(None));
+        let pending_send_settled = Arc::new(Notify::new());
         let stopping = Arc::new(AtomicBool::new(false));
         let detaching = Arc::new(AtomicBool::new(false));
         let idle_generation = Arc::new(AtomicU64::new(0));
@@ -2334,7 +2460,7 @@ impl SessionOrchestrator {
             {
                 Ok(Some(WorkerClientEvent::SessionEvent(seq_ev))) => {
                     highest_seen_seq = highest_seen_seq.max(seq_ev.worker_seq);
-                    let terminated = self
+                    match self
                         .process_worker_session_event(
                             &session.workspace_id,
                             &session_id,
@@ -2345,12 +2471,23 @@ impl SessionOrchestrator {
                             &turn_in_progress,
                             &turn_gate,
                             &active_turn_id_state,
+                            &pending_send_turn_id,
+                            &pending_send_settled,
                             &stopping,
                         )
-                        .await;
-                    if terminated {
-                        worker_terminated = true;
-                        break;
+                        .await
+                    {
+                        WorkerEventProcessOutcome::Continue { .. } => {}
+                        WorkerEventProcessOutcome::Terminated => {
+                            worker_terminated = true;
+                            break;
+                        }
+                        WorkerEventProcessOutcome::PersistFailedDisconnected => {
+                            client.close();
+                            return Err(WorkerError::Protocol(
+                                "failed to persist replayed worker event".to_owned(),
+                            ));
+                        }
                     }
                 }
                 Ok(Some(WorkerClientEvent::Disconnected)) | Ok(None) => {
@@ -2403,6 +2540,8 @@ impl SessionOrchestrator {
             workspace_id: session.workspace_id.clone(),
             driver_id: session.driver_id.clone(),
             model_override: session.model_override.clone(),
+            reasoning_effort: StdRwLock::new(session.reasoning_effort.clone()),
+            needs_runtime_recreate: Arc::new(AtomicBool::new(false)),
             working_dir,
             worktree_path: session.worktree_path.clone(),
             is_detached_worker: true,
@@ -2411,6 +2550,8 @@ impl SessionOrchestrator {
             starting: Arc::new(AtomicBool::new(false)),
             starting_cancel: CancellationToken::new(),
             active_turn_id: Arc::clone(&active_turn_id_state),
+            pending_send_turn_id: Arc::clone(&pending_send_turn_id),
+            pending_send_settled: Arc::clone(&pending_send_settled),
             turn_in_progress: Arc::clone(&turn_in_progress),
             turn_gate: Arc::clone(&turn_gate),
             stopping: Arc::clone(&stopping),
@@ -2428,6 +2569,8 @@ impl SessionOrchestrator {
             turn_in_progress,
             turn_gate,
             active_turn_id_state,
+            pending_send_turn_id,
+            pending_send_settled,
             stopping,
             detaching,
             idle_generation,
@@ -2656,7 +2799,10 @@ impl SessionOrchestrator {
                 }
                 Some(existing)
                     if existing.driver_id == session.driver_id
-                        && existing.model_override == session.model_override =>
+                        && existing.model_override == session.model_override
+                        && !existing.needs_runtime_recreate.load(Ordering::Acquire)
+                        && !(existing.reasoning_effort().is_some()
+                            && session.reasoning_effort.is_none()) =>
                 {
                     existing_reuse = Some(Arc::clone(existing));
                     stale = None;
@@ -2684,12 +2830,19 @@ impl SessionOrchestrator {
         if let Some(entry) = existing_reuse {
             // TurnFinished 永続化〜状態更新〜turn_in_progress 解放までの遷移と完全に線形化し、
             // SQLite 経由で TurnFinished / Idle を観測した直後の次ターン送信が Conflict になる競合を防ぐ。
+            // R4: active_turn_id.is_none() も併せて確認する。
             let turn_acquired = {
                 let _turn_gate = entry.turn_gate.lock().await;
-                entry
-                    .turn_in_progress
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+                let no_active_turn = entry
+                    .active_turn_id
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none();
+                no_active_turn
+                    && entry
+                        .turn_in_progress
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
             };
             if !turn_acquired {
                 return Err(OrchestratorError::new(
@@ -2738,6 +2891,8 @@ impl SessionOrchestrator {
         let turn_in_progress = Arc::new(AtomicBool::new(true));
         let turn_gate = Arc::new(Mutex::new(()));
         let active_turn_id = Arc::new(StdMutex::new(None));
+        let pending_send_turn_id = Arc::new(StdMutex::new(None));
+        let pending_send_settled = Arc::new(Notify::new());
         let stopping = Arc::new(AtomicBool::new(false));
         let detaching = Arc::new(AtomicBool::new(false));
         let idle_generation = Arc::new(AtomicU64::new(0));
@@ -2748,6 +2903,8 @@ impl SessionOrchestrator {
             workspace_id: session.workspace_id.clone(),
             driver_id: session.driver_id.clone(),
             model_override: session.model_override.clone(),
+            reasoning_effort: StdRwLock::new(session.reasoning_effort.clone()),
+            needs_runtime_recreate: Arc::new(AtomicBool::new(false)),
             working_dir,
             worktree_path: session.worktree_path.clone(),
             is_detached_worker: use_detached_worker,
@@ -2756,6 +2913,8 @@ impl SessionOrchestrator {
             starting: Arc::clone(&starting),
             starting_cancel: starting_cancel.clone(),
             active_turn_id: Arc::clone(&active_turn_id),
+            pending_send_turn_id: Arc::clone(&pending_send_turn_id),
+            pending_send_settled: Arc::clone(&pending_send_settled),
             turn_in_progress: Arc::clone(&turn_in_progress),
             turn_gate: Arc::clone(&turn_gate),
             stopping: Arc::clone(&stopping),
@@ -2873,6 +3032,7 @@ impl SessionOrchestrator {
                         "resume_external_id": session.external_session_id,
                         "fork_session": fork_session,
                         "model_override": session.model_override,
+                        "reasoning_effort": session.reasoning_effort,
                         "harness_name": session.harness_name,
                         "harness_role": session.harness_role,
                         "permission_mode": session.effective_permission_mode(),
@@ -2984,6 +3144,8 @@ impl SessionOrchestrator {
                 turn_in_progress,
                 turn_gate,
                 active_turn_id,
+                pending_send_turn_id,
+                pending_send_settled,
                 stopping,
                 detaching,
                 idle_generation,
@@ -3002,7 +3164,7 @@ impl SessionOrchestrator {
         // インプロセス経路 Phase 2（session_lock 非保持）
         let (event_tx, event_rx) = mpsc::channel::<NormalizedAgentEvent>(EVENT_CHANNEL_CAPACITY);
         let spec = SessionStartSpec {
-            reasoning_effort: None,
+            reasoning_effort: session.reasoning_effort.clone(),
             session_id: session.session_id.clone(),
             driver_id: session.driver_id.clone(),
             target: session.target.clone(),
@@ -3058,6 +3220,8 @@ impl SessionOrchestrator {
             turn_in_progress,
             turn_gate,
             active_turn_id,
+            pending_send_turn_id,
+            pending_send_settled,
             stopping,
         );
         *entry.consumer_handle.lock().await = Some(consumer_handle);
@@ -3072,8 +3236,6 @@ impl SessionOrchestrator {
     }
 
     /// デタッチ Session ワーカーの 1 イベントを原子永続化・状態反映・`Ack` 送信する。
-    ///
-    /// `SessionTerminated` を受信した場合は `true` を返す。
     #[allow(clippy::too_many_arguments)]
     async fn process_worker_session_event(
         &self,
@@ -3086,13 +3248,29 @@ impl SessionOrchestrator {
         turn_in_progress: &Arc<AtomicBool>,
         turn_gate: &Arc<Mutex<()>>,
         active_turn_id: &Arc<StdMutex<Option<String>>>,
+        pending_send_turn_id: &Arc<StdMutex<Option<String>>>,
+        pending_send_settled: &Arc<Notify>,
         stopping: &Arc<AtomicBool>,
-    ) -> bool {
+    ) -> WorkerEventProcessOutcome {
         let worker_id = remote_worker.worker_id();
         let worker_seq = seq_ev.worker_seq;
         let created_at_ms = seq_ev.created_at_ms;
         let mut terminated = false;
         let mut should_ack = true;
+        let mut active_turn_finished = false;
+
+        if let WorkerSessionEvent::Normalized { ref event } = seq_ev.event
+            && let Some(ev_turn_id) = event.turn_id()
+        {
+            // R2 + R4: 対象 turn_id が send_turn 受理〜UserMessage 永続化中なら完了を待機し、
+            // UserMessage.seq_id < TextDelta/TurnFinished.seq_id の順序を保証する。
+            wait_for_pending_send_if_matches(
+                pending_send_turn_id,
+                pending_send_settled,
+                ev_turn_id,
+            )
+            .await;
+        }
 
         match seq_ev.event {
             WorkerSessionEvent::Normalized { event } => match &event {
@@ -3101,7 +3279,7 @@ impl SessionOrchestrator {
                 } => {
                     remote_worker.update_external_session_id(external_session_id.clone());
                     let ext_id = external_session_id.clone();
-                    if let Ok(Some(_)) = self
+                    match self
                         .events
                         .publish_worker_agent_event(
                             session_id,
@@ -3112,27 +3290,34 @@ impl SessionOrchestrator {
                         )
                         .await
                     {
-                        let _ = self
-                            .storage
-                            .bind_external_session_id(session_id, &ext_id, unix_time_ms())
-                            .await;
-                        if let Ok(Some(summary)) = self.storage.get_session(session_id).await {
+                        Ok(Some(_)) => {
                             let _ = self
-                                .events
-                                .publish_daemon_event(
-                                    Some(session_id),
-                                    DaemonEvent::SessionUpdated {
-                                        session: Box::new(summary),
-                                    },
-                                )
+                                .storage
+                                .bind_external_session_id(session_id, &ext_id, unix_time_ms())
                                 .await;
+                            if let Ok(Some(summary)) = self.storage.get_session(session_id).await {
+                                let _ = self
+                                    .events
+                                    .publish_daemon_event(
+                                        Some(session_id),
+                                        DaemonEvent::SessionUpdated {
+                                            session: Box::new(summary),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            remote_worker.client().close();
+                            return WorkerEventProcessOutcome::PersistFailedDisconnected;
                         }
                     }
                 }
                 NormalizedAgentEvent::TextDelta { turn_id, delta } => {
                     let turn_id_owned = turn_id.clone();
                     let delta_owned = delta.clone();
-                    if let Ok(Some(_)) = self
+                    match self
                         .events
                         .publish_worker_agent_event(
                             session_id,
@@ -3143,16 +3328,27 @@ impl SessionOrchestrator {
                         )
                         .await
                     {
-                        if let Some(buf) = assistant_buffers.get_mut(&turn_id_owned) {
-                            append_bounded_utf8(buf, &delta_owned, MAX_ASSISTANT_BUFFER_BYTES);
-                        } else if assistant_buffers.len() < MAX_ASSISTANT_BUFFER_ENTRIES {
-                            let mut buf = String::new();
-                            append_bounded_utf8(&mut buf, &delta_owned, MAX_ASSISTANT_BUFFER_BYTES);
-                            assistant_buffers.insert(turn_id_owned, buf);
-                            let _ = self
-                                .storage
-                                .touch_session_output(session_id, created_at_ms)
-                                .await;
+                        Ok(Some(_)) => {
+                            if let Some(buf) = assistant_buffers.get_mut(&turn_id_owned) {
+                                append_bounded_utf8(buf, &delta_owned, MAX_ASSISTANT_BUFFER_BYTES);
+                            } else if assistant_buffers.len() < MAX_ASSISTANT_BUFFER_ENTRIES {
+                                let mut buf = String::new();
+                                append_bounded_utf8(
+                                    &mut buf,
+                                    &delta_owned,
+                                    MAX_ASSISTANT_BUFFER_BYTES,
+                                );
+                                assistant_buffers.insert(turn_id_owned, buf);
+                                let _ = self
+                                    .storage
+                                    .touch_session_output(session_id, created_at_ms)
+                                    .await;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            remote_worker.client().close();
+                            return WorkerEventProcessOutcome::PersistFailedDisconnected;
                         }
                     }
                 }
@@ -3175,7 +3371,7 @@ impl SessionOrchestrator {
                     let payload_json_owned = payload_json.clone();
                     let options_owned = options.clone();
 
-                    if let Ok(Some(_)) = self
+                    match self
                         .events
                         .publish_worker_agent_event(
                             session_id,
@@ -3186,48 +3382,55 @@ impl SessionOrchestrator {
                         )
                         .await
                     {
-                        let lock = acquire_weak_lock(&self.attention_locks, session_id).await;
-                        let _guard = lock.lock().await;
+                        Ok(Some(_)) => {
+                            let lock = acquire_weak_lock(&self.attention_locks, session_id).await;
+                            let _guard = lock.lock().await;
 
-                        let blocked_downstream_count = self
-                            .storage
-                            .count_downstream_dependents(workspace_id, session_id)
+                            let blocked_downstream_count = self
+                                .storage
+                                .count_downstream_dependents(workspace_id, session_id)
+                                .await
+                                .unwrap_or(0);
+
+                            let item = AttentionItem {
+                                attention_id: attention_id_owned,
+                                workspace_id: workspace_id.to_owned(),
+                                session_id: session_id.to_owned(),
+                                turn_id: Some(turn_id_owned),
+                                kind: kind_val,
+                                status: AttentionStatus::Pending,
+                                title: title_owned,
+                                description: description_owned,
+                                payload_json: payload_json_owned,
+                                options: options_owned,
+                                blocked_downstream_count,
+                                resolution_summary: None,
+                                created_at_ms: unix_time_ms(),
+                                resolved_at_ms: None,
+                            };
+
+                            if let Ok(created) = retry_sqlite_busy(|| {
+                                let storage = self.storage.clone();
+                                let item = item.clone();
+                                async move { storage.create_attention_item(&item).await }
+                            })
                             .await
-                            .unwrap_or(0);
-
-                        let item = AttentionItem {
-                            attention_id: attention_id_owned,
-                            workspace_id: workspace_id.to_owned(),
-                            session_id: session_id.to_owned(),
-                            turn_id: Some(turn_id_owned),
-                            kind: kind_val,
-                            status: AttentionStatus::Pending,
-                            title: title_owned,
-                            description: description_owned,
-                            payload_json: payload_json_owned,
-                            options: options_owned,
-                            blocked_downstream_count,
-                            resolution_summary: None,
-                            created_at_ms: unix_time_ms(),
-                            resolved_at_ms: None,
-                        };
-
-                        if let Ok(created) = retry_sqlite_busy(|| {
-                            let storage = self.storage.clone();
-                            let item = item.clone();
-                            async move { storage.create_attention_item(&item).await }
-                        })
-                        .await
-                        {
-                            let _ = self
-                                .events
-                                .publish_daemon_event(
-                                    Some(session_id),
-                                    DaemonEvent::AttentionCreated {
-                                        item: Box::new(created),
-                                    },
-                                )
-                                .await;
+                            {
+                                let _ = self
+                                    .events
+                                    .publish_daemon_event(
+                                        Some(session_id),
+                                        DaemonEvent::AttentionCreated {
+                                            item: Box::new(created),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            remote_worker.client().close();
+                            return WorkerEventProcessOutcome::PersistFailedDisconnected;
                         }
                     }
                 }
@@ -3238,7 +3441,7 @@ impl SessionOrchestrator {
                     let child_id = child_session_id.clone();
                     let label = role.clone();
 
-                    if let Ok(Some(_)) = self
+                    match self
                         .events
                         .publish_worker_agent_event(
                             session_id,
@@ -3248,46 +3451,56 @@ impl SessionOrchestrator {
                             event,
                         )
                         .await
-                        && child_id != session_id
-                        && let Ok(Some(child_session)) = self.storage.get_session(&child_id).await
-                        && child_session.workspace_id == workspace_id
                     {
-                        let edge = WorkflowEdge {
-                            edge_id: new_id("edge"),
-                            workspace_id: workspace_id.to_owned(),
-                            source_node_id: session_id.to_owned(),
-                            target_node_id: child_id.clone(),
-                            kind: WorkflowEdgeKind::ParentChild,
-                            label,
-                            created_at_ms: unix_time_ms(),
-                        };
-                        if retry_sqlite_busy(|| {
-                            let storage = self.storage.clone();
-                            let edge = edge.clone();
-                            let src = session_id.to_owned();
-                            let dst = child_id.clone();
-                            async move {
-                                storage
-                                    .upsert_workflow_edge(&edge, Some(&src), Some(&dst))
-                                    .await
+                        Ok(Some(_)) => {
+                            if child_id != session_id
+                                && let Ok(Some(child_session)) =
+                                    self.storage.get_session(&child_id).await
+                                && child_session.workspace_id == workspace_id
+                            {
+                                let edge = WorkflowEdge {
+                                    edge_id: new_id("edge"),
+                                    workspace_id: workspace_id.to_owned(),
+                                    source_node_id: session_id.to_owned(),
+                                    target_node_id: child_id.clone(),
+                                    kind: WorkflowEdgeKind::ParentChild,
+                                    label,
+                                    created_at_ms: unix_time_ms(),
+                                };
+                                if retry_sqlite_busy(|| {
+                                    let storage = self.storage.clone();
+                                    let edge = edge.clone();
+                                    let src = session_id.to_owned();
+                                    let dst = child_id.clone();
+                                    async move {
+                                        storage
+                                            .upsert_workflow_edge(&edge, Some(&src), Some(&dst))
+                                            .await
+                                    }
+                                })
+                                .await
+                                .is_ok()
+                                {
+                                    let _ = recompute_and_emit_blocked_counts_inner(
+                                        &self.storage,
+                                        &self.events,
+                                        &self.attention_locks,
+                                        workspace_id,
+                                    )
+                                    .await;
+                                }
                             }
-                        })
-                        .await
-                        .is_ok()
-                        {
-                            let _ = recompute_and_emit_blocked_counts_inner(
-                                &self.storage,
-                                &self.events,
-                                &self.attention_locks,
-                                workspace_id,
-                            )
-                            .await;
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            remote_worker.client().close();
+                            return WorkerEventProcessOutcome::PersistFailedDisconnected;
                         }
                     }
                 }
                 NormalizedAgentEvent::SessionError { code, message } => {
                     let err_text = format!("{code}: {message}");
-                    if let Ok(Some(_)) = self
+                    match self
                         .events
                         .publish_worker_agent_event(
                             session_id,
@@ -3298,7 +3511,14 @@ impl SessionOrchestrator {
                         )
                         .await
                     {
-                        *last_error_msg = Some(err_text);
+                        Ok(Some(_)) => {
+                            *last_error_msg = Some(err_text);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            remote_worker.client().close();
+                            return WorkerEventProcessOutcome::PersistFailedDisconnected;
+                        }
                     }
                 }
                 NormalizedAgentEvent::TurnFinished {
@@ -3314,27 +3534,6 @@ impl SessionOrchestrator {
                         TurnStopReason::Completed => "turn finished",
                     };
 
-                    let is_stopping = stopping.load(Ordering::Acquire);
-                    let status_update = if !is_stopping {
-                        let (next_status, next_error) = match stop {
-                            TurnStopReason::Completed | TurnStopReason::Cancelled => {
-                                *last_error_msg = None;
-                                (SessionStatus::Idle, None)
-                            }
-                            TurnStopReason::Error => (
-                                SessionStatus::Error,
-                                Some(
-                                    last_error_msg
-                                        .take()
-                                        .unwrap_or_else(|| "turn failed".to_owned()),
-                                ),
-                            ),
-                        };
-                        Some((next_status, next_error))
-                    } else {
-                        None
-                    };
-
                     // 重複リプレイ時は DB の last_acked_worker_seq を事前確認し、副作用を完全にスキップする。
                     let already_processed = self
                         .storage
@@ -3344,82 +3543,158 @@ impl SessionOrchestrator {
                         .flatten()
                         .is_some_and(|(_, acked_seq, _)| worker_seq <= acked_seq);
                     if already_processed {
+                        let _turn_gate = turn_gate.lock().await;
                         assistant_buffers.remove(&turn_id_owned);
-                        *active_turn_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        let mut active_guard =
+                            active_turn_id.lock().unwrap_or_else(|e| e.into_inner());
+                        let matched_active =
+                            active_guard.as_deref() == Some(turn_id_owned.as_str());
+                        if matched_active {
+                            *active_guard = None;
+                        }
+                        let pending_mismatch = pending_send_turn_id
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_deref()
+                            .is_some_and(|pending| pending != turn_id_owned.as_str());
+                        if matched_active && !pending_mismatch {
+                            turn_in_progress.store(false, Ordering::Release);
+                        }
                     } else {
-                        // TurnFinished / SessionStatus::Idle が観測された瞬間に FTS5 検索可能となるよう、
-                        // ステータス確定・WS 配信より先に session_messages へ永続化する。
                         let pending_assistant_content = assistant_buffers
-                            .remove(&turn_id_owned)
-                            .filter(|c| !c.is_empty());
-                        if let Some(ref content) = pending_assistant_content {
-                            let msg_seq = self.events.current_seq_id().saturating_add(1);
-                            let output_ts = unix_time_ms();
-                            let _ = self
-                                .storage
-                                .insert_session_message(
-                                    session_id,
-                                    &turn_id_owned,
-                                    "assistant",
-                                    content,
-                                    msg_seq,
-                                    output_ts,
-                                )
-                                .await;
-                            let _ = self
-                                .storage
-                                .touch_session_output(session_id, output_ts)
-                                .await;
-                        }
+                            .get(&turn_id_owned)
+                            .filter(|c| !c.is_empty())
+                            .cloned();
 
-                        let keep_reply_as_turn = stop == TurnStopReason::Completed;
-                        expire_session_attentions_inner(
-                            &self.storage,
-                            &self.events,
-                            &self.attention_locks,
-                            self.sql_approval_context.as_ref(),
-                            session_id,
-                            expire_reason,
-                            false,
-                            keep_reply_as_turn,
-                        )
-                        .await;
-
-                        if stop == TurnStopReason::Completed
-                            && let Some(ref content) = pending_assistant_content
-                        {
-                            maybe_create_assistant_request_attention(
-                                &self.storage,
-                                &self.events,
-                                &self.attention_locks,
-                                session_id,
-                                &turn_id_owned,
-                                content,
-                            )
-                            .await;
-                        }
-
-                        let _finalized = {
+                        // R1 + R2: turn_gate 下で active_turn_id / pending_send_turn_id と厳密照合し、
+                        // 単一トランザクションで TurnFinished + assistant メッセージ冪等保存 + 状態更新を実行する。
+                        let finalize_outcome = {
                             let _turn_gate = turn_gate.lock().await;
-                            *active_turn_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            self.events
+                            let current_active = active_turn_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let pending_send = pending_send_turn_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let is_stale_turn = current_active
+                                .as_deref()
+                                .is_some_and(|cur| cur != turn_id_owned.as_str())
+                                || pending_send
+                                    .as_deref()
+                                    .is_some_and(|pending| pending != turn_id_owned.as_str());
+
+                            let is_stopping = stopping.load(Ordering::Acquire);
+                            let status_update = if !is_stale_turn && !is_stopping {
+                                let (next_status, next_error) = match stop {
+                                    TurnStopReason::Completed | TurnStopReason::Cancelled => {
+                                        (SessionStatus::Idle, None)
+                                    }
+                                    TurnStopReason::Error => (
+                                        SessionStatus::Error,
+                                        Some(
+                                            last_error_msg
+                                                .clone()
+                                                .unwrap_or_else(|| "turn failed".to_owned()),
+                                        ),
+                                    ),
+                                };
+                                Some((next_status, next_error))
+                            } else {
+                                None
+                            };
+
+                            let res = self
+                                .events
                                 .finalize_worker_turn_and_publish(
                                     session_id,
                                     worker_id,
                                     worker_seq,
                                     created_at_ms,
                                     event,
+                                    if is_stale_turn {
+                                        None
+                                    } else {
+                                        Some(turn_id_owned.as_str())
+                                    },
                                     status_update
                                         .as_ref()
                                         .map(|(status, err)| (*status, err.as_deref())),
-                                    turn_in_progress,
+                                    pending_assistant_content.as_deref(),
+                                    !is_stale_turn,
+                                    if is_stale_turn {
+                                        None
+                                    } else {
+                                        Some(turn_in_progress.as_ref())
+                                    },
                                 )
-                                .await
+                                .await;
+
+                            match res {
+                                Ok(env_opt) => {
+                                    assistant_buffers.remove(&turn_id_owned);
+                                    if !is_stale_turn {
+                                        *last_error_msg = None;
+                                        let mut active_guard = active_turn_id
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if active_guard.as_deref() == Some(turn_id_owned.as_str()) {
+                                            *active_guard = None;
+                                        }
+                                        active_turn_finished = true;
+                                    }
+                                    Ok((env_opt.is_some(), is_stale_turn))
+                                }
+                                Err(err) => Err(err),
+                            }
                         };
+
+                        match finalize_outcome {
+                            Ok((inserted, is_stale_turn)) => {
+                                if inserted {
+                                    let keep_reply_as_turn = stop == TurnStopReason::Completed;
+                                    expire_session_attentions_inner(
+                                        &self.storage,
+                                        &self.events,
+                                        &self.attention_locks,
+                                        self.sql_approval_context.as_ref(),
+                                        session_id,
+                                        expire_reason,
+                                        false,
+                                        keep_reply_as_turn,
+                                        Some(&turn_id_owned),
+                                        !is_stale_turn,
+                                    )
+                                    .await;
+
+                                    if !is_stale_turn
+                                        && stop == TurnStopReason::Completed
+                                        && let Some(ref content) = pending_assistant_content
+                                    {
+                                        maybe_create_assistant_request_attention(
+                                            &self.storage,
+                                            &self.events,
+                                            &self.attention_locks,
+                                            session_id,
+                                            &turn_id_owned,
+                                            content,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                // R1: DB 永続化失敗時は ACK せず、後続 seq による累積 ACK 追い越しを
+                                // 防ぐため IPC 接続を閉じて未 ACK イベントをワーカー側リングバッファに保全する。
+                                remote_worker.client().close();
+                                return WorkerEventProcessOutcome::PersistFailedDisconnected;
+                            }
+                        }
                     }
                 }
                 _ => {
-                    let _ = self
+                    if self
                         .events
                         .publish_worker_agent_event(
                             session_id,
@@ -3428,7 +3703,12 @@ impl SessionOrchestrator {
                             created_at_ms,
                             event,
                         )
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        remote_worker.client().close();
+                        return WorkerEventProcessOutcome::PersistFailedDisconnected;
+                    }
                 }
             },
             WorkerSessionEvent::CompactionRecorded { mut record } => {
@@ -3456,7 +3736,13 @@ impl SessionOrchestrator {
         if should_ack {
             let _ = remote_worker.client().ack(worker_seq).await;
         }
-        terminated
+        if terminated {
+            WorkerEventProcessOutcome::Terminated
+        } else {
+            WorkerEventProcessOutcome::Continue {
+                active_turn_finished,
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3464,12 +3750,14 @@ impl SessionOrchestrator {
         &self,
         workspace_id: String,
         session_id: String,
-        remote_worker: Arc<RemoteWorkerLiveSession>,
+        mut remote_worker: Arc<RemoteWorkerLiveSession>,
         mut worker_event_rx: mpsc::UnboundedReceiver<WorkerClientEvent>,
         entry_weak: Weak<ActiveSessionEntry>,
         turn_in_progress: Arc<AtomicBool>,
         turn_gate: Arc<Mutex<()>>,
         active_turn_id: Arc<StdMutex<Option<String>>>,
+        pending_send_turn_id: Arc<StdMutex<Option<String>>>,
+        pending_send_settled: Arc<Notify>,
         stopping: Arc<AtomicBool>,
         detaching: Arc<AtomicBool>,
         idle_generation: Arc<AtomicU64>,
@@ -3485,50 +3773,151 @@ impl SessionOrchestrator {
         let sql_approval_context = self.sql_approval_context.clone();
 
         tokio::spawn(async move {
-            while let Some(ev) = worker_event_rx.recv().await {
-                match ev {
-                    WorkerClientEvent::SessionEvent(seq_ev) => {
-                        let is_turn_finished = matches!(
-                            &seq_ev.event,
-                            WorkerSessionEvent::Normalized {
-                                event: NormalizedAgentEvent::TurnFinished { .. }
+            const PERSIST_RECOVERY_MAX_ATTEMPTS: usize = 20;
+            const PERSIST_RECOVERY_INITIAL_BACKOFF_MS: u64 = 50;
+            const PERSIST_RECOVERY_MAX_BACKOFF_MS: u64 = 2_000;
+
+            'reconnect: loop {
+                let mut persist_failed = false;
+                while let Some(ev) = worker_event_rx.recv().await {
+                    match ev {
+                        WorkerClientEvent::SessionEvent(seq_ev) => {
+                            match orchestrator
+                                .process_worker_session_event(
+                                    &workspace_id,
+                                    &session_id,
+                                    &remote_worker,
+                                    seq_ev,
+                                    &mut assistant_buffers,
+                                    &mut last_error_msg,
+                                    &turn_in_progress,
+                                    &turn_gate,
+                                    &active_turn_id,
+                                    &pending_send_turn_id,
+                                    &pending_send_settled,
+                                    &stopping,
+                                )
+                                .await
+                            {
+                                WorkerEventProcessOutcome::Continue {
+                                    active_turn_finished,
+                                } => {
+                                    if active_turn_finished && !stopping.load(Ordering::Acquire) {
+                                        orchestrator.schedule_idle_worker_retirement(
+                                            session_id.clone(),
+                                            entry_weak.clone(),
+                                            Arc::clone(&idle_generation),
+                                        );
+                                    }
+                                }
+                                WorkerEventProcessOutcome::Terminated => {
+                                    break;
+                                }
+                                WorkerEventProcessOutcome::PersistFailedDisconnected => {
+                                    persist_failed = true;
+                                    break;
+                                }
                             }
-                        );
-                        let terminated = orchestrator
-                            .process_worker_session_event(
-                                &workspace_id,
-                                &session_id,
-                                &remote_worker,
-                                seq_ev,
-                                &mut assistant_buffers,
-                                &mut last_error_msg,
-                                &turn_in_progress,
-                                &turn_gate,
-                                &active_turn_id,
-                                &stopping,
-                            )
-                            .await;
-                        if is_turn_finished && !terminated && !stopping.load(Ordering::Acquire) {
-                            orchestrator.schedule_idle_worker_retirement(
-                                session_id.clone(),
-                                entry_weak.clone(),
-                                Arc::clone(&idle_generation),
-                            );
                         }
-                        if terminated {
+                        WorkerClientEvent::Disconnected => {
                             break;
                         }
+                        WorkerClientEvent::PtyChunk { .. }
+                        | WorkerClientEvent::PtyExited { .. } => {}
                     }
-                    WorkerClientEvent::Disconnected => {
+                }
+
+                // `preserve_workers: true` デタッチ終了時はワーカーも DB 状態もそのまま保持して抜ける。
+                if detaching.load(Ordering::Acquire) {
+                    return;
+                }
+
+                // R1: DB 永続化失敗による意図的切断時は、turn_in_progress=true / active_turn_id を
+                // 保持したまま指数バックオフで既存ワーカーへ再接続し、未 ACK リプレイで自動復旧する。
+                if persist_failed {
+                    if stopping.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(worker_dir) = remote_worker.worker_dir().map(Path::to_path_buf) else {
+                        break 'reconnect;
+                    };
+                    let mut backoff_ms = PERSIST_RECOVERY_INITIAL_BACKOFF_MS;
+                    let mut reconnected = false;
+                    for _ in 0..PERSIST_RECOVERY_MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(PERSIST_RECOVERY_MAX_BACKOFF_MS);
+
+                        if detaching.load(Ordering::Acquire) || stopping.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let Some(entry) = entry_weak.upgrade() else {
+                            return;
+                        };
+                        if !is_worker_pid_alive(remote_worker.worker_pid()) {
+                            break;
+                        }
+                        let Ok(cursor) = storage.get_session_worker_cursor(&session_id).await
+                        else {
+                            continue;
+                        };
+                        let Some((bound_worker_id, last_acked_worker_seq, _)) = cursor else {
+                            break;
+                        };
+                        if bound_worker_id.as_deref() != Some(remote_worker.worker_id()) {
+                            // 別ワーカーへ切り替わっているかバインド解除済みなら再接続不能
+                            continue;
+                        }
+                        let callback_handler = orchestrator.build_callback_handler();
+                        let Ok((client, attach_info, next_rx)) =
+                            WorkerClient::attach_existing_worker(
+                                &worker_dir,
+                                last_acked_worker_seq,
+                                Some(callback_handler),
+                            )
+                            .await
+                        else {
+                            continue;
+                        };
+
+                        let client = Arc::new(client);
+                        let snap = attach_info.session_snapshot().unwrap_or_default();
+                        let worker_pid = snap.worker_pid.max(client.worker_pid());
+                        if entry.driver_id == BUILTIN_HARNESS_DRIVER_ID {
+                            if let Some(ctx) = orchestrator.worker_ctx.as_ref() {
+                                let secrets = orchestrator.collect_secret_sync_entries(ctx).await;
+                                let _ = client.sync_secrets(secrets).await;
+                            }
+                            let roots = orchestrator.collect_workspace_roots_map().await;
+                            let _ = client.sync_workspace_roots(roots).await;
+                        }
+
+                        let next_remote = Arc::new(RemoteWorkerLiveSession::new(
+                            session_id.clone(),
+                            remote_worker.worker_id().to_owned(),
+                            Some(worker_dir.clone()),
+                            worker_pid,
+                            remote_worker.runtime_key().to_owned(),
+                            Arc::clone(&client),
+                            snap.external_session_id
+                                .clone()
+                                .or_else(|| remote_worker.external_session_id()),
+                            snap.tracked_pids,
+                        ));
+                        let live_arc: Arc<dyn LiveSession> =
+                            Arc::clone(&next_remote) as Arc<dyn LiveSession>;
+                        entry.set_remote_worker(Arc::clone(&next_remote));
+                        entry.set_live(live_arc);
+                        remote_worker = next_remote;
+                        worker_event_rx = next_rx;
+                        reconnected = true;
                         break;
                     }
-                    WorkerClientEvent::PtyChunk { .. } | WorkerClientEvent::PtyExited { .. } => {}
+                    if reconnected {
+                        continue 'reconnect;
+                    }
                 }
-            }
 
-            // `preserve_workers: true` デタッチ終了時はワーカーも DB 状態もそのまま保持して抜ける。
-            if detaching.load(Ordering::Acquire) {
-                return;
+                break 'reconnect;
             }
 
             let runtime_key = remote_worker.runtime_key().to_owned();
@@ -3573,6 +3962,8 @@ impl SessionOrchestrator {
                     UNEXPECTED_TERMINATION_ERROR,
                     false,
                     !has_active_turn,
+                    None,
+                    true,
                 )
                 .await;
 
@@ -3640,11 +4031,14 @@ impl SessionOrchestrator {
                             .finalize_turn_and_publish(
                                 &session_id,
                                 NormalizedAgentEvent::TurnFinished {
-                                    turn_id: tid,
+                                    turn_id: tid.clone(),
                                     stop_reason: TurnStopReason::Error,
                                 },
+                                Some(&tid),
                                 Some((SessionStatus::Error, Some(&error_msg))),
-                                &turn_in_progress,
+                                None,
+                                false,
+                                Some(&turn_in_progress),
                             )
                             .await;
                     } else if turn_in_progress.swap(false, Ordering::AcqRel) {
@@ -3694,6 +4088,8 @@ impl SessionOrchestrator {
         turn_in_progress: Arc<AtomicBool>,
         turn_gate: Arc<Mutex<()>>,
         active_turn_id: Arc<StdMutex<Option<String>>>,
+        pending_send_turn_id: Arc<StdMutex<Option<String>>>,
+        pending_send_settled: Arc<Notify>,
         stopping: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         let storage = self.storage.clone();
@@ -3708,6 +4104,16 @@ impl SessionOrchestrator {
             let mut last_error_msg: Option<String> = None;
 
             while let Some(event) = event_rx.recv().await {
+                if let Some(ev_turn_id) = event.turn_id() {
+                    // R2 + R4: 対象 turn_id が send_turn 受理〜UserMessage 永続化中なら完了を待機し、
+                    // UserMessage.seq_id < TextDelta/TurnFinished.seq_id の順序を保証する。
+                    wait_for_pending_send_if_matches(
+                        &pending_send_turn_id,
+                        &pending_send_settled,
+                        ev_turn_id,
+                    )
+                    .await;
+                }
                 match &event {
                     NormalizedAgentEvent::ExternalSessionBound {
                         external_session_id,
@@ -3869,95 +4275,125 @@ impl SessionOrchestrator {
                         let turn_id_owned = turn_id.clone();
                         let stop = *stop_reason;
 
-                        let pending_assistant_content = assistant_buffers
-                            .remove(&turn_id_owned)
-                            .filter(|c| !c.is_empty());
-                        if let Some(ref content) = pending_assistant_content {
-                            let msg_seq = events.current_seq_id().saturating_add(1);
-                            let output_ts = unix_time_ms();
-                            let _ = storage
-                                .insert_session_message(
-                                    &session_id,
-                                    &turn_id_owned,
-                                    "assistant",
-                                    content,
-                                    msg_seq,
-                                    output_ts,
-                                )
-                                .await;
-                            let _ = storage.touch_session_output(&session_id, output_ts).await;
-                        }
-
                         let expire_reason = match stop {
                             TurnStopReason::Cancelled => "turn cancelled",
                             TurnStopReason::Error => "turn failed",
                             TurnStopReason::Completed => "turn finished",
                         };
-                        let keep_reply_as_turn = stop == TurnStopReason::Completed;
-                        expire_session_attentions_inner(
-                            &storage,
-                            &events,
-                            &attention_locks,
-                            sql_approval_context.as_ref(),
-                            &session_id,
-                            expire_reason,
-                            false,
-                            keep_reply_as_turn,
-                        )
-                        .await;
 
-                        if stop == TurnStopReason::Completed
-                            && let Some(ref content) = pending_assistant_content
-                        {
-                            maybe_create_assistant_request_attention(
-                                &storage,
-                                &events,
-                                &attention_locks,
-                                &session_id,
-                                &turn_id_owned,
-                                content,
-                            )
-                            .await;
-                        }
+                        let pending_assistant_content = assistant_buffers
+                            .get(&turn_id_owned)
+                            .filter(|c| !c.is_empty())
+                            .cloned();
 
-                        let is_stopping = stopping.load(Ordering::Acquire);
-                        let status_update = if !is_stopping {
-                            let (next_status, next_error) = match stop {
-                                TurnStopReason::Completed | TurnStopReason::Cancelled => {
-                                    last_error_msg = None;
-                                    (SessionStatus::Idle, None)
-                                }
-                                TurnStopReason::Error => (
-                                    SessionStatus::Error,
-                                    Some(
-                                        last_error_msg
-                                            .take()
-                                            .unwrap_or_else(|| "turn failed".to_owned()),
-                                    ),
-                                ),
-                            };
-                            Some((next_status, next_error))
-                        } else {
-                            None
-                        };
-
-                        // per-session turn_gate → events.publisher の一方向ロック順序で
-                        // TurnFinished 永続化 → SessionStatus 更新 → turn_in_progress 解放 → WS 配信を
-                        // 厳密に直列化し、SQLite ポーリングや WS 経由で完了を観測した直後の
-                        // 次ターン送信との Conflict 競合および状態上書きを構造的に防止する。
-                        {
+                        // R1 + R2: per-session turn_gate 下で active_turn_id / pending_send_turn_id と
+                        // 厳密照合し、単一トランザクションで TurnFinished + assistant メッセージ冪等保存 + 状態更新を実行する。
+                        let finalize_outcome = {
                             let _turn_gate = turn_gate.lock().await;
-                            *active_turn_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            let _ = events
+                            let current_active = active_turn_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let pending_send = pending_send_turn_id
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let is_stale_turn = current_active
+                                .as_deref()
+                                .is_some_and(|cur| cur != turn_id_owned.as_str())
+                                || pending_send
+                                    .as_deref()
+                                    .is_some_and(|pending| pending != turn_id_owned.as_str());
+
+                            let is_stopping = stopping.load(Ordering::Acquire);
+                            let status_update = if !is_stale_turn && !is_stopping {
+                                let (next_status, next_error) = match stop {
+                                    TurnStopReason::Completed | TurnStopReason::Cancelled => {
+                                        (SessionStatus::Idle, None)
+                                    }
+                                    TurnStopReason::Error => (
+                                        SessionStatus::Error,
+                                        Some(
+                                            last_error_msg
+                                                .clone()
+                                                .unwrap_or_else(|| "turn failed".to_owned()),
+                                        ),
+                                    ),
+                                };
+                                Some((next_status, next_error))
+                            } else {
+                                None
+                            };
+
+                            match events
                                 .finalize_turn_and_publish(
                                     &session_id,
                                     event,
+                                    if is_stale_turn {
+                                        None
+                                    } else {
+                                        Some(turn_id_owned.as_str())
+                                    },
                                     status_update
                                         .as_ref()
                                         .map(|(status, err)| (*status, err.as_deref())),
-                                    &turn_in_progress,
+                                    pending_assistant_content.as_deref(),
+                                    !is_stale_turn,
+                                    if is_stale_turn {
+                                        None
+                                    } else {
+                                        Some(turn_in_progress.as_ref())
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    assistant_buffers.remove(&turn_id_owned);
+                                    if !is_stale_turn {
+                                        last_error_msg = None;
+                                        let mut active_guard = active_turn_id
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if active_guard.as_deref() == Some(turn_id_owned.as_str()) {
+                                            *active_guard = None;
+                                        }
+                                    }
+                                    Ok(is_stale_turn)
+                                }
+                                Err(err) => Err(err),
+                            }
+                        };
+
+                        if let Ok(is_stale_turn) = finalize_outcome {
+                            let keep_reply_as_turn = stop == TurnStopReason::Completed;
+                            expire_session_attentions_inner(
+                                &storage,
+                                &events,
+                                &attention_locks,
+                                sql_approval_context.as_ref(),
+                                &session_id,
+                                expire_reason,
+                                false,
+                                keep_reply_as_turn,
+                                Some(&turn_id_owned),
+                                !is_stale_turn,
+                            )
+                            .await;
+
+                            if !is_stale_turn
+                                && stop == TurnStopReason::Completed
+                                && let Some(ref content) = pending_assistant_content
+                            {
+                                maybe_create_assistant_request_attention(
+                                    &storage,
+                                    &events,
+                                    &attention_locks,
+                                    &session_id,
+                                    &turn_id_owned,
+                                    content,
                                 )
                                 .await;
+                            }
                         }
                     }
                     _ => {
@@ -3991,6 +4427,8 @@ impl SessionOrchestrator {
                     UNEXPECTED_TERMINATION_ERROR,
                     false,
                     !has_active_turn,
+                    None,
+                    true,
                 )
                 .await;
 
@@ -4055,11 +4493,14 @@ impl SessionOrchestrator {
                             .finalize_turn_and_publish(
                                 &session_id,
                                 NormalizedAgentEvent::TurnFinished {
-                                    turn_id: tid,
+                                    turn_id: tid.clone(),
                                     stop_reason: TurnStopReason::Error,
                                 },
+                                Some(&tid),
                                 Some((SessionStatus::Error, Some(&error_msg))),
-                                &turn_in_progress,
+                                None,
+                                false,
+                                Some(&turn_in_progress),
                             )
                             .await;
                     } else if turn_in_progress.swap(false, Ordering::AcqRel) {
@@ -4212,6 +4653,8 @@ async fn expire_session_attentions_inner(
     reason: &str,
     include_persistent_tasks: bool,
     keep_reply_as_turn: bool,
+    target_turn_id: Option<&str>,
+    include_unscoped_turn: bool,
 ) {
     let lock = acquire_weak_lock(attention_locks, session_id).await;
     let _guard = lock.lock().await;
@@ -4220,12 +4663,14 @@ async fn expire_session_attentions_inner(
         let storage = storage.clone();
         async move {
             storage
-                .expire_pending_attentions_with_policy(
+                .expire_pending_attentions_with_policy_and_turn(
                     session_id,
                     now,
                     reason,
                     include_persistent_tasks,
                     keep_reply_as_turn,
+                    target_turn_id,
+                    include_unscoped_turn,
                 )
                 .await
         }
@@ -4250,6 +4695,93 @@ async fn expire_session_attentions_inner(
                 )
                 .await;
         }
+    }
+}
+
+enum WorkerEventProcessOutcome {
+    Continue { active_turn_finished: bool },
+    Terminated,
+    PersistFailedDisconnected,
+}
+
+/// `send_turn` のドライバー受理〜`UserMessage` 永続化・`active_turn_id` 設定区間を追跡し、
+/// 終了・早期 return・パニック時に確実に解除と待機コンシューマ起床を行う RAII ガード。
+struct PendingSendGuard {
+    pending_send_turn_id: Arc<StdMutex<Option<String>>>,
+    pending_send_settled: Arc<Notify>,
+    armed: bool,
+}
+
+impl PendingSendGuard {
+    fn new(
+        pending_send_turn_id: Arc<StdMutex<Option<String>>>,
+        pending_send_settled: Arc<Notify>,
+        turn_id: String,
+    ) -> Self {
+        *pending_send_turn_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(turn_id);
+        Self {
+            pending_send_turn_id,
+            pending_send_settled,
+            armed: true,
+        }
+    }
+
+    fn settle(mut self) {
+        self.clear();
+        self.armed = false;
+    }
+
+    fn clear(&self) {
+        *self
+            .pending_send_turn_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.pending_send_settled.notify_waiters();
+    }
+}
+
+impl Drop for PendingSendGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.clear();
+        }
+    }
+}
+
+async fn wait_for_pending_send_if_matches(
+    pending_send_turn_id: &Arc<StdMutex<Option<String>>>,
+    pending_send_settled: &Arc<Notify>,
+    turn_id: &str,
+) {
+    loop {
+        let notified = pending_send_settled.notified();
+        let matches = pending_send_turn_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(turn_id);
+        if !matches {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// `live.send_turn` の失敗が実行中競合（未 shutdown の `InvalidState` / `Conflict`）か判定する。
+fn is_driver_busy_conflict(err: &DriverError) -> bool {
+    match err {
+        DriverError::InvalidState(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            !(lower.contains("shut down")
+                || lower.contains("shutdown")
+                || lower.contains("closed")
+                || lower.contains("terminated")
+                || lower.contains("stopped"))
+        }
+        DriverError::Coded { code, .. } => *code == ErrorCode::Conflict,
+        _ => false,
     }
 }
 
@@ -5621,6 +6153,1086 @@ mod tests {
             .expect("list top after");
         assert_eq!(top_after.len(), 1);
 
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn r1_event_busのturn完了永続化失敗時はturn_in_progressを解放しない() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let events = EventBus::new(storage.clone(), 0);
+        let ws = nexum_contracts::WorkspaceRecord {
+            workspace_id: "ws_r1".to_owned(),
+            name: "WS R1".to_owned(),
+            root_path: "/repos/ws-r1".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws-r1".to_owned(),
+        };
+        let ses = SessionSummary {
+            session_id: "ses_r1".to_owned(),
+            workspace_id: "ws_r1".to_owned(),
+            driver_id: "mock".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "R1".to_owned(),
+            status: SessionStatus::Running,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage
+            .create_session(&ses, &target, None, None)
+            .await
+            .expect("create session");
+        storage
+            .bind_session_worker("ses_r1", Some("wrk_real"), 10)
+            .await
+            .expect("bind worker");
+
+        let flag = AtomicBool::new(true);
+        // ワーカー ID 不一致で DB コミット失敗 -> turn_in_progress は true のまま維持される
+        let err = events
+            .finalize_worker_turn_and_publish(
+                "ses_r1",
+                "wrk_wrong",
+                1,
+                100,
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id: "turn_1".to_owned(),
+                    stop_reason: TurnStopReason::Completed,
+                },
+                Some("turn_1"),
+                Some((SessionStatus::Idle, None)),
+                None,
+                true,
+                Some(&flag),
+            )
+            .await
+            .expect_err("mismatched worker must fail");
+        assert!(matches!(err, StorageError::Conflict(_)));
+        assert!(
+            flag.load(Ordering::Acquire),
+            "turn_in_progress must remain true on worker DB commit failure"
+        );
+
+        // インプロセス経路でも DB コミット失敗（存在しない session_id の FK 違反）で解放しない
+        let inproc_err = events
+            .finalize_turn_and_publish(
+                "ses_missing",
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id: "turn_1".to_owned(),
+                    stop_reason: TurnStopReason::Completed,
+                },
+                Some("turn_1"),
+                Some((SessionStatus::Idle, None)),
+                None,
+                true,
+                Some(&flag),
+            )
+            .await
+            .expect_err("missing session must fail");
+        let _ = inproc_err;
+        assert!(
+            flag.load(Ordering::Acquire),
+            "turn_in_progress must remain true on in-process DB commit failure"
+        );
+
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn r2_旧ターンの遅延turn_finished到着で進行中ターン状態とattentionが破壊されない() {
+        struct StaleTurnTestLive {
+            tx: mpsc::Sender<NormalizedAgentEvent>,
+        }
+        impl LiveSession for StaleTurnTestLive {
+            fn external_session_id(&self) -> Option<String> {
+                None
+            }
+            fn send_turn(
+                &self,
+                input: DriverTurnInput,
+            ) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                let tx = self.tx.clone();
+                Box::pin(async move {
+                    // 進行中ターン (input.turn_id) の Pending Attention を起票した上で、
+                    // 旧ターン (turn_old) の遅延 TextDelta と TurnFinished を送出する。
+                    let _ = tx
+                        .send(NormalizedAgentEvent::AttentionRequired {
+                            turn_id: input.turn_id.clone(),
+                            attention_id: "att_current_turn".to_owned(),
+                            reason: "approval needed".to_owned(),
+                            kind: Some(AttentionKind::ToolApproval),
+                            title: Some("Current Turn Approval".to_owned()),
+                            description: None,
+                            payload_json: None,
+                            options: Vec::new(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(NormalizedAgentEvent::TextDelta {
+                            turn_id: "turn_old".to_owned(),
+                            delta: "stale turn output text".to_owned(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(NormalizedAgentEvent::TurnFinished {
+                            turn_id: "turn_old".to_owned(),
+                            stop_reason: TurnStopReason::Completed,
+                        })
+                        .await;
+                    Ok(())
+                })
+            }
+            fn cancel_turn(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn shutdown(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct StaleTurnTestDriver;
+        impl nexum_core::driver::AgentDriver for StaleTurnTestDriver {
+            fn driver_id(&self) -> &str {
+                "stale-turn-test"
+            }
+            fn display_name(&self) -> &str {
+                "Stale Turn Test"
+            }
+            fn capabilities(&self) -> nexum_contracts::DriverCapabilities {
+                nexum_contracts::DriverCapabilities {
+                    supports_streaming: true,
+                    supports_native_resume: false,
+                    supports_fork_session: false,
+                    supports_cancel: true,
+                    supports_remote_target: false,
+                    auth_layer: nexum_contracts::AuthLayer::Mock,
+                    supports_mid_turn_steer: false,
+                }
+            }
+            fn check_availability(
+                &self,
+            ) -> nexum_core::driver::BoxFuture<'_, nexum_contracts::DriverAvailability>
+            {
+                Box::pin(async {
+                    nexum_contracts::DriverAvailability {
+                        available: true,
+                        resolved_command: Some("builtin:stale-turn-test".to_owned()),
+                        reason: None,
+                    }
+                })
+            }
+            fn start_session(
+                &self,
+                _spec: SessionStartSpec,
+                event_tx: mpsc::Sender<NormalizedAgentEvent>,
+            ) -> nexum_core::driver::BoxFuture<'_, Result<Arc<dyn LiveSession>, DriverError>>
+            {
+                Box::pin(async move {
+                    Ok(Arc::new(StaleTurnTestLive { tx: event_tx }) as Arc<dyn LiveSession>)
+                })
+            }
+        }
+
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let events = EventBus::new(storage.clone(), 0);
+        let drivers = DriverRegistry::with_builtin_and_extra(vec![Arc::new(StaleTurnTestDriver)]);
+        let orchestrator = SessionOrchestrator::new(storage.clone(), events, drivers);
+
+        let ws = nexum_contracts::WorkspaceRecord {
+            workspace_id: "ws_r2".to_owned(),
+            name: "WS R2".to_owned(),
+            root_path: "/repos/ws-r2".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws-r2".to_owned(),
+        };
+        let ses = SessionSummary {
+            session_id: "ses_r2".to_owned(),
+            workspace_id: "ws_r2".to_owned(),
+            driver_id: "stale-turn-test".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "R2".to_owned(),
+            status: SessionStatus::Idle,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage
+            .create_session(&ses, &target, None, None)
+            .await
+            .expect("create session");
+
+        let sent = orchestrator
+            .send_turn("ses_r2", "current prompt".to_owned())
+            .await
+            .expect("send turn");
+
+        // 旧ターンの TurnFinished が DB へ記録されるまで待機
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let (evs, _) = storage
+                .list_session_events("ses_r2", None, 50)
+                .await
+                .expect("list events");
+            if evs.iter().any(|e| {
+                matches!(
+                    &e.event,
+                    NormalizedAgentEvent::TurnFinished { turn_id, .. } if turn_id == "turn_old"
+                )
+            }) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 進行中ターンは Running・active_turn_id=sent.turn_id・turn_in_progress=true のまま維持される
+        let current = storage
+            .get_session("ses_r2")
+            .await
+            .expect("get session")
+            .expect("exists");
+        assert_eq!(current.status, SessionStatus::Running);
+        assert!(orchestrator.is_session_running("ses_r2").await);
+        assert_eq!(
+            storage
+                .get_session_worker_cursor("ses_r2")
+                .await
+                .expect("cursor")
+                .and_then(|(_, _, tid)| tid),
+            Some(sent.turn_id.clone())
+        );
+
+        // 進行中ターンの Pending Attention も失効していないこと
+        let att = storage
+            .get_attention_item("att_current_turn")
+            .await
+            .expect("get attention")
+            .expect("exists");
+        assert_eq!(att.status, AttentionStatus::Pending);
+
+        // 旧ターンの FTS は記録されていること
+        assert!(
+            storage
+                .has_assistant_message_for_turn("ses_r2", "turn_old")
+                .await
+                .expect("stale FTS saved")
+        );
+
+        orchestrator.shutdown_all().await;
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn r4_実行中競合でセッション非破壊conflictおよび即時完了ドライバでデッドロックしない() {
+        struct R4Live {
+            tx: mpsc::Sender<NormalizedAgentEvent>,
+            fail_busy_once: Arc<AtomicBool>,
+            immediate_finish: Arc<AtomicBool>,
+            shutdown_count: Arc<AtomicU64>,
+        }
+        impl LiveSession for R4Live {
+            fn external_session_id(&self) -> Option<String> {
+                None
+            }
+            fn send_turn(
+                &self,
+                input: DriverTurnInput,
+            ) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                let tx = self.tx.clone();
+                let fail_busy_once = Arc::clone(&self.fail_busy_once);
+                let immediate_finish = Arc::clone(&self.immediate_finish);
+                Box::pin(async move {
+                    if fail_busy_once.swap(false, Ordering::AcqRel) {
+                        return Err(DriverError::InvalidState(
+                            "turn already in progress".to_owned(),
+                        ));
+                    }
+                    if immediate_finish.load(Ordering::Acquire) {
+                        let _ = tx
+                            .send(NormalizedAgentEvent::TurnFinished {
+                                turn_id: input.turn_id,
+                                stop_reason: TurnStopReason::Completed,
+                            })
+                            .await;
+                    }
+                    Ok(())
+                })
+            }
+            fn cancel_turn(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn shutdown(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                let sc = Arc::clone(&self.shutdown_count);
+                Box::pin(async move {
+                    sc.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                })
+            }
+        }
+        struct R4Driver {
+            fail_busy_once: Arc<AtomicBool>,
+            immediate_finish: Arc<AtomicBool>,
+            start_count: Arc<AtomicU64>,
+            shutdown_count: Arc<AtomicU64>,
+        }
+        impl nexum_core::driver::AgentDriver for R4Driver {
+            fn driver_id(&self) -> &str {
+                "r4-test"
+            }
+            fn display_name(&self) -> &str {
+                "R4 Test"
+            }
+            fn capabilities(&self) -> nexum_contracts::DriverCapabilities {
+                nexum_contracts::DriverCapabilities {
+                    supports_streaming: true,
+                    supports_native_resume: false,
+                    supports_fork_session: false,
+                    supports_cancel: true,
+                    supports_remote_target: false,
+                    auth_layer: nexum_contracts::AuthLayer::Mock,
+                    supports_mid_turn_steer: false,
+                }
+            }
+            fn check_availability(
+                &self,
+            ) -> nexum_core::driver::BoxFuture<'_, nexum_contracts::DriverAvailability>
+            {
+                Box::pin(async {
+                    nexum_contracts::DriverAvailability {
+                        available: true,
+                        resolved_command: Some("builtin:r4-test".to_owned()),
+                        reason: None,
+                    }
+                })
+            }
+            fn start_session(
+                &self,
+                _spec: SessionStartSpec,
+                event_tx: mpsc::Sender<NormalizedAgentEvent>,
+            ) -> nexum_core::driver::BoxFuture<'_, Result<Arc<dyn LiveSession>, DriverError>>
+            {
+                let start_count = Arc::clone(&self.start_count);
+                let fail_busy_once = Arc::clone(&self.fail_busy_once);
+                let immediate_finish = Arc::clone(&self.immediate_finish);
+                let shutdown_count = Arc::clone(&self.shutdown_count);
+                Box::pin(async move {
+                    start_count.fetch_add(1, Ordering::AcqRel);
+                    Ok(Arc::new(R4Live {
+                        tx: event_tx,
+                        fail_busy_once,
+                        immediate_finish,
+                        shutdown_count,
+                    }) as Arc<dyn LiveSession>)
+                })
+            }
+        }
+
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let events = EventBus::new(storage.clone(), 0);
+        let fail_busy_once = Arc::new(AtomicBool::new(true));
+        let immediate_finish = Arc::new(AtomicBool::new(true));
+        let start_count = Arc::new(AtomicU64::new(0));
+        let shutdown_count = Arc::new(AtomicU64::new(0));
+        let driver = Arc::new(R4Driver {
+            fail_busy_once: Arc::clone(&fail_busy_once),
+            immediate_finish: Arc::clone(&immediate_finish),
+            start_count: Arc::clone(&start_count),
+            shutdown_count: Arc::clone(&shutdown_count),
+        });
+        let drivers = DriverRegistry::with_builtin_and_extra(vec![driver]);
+        let orchestrator = SessionOrchestrator::new(storage.clone(), events, drivers);
+
+        let ws = nexum_contracts::WorkspaceRecord {
+            workspace_id: "ws_r4".to_owned(),
+            name: "WS R4".to_owned(),
+            root_path: "/repos/ws-r4".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws-r4".to_owned(),
+        };
+        let ses = SessionSummary {
+            session_id: "ses_r4".to_owned(),
+            workspace_id: "ws_r4".to_owned(),
+            driver_id: "r4-test".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "R4".to_owned(),
+            status: SessionStatus::Idle,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage
+            .create_session(&ses, &target, None, None)
+            .await
+            .expect("create session");
+
+        // 1. 実行中競合 (InvalidState) -> 非破壊 Conflict、Error 遷移なし、UserMessage ゴミなし
+        let conflict_err = orchestrator
+            .send_turn("ses_r4", "busy prompt".to_owned())
+            .await
+            .expect_err("must return conflict");
+        assert_eq!(conflict_err.code, ErrorCode::Conflict);
+        assert_eq!(shutdown_count.load(Ordering::Acquire), 0);
+        assert_eq!(
+            storage
+                .get_session("ses_r4")
+                .await
+                .expect("get session")
+                .expect("exists")
+                .status,
+            SessionStatus::Idle
+        );
+        let (evs_after_conflict, _) = storage
+            .list_session_events("ses_r4", None, 20)
+            .await
+            .expect("list events");
+        assert!(
+            evs_after_conflict.is_empty(),
+            "rejected send_turn must not persist UserMessage"
+        );
+
+        // 2. 続く send_turn: 既存ランタイムを再利用（start_count == 1）かつ即時 TurnFinished でも
+        //    デッドロックせず Idle へ収束し、UserMessage.seq_id < TurnFinished.seq_id を厳密維持する
+        let ok = tokio::time::timeout(
+            Duration::from_secs(3),
+            orchestrator.send_turn("ses_r4", "second prompt".to_owned()),
+        )
+        .await
+        .expect("send_turn must not deadlock")
+        .expect("second turn succeeds");
+        assert_eq!(
+            start_count.load(Ordering::Acquire),
+            1,
+            "existing session must be reused without restart after non-destructive Conflict"
+        );
+        wait_until_idle(&storage, "ses_r4").await;
+
+        let (evs_after_ok, _) = storage
+            .list_session_events("ses_r4", None, 20)
+            .await
+            .expect("list events after ok");
+        let user_seq = evs_after_ok
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.event,
+                    NormalizedAgentEvent::UserMessage { turn_id, .. } if *turn_id == ok.turn_id
+                )
+            })
+            .expect("UserMessage must exist")
+            .seq_id;
+        let finish_seq = evs_after_ok
+            .iter()
+            .find(|e| {
+                matches!(
+                    &e.event,
+                    NormalizedAgentEvent::TurnFinished { turn_id, .. } if *turn_id == ok.turn_id
+                )
+            })
+            .expect("TurnFinished must exist")
+            .seq_id;
+        assert!(
+            user_seq < finish_seq,
+            "UserMessage.seq_id ({user_seq}) must be strictly less than TurnFinished.seq_id ({finish_seq})"
+        );
+
+        orchestrator.shutdown_all().await;
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn r2_r4_send_turn実行中の旧ターン遅延turn_finishedでturn_in_progressが解除されない() {
+        struct PendingSendRaceLive {
+            tx: mpsc::Sender<NormalizedAgentEvent>,
+        }
+        impl LiveSession for PendingSendRaceLive {
+            fn external_session_id(&self) -> Option<String> {
+                None
+            }
+            fn send_turn(
+                &self,
+                _input: DriverTurnInput,
+            ) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                let tx = self.tx.clone();
+                Box::pin(async move {
+                    // live.send_turn() 実行中（active_turn_id 設定前・pending_send_turn_id 設定中）に
+                    // 旧ターン T1 の遅延 TurnFinished が到着するレースを再現する。
+                    let _ = tx
+                        .send(NormalizedAgentEvent::TurnFinished {
+                            turn_id: "turn_stale_during_send".to_owned(),
+                            stop_reason: TurnStopReason::Completed,
+                        })
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok(())
+                })
+            }
+            fn cancel_turn(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn shutdown(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct PendingSendRaceDriver;
+        impl nexum_core::driver::AgentDriver for PendingSendRaceDriver {
+            fn driver_id(&self) -> &str {
+                "pending-send-race"
+            }
+            fn display_name(&self) -> &str {
+                "Pending Send Race"
+            }
+            fn capabilities(&self) -> nexum_contracts::DriverCapabilities {
+                nexum_contracts::DriverCapabilities {
+                    supports_streaming: true,
+                    supports_native_resume: false,
+                    supports_fork_session: false,
+                    supports_cancel: true,
+                    supports_remote_target: false,
+                    auth_layer: nexum_contracts::AuthLayer::Mock,
+                    supports_mid_turn_steer: false,
+                }
+            }
+            fn check_availability(
+                &self,
+            ) -> nexum_core::driver::BoxFuture<'_, nexum_contracts::DriverAvailability>
+            {
+                Box::pin(async {
+                    nexum_contracts::DriverAvailability {
+                        available: true,
+                        resolved_command: Some("builtin:pending-send-race".to_owned()),
+                        reason: None,
+                    }
+                })
+            }
+            fn start_session(
+                &self,
+                _spec: SessionStartSpec,
+                event_tx: mpsc::Sender<NormalizedAgentEvent>,
+            ) -> nexum_core::driver::BoxFuture<'_, Result<Arc<dyn LiveSession>, DriverError>>
+            {
+                Box::pin(async move {
+                    Ok(Arc::new(PendingSendRaceLive { tx: event_tx }) as Arc<dyn LiveSession>)
+                })
+            }
+        }
+
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let events = EventBus::new(storage.clone(), 0);
+        let drivers = DriverRegistry::with_builtin_and_extra(vec![Arc::new(PendingSendRaceDriver)]);
+        let orchestrator = SessionOrchestrator::new(storage.clone(), events, drivers);
+
+        let ws = nexum_contracts::WorkspaceRecord {
+            workspace_id: "ws_race".to_owned(),
+            name: "WS Race".to_owned(),
+            root_path: "/repos/ws-race".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws-race".to_owned(),
+        };
+        let ses = SessionSummary {
+            session_id: "ses_race".to_owned(),
+            workspace_id: "ws_race".to_owned(),
+            driver_id: "pending-send-race".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "Race".to_owned(),
+            status: SessionStatus::Idle,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage
+            .create_session(&ses, &target, None, None)
+            .await
+            .expect("create session");
+
+        let sent = orchestrator
+            .send_turn("ses_race", "new turn during stale finish".to_owned())
+            .await
+            .expect("send turn");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert!(
+            orchestrator.is_session_running("ses_race").await,
+            "turn_in_progress must remain true despite stale TurnFinished during live.send_turn"
+        );
+        let current = storage
+            .get_session("ses_race")
+            .await
+            .expect("get session")
+            .expect("exists");
+        assert_eq!(current.status, SessionStatus::Running);
+        assert_eq!(
+            storage
+                .get_session_worker_cursor("ses_race")
+                .await
+                .expect("cursor")
+                .and_then(|(_, _, tid)| tid),
+            Some(sent.turn_id)
+        );
+
+        orchestrator.shutdown_all().await;
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn r8_reasoning_effort伝達と実行中更新および既定リセット時のランタイム再作成が動作する() {
+        struct R8Live {
+            tx: mpsc::Sender<NormalizedAgentEvent>,
+            recorded_turn_efforts: Arc<StdMutex<Vec<Option<String>>>>,
+            recorded_steer_efforts: Arc<StdMutex<Vec<Option<String>>>>,
+            auto_finish: Arc<AtomicBool>,
+        }
+        impl LiveSession for R8Live {
+            fn external_session_id(&self) -> Option<String> {
+                None
+            }
+            fn send_turn(
+                &self,
+                input: DriverTurnInput,
+            ) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                let tx = self.tx.clone();
+                let recorded = Arc::clone(&self.recorded_turn_efforts);
+                let auto_finish = Arc::clone(&self.auto_finish);
+                Box::pin(async move {
+                    recorded
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(input.reasoning_effort);
+                    if auto_finish.load(Ordering::Acquire) {
+                        let _ = tx
+                            .send(NormalizedAgentEvent::TurnFinished {
+                                turn_id: input.turn_id,
+                                stop_reason: TurnStopReason::Completed,
+                            })
+                            .await;
+                    }
+                    Ok(())
+                })
+            }
+            fn steer_turn(
+                &self,
+                input: DriverTurnInput,
+            ) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                let tx = self.tx.clone();
+                let recorded = Arc::clone(&self.recorded_steer_efforts);
+                Box::pin(async move {
+                    recorded
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(input.reasoning_effort);
+                    let _ = tx
+                        .send(NormalizedAgentEvent::TurnFinished {
+                            turn_id: input.turn_id,
+                            stop_reason: TurnStopReason::Completed,
+                        })
+                        .await;
+                    Ok(())
+                })
+            }
+            fn cancel_turn(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn shutdown(&self) -> nexum_core::driver::BoxFuture<'_, Result<(), DriverError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct R8Driver {
+            start_efforts: Arc<StdMutex<Vec<Option<String>>>>,
+            turn_efforts: Arc<StdMutex<Vec<Option<String>>>>,
+            steer_efforts: Arc<StdMutex<Vec<Option<String>>>>,
+            auto_finish: Arc<AtomicBool>,
+        }
+        impl nexum_core::driver::AgentDriver for R8Driver {
+            fn driver_id(&self) -> &str {
+                "r8-test"
+            }
+            fn display_name(&self) -> &str {
+                "R8 Test"
+            }
+            fn capabilities(&self) -> nexum_contracts::DriverCapabilities {
+                nexum_contracts::DriverCapabilities {
+                    supports_streaming: true,
+                    supports_native_resume: false,
+                    supports_fork_session: false,
+                    supports_cancel: true,
+                    supports_remote_target: false,
+                    auth_layer: nexum_contracts::AuthLayer::Mock,
+                    supports_mid_turn_steer: true,
+                }
+            }
+            fn check_availability(
+                &self,
+            ) -> nexum_core::driver::BoxFuture<'_, nexum_contracts::DriverAvailability>
+            {
+                Box::pin(async {
+                    nexum_contracts::DriverAvailability {
+                        available: true,
+                        resolved_command: Some("builtin:r8-test".to_owned()),
+                        reason: None,
+                    }
+                })
+            }
+            fn start_session(
+                &self,
+                spec: SessionStartSpec,
+                event_tx: mpsc::Sender<NormalizedAgentEvent>,
+            ) -> nexum_core::driver::BoxFuture<'_, Result<Arc<dyn LiveSession>, DriverError>>
+            {
+                let start_efforts = Arc::clone(&self.start_efforts);
+                let turn_efforts = Arc::clone(&self.turn_efforts);
+                let steer_efforts = Arc::clone(&self.steer_efforts);
+                let auto_finish = Arc::clone(&self.auto_finish);
+                Box::pin(async move {
+                    start_efforts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(spec.reasoning_effort);
+                    Ok(Arc::new(R8Live {
+                        tx: event_tx,
+                        recorded_turn_efforts: turn_efforts,
+                        recorded_steer_efforts: steer_efforts,
+                        auto_finish,
+                    }) as Arc<dyn LiveSession>)
+                })
+            }
+        }
+
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let events = EventBus::new(storage.clone(), 0);
+        let start_efforts = Arc::new(StdMutex::new(Vec::new()));
+        let turn_efforts = Arc::new(StdMutex::new(Vec::new()));
+        let steer_efforts = Arc::new(StdMutex::new(Vec::new()));
+        let auto_finish = Arc::new(AtomicBool::new(false));
+        let driver = Arc::new(R8Driver {
+            start_efforts: Arc::clone(&start_efforts),
+            turn_efforts: Arc::clone(&turn_efforts),
+            steer_efforts: Arc::clone(&steer_efforts),
+            auto_finish: Arc::clone(&auto_finish),
+        });
+        let drivers = DriverRegistry::with_builtin_and_extra(vec![driver]);
+        let orchestrator = SessionOrchestrator::new(storage.clone(), events, drivers);
+
+        let ws = nexum_contracts::WorkspaceRecord {
+            workspace_id: "ws_r8".to_owned(),
+            name: "WS R8".to_owned(),
+            root_path: "/repos/ws-r8".to_owned(),
+            is_git_repo: false,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage.create_workspace(&ws).await.expect("create ws");
+        let target = ExecutionTarget::Local {
+            working_dir: "/repos/ws-r8".to_owned(),
+        };
+        let ses = SessionSummary {
+            session_id: "ses_r8".to_owned(),
+            workspace_id: "ws_r8".to_owned(),
+            driver_id: "r8-test".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: "R8".to_owned(),
+            status: SessionStatus::Idle,
+            target: target.clone(),
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: Some("medium".to_owned()),
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        storage
+            .create_session(&ses, &target, None, None)
+            .await
+            .expect("create session");
+
+        // 1. ターン 1 送信 (medium) -> 実行中状態になる
+        orchestrator
+            .send_turn("ses_r8", "turn 1".to_owned())
+            .await
+            .expect("send turn 1");
+
+        // 2. 実行中に reasoning_effort を high へ更新 -> Conflict にならず成功
+        orchestrator
+            .update_session_with_runtime_sync(&SessionUpdateParams {
+                session_id: "ses_r8".to_owned(),
+                title: None,
+                driver_id: None,
+                update_model: false,
+                model_override: None,
+                update_reasoning_effort: true,
+                reasoning_effort: Some("high".to_owned()),
+                update_permission_mode: None,
+                permission_mode: None,
+                clear_worktree_path: None,
+                update_project: false,
+                project_id: None,
+            })
+            .await
+            .expect("updating reasoning_effort while running must not conflict");
+
+        // 3. 実行中 steer_turn -> high が伝達され、ターン完了
+        let steered = orchestrator
+            .steer_turn("ses_r8", "steer with high".to_owned())
+            .await
+            .expect("steer turn");
+        assert_eq!(steered.delivery, SessionSteerDelivery::Steered);
+        wait_until_idle(&storage, "ses_r8").await;
+
+        // 4. 同一値 (high) の再設定ではランタイム再起動されない
+        orchestrator
+            .update_session_with_runtime_sync(&SessionUpdateParams {
+                session_id: "ses_r8".to_owned(),
+                title: None,
+                driver_id: None,
+                update_model: false,
+                model_override: None,
+                update_reasoning_effort: true,
+                reasoning_effort: Some("high".to_owned()),
+                update_permission_mode: None,
+                permission_mode: None,
+                clear_worktree_path: None,
+                update_project: false,
+                project_id: None,
+            })
+            .await
+            .expect("same reasoning_effort update");
+        auto_finish.store(true, Ordering::Release);
+        orchestrator
+            .send_turn("ses_r8", "turn 2 same effort".to_owned())
+            .await
+            .expect("send turn 2");
+        wait_until_idle(&storage, "ses_r8").await;
+        assert_eq!(
+            start_efforts.lock().unwrap().len(),
+            1,
+            "same reasoning_effort must not restart runtime"
+        );
+
+        // 5. アイドル中に Some("high") -> None リセット -> 即時破棄され次ターンで None 起動
+        orchestrator
+            .update_session_with_runtime_sync(&SessionUpdateParams {
+                session_id: "ses_r8".to_owned(),
+                title: None,
+                driver_id: None,
+                update_model: false,
+                model_override: None,
+                update_reasoning_effort: true,
+                reasoning_effort: None,
+                update_permission_mode: None,
+                permission_mode: None,
+                clear_worktree_path: None,
+                update_project: false,
+                project_id: None,
+            })
+            .await
+            .expect("reset reasoning_effort to None while idle");
+        orchestrator
+            .send_turn("ses_r8", "turn 3 default effort".to_owned())
+            .await
+            .expect("send turn 3");
+        wait_until_idle(&storage, "ses_r8").await;
+
+        // 6. 実行中に Some("low") -> None リセット -> 次ターン開始前にランタイム再作成される
+        orchestrator
+            .update_session_with_runtime_sync(&SessionUpdateParams {
+                session_id: "ses_r8".to_owned(),
+                title: None,
+                driver_id: None,
+                update_model: false,
+                model_override: None,
+                update_reasoning_effort: true,
+                reasoning_effort: Some("low".to_owned()),
+                update_permission_mode: None,
+                permission_mode: None,
+                clear_worktree_path: None,
+                update_project: false,
+                project_id: None,
+            })
+            .await
+            .expect("set low");
+        auto_finish.store(false, Ordering::Release);
+        orchestrator
+            .send_turn("ses_r8", "turn 4 low running".to_owned())
+            .await
+            .expect("send turn 4");
+        orchestrator
+            .update_session_with_runtime_sync(&SessionUpdateParams {
+                session_id: "ses_r8".to_owned(),
+                title: None,
+                driver_id: None,
+                update_model: false,
+                model_override: None,
+                update_reasoning_effort: true,
+                reasoning_effort: None,
+                update_permission_mode: None,
+                permission_mode: None,
+                clear_worktree_path: None,
+                update_project: false,
+                project_id: None,
+            })
+            .await
+            .expect("reset to None while running");
+        let _ = orchestrator
+            .steer_turn("ses_r8", "finish turn 4".to_owned())
+            .await
+            .expect("steer finish turn 4");
+        wait_until_idle(&storage, "ses_r8").await;
+        auto_finish.store(true, Ordering::Release);
+        orchestrator
+            .send_turn("ses_r8", "turn 5 recreated".to_owned())
+            .await
+            .expect("send turn 5");
+        wait_until_idle(&storage, "ses_r8").await;
+
+        assert_eq!(
+            *start_efforts.lock().unwrap(),
+            vec![Some("medium".to_owned()), None, None]
+        );
+        assert_eq!(
+            *turn_efforts.lock().unwrap(),
+            vec![
+                Some("medium".to_owned()),
+                Some("high".to_owned()),
+                None,
+                Some("low".to_owned()),
+                None,
+            ]
+        );
+        assert_eq!(
+            *steer_efforts.lock().unwrap(),
+            vec![Some("high".to_owned()), None]
+        );
+
+        orchestrator.shutdown_all().await;
         storage.close().await;
     }
 }

@@ -271,8 +271,11 @@ impl EventBus {
         Ok(Some(envelope))
     }
 
-    /// デタッチワーカーからのターン完了イベントを `last_acked_worker_seq` と原子永続化し、
-    /// `active_turn_id` クリア・セッション状態更新・`turn_in_progress` 解放・WS 配信を厳密順序実行する。
+    /// デタッチワーカーからのターン完了イベントを `last_acked_worker_seq`・条件付き `active_turn_id` クリア・
+    /// セッション状態更新と単一トランザクションで原子永続化し、コミット成功時のみ `turn_in_progress` 解放と
+    /// WS 配信を厳密順序実行する。
+    ///
+    /// DB コミットが `Err` の場合は `turn_in_progress` を解放しない。
     #[allow(clippy::too_many_arguments)]
     pub async fn finalize_worker_turn_and_publish(
         &self,
@@ -281,8 +284,11 @@ impl EventBus {
         worker_seq: u64,
         created_at_ms: u64,
         turn_event: NormalizedAgentEvent,
+        clear_active_turn_if_matches: Option<&str>,
         status_update: Option<(SessionStatus, Option<&str>)>,
-        turn_in_progress: &AtomicBool,
+        assistant_content: Option<&str>,
+        update_last_output_at: bool,
+        turn_in_progress: Option<&AtomicBool>,
     ) -> Result<Option<WsServerEnvelope>, StorageError> {
         let mut guard = self.publisher.lock().await;
 
@@ -308,47 +314,34 @@ impl EventBus {
             },
         };
 
-        let inserted = match self
+        let outcome = self
             .storage
-            .append_worker_session_event_with_replay(
+            .finalize_worker_turn_atomic(
                 worker_id,
                 worker_seq,
                 &persisted,
                 &turn_envelope,
+                clear_active_turn_if_matches,
+                status_update,
+                assistant_content,
+                update_last_output_at,
+                unix_time_ms(),
             )
-            .await
-        {
-            Ok(val) => val,
-            Err(err) => {
-                turn_in_progress.store(false, Ordering::Release);
-                return Err(err);
-            }
-        };
+            .await?;
 
-        if !inserted {
-            turn_in_progress.store(false, Ordering::Release);
+        if !outcome.inserted {
+            if let Some(flag) = turn_in_progress {
+                flag.store(false, Ordering::Release);
+            }
             return Ok(None);
         }
 
-        let _ = self
-            .storage
-            .set_session_active_turn(session_id, None, unix_time_ms())
-            .await;
-
-        let updated_summary = if let Some((next_status, next_error)) = status_update {
-            let _ = self
-                .storage
-                .update_session_status(session_id, next_status, next_error, unix_time_ms())
-                .await;
-            self.storage.get_session(session_id).await.ok().flatten()
-        } else {
-            None
-        };
-
-        turn_in_progress.store(false, Ordering::Release);
+        if let Some(flag) = turn_in_progress {
+            flag.store(false, Ordering::Release);
+        }
         self.commit_and_broadcast(&mut guard, &turn_envelope).await;
 
-        if let Some(summary) = updated_summary {
+        if let Some(summary) = outcome.updated_summary {
             let updated_seq_id = guard.next_seq_id;
             let updated_envelope = WsServerEnvelope {
                 seq_id: updated_seq_id,
@@ -371,19 +364,20 @@ impl EventBus {
         Ok(Some(turn_envelope))
     }
 
-    /// ターン完了時の `TurnFinished` 永続化・セッション状態更新・実行中フラグ解放・WS 配信を
-    /// 単一 `publisher` ロック内で厳密順序実行する。
+    /// ターン完了時の `TurnFinished` 永続化・条件付き `active_turn_id` クリア・セッション状態更新・
+    /// 実行中フラグ解放・WS 配信を単一 `publisher` ロック内で厳密順序実行する。
     ///
-    /// - Step A: `TurnFinished` を `session_events` / `ws_replay_log` へ永続化（未配信）
-    /// - Step B: `status_update` 指定時は `sessions.status` を SQLite へ反映し更新後サマリを取得
-    /// - Step C: `turn_in_progress` を `false` に解放（Step B 完了後・Step D 配信前）
-    /// - Step D: `TurnFinished` を配信し、更新後サマリがあれば連続 `seq_id` で `SessionUpdated` を配信
+    /// DB コミットが `Err` の場合は `turn_in_progress` を解放しない。
+    #[allow(clippy::too_many_arguments)]
     pub async fn finalize_turn_and_publish(
         &self,
         session_id: &str,
         turn_event: NormalizedAgentEvent,
+        clear_active_turn_if_matches: Option<&str>,
         status_update: Option<(SessionStatus, Option<&str>)>,
-        turn_in_progress: &AtomicBool,
+        assistant_content: Option<&str>,
+        update_last_output_at: bool,
+        turn_in_progress: Option<&AtomicBool>,
     ) -> Result<WsServerEnvelope, StorageError> {
         let mut guard = self.publisher.lock().await;
 
@@ -405,36 +399,23 @@ impl EventBus {
             },
         };
 
-        // Step A: TurnFinished を SQLite へ永続化（まだ WS ブロードキャストしない）
-        if let Err(err) = self
+        let updated_summary = self
             .storage
-            .append_session_event_with_replay(&persisted, &turn_envelope)
-            .await
-        {
-            turn_in_progress.store(false, Ordering::Release);
-            return Err(err);
+            .finalize_turn_atomic(
+                &persisted,
+                &turn_envelope,
+                clear_active_turn_if_matches,
+                status_update,
+                assistant_content,
+                update_last_output_at,
+                unix_time_ms(),
+            )
+            .await?;
+
+        if let Some(flag) = turn_in_progress {
+            flag.store(false, Ordering::Release);
         }
 
-        let _ = self
-            .storage
-            .set_session_active_turn(session_id, None, unix_time_ms())
-            .await;
-
-        // Step B: 必要に応じてセッション状態を SQLite へ書き込み、更新後サマリを取得
-        let updated_summary = if let Some((next_status, next_error)) = status_update {
-            let _ = self
-                .storage
-                .update_session_status(session_id, next_status, next_error, unix_time_ms())
-                .await;
-            self.storage.get_session(session_id).await.ok().flatten()
-        } else {
-            None
-        };
-
-        // Step C: Step B 完了後・Step D 配信前に次ターン受付を解放
-        turn_in_progress.store(false, Ordering::Release);
-
-        // Step D: TurnFinished を配信し、続いて SessionUpdated を連続 seq_id で配信
         self.commit_and_broadcast(&mut guard, &turn_envelope).await;
 
         if let Some(summary) = updated_summary {
@@ -458,6 +439,35 @@ impl EventBus {
         }
 
         Ok(turn_envelope)
+    }
+
+    /// 起動フェーズ②用: 未アタッチセッションの未終了ターンに対し、連続 `seq_id` で
+    /// `TurnFinished(Error)` と `SessionStatus::Error`（`SessionUpdated` 封筒含む）を原子補完し、
+    /// `EventBus` の `seq_id` 水位を進める。
+    pub async fn recover_unfinished_turn_on_startup(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        recovery_ts: u64,
+    ) -> Result<(WsServerEnvelope, WsServerEnvelope), StorageError> {
+        let mut guard = self.publisher.lock().await;
+        let turn_seq_id = guard.next_seq_id;
+        let updated_seq_id = turn_seq_id.saturating_add(1);
+
+        let (turn_env, updated_env) = self
+            .storage
+            .recover_unfinished_turn_on_startup_atomic(
+                session_id,
+                turn_id,
+                turn_seq_id,
+                updated_seq_id,
+                recovery_ts,
+            )
+            .await?;
+
+        guard.next_seq_id = updated_seq_id.saturating_add(1);
+        self.current_seq_id.store(updated_seq_id, Ordering::Release);
+        Ok((turn_env, updated_env))
     }
 
     async fn commit_and_broadcast(&self, guard: &mut EventPublisher, envelope: &WsServerEnvelope) {

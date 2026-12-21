@@ -2230,3 +2230,544 @@ default_decision = "allow"
         .expect("daemon clean exit");
     daemon_guard.disarm();
 }
+
+#[tokio::test]
+async fn r3_再アタッチ失敗の孤児ワーカーが起動フェーズ1で回収され未終了ターンがerror補完される() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let workspace_dir = tmp.path().join("workspace");
+    fs::create_dir_all(&data_dir).expect("create data_dir");
+    fs::create_dir_all(&workspace_dir).expect("create workspace_dir");
+
+    let llm = BarrierLlmServer::start().await;
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    secret_store
+        .set_provider_key("openai", SecretString::new("sk-test-r3-orphan"))
+        .expect("set mock openai api key");
+
+    let daemon1 = start_detached_daemon(
+        data_dir.clone(),
+        Arc::clone(&secret_store),
+        llm.base_url(),
+        Vec::new(),
+    )
+    .await;
+    let mut daemon1_guard = DaemonShutdownGuard::new(&daemon1);
+    let client = Client::new();
+
+    let ws_rec: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon1.addr,
+        &daemon1.token,
+        "workspace.create",
+        Some(WorkspaceCreateParams {
+            name: Some("R3 Orphan WS".to_owned()),
+            root_path: workspace_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
+        }),
+    )
+    .await;
+
+    let harness_toml = r#"
+name = "r3-orphan-e2e"
+display_name = "R3 Orphan Harness"
+description = "E2E R3 orphan worker recovery"
+
+[prompt]
+include_environment_facts = false
+
+[models]
+primary = { provider_id = "openai", model_id = "gpt-4o-mini" }
+
+[tools]
+builtin = []
+mcp_allow = []
+mcp_deny = []
+
+[policy]
+default_decision = "allow"
+"#;
+    let _saved: HarnessSaveResult = rpc_ok(
+        &client,
+        daemon1.addr,
+        &daemon1.token,
+        "harness.save",
+        Some(HarnessSaveParams {
+            workspace_id: ws_rec.workspace_id.clone(),
+            name: "r3-orphan-e2e".to_owned(),
+            source: HarnessSaveSource::RawToml {
+                raw_toml: harness_toml.to_owned(),
+            },
+            validate_only: false,
+        }),
+    )
+    .await;
+
+    let session: SessionSummary = rpc_ok(
+        &client,
+        daemon1.addr,
+        &daemon1.token,
+        "session.create",
+        Some(SessionCreateParams {
+            workspace_id: Some(ws_rec.workspace_id.clone()),
+            driver_id: "nexum-harness".to_owned(),
+            title: Some("R3 Orphan Session".to_owned()),
+            worktree_path: None,
+            working_dir: None,
+            resume_external_id: None,
+            fork_session: None,
+            parent_session_id: None,
+            model_override: None,
+            reasoning_effort: None,
+            project_id: None,
+            harness_name: Some("r3-orphan-e2e".to_owned()),
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            permission_mode: None,
+        }),
+    )
+    .await;
+
+    // 1. ストリーミングターンを開始し CHUNK_BEFORE_1 を受信
+    let turn1: SessionSendTurnResult = rpc_ok(
+        &client,
+        daemon1.addr,
+        &daemon1.token,
+        "session.send_turn",
+        Some(SessionSendTurnParams {
+            session_id: session.session_id.clone(),
+            prompt: "WORKLOAD_A_STREAM_BARRIER".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
+        }),
+    )
+    .await;
+
+    let chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let evs: SessionEventsResult = rpc_ok(
+            &client,
+            daemon1.addr,
+            &daemon1.token,
+            "session.events",
+            Some(SessionEventsParams {
+                session_id: session.session_id.clone(),
+                after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
+                limit: Some(50),
+            }),
+        )
+        .await;
+        if evs.events.iter().any(|e| {
+            matches!(
+                &e.event,
+                NormalizedAgentEvent::TextDelta { delta, .. } if delta.contains("CHUNK_BEFORE_1")
+            )
+        }) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < chunk_deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let discovered = nexum_worker::scan_worker_dirs(&data_dir)
+        .expect("scan workers")
+        .into_iter()
+        .find(|d| {
+            d.metadata
+                .as_ref()
+                .is_some_and(|m| m.owner.id == session.session_id)
+        })
+        .expect("worker dir exists");
+    let orphan_dir = discovered.worker_dir.clone();
+    let orphan_pid = discovered.metadata.expect("worker meta").pid;
+
+    // 2. PreserveWorkers でデーモン 1 を停止（ワーカーは生存したまま）
+    let shutdown: SystemShutdownResult = rpc_ok(
+        &client,
+        daemon1.addr,
+        &daemon1.token,
+        "system.shutdown",
+        Some(SystemShutdownParams {
+            preserve_workers: Some(true),
+        }),
+    )
+    .await;
+    assert!(shutdown.shutting_down);
+    tokio::time::timeout(Duration::from_secs(10), daemon1.wait())
+        .await
+        .expect("daemon1 wait")
+        .expect("daemon1 exit");
+    daemon1_guard.disarm();
+    assert!(is_worker_pid_alive(orphan_pid));
+
+    // 3. DB の active_worker_id を別 ID に書き換えて孤児ワーカー不整合を模擬
+    {
+        let storage = nexum_storage::SqliteStorage::open(&data_dir.join("state.db"))
+            .await
+            .expect("open state.db");
+        storage
+            .bind_session_worker(&session.session_id, Some("wrk_mismatch_owner"), 1_000)
+            .await
+            .expect("bind mismatch");
+        storage.close().await;
+    }
+
+    // 4. デーモン 2 を起動: フェーズ①で孤児ワーカーを回収し、フェーズ②で未終了ターンを Error 補完する
+    let daemon2 = start_detached_daemon(
+        data_dir.clone(),
+        Arc::clone(&secret_store),
+        llm.base_url(),
+        Vec::new(),
+    )
+    .await;
+    let mut daemon2_guard = DaemonShutdownGuard::new(&daemon2);
+
+    assert!(
+        !is_worker_pid_alive(orphan_pid) && !orphan_dir.exists(),
+        "orphan worker must be reaped during startup phase 1"
+    );
+
+    let list_after: SessionListResult = rpc_ok(
+        &client,
+        daemon2.addr,
+        &daemon2.token,
+        "session.list",
+        Some(SessionListParams {
+            workspace_id: Some(ws_rec.workspace_id.clone()),
+            project_id: None,
+            include_completed: None,
+        }),
+    )
+    .await;
+    let recovered = list_after
+        .sessions
+        .iter()
+        .find(|s| s.session_id == session.session_id)
+        .expect("session exists");
+    assert_eq!(recovered.status, SessionStatus::Error);
+
+    let evs_after: SessionEventsResult = rpc_ok(
+        &client,
+        daemon2.addr,
+        &daemon2.token,
+        "session.events",
+        Some(SessionEventsParams {
+            session_id: session.session_id.clone(),
+            after_seq_id: None,
+            before_seq_id: None,
+            tail_items: None,
+            limit: Some(100),
+        }),
+    )
+    .await;
+    assert!(
+        evs_after.events.iter().any(|e| {
+            matches!(
+                &e.event,
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: nexum_contracts::TurnStopReason::Error,
+                } if *turn_id == turn1.turn_id
+            )
+        }),
+        "unfinished turn must have synthesized TurnFinished(Error)"
+    );
+
+    let shutdown2: SystemShutdownResult = rpc_ok(
+        &client,
+        daemon2.addr,
+        &daemon2.token,
+        "system.shutdown",
+        Some(SystemShutdownParams {
+            preserve_workers: Some(false),
+        }),
+    )
+    .await;
+    assert!(shutdown2.shutting_down);
+    tokio::time::timeout(Duration::from_secs(10), daemon2.wait())
+        .await
+        .expect("daemon2 wait")
+        .expect("daemon2 exit");
+    daemon2_guard.disarm();
+}
+
+#[tokio::test]
+async fn r1_persist_failed切断後もデーモン再起動なしで自動再接続リプレイ復旧し復旧前はconflictを維持する()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let workspace_dir = tmp.path().join("workspace");
+    fs::create_dir_all(&data_dir).expect("create data_dir");
+    fs::create_dir_all(&workspace_dir).expect("create workspace_dir");
+
+    let llm = BarrierLlmServer::start().await;
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    secret_store
+        .set_provider_key("openai", SecretString::new("sk-test-r1-persist-recovery"))
+        .expect("set mock openai api key");
+
+    let daemon = start_detached_daemon(
+        data_dir.clone(),
+        Arc::clone(&secret_store),
+        llm.base_url(),
+        Vec::new(),
+    )
+    .await;
+    let mut daemon_guard = DaemonShutdownGuard::new(&daemon);
+    let client = Client::new();
+
+    let ws_rec: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(WorkspaceCreateParams {
+            name: Some("R1 Persist Recovery WS".to_owned()),
+            root_path: workspace_dir.to_string_lossy().into_owned(),
+            is_scratch: None,
+        }),
+    )
+    .await;
+
+    let harness_toml = r#"
+name = "r1-persist-e2e"
+display_name = "R1 Persist Recovery Harness"
+description = "E2E R1 persist_failed automatic reconnect recovery"
+
+[prompt]
+include_environment_facts = false
+
+[models]
+primary = { provider_id = "openai", model_id = "gpt-4o-mini" }
+
+[tools]
+builtin = []
+mcp_allow = []
+mcp_deny = []
+
+[policy]
+default_decision = "allow"
+"#;
+    let _saved: HarnessSaveResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "harness.save",
+        Some(HarnessSaveParams {
+            workspace_id: ws_rec.workspace_id.clone(),
+            name: "r1-persist-e2e".to_owned(),
+            source: HarnessSaveSource::RawToml {
+                raw_toml: harness_toml.to_owned(),
+            },
+            validate_only: false,
+        }),
+    )
+    .await;
+
+    let session: SessionSummary = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "session.create",
+        Some(SessionCreateParams {
+            workspace_id: Some(ws_rec.workspace_id.clone()),
+            driver_id: "nexum-harness".to_owned(),
+            title: Some("R1 Persist Recovery Session".to_owned()),
+            worktree_path: None,
+            working_dir: None,
+            resume_external_id: None,
+            fork_session: None,
+            parent_session_id: None,
+            model_override: None,
+            reasoning_effort: None,
+            project_id: None,
+            harness_name: Some("r1-persist-e2e".to_owned()),
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            permission_mode: None,
+        }),
+    )
+    .await;
+
+    // 1. ストリーミングターンを開始し CHUNK_BEFORE_1 受信まで待機
+    let turn1: SessionSendTurnResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "session.send_turn",
+        Some(SessionSendTurnParams {
+            session_id: session.session_id.clone(),
+            prompt: "WORKLOAD_A_STREAM_BARRIER".to_owned(),
+            attachments: None,
+            reasoning_effort: None,
+        }),
+    )
+    .await;
+
+    let chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let evs: SessionEventsResult = rpc_ok(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            "session.events",
+            Some(SessionEventsParams {
+                session_id: session.session_id.clone(),
+                after_seq_id: None,
+                before_seq_id: None,
+                tail_items: None,
+                limit: Some(50),
+            }),
+        )
+        .await;
+        if evs.events.iter().any(|e| {
+            matches!(
+                &e.event,
+                NormalizedAgentEvent::TextDelta { delta, .. } if delta.contains("CHUNK_BEFORE_1")
+            )
+        }) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < chunk_deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. DB の active_worker_id を一時的に別 ID に書き換えて永続化失敗（persist_failed）を誘発する
+    let original_worker_id = {
+        let storage = nexum_storage::SqliteStorage::open(&data_dir.join("state.db"))
+            .await
+            .expect("open state.db");
+        let (wid, _, _) = storage
+            .get_session_worker_cursor(&session.session_id)
+            .await
+            .expect("get cursor")
+            .expect("session cursor exists");
+        let wid = wid.expect("worker_id must be bound");
+        storage
+            .bind_session_worker(&session.session_id, Some("wrk_temp_fault"), 1_000)
+            .await
+            .expect("inject persist fault");
+        storage.close().await;
+        wid
+    };
+
+    // バリアを解放して残りのチャンクと TurnFinished をワーカーから送出させる
+    let flushed = llm.state.downtime_chunk_flushed.notified();
+    llm.state.release_downtime_chunk.notify_one();
+    flushed.await;
+    llm.state.release_final_chunk.notify_one();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 3. DB 障害継続中は新規 send_turn が Conflict で拒否され続けること
+    let (_status, conflict_resp) = rpc_raw(
+        &client,
+        daemon.addr,
+        Some(&daemon.token),
+        &[],
+        "session.send_turn",
+        Some(
+            serde_json::to_value(SessionSendTurnParams {
+                session_id: session.session_id.clone(),
+                prompt: "must conflict while persist recovery pending".to_owned(),
+                attachments: None,
+                reasoning_effort: None,
+            })
+            .expect("serialize send_turn params"),
+        ),
+    )
+    .await;
+    assert_eq!(
+        conflict_resp.error.as_ref().map(|e| e.code),
+        Some(ErrorCode::Conflict),
+        "send_turn must be rejected with Conflict until persist_failed recovery succeeds"
+    );
+
+    // 4. DB の active_worker_id を元のワーカー ID へ戻す -> デーモン再起動なしで自動再接続＋未 ACK リプレイ復旧
+    {
+        let storage = nexum_storage::SqliteStorage::open(&data_dir.join("state.db"))
+            .await
+            .expect("open state.db");
+        storage
+            .bind_session_worker(&session.session_id, Some(&original_worker_id), 2_000)
+            .await
+            .expect("restore worker_id");
+        storage.close().await;
+    }
+
+    let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let sl: SessionListResult = rpc_ok(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            "session.list",
+            Some(SessionListParams {
+                workspace_id: Some(ws_rec.workspace_id.clone()),
+                project_id: None,
+                include_completed: None,
+            }),
+        )
+        .await;
+        if sl
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session.session_id)
+            .is_some_and(|s| s.status == SessionStatus::Idle)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < recover_deadline,
+            "session did not auto-recover to Idle after persist_failed reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let evs_after: SessionEventsResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "session.events",
+        Some(SessionEventsParams {
+            session_id: session.session_id.clone(),
+            after_seq_id: None,
+            before_seq_id: None,
+            tail_items: None,
+            limit: Some(100),
+        }),
+    )
+    .await;
+    assert!(
+        evs_after.events.iter().any(|e| {
+            matches!(
+                &e.event,
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason: nexum_contracts::TurnStopReason::Completed,
+                } if *turn_id == turn1.turn_id
+            )
+        }),
+        "replayed TurnFinished(Completed) must be persisted after auto-reconnect"
+    );
+
+    let shutdown: SystemShutdownResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "system.shutdown",
+        Some(SystemShutdownParams {
+            preserve_workers: Some(false),
+        }),
+    )
+    .await;
+    assert!(shutdown.shutting_down);
+    tokio::time::timeout(Duration::from_secs(10), daemon.wait())
+        .await
+        .expect("daemon wait")
+        .expect("daemon exit");
+    daemon_guard.disarm();
+}
