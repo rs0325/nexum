@@ -351,6 +351,7 @@ async fn pair_and_register_remote_device(
         .post(format!("http://{addr}/api/auth/pairing/redeem"))
         .header("x-forwarded-proto", "https")
         .header("x-forwarded-host", rp_id)
+        .header("x-forwarded-for", "192.0.2.10")
         .header("origin", rp_origin)
         .json(&json!({ "token": raw_token }))
         .send()
@@ -363,6 +364,7 @@ async fn pair_and_register_remote_device(
         .post(format!("http://{addr}/api/auth/webauthn/register/start"))
         .header("x-forwarded-proto", "https")
         .header("x-forwarded-host", rp_id)
+        .header("x-forwarded-for", "192.0.2.10")
         .header("origin", rp_origin)
         .json(&json!({
             "registration_ticket": redeemed.registration_ticket,
@@ -385,6 +387,7 @@ async fn pair_and_register_remote_device(
         .post(format!("http://{addr}/api/auth/webauthn/register/finish"))
         .header("x-forwarded-proto", "https")
         .header("x-forwarded-host", rp_id)
+        .header("x-forwarded-for", "192.0.2.10")
         .header("origin", rp_origin)
         .json(&json!({
             "challenge_id": reg_start.challenge_id,
@@ -421,9 +424,83 @@ async fn scenario_1_and_2_dual_auth_csrf_webauthn_and_ws_close_4401() {
         },
     )
     .await;
-    let client = Client::new();
+    let client = Client::builder().no_gzip().build().unwrap();
     let rp_id = "mybox.ts.net";
     let rp_origin = "https://mybox.ts.net";
+
+    let page = client
+        .get(format!("http://{}/", daemon.addr))
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", rp_id)
+        .header("x-forwarded-for", "192.0.2.10")
+        .send()
+        .await
+        .unwrap();
+    if cfg!(embedded_web) {
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(
+            page.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("script-src 'self'")
+        );
+        let html = page.bytes().await.unwrap();
+        for encoding in ["gzip", "br, gzip;q=0"] {
+            let url = format!("http://{}/nested/page", daemon.addr);
+            let res = client
+                .get(&url)
+                .header("accept-encoding", encoding)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert!(
+                res.headers()
+                    .get_all("vary")
+                    .iter()
+                    .any(|v| v == "Accept-Encoding")
+            );
+            let head = client
+                .head(&url)
+                .header("accept-encoding", encoding)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                head.headers()["content-length"],
+                res.headers()["content-length"]
+            );
+            assert_eq!(
+                head.headers().get("content-encoding"),
+                res.headers().get("content-encoding")
+            );
+            assert!(head.bytes().await.unwrap().is_empty());
+            if encoding == "gzip" {
+                use std::io::Read;
+                assert_eq!(res.headers()["content-encoding"], "gzip");
+                let mut decoded = Vec::new();
+                flate2::read::GzDecoder::new(&res.bytes().await.unwrap()[..])
+                    .read_to_end(&mut decoded)
+                    .unwrap();
+                assert_eq!(decoded, html);
+            } else {
+                assert!(!res.headers().contains_key("content-encoding"));
+                assert_eq!(res.bytes().await.unwrap(), html);
+            }
+        }
+    } else {
+        assert_eq!(page.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(page.headers()["cache-control"], "no-store");
+        assert!(
+            page.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains("default-src 'none'")
+        );
+        let text = page.text().await.unwrap();
+        assert!(text.contains("Web UI"));
+        assert!(!text.contains(tmp.path().to_str().unwrap()));
+    }
 
     // 1. Loopback Bearer は通過
     let status_local: RemoteAccessStatusResult = rpc_ok(
@@ -555,6 +632,7 @@ async fn scenario_1_and_2_dual_auth_csrf_webauthn_and_ws_close_4401() {
 
     // 7. リモートセッションからの remote_access.pairing.start は ForbiddenOrigin で拒否
     let remote_headers = [
+        ("x-forwarded-for", "192.0.2.10"),
         ("x-forwarded-proto", "https"),
         ("x-forwarded-host", rp_id),
         ("origin", rp_origin),
@@ -663,6 +741,7 @@ async fn scenario_1_and_2_dual_auth_csrf_webauthn_and_ws_close_4401() {
         ))
         .header("x-forwarded-proto", "https")
         .header("x-forwarded-host", rp_id)
+        .header("x-forwarded-for", "192.0.2.10")
         .header("origin", rp_origin)
         .header("content-type", "application/json")
         .body("{}")
@@ -683,6 +762,7 @@ async fn scenario_1_and_2_dual_auth_csrf_webauthn_and_ws_close_4401() {
         ))
         .header("x-forwarded-proto", "https")
         .header("x-forwarded-host", rp_id)
+        .header("x-forwarded-for", "192.0.2.10")
         .header("origin", rp_origin)
         .json(&json!({
             "challenge_id": login_start.challenge_id,
@@ -697,6 +777,24 @@ async fn scenario_1_and_2_dual_auth_csrf_webauthn_and_ws_close_4401() {
         login_finish_resp.json().await.expect("parse login finish");
     assert!(login_fin.authenticated);
     assert_eq!(login_fin.device_id, device_id);
+
+    let (status, body) = rpc_call_raw(
+        &client,
+        daemon.addr,
+        None,
+        &[
+            ("x-forwarded-for", "192.0.2.10"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", rp_id),
+            ("origin", rp_origin),
+            ("cookie", cookie2.as_str()),
+        ],
+        "workspace.list",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["result"]["workspaces"].is_array());
 
     // signCount 巻き戻し (3 < 5) で PasskeyCloneDetected
     let login_start2: WebAuthnLoginStartResponse = client
@@ -807,6 +905,10 @@ async fn scenario_1_and_2_dual_auth_csrf_webauthn_and_ws_close_4401() {
         let mut r = format!("ws://{}/ws", daemon.addr)
             .into_client_request()
             .expect("remote ws req");
+        r.headers_mut().insert(
+            "x-forwarded-for",
+            TungHeaderValue::from_static("192.0.2.10"),
+        );
         r.headers_mut()
             .insert("x-forwarded-proto", TungHeaderValue::from_static("https"));
         r.headers_mut()
@@ -1889,7 +1991,7 @@ async fn scenario_5_pwa_manifest_sw_static_and_spa_fallback_boundary() {
         tmp.path().join("data"),
         Vec::new(),
         DaemonOptions {
-            web_dist_dir: Some(dist_dir),
+            web_dist_dir: Some(dist_dir.clone()),
             ..DaemonOptions::default()
         },
     )
@@ -1947,6 +2049,116 @@ async fn scenario_5_pwa_manifest_sw_static_and_spa_fallback_boundary() {
     assert!(sw_resp.text().await.unwrap().contains("addEventListener"));
 
     // 3. / および SPA ルートが index.html を返し、/assets/app.js が静的配信される
+    let base = format!("http://{}", daemon.addr);
+    for path in [
+        "api",
+        "assets",
+        "assets/missing.js",
+        "%61pi/missing",
+        "a%2fb",
+        "a%5cb",
+        "a%00b",
+        "a%1fb",
+        "a%3ab",
+        "a.",
+        "a%20",
+        "Con.txt",
+        "aux",
+        "PRN",
+        "nul.js",
+        "COM1.css",
+        "lpt9",
+    ] {
+        let response = client.get(format!("{base}/{path}")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            tmp.path().join("data/daemon.token"),
+            dist_dir.join("escape"),
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}/escape"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    fs::write(dist_dir.join("icon.svg"), "<svg/>").unwrap();
+    for (path, mime, cache) in [
+        ("nested/page", "text/html", "no-cache"),
+        (
+            "assets/app.js",
+            "application/javascript",
+            "public, max-age=31536000, immutable",
+        ),
+        ("icon.svg", "image/svg+xml", "public, max-age=3600"),
+        (
+            "manifest.webmanifest",
+            "application/manifest+json",
+            "no-cache",
+        ),
+        ("sw.js", "application/javascript", "no-cache"),
+    ] {
+        let res = client.head(format!("{base}/{path}")).send().await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with(mime)
+        );
+        assert_eq!(res.headers()["cache-control"], cache);
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(res.headers()["referrer-policy"], "no-referrer");
+        assert!(res.bytes().await.unwrap().is_empty());
+    }
+    fs::remove_file(dist_dir.join("sw.js")).unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/sw.js"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for endpoint in [
+        "pairing/redeem",
+        "webauthn/register/start",
+        "webauthn/register/finish",
+        "webauthn/login/start",
+        "webauthn/login/finish",
+        "logout",
+    ] {
+        for (site, content, origin) in [
+            ("cross-site", "application/json", "https://mybox.ts.net"),
+            ("same-origin", "text/plain", "https://mybox.ts.net"),
+            ("same-origin", "application/json", "https://evil.example"),
+        ] {
+            let res = client
+                .post(format!("{base}/api/auth/{endpoint}"))
+                .header("sec-fetch-site", site)
+                .header("origin", origin)
+                .header("content-type", content)
+                .header("x-forwarded-proto", "https")
+                .bearer_auth(&daemon.token)
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{endpoint}");
+            assert_eq!(
+                res.json::<Value>().await.unwrap()["code"],
+                "forbidden_origin"
+            );
+        }
+    }
     let root_text = client
         .get(format!("http://{}/", daemon.addr))
         .send()
@@ -2040,7 +2252,15 @@ async fn scenario_5_pwa_manifest_sw_static_and_spa_fallback_boundary() {
             !raw_resp.contains(&daemon.token),
             "raw /../data/daemon.token leaked daemon.token"
         );
+        assert!(raw_resp.starts_with("HTTP/1.1 404"));
     }
+
+    fs::remove_file(dist_dir.join("index.html")).unwrap();
+    let unavailable = client.get(&base).send().await.unwrap();
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let diagnostic = unavailable.text().await.unwrap();
+    assert!(diagnostic.contains("--web-dist-dir"));
+    assert!(!diagnostic.contains(dist_dir.to_str().unwrap()));
 
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");

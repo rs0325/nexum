@@ -143,6 +143,8 @@ jobs:
           key: release-${{ matrix.slug }}
 
       - name: Build release binaries
+        env:
+          NEXUM_REQUIRE_WEB_DIST: "1"
         run: >-
           cargo build --release
           --target ${{ matrix.target }}
@@ -178,6 +180,7 @@ jobs:
       - name: Build Tauri bundle
         working-directory: crates/nexum-desktop
         env:
+          NEXUM_REQUIRE_WEB_DIST: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: >-

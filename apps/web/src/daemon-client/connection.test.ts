@@ -346,6 +346,36 @@ describe("DaemonConnection", () => {
     connection.stop();
   });
 
+  it.each([
+    [403, "forbidden_origin", "DaemonRpcError"],
+    [403, "unauthorized", "DaemonUnauthorizedError"],
+    [401, "session_expired", "DaemonRpcError"],
+  ])("HTTP %i でも %s を識別する", async (status, code, name) => {
+    const error = { code, message: "拒否" };
+    vi.stubGlobal("fetch", async () => jsonResponse({ jsonrpc: "2.0", id: 1, error }, status));
+    await expect(new DaemonConnection(config).callRpc("workspace.list")).rejects.toMatchObject(
+      name === "DaemonRpcError" ? { name, rpcError: error } : { name },
+    );
+  });
+
+  it("起動時の HTTP 403 forbidden_origin は再接続を予約せずエラーにする", async () => {
+    vi.stubGlobal("fetch", async (url: string) =>
+      url.endsWith("/health")
+        ? jsonResponse(health)
+        : jsonResponse({ jsonrpc: "2.0", id: 1, error: { code: "forbidden_origin", message: "拒否" } }, 403),
+    );
+    const connection = new DaemonConnection(config);
+    connection.start();
+    await vi.waitFor(() => expect(connection.getSnapshot().status).toBe("error"));
+    expect(connection.getSnapshot()).toMatchObject({ retryAttempt: 0, nextRetryAt: null });
+    connection.stop();
+  });
+
+  it("プロキシの HTML エラーは HTTP ステータスを保持する", async () => {
+    vi.stubGlobal("fetch", async () => new Response("<html>", { status: 502 }));
+    await expect(new DaemonConnection(config).callRpc("workspace.list")).rejects.toThrow("HTTP 502");
+  });
+
   it("callRpc は現在の設定で params 付きの JSON-RPC を送る", async () => {
     const fetchMock = vi.fn(async () => jsonResponse({ jsonrpc: "2.0", id: 1, result: { workspaces: [] } }));
     vi.stubGlobal("fetch", fetchMock);

@@ -592,8 +592,14 @@ export async function runForkSmokeTest({ repoRoot } = {}) {
       "utf8",
     );
 
+    const shadowDir = path.join(daemonDataDir, "runtime", "smoke");
+    mkdirSync(shadowDir, { recursive: true });
+    const shadowBin = path.join(shadowDir, path.basename(nexumdBin));
+    copyFileSync(nexumdBin, shadowBin);
+    const daemonEnv = { ...process.env };
+    delete daemonEnv.NEXUM_WEB_DIST_DIR;
     daemonProc = spawn(
-      nexumdBin,
+      shadowBin,
       [
         "--host",
         "127.0.0.1",
@@ -601,10 +607,8 @@ export async function runForkSmokeTest({ repoRoot } = {}) {
         "0",
         "--data-dir",
         daemonDataDir,
-        "--web-dist-dir",
-        distDir,
       ],
-      { cwd: tmpDir, stdio: ["ignore", "ignore", "pipe"] },
+      { cwd: shadowDir, env: daemonEnv, stdio: ["ignore", "ignore", "pipe"] },
     );
 
     let daemonStderr = "";
@@ -620,6 +624,29 @@ export async function runForkSmokeTest({ repoRoot } = {}) {
     assert.equal(healthResp.status, 200, `/health ステータス異常: ${healthResp.status}`);
     const healthJson = await healthResp.json();
     assert.equal(healthJson.status, "ok");
+
+    const page = await fetch(daemonHttpUrl);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'self'/);
+    const html = await page.text();
+    assert.match(html, /<title>AcmeForge<\/title>/);
+    assert.equal(html, indexHtml);
+    assert.equal(await (await fetch(`${daemonHttpUrl}/nested/page`)).text(), html);
+    const icon = await fetch(`${daemonHttpUrl}/icon.svg`);
+    assert.equal(icon.status, 200);
+    assert.equal(icon.headers.get("content-type"), "image/svg+xml");
+    for (const [, rel] of html.matchAll(INITIAL_ASSET_PATTERN)) {
+      const asset = await fetch(new URL(rel, daemonHttpUrl));
+      assert.equal(asset.status, 200);
+      assert.equal(asset.headers.get("cache-control"), "public, max-age=31536000, immutable");
+      assert.match(asset.headers.get("content-type") ?? "", rel.endsWith(".js") ? /javascript/ : /text\/css/);
+      assert.deepEqual(Buffer.from(await asset.arrayBuffer()), readFileSync(path.join(distDir, rel)));
+    }
+    const worker = await fetch(`${daemonHttpUrl}/sw.js`);
+    assert.equal(worker.status, 200);
+    assert.equal(worker.headers.get("service-worker-allowed"), "/");
+    assert.match(worker.headers.get("content-type") ?? "", /javascript/);
+    assert.ok((await worker.text()).length > 0);
 
     const manifestResp = await fetch(`${daemonHttpUrl}/manifest.webmanifest`);
     assert.equal(

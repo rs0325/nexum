@@ -44,12 +44,14 @@ export async function callRpc<TResult, TParams = unknown>(
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: nextRpcId++, method, params }),
   });
-  if (res.status === 401) throw new DaemonUnauthorizedError();
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const body = (await res.json()) as JsonRpcResponse;
-  if (body.error) {
+  const body: JsonRpcResponse = await res.json().catch((err) => {
+    if (res.ok) throw err;
+  });
+  if (body?.error?.code) {
     if (body.error.code === "unauthorized") throw new DaemonUnauthorizedError();
     throw new DaemonRpcError(body.error);
   }
+  if (res.status === 401) throw new DaemonUnauthorizedError();
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return body.result as TResult;
 }
