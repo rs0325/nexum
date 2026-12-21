@@ -1,7 +1,7 @@
 import type { AttentionKind, NormalizedAgentEvent, TurnStopReason } from "@nexum/rpc-types";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 
-export type ToolCallStatus = "running" | "ok" | "error" | "cancelled";
+export type ToolCallStatus = "running" | "ok" | "error" | "cancelled" | "incomplete";
 
 export interface ToolCallView {
   callId: string;
@@ -160,7 +160,7 @@ function touchToolPart(cow: TurnCow, callId: string, at: number | undefined): vo
 }
 
 const UNFINISHED_TOOL_STATUS: Record<TurnStopReason, ToolCallStatus> = {
-  completed: "ok",
+  completed: "incomplete",
   cancelled: "cancelled",
   error: "error",
 };
@@ -227,39 +227,18 @@ export function applyAgentEventsBatch(
     return cow;
   };
 
-  let runningTurnIds: Set<string> | undefined;
-  /** `turn_finished` が欠落した先行ターンを、後続ターンの開始時点で閉じる。 */
-  const closePrecedingTurns = (turnId: string, at: number | undefined): Set<string> => {
-    runningTurnIds ??= new Set(
-      Object.values(turns)
-        .filter((turn) => turn.running)
-        .map((turn) => turn.turnId),
-    );
-    for (const runningId of runningTurnIds) {
-      if (runningId === turnId) continue;
-      const cow = ensureTurn(runningId);
-      cow.turn.running = false;
-      if (at !== undefined) cow.turn.finishedAtMs ??= at;
-      finishRunningTools(cow, "cancelled");
-      runningTurnIds.delete(runningId);
-    }
-    return runningTurnIds;
-  };
-
   for (const { seqId, event, timestampMs: at } of events) {
     switch (event.kind) {
       case "external_session_bound":
         externalSessionId = event.external_session_id;
         break;
       case "user_message": {
-        closePrecedingTurns(event.turn_id, at);
         const cow = ensureTurn(event.turn_id);
         if (cow.turn.userMessage === undefined && cow.turn.parts.length === 0) cow.turn.userMessage = event.content;
         else ensureParts(cow).push({ kind: "user", text: event.content, ...timing(at) });
         break;
       }
       case "turn_started": {
-        closePrecedingTurns(event.turn_id, at).add(event.turn_id);
         const { turn } = ensureTurn(event.turn_id);
         turn.running = true;
         if (at !== undefined) turn.startedAtMs = at;
@@ -362,7 +341,6 @@ export function applyAgentEventsBatch(
         cow.turn.stopReason = event.stop_reason;
         if (at !== undefined) cow.turn.finishedAtMs ??= at;
         finishRunningTools(cow, UNFINISHED_TOOL_STATUS[event.stop_reason], at);
-        runningTurnIds?.delete(event.turn_id);
         break;
       }
       case "session_error":

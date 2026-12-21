@@ -262,7 +262,11 @@ export function summarizeArguments(argumentsJson: string): string {
  * 実行中だけ自動で開き、手動で開閉した後はその状態を優先する。
  * `live` でない区間に残った `running` は、完了通知が欠落したものとして中断表示にする。
  */
-const ToolCallCard = memo(function ToolCallCard({ call, live }: { call: ToolCallView; live: boolean }) {
+const ToolCallCard = memo(function ToolCallCard({
+  call,
+  live,
+  waiting,
+}: { call: ToolCallView; live: boolean; waiting: boolean }) {
   const { t } = useTranslation();
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const isRunning = live && call.status === "running";
@@ -277,6 +281,7 @@ const ToolCallCard = memo(function ToolCallCard({ call, live }: { call: ToolCall
   const label = {
     running: "agent.toolRunning",
     ok: "agent.toolOk",
+    incomplete: waiting ? "agent.waitingForAnswer" : "agent.toolIncomplete",
     error: "agent.toolError",
     cancelled: "agent.stopReason.cancelled",
   }[status];
@@ -566,6 +571,7 @@ export function WorkProgressGroup({
   live,
   isTailSegment = true,
   waitingForAttention = false,
+  waitingCallIds,
   fallbackStartedAtMs,
   fallbackFinishedAtMs,
 }: {
@@ -575,6 +581,7 @@ export function WorkProgressGroup({
   /** ターン末尾の区間か。後続の本文がある区間では `live` でも思考を自動展開しない。 */
   isTailSegment?: boolean;
   waitingForAttention?: boolean;
+  waitingCallIds?: Set<string>;
   fallbackStartedAtMs?: number;
   fallbackFinishedAtMs?: number;
 }) {
@@ -599,7 +606,7 @@ export function WorkProgressGroup({
     .join(" · ");
 
   let label = summary;
-  if (live && waitingForAttention) {
+  if (waitingForAttention) {
     label =
       calls.length > 0
         ? t("agent.waitingForAnswerDetail", { tools: calls.length })
@@ -622,7 +629,7 @@ export function WorkProgressGroup({
   const visibleParts = hiddenPartsCount > 0 ? parts.slice(hiddenPartsCount) : parts;
 
   return (
-    <div className="work-group" data-live={activelyLive} data-waiting={live && waitingForAttention ? "true" : undefined}>
+    <div className="work-group" data-live={activelyLive} data-waiting={waitingForAttention ? "true" : undefined}>
       <button
         type="button"
         className="work-group-toggle"
@@ -631,7 +638,7 @@ export function WorkProgressGroup({
         onClick={() => setUserOpen((prev) => !(prev ?? activelyLive))}
       >
         <CollapseChevron open={open} />
-        {live && waitingForAttention ? (
+        {waitingForAttention ? (
           <span className="tone-dot" data-tone="attention" aria-hidden="true" />
         ) : activelyLive ? (
           <span className="work-pulse" aria-hidden="true" />
@@ -667,7 +674,14 @@ export function WorkProgressGroup({
               );
             }
             const call = toolCalls[part.callId];
-            return call ? <ToolCallCard key={`tool:${part.callId}`} call={call} live={live} /> : null;
+            return call ? (
+              <ToolCallCard
+                key={`tool:${part.callId}`}
+                call={call}
+                live={live}
+                waiting={waitingForAttention && !!waitingCallIds?.has(call.callId)}
+              />
+            ) : null;
           })}
         </div>
       </Collapsible>
@@ -679,12 +693,13 @@ interface TurnProps {
   turn: TurnView;
   /** このターンの末尾へ仮表示する、永続化待ちの途中送信。 */
   pendingSteers?: PendingSteer[];
-  /** セッションが実行中の最新ターンか。`turn.running` が残っていても `false` なら終了済みとして描画する。 */
+  /** セッションとこのターンがともに実行中か。 */
   turnLive: boolean;
   /** 実行中ターンで断片時刻が無い場合の開始時刻。 */
   runningStartedAtMs?: number;
   /** このターンが現在ユーザー回答待ち（未処理のブロッキング要対応あり）か。 */
   waitingForAttention?: boolean;
+  waitingCallIds?: Set<string>;
   annotation: GlossaryAnnotation | null;
   renderText: RenderText | undefined;
   previewImage: PreviewImage;
@@ -707,6 +722,7 @@ function AssistantMessage({
   turnLive,
   runningStartedAtMs,
   waitingForAttention = false,
+  waitingCallIds,
   annotation,
   renderText,
   previewImage,
@@ -718,14 +734,13 @@ function AssistantMessage({
   const bodyId = useId();
   const previewId = `${bodyId}-preview`;
   const segments = groupTurnParts(epoch.parts);
-  const turnRunning = turn.running && turnLive;
-  const effectiveTurnRunning = turnRunning && isLastEpoch;
+  const effectiveTurnRunning = turnLive && isLastEpoch;
   const stopReason = isLastEpoch ? turn.stopReason : undefined;
   const usage = isLastEpoch ? turn.usage : undefined;
   // バックグラウンドのツールは後続の本文が流れても実行が続くため、末尾以外の区間もライブになり得る。
   const liveSegments = segments.map(
     (segment, position) =>
-      turnRunning &&
+      turnLive &&
       segment.kind === "work" &&
       ((isLastEpoch && position === segments.length - 1) ||
         segment.parts.some((part) => part.kind === "tool" && turn.toolCalls[part.callId]?.status === "running")),
@@ -798,7 +813,12 @@ function AssistantMessage({
               toolCalls={turn.toolCalls}
               live={segmentLive}
               isTailSegment={isLastEpoch && last}
-              waitingForAttention={waitingForAttention && isLastEpoch && position === lastActiveWorkPos}
+              waitingForAttention={waitingForAttention && isLastEpoch && (
+                waitingCallIds?.size
+                  ? segment.parts.some((part) => part.kind === "tool" && waitingCallIds.has(part.callId))
+                  : position === lastActiveWorkPos
+              )}
+              waitingCallIds={waitingCallIds}
               fallbackStartedAtMs={
                 (position === 0 ? epoch.startedAtMs : undefined) ?? (last || segmentLive ? runningStartedAtMs : undefined)
               }
@@ -841,6 +861,7 @@ const Turn = memo(function Turn({
   turnLive,
   runningStartedAtMs,
   waitingForAttention = false,
+  waitingCallIds,
   annotation,
   renderText,
   previewImage,
@@ -852,7 +873,7 @@ const Turn = memo(function Turn({
   const epochs = splitTurnEpochs(turn, pendingSteers);
   // 一括折りたたみ後に途中送信で増えた区間は、新規ターンと同じく開いたまま出す。
   const [mountedEpochs] = useState(epochs.length);
-  const live = turn.running && turnLive;
+  const live = turnLive;
   let lastEpoch = epochs.length - 1;
   // 応答の無い途中送信で終わったターンは、最後に出力のあった区間へ終了理由などを出す。
   while (!live && lastEpoch > 0 && epochs[lastEpoch].parts.length === 0) lastEpoch -= 1;
@@ -879,6 +900,7 @@ const Turn = memo(function Turn({
                 turnLive={turnLive}
                 runningStartedAtMs={runningStartedAtMs}
                 waitingForAttention={waitingForAttention}
+                waitingCallIds={waitingCallIds}
                 annotation={annotation}
                 renderText={renderText}
                 previewImage={previewImage}
@@ -1087,15 +1109,12 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const { store, connection } = useCore();
   const session = useCoreState((s) => selectAnySession(s, sessionId));
   const peerRecord = useCoreState((s) => s.peerSessions[sessionId]);
-  const hasPendingAttention = useCoreState((s) =>
-    s.peerSessions[sessionId]
-      ? Object.values(s.peerAttentions).some(
-          ({ item }) => item.session_id === sessionId && isBlockingPendingAttention(item),
-        )
-      : Object.values(s.attentionItems).some(
-          (item) => item.session_id === sessionId && isBlockingPendingAttention(item),
-        ),
-  );
+  const attentions = useCoreState((s) => (s.peerSessions[sessionId] ? s.peerAttentions : s.attentionItems));
+  const pendingAttentions = useMemo(() => {
+    const items = Object.values(attentions).map((entry) => ("item" in entry ? entry.item : entry));
+    return items.filter((item) => item.session_id === sessionId && isBlockingPendingAttention(item));
+  }, [attentions, sessionId]);
+  const hasPendingAttention = pendingAttentions.length > 0;
   const timeline = useCoreState((s) => s.sessionTurns[sessionId]);
   const loadError = useCoreState((s) => s.sessionLoadErrors[sessionId]);
   const hydrated = useCoreState((s) => s.hydrated);
@@ -1226,6 +1245,19 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       });
   }, [localHiddenCount, remoteOlderCount, loadingOlder, sessionId, totalItems, store]);
   const latestTurnId = useMemo(() => findLatestTurnId(timeline), [timeline]);
+  const waitingCallIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of pendingAttentions) {
+      if (item.turn_id !== latestTurnId || item.kind !== "clarification_question" || !item.payload_json) continue;
+      try {
+        const payload = JSON.parse(item.payload_json);
+        if (payload?.reply_as_turn === true && typeof payload.tool_call_id === "string") ids.add(payload.tool_call_id);
+      } catch {
+        // 質問と対応付けられないツールは未完了のままにする。
+      }
+    }
+    return ids;
+  }, [pendingAttentions, latestTurnId]);
   const [pendingSteers, setPendingSteers] = useState<PendingSteer[]>(NO_STEERS);
   /** 途中送信を送信順に 1 件ずつ処理するための直列化チェーン。 */
   const steerChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -1353,6 +1385,19 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     [reasoningEffort],
   );
 
+  const trySend = useCallback(
+    async (text: string, inputs: PromptAttachmentInput[] | undefined) => {
+      try {
+        await store.sendTurn(sessionId, text, sendOptions(inputs));
+        return true;
+      } catch (err) {
+        if (failureCode(err) === "conflict") return false;
+        throw err;
+      }
+    },
+    [store, sessionId, sendOptions],
+  );
+
   /**
    * 待機プロンプトを 1 件送り、送信したかを返す。`prepare` から送信完了までキュー操作をロックし、二重送信を防ぐ。
    * `prepare` が `false` を返したら送信せず、プロンプトをキューに残す。
@@ -1364,7 +1409,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       try {
         if (prepare && !(await prepare())) return false;
         stickToBottom.current = true;
-        await store.sendTurn(sessionId, item.prompt, sendOptions(item.attachments));
+        if (!(await trySend(item.prompt, item.attachments))) return false;
         store.removeQueuedPrompt(sessionId, item.id);
         return true;
       } finally {
@@ -1372,7 +1417,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
         setBusyItemId(null);
       }
     },
-    [store, sessionId, sendOptions],
+    [store, sessionId, trySend],
   );
 
   // 現行ターンが正常完了したら待機キューの先頭を送る。エラー・手動キャンセル後は自動送信を止める。
@@ -1650,7 +1695,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const tone = sessionTone(session, timeline, hasPendingAttention);
   const running = session.status === "running";
   const effectivelyRunning = running || sendInFlight;
-  const waitingForAttention = running && tone === "attention";
+  const waitingForAttention = tone === "attention" && hasPendingAttention;
   const activelyWorking = running && tone === "running";
   const usage = useMemo(() => (timeline ? totalUsage(timeline) : null), [timeline]);
   const contextUsage = timeline ? latestContextUsage(timeline) : null;
@@ -1700,7 +1745,12 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     harnessModel.providerId ??
     (!trimmedModelOverride && session.driver_id === HARNESS_DRIVER_ID ? effective.providerId ?? undefined : undefined);
 
-  const sendBlocked = sendAction.pending && !effectivelyRunning;
+  const shouldQueue = effectivelyRunning || (latestTurnId !== undefined && timeline?.turns[latestTurnId].running);
+  const sendBlocked = sendAction.pending && !shouldQueue;
+  const sendOrQueue = (text: string, inputs: PromptAttachmentInput[], enqueue: () => void) =>
+    runSend(async () => {
+      if (!(await trySend(text, inputs))) enqueue();
+    });
   /** 途中送信を 1 件処理する。受理されなければ待機キュー・通常送信・入力欄のいずれかへ移し、入力を失わない。 */
   const steer = async (
     { id, prompt: text, startedAtMs }: PendingSteer,
@@ -1740,7 +1790,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
         return;
       }
       if (conflict && status !== undefined && status !== "stopped") {
-        if (await runSend(() => store.sendTurn(sessionId, text, sendOptions(inputs)))) return;
+        if (await sendOrQueue(text, inputs, enqueue)) return;
       } else {
         await runSend(() => Promise.reject(err));
       }
@@ -1778,15 +1828,17 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       return;
     }
     // 推論中・起動中は待機キューへ積み、入力欄を空けて続けて書けるようにする。
-    if (effectivelyRunning) {
+    const enqueue = () =>
       store.enqueuePrompt(sessionId, { id: newId(), prompt: text, attachments: inputs, createdAtMs: Date.now() });
+    if (shouldQueue) {
+      enqueue();
       clearComposer();
       return;
     }
     stickToBottom.current = true;
     const savedAttachments = attachments;
     clearComposer();
-    if (await runSend(() => store.sendTurn(sessionId, text, sendOptions(inputs)))) return;
+    if (await sendOrQueue(text, inputs, enqueue)) return;
     // 起動中に積まれた後続が、失敗した送信を飛ばして自動送信されないよう止める。
     if (store.getState().queuedPrompts[sessionId]) setQueuePaused(true);
     if (store.getState().sessionDrafts[sessionId]) return;
@@ -2076,9 +2128,10 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                     key={`${sessionId}:${item.turnId}`}
                     turn={timeline.turns[item.turnId]}
                     pendingSteers={item.turnId === latestTurnId ? visibleSteers : undefined}
-                    turnLive={running && item.turnId === latestTurnId && pendingSend === undefined}
+                    turnLive={running && timeline.turns[item.turnId].running}
                     runningStartedAtMs={timeline.turns[item.turnId].running ? session.last_turn_started_at_ms : undefined}
-                    waitingForAttention={timeline.turns[item.turnId].running && waitingForAttention}
+                    waitingForAttention={item.turnId === latestTurnId && waitingForAttention}
+                    waitingCallIds={item.turnId === latestTurnId ? waitingCallIds : undefined}
                     annotation={annotation}
                     renderText={renderText}
                     previewImage={previewImage}

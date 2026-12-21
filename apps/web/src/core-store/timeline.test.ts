@@ -89,7 +89,7 @@ describe("applyAgentEventsBatch", () => {
   ];
 
   it.each([
-    ["completed", "ok"],
+    ["completed", "incomplete"],
     ["cancelled", "cancelled"],
     ["error", "error"],
   ] as const)("turn_finished(%s) で未完了ツールだけを %s で終了させ、入力を変更しない", (stopReason, status) => {
@@ -106,17 +106,17 @@ describe("applyAgentEventsBatch", () => {
   it.each([
     ["user_message", { kind: "user_message", turn_id: "t2", content: "次" }],
     ["turn_started", { kind: "turn_started", turn_id: "t2" }],
-  ] satisfies [string, NormalizedAgentEvent][])("後続ターンの %s で turn_finished の欠落した先行ターンを閉じる", (_kind, event) => {
+  ] satisfies [string, NormalizedAgentEvent][])("後続ターンの %s では先行ターンを閉じない", (_kind, event) => {
     const base = applyAgentEventsBatch(emptyTimeline(), STARTED_TOOLS);
-    const closed = applyAgentEvent(base, 5, event, 900);
-    expect(closed.turns.t1).toMatchObject({ running: false, finishedAtMs: 900 });
-    expect(closed.turns.t1.toolCalls.c2.status).toBe("cancelled");
-    expect(base.turns.t1).toMatchObject({ running: true });
-    expect(applyAgentEventsBatch(emptyTimeline(), [...STARTED_TOOLS, { seqId: 5, timestampMs: 900, event }])).toEqual(closed);
+    const next = applyAgentEvent(base, 5, event, 900);
+    expect(next.turns.t1).toBe(base.turns.t1);
+    expect(next.turns.t1.running).toBe(true);
+    expect(next.turns.t1.toolCalls.c2.status).toBe("running");
+    expect(applyAgentEventsBatch(emptyTimeline(), [...STARTED_TOOLS, { seqId: 5, timestampMs: 900, event }])).toEqual(next);
 
-    // 遅れて届いた終了通知は終了理由だけを補い、閉じた時刻を変えない。
-    const late = applyAgentEvent(closed, 6, { kind: "turn_finished", turn_id: "t1", stop_reason: "error" }, 1_000);
-    expect(late.turns.t1).toMatchObject({ running: false, stopReason: "error", finishedAtMs: 900 });
+    const late = applyAgentEvent(next, 6, { kind: "turn_finished", turn_id: "t1", stop_reason: "error" }, 1_000);
+    expect(late.turns.t1).toMatchObject({ running: false, stopReason: "error", finishedAtMs: 1_000 });
+    expect(late.turns.t1.toolCalls.c2.status).toBe("error");
   });
 
   it("同一ターンの追加ユーザー発話を parts の時系列位置へ残し、逐次適用と全件再生が一致する", () => {
