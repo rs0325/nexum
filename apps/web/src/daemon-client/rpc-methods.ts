@@ -135,6 +135,8 @@ import type {
   SessionListResult,
   SessionReorderParams,
   SessionReorderResult,
+  SessionRestartParams,
+  SessionRestartResult,
   SessionSearchParams,
   SessionSearchResult,
   SessionSendTurnParams,
@@ -250,6 +252,7 @@ export interface RpcMethods {
   "session.steer": [SessionSteerParams, SessionSteerResult];
   "session.cancel_turn": [SessionCancelTurnParams, SessionCancelTurnResult];
   "session.stop": [SessionStopParams, SessionStopResult];
+  "session.restart": [SessionRestartParams, SessionRestartResult];
   "session.events": [SessionEventsParams, SessionEventsResult];
   "session.search": [SessionSearchParams, SessionSearchResult];
   "pty.create": [PtyCreateParams, PtyInfo];

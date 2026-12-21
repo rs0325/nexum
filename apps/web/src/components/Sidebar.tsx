@@ -332,7 +332,7 @@ export function Sidebar({
   onRebindWorkspace,
 }: SidebarProps) {
   const { t } = useTranslation();
-  const { store } = useCore();
+  const { store, connection } = useCore();
   const workspaces = useCoreState((s) => s.workspaces);
   const workspaceOrder = useCoreState((s) => s.workspaceOrder);
   const activeId = useCoreState((s) => s.activeWorkspaceId);
@@ -356,6 +356,7 @@ export function Sidebar({
   const [drop, setDrop] = useState<DropState>(null);
   const drag = useRef<DragItem | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [restartingIds, setRestartingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [peerCollapse, setPeerCollapse] = useState(readPeerCollapse);
   const labels = useTimeLabels();
 
@@ -743,6 +744,48 @@ export function Sidebar({
     };
   };
 
+  const restartSession = (session: SessionSummary) => {
+    if (restartingIds.has(session.session_id)) return;
+    const tone = sessionTone(session, timelines[session.session_id], blockingAttentionSessions.has(session.session_id));
+    const needsConfirm =
+      tone === "running" ||
+      tone === "attention" ||
+      tone === "lease-wait" ||
+      session.status === "running";
+    if (needsConfirm && !window.confirm(t("sidebar.restartRunningConfirm", { name: session.title }))) return;
+    setError(null);
+    setRestartingIds((prev) => {
+      const next = new Set(prev);
+      next.add(session.session_id);
+      return next;
+    });
+    void connection
+      .callRpc("session.restart", { session_id: session.session_id })
+      .catch((err: unknown) => setError(formatUserErrorMessage(err)))
+      .finally(() => {
+        setRestartingIds((prev) => {
+          if (!prev.has(session.session_id)) return prev;
+          const next = new Set(prev);
+          next.delete(session.session_id);
+          return next;
+        });
+      });
+  };
+
+  const restartItems = (session: SessionSummary): ContextMenuItem[] => {
+    if (session.driver_id.startsWith("import:")) return [];
+    const restarting = restartingIds.has(session.session_id);
+    return [
+      {
+        id: "restart",
+        label: restarting ? t("sidebar.restartingRuntime") : t("sidebar.restartRuntime"),
+        icon: "refresh",
+        disabled: restarting,
+        onSelect: () => restartSession(session),
+      },
+    ];
+  };
+
   const stopItems = (session: SessionSummary): ContextMenuItem[] =>
     session.status === "running"
       ? [{ id: "stop", label: t("sidebar.stopSession"), icon: "stop", onSelect: () => run(() => store.stopSession(session.session_id)) }]
@@ -794,6 +837,7 @@ export function Sidebar({
         ...(session.project_id ? { project_id: session.project_id } : {}),
       }),
       ...stopItems(session),
+      ...restartItems(session),
       { type: "separator" },
       { id: "delete", label: t("sidebar.deleteSession"), icon: "trash", danger: true, onSelect: () => removeSession(session) },
     ];
@@ -1157,6 +1201,7 @@ export function Sidebar({
     { id: "rename", label: t("sidebar.rename"), icon: "edit", onSelect: () => setRenaming({ kind: "session", id: session.session_id }) },
     completedItem(session),
     ...stopItems(session),
+    ...restartItems(session),
     { type: "separator" },
     { id: "delete", label: t("sidebar.deleteSession"), icon: "trash", danger: true, onSelect: () => removeSession(session) },
   ];

@@ -164,6 +164,10 @@ export type SessionStopParams = { session_id: string, };
 
 export type SessionStopResult = { stopped: boolean, };
 
+export type SessionRestartParams = { session_id: string, };
+
+export type SessionRestartResult = { session: SessionSummary, restarted_runtime: boolean, };
+
 export type NormalizedAgentEvent = { "kind": "external_session_bound", external_session_id: string, } | { "kind": "user_message", turn_id: string, content: string, attachments?: Array<StagedAttachment>, } | { "kind": "turn_started", turn_id: string, } | { "kind": "text_delta", turn_id: string, delta: string, } | { "kind": "thought_delta", turn_id: string, delta: string, } | { "kind": "tool_call_requested", turn_id: string, call_id: string, tool_name: string, arguments_json: string, } | { "kind": "tool_call_output_delta", turn_id: string, call_id: string, delta: string, } | { "kind": "tool_call_completed", turn_id: string, call_id: string, is_error: boolean, summary?: string, } | { "kind": "attention_required", turn_id: string, attention_id: string, reason: string, attention_kind?: AttentionKind, title?: string, description?: string, payload_json?: string, options?: Array<AttentionOption>, } | { "kind": "lease_required", turn_id: string, target_id: string, os_user: string, scope: string, } | { "kind": "context_compacted", summary: string, } | { "kind": "subagent_linked", child_session_id: string, role?: string, } | { "kind": "usage_reported", turn_id?: string, input_tokens: number, output_tokens: number, cached_input_tokens?: number, cache_creation_input_tokens?: number, cost_microdollars?: number, } | { "kind": "turn_finished", turn_id: string, stop_reason: TurnStopReason, } | { "kind": "session_error", code: string, message: string, };
 
 export type PersistedSessionEvent = { seq_id: number, session_id: string, turn_id?: string, event: NormalizedAgentEvent, created_at_ms: number, };

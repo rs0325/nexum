@@ -34,6 +34,7 @@ pub use resources::*;
 /// 全マイルストーン横断の JSON-RPC メソッド定数。
 pub mod rpc_methods {
     pub const SESSION_STEER: &str = "session.steer";
+    pub const SESSION_RESTART: &str = "session.restart";
 
     pub use crate::fs_browser::rpc_methods::*;
     pub use crate::glossary::rpc_methods::*;
@@ -1098,6 +1099,19 @@ pub struct SessionStopResult {
     pub stopped: bool,
 }
 
+/// `session.restart` RPC パラメータ型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionRestartParams {
+    pub session_id: String,
+}
+
+/// `session.restart` RPC 結果型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionRestartResult {
+    pub session: SessionSummary,
+    pub restarted_runtime: bool,
+}
+
 /// 外部ドライバー・内蔵ハーネス共通の正規化エージェントイベント（全 15 バリアント）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1720,6 +1734,8 @@ pub fn render_typescript_definitions() -> String {
         SessionCancelTurnResult::decl(&config),
         SessionStopParams::decl(&config),
         SessionStopResult::decl(&config),
+        SessionRestartParams::decl(&config),
+        SessionRestartResult::decl(&config),
         NormalizedAgentEvent::decl(&config),
         PersistedSessionEvent::decl(&config),
         SessionEventsParams::decl(&config),
