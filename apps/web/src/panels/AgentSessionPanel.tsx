@@ -11,6 +11,7 @@ import {
   Fragment,
   lazy,
   memo,
+  startTransition,
   Suspense,
   useCallback,
   useEffect,
@@ -116,13 +117,14 @@ const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const INTERRUPT_WAIT_MS = 5000;
 /** 長い会話で初回に描画する末尾アイテム数。 */
 export const INITIAL_VISIBLE_ITEMS = 24;
+const FRAME_ITEMS = 4;
 /** 「以前の件数を表示」ボタン 1 回あたりに展開する過去アイテム数。 */
 const OLDER_ITEMS_CHUNK = 24;
 const NO_QUEUE: QueuedPromptItem[] = [];
 const NO_DRIVERS: DriverDescriptor[] = [];
 const NO_STEERS: PendingSteer[] = [];
 
-type RenderText = (text: string) => ReactNode;
+type RenderText = (text: string, running: boolean) => ReactNode;
 type PreviewImage = NonNullable<Parameters<typeof RichMessageView>[0]["previewImage"]>;
 
 const HARNESS_DRIVER_ID = "nexum-harness";
@@ -275,6 +277,21 @@ export function summarizeArguments(argumentsJson: string): string {
   }
 }
 
+const CARD_BYTES = 32 * 1024;
+
+function CardText({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  if (expanded || text.length <= CARD_BYTES / 3) return text;
+  const { read } = new TextEncoder().encodeInto(text, new Uint8Array(CARD_BYTES));
+  if (read === text.length) return text;
+  return (
+    <>
+      {text.slice(0, read)}…
+      <button type="button" onClick={() => setExpanded(true)}>全文を表示</button>
+    </>
+  );
+}
+
 /**
  * 実行中だけ自動で開き、手動で開閉した後はその状態を優先する。
  * `live` でない区間に残った `running` は、完了通知が欠落したものとして中断表示にする。
@@ -321,11 +338,11 @@ const ToolCallCard = memo(function ToolCallCard({
       <Collapsible open={open} id={bodyId} lazy>
         <div className="tool-body">
           <span className="tool-label">{t("agent.toolArguments")}</span>
-          <pre className="code">{call.argumentsJson}</pre>
+          <pre className="code"><CardText text={call.argumentsJson} /></pre>
           {call.output && (
             <>
               <span className="tool-label">{t("agent.toolOutput")}</span>
-              <pre className="code">{call.output}</pre>
+              <pre className="code"><CardText text={call.output} /></pre>
             </>
           )}
         </div>
@@ -358,7 +375,7 @@ const ThoughtCard = memo(function ThoughtCard({ text, live }: { text: string; li
         )}
       </button>
       <Collapsible open={open} id={bodyId} lazy>
-        <div className="thought-body">{text}</div>
+        <div className="thought-body"><CardText text={text} /></div>
       </Collapsible>
     </div>
   );
@@ -835,18 +852,18 @@ function AssistantMessage({
           <WorkingIndicator startedAtMs={workingStartedAtMs} />
         )}
         {segments.map((segment, position) => {
+          const last = position === segments.length - 1;
           if (segment.kind === "text") {
             return (
               <RichMessageView
                 key={segment.index}
                 text={segment.text}
-                running={effectiveTurnRunning}
+                running={effectiveTurnRunning && last}
                 renderText={annotation ? renderText : undefined}
                 previewImage={previewImage}
               />
             );
           }
-          const last = position === segments.length - 1;
           const segmentLive = liveSegments[position];
           return (
             <WorkProgressGroup
@@ -1219,15 +1236,15 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     prevOlderCount: number;
   }>({
     sessionId,
-    count: INITIAL_VISIBLE_ITEMS,
+    count: FRAME_ITEMS,
     prevTotal: totalItems,
     prevOlderCount: remoteOlderCount,
   });
-  let effectiveVisibleCount = visibleState.sessionId === sessionId ? visibleState.count : INITIAL_VISIBLE_ITEMS;
+  let effectiveVisibleCount = visibleState.sessionId === sessionId ? visibleState.count : FRAME_ITEMS;
   if (visibleState.sessionId !== sessionId) {
     setVisibleState({
       sessionId,
-      count: INITIAL_VISIBLE_ITEMS,
+      count: FRAME_ITEMS,
       prevTotal: totalItems,
       prevOlderCount: remoteOlderCount,
     });
@@ -1249,6 +1266,19 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     setVisibleState({ sessionId, count: nextCount, prevTotal: totalItems, prevOlderCount: remoteOlderCount });
   }
   const localHiddenCount = Math.max(0, totalItems - effectiveVisibleCount);
+  const expanding = localHiddenCount > 0 && effectiveVisibleCount < INITIAL_VISIBLE_ITEMS;
+  useLayoutEffect(() => {
+    if (!expanding) return;
+    const frame = requestAnimationFrame(() => {
+      startTransition(() => {
+        setVisibleState((prev) => {
+          if (prev.sessionId !== sessionId || prev.count !== effectiveVisibleCount) return prev;
+          return { ...prev, count: Math.min(INITIAL_VISIBLE_ITEMS, prev.count + FRAME_ITEMS) };
+        });
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [sessionId, expanding, effectiveVisibleCount]);
   const totalHiddenCount = localHiddenCount + remoteOlderCount;
   const visibleItems = useMemo(() => {
     if (!timeline) return [];
@@ -1387,6 +1417,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   }, [title, onTitle]);
 
   const prevScrollSessionRef = useRef(sessionId);
+  const previousWindow = useRef({ hidden: localHiddenCount, height: 0, top: 0, expanding });
   useLayoutEffect(() => {
     if (prevScrollSessionRef.current !== sessionId) {
       prevScrollSessionRef.current = sessionId;
@@ -1395,14 +1426,19 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     }
     const el = scrollRef.current;
     if (!el) return;
+    const previous = previousWindow.current;
     const pending = pendingScrollAdjustRef.current;
     if (pending) {
       pendingScrollAdjustRef.current = null;
       el.scrollTop = pending.prevScrollTop + (el.scrollHeight - pending.prevScrollHeight);
-      return;
+    } else if (stickToBottom.current) {
+      el.scrollTop = el.scrollHeight;
+    } else if (previous.expanding && localHiddenCount < previous.hidden) {
+      // ブラウザの自動補正と二重に加算しないよう、展開前の位置を基準にする。
+      el.scrollTop = previous.top + (el.scrollHeight - previous.height);
     }
-    if (stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [sessionId, timeline, optimisticTurn, visibleSteers, effectiveVisibleCount]);
+    previousWindow.current = { hidden: localHiddenCount, height: el.scrollHeight, top: el.scrollTop, expanding };
+  }, [sessionId, timeline, optimisticTurn, visibleSteers, effectiveVisibleCount, localHiddenCount, expanding]);
 
   const voice = useVoiceInput({
     language: i18n.resolvedLanguage,
@@ -1561,11 +1597,11 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   });
 
   const renderText = useCallback<RenderText>(
-    (text) => (
+    (text, running) => (
       <AnnotatedMessageText
         inline
         text={text}
-        running={false}
+        running={running}
         annotation={annotation}
         projectId={glossaryProjectId}
         sessionId={glossarySessionId}
@@ -2114,6 +2150,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
           onScroll={(e) => {
             const el = e.currentTarget;
             stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+            previousWindow.current.height = el.scrollHeight;
+            previousWindow.current.top = el.scrollTop;
           }}
         >
           {loadError && !timeline ? (
@@ -2134,7 +2172,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
             <p className="panel-placeholder">{t("agent.emptyTimeline")}</p>
           ) : (
             <>
-              {totalHiddenCount > 0 && (
+              {!expanding && totalHiddenCount > 0 && (
                 <div className="timeline-load-older" style={{ display: "flex", justifyContent: "center", padding: "8px 0" }}>
                   <button
                     type="button"

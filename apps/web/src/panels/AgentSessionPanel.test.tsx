@@ -1520,6 +1520,41 @@ describe("AgentSessionPanel", () => {
     await waitFor(() => expect(modelNames()).toEqual(["GPT Codex"]));
   });
 
+  it("実行中は作業区間より前のコードだけをハイライトする", async () => {
+    const code = "\x60\x60\x60js\nconst a = 1;\n\x60\x60\x60";
+    await mount("claude-cli", {
+      overrides: { status: "running" },
+      events: [
+        persisted(1, { kind: "turn_started", turn_id: "t1" }),
+        persisted(2, { kind: "text_delta", turn_id: "t1", delta: code }),
+        persisted(3, { kind: "thought_delta", turn_id: "t1", delta: "調査" }),
+        persisted(4, { kind: "text_delta", turn_id: "t1", delta: code }),
+      ],
+    });
+    await waitFor(() => expect(document.querySelectorAll("code.nx-syntax")).toHaveLength(2));
+    const [first, last] = document.querySelectorAll("code.nx-syntax");
+    await waitFor(() => expect(first.getAttribute("data-highlighted")).toBe("true"));
+    expect(last.hasAttribute("data-highlighted")).toBe(false);
+  });
+
+  it("思考とツール出力を UTF-8 の32 KBで打ち切り、個別に全文表示する", () => {
+    const text = "あ".repeat(11000) + "末尾";
+    render(<WorkProgressGroup
+      parts={[{ kind: "thought", text }, { kind: "tool", callId: "c1" }]}
+      toolCalls={{ c1: { callId: "c1", toolName: "Bash", argumentsJson: "{}", output: text, status: "running" } }}
+      live
+    />);
+    fireEvent.click(screen.getByRole("button", { name: "思考プロセス" }));
+    const buttons = screen.getAllByRole("button", { name: "全文を表示" });
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      const body = button.parentElement!;
+      expect(body.textContent).toBe("あ".repeat(10922) + "…全文を表示");
+      fireEvent.click(button);
+      expect(body.textContent).toBe(text);
+    }
+  });
+
   const WORK_HISTORY = [
     persisted(1, { kind: "user_message", turn_id: "t1", content: "調べて" }),
     persisted(2, { kind: "turn_started", turn_id: "t1" }),
@@ -2345,7 +2380,60 @@ describe("AgentSessionPanel", () => {
       );
     });
 
-    it("24 件を超える会話では末尾 24 件だけを初回描画し、ボタン操作で過去のターンを段階展開する", async () => {
+    it("末尾4件から展開し、手動スクロールの位置を保ち、切替時に旧フレームを破棄する", async () => {
+      let id = 0;
+      const frames = new Map<number, FrameRequestCallback>();
+      vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+        frames.set(++id, callback);
+        return id;
+      });
+      const cancel = vi.fn((key: number) => frames.delete(key));
+      vi.stubGlobal("cancelAnimationFrame", cancel);
+      let select!: (value: string) => void;
+      function Switcher() {
+        const [current, setCurrent] = useState("s1");
+        select = setCurrent;
+        return <AgentSessionPanel sessionId={current} onTitle={() => {}} />;
+      }
+      try {
+        const events = Array.from({ length: 24 }, (_, i) =>
+          persisted(i + 1, { kind: "user_message", turn_id: `t${i}`, content: `質問-${i}` }),
+        );
+        await mountPanel({
+          "session.list": () => ({ sessions: [session("s1", "claude-cli"), session("s2", "claude-cli")] }),
+          "session.events": () => ({ events, has_more: false }),
+          "glossary.settings.get": () => ({ annotations_enabled: false }),
+          "glossary.list": () => ({ entries: [] }),
+        }, <Switcher />);
+        await screen.findByText("質問-23");
+        const count = () => document.querySelectorAll("article.turn").length;
+        expect(count()).toBe(4);
+        const el = document.querySelector<HTMLElement>(".timeline")!;
+        Object.defineProperty(el, "scrollHeight", { get: () => count() * 200 });
+        Object.defineProperty(el, "clientHeight", { value: 400 });
+        el.scrollTop = 100;
+        fireEvent.scroll(el);
+        act(() => {
+          for (const [key, callback] of [...frames]) {
+            frames.delete(key);
+            callback(16);
+          }
+        });
+        expect(count()).toBe(8);
+        expect(el.scrollTop).toBe(900);
+        const pending = [...frames.keys()];
+        expect(pending.length).toBeGreaterThan(0);
+        act(() => select("s2"));
+        await screen.findByText("質問-23");
+        expect(count()).toBe(4);
+        expect(pending.some((key) => cancel.mock.calls.some(([k]) => k === key))).toBe(true);
+      } finally {
+        cleanup();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("24 件を超える会話では末尾 24 件まで自動展開し、ボタン操作で過去のターンを段階展開する", async () => {
       const events = [];
       let seq = 1;
       for (let i = 1; i <= 30; i += 1) {
@@ -2386,7 +2474,7 @@ describe("AgentSessionPanel", () => {
       expect(screen.getByRole("button", { name: "すべて展開" })).toBeTruthy();
 
       // 過去 4 件を展開してもすべて閉じた状態でマウントされること。
-      fireEvent.click(screen.getByRole("button", { name: "以前の 4 件を表示" }));
+      fireEvent.click(await screen.findByRole("button", { name: "以前の 4 件を表示" }));
       const turns = document.querySelectorAll<HTMLElement>("article.turn");
       expect(turns).toHaveLength(28);
       for (const message of turns[0].querySelectorAll<HTMLElement>(".message")) {

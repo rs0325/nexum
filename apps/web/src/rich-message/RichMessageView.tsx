@@ -2,6 +2,8 @@ import {
   createContext,
   createElement,
   lazy,
+  memo,
+  useDeferredValue,
   Suspense,
   useCallback,
   useContext,
@@ -98,7 +100,7 @@ export interface RichMessageViewProps {
   text: string;
   running?: boolean;
   /** 略語ハイライト等の本文テキスト変換フック。コード・Mermaid・CSV・HTML ブロック内には適用しない。 */
-  renderText?: (text: string) => ReactNode;
+  renderText?: (text: string, running: boolean) => ReactNode;
   /** ローカル画像 (`file:///` や相対/絶対パス) の Base64 プレビュー取得コールバック。 */
   previewImage?: (path: string) => Promise<FsPreviewImageResult>;
   /** 初期表示モードの上書き（未指定時は `promptSettingsStore.defaultMessageViewMode` に連動）。 */
@@ -307,7 +309,7 @@ function FileChipLink({
   );
 }
 
-function GenericCodeBlock({ code, lang }: { code: string; lang: string }) {
+function GenericCodeBlock({ code, lang, running }: { code: string; lang: string; running: boolean }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
 
@@ -331,7 +333,7 @@ function GenericCodeBlock({ code, lang }: { code: string; lang: string }) {
         </div>
       </div>
       <pre className="rm-code-pre">
-        <HighlightedCodeBlock code={code} language={lang} />
+        <HighlightedCodeBlock code={code} language={lang} running={running} />
       </pre>
     </div>
   );
@@ -417,7 +419,7 @@ function GfmTableBlock({
  * GitHub 風リッチプレビュー。
  * `marked.lexer()` の GFM AST から Pure React 要素のみを生成し、`dangerouslySetInnerHTML` を一切使用しない。
  */
-export function RichMessageView({
+export const RichMessageView = memo(function RichMessageView({
   text,
   running = false,
   renderText,
@@ -458,13 +460,15 @@ export function RichMessageView({
   const activeMode: MessageViewMode =
     modeOverride ?? defaultMode ?? promptSettings.defaultMessageViewMode;
 
+  const deferredText = useDeferredValue(text);
+  const markdown = running ? deferredText : text;
   const tokens = useMemo(() => {
     if (activeMode === "raw") return [] as Token[];
-    return lexMarkdown(text, !running);
-  }, [text, activeMode, running]);
+    return lexMarkdown(markdown, !running);
+  }, [markdown, activeMode, running]);
 
   const applyTextNode = (value: string): ReactNode => {
-    return renderText ? renderText(value) : value;
+    return renderText ? renderText(value, running) : value;
   };
 
   const renderInlineTokens = (
@@ -743,7 +747,7 @@ export function RichMessageView({
           if (lang === "html" || lang === "css") {
             return <HtmlSandboxBlock key={key} source={codeToken.text} language={lang} />;
           }
-          return <GenericCodeBlock key={key} code={codeToken.text} lang={lang} />;
+          return <GenericCodeBlock key={key} code={codeToken.text} lang={lang} running={running} />;
         }
         case "html":
           // 生 HTML ブロックも決して評価せず文字列として安全表示する。
@@ -828,4 +832,4 @@ export function RichMessageView({
       )}
     </div>
   );
-}
+});

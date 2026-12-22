@@ -2,6 +2,7 @@ import "./workspace-dock.css";
 import type { PtyInfo } from "@nexum/rpc-types";
 import {
   lazy,
+  startTransition,
   Suspense,
   useCallback,
   useEffect,
@@ -365,26 +366,32 @@ function WorkspaceDockInner({
     [save],
   );
 
+  const openPanel = useCallback((panelRef: DockPanelRef, mode?: DockOpenMode) => {
+    const open = () => setLayout((current) => openPanelInLayout(current, dockPanelDescriptor(panelRef), mode));
+    if (panelRef.kind === "session") startTransition(open);
+    else open();
+  }, []);
+
   // ピアのセッション・差分は別 PC のワークスペースに属するため、表示中のワークスペースの Dock へそのまま開く。
   useEffect(() => {
     if (!openRequest) return;
     const peerSession = openRequest.ref.kind === "session" && isPeerScopedId(openRequest.ref.sessionId);
     if (openRequest.workspaceId !== workspaceId && !peerSession && !isPeerScopedId(openRequest.workspaceId)) return;
-    setLayout((current) => openPanelInLayout(current, dockPanelDescriptor(openRequest.ref), openRequest.mode));
+    openPanel(openRequest.ref, openRequest.mode);
     onOpenHandled(openRequest.nonce);
-  }, [openRequest, onOpenHandled, workspaceId]);
+  }, [openRequest, onOpenHandled, workspaceId, openPanel]);
 
   useImperativeHandle(
     ref,
     () => ({
-      openPanel: (panelRef, mode) => setLayout((current) => openPanelInLayout(current, dockPanelDescriptor(panelRef), mode)),
+      openPanel,
       splitActivePane: (direction, panelRef) =>
         setLayout((current) =>
           splitPane(current, current.activePaneId, direction, panelRef ? dockPanelDescriptor(panelRef) : null),
         ),
       closeActivePane: () => setLayout((current) => closePane(current, current.activePaneId)),
     }),
-    [],
+    [openPanel],
   );
 
   const { panes, sashes } = useMemo(() => computeSplitGeometry(layout.root), [layout.root]);

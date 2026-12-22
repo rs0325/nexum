@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { normalizeSyntaxLanguage, tokenizeCodeLinesAsync, type SyntaxLineTokens } from "./highlightBridge";
 import "./syntax.css";
 
@@ -65,11 +65,30 @@ export function HighlightedLine({ tokens }: { tokens: SyntaxLineTokens }) {
   );
 }
 
-/** コードブロック全体をハイライト表示する `<code>` 要素。解析完了前は同一テキストをプレーン描画する。 */
-export function HighlightedCodeBlock({ code, language }: { code: string; language?: string | null }) {
-  const lines = useHighlightedLines(code, language);
+/** 初めて表示領域に近づいた時点で監視を終え、以後は読み込み済みの内容を維持する。 */
+export function useNearViewport() {
+  const [ready, setReady] = useState(() => typeof IntersectionObserver === "undefined");
+  const observe = useCallback((node: HTMLElement | null) => {
+    if (!node || ready) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        observer.disconnect();
+        setReady(true);
+      }
+    }, { rootMargin: "200px" });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [ready]);
+  return [observe, ready] as const;
+}
+
+export function HighlightedCodeBlock({
+  code, language, running = false,
+}: { code: string; language?: string | null; running?: boolean }) {
+  const [observe, ready] = useNearViewport();
+  const lines = useHighlightedLines(code, ready && !running ? language : null);
   return (
-    <code className="nx-syntax" data-highlighted={lines ? "true" : undefined}>
+    <code ref={observe} className="nx-syntax" data-highlighted={lines ? "true" : undefined}>
       {lines
         ? lines.map((tokens, index) => (
             <Fragment key={index}>

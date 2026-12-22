@@ -1,5 +1,5 @@
 import { act, cleanup, render, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { normalizeSyntaxLanguage, type SyntaxLineTokens } from "./highlightBridge";
 import { MAX_HIGHLIGHT_CHARS, MAX_HIGHLIGHT_LINES, tokenizeCodeLines } from "./prismEngine";
 import { HighlightedCodeBlock } from "./syntaxHighlighter";
@@ -7,6 +7,37 @@ import { HighlightedCodeBlock } from "./syntaxHighlighter";
 const lineText = (line: SyntaxLineTokens) => line.map((token) => token.text).join("");
 const typesOf = (line: SyntaxLineTokens, text: string) =>
   line.filter((token) => token.text === text).map((token) => token.tokenType);
+
+it("同一行の隣接する記号をまとめ、改行をまたいで結合しない", () => {
+  expect(tokenizeCodeLines("(){}\n[]", "javascript")).toEqual([
+    [{ text: "(){}", tokenType: "punctuation" }],
+    [{ text: "[]", tokenType: "punctuation" }],
+  ]);
+});
+
+it("画面外とストリーミング中はプレーン表示し、可視化と確定後に解析する", async () => {
+  let enter!: () => void;
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+      enter = () => callback([{ isIntersecting: true }]);
+    }
+    observe() {}
+    disconnect() {}
+  });
+  try {
+    const props = { code: "const x = 1;", language: "js" };
+    const view = render(<HighlightedCodeBlock {...props} />);
+    await act(async () => {});
+    expect(view.container.querySelector("span")).toBeNull();
+    view.rerender(<HighlightedCodeBlock {...props} running />);
+    await act(async () => enter());
+    expect(view.container.querySelector("span")).toBeNull();
+    view.rerender(<HighlightedCodeBlock {...props} />);
+    await waitFor(() => expect(view.container.querySelector(".nx-tok-keyword")).toBeTruthy());
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 const SAMPLES: Record<string, string> = {
   ts: "interface A { b: number }\nconst x: A = { b: 1 };",

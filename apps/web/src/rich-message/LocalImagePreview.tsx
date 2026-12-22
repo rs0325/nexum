@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FsPreviewImageResult } from "@nexum/rpc-types";
 import { Icon } from "../components/icons";
+import { useNearViewport } from "../syntax/syntaxHighlighter";
 import { classifyImageSource, copyToClipboard } from "./clipboardFormatters";
 
 export interface LocalImagePreviewProps {
@@ -42,7 +43,12 @@ export function mediaBlob(base64: string, type: string): Blob {
  * - 外部 `https://` / `http://` 画像は `referrerPolicy="no-referrer"` で安全表示
  * - `javascript:` / `data:` 等の危険スキームは遮断
  */
-export function LocalImagePreview({ src, alt, previewImage }: LocalImagePreviewProps) {
+export function LocalImagePreview(props: LocalImagePreviewProps) {
+  return <MediaPreview key={props.src} {...props} />;
+}
+
+function MediaPreview({ src, alt, previewImage }: LocalImagePreviewProps) {
+  const [observe, ready] = useNearViewport();
   const classified = useMemo(() => classifyImageSource(src), [src]);
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [video, setVideo] = useState(false);
@@ -51,7 +57,7 @@ export function LocalImagePreview({ src, alt, previewImage }: LocalImagePreviewP
   const [copiedPath, setCopiedPath] = useState(false);
 
   useEffect(() => {
-    if (classified.kind !== "local" || !previewImage) {
+    if (!ready || classified.kind !== "local" || !previewImage) {
       setObjectUrl(null);
       setLoading(false);
       setFailed(false);
@@ -93,7 +99,7 @@ export function LocalImagePreview({ src, alt, previewImage }: LocalImagePreviewP
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [classified, previewImage]);
+  }, [classified, previewImage, ready]);
 
   if (classified.kind === "blocked") {
     return (
@@ -140,7 +146,7 @@ export function LocalImagePreview({ src, alt, previewImage }: LocalImagePreviewP
   };
 
   return (
-    <span className="rm-local-image-card" data-local-image={loading ? "loading" : failed ? "error" : "fallback"}>
+    <span ref={observe} className="rm-local-image-card" data-local-image={loading ? "loading" : failed ? "error" : "fallback"}>
       <Icon name="image" />
       <span className="rm-local-image-label">{alt || classified.path}</span>
       <span className="rm-local-image-path mono">{classified.path}</span>

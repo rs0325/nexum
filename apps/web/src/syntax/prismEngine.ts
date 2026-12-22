@@ -115,7 +115,11 @@ export function tokenizeCodeLines(code: string, language?: string | null): Synta
     const parts = text.split("\n");
     parts.forEach((part, index) => {
       if (index > 0) lines.push([]);
-      if (part) lines[lines.length - 1].push({ text: part, tokenType });
+      if (!part) return;
+      const line = lines[lines.length - 1];
+      const last = line[line.length - 1];
+      if (last?.tokenType === tokenType) last.text += part;
+      else line.push({ text: part, tokenType });
     });
   };
   const walk = (stream: PrismType.TokenStream, tokenType: string | null) => {
