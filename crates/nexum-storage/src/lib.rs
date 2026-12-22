@@ -27,7 +27,7 @@ use nexum_contracts::{
     WorkflowEdgeKind, WorkflowRunDetail, WorkflowRunStatus, WorkflowStageKind,
     WorkflowStageRunStatus, WorkflowStageRunSummary, WorkspaceRecord, WsServerEnvelope,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
@@ -51,6 +51,10 @@ pub use usage::*;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: u32 = 8;
 const MAX_SESSION_EVENTS_LIMIT: u32 = 4000;
+/// `list_session_events_raw` の 1 バッチあたり元イベント読込行数。
+const SESSION_EVENTS_RAW_BATCH_SIZE: usize = 2048;
+/// `list_session_events_raw` の 1 ページあたり元イベント走査上限行数。
+const MAX_SESSION_EVENTS_RAW_SCAN_ROWS: usize = 65_536;
 /// `session.events` 1 ページあたりの既定累積ペイロード上限（2 MiB）。
 pub const DEFAULT_SESSION_EVENTS_MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REPLAY_LIMIT: u32 = 1000;
@@ -1917,13 +1921,15 @@ impl SqliteStorage {
         Ok((events, has_more))
     }
 
-    /// セッションイベントを `RawValue` のまま取得する（末尾ターン境界スナップ & 累積バイト上限対応）。
+    /// セッションイベントを `RawValue` のまま取得する（末尾ターン境界スナップ & 連続デルタ集約 & 累積バイト上限対応）。
     ///
     /// - `tail_items: Some(n)`（`n >= 1`）かつ `after_seq_id.is_none()` の場合、`event_json` を読まずに
     ///   対象範囲を降順走査して末尾から `n` アイテム（ユニーク `turn_id` + タイムライン通知）を含む
     ///   ターン先頭境界へ開始位置を合わせ、`older_item_count` と `oldest_seq_id` を算出する。
-    /// - 1 ページあたりの累積 `event_json` バイト数が `max_bytes` を超える手前（最低 1 件は必ず含める）で
-    ///   スライスし、残余があれば `has_more = true` を返す。
+    /// - ページ返却時に連続する同種デルタ（同一 `turn_id` の `text_delta` / `thought_delta`、
+    ///   同一 `(turn_id, call_id)` の `tool_call_output_delta`）を結合し、非デルタは `RawValue` のまま通過させる。
+    /// - 1 ページあたりの累積 `event_json` バイト数が `max_bytes` を超える手前（最低 1 件は必ず含める）または
+    ///   有界走査上限・`limit` 到達で停止し、未消費の元イベントが残っていれば `has_more = true` を返す。
     pub async fn list_session_events_raw(
         &self,
         session_id: &str,
@@ -1933,8 +1939,31 @@ impl SqliteStorage {
         limit: u32,
         max_bytes: usize,
     ) -> Result<RawSessionEventsPage, StorageError> {
-        let clamped_limit = limit.clamp(1, MAX_SESSION_EVENTS_LIMIT);
-        let fetch_limit = i64::from(clamped_limit) + 1;
+        self.list_session_events_raw_with_scan_limit(
+            session_id,
+            after_seq_id,
+            before_seq_id,
+            tail_items,
+            limit,
+            max_bytes,
+            MAX_SESSION_EVENTS_RAW_SCAN_ROWS,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn list_session_events_raw_with_scan_limit(
+        &self,
+        session_id: &str,
+        after_seq_id: Option<u64>,
+        before_seq_id: Option<u64>,
+        tail_items: Option<u32>,
+        limit: u32,
+        max_bytes: usize,
+        max_raw_scan_rows: usize,
+    ) -> Result<RawSessionEventsPage, StorageError> {
+        let clamped_limit = limit.clamp(1, MAX_SESSION_EVENTS_LIMIT) as usize;
+        let max_scan_rows = max_raw_scan_rows.max(1);
         let before_i64 = before_seq_id
             .map(|b| u64_to_i64(b, "before_seq_id"))
             .transpose()?;
@@ -2053,52 +2082,150 @@ impl SqliteStorage {
             }
         }
 
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            "SELECT seq_id, session_id, turn_id, event_json, created_at_ms \
-             FROM session_events \
-             WHERE session_id = ",
-        );
-        qb.push_bind(session_id);
-        if let Some(start) = start_seq_id_inclusive {
-            qb.push(" AND seq_id >= ");
-            qb.push_bind(start);
-        } else if let Some(after) = after_seq_id {
-            let after_i64 = u64_to_i64(after, "after_seq_id")?;
-            qb.push(" AND seq_id > ");
-            qb.push_bind(after_i64);
-        }
-        if let Some(before) = before_i64 {
-            qb.push(" AND seq_id < ");
-            qb.push_bind(before);
-        }
-        qb.push(" ORDER BY seq_id ASC LIMIT ");
-        qb.push_bind(fetch_limit);
+        let initial_after_i64 = match (start_seq_id_inclusive, after_seq_id) {
+            (Some(_), _) => None,
+            (None, Some(after)) => Some(u64_to_i64(after, "after_seq_id")?),
+            (None, None) => None,
+        };
 
-        let rows: Vec<SessionEventRow> = qb.build_query_as().fetch_all(&self.pool).await?;
-
-        let mut events = Vec::with_capacity(rows.len().min(clamped_limit as usize));
+        let mut events = Vec::with_capacity(clamped_limit.min(SESSION_EVENTS_RAW_BATCH_SIZE));
         let mut total_bytes: usize = 0;
+        let mut pending: Option<PendingDeltaGroup> = None;
         let mut has_more = false;
+        let mut scanned_rows: usize = 0;
+        let mut batch_after_seq_id: Option<i64> = initial_after_i64;
+        let mut use_inclusive_start = start_seq_id_inclusive;
 
-        for row in rows {
-            if events.len() >= clamped_limit as usize {
+        'scan: loop {
+            let remaining_scan = max_scan_rows.saturating_sub(scanned_rows);
+            if remaining_scan == 0 {
+                break;
+            }
+            let batch_limit = remaining_scan.min(SESSION_EVENTS_RAW_BATCH_SIZE);
+            let fetch_limit = i64::try_from(batch_limit.saturating_add(1))
+                .map_err(|_| StorageError::InvalidData("batch fetch limit overflow".to_owned()))?;
+
+            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+                "SELECT seq_id, session_id, turn_id, event_kind, event_json, created_at_ms \
+                 FROM session_events \
+                 WHERE session_id = ",
+            );
+            qb.push_bind(session_id);
+            if let Some(start) = use_inclusive_start.take() {
+                qb.push(" AND seq_id >= ");
+                qb.push_bind(start);
+            } else if let Some(after) = batch_after_seq_id {
+                qb.push(" AND seq_id > ");
+                qb.push_bind(after);
+            }
+            if let Some(before) = before_i64 {
+                qb.push(" AND seq_id < ");
+                qb.push_bind(before);
+            }
+            qb.push(" ORDER BY seq_id ASC LIMIT ");
+            qb.push_bind(fetch_limit);
+
+            let mut rows: Vec<SessionEventRawRow> =
+                qb.build_query_as().fetch_all(&self.pool).await?;
+            let db_has_more_after_batch = rows.len() > batch_limit;
+            if db_has_more_after_batch {
+                rows.truncate(batch_limit);
+            }
+            if rows.is_empty() {
+                break;
+            }
+
+            let last_batch_seq_id = rows.last().expect("rows is non-empty").seq_id;
+
+            for row in rows {
+                let row_seq_id = i64_to_u64(row.seq_id, "session_events.seq_id")?;
+                let row_created_at_ms =
+                    i64_to_u64(row.created_at_ms, "session_events.created_at_ms")?;
+
+                if let Some(parsed_delta) = parse_delta_row(&row.event_kind, &row.event_json)? {
+                    let (key, delta_text) = parsed_delta.into_key_and_delta(row.turn_id.clone());
+                    let delta_json_len = json_string_inner_len(&delta_text)?;
+
+                    if let Some(group) = pending.as_mut()
+                        && group.key == key
+                    {
+                        let (projected_count, projected_bytes) =
+                            group.projected_after_append(row_created_at_ms, delta_json_len);
+                        if events.len().saturating_add(projected_count) <= clamped_limit
+                            && total_bytes.saturating_add(projected_bytes) <= max_bytes
+                        {
+                            group.append(row_seq_id, row_created_at_ms, delta_text, delta_json_len);
+                            scanned_rows += 1;
+                            continue;
+                        }
+                        // 現在のグループへ取り込むと上限を超えるため、ここまでのグループを確定し本行は次ページへ残す。
+                        has_more = true;
+                        break 'scan;
+                    }
+
+                    // 別グループまたは新規グループ開始前に既存 pending を確定する。
+                    if let Some(group) = pending.take() {
+                        group.flush_into(&mut events, &mut total_bytes)?;
+                    }
+
+                    let event_bytes = row.event_json.len();
+                    if events.len() >= clamped_limit
+                        || (!events.is_empty()
+                            && total_bytes.saturating_add(event_bytes) > max_bytes)
+                    {
+                        has_more = true;
+                        break 'scan;
+                    }
+
+                    pending = Some(PendingDeltaGroup::new(
+                        key,
+                        row.session_id,
+                        row_seq_id,
+                        row_created_at_ms,
+                        delta_text,
+                        delta_json_len,
+                        row.event_json,
+                    )?);
+                    scanned_rows += 1;
+                } else {
+                    if let Some(group) = pending.take() {
+                        group.flush_into(&mut events, &mut total_bytes)?;
+                    }
+
+                    let event_bytes = row.event_json.len();
+                    if events.len() >= clamped_limit
+                        || (!events.is_empty()
+                            && total_bytes.saturating_add(event_bytes) > max_bytes)
+                    {
+                        has_more = true;
+                        break 'scan;
+                    }
+
+                    let raw_event = RawValue::from_string(row.event_json)?;
+                    total_bytes = total_bytes.saturating_add(raw_event.get().len());
+                    events.push(RawPersistedSessionEvent {
+                        seq_id: row_seq_id,
+                        session_id: row.session_id,
+                        turn_id: row.turn_id,
+                        event: raw_event,
+                        created_at_ms: row_created_at_ms,
+                    });
+                    scanned_rows += 1;
+                }
+            }
+
+            if !db_has_more_after_batch {
+                break;
+            }
+            if scanned_rows >= max_scan_rows {
                 has_more = true;
                 break;
             }
-            let event_bytes = row.event_json.len();
-            if !events.is_empty() && total_bytes.saturating_add(event_bytes) > max_bytes {
-                has_more = true;
-                break;
-            }
-            let raw_event = RawValue::from_string(row.event_json)?;
-            total_bytes = total_bytes.saturating_add(event_bytes);
-            events.push(RawPersistedSessionEvent {
-                seq_id: i64_to_u64(row.seq_id, "session_events.seq_id")?,
-                session_id: row.session_id,
-                turn_id: row.turn_id,
-                event: raw_event,
-                created_at_ms: i64_to_u64(row.created_at_ms, "session_events.created_at_ms")?,
-            });
+            batch_after_seq_id = Some(last_batch_seq_id);
+        }
+
+        if let Some(group) = pending.take() {
+            group.flush_into(&mut events, &mut total_bytes)?;
         }
 
         Ok(RawSessionEventsPage {
@@ -3500,6 +3627,391 @@ struct SessionEventMetaRow {
     seq_id: i64,
     turn_id: Option<String>,
     event_kind: String,
+}
+
+#[derive(FromRow)]
+struct SessionEventRawRow {
+    seq_id: i64,
+    session_id: String,
+    turn_id: Option<String>,
+    event_kind: String,
+    event_json: String,
+    created_at_ms: i64,
+}
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_string_inner_len(s: &str) -> Result<usize, StorageError> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, s)?;
+    Ok(counter.0.saturating_sub(2))
+}
+
+#[derive(Deserialize)]
+struct TextOrThoughtDeltaPayload {
+    turn_id: String,
+    delta: String,
+}
+
+#[derive(Deserialize)]
+struct ToolCallOutputDeltaPayload {
+    turn_id: String,
+    call_id: String,
+    delta: String,
+}
+
+#[derive(Serialize)]
+struct SerializedTextOrThoughtDelta<'a> {
+    kind: &'static str,
+    turn_id: &'a str,
+    delta: &'a str,
+}
+
+#[derive(Serialize)]
+struct SerializedToolCallOutputDelta<'a> {
+    kind: &'static str,
+    turn_id: &'a str,
+    call_id: &'a str,
+    delta: &'a str,
+}
+
+enum ParsedDelta {
+    Text {
+        turn_id: String,
+        delta: String,
+    },
+    Thought {
+        turn_id: String,
+        delta: String,
+    },
+    ToolCallOutput {
+        turn_id: String,
+        call_id: String,
+        delta: String,
+    },
+}
+
+impl ParsedDelta {
+    fn into_key_and_delta(self, row_turn_id: Option<String>) -> (DeltaGroupKey, String) {
+        match self {
+            Self::Text { turn_id, delta } => (
+                DeltaGroupKey::Text {
+                    turn_id,
+                    row_turn_id,
+                },
+                delta,
+            ),
+            Self::Thought { turn_id, delta } => (
+                DeltaGroupKey::Thought {
+                    turn_id,
+                    row_turn_id,
+                },
+                delta,
+            ),
+            Self::ToolCallOutput {
+                turn_id,
+                call_id,
+                delta,
+            } => (
+                DeltaGroupKey::ToolCallOutput {
+                    turn_id,
+                    call_id,
+                    row_turn_id,
+                },
+                delta,
+            ),
+        }
+    }
+}
+
+fn parse_delta_row(
+    event_kind: &str,
+    event_json: &str,
+) -> Result<Option<ParsedDelta>, StorageError> {
+    match event_kind {
+        "text_delta" => {
+            let payload: TextOrThoughtDeltaPayload = serde_json::from_str(event_json)?;
+            Ok(Some(ParsedDelta::Text {
+                turn_id: payload.turn_id,
+                delta: payload.delta,
+            }))
+        }
+        "thought_delta" => {
+            let payload: TextOrThoughtDeltaPayload = serde_json::from_str(event_json)?;
+            Ok(Some(ParsedDelta::Thought {
+                turn_id: payload.turn_id,
+                delta: payload.delta,
+            }))
+        }
+        "tool_call_output_delta" => {
+            let payload: ToolCallOutputDeltaPayload = serde_json::from_str(event_json)?;
+            Ok(Some(ParsedDelta::ToolCallOutput {
+                turn_id: payload.turn_id,
+                call_id: payload.call_id,
+                delta: payload.delta,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeltaGroupKey {
+    Text {
+        turn_id: String,
+        row_turn_id: Option<String>,
+    },
+    Thought {
+        turn_id: String,
+        row_turn_id: Option<String>,
+    },
+    ToolCallOutput {
+        turn_id: String,
+        call_id: String,
+        row_turn_id: Option<String>,
+    },
+}
+
+impl DeltaGroupKey {
+    fn row_turn_id(&self) -> Option<String> {
+        match self {
+            Self::Text { row_turn_id, .. }
+            | Self::Thought { row_turn_id, .. }
+            | Self::ToolCallOutput { row_turn_id, .. } => row_turn_id.clone(),
+        }
+    }
+
+    fn envelope_overhead(&self) -> Result<usize, StorageError> {
+        let mut counter = ByteCounter(0);
+        match self {
+            Self::Text { turn_id, .. } => {
+                serde_json::to_writer(
+                    &mut counter,
+                    &SerializedTextOrThoughtDelta {
+                        kind: "text_delta",
+                        turn_id,
+                        delta: "",
+                    },
+                )?;
+            }
+            Self::Thought { turn_id, .. } => {
+                serde_json::to_writer(
+                    &mut counter,
+                    &SerializedTextOrThoughtDelta {
+                        kind: "thought_delta",
+                        turn_id,
+                        delta: "",
+                    },
+                )?;
+            }
+            Self::ToolCallOutput {
+                turn_id, call_id, ..
+            } => {
+                serde_json::to_writer(
+                    &mut counter,
+                    &SerializedToolCallOutputDelta {
+                        kind: "tool_call_output_delta",
+                        turn_id,
+                        call_id,
+                        delta: "",
+                    },
+                )?;
+            }
+        }
+        Ok(counter.0)
+    }
+
+    fn serialize_event(&self, delta: &str) -> Result<Box<RawValue>, StorageError> {
+        let json = match self {
+            Self::Text { turn_id, .. } => serde_json::to_string(&SerializedTextOrThoughtDelta {
+                kind: "text_delta",
+                turn_id,
+                delta,
+            })?,
+            Self::Thought { turn_id, .. } => {
+                serde_json::to_string(&SerializedTextOrThoughtDelta {
+                    kind: "thought_delta",
+                    turn_id,
+                    delta,
+                })?
+            }
+            Self::ToolCallOutput {
+                turn_id, call_id, ..
+            } => serde_json::to_string(&SerializedToolCallOutputDelta {
+                kind: "tool_call_output_delta",
+                turn_id,
+                call_id,
+                delta,
+            })?,
+        };
+        Ok(RawValue::from_string(json)?)
+    }
+}
+
+struct PendingDeltaTail {
+    last_seq_id: u64,
+    last_created_at_ms: u64,
+    delta: String,
+    delta_json_len: usize,
+}
+
+struct PendingDeltaGroup {
+    key: DeltaGroupKey,
+    session_id: String,
+    envelope_overhead: usize,
+    first_seq_id: u64,
+    first_created_at_ms: u64,
+    first_delta: String,
+    first_delta_json_len: usize,
+    first_raw_json: String,
+    tail: Option<PendingDeltaTail>,
+}
+
+impl PendingDeltaGroup {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        key: DeltaGroupKey,
+        session_id: String,
+        first_seq_id: u64,
+        first_created_at_ms: u64,
+        first_delta: String,
+        first_delta_json_len: usize,
+        first_raw_json: String,
+    ) -> Result<Self, StorageError> {
+        let envelope_overhead = key.envelope_overhead()?;
+        Ok(Self {
+            key,
+            session_id,
+            envelope_overhead,
+            first_seq_id,
+            first_created_at_ms,
+            first_delta,
+            first_delta_json_len,
+            first_raw_json,
+            tail: None,
+        })
+    }
+
+    fn projected_after_append(
+        &self,
+        next_created_at_ms: u64,
+        next_delta_json_len: usize,
+    ) -> (usize, usize) {
+        let existing_tail_len = self.tail.as_ref().map_or(0, |t| t.delta_json_len);
+        match self.key {
+            DeltaGroupKey::ToolCallOutput { .. } => {
+                let total_delta_len = self
+                    .first_delta_json_len
+                    .saturating_add(existing_tail_len)
+                    .saturating_add(next_delta_json_len);
+                (1, self.envelope_overhead.saturating_add(total_delta_len))
+            }
+            DeltaGroupKey::Text { .. } | DeltaGroupKey::Thought { .. } => {
+                if next_created_at_ms == self.first_created_at_ms {
+                    let total_delta_len = self
+                        .first_delta_json_len
+                        .saturating_add(existing_tail_len)
+                        .saturating_add(next_delta_json_len);
+                    (1, self.envelope_overhead.saturating_add(total_delta_len))
+                } else {
+                    let tail_delta_len = existing_tail_len.saturating_add(next_delta_json_len);
+                    let tail_event_bytes = self.envelope_overhead.saturating_add(tail_delta_len);
+                    (
+                        2,
+                        self.first_raw_json.len().saturating_add(tail_event_bytes),
+                    )
+                }
+            }
+        }
+    }
+
+    fn append(&mut self, seq_id: u64, created_at_ms: u64, delta: String, delta_json_len: usize) {
+        if let Some(tail) = self.tail.as_mut() {
+            tail.last_seq_id = seq_id;
+            tail.last_created_at_ms = created_at_ms;
+            tail.delta.push_str(&delta);
+            tail.delta_json_len = tail.delta_json_len.saturating_add(delta_json_len);
+        } else {
+            self.tail = Some(PendingDeltaTail {
+                last_seq_id: seq_id,
+                last_created_at_ms: created_at_ms,
+                delta,
+                delta_json_len,
+            });
+        }
+    }
+
+    fn flush_into(
+        self,
+        events: &mut Vec<RawPersistedSessionEvent>,
+        total_bytes: &mut usize,
+    ) -> Result<(), StorageError> {
+        let row_turn_id = self.key.row_turn_id();
+        let Some(tail) = self.tail else {
+            let raw_event = RawValue::from_string(self.first_raw_json)?;
+            *total_bytes = total_bytes.saturating_add(raw_event.get().len());
+            events.push(RawPersistedSessionEvent {
+                seq_id: self.first_seq_id,
+                session_id: self.session_id,
+                turn_id: row_turn_id,
+                event: raw_event,
+                created_at_ms: self.first_created_at_ms,
+            });
+            return Ok(());
+        };
+
+        let merge_into_single = matches!(self.key, DeltaGroupKey::ToolCallOutput { .. })
+            || tail.last_created_at_ms == self.first_created_at_ms;
+
+        if merge_into_single {
+            let mut combined =
+                String::with_capacity(self.first_delta.len().saturating_add(tail.delta.len()));
+            combined.push_str(&self.first_delta);
+            combined.push_str(&tail.delta);
+            let raw_event = self.key.serialize_event(&combined)?;
+            *total_bytes = total_bytes.saturating_add(raw_event.get().len());
+            events.push(RawPersistedSessionEvent {
+                seq_id: tail.last_seq_id,
+                session_id: self.session_id,
+                turn_id: row_turn_id,
+                event: raw_event,
+                created_at_ms: tail.last_created_at_ms,
+            });
+        } else {
+            let first_raw = RawValue::from_string(self.first_raw_json)?;
+            *total_bytes = total_bytes.saturating_add(first_raw.get().len());
+            events.push(RawPersistedSessionEvent {
+                seq_id: self.first_seq_id,
+                session_id: self.session_id.clone(),
+                turn_id: row_turn_id.clone(),
+                event: first_raw,
+                created_at_ms: self.first_created_at_ms,
+            });
+
+            let tail_raw = self.key.serialize_event(&tail.delta)?;
+            *total_bytes = total_bytes.saturating_add(tail_raw.get().len());
+            events.push(RawPersistedSessionEvent {
+                seq_id: tail.last_seq_id,
+                session_id: self.session_id,
+                turn_id: row_turn_id,
+                event: tail_raw,
+                created_at_ms: tail.last_created_at_ms,
+            });
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(FromRow)]
@@ -5113,6 +5625,246 @@ mod tests {
             .expect("expire with keep=false");
         assert_eq!(expired_drop.len(), 1);
         assert_eq!(expired_drop[0].attention_id, "att_rat_idle");
+
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn session_events降順メタ探索sqlはカバリングインデックスを使用する() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+
+        let plan_all: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN \
+             SELECT seq_id, turn_id, event_kind \
+             FROM session_events \
+             WHERE session_id = ?1 \
+             ORDER BY seq_id DESC",
+        )
+        .bind("ses_plan")
+        .fetch_all(&storage.pool)
+        .await
+        .expect("explain query plan without before_seq_id");
+        assert!(
+            plan_all.iter().any(|(_, _, _, detail)| detail
+                .contains("USING COVERING INDEX idx_session_events_meta_desc")),
+            "expected covering index in plan_all, got: {plan_all:?}"
+        );
+
+        let plan_before: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN \
+             SELECT seq_id, turn_id, event_kind \
+             FROM session_events \
+             WHERE session_id = ?1 AND seq_id < ?2 \
+             ORDER BY seq_id DESC",
+        )
+        .bind("ses_plan")
+        .bind(100_i64)
+        .fetch_all(&storage.pool)
+        .await
+        .expect("explain query plan with before_seq_id");
+        assert!(
+            plan_before.iter().any(|(_, _, _, detail)| detail
+                .contains("USING COVERING INDEX idx_session_events_meta_desc")),
+            "expected covering index in plan_before, got: {plan_before:?}"
+        );
+
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn list_session_events_rawは数万件の連続デルタを集約し時刻境界を保全する() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let ws = rebind_test_workspace("ws_bulk_delta", "/repos/bulk-delta", true);
+        storage.create_workspace(&ws).await.expect("create ws");
+        let ses = rebind_test_session(
+            "ses_bulk_delta",
+            "ws_bulk_delta",
+            ExecutionTarget::Local {
+                working_dir: "/repos/bulk-delta".to_owned(),
+            },
+            None,
+        );
+        storage
+            .create_session(&ses, &ses.target, None, None)
+            .await
+            .expect("create session");
+
+        // 20,000 件の連続 text_delta（先頭・末尾で時刻が異なる）を単一トランザクションで一括投入
+        const DELTA_COUNT: u64 = 20_000;
+        let mut tx = storage
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin tx");
+        for i in 1..=DELTA_COUNT {
+            let chunk = format!("{:02}", i % 100);
+            let event_json =
+                format!("{{\"kind\":\"text_delta\",\"turn_id\":\"t_bulk\",\"delta\":\"{chunk}\"}}");
+            sqlx::query(
+                "INSERT INTO session_events (seq_id, session_id, turn_id, event_kind, event_json, created_at_ms) \
+                 VALUES (?1, ?2, ?3, 'text_delta', ?4, ?5)",
+            )
+            .bind(i as i64)
+            .bind("ses_bulk_delta")
+            .bind("t_bulk")
+            .bind(event_json)
+            .bind((10_000 + i) as i64)
+            .execute(&mut *tx)
+            .await
+            .expect("insert bulk delta");
+        }
+        tx.commit().await.expect("commit bulk delta");
+
+        let page = storage
+            .list_session_events_raw(
+                "ses_bulk_delta",
+                None,
+                None,
+                Some(1),
+                100,
+                DEFAULT_SESSION_EVENTS_MAX_BYTES,
+            )
+            .await
+            .expect("list bulk page");
+
+        assert!(!page.has_more);
+        assert_eq!(page.older_item_count, Some(0));
+        assert_eq!(page.oldest_seq_id, Some(1));
+        assert_eq!(page.events.len(), 2);
+
+        assert_eq!(page.events[0].seq_id, 1);
+        assert_eq!(page.events[0].created_at_ms, 10_001);
+        assert_eq!(page.events[1].seq_id, DELTA_COUNT);
+        assert_eq!(page.events[1].created_at_ms, 10_000 + DELTA_COUNT);
+
+        let decoded: nexum_contracts::SessionEventsResult =
+            serde_json::from_str(&serde_json::to_string(&page).expect("serialize page"))
+                .expect("decode SessionEventsResult");
+        let mut reconstructed = String::new();
+        for ev in decoded.events {
+            match ev.event {
+                NormalizedAgentEvent::TextDelta { turn_id, delta } => {
+                    assert_eq!(turn_id, "t_bulk");
+                    reconstructed.push_str(&delta);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        let expected: String = (1..=DELTA_COUNT)
+            .map(|i| format!("{:02}", i % 100))
+            .collect();
+        assert_eq!(reconstructed, expected);
+
+        storage.close().await;
+    }
+
+    #[tokio::test]
+    async fn list_session_events_rawは有界走査上限到達時に正確に次ページへ継続する() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("open memory db");
+        let ws = rebind_test_workspace("ws_scan_bound", "/repos/scan-bound", true);
+        storage.create_workspace(&ws).await.expect("create ws");
+        let ses = rebind_test_session(
+            "ses_scan_bound",
+            "ws_scan_bound",
+            ExecutionTarget::Local {
+                working_dir: "/repos/scan-bound".to_owned(),
+            },
+            None,
+        );
+        storage
+            .create_session(&ses, &ses.target, None, None)
+            .await
+            .expect("create session");
+
+        // 1,250 件の同一時刻 text_delta を投入し、scan_limit = 500 で 3 ページに分割されることを検証
+        let mut tx = storage
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin tx");
+        for i in 1..=1_250_u64 {
+            let ch = ((b'a' + (i % 26) as u8) as char).to_string();
+            let event_json =
+                format!("{{\"kind\":\"text_delta\",\"turn_id\":\"t1\",\"delta\":\"{ch}\"}}");
+            sqlx::query(
+                "INSERT INTO session_events (seq_id, session_id, turn_id, event_kind, event_json, created_at_ms) \
+                 VALUES (?1, ?2, 't1', 'text_delta', ?3, 5000)",
+            )
+            .bind(i as i64)
+            .bind("ses_scan_bound")
+            .bind(event_json)
+            .execute(&mut *tx)
+            .await
+            .expect("insert scan bound delta");
+        }
+        tx.commit().await.expect("commit");
+
+        let mut after: Option<u64> = None;
+        let mut page_count = 0usize;
+        let mut collected = String::new();
+        let mut last_seqs = Vec::new();
+        loop {
+            let page = storage
+                .list_session_events_raw_with_scan_limit(
+                    "ses_scan_bound",
+                    after,
+                    None,
+                    None,
+                    100,
+                    DEFAULT_SESSION_EVENTS_MAX_BYTES,
+                    500,
+                )
+                .await
+                .expect("scan page");
+            page_count += 1;
+            assert_eq!(page.events.len(), 1);
+            let last_seq = page.events.last().unwrap().seq_id;
+            last_seqs.push(last_seq);
+
+            let decoded: nexum_contracts::SessionEventsResult =
+                serde_json::from_str(&serde_json::to_string(&page).expect("serialize"))
+                    .expect("decode");
+            if let NormalizedAgentEvent::TextDelta { delta, .. } = &decoded.events[0].event {
+                collected.push_str(delta);
+            } else {
+                panic!("expected text_delta");
+            }
+
+            if !page.has_more {
+                break;
+            }
+            after = Some(last_seq);
+        }
+
+        assert_eq!(page_count, 3);
+        assert_eq!(last_seqs, vec![500, 1000, 1250]);
+        let expected: String = (1..=1_250_u64)
+            .map(|i| (b'a' + (i % 26) as u8) as char)
+            .collect();
+        assert_eq!(collected, expected);
+
+        // ちょうど走査上限ぴったりの件数（残り 250 件を scan_limit = 250 で取得）なら has_more = false
+        let exact_page = storage
+            .list_session_events_raw_with_scan_limit(
+                "ses_scan_bound",
+                Some(1000),
+                None,
+                None,
+                100,
+                DEFAULT_SESSION_EVENTS_MAX_BYTES,
+                250,
+            )
+            .await
+            .expect("exact scan page");
+        assert!(!exact_page.has_more);
+        assert_eq!(exact_page.events.len(), 1);
+        assert_eq!(exact_page.events[0].seq_id, 1250);
 
         storage.close().await;
     }
