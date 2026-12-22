@@ -779,6 +779,125 @@ describe("ComposerMarkdownEditor", () => {
     }
   });
 
+  it.each(["Home", "ArrowLeft"])("Shift+%s と Shift+ArrowRight で先頭記号を一度に選択・解除する", (key) => {
+    const editor = renderLines("* abc\n- def");
+    act(() => editor.setSelection(11, 2));
+    const row = editorInput().closest(".nx-live-block")!;
+    fireEvent.keyDown(editorInput(), { key, shiftKey: true });
+    expect(editor.getSelection()).toEqual({ start: 0, end: 11 });
+    expect(row.getAttribute("data-prefix-selected")).toBe("true");
+    fireEvent.keyDown(editorInput(), { key: "ArrowRight", shiftKey: true });
+    expect(editor.getSelection()).toEqual({ start: 2, end: 11 });
+    expect(row.hasAttribute("data-prefix-selected")).toBe(false);
+  });
+
+  describe("リストのマウス選択", () => {
+    const layout = () => {
+      const rows = [...document.querySelectorAll(".nx-live-block")];
+      const surface = rows[0].parentElement!;
+      vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+        if (this === surface) return new DOMRect(0, 0, 160, 80);
+        const index = rows.indexOf(this.closest(".nx-live-block")!);
+        return new DOMRect(this === rows[index] ? 0 : 40, 5 + index * 22, 100, 20);
+      });
+      return { rows, surface };
+    };
+    const at = (clientX: number, clientY: number) => ({ clientX, clientY, buttons: 1 });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("ガターから同一行、行間、ネスト余白を通って下へ選択し、Shift+クリックで伸縮する", () => {
+      const editor = renderLines("* abc\n  1. def\n末尾");
+      const { rows, surface } = layout();
+      const gutter = rows[0].querySelector(".nx-live-gutter")!;
+      expect(fireEvent.mouseDown(gutter, at(10, 10))).toBe(false);
+      fireEvent.mouseMove(rows[0], at(150, 10));
+      expect(editor.getSelection()).toEqual({ start: 0, end: 5 });
+      fireEvent.mouseMove(surface, at(5, 25.5));
+      expect(editor.getSelection().end).toBe(5);
+      fireEvent.mouseMove(surface, at(5, 26.5));
+      expect(editor.getSelection().end).toBe(6);
+      fireEvent.mouseMove(surface, at(5, 30));
+      expect(editor.getSelection().end).toBe(6);
+      fireEvent.mouseUp(surface);
+      fireEvent.mouseDown(liveInputs()[2], { ...at(130, 55), shiftKey: true });
+      expect(editor.getSelection()).toEqual({ start: 0, end: 17 });
+      fireEvent.mouseDown(surface, { ...at(5, 30), shiftKey: true });
+      expect(editor.getSelection().end).toBe(6);
+      fireEvent.mouseDown(surface, at(5, 30));
+      fireEvent.mouseMove(gutter, at(10, 10));
+      fireEvent.mouseUp(surface);
+      expect(editor.getSelection()).toEqual({ start: 0, end: 6 });
+      fireEvent.mouseDown(gutter, at(10, 10));
+      fireEvent.mouseUp(gutter);
+      fireEvent.mouseDown(liveInputs()[2], { ...at(130, 55), shiftKey: true });
+      expect(editor.getSelection()).toEqual({ start: 0, end: 17 });
+    });
+
+    it("本文内の初回移動で起点を固定し、枠外でヒットしなくても上下に追従する", () => {
+      const editor = renderLines("+ abc\n  - def\n1) ghi");
+      const { surface } = layout();
+      const middle = liveInputs()[1];
+      act(() => editor.setSelection(11));
+      expect(fireEvent.mouseDown(middle, at(50, 30))).toBe(true);
+      fireEvent.mouseMove(middle, at(60, 30));
+      middle.setSelectionRange(0, 3);
+      const original = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+      Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => null });
+      try {
+        fireEvent.mouseMove(middle, at(100, 90));
+        expect(surface.scrollTop).toBe(10);
+        expect(editor.getSelection()).toEqual({ start: 11, end: 20 });
+        expect(middle.selectionStart).toBe(middle.selectionEnd);
+        fireEvent.mouseMove(middle, at(100, -5));
+        expect(surface.scrollTop).toBe(5);
+        expect(editor.getSelection()).toEqual({ start: 0, end: 11 });
+      } finally {
+        fireEvent.mouseUp(surface);
+        if (original) Object.defineProperty(document, "elementFromPoint", original);
+        else Reflect.deleteProperty(document, "elementFromPoint");
+      }
+    });
+
+    it("末尾余白から上へ選択でき、チェックボックスはトグルを維持する", () => {
+      const editor = renderLines("- [ ] a\n- ");
+      const { surface, rows } = layout();
+      const check = screen.getByRole("checkbox");
+      fireEvent.mouseDown(check);
+      fireEvent.click(check);
+      expect(currentValue()).toBe("- [x] a\n- ");
+      fireEvent.mouseDown(surface, at(5, 75));
+      expect(editor.getSelection()).toEqual({ start: 10, end: 10 });
+      fireEvent.mouseMove(rows[0], at(35, 10));
+      fireEvent.mouseUp(surface);
+      expect(editor.getSelection()).toEqual({ start: 0, end: 10 });
+    });
+
+    it.each(["*", "-"])("%s からの選択を原文でコピーし、削除・置換後に空項目を残さず戻す", (marker) => {
+      const text = marker + " abc\n- def";
+      const editor = renderLines(text);
+      const { rows } = layout();
+      const clipboardData = { setData: vi.fn(), getData: () => "置換" };
+      act(() => editor.setSelection(text.length));
+      fireEvent.mouseDown(rows[0].querySelector(".nx-live-gutter")!, { ...at(10, 10), shiftKey: true });
+      fireEvent.copy(document.activeElement!, { clipboardData });
+      expect(clipboardData.setData).toHaveBeenCalledWith("text/plain", text);
+      for (const key of ["cut", "Backspace", "Delete", "paste", "X"]) {
+        if (key !== "cut") act(() => editor.setSelection(0, text.length));
+        if (key === "cut") fireEvent.cut(document.activeElement!, { clipboardData });
+        else if (key === "paste") fireEvent.paste(document.activeElement!, { clipboardData });
+        else fireEvent.keyDown(document.activeElement!, { key });
+        expect(currentValue()).toBe(key === "paste" ? "置換" : key === "X" ? "X" : "");
+        expect(liveKinds()).toEqual(["paragraph"]);
+        fireEvent.keyDown(document.activeElement!, { key: "z", ctrlKey: true });
+        expect(currentValue()).toBe(text);
+      }
+      expect(clipboardData.setData).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it("横断ドラッグ中だけ入力欄のヒット判定を外し、通常クリックと外部フォーカスで解除する", () => {
     const editor = renderLines();
     const [first, second] = liveInputs();
