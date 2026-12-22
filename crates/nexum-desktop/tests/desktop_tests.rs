@@ -85,6 +85,11 @@ fn brand_version_and_tauri_conf_are_consistent() {
         Some(0),
         "static windows must be empty so Rust injects bootstrap config dynamically"
     );
+    assert_eq!(
+        conf["bundle"]["macOS"]["signingIdentity"].as_str(),
+        Some("-"),
+        "base tauri.conf.json must enable ad-hoc macOS bundle signing so CodeResources is sealed"
+    );
 
     if brand.bundle_identifier == UPSTREAM_BUNDLE_ID {
         assert_eq!(conf["productName"].as_str(), Some(brand.app_name.as_str()));

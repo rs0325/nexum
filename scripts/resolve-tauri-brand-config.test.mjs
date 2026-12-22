@@ -13,6 +13,8 @@ const resolveScript = path.join(scriptDir, "resolve-tauri-brand-config.mjs");
 function runResolver(args = [], extraEnv = {}) {
   const env = { ...process.env };
   delete env.TAURI_SIGNING_PRIVATE_KEY;
+  delete env.APPLE_CERTIFICATE;
+  delete env.APPLE_SIGNING_IDENTITY;
   for (const [k, v] of Object.entries(extraEnv)) {
     if (v === undefined) {
       delete env[k];
@@ -463,6 +465,66 @@ test("--no-updater 指定時はアップデータ出力を無効化し、不正 
     const badRes = runResolver(["--root", dir, "--updater=invalid"]);
     assert.notEqual(badRes.status, 0);
     assert.match(badRes.stderr, /--updater/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("APPLE_CERTIFICATE 非空かつ APPLE_SIGNING_IDENTITY 未指定/空のときのみ bundle.macOS.signingIdentity: null を出力する", () => {
+  const dir = createUpdaterForkFixture();
+  try {
+    // 1. APPLE_CERTIFICATE のみ非空 -> signingIdentity: null を出力
+    const certOnlyRes = runResolver(["--root", dir], {
+      APPLE_CERTIFICATE: "base64-cert-payload",
+    });
+    assert.equal(certOnlyRes.status, 0, `stderr: ${certOnlyRes.stderr}`);
+    assert.deepEqual(JSON.parse(certOnlyRes.stdout), {
+      productName: "AcmeForge",
+      version: "1.0.0",
+      identifier: "com.example.acmeforge",
+      bundle: {
+        macOS: {
+          signingIdentity: null,
+        },
+      },
+    });
+
+    // 2. APPLE_CERTIFICATE 非空 + APPLE_SIGNING_IDENTITY 空白のみ + externalBin + updater 合成
+    const combinedRes = runResolver(
+      ["--root", dir, "--external-bin", "binaries/acmeforged", "--updater"],
+      {
+        APPLE_CERTIFICATE: "base64-cert-payload",
+        APPLE_SIGNING_IDENTITY: "   \t ",
+      },
+    );
+    assert.equal(combinedRes.status, 0, `stderr: ${combinedRes.stderr}`);
+    const combinedParsed = JSON.parse(combinedRes.stdout);
+    assert.deepEqual(combinedParsed.bundle, {
+      externalBin: ["binaries/acmeforged"],
+      macOS: {
+        signingIdentity: null,
+      },
+      createUpdaterArtifacts: true,
+    });
+    assert.deepEqual(combinedParsed.plugins?.updater, {
+      pubkey: TEST_UPDATER_PUBKEY,
+      endpoints: [TEST_UPDATER_ENDPOINT],
+    });
+
+    // 3. APPLE_CERTIFICATE 非空 + APPLE_SIGNING_IDENTITY 非空 -> macOS 上書きを出力しない
+    const withIdentityRes = runResolver(["--root", dir], {
+      APPLE_CERTIFICATE: "base64-cert-payload",
+      APPLE_SIGNING_IDENTITY: "Developer ID Application: Acme Corp (TEAMID)",
+    });
+    assert.equal(withIdentityRes.status, 0, `stderr: ${withIdentityRes.stderr}`);
+    assert.equal("bundle" in JSON.parse(withIdentityRes.stdout), false);
+
+    // 4. APPLE_CERTIFICATE 空白のみ -> 現行出力を維持
+    const blankCertRes = runResolver(["--root", dir], {
+      APPLE_CERTIFICATE: "  \n ",
+    });
+    assert.equal(blankCertRes.status, 0, `stderr: ${blankCertRes.stderr}`);
+    assert.equal("bundle" in JSON.parse(blankCertRes.stdout), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

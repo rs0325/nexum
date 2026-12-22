@@ -51,7 +51,7 @@ A headless build containing only the resident daemon `nexumd` is also provided f
 1. Open [GitHub Releases](https://github.com/rs0325/nexum/releases) and download the file for your OS from the latest release.
 2. Install it for your OS.
    - **Windows**: Run the installer (`.exe`). To use it without installing, extract the portable `.zip`.
-   - **macOS**: Open the `.dmg` and drag the app into the Applications folder.
+   - **macOS**: Open the `.dmg` and drag the app into the Applications folder. If macOS shows an unidentified developer warning on the first launch, allow it via `System Settings → Privacy & Security → Open Anyway` (GUI only, no terminal commands required). Subsequent launches and in-app auto-updates open directly.
    - **Linux**: Install the `.deb` package, or extract the portable `.tar.gz`.
 3. To use external agents such as Claude Code or Codex, install each official CLI separately and sign in.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // M6 リリースパッケージ生成・同梱自己監査・SHA256SUMS.txt 生成スクリプト。
 // 純 Node.js 標準ライブラリのみを使用し、クロス OS で決定論的に動作する。
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -145,14 +145,16 @@ export function readBrandConfig(repoRoot, { required = false } = {}) {
     return {
       appName: "Nexum",
       cliName: "nexum",
+      bundleIdentifier: "dev.nexum.desktop",
       repoUrl: "",
     };
   }
   const fields = parseFlatTomlStrings(readFileSync(brandPath, "utf8"));
   const appName = (fields.get("app_name") ?? "").trim() || "Nexum";
   const cliName = (fields.get("cli_name") ?? "").trim() || "nexum";
+  const bundleIdentifier = (fields.get("bundle_identifier") ?? "").trim() || "dev.nexum.desktop";
   const repoUrl = (fields.get("repo_url") ?? "").trim();
-  return { appName, cliName, repoUrl };
+  return { appName, cliName, bundleIdentifier, repoUrl };
 }
 
 function updaterBundleName(cliName, version, targetInfo) {
@@ -203,6 +205,7 @@ export function parseArgs(argv, defaultRoot = DEFAULT_REPO_ROOT) {
   let bundleDir = null;
   let requireInstaller = false;
   let requireUpdaterSigs = false;
+  let verifyMacosCodesign = false;
   let root = defaultRoot;
   let dir = null;
   let noticesSrc = null;
@@ -249,6 +252,8 @@ export function parseArgs(argv, defaultRoot = DEFAULT_REPO_ROOT) {
       requireInstaller = true;
     } else if (arg === "--require-updater-sigs") {
       requireUpdaterSigs = true;
+    } else if (arg === "--verify-macos-codesign") {
+      verifyMacosCodesign = true;
     } else if (arg === "--root") {
       root = path.resolve(requireFlagValue(argv, i + 1, "--root"));
       i += 1;
@@ -303,9 +308,17 @@ export function parseArgs(argv, defaultRoot = DEFAULT_REPO_ROOT) {
     if (!dir) {
       throw new Error("--checksums-only モードでは --dir <distDir> の指定が必須です。");
     }
-    if (target || outDir || binDir || bundleDir || requireInstaller || requireUpdaterSigs) {
+    if (
+      target ||
+      outDir ||
+      binDir ||
+      bundleDir ||
+      requireInstaller ||
+      requireUpdaterSigs ||
+      verifyMacosCodesign
+    ) {
       throw new Error(
-        "--checksums-only モードでは --target / --out-dir / --bin-dir / --bundle-dir / --require-installer / --require-updater-sigs は併用できません。",
+        "--checksums-only モードでは --target / --out-dir / --bin-dir / --bundle-dir / --require-installer / --require-updater-sigs / --verify-macos-codesign は併用できません。",
       );
     }
     return { help: false, mode, dir, noticesSrc, root, pubDate, notes, requireLatestJson };
@@ -336,6 +349,7 @@ export function parseArgs(argv, defaultRoot = DEFAULT_REPO_ROOT) {
     bundleDir,
     requireInstaller,
     requireUpdaterSigs,
+    verifyMacosCodesign,
     root,
   };
 }
@@ -680,6 +694,230 @@ export function classifyBundleFile(absPath, version, slug, cliName = "nexum") {
   return null;
 }
 
+function defaultRunCommand(command, args) {
+  const res = spawnSync(command, args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return {
+    status: res.status ?? (res.error ? 1 : 0),
+    stdout: res.stdout ?? "",
+    stderr: res.stderr ?? "",
+    error: res.error ?? null,
+  };
+}
+
+function formatCommandFailure(res) {
+  const parts = [];
+  if (res.error) parts.push(res.error.message);
+  if (typeof res.stderr === "string" && res.stderr.trim()) parts.push(res.stderr.trim());
+  if (typeof res.stdout === "string" && res.stdout.trim()) parts.push(res.stdout.trim());
+  return parts.join(" | ") || `exit=${res.status}`;
+}
+
+function findAppBundleInDir(dir, { allowNested = false } = {}) {
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) return null;
+  const entries = readdirSync(dir, { withFileTypes: true });
+  entries.sort((a, b) => asciiCompare(a.name, b.name));
+  for (const entry of entries) {
+    if (entry.isDirectory() && entry.name.endsWith(".app")) {
+      return path.join(dir, entry.name);
+    }
+  }
+  if (allowNested) {
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        const nested = findAppBundleInDir(path.join(dir, entry.name), { allowNested: false });
+        if (nested) return nested;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * macOS .app バンドルのコード署名封緘状態（CodeResources・codesign verify・codesign -dv）を自己監査する。
+ */
+export function verifyMacosAppBundleCodesign(
+  appPath,
+  { expectedIdentifier, label = path.basename(appPath), runCommand = defaultRunCommand } = {},
+) {
+  if (!existsSync(appPath) || !statSync(appPath).isDirectory()) {
+    throw new Error(`macOS 署名検証失敗 (${label}): .app バンドルが存在しません: ${appPath}`);
+  }
+
+  const codeResourcesPath = path.join(appPath, "Contents", "_CodeSignature", "CodeResources");
+  if (!existsSync(codeResourcesPath) || !statSync(codeResourcesPath).isFile()) {
+    throw new Error(
+      `macOS 署名検証失敗 (${label}): Contents/_CodeSignature/CodeResources が存在しません。`,
+    );
+  }
+
+  const verifyRes = runCommand("codesign", [
+    "--verify",
+    "--deep",
+    "--strict",
+    "--verbose=2",
+    appPath,
+  ]);
+  if (verifyRes.error || verifyRes.status !== 0) {
+    throw new Error(
+      `macOS 署名検証失敗 (${label}): codesign --verify --deep --strict が失敗しました: ${formatCommandFailure(verifyRes)}`,
+    );
+  }
+
+  const infoRes = runCommand("codesign", ["-dv", appPath]);
+  if (infoRes.error || infoRes.status !== 0) {
+    throw new Error(
+      `macOS 署名検証失敗 (${label}): codesign -dv が失敗しました: ${formatCommandFailure(infoRes)}`,
+    );
+  }
+
+  const infoText = [infoRes.stdout, infoRes.stderr].filter(Boolean).join("\n");
+  const idMatch = /^Identifier=(.+)$/m.exec(infoText);
+  const actualIdentifier = idMatch ? idMatch[1].trim() : null;
+  if (!actualIdentifier) {
+    throw new Error(
+      `macOS 署名検証失敗 (${label}): codesign -dv 出力から Identifier を取得できません。`,
+    );
+  }
+  if (expectedIdentifier && actualIdentifier !== expectedIdentifier) {
+    throw new Error(
+      `macOS 署名検証失敗 (${label}): Identifier が一致しません (${actualIdentifier} != ${expectedIdentifier})`,
+    );
+  }
+  if (/^Info\.plist=not bound$/m.test(infoText) || infoText.includes("Info.plist=not bound")) {
+    throw new Error(
+      `macOS 署名検証失敗 (${label}): Info.plist が署名にバインドされていません (Info.plist=not bound)。`,
+    );
+  }
+  if (/\blinker-signed\b/i.test(infoText)) {
+    throw new Error(
+      `macOS 署名検証失敗 (${label}): リンカ仮署名 (linker-signed) のみの状態です。バンドル署名が必要です。`,
+    );
+  }
+
+  return { appPath, identifier: actualIdentifier };
+}
+
+/**
+ * macOS リリース成果物（<bundleDir>/macos/<App>.app・収集済み .app.tar.gz・収集済み .dmg）の
+ * コード署名封緘状態を一貫検証する。
+ */
+export function verifyMacosReleaseCodesign({
+  target,
+  bundleDir,
+  outDir,
+  collectedFiles = [],
+  expectedIdentifier,
+  runCommand = defaultRunCommand,
+}) {
+  const targetInfo = resolveTarget(target);
+  if (!targetInfo.slug.startsWith("macos-")) {
+    throw new Error(
+      `--verify-macos-codesign は macOS ターゲット専用です（指定: ${targetInfo.triple}）。`,
+    );
+  }
+  if (!bundleDir || !existsSync(bundleDir)) {
+    throw new Error(
+      `--verify-macos-codesign が指定されていますが、有効な --bundle-dir がありません: ${String(bundleDir)}`,
+    );
+  }
+
+  // 1. <bundleDir>/macos/<App>.app
+  const macosBundleDir = path.join(bundleDir, "macos");
+  const appPath = findAppBundleInDir(macosBundleDir);
+  if (!appPath) {
+    throw new Error(
+      `--verify-macos-codesign 検証失敗: ${macosBundleDir} に .app バンドルが見つかりません。`,
+    );
+  }
+  verifyMacosAppBundleCodesign(appPath, {
+    expectedIdentifier,
+    label: path.basename(appPath),
+    runCommand,
+  });
+
+  // 2. 収集済み .app.tar.gz を一時展開して検証
+  const verifiedTarGz = [];
+  const tarGzFiles = collectedFiles.filter((file) => file.endsWith(".app.tar.gz")).sort(asciiCompare);
+  for (const file of tarGzFiles) {
+    const tarGzPath = path.join(outDir, file);
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "nexum-codesign-tar-"));
+    try {
+      const extractRes = runCommand("tar", ["-xzf", tarGzPath, "-C", tmpDir]);
+      if (extractRes.error || extractRes.status !== 0) {
+        throw new Error(
+          `macOS 署名検証失敗 (${file}): .app.tar.gz の展開に失敗しました: ${formatCommandFailure(extractRes)}`,
+        );
+      }
+      const extractedApp = findAppBundleInDir(tmpDir, { allowNested: true });
+      if (!extractedApp) {
+        throw new Error(
+          `macOS 署名検証失敗 (${file}): 展開したアーカイブ内に .app バンドルが見つかりません。`,
+        );
+      }
+      verifyMacosAppBundleCodesign(extractedApp, {
+        expectedIdentifier,
+        label: `${file} -> ${path.basename(extractedApp)}`,
+        runCommand,
+      });
+      verifiedTarGz.push(file);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. 収集済み .dmg を読み取り専用一時マウントして検証（終了時は確実にデタッチ）
+  const verifiedDmg = [];
+  const dmgFiles = collectedFiles.filter((file) => file.endsWith(".dmg")).sort(asciiCompare);
+  for (const file of dmgFiles) {
+    const dmgPath = path.join(outDir, file);
+    const mountPoint = mkdtempSync(path.join(os.tmpdir(), "nexum-codesign-dmg-"));
+    let attached = false;
+    try {
+      const attachRes = runCommand("hdiutil", [
+        "attach",
+        dmgPath,
+        "-readonly",
+        "-nobrowse",
+        "-noverify",
+        "-noautoopen",
+        "-mountpoint",
+        mountPoint,
+      ]);
+      if (attachRes.error || attachRes.status !== 0) {
+        throw new Error(
+          `macOS 署名検証失敗 (${file}): .dmg のマウントに失敗しました: ${formatCommandFailure(attachRes)}`,
+        );
+      }
+      attached = true;
+      const mountedApp = findAppBundleInDir(mountPoint);
+      if (!mountedApp) {
+        throw new Error(
+          `macOS 署名検証失敗 (${file}): マウントした .dmg 内に .app バンドルが見つかりません。`,
+        );
+      }
+      verifyMacosAppBundleCodesign(mountedApp, {
+        expectedIdentifier,
+        label: `${file} -> ${path.basename(mountedApp)}`,
+        runCommand,
+      });
+      verifiedDmg.push(file);
+    } finally {
+      if (attached) {
+        const detachRes = runCommand("hdiutil", ["detach", mountPoint]);
+        if (detachRes.error || detachRes.status !== 0) {
+          runCommand("hdiutil", ["detach", "-force", mountPoint]);
+        }
+      }
+      rmSync(mountPoint, { recursive: true, force: true });
+    }
+  }
+
+  return { appPath, verifiedTarGz, verifiedDmg };
+}
+
 /**
  * モード A: ターゲット別の配布アーカイブおよび Tauri バンドルを収集・生成・自己監査する。
  */
@@ -690,6 +928,8 @@ export function packageReleaseTarget({
   bundleDir = null,
   requireInstaller = false,
   requireUpdaterSigs = false,
+  verifyMacosCodesign = false,
+  runCommand = defaultRunCommand,
   root,
 }) {
   const targetInfo = resolveTarget(target);
@@ -838,6 +1078,16 @@ export function packageReleaseTarget({
         `--require-updater-sigs 検証失敗 (${targetInfo.slug}): 必須アップデータ成果物が不足しています: ${missing.join(", ")}`,
       );
     }
+  }
+  if (verifyMacosCodesign) {
+    verifyMacosReleaseCodesign({
+      target,
+      bundleDir,
+      outDir,
+      collectedFiles: [...seenDest].sort(asciiCompare),
+      expectedIdentifier: brand.bundleIdentifier,
+      runCommand,
+    });
   }
 
   return {
@@ -1201,7 +1451,7 @@ function printUsage() {
   console.log(
     [
       "Usage:",
-      "  Mode A (package):   node scripts/package-release.mjs --target <triple> --out-dir <dir> --bin-dir <dir> [--bundle-dir <dir>] [--require-installer] [--require-updater-sigs] [--root <repoRoot>]",
+      "  Mode A (package):   node scripts/package-release.mjs --target <triple> --out-dir <dir> --bin-dir <dir> [--bundle-dir <dir>] [--require-installer] [--require-updater-sigs] [--verify-macos-codesign] [--root <repoRoot>]",
       "  Mode B (checksums): node scripts/package-release.mjs --checksums-only --dir <distDir> [--notices-src <path>] [--root <repoRoot>] [--pub-date <rfc3339>] [--notes <text>] [--require-latest-json]",
     ].join("\n"),
   );
@@ -1249,6 +1499,7 @@ function main() {
       bundleDir: parsed.bundleDir,
       requireInstaller: parsed.requireInstaller,
       requireUpdaterSigs: parsed.requireUpdaterSigs,
+      verifyMacosCodesign: parsed.verifyMacosCodesign,
       root: parsed.root,
     });
     for (const item of result.created) {

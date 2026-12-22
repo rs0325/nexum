@@ -152,7 +152,7 @@ jobs:
           -p nexum-desktop
           --bins
 
-      - name: Stage nexumd sidecar binary for Tauri externalBin
+      - name: Stage sidecar binaries for Tauri externalBin
         shell: bash
         run: |
           set -euo pipefail
@@ -160,22 +160,42 @@ jobs:
           if [ "${RUNNER_OS}" = "Windows" ]; then
             EXT=".exe"
           fi
+          mkdir -p crates/nexum-desktop/binaries
           SRC="target/${{ matrix.target }}/release/nexumd${EXT}"
           DST="crates/nexum-desktop/binaries/nexumd-${{ matrix.target }}${EXT}"
-          mkdir -p crates/nexum-desktop/binaries
           cp "${SRC}" "${DST}"
           if [ "${RUNNER_OS}" != "Windows" ]; then
             chmod +x "${DST}"
           fi
+          CLI_SRC="target/${{ matrix.target }}/release/nexum${EXT}"
+          if [ -f "${CLI_SRC}" ]; then
+            CLI_DST="crates/nexum-desktop/binaries/nexum-${{ matrix.target }}${EXT}"
+            cp "${CLI_SRC}" "${CLI_DST}"
+            if [ "${RUNNER_OS}" != "Windows" ]; then
+              chmod +x "${CLI_DST}"
+            fi
+          fi
 
       - name: Generate Tauri brand override config
+        shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: >-
-          node scripts/resolve-tauri-brand-config.mjs
-          --external-bin binaries/nexumd
-          --updater=auto
-          --out target/tauri-brand-override.json
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          EXT=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          EXTERNAL_BIN_ARGS=(--external-bin binaries/nexumd)
+          if [ -f "crates/nexum-desktop/binaries/nexum-${{ matrix.target }}${EXT}" ]; then
+            EXTERNAL_BIN_ARGS+=(--external-bin binaries/nexum)
+          fi
+          node scripts/resolve-tauri-brand-config.mjs \
+            "${EXTERNAL_BIN_ARGS[@]}" \
+            --updater=auto \
+            --out target/tauri-brand-override.json
 
       - name: Build Tauri bundle
         working-directory: crates/nexum-desktop
@@ -183,6 +203,9 @@ jobs:
           NEXUM_REQUIRE_WEB_DIST: "1"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: >-
           npx --yes @tauri-apps/cli@2.13.1 build
           --target ${{ matrix.target }}
@@ -203,10 +226,6 @@ jobs:
           if [ ! -x "${APP_PATH}/Contents/MacOS/nexumd" ]; then
             echo "macOS .app 内に externalBin の nexumd が配置されていません: ${APP_PATH}/Contents/MacOS/nexumd" >&2
             exit 1
-          fi
-          if [ -f "target/${{ matrix.target }}/release/nexum" ]; then
-            cp "target/${{ matrix.target }}/release/nexum" "${APP_PATH}/Contents/MacOS/nexum"
-            chmod +x "${APP_PATH}/Contents/MacOS/nexum"
           fi
           PRODUCT_NAME="$(node -e 'const c = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(c.productName);' target/tauri-brand-override.json)"
           if [ -z "${PRODUCT_NAME}" ]; then
@@ -246,6 +265,9 @@ jobs:
           UPDATER_ENABLED="$(node -e 'const c = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(c.bundle?.createUpdaterArtifacts === true ? "true" : "false");' target/tauri-brand-override.json)"
           if [ "${UPDATER_ENABLED}" = "true" ]; then
             EXTRA_ARGS+=(--require-updater-sigs)
+          fi
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            EXTRA_ARGS+=(--verify-macos-codesign)
           fi
           node scripts/package-release.mjs \
             --target "${{ matrix.target }}" \
