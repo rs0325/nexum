@@ -636,6 +636,7 @@
 }
 
 /* 複製と textarea の寸法・折り返し規則を完全一致させ、行端での余分な空行を防ぐ。 */
+.nx-live-mirror,
 .nx-live-field::after,
 .nx-live-input {
   grid-area: 1 / 1;
@@ -661,6 +662,30 @@
   color: var(--nx-text);
   outline: none;
   resize: none;
+}
+
+.nx-live-mirror {
+  min-width: 0;
+  color: transparent;
+  pointer-events: none;
+}
+
+.nx-live-sel {
+  color: transparent;
+  background: color-mix(in srgb, var(--nx-accent) 35%, transparent);
+}
+
+.nx-live-mirror + .nx-live-input {
+  caret-color: transparent;
+}
+
+.is-cross-selecting .nx-live-input {
+  pointer-events: none;
+}
+
+.is-cross-selecting .nx-live-mirror {
+  pointer-events: auto;
+  cursor: text;
 }
 
 .nx-live-input:focus-visible {
@@ -734,6 +759,7 @@
   font-size: calc(var(--nx-chat-font-size, 14px) - 1px);
 }
 
+.nx-live-block[data-kind="code_fence"] .nx-live-mirror,
 .nx-live-block[data-kind="code_fence"] .nx-live-field::after,
 .nx-live-block[data-kind="code_fence"] .nx-live-input {
   white-space: pre;
