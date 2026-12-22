@@ -1377,3 +1377,532 @@ async fn list_session_events_raw_enforces_max_bytes_and_single_oversized_event()
     );
     assert!(!p4.has_more);
 }
+
+#[tokio::test]
+async fn list_session_events_raw_aggregates_consecutive_deltas_with_timing_and_passthrough() {
+    let storage = SqliteStorage::open_in_memory().await.expect("open db");
+    let ws = sample_workspace("ws_delta_agg", "/tmp/ws-delta-agg", 1_000);
+    storage.create_workspace(&ws).await.expect("create ws");
+    let target = ExecutionTarget::Local {
+        working_dir: ws.root_path.clone(),
+    };
+    let ses = sample_session(
+        "ses_delta_agg",
+        &ws.workspace_id,
+        SessionStatus::Idle,
+        target.clone(),
+        1_000,
+    );
+    storage
+        .create_session(&ses, &target, None, None)
+        .await
+        .expect("create session");
+
+    // 各種デルタ連続・非デルタ混在・同一時刻/異時刻・異なる turn_id / call_id を混在投入
+    let raw_events: Vec<(u64, u64, Option<&str>, NormalizedAgentEvent)> = vec![
+        // 1: 非デルタ
+        (
+            1,
+            1_000,
+            Some("t1"),
+            NormalizedAgentEvent::UserMessage {
+                turn_id: "t1".to_owned(),
+                content: "question".to_owned(),
+                attachments: None,
+            },
+        ),
+        // 2..=4: thought_delta 同一時刻 -> 1 件 (seq 4, ts 1_010)
+        (
+            2,
+            1_010,
+            Some("t1"),
+            NormalizedAgentEvent::ThoughtDelta {
+                turn_id: "t1".to_owned(),
+                delta: "th1-".to_owned(),
+            },
+        ),
+        (
+            3,
+            1_010,
+            Some("t1"),
+            NormalizedAgentEvent::ThoughtDelta {
+                turn_id: "t1".to_owned(),
+                delta: "th2-".to_owned(),
+            },
+        ),
+        (
+            4,
+            1_010,
+            Some("t1"),
+            NormalizedAgentEvent::ThoughtDelta {
+                turn_id: "t1".to_owned(),
+                delta: "th3".to_owned(),
+            },
+        ),
+        // 5..=8: text_delta 異時刻 -> 先頭 1 件 (seq 5, ts 1_020) + 残り結合 1 件 (seq 8, ts 1_050)
+        (
+            5,
+            1_020,
+            Some("t1"),
+            NormalizedAgentEvent::TextDelta {
+                turn_id: "t1".to_owned(),
+                delta: "A".to_owned(),
+            },
+        ),
+        (
+            6,
+            1_020,
+            Some("t1"),
+            NormalizedAgentEvent::TextDelta {
+                turn_id: "t1".to_owned(),
+                delta: "B".to_owned(),
+            },
+        ),
+        (
+            7,
+            1_035,
+            Some("t1"),
+            NormalizedAgentEvent::TextDelta {
+                turn_id: "t1".to_owned(),
+                delta: "C".to_owned(),
+            },
+        ),
+        (
+            8,
+            1_050,
+            Some("t1"),
+            NormalizedAgentEvent::TextDelta {
+                turn_id: "t1".to_owned(),
+                delta: "D".to_owned(),
+            },
+        ),
+        // 9: 非デルタ ToolCallRequested
+        (
+            9,
+            1_060,
+            Some("t1"),
+            NormalizedAgentEvent::ToolCallRequested {
+                turn_id: "t1".to_owned(),
+                call_id: "c1".to_owned(),
+                tool_name: "bash".to_owned(),
+                arguments_json: "{\"cmd\":\"ls\"}".to_owned(),
+            },
+        ),
+        // 10..=12: tool_call_output_delta (t1, c1) 異時刻 -> 末尾 1 件 (seq 12, ts 1_090)
+        (
+            10,
+            1_070,
+            Some("t1"),
+            NormalizedAgentEvent::ToolCallOutputDelta {
+                turn_id: "t1".to_owned(),
+                call_id: "c1".to_owned(),
+                delta: "out1\n".to_owned(),
+            },
+        ),
+        (
+            11,
+            1_080,
+            Some("t1"),
+            NormalizedAgentEvent::ToolCallOutputDelta {
+                turn_id: "t1".to_owned(),
+                call_id: "c1".to_owned(),
+                delta: "out2\n".to_owned(),
+            },
+        ),
+        (
+            12,
+            1_090,
+            Some("t1"),
+            NormalizedAgentEvent::ToolCallOutputDelta {
+                turn_id: "t1".to_owned(),
+                call_id: "c1".to_owned(),
+                delta: "out3".to_owned(),
+            },
+        ),
+        // 13..=14: 別 call_id (t1, c2) は c1 と結合されない
+        (
+            13,
+            1_100,
+            Some("t1"),
+            NormalizedAgentEvent::ToolCallOutputDelta {
+                turn_id: "t1".to_owned(),
+                call_id: "c2".to_owned(),
+                delta: "x".to_owned(),
+            },
+        ),
+        (
+            14,
+            1_110,
+            Some("t1"),
+            NormalizedAgentEvent::ToolCallOutputDelta {
+                turn_id: "t1".to_owned(),
+                call_id: "c2".to_owned(),
+                delta: "y".to_owned(),
+            },
+        ),
+        // 15..=16: 別 turn_id (t2) の text_delta は t1 と結合されず、異時刻なら 2 件
+        (
+            15,
+            1_200,
+            Some("t2"),
+            NormalizedAgentEvent::TextDelta {
+                turn_id: "t2".to_owned(),
+                delta: "T2-1".to_owned(),
+            },
+        ),
+        (
+            16,
+            1_210,
+            Some("t2"),
+            NormalizedAgentEvent::TextDelta {
+                turn_id: "t2".to_owned(),
+                delta: "T2-2".to_owned(),
+            },
+        ),
+    ];
+
+    for (seq_id, ts, turn_id, ev) in raw_events {
+        let persisted = PersistedSessionEvent {
+            seq_id,
+            session_id: ses.session_id.clone(),
+            turn_id: turn_id.map(str::to_owned),
+            event: ev.clone(),
+            created_at_ms: ts,
+        };
+        let env = sample_envelope(seq_id, ts, &ses.session_id, ev);
+        storage
+            .append_session_event_with_replay(&persisted, &env)
+            .await
+            .expect("append");
+    }
+
+    let page = storage
+        .list_session_events_raw(
+            &ses.session_id,
+            None,
+            None,
+            None,
+            100,
+            nexum_storage::DEFAULT_SESSION_EVENTS_MAX_BYTES,
+        )
+        .await
+        .expect("list aggregated");
+    assert!(!page.has_more);
+
+    let decoded: nexum_contracts::SessionEventsResult =
+        serde_json::from_str(&serde_json::to_string(&page).expect("serialize")).expect("decode");
+    assert_eq!(decoded.events.len(), 9);
+
+    // 0: UserMessage (seq 1)
+    assert_eq!(decoded.events[0].seq_id, 1);
+    assert!(matches!(
+        decoded.events[0].event,
+        NormalizedAgentEvent::UserMessage { .. }
+    ));
+
+    // 1: ThoughtDelta 同一時刻結合 (seq 4, ts 1_010)
+    assert_eq!(decoded.events[1].seq_id, 4);
+    assert_eq!(decoded.events[1].created_at_ms, 1_010);
+    assert_eq!(
+        decoded.events[1].event,
+        NormalizedAgentEvent::ThoughtDelta {
+            turn_id: "t1".to_owned(),
+            delta: "th1-th2-th3".to_owned(),
+        }
+    );
+
+    // 2 & 3: TextDelta 異時刻 -> 先頭 1 件 (seq 5, ts 1_020) + 残り結合 1 件 (seq 8, ts 1_050)
+    assert_eq!(decoded.events[2].seq_id, 5);
+    assert_eq!(decoded.events[2].created_at_ms, 1_020);
+    assert_eq!(
+        decoded.events[2].event,
+        NormalizedAgentEvent::TextDelta {
+            turn_id: "t1".to_owned(),
+            delta: "A".to_owned(),
+        }
+    );
+    assert_eq!(decoded.events[3].seq_id, 8);
+    assert_eq!(decoded.events[3].created_at_ms, 1_050);
+    assert_eq!(
+        decoded.events[3].event,
+        NormalizedAgentEvent::TextDelta {
+            turn_id: "t1".to_owned(),
+            delta: "BCD".to_owned(),
+        }
+    );
+
+    // 4: ToolCallRequested (seq 9)
+    assert_eq!(decoded.events[4].seq_id, 9);
+    assert!(matches!(
+        decoded.events[4].event,
+        NormalizedAgentEvent::ToolCallRequested { .. }
+    ));
+
+    // 5: ToolCallOutputDelta (t1, c1) -> 末尾 1 件 (seq 12, ts 1_090)
+    assert_eq!(decoded.events[5].seq_id, 12);
+    assert_eq!(decoded.events[5].created_at_ms, 1_090);
+    assert_eq!(
+        decoded.events[5].event,
+        NormalizedAgentEvent::ToolCallOutputDelta {
+            turn_id: "t1".to_owned(),
+            call_id: "c1".to_owned(),
+            delta: "out1\nout2\nout3".to_owned(),
+        }
+    );
+
+    // 6: ToolCallOutputDelta (t1, c2) -> 末尾 1 件 (seq 14, ts 1_110)
+    assert_eq!(decoded.events[6].seq_id, 14);
+    assert_eq!(decoded.events[6].created_at_ms, 1_110);
+    assert_eq!(
+        decoded.events[6].event,
+        NormalizedAgentEvent::ToolCallOutputDelta {
+            turn_id: "t1".to_owned(),
+            call_id: "c2".to_owned(),
+            delta: "xy".to_owned(),
+        }
+    );
+
+    // 7 & 8: t2 の TextDelta (seq 15, 16)
+    assert_eq!(decoded.events[7].seq_id, 15);
+    assert_eq!(decoded.events[8].seq_id, 16);
+}
+
+#[tokio::test]
+async fn list_session_events_raw_pagination_with_before_seq_id_has_no_duplicates_or_gaps() {
+    let storage = SqliteStorage::open_in_memory().await.expect("open db");
+    let ws = sample_workspace("ws_page_nodup", "/tmp/ws-page-nodup", 1_000);
+    storage.create_workspace(&ws).await.expect("create ws");
+    let target = ExecutionTarget::Local {
+        working_dir: ws.root_path.clone(),
+    };
+    let ses = sample_session(
+        "ses_page_nodup",
+        &ws.workspace_id,
+        SessionStatus::Idle,
+        target.clone(),
+        1_000,
+    );
+    storage
+        .create_session(&ses, &target, None, None)
+        .await
+        .expect("create session");
+
+    // 4 ターンを作成。t2・t4 は先頭が同一時刻 text_delta で始まるため、
+    // 集約後の events[0].seq_id は先頭元イベントの seq_id より大きくなる。
+    // oldest_seq_id が元イベント最小 seq_id を保持することで before_seq_id に重複/欠落が起きないことを検証する。
+    let mut seq = 1_u64;
+    let mut expected_by_turn: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    for turn_idx in 1..=4_u64 {
+        let turn_id = format!("t{turn_idx}");
+        let mut turn_text = String::new();
+        for piece in 0..10_u64 {
+            let delta = format!("{turn_id}:{piece};");
+            turn_text.push_str(&delta);
+            // 同一時刻で先頭デルタが結合され events[0].seq_id が後ろにずれる状況を作る
+            let ts = 2_000 + turn_idx * 100;
+            let ev = NormalizedAgentEvent::TextDelta {
+                turn_id: turn_id.clone(),
+                delta,
+            };
+            let persisted = PersistedSessionEvent {
+                seq_id: seq,
+                session_id: ses.session_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                event: ev.clone(),
+                created_at_ms: ts,
+            };
+            let env = sample_envelope(seq, ts, &ses.session_id, ev);
+            storage
+                .append_session_event_with_replay(&persisted, &env)
+                .await
+                .expect("append delta");
+            seq += 1;
+        }
+        expected_by_turn.insert(turn_id.clone(), turn_text);
+
+        let fin = NormalizedAgentEvent::TurnFinished {
+            turn_id: turn_id.clone(),
+            stop_reason: TurnStopReason::Completed,
+        };
+        let ts = 2_000 + turn_idx * 100 + 50;
+        let persisted = PersistedSessionEvent {
+            seq_id: seq,
+            session_id: ses.session_id.clone(),
+            turn_id: Some(turn_id),
+            event: fin.clone(),
+            created_at_ms: ts,
+        };
+        let env = sample_envelope(seq, ts, &ses.session_id, fin);
+        storage
+            .append_session_event_with_replay(&persisted, &env)
+            .await
+            .expect("append finished");
+        seq += 1;
+    }
+
+    // tail_items = 2 で最新チャンク (t3, t4) を取得 -> older_item_count = 2, oldest_seq_id = 23 (t3 の先頭元 seq)
+    // t3 の先頭 10 デルタ (seq 23..=32) が 1 件 (seq 32) に集約されても oldest_seq_id は 23 のまま！
+    let mut chunks: Vec<Vec<PersistedSessionEvent>> = Vec::new();
+    let mut before_seq_id: Option<u64> = None;
+    let mut observed_older_counts = Vec::new();
+    let mut observed_oldest_seqs = Vec::new();
+
+    loop {
+        let mut chunk_events = Vec::new();
+        let mut after_seq_id: Option<u64> = None;
+        let mut first_in_chunk = true;
+        let mut chunk_oldest: Option<u64> = None;
+
+        loop {
+            let page = storage
+                .list_session_events_raw(
+                    &ses.session_id,
+                    after_seq_id,
+                    before_seq_id,
+                    if first_in_chunk { Some(2) } else { None },
+                    2, // 小さい limit でチャンク内順方向ページングも強制発動
+                    nexum_storage::DEFAULT_SESSION_EVENTS_MAX_BYTES,
+                )
+                .await
+                .expect("fetch page");
+            if first_in_chunk {
+                first_in_chunk = false;
+                observed_older_counts.push(page.older_item_count);
+                observed_oldest_seqs.push(page.oldest_seq_id);
+                chunk_oldest = page.oldest_seq_id;
+            }
+            let decoded: nexum_contracts::SessionEventsResult =
+                serde_json::from_str(&serde_json::to_string(&page).expect("serialize"))
+                    .expect("decode");
+            if let Some(last) = decoded.events.last() {
+                after_seq_id = Some(last.seq_id);
+            }
+            chunk_events.extend(decoded.events);
+            if !page.has_more {
+                break;
+            }
+        }
+
+        if chunk_events.is_empty() {
+            break;
+        }
+        chunks.push(chunk_events);
+        match chunk_oldest {
+            Some(oldest) if oldest > 1 => before_seq_id = Some(oldest),
+            _ => break,
+        }
+    }
+
+    assert_eq!(observed_older_counts, vec![Some(2), Some(0)]);
+    // t3 の先頭元 seq_id は 23 (t1: 1..=11, t2: 12..=22, t3: 23..=33, t4: 34..=44)
+    assert_eq!(observed_oldest_seqs, vec![Some(23), Some(1)]);
+    // 最新チャンクの先頭返却イベントは結合後の seq 32 だが、oldest_seq_id は元イベント最小の 23 を保持していること
+    assert_eq!(chunks[0][0].seq_id, 32);
+
+    // 過去チャンク -> 最新チャンクの順に連結し、全ターンのテキストが重複・欠落ゼロで一致すること
+    let mut reconstructed: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut prev_seq = 0_u64;
+    for chunk in chunks.into_iter().rev() {
+        for ev in chunk {
+            assert!(
+                ev.seq_id > prev_seq,
+                "seq_id must strictly increase without duplicates: {} <= {}",
+                ev.seq_id,
+                prev_seq
+            );
+            prev_seq = ev.seq_id;
+            if let NormalizedAgentEvent::TextDelta { turn_id, delta } = ev.event {
+                reconstructed.entry(turn_id).or_default().push_str(&delta);
+            }
+        }
+    }
+    assert_eq!(reconstructed, expected_by_turn);
+}
+
+#[tokio::test]
+async fn list_session_events_raw_respects_limit_and_max_bytes_during_delta_aggregation() {
+    let storage = SqliteStorage::open_in_memory().await.expect("open db");
+    let ws = sample_workspace("ws_limit_bytes", "/tmp/ws-limit-bytes", 3_000);
+    storage.create_workspace(&ws).await.expect("create ws");
+    let target = ExecutionTarget::Local {
+        working_dir: ws.root_path.clone(),
+    };
+    let ses = sample_session(
+        "ses_limit_bytes",
+        &ws.workspace_id,
+        SessionStatus::Idle,
+        target.clone(),
+        3_000,
+    );
+    storage
+        .create_session(&ses, &target, None, None)
+        .await
+        .expect("create session");
+
+    // 1..=2: 同一時刻だが合計すると max_bytes=512 を超える 300B + 300B
+    // 3..=4: 異時刻で limit=1 のとき 2 件化せずに 1 件ずつ進むこと
+    let rows = [
+        (1_u64, 3_000_u64, "t1", "a".repeat(300)),
+        (2_u64, 3_000_u64, "t1", "b".repeat(300)),
+        (3_u64, 3_100_u64, "t2", "hello".to_owned()),
+        (4_u64, 3_200_u64, "t2", "world".to_owned()),
+    ];
+    for (seq_id, ts, turn_id, delta) in rows {
+        let ev = NormalizedAgentEvent::TextDelta {
+            turn_id: turn_id.to_owned(),
+            delta,
+        };
+        let persisted = PersistedSessionEvent {
+            seq_id,
+            session_id: ses.session_id.clone(),
+            turn_id: Some(turn_id.to_owned()),
+            event: ev.clone(),
+            created_at_ms: ts,
+        };
+        let env = sample_envelope(seq_id, ts, &ses.session_id, ev);
+        storage
+            .append_session_event_with_replay(&persisted, &env)
+            .await
+            .expect("append");
+    }
+
+    // max_bytes=512 では seq 1 (約350B) と seq 2 (約350B) は結合できず 1 件ずつ返る
+    let p1 = storage
+        .list_session_events_raw(&ses.session_id, None, None, None, 100, 512)
+        .await
+        .expect("p1");
+    assert_eq!(p1.events.len(), 1);
+    assert_eq!(p1.events[0].seq_id, 1);
+    assert!(p1.has_more);
+
+    let p2 = storage
+        .list_session_events_raw(&ses.session_id, Some(1), None, None, 100, 512)
+        .await
+        .expect("p2");
+    // seq 2 (~350B) + seq 3 (~60B) + seq 4 (~60B) <= 512B なので全部収まる
+    assert_eq!(
+        p2.events.iter().map(|e| e.seq_id).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+    assert!(!p2.has_more);
+
+    // limit=1 で seq 3, 4（異時刻 -> 2 件になる）を取得すると 1 件ずつ進行すること
+    let l1 = storage
+        .list_session_events_raw(&ses.session_id, Some(2), None, None, 1, 4096)
+        .await
+        .expect("l1");
+    assert_eq!(l1.events.len(), 1);
+    assert_eq!(l1.events[0].seq_id, 3);
+    assert!(l1.has_more);
+
+    let l2 = storage
+        .list_session_events_raw(&ses.session_id, Some(3), None, None, 1, 4096)
+        .await
+        .expect("l2");
+    assert_eq!(l2.events.len(), 1);
+    assert_eq!(l2.events[0].seq_id, 4);
+    assert!(!l2.has_more);
+}
