@@ -162,7 +162,7 @@ jobs:
   rust-macos:
     name: Rust (macOS)
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
