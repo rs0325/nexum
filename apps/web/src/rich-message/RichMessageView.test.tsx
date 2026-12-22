@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import {
@@ -305,6 +305,36 @@ describe("RichMessageView", () => {
     unmount();
     for (const url of urls) expect(revoke).toHaveBeenCalledWith(url);
     revoke.mockRestore();
+  });
+
+  it.each(["image/png", "video/mp4"])("画面外の %s は可視化まで取得せず、破棄時にURLを解放する", async (mime) => {
+    let notify!: (visible: boolean) => void;
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+        notify = (isIntersecting) => callback([{ isIntersecting }]);
+      }
+      observe() {}
+      disconnect() {}
+    });
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:visible");
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    try {
+      const previewImage = vi.fn().mockResolvedValue({ mime_type: mime, data_base64: "AQ==" });
+      const src = mime === "image/png" ? "./a.png" : "./a.mp4";
+      const view = render(<LocalImagePreview src={src} previewImage={previewImage} />);
+      act(() => notify(false));
+      expect(previewImage).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+      await act(async () => notify(true));
+      expect(previewImage).toHaveBeenCalledWith(src);
+      expect(view.container.querySelector("video,img")?.getAttribute("src")).toBe("blob:visible");
+      view.unmount();
+      expect(revoke).toHaveBeenCalledWith("blob:visible");
+    } finally {
+      create.mockRestore();
+      revoke.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("ローカル画像は previewImage で ObjectURL 描画しアンマウント時に revokeObjectURL を必ず呼ぶ", async () => {
