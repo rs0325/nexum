@@ -88,11 +88,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundle_type: nsis
           - slug: macos-arm64
-            os: macos-15
+            os: macos-15-intel
             target: aarch64-apple-darwin
             bundle_type: app
           - slug: macos-x64
-            os: macos-15
+            os: macos-15-intel
             target: x86_64-apple-darwin
             bundle_type: app
     steps:
