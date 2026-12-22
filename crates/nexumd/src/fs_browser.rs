@@ -924,9 +924,6 @@ fn normalize_bounded_input_path(raw: &str) -> Result<PathBuf, RpcError> {
         ));
     }
 
-    let trimmed = trimmed.strip_prefix(r"\\?\").filter(|path| {
-        matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
-    }).unwrap_or(trimmed);
     if trimmed
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
@@ -967,6 +964,24 @@ fn normalize_bounded_input_path(raw: &str) -> Result<PathBuf, RpcError> {
 
     validate_bounded_raw_path(trimmed)?;
     Ok(PathBuf::from(trimmed))
+}
+
+fn normalize_preview_input_path(raw: &str) -> Result<PathBuf, RpcError> {
+    if raw.bytes().any(|b| b == 0) || raw.chars().any(char::is_control) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "path must not contain NUL or control characters",
+        ));
+    }
+
+    let trimmed = raw.trim();
+    let normalized = trimmed
+        .strip_prefix(r"\\?\")
+        .filter(|path| {
+            matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+        })
+        .unwrap_or(trimmed);
+    normalize_bounded_input_path(normalized)
 }
 
 fn detect_video_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -1120,7 +1135,7 @@ async fn handle_fs_preview_image(
     params: FsPreviewImageParams,
 ) -> Result<Value, RpcError> {
     // 第 1 層: I/O 発行前に生パス・file:// リモートホスト・UNC・予約デバイス名を厳格遮断
-    let parsed_path = normalize_bounded_input_path(&params.path)?;
+    let parsed_path = normalize_preview_input_path(&params.path)?;
     let boundary_input =
         resolve_workspace_boundary_input(state, &params.workspace_id, params.session_id.as_deref())
             .await?;
@@ -1634,7 +1649,7 @@ mod media_tests {
     #[test]
     fn 通常ドライブだけを正規化する() {
         assert_eq!(
-            normalize_bounded_input_path(r"\\?\C:\docs\a.png").unwrap(),
+            normalize_preview_input_path(r"\\?\C:\docs\a.png").unwrap(),
             Path::new(r"C:\docs\a.png")
         );
         for path in [
@@ -1644,8 +1659,14 @@ mod media_tests {
             r"\\?\C:\a:stream",
             "a\0.png",
         ] {
-            assert!(normalize_bounded_input_path(path).is_err());
+            assert!(normalize_preview_input_path(path).is_err());
         }
+        assert_eq!(
+            normalize_bounded_input_path(r"\\?\C:\Windows\win.ini")
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
     }
 
     #[test]
