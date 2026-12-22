@@ -417,6 +417,125 @@ fn run_acp_mode(args: &[String]) {
         return;
     }
 
+    if prompt_text.contains("STEER_TOOL_WAIT") {
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"tool_call","toolCallId":"tc-steer-work","title":"run_shell_command","name":"run_shell_command","status":"in_progress","rawInput":{{"command":"sleep 1"}}}}}}}}"#
+        ));
+        let mut early_cancel = false;
+        for _ in 0..8 {
+            if cancelled.load(Ordering::SeqCst) {
+                early_cancel = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        if early_cancel {
+            write_json_line(&format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"cancel-too-early"}}}}}}}}"#
+            ));
+            write_json_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"cancelled"}}}}"#
+            ));
+            continue;
+        }
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"tool_call_update","toolCallId":"tc-steer-work","status":"completed","rawOutput":"work-done"}}}}}}"#
+        ));
+        let mut was_cancelled = false;
+        for _ in 0..80 {
+            if cancelled.load(Ordering::SeqCst) {
+                was_cancelled = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let (msg_text, stop_reason) = if was_cancelled {
+            ("after-tool-cancelled", "cancelled")
+        } else {
+            ("after-tool-no-cancel", "end_turn")
+        };
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{}}}}}}}}}"#,
+            json_escape(msg_text)
+        ));
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"{stop_reason}"}}}}"#
+        ));
+        continue;
+    }
+
+    if prompt_text.contains("STEER_SCHEDULE_WAIT") {
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"tool_call","toolCallId":"tc-steer-sched","title":"default_api:schedule","name":"default_api:schedule","status":"in_progress","rawInput":{{"DurationSeconds":60}}}}}}}}"#
+        ));
+        let mut was_cancelled = false;
+        for _ in 0..80 {
+            if cancelled.load(Ordering::SeqCst) {
+                was_cancelled = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let (msg_text, stop_reason) = if was_cancelled {
+            ("schedule-interrupted", "cancelled")
+        } else {
+            ("schedule-not-interrupted", "end_turn")
+        };
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{}}}}}}}}}"#,
+            json_escape(msg_text)
+        ));
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"{stop_reason}"}}}}"#
+        ));
+        continue;
+    }
+
+    if prompt_text.contains("STEER_REFUSAL") {
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"refusal-start"}}}}}}}}"#
+        ));
+        thread::sleep(Duration::from_millis(120));
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"refusal"}}}}"#
+        ));
+        continue;
+    }
+
+    if prompt_text.contains("STEER_ERROR") {
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"error-start"}}}}}}}}"#
+        ));
+        thread::sleep(Duration::from_millis(120));
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id_raw},"error":{{"code":-32603,"message":"simulated prompt error"}}}}"#
+        ));
+        continue;
+    }
+
+    if prompt_text.contains("STEER_LEAKED_TOOL") {
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"tool_call","toolCallId":"tc-leaked","title":"leaked_tool","name":"leaked_tool","status":"in_progress","rawInput":{{}}}}}}}}"#
+        ));
+        thread::sleep(Duration::from_millis(120));
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"end_turn"}}}}"#
+        ));
+        continue;
+    }
+
+    if prompt_text.starts_with("STEER_ECHO:") {
+        let report = format!("echo:{prompt_text}|thought:{current_thought}");
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{}}}}}}}}}"#,
+            json_escape(&report)
+        ));
+        write_json_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id_raw},"result":{{"stopReason":"end_turn"}}}}"#
+        ));
+        continue;
+    }
+
     if prompt_text.contains("SLOW_CANCEL") {
                     write_json_line(&format!(
                         r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":{sid_esc},"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"slow-start"}}}}}}}}"#

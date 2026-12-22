@@ -1,6 +1,6 @@
 //! ACP (`agent-client-protocol`) 外部エージェントドライバー実装モジュール。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -31,7 +31,7 @@ use nexum_core::presets::ExternalAgentPreset;
 use nexum_core::security::{sanitize_plan_cli_env, validate_workspace_root};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -46,6 +46,12 @@ const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const PERMISSION_EVENT_SEND_TIMEOUT: Duration = Duration::from_millis(200);
+/// ステップ境界ステアリングの動作観測済み ACP ドライバー ID。
+const STEP_BOUNDARY_STEER_DRIVER_IDS: &[&str] = &["acp:agy"];
+
+fn supports_step_boundary_steer_driver(driver_id: &str) -> bool {
+    STEP_BOUNDARY_STEER_DRIVER_IDS.contains(&driver_id)
+}
 /// ACP 権限要求の既定待機タイムアウト。
 ///
 /// ユーザー回答を待つ途中で自動キャンセルされないよう既定は無制限（`None`）とし、
@@ -146,7 +152,7 @@ impl AgentDriver for AcpDriver {
             supports_cancel: true,
             supports_remote_target: false,
             auth_layer: self.auth_layer,
-            supports_mid_turn_steer: false,
+            supports_mid_turn_steer: supports_step_boundary_steer_driver(&self.driver_id),
         }
     }
 
@@ -268,11 +274,16 @@ impl AgentDriver for AcpDriver {
                 Arc::new(std::sync::Mutex::new(HashMap::new()));
             let emitted_ask_question_calls = Arc::new(std::sync::Mutex::new(HashSet::new()));
             let tool_call_names = Arc::new(std::sync::Mutex::new(HashMap::new()));
+            let turn_sync = Arc::new(std::sync::Mutex::new(AcpTurnSyncState::default()));
+            let steer_notify = Arc::new(Notify::new());
+            let supports_step_boundary_steer = supports_step_boundary_steer_driver(&driver_id);
 
             let notif_turn_id = Arc::clone(&active_turn_id);
             let notif_event_tx = event_tx.clone();
             let notif_emitted_ask_questions = Arc::clone(&emitted_ask_question_calls);
             let notif_tool_call_names = Arc::clone(&tool_call_names);
+            let notif_turn_sync = Arc::clone(&turn_sync);
+            let notif_steer_notify = Arc::clone(&steer_notify);
             let (notif_tx, mut notif_rx) = mpsc::channel::<AcpNotificationCommand>(256);
             let notif_tx_for_conn = notif_tx.clone();
             let notif_handle = tokio::spawn(async move {
@@ -285,6 +296,7 @@ impl AgentDriver for AcpDriver {
                                 turn_id.as_deref(),
                                 &notif_emitted_ask_questions,
                                 &notif_tool_call_names,
+                                Some((&notif_turn_sync, &notif_steer_notify)),
                                 &notif_event_tx,
                             )
                             .await;
@@ -300,6 +312,7 @@ impl AgentDriver for AcpDriver {
             let req_shutting_down = Arc::clone(&is_shutting_down);
             let req_cancelling_turn = Arc::clone(&is_cancelling_turn);
             let req_pending_permissions = Arc::clone(&pending_permissions);
+            let req_steer_notify = Arc::clone(&steer_notify);
             let req_event_tx = event_tx.clone();
             let conn_pending_permissions = Arc::clone(&pending_permissions);
 
@@ -354,6 +367,7 @@ impl AgentDriver for AcpDriver {
                                 &req_shutting_down,
                                 &req_cancelling_turn,
                                 &req_pending_permissions,
+                                &req_steer_notify,
                                 &req_event_tx,
                                 permission_timeout,
                             )
@@ -473,6 +487,7 @@ impl AgentDriver for AcpDriver {
                 external_session_id,
                 connection,
                 session_reasoning_effort,
+                supports_step_boundary_steer,
                 notif_tx,
                 active_turn_id,
                 current_permission_mode,
@@ -481,6 +496,8 @@ impl AgentDriver for AcpDriver {
                 pending_permissions,
                 emitted_ask_question_calls,
                 tool_call_names,
+                turn_sync,
+                steer_notify,
                 event_tx,
                 child_pid,
                 state: Arc::new(Mutex::new(AcpSessionState {
@@ -885,10 +902,64 @@ struct AcpSessionState {
     stderr_handle: Option<JoinHandle<String>>,
 }
 
+#[derive(Default)]
+struct AcpTurnSyncState {
+    steer_queue: VecDeque<DriverTurnInput>,
+    in_flight_tools: HashMap<String, String>,
+    user_cancelled: bool,
+    internal_steer_cancel_sent: bool,
+}
+
+impl AcpTurnSyncState {
+    fn reset_for_new_turn(&mut self) {
+        self.steer_queue.clear();
+        self.in_flight_tools.clear();
+        self.user_cancelled = false;
+        self.internal_steer_cancel_sent = false;
+    }
+
+    fn clear_segment_state(&mut self) {
+        self.in_flight_tools.clear();
+        self.internal_steer_cancel_sent = false;
+    }
+}
+
+fn is_pure_wait_tool_name(tool_name: &str) -> bool {
+    let trimmed = tool_name.trim();
+    trimmed.eq_ignore_ascii_case("schedule") || trimmed.eq_ignore_ascii_case("default_api:schedule")
+}
+
+fn append_unapplied_steer_notice(message: String, dropped_steer_count: usize) -> String {
+    if dropped_steer_count == 0 {
+        message
+    } else {
+        format!(
+            "{message} (未適用の途中入力 {dropped_steer_count} 件が反映されなかったため再送が必要です)"
+        )
+    }
+}
+
+fn is_safe_steer_boundary(
+    pending_permissions: &PendingPermissionMap,
+    in_flight_tools: &HashMap<String, String>,
+) -> bool {
+    let has_pending_permissions = !pending_permissions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    if has_pending_permissions {
+        return false;
+    }
+    in_flight_tools
+        .values()
+        .all(|tool_name| is_pure_wait_tool_name(tool_name))
+}
+
 struct AcpLiveSession {
     external_session_id: String,
     connection: agent_client_protocol::v1::ConnectionTo<Agent>,
     session_reasoning_effort: Option<String>,
+    supports_step_boundary_steer: bool,
     notif_tx: mpsc::Sender<AcpNotificationCommand>,
     active_turn_id: Arc<RwLock<Option<String>>>,
     current_permission_mode: Arc<RwLock<PermissionMode>>,
@@ -897,6 +968,8 @@ struct AcpLiveSession {
     pending_permissions: PendingPermissionMap,
     emitted_ask_question_calls: Arc<std::sync::Mutex<HashSet<String>>>,
     tool_call_names: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    turn_sync: Arc<std::sync::Mutex<AcpTurnSyncState>>,
+    steer_notify: Arc<Notify>,
     event_tx: mpsc::Sender<NormalizedAgentEvent>,
     child_pid: Arc<AtomicU32>,
     state: Arc<Mutex<AcpSessionState>>,
@@ -970,6 +1043,10 @@ impl LiveSession for AcpLiveSession {
             let turn_id = input.turn_id;
             self.is_cancelling_turn.store(false, Ordering::SeqCst);
             clear_ask_question_turn_state(&self.emitted_ask_question_calls, &self.tool_call_names);
+            self.turn_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset_for_new_turn();
             if let Ok(mut perm_guard) = self.current_permission_mode.write() {
                 *perm_guard = input.permission_mode;
             }
@@ -986,82 +1063,229 @@ impl LiveSession for AcpLiveSession {
 
             let cancel_requested = Arc::new(AtomicBool::new(false));
             let cancel_flag = Arc::clone(&cancel_requested);
-            let (force_cancel_tx, force_cancel_rx) = oneshot::channel::<()>();
+            let (force_cancel_tx, mut force_cancel_rx) = oneshot::channel::<()>();
 
             let connection = self.connection.clone();
             let notif_tx = self.notif_tx.clone();
             let session_id = SessionId::new(self.external_session_id.clone());
+            let external_session_id = self.external_session_id.clone();
+            let supports_step_boundary_steer = self.supports_step_boundary_steer;
             let active_turn_id = Arc::clone(&self.active_turn_id);
+            let current_permission_mode = Arc::clone(&self.current_permission_mode);
             let is_cancelling_turn = Arc::clone(&self.is_cancelling_turn);
             let pending_permissions = Arc::clone(&self.pending_permissions);
             let emitted_ask_question_calls = Arc::clone(&self.emitted_ask_question_calls);
             let tool_call_names = Arc::clone(&self.tool_call_names);
+            let turn_sync = Arc::clone(&self.turn_sync);
+            let steer_notify = Arc::clone(&self.steer_notify);
             let event_tx = self.event_tx.clone();
             let state = Arc::downgrade(&self.state);
-            let prompt_blocks = vec![ContentBlock::from(input.prompt)];
+            let mut current_prompt = input.prompt;
+            let mut current_perm_mode = input.permission_mode;
 
             let handle = tokio::spawn(async move {
-                let prompt_fut = connection
-                    .send_request(PromptRequest::new(session_id, prompt_blocks))
-                    .block_task();
-
-                tokio::select! {
-                    biased;
-                    _ = force_cancel_rx => {
+                loop {
+                    let cancelled_before_prompt = {
+                        let mut sync = turn_sync.lock().unwrap_or_else(|e| e.into_inner());
+                        if sync.user_cancelled
+                            || is_cancelling_turn.load(Ordering::SeqCst)
+                            || cancel_flag.load(Ordering::SeqCst)
+                        {
+                            sync.clear_segment_state();
+                            sync.steer_queue.clear();
+                            finishing_for_task.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if cancelled_before_prompt {
                         clear_active_turn_id_if_matches(&active_turn_id, &turn_id);
-                        clear_ask_question_turn_state(&emitted_ask_question_calls, &tool_call_names);
+                        clear_ask_question_turn_state(
+                            &emitted_ask_question_calls,
+                            &tool_call_names,
+                        );
                         cancel_all_pending_permissions(&pending_permissions);
-                        finishing_for_task.store(true, Ordering::SeqCst);
                         let _ = event_tx
                             .send(NormalizedAgentEvent::TurnFinished {
-                                turn_id,
+                                turn_id: turn_id.clone(),
                                 stop_reason: TurnStopReason::Cancelled,
                             })
                             .await;
+                        break;
                     }
-                    result = prompt_fut => {
-                        // R6: 直前に到着した session/update 通知（ask_question 等）が
-                        // event_tx へ完全に送出された後にのみターン終了処理へ進む。
-                        flush_acp_notifications(&notif_tx).await;
-                        clear_active_turn_id_if_matches(&active_turn_id, &turn_id);
-                        clear_ask_question_turn_state(&emitted_ask_question_calls, &tool_call_names);
-                        cancel_all_pending_permissions(&pending_permissions);
-                        match result {
-                            Ok(response) => {
-                                let stop_reason = match response.stop_reason {
-                                    StopReason::Cancelled => TurnStopReason::Cancelled,
-                                    StopReason::Refusal => {
-                                        let _ = event_tx
-                                            .send(NormalizedAgentEvent::SessionError {
-                                                code: "acp_refusal".to_owned(),
-                                                message: "agent refused to continue the turn".to_owned(),
-                                            })
-                                            .await;
-                                        TurnStopReason::Error
-                                    }
-                                    _ => TurnStopReason::Completed,
-                                };
-                                finishing_for_task.store(true, Ordering::SeqCst);
+
+                    if let Ok(mut perm_guard) = current_permission_mode.write() {
+                        *perm_guard = current_perm_mode;
+                    }
+
+                    let prompt_blocks = vec![ContentBlock::from(current_prompt)];
+                    let prompt_fut = connection
+                        .send_request(PromptRequest::new(session_id.clone(), prompt_blocks))
+                        .block_task();
+                    tokio::pin!(prompt_fut);
+
+                    let segment_result = loop {
+                        let notified = steer_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+
+                        if supports_step_boundary_steer {
+                            let should_send_internal_cancel = {
+                                let mut sync = turn_sync.lock().unwrap_or_else(|e| e.into_inner());
+                                if !sync.user_cancelled
+                                    && !is_cancelling_turn.load(Ordering::SeqCst)
+                                    && !cancel_flag.load(Ordering::SeqCst)
+                                    && !sync.internal_steer_cancel_sent
+                                    && !sync.steer_queue.is_empty()
+                                    && is_safe_steer_boundary(
+                                        &pending_permissions,
+                                        &sync.in_flight_tools,
+                                    )
+                                {
+                                    sync.internal_steer_cancel_sent = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if should_send_internal_cancel {
+                                let _ = connection
+                                    .send_notification(CancelNotification::new(session_id.clone()));
+                            }
+                        }
+
+                        tokio::select! {
+                            biased;
+                            _ = &mut force_cancel_rx => {
+                                {
+                                    let mut sync =
+                                        turn_sync.lock().unwrap_or_else(|e| e.into_inner());
+                                    sync.clear_segment_state();
+                                    sync.steer_queue.clear();
+                                    finishing_for_task.store(true, Ordering::SeqCst);
+                                }
+                                clear_active_turn_id_if_matches(&active_turn_id, &turn_id);
+                                clear_ask_question_turn_state(&emitted_ask_question_calls, &tool_call_names);
+                                cancel_all_pending_permissions(&pending_permissions);
                                 let _ = event_tx
                                     .send(NormalizedAgentEvent::TurnFinished {
-                                        turn_id,
-                                        stop_reason,
+                                        turn_id: turn_id.clone(),
+                                        stop_reason: TurnStopReason::Cancelled,
                                     })
                                     .await;
+                                break None;
                             }
-                            Err(err) => {
-                                if cancel_flag.load(Ordering::SeqCst) {
+                            result = &mut prompt_fut => {
+                                break Some(result);
+                            }
+                            _ = &mut notified, if supports_step_boundary_steer => {
+                                continue;
+                            }
+                        }
+                    };
+
+                    let Some(result) = segment_result else {
+                        break;
+                    };
+
+                    // R6: 直前に到着した session/update 通知（ask_question・tool_call_update 等）が
+                    // event_tx へ完全に送出された後にのみセグメント終了・継続判定へ進む。
+                    flush_acp_notifications(&notif_tx).await;
+
+                    let can_continue_result = match &result {
+                        Ok(resp) => resp.stop_reason != StopReason::Refusal,
+                        Err(_) => false,
+                    };
+
+                    let (next_segment, dropped_steer_count, user_aborted) = {
+                        let mut sync = turn_sync.lock().unwrap_or_else(|e| e.into_inner());
+                        sync.clear_segment_state();
+                        let user_aborted = sync.user_cancelled
+                            || is_cancelling_turn.load(Ordering::SeqCst)
+                            || cancel_flag.load(Ordering::SeqCst);
+                        if supports_step_boundary_steer
+                            && can_continue_result
+                            && !user_aborted
+                            && !sync.steer_queue.is_empty()
+                        {
+                            (
+                                Some(sync.steer_queue.drain(..).collect::<Vec<_>>()),
+                                0,
+                                false,
+                            )
+                        } else {
+                            let dropped = if user_aborted {
+                                0
+                            } else {
+                                sync.steer_queue.len()
+                            };
+                            sync.steer_queue.clear();
+                            finishing_for_task.store(true, Ordering::SeqCst);
+                            (None, dropped, user_aborted)
+                        }
+                    };
+
+                    clear_ask_question_turn_state(&emitted_ask_question_calls, &tool_call_names);
+                    cancel_all_pending_permissions(&pending_permissions);
+
+                    if let Some(queued) = next_segment {
+                        let queued_count = queued.len();
+                        current_prompt = queued
+                            .iter()
+                            .map(|item| item.prompt.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if let Some(last) = queued.last() {
+                            current_perm_mode = last.permission_mode;
+                        }
+                        let requested_effort = queued
+                            .iter()
+                            .rev()
+                            .find_map(|item| item.reasoning_effort.as_deref());
+                        if let Some(raw_effort) = requested_effort
+                            && let Some(state_arc) = state.upgrade()
+                        {
+                            let normalized = normalize_reasoning_effort_input(Some(raw_effort))
+                                .ok()
+                                .flatten();
+                            let apply_res = {
+                                let mut state_guard = state_arc.lock().await;
+                                if let Some(ref mut thought_cfg) = state_guard.thought_level {
+                                    apply_acp_thought_level(
+                                        &connection,
+                                        &external_session_id,
+                                        thought_cfg,
+                                        normalized.as_deref(),
+                                    )
+                                    .await
+                                } else {
+                                    Ok(())
+                                }
+                            };
+                            if let Err(err) = apply_res {
+                                let (extra_dropped, aborted_during_apply) = {
+                                    let mut sync =
+                                        turn_sync.lock().unwrap_or_else(|e| e.into_inner());
+                                    let aborted = sync.user_cancelled
+                                        || is_cancelling_turn.load(Ordering::SeqCst)
+                                        || cancel_flag.load(Ordering::SeqCst);
+                                    let extra = sync.steer_queue.len();
+                                    sync.clear_segment_state();
+                                    sync.steer_queue.clear();
                                     finishing_for_task.store(true, Ordering::SeqCst);
+                                    (extra, aborted)
+                                };
+                                clear_active_turn_id_if_matches(&active_turn_id, &turn_id);
+                                if aborted_during_apply {
                                     let _ = event_tx
                                         .send(NormalizedAgentEvent::TurnFinished {
-                                            turn_id,
+                                            turn_id: turn_id.clone(),
                                             stop_reason: TurnStopReason::Cancelled,
                                         })
                                         .await;
                                 } else {
-                                    let code = if err.code
-                                        == agent_client_protocol::ErrorCode::AUTH_REQUIRED
-                                    {
+                                    let code = if err.error_code() == ErrorCode::Unauthorized {
                                         "unauthorized".to_owned()
                                     } else {
                                         "acp_prompt_error".to_owned()
@@ -1069,20 +1293,92 @@ impl LiveSession for AcpLiveSession {
                                     let _ = event_tx
                                         .send(NormalizedAgentEvent::SessionError {
                                             code,
-                                            message: err.to_string(),
+                                            message: append_unapplied_steer_notice(
+                                                err.to_string(),
+                                                queued_count + extra_dropped,
+                                            ),
                                         })
                                         .await;
-                                    finishing_for_task.store(true, Ordering::SeqCst);
                                     let _ = event_tx
                                         .send(NormalizedAgentEvent::TurnFinished {
-                                            turn_id,
+                                            turn_id: turn_id.clone(),
                                             stop_reason: TurnStopReason::Error,
                                         })
                                         .await;
                                 }
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+
+                    clear_active_turn_id_if_matches(&active_turn_id, &turn_id);
+                    match result {
+                        Ok(response) => {
+                            let stop_reason = match response.stop_reason {
+                                StopReason::Cancelled => TurnStopReason::Cancelled,
+                                StopReason::Refusal => {
+                                    if !user_aborted {
+                                        let _ = event_tx
+                                            .send(NormalizedAgentEvent::SessionError {
+                                                code: "acp_refusal".to_owned(),
+                                                message: append_unapplied_steer_notice(
+                                                    "agent refused to continue the turn".to_owned(),
+                                                    dropped_steer_count,
+                                                ),
+                                            })
+                                            .await;
+                                    }
+                                    if user_aborted {
+                                        TurnStopReason::Cancelled
+                                    } else {
+                                        TurnStopReason::Error
+                                    }
+                                }
+                                _ => TurnStopReason::Completed,
+                            };
+                            let _ = event_tx
+                                .send(NormalizedAgentEvent::TurnFinished {
+                                    turn_id: turn_id.clone(),
+                                    stop_reason,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            if user_aborted || cancel_flag.load(Ordering::SeqCst) {
+                                let _ = event_tx
+                                    .send(NormalizedAgentEvent::TurnFinished {
+                                        turn_id: turn_id.clone(),
+                                        stop_reason: TurnStopReason::Cancelled,
+                                    })
+                                    .await;
+                            } else {
+                                let code = if err.code
+                                    == agent_client_protocol::ErrorCode::AUTH_REQUIRED
+                                {
+                                    "unauthorized".to_owned()
+                                } else {
+                                    "acp_prompt_error".to_owned()
+                                };
+                                let _ = event_tx
+                                    .send(NormalizedAgentEvent::SessionError {
+                                        code,
+                                        message: append_unapplied_steer_notice(
+                                            err.to_string(),
+                                            dropped_steer_count,
+                                        ),
+                                    })
+                                    .await;
+                                let _ = event_tx
+                                    .send(NormalizedAgentEvent::TurnFinished {
+                                        turn_id: turn_id.clone(),
+                                        stop_reason: TurnStopReason::Error,
+                                    })
+                                    .await;
                             }
                         }
                     }
+                    break;
                 }
 
                 is_cancelling_turn.store(false, Ordering::SeqCst);
@@ -1100,9 +1396,62 @@ impl LiveSession for AcpLiveSession {
         })
     }
 
+    fn steer_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            if !self.supports_step_boundary_steer {
+                return Err(DriverError::Unsupported(
+                    "mid-turn steering is not supported by this driver".to_owned(),
+                ));
+            }
+            if let Some(raw) = input.reasoning_effort.as_deref() {
+                normalize_reasoning_effort_input(Some(raw))?;
+            }
+
+            let guard = self.state.lock().await;
+            if guard.is_shutdown {
+                return Err(DriverError::InvalidState(
+                    "acp session is already shut down".to_owned(),
+                ));
+            }
+            let Some(active) = guard.active_turn.as_ref() else {
+                return Err(DriverError::InvalidState(
+                    "no active turn to steer in this acp session".to_owned(),
+                ));
+            };
+            if active.handle.is_finished()
+                || self.is_cancelling_turn.load(Ordering::SeqCst)
+                || active.cancel_requested.load(Ordering::SeqCst)
+            {
+                return Err(DriverError::InvalidState(
+                    "active turn is no longer steerable in this acp session".to_owned(),
+                ));
+            }
+
+            {
+                let mut sync = self.turn_sync.lock().unwrap_or_else(|e| e.into_inner());
+                if sync.user_cancelled
+                    || active.finishing.load(Ordering::SeqCst)
+                    || self.is_cancelling_turn.load(Ordering::SeqCst)
+                {
+                    return Err(DriverError::InvalidState(
+                        "active turn is already finishing or cancelled".to_owned(),
+                    ));
+                }
+                sync.steer_queue.push_back(input);
+            }
+            self.steer_notify.notify_waiters();
+            Ok(())
+        })
+    }
+
     fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
             self.is_cancelling_turn.store(true, Ordering::SeqCst);
+            {
+                let mut sync = self.turn_sync.lock().unwrap_or_else(|e| e.into_inner());
+                sync.user_cancelled = true;
+            }
+            self.steer_notify.notify_waiters();
             cancel_all_pending_permissions(&self.pending_permissions);
 
             let active = {
@@ -1191,6 +1540,7 @@ impl LiveSession for AcpLiveSession {
                     ))
                 })?;
 
+            self.steer_notify.notify_waiters();
             Ok(())
         })
     }
@@ -1198,6 +1548,11 @@ impl LiveSession for AcpLiveSession {
     fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
         Box::pin(async move {
             self.is_shutting_down.store(true, Ordering::SeqCst);
+            {
+                let mut sync = self.turn_sync.lock().unwrap_or_else(|e| e.into_inner());
+                sync.user_cancelled = true;
+            }
+            self.steer_notify.notify_waiters();
             cancel_all_pending_permissions(&self.pending_permissions);
 
             let (active, shutdown_tx, conn_handle, notif_handle, child, stderr_handle) = {
@@ -1902,6 +2257,7 @@ async fn handle_permission_request(
     is_shutting_down: &Arc<AtomicBool>,
     is_cancelling_turn: &Arc<AtomicBool>,
     pending_permissions: &PendingPermissionMap,
+    steer_notify: &Arc<Notify>,
     event_tx: &mpsc::Sender<NormalizedAgentEvent>,
     permission_timeout: Option<Duration>,
 ) {
@@ -1989,6 +2345,7 @@ async fn handle_permission_request(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let timeout_handle = permission_timeout.map(|timeout| {
             let timeout_permissions = Arc::clone(pending_permissions);
+            let timeout_steer_notify = Arc::clone(steer_notify);
             let timeout_attention_id = attention_id.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(timeout).await;
@@ -2000,6 +2357,7 @@ async fn handle_permission_request(
                     let _ = pending.responder.respond(RequestPermissionResponse::new(
                         RequestPermissionOutcome::Cancelled,
                     ));
+                    timeout_steer_notify.notify_waiters();
                 }
             })
         });
@@ -2427,6 +2785,7 @@ async fn handle_session_update(
     turn_id: Option<&str>,
     emitted_ask_question_calls: &Arc<std::sync::Mutex<HashSet<String>>>,
     tool_call_names: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+    steer_ctx: Option<(&Arc<std::sync::Mutex<AcpTurnSyncState>>, &Arc<Notify>)>,
     event_tx: &mpsc::Sender<NormalizedAgentEvent>,
 ) {
     match update {
@@ -2476,6 +2835,25 @@ async fn handle_session_update(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(call_id.clone(), tool_name.clone());
+
+            let is_terminal = matches!(
+                tc.status,
+                ToolCallStatus::Completed | ToolCallStatus::Failed
+            );
+            if let Some((turn_sync, steer_notify)) = steer_ctx {
+                {
+                    let mut sync = turn_sync.lock().unwrap_or_else(|e| e.into_inner());
+                    if is_terminal {
+                        sync.in_flight_tools.remove(&call_id);
+                    } else {
+                        sync.in_flight_tools
+                            .insert(call_id.clone(), tool_name.clone());
+                    }
+                }
+                if is_terminal {
+                    steer_notify.notify_waiters();
+                }
+            }
 
             let _ = event_tx
                 .send(NormalizedAgentEvent::ToolCallRequested {
@@ -2590,24 +2968,48 @@ async fn handle_session_update(
                     .await;
             }
 
-            if let Some(status) = update.fields.status
-                && matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed)
-            {
-                let summary = update
-                    .fields
-                    .raw_output
-                    .as_ref()
-                    .map(format_json_summary)
-                    .or(last_content_text)
-                    .or(update.fields.title);
-                let _ = event_tx
-                    .send(NormalizedAgentEvent::ToolCallCompleted {
-                        turn_id: turn_id.to_owned(),
-                        call_id,
-                        is_error: status == ToolCallStatus::Failed,
-                        summary,
-                    })
-                    .await;
+            if let Some(status) = update.fields.status {
+                if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+                    if let Some((turn_sync, steer_notify)) = steer_ctx {
+                        turn_sync
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .in_flight_tools
+                            .remove(&call_id);
+                        steer_notify.notify_waiters();
+                    }
+                    let summary = update
+                        .fields
+                        .raw_output
+                        .as_ref()
+                        .map(format_json_summary)
+                        .or(last_content_text)
+                        .or(update.fields.title);
+                    let _ = event_tx
+                        .send(NormalizedAgentEvent::ToolCallCompleted {
+                            turn_id: turn_id.to_owned(),
+                            call_id,
+                            is_error: status == ToolCallStatus::Failed,
+                            summary,
+                        })
+                        .await;
+                } else if matches!(status, ToolCallStatus::Pending | ToolCallStatus::InProgress)
+                    && let Some((turn_sync, _)) = steer_ctx
+                {
+                    let resolved_name = tool_call_names
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&call_id)
+                        .cloned()
+                        .or_else(|| update.fields.title.clone())
+                        .unwrap_or_default();
+                    turn_sync
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .in_flight_tools
+                        .entry(call_id)
+                        .or_insert(resolved_name);
+                }
             }
         }
         SessionUpdate::UsageUpdate(usage) => {
@@ -3113,7 +3515,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(8);
         let emitted = Arc::new(std::sync::Mutex::new(HashSet::new()));
         let tool_names = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        handle_session_update(update, Some("turn-acp-1"), &emitted, &tool_names, &tx).await;
+        handle_session_update(update, Some("turn-acp-1"), &emitted, &tool_names, None, &tx).await;
 
         // 3. 補助的な通知（available_commands_update 等）もエラーなく無視される
         let aux_update_json = serde_json::json!({
@@ -3123,7 +3525,15 @@ mod tests {
         });
         let aux_update: SessionUpdate =
             serde_json::from_value(aux_update_json).expect("deserialize aux SessionUpdate");
-        handle_session_update(aux_update, Some("turn-acp-1"), &emitted, &tool_names, &tx).await;
+        handle_session_update(
+            aux_update,
+            Some("turn-acp-1"),
+            &emitted,
+            &tool_names,
+            None,
+            &tx,
+        )
+        .await;
         drop(tx);
 
         let mut events = Vec::new();
@@ -3764,6 +4174,7 @@ mod tests {
             Some("turn_1"),
             &emitted,
             &tool_names,
+            None,
             &tx,
         )
         .await;
@@ -3786,6 +4197,7 @@ mod tests {
             Some("turn_1"),
             &emitted,
             &tool_names,
+            None,
             &tx,
         )
         .await;
@@ -3839,6 +4251,7 @@ mod tests {
             Some("turn_1"),
             &emitted,
             &tool_names,
+            None,
             &tx,
         )
         .await;
@@ -3867,6 +4280,7 @@ mod tests {
             Some("turn_1"),
             &emitted,
             &tool_names,
+            None,
             &tx,
         )
         .await;
@@ -3926,6 +4340,7 @@ mod tests {
                 Some("turn_edge_1"),
                 &emitted,
                 &tool_names,
+                None,
                 &tx,
             )
             .await;
@@ -3954,6 +4369,7 @@ mod tests {
             Some("turn_edge_1"),
             &emitted,
             &tool_names,
+            None,
             &tx,
         )
         .await;
@@ -3995,6 +4411,7 @@ mod tests {
                 Some(turn),
                 &emitted,
                 &tool_names,
+                None,
                 &tx,
             )
             .await;
@@ -4225,6 +4642,686 @@ mod tests {
             .expect("fallback to another model must be rejected");
         assert_eq!(wrong_model_err.error_code(), ErrorCode::InvalidParams);
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn acpのsupports_mid_turn_steerはacp_agyのみtrueで他ドライバーはfalseを維持する() {
+        let agy = AcpDriver::new("acp:agy", "AGY", "agy", vec!["acp".to_owned()]);
+        let gemini = AcpDriver::new("acp:gemini", "Gemini", "gemini", vec!["--acp".to_owned()]);
+        let opencode = AcpDriver::new(
+            "acp:opencode",
+            "OpenCode",
+            "opencode",
+            vec!["acp".to_owned()],
+        );
+        assert!(agy.capabilities().supports_mid_turn_steer);
+        assert!(!gemini.capabilities().supports_mid_turn_steer);
+        assert!(!opencode.capabilities().supports_mid_turn_steer);
+
+        assert!(is_pure_wait_tool_name("schedule"));
+        assert!(is_pure_wait_tool_name("  SCHEDULE  "));
+        assert!(is_pure_wait_tool_name("default_api:schedule"));
+        assert!(is_pure_wait_tool_name("DEFAULT_API:SCHEDULE"));
+        assert!(!is_pure_wait_tool_name("mcp__foo__schedule"));
+        assert!(!is_pure_wait_tool_name("mcp__SCHEDULE"));
+        assert!(!is_pure_wait_tool_name("calendar.schedule"));
+        assert!(!is_pure_wait_tool_name("tools/schedule"));
+        assert!(!is_pure_wait_tool_name("schedule_task"));
+        assert!(!is_pure_wait_tool_name("run_shell_command"));
+        assert!(!is_pure_wait_tool_name("unknown_wait_tool"));
+    }
+
+    #[tokio::test]
+    async fn tool_call_update先行通知のpending_in_progressで安全境界を誤判定せず完了時に解除する() {
+        use agent_client_protocol::v1::schema::{ToolCallId, ToolCallUpdate, ToolCallUpdateFields};
+
+        let emitted = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let tool_names = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let turn_sync = Arc::new(std::sync::Mutex::new(AcpTurnSyncState::default()));
+        let steer_notify = Arc::new(Notify::new());
+        let pending_permissions: PendingPermissionMap =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (tx, _rx) = mpsc::channel(16);
+
+        // ToolCall より先に ToolCallUpdate(InProgress) が届いた場合も in_flight_tools へ登録される
+        let mut fields_in_progress = ToolCallUpdateFields::new();
+        fields_in_progress.status = Some(ToolCallStatus::InProgress);
+        fields_in_progress.title = Some("run_shell_command".to_owned());
+        handle_session_update(
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                ToolCallId::new("tc-early-1"),
+                fields_in_progress,
+            )),
+            Some("turn-early"),
+            &emitted,
+            &tool_names,
+            Some((&turn_sync, &steer_notify)),
+            &tx,
+        )
+        .await;
+        {
+            let sync = turn_sync.lock().unwrap();
+            assert!(
+                !is_safe_steer_boundary(&pending_permissions, &sync.in_flight_tools),
+                "InProgress ToolCallUpdate must block safe steer boundary"
+            );
+        }
+
+        // title 無しの Pending ToolCallUpdate も非待機扱いとして安全境界をブロックする
+        let mut fields_pending = ToolCallUpdateFields::new();
+        fields_pending.status = Some(ToolCallStatus::Pending);
+        handle_session_update(
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                ToolCallId::new("tc-early-2"),
+                fields_pending,
+            )),
+            Some("turn-early"),
+            &emitted,
+            &tool_names,
+            Some((&turn_sync, &steer_notify)),
+            &tx,
+        )
+        .await;
+
+        // 両方の Completed 到達で安全境界へ戻る
+        for call_id in ["tc-early-1", "tc-early-2"] {
+            let mut done = ToolCallUpdateFields::new();
+            done.status = Some(ToolCallStatus::Completed);
+            handle_session_update(
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(ToolCallId::new(call_id), done)),
+                Some("turn-early"),
+                &emitted,
+                &tool_names,
+                Some((&turn_sync, &steer_notify)),
+                &tx,
+            )
+            .await;
+        }
+        {
+            let sync = turn_sync.lock().unwrap();
+            assert!(
+                is_safe_steer_boundary(&pending_permissions, &sync.in_flight_tools),
+                "safe steer boundary must reopen once all early tools complete"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_agy以外のドライバーではsteer_turnがunsupportedを返す() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-steer-unsupported");
+        let driver = AcpDriver::new(
+            "acp:gemini",
+            "Gemini ACP",
+            bin.to_string_lossy().into_owned(),
+            vec!["--mode".to_owned(), "acp".to_owned()],
+        );
+        assert!(!driver.capabilities().supports_mid_turn_steer);
+        let (tx, _rx) = mpsc::channel(32);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_gemini_nosteer".to_owned(),
+                    driver_id: "acp:gemini".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        let err = session
+            .steer_turn(DriverTurnInput {
+                turn_id: "t1".to_owned(),
+                prompt: "steer".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+                reasoning_effort: None,
+            })
+            .await
+            .expect_err("non-agy acp driver must return Unsupported");
+        assert!(matches!(err, DriverError::Unsupported(_)));
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn acp_agyは通常ツール実行中のsteerをツール完了まで遅延し完了直後に同一turn_idで継続する()
+    {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-steer-tool-wait");
+        let driver = AcpDriver::new(
+            "acp:agy",
+            "AGY ACP",
+            bin.to_string_lossy().into_owned(),
+            vec!["--mode".to_owned(), "acp".to_owned()],
+        );
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_steer_tool".to_owned(),
+                    driver_id: "acp:agy".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_steer_1".to_owned(),
+                prompt: "STEER_TOOL_WAIT".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+                reasoning_effort: None,
+            })
+            .await
+            .expect("send_turn");
+
+        // ツール実行開始イベントを受信した直後に steer_turn を送る
+        let mut saw_tool_req = false;
+        let mut events = Vec::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            if matches!(ev, NormalizedAgentEvent::ToolCallRequested { .. }) && !saw_tool_req {
+                saw_tool_req = true;
+                session
+                    .steer_turn(DriverTurnInput {
+                        turn_id: "turn_steer_1".to_owned(),
+                        prompt: "STEER_ECHO:after-tool".to_owned(),
+                        permission_mode: nexum_contracts::PermissionMode::default(),
+                        attachments: Vec::new(),
+                        reasoning_effort: None,
+                    })
+                    .await
+                    .expect("steer_turn during tool");
+            }
+            let finished = matches!(ev, NormalizedAgentEvent::TurnFinished { .. });
+            events.push(ev);
+            if finished {
+                break;
+            }
+        }
+
+        assert!(saw_tool_req, "must observe ToolCallRequested");
+        let texts: String = events
+            .iter()
+            .filter_map(|ev| match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !texts.contains("cancel-too-early"),
+            "must not cancel while non-wait tool is in flight: {texts}"
+        );
+        assert!(
+            texts.contains("after-tool-cancelled"),
+            "must cancel right after tool completes: {texts}"
+        );
+        assert!(
+            texts.contains("echo:STEER_ECHO:after-tool"),
+            "must chain steer prompt in same turn: {texts}"
+        );
+        let finished_events: Vec<_> = events
+            .iter()
+            .filter(|ev| matches!(ev, NormalizedAgentEvent::TurnFinished { .. }))
+            .collect();
+        assert_eq!(finished_events.len(), 1);
+        assert!(matches!(
+            finished_events[0],
+            NormalizedAgentEvent::TurnFinished {
+                turn_id,
+                stop_reason: TurnStopReason::Completed
+            } if turn_id == "turn_steer_1"
+        ));
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn acp_agyはschedule待機中のsteerで即座に割り込み次promptへ進む() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-steer-sched");
+        let driver = AcpDriver::new(
+            "acp:agy",
+            "AGY ACP",
+            bin.to_string_lossy().into_owned(),
+            vec!["--mode".to_owned(), "acp".to_owned()],
+        );
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_steer_sched".to_owned(),
+                    driver_id: "acp:agy".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_sched_1".to_owned(),
+                prompt: "STEER_SCHEDULE_WAIT".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+                reasoning_effort: None,
+            })
+            .await
+            .expect("send_turn");
+
+        let mut steered = false;
+        let mut texts = String::new();
+        let mut final_stop = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            match ev {
+                NormalizedAgentEvent::ToolCallRequested { .. } if !steered => {
+                    steered = true;
+                    session
+                        .steer_turn(DriverTurnInput {
+                            turn_id: "turn_sched_1".to_owned(),
+                            prompt: "STEER_ECHO:from-schedule".to_owned(),
+                            permission_mode: nexum_contracts::PermissionMode::default(),
+                            attachments: Vec::new(),
+                            reasoning_effort: None,
+                        })
+                        .await
+                        .expect("steer during schedule");
+                }
+                NormalizedAgentEvent::TextDelta { delta, .. } => texts.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished {
+                    turn_id,
+                    stop_reason,
+                } => {
+                    assert_eq!(turn_id, "turn_sched_1");
+                    final_stop = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(steered);
+        assert!(texts.contains("schedule-interrupted"), "texts: {texts}");
+        assert!(
+            texts.contains("echo:STEER_ECHO:from-schedule"),
+            "texts: {texts}"
+        );
+        assert_eq!(final_stop, Some(TurnStopReason::Completed));
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn acp_agyは連続steerをfifo結合しセグメント間の未完了ツール残留を破棄する() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-steer-fifo");
+        let driver = AcpDriver::new(
+            "acp:agy",
+            "AGY ACP",
+            bin.to_string_lossy().into_owned(),
+            vec![
+                "--mode".to_owned(),
+                "acp".to_owned(),
+                "--acp-advertise-thought-level".to_owned(),
+            ],
+        );
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: Some("medium".to_owned()),
+                    session_id: "sess_acp_steer_fifo".to_owned(),
+                    driver_id: "acp:agy".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        // 1. 未完了ツール通知を残したまま終わるセグメント中に 2 件連続 steer
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_fifo_1".to_owned(),
+                prompt: "STEER_LEAKED_TOOL".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::Auto,
+                attachments: Vec::new(),
+                reasoning_effort: None,
+            })
+            .await
+            .expect("send_turn");
+
+        let mut steered = false;
+        let mut texts = String::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            match ev {
+                NormalizedAgentEvent::ToolCallRequested { .. } if !steered => {
+                    steered = true;
+                    session
+                        .steer_turn(DriverTurnInput {
+                            turn_id: "turn_fifo_1".to_owned(),
+                            prompt: "STEER_ECHO:first".to_owned(),
+                            permission_mode: nexum_contracts::PermissionMode::Auto,
+                            attachments: Vec::new(),
+                            reasoning_effort: Some("low".to_owned()),
+                        })
+                        .await
+                        .expect("steer 1");
+                    session
+                        .steer_turn(DriverTurnInput {
+                            turn_id: "turn_fifo_1".to_owned(),
+                            prompt: "second".to_owned(),
+                            permission_mode: nexum_contracts::PermissionMode::FullAccess,
+                            attachments: Vec::new(),
+                            reasoning_effort: Some("high".to_owned()),
+                        })
+                        .await
+                        .expect("steer 2");
+                }
+                NormalizedAgentEvent::TextDelta { delta, .. } => texts.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { stop_reason, .. } => {
+                    assert_eq!(stop_reason, TurnStopReason::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(steered);
+        assert_eq!(texts, "echo:STEER_ECHO:first\nsecond|thought:high");
+
+        // 2. 前セグメントの未完了ツールが次ターンへ残留していないこと（schedule 待機が即割り込める）
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_fifo_2".to_owned(),
+                prompt: "STEER_SCHEDULE_WAIT".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+                reasoning_effort: None,
+            })
+            .await
+            .expect("send_turn 2");
+        let mut steered2 = false;
+        let mut texts2 = String::new();
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            match ev {
+                NormalizedAgentEvent::ToolCallRequested { .. } if !steered2 => {
+                    steered2 = true;
+                    session
+                        .steer_turn(DriverTurnInput {
+                            turn_id: "turn_fifo_2".to_owned(),
+                            prompt: "STEER_ECHO:clean-boundary".to_owned(),
+                            permission_mode: nexum_contracts::PermissionMode::default(),
+                            attachments: Vec::new(),
+                            reasoning_effort: None,
+                        })
+                        .await
+                        .expect("steer 2nd turn");
+                }
+                NormalizedAgentEvent::TextDelta { delta, .. } => texts2.push_str(&delta),
+                NormalizedAgentEvent::TurnFinished { stop_reason, .. } => {
+                    assert_eq!(stop_reason, TurnStopReason::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(texts2.contains("schedule-interrupted"), "texts2: {texts2}");
+        assert!(
+            texts2.contains("echo:STEER_ECHO:clean-boundary"),
+            "texts2: {texts2}"
+        );
+
+        session.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn acp_agyは明示キャンセル・refusal・エラー時にsteerキューを自動継続しない() {
+        let (tmp_dir, bin) = compile_mock_agent_cli("acp-steer-abort");
+        let driver = AcpDriver::new(
+            "acp:agy",
+            "AGY ACP",
+            bin.to_string_lossy().into_owned(),
+            vec!["--mode".to_owned(), "acp".to_owned()],
+        );
+        let (tx, mut rx) = mpsc::channel(64);
+        let session = driver
+            .start_session(
+                SessionStartSpec {
+                    reasoning_effort: None,
+                    session_id: "sess_acp_steer_abort".to_owned(),
+                    driver_id: "acp:agy".to_owned(),
+                    target: ExecutionTarget::Local {
+                        working_dir: tmp_dir.to_string_lossy().into_owned(),
+                    },
+                    resume_external_id: None,
+                    fork_session: false,
+                    model_override: None,
+                    harness_name: None,
+                    harness_role: None,
+                    permission_mode: nexum_contracts::PermissionMode::default(),
+                },
+                tx,
+            )
+            .await
+            .expect("start session");
+
+        // 1. ユーザー明示 cancel_turn
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_cancel_1".to_owned(),
+                prompt: "STEER_TOOL_WAIT".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+                reasoning_effort: None,
+            })
+            .await
+            .expect("send_turn cancel");
+
+        let mut cancelled_sent = false;
+        let mut cancel_texts = String::new();
+        let mut cancel_errors = Vec::new();
+        let mut cancel_stop = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            match ev {
+                NormalizedAgentEvent::ToolCallRequested { .. } if !cancelled_sent => {
+                    cancelled_sent = true;
+                    session
+                        .steer_turn(DriverTurnInput {
+                            turn_id: "turn_cancel_1".to_owned(),
+                            prompt: "STEER_ECHO:must-not-run-after-cancel".to_owned(),
+                            permission_mode: nexum_contracts::PermissionMode::default(),
+                            attachments: Vec::new(),
+                            reasoning_effort: None,
+                        })
+                        .await
+                        .expect("steer before cancel");
+                    session.cancel_turn().await.expect("explicit cancel_turn");
+                }
+                NormalizedAgentEvent::TextDelta { delta, .. } => cancel_texts.push_str(&delta),
+                NormalizedAgentEvent::SessionError { message, .. } => cancel_errors.push(message),
+                NormalizedAgentEvent::TurnFinished { stop_reason, .. } => {
+                    cancel_stop = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(cancel_stop, Some(TurnStopReason::Cancelled));
+        assert!(
+            cancel_errors.is_empty(),
+            "explicit cancel must not emit SessionError: {cancel_errors:?}"
+        );
+        assert!(
+            !cancel_texts.contains("must-not-run-after-cancel"),
+            "must not continue after explicit cancel: {cancel_texts}"
+        );
+
+        // 2. StopReason::Refusal
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_refusal_1".to_owned(),
+                prompt: "STEER_REFUSAL".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+                reasoning_effort: None,
+            })
+            .await
+            .expect("send_turn refusal");
+        let mut refusal_steered = false;
+        let mut refusal_texts = String::new();
+        let mut refusal_errors = Vec::new();
+        let mut refusal_stop = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => {
+                    refusal_texts.push_str(&delta);
+                    if !refusal_steered {
+                        refusal_steered = true;
+                        let _ = session
+                            .steer_turn(DriverTurnInput {
+                                turn_id: "turn_refusal_1".to_owned(),
+                                prompt: "STEER_ECHO:must-not-run-after-refusal".to_owned(),
+                                permission_mode: nexum_contracts::PermissionMode::default(),
+                                attachments: Vec::new(),
+                                reasoning_effort: None,
+                            })
+                            .await;
+                    }
+                }
+                NormalizedAgentEvent::SessionError { message, .. } => refusal_errors.push(message),
+                NormalizedAgentEvent::TurnFinished { stop_reason, .. } => {
+                    refusal_stop = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(refusal_stop, Some(TurnStopReason::Error));
+        assert!(
+            refusal_errors
+                .iter()
+                .any(|m| m.contains("未適用の途中入力 1 件") && m.contains("再送が必要")),
+            "refusal with pending steer must report unapplied count in SessionError: {refusal_errors:?}"
+        );
+        assert!(
+            !refusal_texts.contains("must-not-run-after-refusal"),
+            "must not continue after refusal: {refusal_texts}"
+        );
+
+        // 3. 非キャンセル起因 RPC エラー
+        session
+            .send_turn(DriverTurnInput {
+                turn_id: "turn_err_1".to_owned(),
+                prompt: "STEER_ERROR".to_owned(),
+                permission_mode: nexum_contracts::PermissionMode::default(),
+                attachments: Vec::new(),
+                reasoning_effort: None,
+            })
+            .await
+            .expect("send_turn error");
+        let mut err_steered = false;
+        let mut err_texts = String::new();
+        let mut rpc_errors = Vec::new();
+        let mut err_stop = None;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+        {
+            match ev {
+                NormalizedAgentEvent::TextDelta { delta, .. } => {
+                    err_texts.push_str(&delta);
+                    if !err_steered {
+                        err_steered = true;
+                        let _ = session
+                            .steer_turn(DriverTurnInput {
+                                turn_id: "turn_err_1".to_owned(),
+                                prompt: "STEER_ECHO:must-not-run-after-error".to_owned(),
+                                permission_mode: nexum_contracts::PermissionMode::default(),
+                                attachments: Vec::new(),
+                                reasoning_effort: None,
+                            })
+                            .await;
+                    }
+                }
+                NormalizedAgentEvent::SessionError { message, .. } => rpc_errors.push(message),
+                NormalizedAgentEvent::TurnFinished { stop_reason, .. } => {
+                    err_stop = Some(stop_reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(err_stop, Some(TurnStopReason::Error));
+        assert!(
+            rpc_errors
+                .iter()
+                .any(|m| m.contains("未適用の途中入力 1 件") && m.contains("再送が必要")),
+            "RPC error with pending steer must report unapplied count in SessionError: {rpc_errors:?}"
+        );
+        assert!(
+            !err_texts.contains("must-not-run-after-error"),
+            "must not continue after RPC error: {err_texts}"
+        );
+
+        session.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

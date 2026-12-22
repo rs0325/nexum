@@ -24,6 +24,8 @@ export interface PromptQueueRunner {
 interface DrainOptions {
   /** `session.status === "idle"` と最新ターン非実行を要求するか。既定は `true`。 */
   requireIdleStatus?: boolean;
+  /** 実行中ステアリングのみを許可し、通常 `sendTurn` へフォールバックしないか。 */
+  steerOnly?: boolean;
   /** 再試行回数（初回は `0`）。 */
   retryAttempt?: number;
   /** 再試行タイマー発火時に先頭項目の一致を確認するための ID。 */
@@ -61,7 +63,25 @@ function isLatestTurnRunning(state: CoreState, sessionId: string): boolean {
   return false;
 }
 
-function canAutoDrain(state: CoreState, sessionId: string, requireIdleStatus: boolean): boolean {
+/** セッションのドライバーが実行中ステアリングに対応しているか（ローカル・ピア双方対応）。 */
+export function sessionSupportsMidTurnSteer(state: CoreState, sessionId: string): boolean {
+  const session = selectAnySession(state, sessionId);
+  if (!session) return false;
+  const peerRecord = state.peerSessions[sessionId];
+  const drivers = peerRecord ? (state.peerDriversByPeer[peerRecord.peer_id] ?? []) : state.drivers;
+  return drivers.some(
+    (driver) =>
+      driver.driver_id === session.driver_id && driver.capabilities.supports_mid_turn_steer === true,
+  );
+}
+
+function isSessionRunning(state: CoreState, sessionId: string): boolean {
+  const session = selectAnySession(state, sessionId);
+  if (!session || session.status === "stopped") return false;
+  return session.status === "running" || isLatestTurnRunning(state, sessionId);
+}
+
+function canAutoDrainIdle(state: CoreState, sessionId: string, requireIdleStatus: boolean): boolean {
   const queue = state.queuedPrompts[sessionId];
   if (!queue || queue.length === 0) return false;
   if (state.pausedQueueSessions[sessionId]) return false;
@@ -71,6 +91,14 @@ function canAutoDrain(state: CoreState, sessionId: string, requireIdleStatus: bo
   if (isLatestTurnRunning(state, sessionId)) return false;
   if (requireIdleStatus && session.status !== "idle") return false;
   return true;
+}
+
+function canAutoDrainSteer(state: CoreState, sessionId: string): boolean {
+  const queue = state.queuedPrompts[sessionId];
+  if (!queue || queue.length === 0) return false;
+  if (state.pausedQueueSessions[sessionId]) return false;
+  if (state.pendingSends[sessionId]) return false;
+  return isSessionRunning(state, sessionId) && sessionSupportsMidTurnSteer(state, sessionId);
 }
 
 /**
@@ -96,10 +124,43 @@ export function attachPromptQueueRunner(
     if (disposed || drainingSessions.has(sessionId)) return false;
     const requireIdleStatus = options.requireIdleStatus ?? true;
     const state = store.getState();
-    if (!canAutoDrain(state, sessionId, requireIdleStatus)) return false;
     const head = state.queuedPrompts[sessionId]?.[0];
     if (!head) return false;
     if (options.expectedHeadId !== undefined && head.id !== options.expectedHeadId) return false;
+
+    if (canAutoDrainSteer(state, sessionId)) {
+      clearRetryTimer(sessionId);
+      drainingSessions.add(sessionId);
+      let drainedAny = false;
+      try {
+        while (!disposed) {
+          const current = store.getState();
+          if (!canAutoDrainSteer(current, sessionId)) break;
+          const nextHead = current.queuedPrompts[sessionId]?.[0];
+          if (!nextHead) break;
+          if (current.queueErrors[sessionId] !== undefined) {
+            store.setQueuePaused(sessionId, false, null);
+          }
+          try {
+            await store.steerTurn(sessionId, nextHead.prompt, buildSendOptions(nextHead));
+            store.removeQueuedPrompt(sessionId, nextHead.id);
+            drainedAny = true;
+          } catch (err) {
+            if (isConflictError(err)) {
+              // conflict は未受理・未永続化が保証されているため、一時停止にせず先頭へ保持し次の境界で再試行する。
+              break;
+            }
+            store.setQueuePaused(sessionId, true, formatUserErrorMessage(err));
+            break;
+          }
+        }
+        return drainedAny;
+      } finally {
+        drainingSessions.delete(sessionId);
+      }
+    }
+
+    if (options.steerOnly || !canAutoDrainIdle(state, sessionId, requireIdleStatus)) return false;
 
     clearRetryTimer(sessionId);
     drainingSessions.add(sessionId);
@@ -185,28 +246,38 @@ export function attachPromptQueueRunner(
 
   const unsubscribeLive = store.subscribeLiveEvents((event) => {
     if (disposed) return;
-    if (
-      (event.type === "agent_event" || event.type === "peer_agent_event") &&
-      event.event.kind === "turn_finished"
-    ) {
+    if (event.type === "agent_event" || event.type === "peer_agent_event") {
       const sid = event.session_id;
-      if (event.event.stop_reason === "completed") {
-        void drainSession(sid, { requireIdleStatus: false });
-      } else {
-        clearRetryTimer(sid);
+      if (event.event.kind === "turn_finished") {
+        if (event.event.stop_reason === "completed") {
+          void drainSession(sid, { requireIdleStatus: false });
+        } else {
+          clearRetryTimer(sid);
+        }
+        return;
+      }
+      if (event.event.kind === "turn_started" || event.event.kind === "tool_call_completed") {
+        if (!store.getState().pausedQueueSessions[sid]) {
+          void drainSession(sid, { steerOnly: true });
+        }
       }
       return;
     }
-    if (
-      (event.type === "session_updated" || event.type === "peer_session_updated") &&
-      event.session.status === "idle"
-    ) {
+    if (event.type === "session_updated" || event.type === "peer_session_updated") {
       const sid = event.session.session_id;
-      if (store.getState().pausedQueueSessions[sid]) {
-        clearRetryTimer(sid);
-        return;
+      if (event.session.status === "idle") {
+        if (store.getState().pausedQueueSessions[sid]) {
+          clearRetryTimer(sid);
+          return;
+        }
+        void drainSession(sid, { requireIdleStatus: true });
+      } else if (event.session.status === "running") {
+        if (store.getState().pausedQueueSessions[sid]) {
+          clearRetryTimer(sid);
+          return;
+        }
+        void drainSession(sid, { steerOnly: true });
       }
-      void drainSession(sid, { requireIdleStatus: true });
     }
   });
 
