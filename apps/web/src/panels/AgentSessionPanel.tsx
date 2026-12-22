@@ -31,6 +31,20 @@ import {
   type HostPathAttachmentInput,
 } from "../composer/AttachmentBar";
 import {
+  addSessionAttachment,
+  clearSessionComposerAttachments,
+  describeAttachmentInput,
+  releaseSessionAttachments,
+  removeSessionAttachment,
+  replaceSessionAttachments,
+  restoreSessionAttachments,
+  retainSessionAttachments,
+  setSessionAttachError,
+  updateSessionAttachment,
+  useSessionAttachmentDraft,
+  type AttachmentRetainToken,
+} from "../composer/attachmentDraftStore";
+import {
   ComposerInputModeToggle,
   ComposerMarkdownEditor,
   type ComposerMarkdownEditorHandle,
@@ -1151,14 +1165,13 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const settingAction = useAction();
   const recoveryAction = useAction();
   const worktreeAction = useAction();
-  const [attachments, setAttachments] = useState<ComposerAttachmentItem[]>([]);
-  const [attachError, setAttachError] = useState<string | null>(null);
+  const attachmentDraft = useSessionAttachmentDraft(store, sessionId);
+  const attachments = attachmentDraft.items;
+  const attachError = attachmentDraft.attachError;
   const [browsingFolder, setBrowsingFolder] = useState(false);
   const [cursorPos, setCursorPos] = useState(0);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
   const busyRef = useRef<string | null>(null);
-  /** 追加した添付（キューへ移した分を含む）。キュー表示・編集時の表示名解決とプレビュー URL の解放に使う。 */
-  const attachmentRegistry = useRef(new Map<string, ComposerAttachmentItem>());
   const editorRef = useRef<ComposerMarkdownEditorHandle>(null);
   const autocompleteRef = useRef<PromptAutocompleteHandle>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -1360,14 +1373,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     if (stickToBottom.current) el.scrollTop = el.scrollHeight;
   }, [sessionId, timeline, optimisticTurn, visibleSteers, effectiveVisibleCount]);
 
-  // 添付のプレビュー用 ObjectURL はアンマウント時にまとめて解放する。
-  useEffect(() => {
-    const registry = attachmentRegistry.current;
-    return () => {
-      for (const item of registry.values()) if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-    };
-  }, []);
-
   const voice = useVoiceInput({
     language: i18n.resolvedLanguage,
     onFinalTranscript: (transcript) => {
@@ -1410,22 +1415,16 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     [reasoningEffort],
   );
 
-  const updateAttachment = (id: string, patch: Partial<ComposerAttachmentItem>) => {
-    setAttachments((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
-    const known = attachmentRegistry.current.get(id);
-    if (known) attachmentRegistry.current.set(id, { ...known, ...patch });
-  };
+  const setAttachError = (message: string | null) => setSessionAttachError(sessionId, message);
 
-  const addAttachment = (item: ComposerAttachmentItem) => {
-    attachmentRegistry.current.set(item.id, item);
-    setAttachments((prev) => [...prev, item]);
-  };
+  const addAttachment = (item: ComposerAttachmentItem) => addSessionAttachment(sessionId, item);
 
   const addFiles = (files: File[]) => {
+    const targetSessionId = sessionId;
     for (const file of files) {
       const id = newId();
       const image = file.type.startsWith("image/");
-      addAttachment({
+      addSessionAttachment(targetSessionId, {
         id,
         kind: image ? "image" : file.type.startsWith("text/") ? "text_file" : "binary_file",
         displayName: file.name,
@@ -1437,18 +1436,27 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       void readBase64(file)
         .then((data) =>
           connection.callRpc("session.stage_attachment", {
-            session_id: sessionId,
+            session_id: targetSessionId,
             file_name: file.name,
             ...(file.type ? { mime_type: file.type } : {}),
             data_base64: data,
           }),
         )
         .then(
-          (staged) => updateAttachment(id, { staging: false, stagedId: staged.attachment_id, kind: staged.kind }),
+          (staged) =>
+            updateSessionAttachment(targetSessionId, id, {
+              staging: false,
+              stagedId: staged.attachment_id,
+              kind: staged.kind,
+            }),
           (err: unknown) => {
             const message = formatUserErrorMessage(err);
-            updateAttachment(id, { staging: false, error: message });
-            setAttachError(t("agent.attachmentFailed", { name: file.name, message }));
+            updateSessionAttachment(
+              targetSessionId,
+              id,
+              { staging: false, error: message },
+              { attachError: t("agent.attachmentFailed", { name: file.name, message }) },
+            );
           },
         );
     }
@@ -1457,31 +1465,20 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const addDirectory = (path: string) =>
     addAttachment({ id: newId(), kind: "directory", displayName: lastSegment(path), hostPath: path });
 
-  const removeAttachment = (id: string) => {
-    const item = attachmentRegistry.current.get(id);
-    if (item?.previewUrl) URL.revokeObjectURL(item.previewUrl);
-    attachmentRegistry.current.delete(id);
-    setAttachments((prev) => prev.filter((entry) => entry.id !== id));
-    if (attachments.every((entry) => entry.id === id)) setAttachError(null);
-  };
+  const removeAttachment = (id: string) =>
+    removeSessionAttachment(sessionId, id, store.getState().queuedPrompts[sessionId]);
 
   /** 送信済み・キュー内の添付を表示用の項目へ戻す。この画面で追加していない添付はパス末尾を名前にする。 */
-  const describeInput = (input: PromptAttachmentInput): ComposerAttachmentItem => {
-    const key = input.source === "staged" ? input.attachment_id : input.path;
-    for (const item of attachmentRegistry.current.values()) if ((item.stagedId ?? item.hostPath) === key) return item;
-    return input.source === "staged"
-      ? { id: key, kind: "binary_file", displayName: key, stagedId: key }
-      : { id: key, kind: input.kind, displayName: lastSegment(key), hostPath: key };
-  };
+  const describeInput = (input: PromptAttachmentInput): ComposerAttachmentItem =>
+    describeAttachmentInput(attachmentDraft, input);
 
   const reportTooLarge = (rejected: File[], max: number) =>
     setAttachError(t("agent.attachmentTooLarge", { max: formatByteSize(max), names: rejected.map((f) => f.name).join(", ") }));
 
-  /** 送信・キュー投入後に入力欄を空へ戻す。プレビュー URL はキューから戻す場合に備えて保持する。 */
-  const clearComposer = () => {
-    setPrompt("");
-    setAttachments([]);
-    setAttachError(null);
+  /** 送信・キュー投入後に入力欄を空へ戻す。プレビュー URL はキューや送信中の参照が残る間だけ保持する。 */
+  const clearComposer = (targetSessionId = sessionId) => {
+    store.setSessionDraft(targetSessionId, "");
+    clearSessionComposerAttachments(targetSessionId, store.getState().queuedPrompts[targetSessionId]);
   };
 
   // 引継ぎ時に実行ドライバーが無く、閲覧専用アーカイブとして取り込まれたセッション。
@@ -1644,6 +1641,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     recoveryAction.clearError();
   }, [latestFailure, sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const usage = useMemo(() => (timeline ? totalUsage(timeline) : null), [timeline]);
+
   if (!session) {
     const placeholder = <div className="panel-placeholder">{hydrated ? t("agent.notFound") : t("agent.loading")}</div>;
     if (!paneActions) return placeholder;
@@ -1663,7 +1662,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const effectivelyRunning = running || sendInFlight;
   const waitingForAttention = tone === "attention" && hasPendingAttention;
   const activelyWorking = running && tone === "running";
-  const usage = useMemo(() => (timeline ? totalUsage(timeline) : null), [timeline]);
   const contextUsage = timeline ? latestContextUsage(timeline) : null;
   const harnessModel = parseHarnessModelOverride(session.driver_id, session.model_override);
   const activeDriver = drivers.find((driver) => driver.driver_id === session.driver_id);
@@ -1719,12 +1717,13 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     });
   /** 途中送信を 1 件処理する。受理されなければ待機キュー・通常送信・入力欄のいずれかへ移し、入力を失わない。 */
   const steer = async (
-    { id, prompt: text, startedAtMs }: PendingSteer,
+    { id, sessionId: targetSessionId, prompt: text, startedAtMs }: PendingSteer,
     inputs: PromptAttachmentInput[],
     savedAttachments: ComposerAttachmentItem[],
+    retainToken: AttachmentRetainToken | null,
   ) => {
     const enqueue = (autoDrainIfIdle = true) =>
-      store.enqueuePrompt(sessionId, buildQueuedItem(id, text, inputs, startedAtMs), autoDrainIfIdle);
+      store.enqueuePrompt(targetSessionId, buildQueuedItem(id, text, inputs, startedAtMs), autoDrainIfIdle);
     const discardPending = () =>
       setPendingSteers((prev) => {
         const index = prev.findIndex((entry) => entry.id === id);
@@ -1734,84 +1733,95 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
           .map((entry) => ({ ...entry, expectedUserOrdinal: entry.expectedUserOrdinal - 1 }));
         return [...prev.slice(0, index), ...following];
       });
-    // 先行の途中送信が待機キューへ退避された場合は、追い越さないよう後ろへ並べる。
-    if (store.getState().queuedPrompts[sessionId]) {
-      discardPending();
-      enqueue();
-      return;
-    }
     try {
-      await store.steerTurn(sessionId, text, sendOptions(inputs));
-      return;
-    } catch (err) {
-      discardPending();
-      const state = store.getState();
-      const status = selectAnySession(state, sessionId)?.status;
-      const current = state.sessionTurns[sessionId];
-      // `turn_finished` はセッション状態の更新より先に届くため、終了済みのターンを待つキューへは積まない。
-      const turnFinished = current?.turns[findLatestTurnId(current) ?? ""]?.stopReason !== undefined;
-      const conflict = failureCode(err) === "conflict";
-      if (conflict && status === "running" && !turnFinished) {
+      // 先行の途中送信が待機キューへ退避された場合は、追い越さないよう後ろへ並べる。
+      if (store.getState().queuedPrompts[targetSessionId]) {
+        discardPending();
         enqueue();
         return;
       }
-      if (conflict && status !== undefined && status !== "stopped") {
-        if (await sendOrQueue(text, inputs, enqueue)) return;
-      } else {
-        await runSend(() => Promise.reject(err));
+      try {
+        await store.steerTurn(targetSessionId, text, sendOptions(inputs));
+        return;
+      } catch (err) {
+        discardPending();
+        const state = store.getState();
+        const status = selectAnySession(state, targetSessionId)?.status;
+        const current = state.sessionTurns[targetSessionId];
+        // `turn_finished` はセッション状態の更新より先に届くため、終了済みのターンを待つキューへは積まない。
+        const turnFinished = current?.turns[findLatestTurnId(current) ?? ""]?.stopReason !== undefined;
+        const conflict = failureCode(err) === "conflict";
+        if (conflict && status === "running" && !turnFinished) {
+          enqueue();
+          return;
+        }
+        if (conflict && status !== undefined && status !== "stopped") {
+          if (await sendOrQueue(text, inputs, enqueue)) return;
+        } else {
+          await runSend(() => Promise.reject(err));
+        }
       }
-    }
-    if (store.getState().sessionDrafts[sessionId]) {
-      enqueue();
-      // 実行中でなければ自動送信の契機が無いため、再開操作を出す。
-      if (selectAnySession(store.getState(), sessionId)?.status !== "running") {
-        store.setQueuePaused(sessionId, true);
+      if (store.getState().sessionDrafts[targetSessionId]) {
+        enqueue();
+        // 実行中でなければ自動送信の契機が無いため、再開操作を出す。
+        if (selectAnySession(store.getState(), targetSessionId)?.status !== "running") {
+          store.setQueuePaused(targetSessionId, true);
+        }
+        return;
       }
-      return;
+      store.setSessionDraft(targetSessionId, text);
+      restoreSessionAttachments(targetSessionId, retainToken, savedAttachments);
+    } finally {
+      releaseSessionAttachments(targetSessionId, retainToken, store.getState().queuedPrompts[targetSessionId]);
     }
-    setPrompt(text);
-    setAttachments((added) => [...savedAttachments, ...added]);
   };
 
   const submit = async () => {
     const text = prompt.trim();
     if (!text || sendBlocked || composerDisabled || staging) return;
-    const inputs = toAttachmentInputs(attachments.filter((item) => !item.error));
+    const targetSessionId = sessionId;
+    const savedAttachments = attachments;
+    const inputs = toAttachmentInputs(savedAttachments.filter((item) => !item.error));
     voice.stop();
     // 途中送信に対応するドライバーの実行中ターンへは即時に送る。先に待機中のプロンプトがあれば追い越さない。
     if (running && !sendInFlight && supportsMidTurnSteer && queue.length === 0) {
       const item: PendingSteer = {
         id: newId(),
-        sessionId,
+        sessionId: targetSessionId,
         prompt: text,
         startedAtMs: Date.now(),
         expectedUserOrdinal: countUserMessages(timeline) + visibleSteers.length + 1,
       };
+      const retainToken = retainSessionAttachments(targetSessionId, savedAttachments);
       stickToBottom.current = true;
       sendAction.clearError();
       controlAction.clearError();
       setPendingSteers([...visibleSteers, item]);
-      clearComposer();
-      steerChainRef.current = steerChainRef.current.then(() => steer(item, inputs, attachments));
+      clearComposer(targetSessionId);
+      steerChainRef.current = steerChainRef.current.then(() => steer(item, inputs, savedAttachments, retainToken));
       return;
     }
     // 推論中・起動中は待機キューへ積み、入力欄を空けて続けて書けるようにする。
     const enqueue = (autoDrainIfIdle = true) =>
-      store.enqueuePrompt(sessionId, buildQueuedItem(newId(), text, inputs, Date.now()), autoDrainIfIdle);
+      store.enqueuePrompt(targetSessionId, buildQueuedItem(newId(), text, inputs, Date.now()), autoDrainIfIdle);
     if (shouldQueue) {
       enqueue();
-      clearComposer();
+      clearComposer(targetSessionId);
       return;
     }
     stickToBottom.current = true;
-    const savedAttachments = attachments;
-    clearComposer();
-    if (await sendOrQueue(text, inputs, enqueue)) return;
-    // 起動中に積まれた後続が、失敗した送信を飛ばして自動送信されないよう止める。
-    if (store.getState().queuedPrompts[sessionId]) store.setQueuePaused(sessionId, true);
-    if (store.getState().sessionDrafts[sessionId]) return;
-    setPrompt(text);
-    setAttachments((added) => [...savedAttachments, ...added]);
+    const retainToken = retainSessionAttachments(targetSessionId, savedAttachments);
+    clearComposer(targetSessionId);
+    try {
+      if (await sendOrQueue(text, inputs, enqueue)) return;
+      // 起動中に積まれた後続が、失敗した送信を飛ばして自動送信されないよう止める。
+      if (store.getState().queuedPrompts[targetSessionId]) store.setQueuePaused(targetSessionId, true);
+      if (store.getState().sessionDrafts[targetSessionId]) return;
+      store.setSessionDraft(targetSessionId, text);
+      restoreSessionAttachments(targetSessionId, retainToken, savedAttachments);
+    } finally {
+      releaseSessionAttachments(targetSessionId, retainToken, store.getState().queuedPrompts[targetSessionId]);
+    }
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1849,8 +1859,10 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const editQueued = (itemId: string) => {
     const item = queue.find((entry) => entry.id === itemId);
     if (!item) return;
+    const restored = item.attachments?.map(describeInput) ?? [];
+    // 先にドラフトへ戻してからキューから外すことで、参照が一瞬も途切れずプレビュー URL が維持される。
+    replaceSessionAttachments(sessionId, restored, store.getState().queuedPrompts[sessionId]);
     store.removeQueuedPrompt(sessionId, itemId);
-    setAttachments(item.attachments?.map(describeInput) ?? []);
     editPrompt(item.prompt);
   };
 
