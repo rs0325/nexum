@@ -83,7 +83,9 @@ function isSameConfig(a: NexumBootstrapConfig | null, b: NexumBootstrapConfig | 
 export class DaemonConnection {
   private _config: NexumBootstrapConfig | null;
   private snapshot: ConnectionSnapshot;
+  private stateSnapshot: ConnectionSnapshot;
   private readonly listeners = new Set<() => void>();
+  private readonly detailListeners = new Set<() => void>();
   private socket: WebSocket | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   /** `stop` / 手動再接続で古い非同期処理の結果を破棄するための世代番号。 */
@@ -109,6 +111,7 @@ export class DaemonConnection {
       lastError: null,
       deviceRevoked: false,
     };
+    this.stateSnapshot = this.snapshot;
   }
 
   get config(): NexumBootstrapConfig | null {
@@ -120,7 +123,14 @@ export class DaemonConnection {
     return () => this.listeners.delete(listener);
   };
 
+  subscribeDetail = (listener: () => void): (() => void) => {
+    this.detailListeners.add(listener);
+    return () => this.detailListeners.delete(listener);
+  };
+
   getSnapshot = (): ConnectionSnapshot => this.snapshot;
+
+  getStateSnapshot = (): ConnectionSnapshot => this.stateSnapshot;
 
   /** 状態同期の購読者を登録する。1 接続につき 1 つだけ保持する。 */
   setSyncHandler(handler: SyncHandler | null): void {
@@ -275,9 +285,13 @@ export class DaemonConnection {
     }
   }
 
-  private update(patch: Partial<ConnectionSnapshot>): void {
+  private update(patch: Partial<ConnectionSnapshot>, detailOnly = false): void {
     this.snapshot = { ...this.snapshot, ...patch };
-    for (const listener of this.listeners) listener();
+    if (!detailOnly) {
+      this.stateSnapshot = this.snapshot;
+      for (const listener of this.listeners) listener();
+    }
+    for (const listener of this.detailListeners) listener();
   }
 
   private async connect(generation: number, tokenRefreshed: boolean): Promise<void> {
@@ -341,9 +355,9 @@ export class DaemonConnection {
       if (envelope.event.type === "connected") {
         this.update({ status: "connected", lastSeqId, retryAttempt: 0, lastError: null, deviceRevoked: false });
       } else if (envelope.event.type === "heartbeat") {
-        this.update({ lastSeqId, uptimeMs: envelope.event.uptime_ms, lastHeartbeatAt: envelope.timestamp_ms });
-      } else {
-        this.update({ lastSeqId });
+        this.update({ lastSeqId, uptimeMs: envelope.event.uptime_ms, lastHeartbeatAt: envelope.timestamp_ms }, true);
+      } else if (lastSeqId !== this.snapshot.lastSeqId) {
+        this.update({ lastSeqId }, true);
       }
       this.sync?.onEnvelope(envelope);
     };

@@ -1900,4 +1900,67 @@ describe("RightInspectorPane（開いているビュー）", () => {
     expect(worktreeSectionAfter).toBe(worktreeSectionBefore);
     expect(container.querySelector("[data-section='worktrees'] .nx-ri-row")?.textContent).toContain("feat");
   });
+
+  it("SubagentsTasksSection は activeTimeline 更新を遅延評価してもタスク一覧を正しく追従表示する", () => {
+    const s1 = session({ session_id: "s1", title: "親", status: "running" });
+    const actions = makeActions();
+    const tl1 = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, timestampMs: NOW, event: { kind: "turn_started", turn_id: "t1" } },
+      {
+        seqId: 2,
+        timestampMs: NOW + 1,
+        event: {
+          kind: "tool_call_requested",
+          turn_id: "t1",
+          call_id: "c1",
+          tool_name: "update_steps",
+          arguments_json: JSON.stringify({ steps: [{ title: "初期タスク", status: "in_progress" }] }),
+        },
+      },
+      { seqId: 3, timestampMs: NOW + 2, event: { kind: "tool_call_completed", turn_id: "t1", call_id: "c1", is_error: false } },
+    ]);
+    const tl2 = applyAgentEventsBatch(tl1, [
+      {
+        seqId: 4,
+        timestampMs: NOW + 3,
+        event: {
+          kind: "tool_call_requested",
+          turn_id: "t1",
+          call_id: "c2",
+          tool_name: "update_steps",
+          arguments_json: JSON.stringify({
+            steps: [
+              { title: "初期タスク", status: "done" },
+              { title: "次のタスク", status: "in_progress" },
+            ],
+          }),
+        },
+      },
+      { seqId: 5, timestampMs: NOW + 4, event: { kind: "tool_call_completed", turn_id: "t1", call_id: "c2", is_error: false } },
+    ]);
+
+    const { rerender } = render(
+      <SubagentsTasksSection
+        workspaceId="ws1"
+        activeSessionId="s1"
+        activeTimeline={tl1}
+        sessions={[s1]}
+        workflowRuns={[]}
+        actions={actions}
+      />,
+    );
+    expect(screen.getByText("初期タスク")).toBeTruthy();
+
+    rerender(
+      <SubagentsTasksSection
+        workspaceId="ws1"
+        activeSessionId="s1"
+        activeTimeline={tl2}
+        sessions={[s1]}
+        workflowRuns={[]}
+        actions={actions}
+      />,
+    );
+    expect(screen.getByText("次のタスク")).toBeTruthy();
+  });
 });

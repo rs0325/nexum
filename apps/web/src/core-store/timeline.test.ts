@@ -274,4 +274,43 @@ describe("totalUsage", () => {
     ]);
     expect(totalUsage(timeline)).toEqual({ inputTokens: 400, outputTokens: 110 });
   });
+
+  it("使用量が変わらないイベントでは totalUsage の結果参照を再利用し、usage_reported で再集計する", () => {
+    const base = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, timestampMs: 100, event: { kind: "turn_started", turn_id: "t1" } },
+      { seqId: 2, timestampMs: 110, event: { kind: "usage_reported", turn_id: "t1", input_tokens: 100, output_tokens: 20 } },
+    ]);
+    const usageBefore = totalUsage(base);
+    expect(usageBefore).toEqual({ inputTokens: 100, outputTokens: 20 });
+
+    const afterDelta = applyAgentEvent(base, 3, { kind: "text_delta", turn_id: "t1", delta: "追記" }, 120);
+    expect(totalUsage(afterDelta)).toBe(usageBefore);
+
+    const afterUsage = applyAgentEvent(
+      afterDelta,
+      4,
+      { kind: "usage_reported", turn_id: "t1", input_tokens: 150, output_tokens: 45 },
+      130,
+    );
+    const usageAfter = totalUsage(afterUsage);
+    expect(usageAfter).not.toBe(usageBefore);
+    expect(usageAfter).toEqual({ inputTokens: 150, outputTokens: 45 });
+  });
+
+  it("tool_call_output_delta / tool_call_completed で対象ツール断片のみの updatedAtMs を更新する", () => {
+    const base = applyAgentEventsBatch(emptyTimeline(), [
+      { seqId: 1, timestampMs: 100, event: { kind: "turn_started", turn_id: "t1" } },
+      { seqId: 2, timestampMs: 110, event: { kind: "tool_call_requested", turn_id: "t1", call_id: "c1", tool_name: "Bash", arguments_json: "{}" } },
+      { seqId: 3, timestampMs: 120, event: { kind: "tool_call_requested", turn_id: "t1", call_id: "c2", tool_name: "Read", arguments_json: "{}" } },
+    ]);
+    const next = applyAgentEvent(
+      base,
+      4,
+      { kind: "tool_call_output_delta", turn_id: "t1", call_id: "c2", delta: "out" },
+      200,
+    );
+    expect(next.turns.t1.parts[0]).toBe(base.turns.t1.parts[0]);
+    expect(next.turns.t1.parts[0]).toMatchObject({ kind: "tool", callId: "c1", updatedAtMs: 110 });
+    expect(next.turns.t1.parts[1]).toMatchObject({ kind: "tool", callId: "c2", updatedAtMs: 200 });
+  });
 });

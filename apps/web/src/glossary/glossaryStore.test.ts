@@ -224,6 +224,29 @@ describe("GlossaryStore", () => {
     await store.setContext({ workspaceId: "w1", projectId: "p1", sessionId: "s1" });
     expect(listMock).toHaveBeenCalledTimes(1);
   });
+
+  it("0 件同士のコンテキスト切替では entries の空配列参照を変化させない", async () => {
+    const second = deferred<{ entries: GlossaryEntryRecord[] }>();
+    let callCount = 0;
+    const { store } = storeWith({
+      "glossary.list": () => {
+        callCount += 1;
+        return callCount === 1 ? { entries: [] } : second.promise;
+      },
+    });
+    const initialEntries = store.getState().entries;
+
+    await store.setContext({ workspaceId: "w1", projectId: null, sessionId: "s1" });
+    expect(store.getState().entries).toBe(initialEntries);
+
+    const pending = store.setContext({ workspaceId: "w1", projectId: null, sessionId: "s2" });
+    // 読込中のリセットでも空配列参照が変わらない
+    expect(store.getState().entries).toBe(initialEntries);
+
+    second.resolve({ entries: [] });
+    await pending;
+    expect(store.getState().entries).toBe(initialEntries);
+  });
 });
 
 describe("conversationTerms", () => {

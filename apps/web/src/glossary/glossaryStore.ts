@@ -56,13 +56,15 @@ export interface GlossaryState {
   modal: GlossaryModalRequest | null;
 }
 
+const EMPTY_ENTRIES: readonly GlossaryEntryRecord[] = [];
+
 const initialState: GlossaryState = {
   settings: null,
   settingsFailure: null,
   workspaceId: null,
   projectId: null,
   sessionId: null,
-  entries: [],
+  entries: EMPTY_ENTRIES,
   entriesLoaded: false,
   entriesFailure: null,
   builtin: null,
@@ -166,7 +168,7 @@ export class GlossaryStore {
       projectId !== this.state.projectId ||
       sessionId !== this.state.sessionId
     ) {
-      this.update({ workspaceId, projectId, sessionId, entries: [], entriesLoaded: false, entriesFailure: null });
+      this.update({ workspaceId, projectId, sessionId, entries: EMPTY_ENTRIES, entriesLoaded: false, entriesFailure: null });
     }
     let settled = false;
     const promise = (async () => {
@@ -177,7 +179,11 @@ export class GlossaryStore {
         if (sessionId) params.session_id = sessionId;
         const result = await this.rpc("glossary.list", params);
         if (generation === this.entriesGeneration) {
-          this.update({ entries: result.entries, entriesLoaded: true, entriesFailure: null });
+          this.update({
+            entries: result.entries.length === 0 ? EMPTY_ENTRIES : result.entries,
+            entriesLoaded: true,
+            entriesFailure: null,
+          });
         }
       } catch (err) {
         if (generation === this.entriesGeneration) this.update({ entriesFailure: err });
@@ -242,7 +248,7 @@ export class GlossaryStore {
 
   private mergeEntry(entry: GlossaryEntryRecord): void {
     const rest = this.state.entries.filter((e) => e.entry_id !== entry.entry_id);
-    this.update({ entries: this.belongsToCurrent(entry) ? [...rest, entry] : rest });
+    this.update({ entries: this.belongsToCurrent(entry) ? [...rest, entry] : rest.length === 0 ? EMPTY_ENTRIES : rest });
   }
 
   async upsert(params: GlossaryUpsertParams): Promise<GlossaryEntryRecord> {
@@ -253,7 +259,8 @@ export class GlossaryStore {
 
   async remove(entryId: string): Promise<void> {
     await this.rpc("glossary.delete", { entry_id: entryId });
-    this.update({ entries: this.state.entries.filter((e) => e.entry_id !== entryId) });
+    const next = this.state.entries.filter((e) => e.entry_id !== entryId);
+    this.update({ entries: next.length === 0 ? EMPTY_ENTRIES : next });
   }
 
   /** 専用エージェントで調査する。トークンを消費するため、利用者の明示操作からだけ呼ぶこと。 */

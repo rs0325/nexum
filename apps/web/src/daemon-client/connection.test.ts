@@ -397,4 +397,60 @@ describe("DaemonConnection", () => {
   it("バックオフは 1 秒から倍増し 30 秒で頭打ちになる", () => {
     expect([1, 2, 3, 6, 10].map(retryDelayMs)).toEqual([1000, 2000, 4000, 30000, 30000]);
   });
+
+  it("通常イベントとハートビート受信では subscribe リスナーに通知せず subscribeDetail のみ更新する", async () => {
+    stubDaemon();
+    const connection = new DaemonConnection(config);
+    const stateListener = vi.fn();
+    const detailListener = vi.fn();
+    const unsubState = connection.subscribe(stateListener);
+    const unsubDetail = connection.subscribeDetail(detailListener);
+
+    connection.start();
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    FakeWebSocket.latest.emit({
+      seq_id: 10,
+      timestamp_ms: 1000,
+      event: { type: "connected", server_version: "0.1", current_seq_id: 10 },
+    });
+
+    const stateSnapshotBefore = connection.getStateSnapshot();
+    stateListener.mockClear();
+    detailListener.mockClear();
+
+    FakeWebSocket.latest.emit({
+      seq_id: 11,
+      timestamp_ms: 1100,
+      event: {
+        type: "agent_event",
+        session_id: "s1",
+        event: { kind: "text_delta", turn_id: "t1", delta: "hello" },
+      },
+    });
+    expect(stateListener).not.toHaveBeenCalled();
+    expect(connection.getStateSnapshot()).toBe(stateSnapshotBefore);
+    expect(detailListener).toHaveBeenCalledTimes(1);
+    expect(connection.getSnapshot().lastSeqId).toBe(11);
+
+    FakeWebSocket.latest.emit({
+      seq_id: 12,
+      timestamp_ms: 2000,
+      event: { type: "heartbeat", uptime_ms: 5000 },
+    });
+    expect(stateListener).not.toHaveBeenCalled();
+    expect(connection.getStateSnapshot()).toBe(stateSnapshotBefore);
+    expect(detailListener).toHaveBeenCalledTimes(2);
+    expect(connection.getSnapshot()).toMatchObject({ lastSeqId: 12, uptimeMs: 5000, lastHeartbeatAt: 2000 });
+
+    // 切断時は状態変化として subscribe・subscribeDetail の双方へ通知する
+    FakeWebSocket.latest.serverClose();
+    expect(stateListener).toHaveBeenCalledTimes(1);
+    expect(connection.getStateSnapshot()).not.toBe(stateSnapshotBefore);
+    expect(connection.getStateSnapshot().status).toBe("reconnecting");
+    expect(detailListener).toHaveBeenCalledTimes(3);
+
+    unsubState();
+    unsubDetail();
+    connection.stop();
+  });
 });

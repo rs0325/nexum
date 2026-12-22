@@ -1,5 +1,5 @@
 import type { SessionSummary, WorkflowRunDetail } from "@nexum/rpc-types";
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { ContextMenuItem } from "../components/ContextMenu";
 import { ModelIcon } from "../components/ModelIcon";
@@ -1015,9 +1015,10 @@ export function SubagentsTasksSection({
   const pastSessionKey = activeSession?.session_id ?? activeSessionId;
   const pastCollapsed = pastOpenForSession !== pastSessionKey;
   const runId = activeSession?.workflow_run_id;
+  const deferredTimeline = useDeferredValue(activeTimeline);
   const extracted = useMemo(
-    () => extractTimelineSubagentsAndTasks(activeTimeline, activeSession, familyIds),
-    [activeTimeline, activeSession, familyIds],
+    () => extractTimelineSubagentsAndTasks(deferredTimeline, activeSession, familyIds),
+    [deferredTimeline, activeSession, familyIds],
   );
   const rows = splitRows(
     sessions.filter((session) => session.session_id !== activeSessionId && familyIds.has(session.session_id)),

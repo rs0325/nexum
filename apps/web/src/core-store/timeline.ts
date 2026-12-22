@@ -156,6 +156,7 @@ function touchToolPart(cow: TurnCow, callId: string, at: number | undefined): vo
       const parts = ensureParts(cow);
       if (cow.orig && part === cow.orig.parts[i]) parts[i] = { ...part };
       parts[i].updatedAtMs = at;
+      break;
     }
   }
 }
@@ -206,6 +207,7 @@ export function applyAgentEventsBatch(
   let externalSessionId = base.externalSessionId;
   let sessionUsage = base.sessionUsage;
   let latestUsage = base.latestUsage;
+  let usageChanged = false;
 
   const ensureItems = (): TimelineItem[] => (items === base.items ? (items = [...items]) : items);
   const ensureTurns = (): Record<string, TurnView> => (turns === base.turns ? (turns = { ...turns }) : turns);
@@ -331,6 +333,7 @@ export function applyAgentEventsBatch(
             : { cacheCreationInputTokens: event.cache_creation_input_tokens }),
         };
         latestUsage = usage;
+        usageChanged = true;
         if (event.turn_id === undefined) {
           sessionUsage = usage;
         } else {
@@ -361,7 +364,7 @@ export function applyAgentEventsBatch(
     if (seqId > lastSeqId) lastSeqId = seqId;
   }
 
-  return {
+  const next: SessionTimeline = {
     loaded: base.loaded,
     lastSeqId,
     items,
@@ -372,6 +375,11 @@ export function applyAgentEventsBatch(
     ...(base.oldestSeqId === undefined ? {} : { oldestSeqId: base.oldestSeqId }),
     ...(base.olderItemCount === undefined ? {} : { olderItemCount: base.olderItemCount }),
   };
+  if (!usageChanged) {
+    const cached = totalUsageCache.get(base);
+    if (cached) totalUsageCache.set(next, cached);
+  }
+  return next;
 }
 
 /** 過去チャンクのタイムラインを `current` の先頭へ重複なく結合し、ライブ状態と `lastSeqId` を保持する。 */
@@ -405,8 +413,12 @@ export function prependTimeline(
   };
 }
 
+const totalUsageCache = new WeakMap<SessionTimeline, UsageView>();
+
 /** ターン使用量とセッション単位の使用量を合算する。 */
 export function totalUsage(timeline: SessionTimeline): UsageView {
+  const cached = totalUsageCache.get(timeline);
+  if (cached) return cached;
   let inputTokens = 0;
   let outputTokens = 0;
   for (const key in timeline.turns) {
@@ -419,7 +431,9 @@ export function totalUsage(timeline: SessionTimeline): UsageView {
     inputTokens += timeline.sessionUsage.inputTokens;
     outputTokens += timeline.sessionUsage.outputTokens;
   }
-  return { inputTokens, outputTokens };
+  const result = { inputTokens, outputTokens };
+  totalUsageCache.set(timeline, result);
+  return result;
 }
 
 /**
