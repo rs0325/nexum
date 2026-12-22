@@ -38,6 +38,14 @@
   flex-shrink: 0;
 }
 
+.rm-chunk {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 3200px;
+  margin: 0;
+  font: inherit;
+  white-space: inherit;
+}
+
 .rm-raw-pre {
   margin: 0;
   padding: var(--nx-space-3, 12px);
