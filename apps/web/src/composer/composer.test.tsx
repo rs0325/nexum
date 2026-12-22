@@ -732,6 +732,145 @@ const pressAt = (input: HTMLTextAreaElement, caret: number, init: Parameters<typ
 };
 
 describe("ComposerMarkdownEditor", () => {
+  function renderLines(initial = "abc\n- def") {
+    const ref = createRef<ComposerMarkdownEditorHandle>();
+    render(<EditorHost initial={initial} editorRef={ref} />);
+    return ref.current!;
+  }
+
+  it("Shift と矢印で選択を伸縮し、同じ行に戻ると逆方向も textarea に引き継ぐ", () => {
+    const editor = renderLines();
+    const [first, second] = liveInputs();
+    act(() => editor.setSelection(1, 3));
+    const shift = (key: string) => fireEvent.keyDown(document.activeElement!, { key, shiftKey: true });
+    shift("ArrowRight");
+    expect(editor.getSelection()).toEqual({ start: 1, end: 6 });
+    shift("ArrowRight");
+    expect(editor.getSelection().end).toBe(7);
+    shift("ArrowUp");
+    expect(document.activeElement).toBe(first);
+    expect([first.selectionStart, first.selectionEnd]).toEqual([1, 1]);
+    expect(document.querySelector(".nx-live-mirror")).toBeNull();
+    shift("ArrowDown");
+    expect(editor.getSelection()).toEqual({ start: 1, end: 7 });
+    fireEvent.keyDown(second, { key: "ArrowRight" });
+    expect(editor.getSelection()).toEqual({ start: 7, end: 7 });
+    second.setSelectionRange(0, 2, "backward");
+    shift("ArrowLeft");
+    expect(editor.getSelection()).toEqual({ start: 3, end: 8 });
+    shift("ArrowRight");
+    expect([second.selectionStart, second.selectionEnd, second.selectionDirection]).toEqual([0, 2, "backward"]);
+  });
+
+  it("Shift+Home/End で隣の行まで選び、Ctrl/Cmd+A で構文を含む全文を選ぶ", () => {
+    const editor = renderLines("# abc\n- def");
+    const [first, second] = liveInputs();
+    act(() => editor.setSelection(5));
+    fireEvent.keyDown(first, { key: "End", shiftKey: true });
+    expect(editor.getSelection()).toEqual({ start: 5, end: 11 });
+    fireEvent.keyDown(second, { key: "Home", shiftKey: true });
+    expect(editor.getSelection().end).toBe(8);
+    fireEvent.keyDown(second, { key: "Home", shiftKey: true });
+    expect([first.selectionStart, first.selectionEnd]).toEqual([0, 3]);
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+      fireEvent.keyDown(document.activeElement!, { key: "a", ...mod });
+      expect(editor.getSelection()).toEqual({ start: 0, end: 11 });
+      expect([...document.querySelectorAll(".nx-live-sel")].map((el) => el.textContent)).toEqual(["abc", "def"]);
+    }
+  });
+
+  it("横断ドラッグ中だけ入力欄のヒット判定を外し、通常クリックと外部フォーカスで解除する", () => {
+    const editor = renderLines();
+    const [first, second] = liveInputs();
+    act(() => editor.setSelection(1));
+    fireEvent.mouseDown(first);
+    fireEvent.mouseMove(first, { buttons: 1 });
+    expect(document.querySelector(".nx-live-mirror")).toBeNull();
+    fireEvent.mouseMove(second, { buttons: 1 });
+    expect(document.querySelector(".is-cross-selecting")).not.toBeNull();
+    fireEvent.mouseUp(second);
+    expect(document.querySelector(".is-cross-selecting")).toBeNull();
+    expect(editor.getSelection()).toEqual({ start: 1, end: 9 });
+    fireEvent.mouseDown(second);
+    fireEvent.mouseUp(second);
+    expect(document.querySelector(".nx-live-mirror")).toBeNull();
+    second.setSelectionRange(2, 2);
+    fireEvent.mouseDown(first, { shiftKey: true });
+    fireEvent.mouseUp(first);
+    expect(editor.getSelection()).toEqual({ start: 0, end: 8 });
+    act(() => screen.getByTestId("outside").focus());
+    expect(editor.getSelection()).toEqual({ start: 0, end: 0 });
+    expect(document.querySelector(".nx-live-mirror")).toBeNull();
+  });
+
+  it("ドラッグ中に選択マークの内側を指しても行頭からの文字位置で伸縮する", () => {
+    const editor = renderLines();
+    const [first, second] = liveInputs();
+    act(() => editor.setSelection(2));
+    fireEvent.mouseDown(first);
+    fireEvent.mouseMove(second, { buttons: 1 });
+    const mark = second.parentElement!.querySelector("mark")!;
+    const original = Object.getOwnPropertyDescriptor(document, "caretPositionFromPoint");
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: mark.firstChild, offset: 1 }),
+    });
+    try {
+      fireEvent.mouseMove(mark, { buttons: 1 });
+      expect(editor.getSelection()).toEqual({ start: 2, end: 7 });
+      expect(mark.textContent).toBe("d");
+    } finally {
+      fireEvent.mouseUp(second);
+      if (original) Object.defineProperty(document, "caretPositionFromPoint", original);
+      else Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it("ハンドルで指定した範囲を原文でコピー・切り取りし、複数行ペーストを一度で戻す", () => {
+    const editor = renderLines();
+    const clipboardData = { setData: vi.fn(), getData: () => "X\r\nY" };
+    act(() => editor.setSelection(1, 8));
+    fireEvent.copy(document.activeElement!, { clipboardData });
+    expect(clipboardData.setData).toHaveBeenCalledWith("text/plain", "bc\n- de");
+    fireEvent.cut(document.activeElement!, { clipboardData });
+    expect(clipboardData.setData).toHaveBeenCalledTimes(2);
+    expect(currentValue()).toBe("af");
+    fireEvent.keyDown(editorInput(), { key: "z", ctrlKey: true });
+    expect(currentValue()).toBe("abc\n- def");
+    act(() => editor.setSelection(1, 8));
+    fireEvent.paste(document.activeElement!, { clipboardData });
+    expect(currentValue()).toBe("aX\nYf");
+    fireEvent.keyDown(document.activeElement!, { key: "z", ctrlKey: true });
+    expect(currentValue()).toBe("abc\n- def");
+  });
+
+  it.each([
+    ["Backspace", "af"], ["Delete", "af"], ["X", "aXf"],
+    ["b", "a**bc\n- de**f"], ["`", "a`bc\n- de`f"],
+  ])("横断選択に %s を適用し、一度で戻す", (key, expected) => {
+    const editor = renderLines();
+    act(() => editor.setSelection(1, 8));
+    fireEvent.keyDown(document.activeElement!, { key, ctrlKey: key === "b" || key === "`" });
+    expect(currentValue()).toBe(expected);
+    fireEvent.keyDown(document.activeElement!, { key: "z", ctrlKey: true });
+    expect(currentValue()).toBe("abc\n- def");
+  });
+
+  it("横断範囲を IME で上書きしても編集中の DOM を維持し、変換をまとめて戻す", () => {
+    const editor = renderLines();
+    act(() => editor.setSelection(1, 8));
+    const input = liveInputs()[1];
+    fireEvent.compositionStart(input);
+    expect(editorInput()).toBe(input);
+    expect(input.selectionStart).toBe(1);
+    typeInto(input, "aかf", 2);
+    typeInto(input, "a蚊f", 2);
+    fireEvent.compositionEnd(input);
+    expect(currentValue()).toBe("a蚊f");
+    fireEvent.keyDown(input, { key: "z", ctrlKey: true });
+    expect(currentValue()).toBe("abc\n- def");
+  });
+
   it("markdown_live ⇔ raw の切替で 1 文字も欠損せず、構文記号を隠して行ごとに装飾する", () => {
     const initial = "# Title\n\n- a\n1. b\n> q\n```ts\nx\n```\nbody  text\n\n";
     render(<EditorHost initial={initial} />);
