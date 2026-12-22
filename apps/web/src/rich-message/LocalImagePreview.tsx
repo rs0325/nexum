@@ -9,7 +9,11 @@ export interface LocalImagePreviewProps {
   previewImage?: (path: string) => Promise<FsPreviewImageResult>;
 }
 
-const ALLOWED_RASTER_IMAGE_MIMES = new Set([
+export const VIDEO_PATH = /\.(?:mp4|m4v|mov|webm|ogv|ogg)(?:[?#].*)?$/i;
+export const VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime", "video/ogg"]);
+
+const ALLOWED_MEDIA_MIMES = new Set([
+  ...VIDEO_MIMES,
   "image/png",
   "image/jpeg",
   "image/gif",
@@ -18,18 +22,18 @@ const ALLOWED_RASTER_IMAGE_MIMES = new Set([
   "image/bmp",
 ]);
 
-function normalizeRasterImageMime(mimeType: string): string | null {
+function normalizeMediaMime(mimeType: string): string | null {
   const normalized = mimeType.split(";")[0].trim().toLowerCase();
-  return ALLOWED_RASTER_IMAGE_MIMES.has(normalized) ? normalized : null;
+  return ALLOWED_MEDIA_MIMES.has(normalized) ? normalized : null;
 }
 
-function base64ToUint8Array(base64: string): Uint8Array {
+export function mediaBlob(base64: string, type: string): Blob {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
-  return bytes;
+  return new Blob([bytes], { type });
 }
 
 /**
@@ -41,6 +45,7 @@ function base64ToUint8Array(base64: string): Uint8Array {
 export function LocalImagePreview({ src, alt, previewImage }: LocalImagePreviewProps) {
   const classified = useMemo(() => classifyImageSource(src), [src]);
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [video, setVideo] = useState(false);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -62,15 +67,15 @@ export function LocalImagePreview({ src, alt, previewImage }: LocalImagePreviewP
     void previewImage(classified.path)
       .then((result) => {
         if (cancelled) return;
-        const safeMime = normalizeRasterImageMime(result.mime_type);
+        const safeMime = normalizeMediaMime(result.mime_type);
         if (!safeMime) {
           setObjectUrl(null);
           setLoading(false);
           setFailed(true);
           return;
         }
-        const bytes = base64ToUint8Array(result.data_base64);
-        const blob = new Blob([bytes.buffer as ArrayBuffer], { type: safeMime });
+        setVideo(VIDEO_MIMES.has(safeMime));
+        const blob = mediaBlob(result.data_base64, safeMime);
         createdUrl = URL.createObjectURL(blob);
         setObjectUrl(createdUrl);
         setLoading(false);
@@ -99,6 +104,9 @@ export function LocalImagePreview({ src, alt, previewImage }: LocalImagePreviewP
   }
 
   if (classified.kind === "external") {
+    if (VIDEO_PATH.test(new URL(classified.src).pathname)) {
+      return <a className="rm-link" href={classified.src} rel="noreferrer">{alt || classified.src}</a>;
+    }
     return (
       <img
         className="rm-image"
@@ -113,7 +121,11 @@ export function LocalImagePreview({ src, alt, previewImage }: LocalImagePreviewP
   if (objectUrl) {
     return (
       <span className="rm-local-image-figure" data-local-image="loaded">
-        <img className="rm-image" src={objectUrl} alt={alt ?? classified.path} />
+        {video ? (
+          <video className="rm-image" src={objectUrl} controls preload="metadata" aria-label={alt || classified.path} />
+        ) : (
+          <img className="rm-image" src={objectUrl} alt={alt ?? classified.path} />
+        )}
         <span className="rm-local-image-caption mono">{classified.path}</span>
       </span>
     );

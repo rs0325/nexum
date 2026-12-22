@@ -453,9 +453,9 @@ async fn fs_preview_image_serves_valid_raster_images_and_blocks_all_security_vio
     let mismatched_ext = ws_root.join("assets").join("wrong_ext.jpg");
     fs::write(&mismatched_ext, &png_bytes).expect("write wrong ext");
 
-    // 8 MiB + 1 byte の超過 PNG
+    // 10 MiB + 1 byte の超過 PNG
     let oversized_path = ws_root.join("assets").join("oversized.png");
-    let mut oversized = vec![0u8; 8 * 1024 * 1024 + 1];
+    let mut oversized = vec![0u8; 10 * 1024 * 1024 + 1];
     oversized[..png_bytes.len()].copy_from_slice(&png_bytes);
     fs::write(&oversized_path, &oversized).expect("write oversized png");
 
@@ -560,7 +560,7 @@ async fn fs_preview_image_serves_valid_raster_images_and_blocks_all_security_vio
         assert_eq!(&decoded, expected_bytes);
     }
 
-    // 3. SVG・拡張子偽装・8 MiB 超過・ディレクトリは InvalidParams で拒否
+    // 3. SVG・拡張子偽装・10 MiB 超過・ディレクトリは InvalidParams で拒否
     for bad_target in [
         svg_path.to_string_lossy().into_owned(),
         spoofed_svg_as_png.to_string_lossy().into_owned(),

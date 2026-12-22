@@ -306,7 +306,7 @@ function decodeFileUrlPath(raw: string): string | null {
  * `https:` / `http:` / `mailto:` のみナビゲーションを許可し、`javascript:` / `data:` 等を遮断する。
  */
 export function classifyLinkUrl(rawHref: string): SafeLinkClassification {
-  const trimmed = rawHref.trim();
+  const trimmed = rawHref.trim().replace(/^\\\\\?\\(?=[a-z]:\\)/i, "");
   if (!trimmed) return { kind: "blocked" };
   // 制御文字が含まれる URL は拒否する。
   if (/[\u0000-\u001F\u007F]/.test(trimmed)) return { kind: "blocked" };
@@ -354,7 +354,7 @@ export type ImageSourceClassification =
  * `javascript:` / `data:` / `vbscript:` / `blob:` / UNC パスは遮断する。
  */
 export function classifyImageSource(rawSrc: string): ImageSourceClassification {
-  const trimmed = rawSrc.trim();
+  const trimmed = rawSrc.trim().replace(/^\\\\\?\\(?=[a-z]:\\)/i, "");
   if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) {
     return { kind: "blocked" };
   }

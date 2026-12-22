@@ -328,6 +328,28 @@ describe("FileViewerModal", () => {
     expect(bridge.openLocalHtmlInBrowser).not.toHaveBeenCalled();
   });
 
+  it("動画は Blob で再生しビューを閉じると URL を解放する", async () => {
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const path = "/repo/demo.mp4";
+    renderViewer(path, {}, makeRpc({
+      [path]: file(path, {
+        is_binary: true,
+        content_kind: "base64_binary",
+        content: undefined,
+        data_base64: "AAAAAGZ0eXBpc29t",
+        mime_type: "video/mp4",
+      }),
+    }));
+    const src = await waitFor(() => {
+      const url = document.querySelector<HTMLVideoElement>("video[controls]")?.src;
+      expect(url).toMatch(/^blob:/);
+      return url;
+    });
+    cleanup();
+    expect(revoke).toHaveBeenCalledWith(src);
+    revoke.mockRestore();
+  });
+
   it("切り詰め警告・バイナリ案内・画像表示を出し分ける", async () => {
     const rpc = makeRpc({
       "/repo/big.log": file("/repo/big.log", { truncated: true, byte_length: 3 * 1024 * 1024 }),

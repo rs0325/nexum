@@ -28,6 +28,7 @@ export interface ComposerAttachmentItem {
   mimeType?: string;
   previewUrl?: string;
   stagedId?: string;
+  stagedPath?: string;
   hostPath?: string;
   staging?: boolean;
   error?: string;

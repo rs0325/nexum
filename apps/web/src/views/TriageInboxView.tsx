@@ -226,6 +226,12 @@ function extractLatestAssistantPreview(timeline: SessionTimeline | undefined): s
   return null;
 }
 
+function useMediaPreview({ workspace_id, session_id }: Pick<SessionSummary, "workspace_id" | "session_id">) {
+  const { connection } = useCore();
+  return useMemo(() => (path: string) =>
+    connection.callRpc("fs.preview_image", { workspace_id, session_id, path }), [connection, workspace_id, session_id]);
+}
+
 function ReadyReplyDetail({
   session,
   completedAtMs,
@@ -243,6 +249,7 @@ function ReadyReplyDetail({
 }) {
   const { t } = useTranslation();
   const { store } = useCore();
+  const previewImage = useMediaPreview(session);
   const workspace = useCoreState((s) => selectAnyWorkspace(s, session.workspace_id));
   const peerSession = useCoreState((s) => s.peerSessions[session.session_id]);
   const timeline = useCoreState((s) => s.sessionTurns[session.session_id]);
@@ -272,7 +279,7 @@ function ReadyReplyDetail({
       {preview === null ? (
         <p className="inbox-description">{t("inbox.replyCompletedHint")}</p>
       ) : (
-        <RichMessageView text={preview} defaultMode="preview" className="inbox-rich-description" />
+        <RichMessageView previewImage={previewImage} text={preview} defaultMode="preview" className="inbox-rich-description" />
       )}
       <div className="inbox-reply-actions">
         {onOpenSession && (
@@ -313,13 +320,14 @@ function AttentionDetail({
 }) {
   const { t } = useTranslation();
   const session = useCoreState((s) => selectAnySession(s, item.session_id));
+  const previewImage = useMediaPreview(item);
   const workspace = useCoreState((s) => selectAnyWorkspace(s, item.workspace_id));
   const peerRecord = useCoreState((s) => s.peerAttentions[item.attention_id]);
   const isPending = item.status === "pending";
   const payloadDetails = useMemo(() => extractAttentionDetails(item), [item]);
   const questions = isPending && formQuestions(item);
   const renderDescription = (text: string) => (
-    <RichMessageView text={text} defaultMode="preview" showToolbar={false} className="inbox-rich-option-desc" />
+    <RichMessageView previewImage={previewImage} text={text} defaultMode="preview" showToolbar={false} className="inbox-rich-option-desc" />
   );
   return (
     <article className="inbox-detail" aria-label={item.title}>
@@ -349,7 +357,7 @@ function AttentionDetail({
         )}
       </header>
       {!questions && item.description && !payloadDetails?.hideRawJsonDescription && (
-        <RichMessageView text={item.description} defaultMode="preview" className="inbox-rich-description" />
+        <RichMessageView previewImage={previewImage} text={item.description} defaultMode="preview" className="inbox-rich-description" />
       )}
       {payloadDetails && <AttentionStructuredPayload key={item.attention_id} details={payloadDetails} />}
       {error && (

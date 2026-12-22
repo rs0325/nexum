@@ -889,6 +889,57 @@ async fn handle_session_stage_attachment(
     to_json_value(staged)
 }
 
+/// 別プロセス・同一プロセスの両経路で、履歴と応答バッファへの格納前に実体化する。
+pub(crate) async fn stage_agent_media(
+    data_dir: Option<&Path>,
+    session_id: &str,
+    event: &mut nexum_contracts::NormalizedAgentEvent,
+) {
+    let nexum_contracts::NormalizedAgentEvent::TextDelta { delta, .. } = event else {
+        return;
+    };
+    if !delta.starts_with("![](data:") || !delta.ends_with(')') || !delta.contains(";base64,") {
+        return;
+    }
+    let raw = std::mem::take(delta);
+    *delta = "\n\n[メディアを保存できませんでした]\n\n".to_owned();
+    let Some(data_dir) = data_dir.map(Path::to_owned) else {
+        return;
+    };
+    let session_id = session_id.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        validate_identifier_segment(&session_id, "session_id").ok()?;
+        let (mime, data) = raw
+            .strip_prefix("![](data:")?
+            .strip_suffix(')')?
+            .split_once(";base64,")?;
+        if data.len() > MAX_ATTACHMENT_BASE64_BYTES {
+            return None;
+        }
+        let name = match mime {
+            "image/png" => "output.png",
+            "image/jpeg" => "output.jpg",
+            "image/webp" => "output.webp",
+            "image/gif" => "output.gif",
+            "video/mp4" => "output.mp4",
+            "video/webm" => "output.webm",
+            "video/quicktime" => "output.mov",
+            "video/ogg" => "output.ogv",
+            _ => return None,
+        };
+        let decoded = BASE64_STANDARD.decode(data).ok()?;
+        if crate::fs_browser::detect_media_mime(&decoded) != Some(mime) {
+            return None;
+        }
+        write_attachment(&data_dir, &session_id, name, &decoded, None).ok()
+    })
+    .await;
+    if let Ok(Some(file)) = result {
+        let path = file.staged_path.replace('\\', "/");
+        *delta = format!("\n\n![](<{path}>)\n\n");
+    }
+}
+
 fn stage_attachment_blocking(
     data_dir: &Path,
     session_id: &str,
@@ -903,6 +954,16 @@ fn stage_attachment_blocking(
         )
     })?;
 
+    write_attachment(data_dir, session_id, safe_name, &decoded, hinted_mime)
+}
+
+fn write_attachment(
+    data_dir: &Path,
+    session_id: &str,
+    safe_name: &str,
+    decoded: &[u8],
+    hinted_mime: Option<&str>,
+) -> Result<StagedAttachment, RpcError> {
     if decoded.len() > MAX_ATTACHMENT_FILE_BYTES {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
@@ -947,7 +1008,7 @@ fn stage_attachment_blocking(
         ));
     }
 
-    let (kind, detected_mime) = detect_attachment_kind(&decoded, hinted_mime, false);
+    let (kind, detected_mime) = detect_attachment_kind(decoded, hinted_mime, false);
     let attachment_id = new_id("att");
     let file_path = canonical_session_dir.join(format!("{attachment_id}_{safe_name}"));
 
@@ -962,7 +1023,7 @@ fn stage_attachment_blocking(
             format!("failed to create staged attachment: {err}"),
         )
     })?;
-    file.write_all(&decoded).map_err(|err| {
+    file.write_all(decoded).map_err(|err| {
         let _ = fs::remove_file(&file_path);
         RpcError::new(
             ErrorCode::InternalError,
@@ -974,7 +1035,9 @@ fn stage_attachment_blocking(
         attachment_id,
         kind,
         display_name: safe_name.to_owned(),
-        staged_path: file_path.to_string_lossy().into_owned(),
+        staged_path: nexum_core::security::strip_windows_verbatim_prefix(file_path)
+            .to_string_lossy()
+            .into_owned(),
         mime_type: detected_mime,
         byte_length: new_size,
     })
@@ -1199,7 +1262,9 @@ pub(crate) async fn resolve_turn_attachments(
                     attachment_id: attachment_id.clone(),
                     kind,
                     display_name,
-                    staged_path: canon_file.to_string_lossy().into_owned(),
+                    staged_path: nexum_core::security::strip_windows_verbatim_prefix(canon_file)
+                        .to_string_lossy()
+                        .into_owned(),
                     mime_type,
                     byte_length,
                 });
@@ -1288,7 +1353,9 @@ pub(crate) async fn resolve_turn_attachments(
                     attachment_id: new_id("host"),
                     kind: effective_kind,
                     display_name,
-                    staged_path: canon_path.to_string_lossy().into_owned(),
+                    staged_path: nexum_core::security::strip_windows_verbatim_prefix(canon_path)
+                        .to_string_lossy()
+                        .into_owned(),
                     mime_type: None,
                     byte_length,
                 });
@@ -1684,19 +1751,14 @@ fn detect_attachment_kind(
     hinted_mime: Option<&str>,
     is_prefix: bool,
 ) -> (PromptAttachmentKind, Option<String>) {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return (PromptAttachmentKind::Image, Some("image/png".to_owned()));
+    if let Some(mime) = crate::fs_browser::detect_media_mime(bytes) {
+        let kind = if mime.starts_with("image/") {
+            PromptAttachmentKind::Image
+        } else {
+            PromptAttachmentKind::BinaryFile
+        };
+        return (kind, Some(mime.to_owned()));
     }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return (PromptAttachmentKind::Image, Some("image/jpeg".to_owned()));
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return (PromptAttachmentKind::Image, Some("image/gif".to_owned()));
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return (PromptAttachmentKind::Image, Some("image/webp".to_owned()));
-    }
-
     let safe_mime = hinted_mime
         .map(str::trim)
         .filter(|m| !m.is_empty() && m.len() <= 120 && !m.chars().any(char::is_control))
