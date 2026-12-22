@@ -231,6 +231,22 @@ export function resolveTauriBrandConfig(
     };
   }
 
+  // Developer ID 証明書が環境変数で与えられ、かつ APPLE_SIGNING_IDENTITY が明示されていない場合、
+  // ベース設定の signingIdentity: "-" と証明書 CN 部分一致検査の競合を避けるため null で上書きする。
+  const appleCertificate =
+    typeof env?.APPLE_CERTIFICATE === "string" ? env.APPLE_CERTIFICATE.trim() : "";
+  const appleSigningIdentity =
+    typeof env?.APPLE_SIGNING_IDENTITY === "string" ? env.APPLE_SIGNING_IDENTITY.trim() : "";
+  if (appleCertificate.length > 0 && appleSigningIdentity.length === 0) {
+    config.bundle = {
+      ...(config.bundle ?? {}),
+      macOS: {
+        ...(config.bundle?.macOS ?? {}),
+        signingIdentity: null,
+      },
+    };
+  }
+
   if (updaterMode !== "off" && updaterMode !== "on" && updaterMode !== "auto") {
     throw new Error(`未対応の updaterMode です: ${String(updaterMode)}`);
   }

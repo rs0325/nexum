@@ -23,6 +23,8 @@ import {
   resolveTarget,
   sha256File,
   validateChecksumFileName,
+  verifyMacosAppBundleCodesign,
+  verifyMacosReleaseCodesign,
 } from "./package-release.mjs";
 
 const SCRIPT_PATH = fileURLToPath(new URL("./package-release.mjs", import.meta.url));
@@ -1075,6 +1077,317 @@ describe("package-release", () => {
         latest.platforms["windows-x86_64"].url,
         "https://github.com/rs0325/nexum/releases/download/v1.10.1/nexum-desktop-v1.10.1-windows-x64-setup.exe",
       );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Issue #366: --verify-macos-codesign 自己監査テスト
+  // -------------------------------------------------------------------------
+
+  function createFakeMacosApp(parentDir, appName = "Nexum.app", { includeCodeResources = true } = {}) {
+    const appPath = path.join(parentDir, appName);
+    mkdirSync(path.join(appPath, "Contents", "MacOS"), { recursive: true });
+    writeFileSync(path.join(appPath, "Contents", "Info.plist"), "<plist/>", "utf8");
+    writeFileSync(path.join(appPath, "Contents", "MacOS", "nexumd"), "mock-daemon", "utf8");
+    if (includeCodeResources) {
+      mkdirSync(path.join(appPath, "Contents", "_CodeSignature"), { recursive: true });
+      writeFileSync(
+        path.join(appPath, "Contents", "_CodeSignature", "CodeResources"),
+        "<plist/>",
+        "utf8",
+      );
+    }
+    return appPath;
+  }
+
+  it("--verify-macos-codesign: 引数パース・checksums-only 併用禁止・非 macOS ターゲット拒否を検証する", () => {
+    const parsed = parseArgs([
+      "--target",
+      "aarch64-apple-darwin",
+      "--out-dir",
+      "dist",
+      "--bin-dir",
+      "bin",
+      "--bundle-dir",
+      "bundle",
+      "--verify-macos-codesign",
+    ]);
+    assert.equal(parsed.verifyMacosCodesign, true);
+    assert.throws(
+      () => parseArgs(["--checksums-only", "--dir", "dist", "--verify-macos-codesign"]),
+      /併用できません/,
+    );
+    assert.throws(
+      () =>
+        verifyMacosReleaseCodesign({
+          target: "x86_64-unknown-linux-gnu",
+          bundleDir: os.tmpdir(),
+          outDir: os.tmpdir(),
+          expectedIdentifier: "dev.nexum.desktop",
+        }),
+      /macOS ターゲット専用/,
+    );
+  });
+
+  it("verifyMacosAppBundleCodesign: 正常系と未署名・linker-signed・Info.plist未バインド・Identifier不一致・改変検出を検証する", () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "nexum-codesign-unit-"));
+    try {
+      // 1. CodeResources 欠落 -> 拒否
+      const noResApp = createFakeMacosApp(tmp, "NoResources.app", { includeCodeResources: false });
+      assert.throws(
+        () =>
+          verifyMacosAppBundleCodesign(noResApp, {
+            expectedIdentifier: "dev.nexum.desktop",
+            runCommand: () => ({ status: 0, stdout: "", stderr: "", error: null }),
+          }),
+        /CodeResources/,
+      );
+
+      // 2. 正常系（codesign -dv は stderr へ出力される挙動を再現）
+      const okApp = createFakeMacosApp(tmp, "Nexum.app");
+      const calls = [];
+      const okResult = verifyMacosAppBundleCodesign(okApp, {
+        expectedIdentifier: "dev.nexum.desktop",
+        runCommand: (cmd, args) => {
+          calls.push([cmd, args]);
+          if (cmd === "codesign" && args[0] === "--verify") {
+            return { status: 0, stdout: "", stderr: `${okApp}: valid on disk\n`, error: null };
+          }
+          if (cmd === "codesign" && args[0] === "-dv") {
+            return {
+              status: 0,
+              stdout: "",
+              stderr: [
+                `Executable=${okApp}/Contents/MacOS/nexum-desktop`,
+                "Identifier=dev.nexum.desktop",
+                "Format=app bundle with Mach-O thin (arm64)",
+                "CodeDirectory v=20400 size=1234 flags=0x2(adhoc) hashes=42+3 location=embedded",
+                "Signature=adhoc",
+                "Info.plist entries=18",
+              ].join("\n"),
+              error: null,
+            };
+          }
+          throw new Error(`unexpected command: ${cmd} ${args.join(" ")}`);
+        },
+      });
+      assert.equal(okResult.identifier, "dev.nexum.desktop");
+      assert.deepEqual(calls[0], [
+        "codesign",
+        ["--verify", "--deep", "--strict", "--verbose=2", okApp],
+      ]);
+      assert.deepEqual(calls[1], ["codesign", ["-dv", okApp]]);
+
+      // 3. codesign --verify 失敗（事後ファイル混入・改変） -> 拒否
+      assert.throws(
+        () =>
+          verifyMacosAppBundleCodesign(okApp, {
+            expectedIdentifier: "dev.nexum.desktop",
+            runCommand: (cmd, args) => {
+              if (cmd === "codesign" && args[0] === "--verify") {
+                return {
+                  status: 1,
+                  stdout: "",
+                  stderr: `${okApp}: a sealed resource is missing or invalid\nfile added: Contents/MacOS/nexum\n`,
+                  error: null,
+                };
+              }
+              return { status: 0, stdout: "", stderr: "", error: null };
+            },
+          }),
+        /codesign --verify --deep --strict/,
+      );
+
+      // 4. linker-signed 仮署名のみ -> 拒否
+      assert.throws(
+        () =>
+          verifyMacosAppBundleCodesign(okApp, {
+            expectedIdentifier: "dev.nexum.desktop",
+            runCommand: (cmd, args) => {
+              if (cmd === "codesign" && args[0] === "-dv") {
+                return {
+                  status: 0,
+                  stdout: "",
+                  stderr: [
+                    "Identifier=dev.nexum.desktop",
+                    "CodeDirectory v=20400 flags=0x20002(adhoc,linker-signed)",
+                    "Info.plist entries=18",
+                  ].join("\n"),
+                  error: null,
+                };
+              }
+              return { status: 0, stdout: "", stderr: "", error: null };
+            },
+          }),
+        /linker-signed/,
+      );
+
+      // 5. Info.plist=not bound -> 拒否
+      assert.throws(
+        () =>
+          verifyMacosAppBundleCodesign(okApp, {
+            expectedIdentifier: "dev.nexum.desktop",
+            runCommand: (cmd, args) => {
+              if (cmd === "codesign" && args[0] === "-dv") {
+                return {
+                  status: 0,
+                  stdout: "",
+                  stderr: [
+                    "Identifier=dev.nexum.desktop",
+                    "CodeDirectory v=20400 flags=0x2(adhoc)",
+                    "Info.plist=not bound",
+                  ].join("\n"),
+                  error: null,
+                };
+              }
+              return { status: 0, stdout: "", stderr: "", error: null };
+            },
+          }),
+        /Info\.plist=not bound/,
+      );
+
+      // 6. Identifier 不一致 -> 拒否
+      assert.throws(
+        () =>
+          verifyMacosAppBundleCodesign(okApp, {
+            expectedIdentifier: "dev.nexum.desktop",
+            runCommand: (cmd, args) => {
+              if (cmd === "codesign" && args[0] === "-dv") {
+                return {
+                  status: 0,
+                  stdout: "",
+                  stderr: [
+                    "Identifier=nexum_desktop",
+                    "CodeDirectory v=20400 flags=0x2(adhoc)",
+                    "Info.plist entries=18",
+                  ].join("\n"),
+                  error: null,
+                };
+              }
+              return { status: 0, stdout: "", stderr: "", error: null };
+            },
+          }),
+        /Identifier が一致しません/,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("packageReleaseTarget --verify-macos-codesign: .app / .app.tar.gz / .dmg の 3 対象検証とエラー時デタッチ保証を確認する", () => {
+    const root = createMockRepo({ version: "1.12" });
+    writeMockBrand(root, {
+      appName: "AcmeForge",
+      cliName: "acmeforge",
+      repoUrl: "https://example.com/acmeforge",
+    });
+    const binDir = path.join(root, "bin");
+    const bundleDir = path.join(root, "bundle");
+    const outDir = path.join(root, "out");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(path.join(bundleDir, "macos"), { recursive: true });
+    mkdirSync(path.join(bundleDir, "dmg"), { recursive: true });
+    writeFileSync(path.join(binDir, "nexumd"), "mock-daemon", "utf8");
+    createFakeMacosApp(path.join(bundleDir, "macos"), "AcmeForge.app");
+    writeFileSync(path.join(bundleDir, "macos", "AcmeForge.app.tar.gz"), "mock-tar-gz", "utf8");
+    writeFileSync(
+      path.join(bundleDir, "macos", "AcmeForge.app.tar.gz.sig"),
+      makeValidMinisignSig({ version: "1.12.0", file: "AcmeForge.app.tar.gz" }),
+      "utf8",
+    );
+    writeFileSync(path.join(bundleDir, "dmg", "AcmeForge.dmg"), "mock-dmg", "utf8");
+
+    try {
+      // 1. 正常系: 3 対象すべてが検証され、dmg はデタッチされる
+      const events = [];
+      const makeMockRunner = ({ failDmgVerify = false, failNormalDetach = false } = {}) => {
+        return (cmd, args) => {
+          events.push([cmd, ...args]);
+          if (cmd === "tar" && args[0] === "-xzf") {
+            const destIdx = args.indexOf("-C");
+            createFakeMacosApp(args[destIdx + 1], "AcmeForge.app");
+            return { status: 0, stdout: "", stderr: "", error: null };
+          }
+          if (cmd === "hdiutil" && args[0] === "attach") {
+            const mpIdx = args.indexOf("-mountpoint");
+            createFakeMacosApp(args[mpIdx + 1], "AcmeForge.app");
+            return { status: 0, stdout: "", stderr: "", error: null };
+          }
+          if (cmd === "hdiutil" && args[0] === "detach") {
+            if (failNormalDetach && args[1] !== "-force") {
+              return { status: 1, stdout: "", stderr: "resource busy", error: null };
+            }
+            return { status: 0, stdout: "", stderr: "", error: null };
+          }
+          if (cmd === "codesign" && args[0] === "--verify") {
+            const targetApp = args[args.length - 1];
+            if (failDmgVerify && targetApp.includes("nexum-codesign-dmg-")) {
+              return {
+                status: 1,
+                stdout: "",
+                stderr: "a sealed resource is missing or invalid",
+                error: null,
+              };
+            }
+            return { status: 0, stdout: "", stderr: "valid on disk", error: null };
+          }
+          if (cmd === "codesign" && args[0] === "-dv") {
+            return {
+              status: 0,
+              stdout: "",
+              stderr: [
+                "Identifier=dev.acmeforge.desktop",
+                "CodeDirectory v=20400 flags=0x2(adhoc)",
+                "Info.plist entries=18",
+              ].join("\n"),
+              error: null,
+            };
+          }
+          throw new Error(`unexpected command: ${cmd} ${args.join(" ")}`);
+        };
+      };
+
+      packageReleaseTarget({
+        target: "aarch64-apple-darwin",
+        outDir,
+        binDir,
+        bundleDir,
+        requireInstaller: true,
+        requireUpdaterSigs: true,
+        verifyMacosCodesign: true,
+        runCommand: makeMockRunner(),
+        root,
+      });
+
+      const verifyCalls = events.filter((e) => e[0] === "codesign" && e[1] === "--verify");
+      assert.equal(verifyCalls.length, 3, ".app / .app.tar.gz / .dmg の 3 対象すべてを検証すること");
+      assert.equal(
+        events.filter((e) => e[0] === "hdiutil" && e[1] === "detach").length,
+        1,
+        "正常終了時に hdiutil detach が呼ばれること",
+      );
+
+      // 2. .dmg 検証失敗時でも確実にデタッチ（通常失敗時は -force フォールバック）される
+      events.length = 0;
+      const failOutDir = path.join(root, "out-fail");
+      assert.throws(
+        () =>
+          packageReleaseTarget({
+            target: "aarch64-apple-darwin",
+            outDir: failOutDir,
+            binDir,
+            bundleDir,
+            verifyMacosCodesign: true,
+            runCommand: makeMockRunner({ failDmgVerify: true, failNormalDetach: true }),
+            root,
+          }),
+        /codesign --verify --deep --strict/,
+      );
+      const detachCalls = events.filter((e) => e[0] === "hdiutil" && e[1] === "detach");
+      assert.equal(detachCalls.length, 2, "通常 detach 失敗時に -force detach へフォールバックすること");
+      assert.equal(detachCalls[1][2], "-force");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

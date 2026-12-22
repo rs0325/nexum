@@ -75,6 +75,12 @@ updater_pubkey = "<minisign 公開鍵（Base64）>"
 - `scripts/resolve-tauri-brand-config.mjs` は `--updater` 指定時に両項目を必須とし、`updater_endpoint` は `https://` URL のみを受け付けます。自動モードでは両項目と署名用秘密鍵（環境変数 `TAURI_SIGNING_PRIVATE_KEY`）が揃った場合だけ Tauri アップデーター設定を出力します。
 - リリース時は `latest.json` と各インストーラの `.sig`（Ed25519 / Minisign 署名）を決定論的に配布します。デスクトップ UI は起動 5 秒後・4 時間ごと・フォアグラウンド復帰時に更新を確認し、署名検証・稼働中デーモンのグレースフル停止・適用・再起動までを 1 クリックで行います。
 
+### 1.5 macOS バンドル署名（既定 Ad-hoc / Developer ID 証明書）
+
+- 既定では `crates/nexum-desktop/tauri.conf.json` に `bundle.macOS.signingIdentity = "-"` を設定しており、macOS ビルド時に Tauri 標準の Ad-hoc バンドル署名（`Contents/_CodeSignature/CodeResources` 封緘）が `.app` / `.app.tar.gz` / `.dmg` の全経路で一貫適用されます。
+- フォーク環境で Apple Developer ID 証明書による署名へ切り替える場合は、環境変数 `APPLE_CERTIFICATE`（Base64 証明書）と `APPLE_CERTIFICATE_PASSWORD`（必要に応じて `APPLE_SIGNING_IDENTITY`）を設定してください。
+- `APPLE_CERTIFICATE` が非空かつ `APPLE_SIGNING_IDENTITY` が未指定/空のときは、`scripts/resolve-tauri-brand-config.mjs` が自動的に `bundle.macOS.signingIdentity: null` を上書き出力して Tauri 標準の証明書自動検出へ委譲するため、`tauri.conf.json` を直接編集する必要はありません。
+
 ---
 
 ## 2. フォーク境界 #2: `presets/`
