@@ -162,6 +162,7 @@
 }
 
 .inbox-detail-header h2 {
+  white-space: pre-line;
   flex-basis: 100%;
   font-size: 16px;
 }
@@ -268,6 +269,7 @@
 }
 
 .inbox-questions legend {
+  white-space: pre-line;
   margin-bottom: var(--nx-space-2);
   overflow-wrap: anywhere;
 }

@@ -31,6 +31,17 @@ vi.mock("mermaid", () => ({
 
 const writeTextMock = vi.fn<(text: string) => Promise<void>>();
 
+it("段落内の単一改行を表示する", () => {
+  const { container } = render(<RichMessageView text={"前半\n後半"} defaultMode="preview" />);
+  const p = container.querySelector("p");
+  expect(p?.querySelectorAll("br")).toHaveLength(1);
+  expect(
+    Array.from(p?.childNodes ?? [])
+      .map((node) => (node.nodeName === "BR" ? "\n" : node.textContent))
+      .join(""),
+  ).toBe("前半\n後半");
+});
+
 beforeEach(() => {
   localStorage.clear();
   resetPromptSettingsForTests();

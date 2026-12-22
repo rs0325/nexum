@@ -65,7 +65,7 @@ let markdownLexCacheChars = 0;
  */
 function lexMarkdown(text: string, cacheable: boolean): Token[] {
   if (!cacheable || text.length > MAX_LEX_CACHE_TEXT_LENGTH) {
-    return marked.lexer(text, { gfm: true, breaks: false });
+    return marked.lexer(text, { gfm: true, breaks: true });
   }
   const cached = markdownLexCache.get(text);
   if (cached !== undefined) {
@@ -73,7 +73,7 @@ function lexMarkdown(text: string, cacheable: boolean): Token[] {
     markdownLexCache.set(text, cached);
     return cached;
   }
-  const tokens = marked.lexer(text, { gfm: true, breaks: false });
+  const tokens = marked.lexer(text, { gfm: true, breaks: true });
   while (
     markdownLexCache.size >= MAX_LEX_CACHE_ENTRIES ||
     (markdownLexCache.size > 0 && markdownLexCacheChars + text.length > MAX_LEX_CACHE_TOTAL_CHARS)
