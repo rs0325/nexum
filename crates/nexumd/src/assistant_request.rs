@@ -42,7 +42,7 @@ pub struct DetectedAssistantRequest {
     pub category: AssistantRequestCategory,
     /// 最大 72 文字の 1 行タイトル（カテゴリ接頭辞を含む）。
     pub title: String,
-    /// 最大 280 文字の末尾要約。
+    /// Markdown の構造を保った最大 1,200 文字の抜粋。
     pub description: String,
     pub options: Vec<ExtractedChoiceOption>,
 }
@@ -56,7 +56,7 @@ pub struct ExtractedChoiceOption {
 const TAIL_WINDOW_MAX_LINES: usize = 8;
 const TAIL_WINDOW_MAX_CHARS: usize = 1_600;
 const TITLE_MAX_CHARS: usize = 72;
-const DESCRIPTION_MAX_CHARS: usize = 280;
+const DESCRIPTION_MAX_CHARS: usize = 1_200;
 
 // 待機ステータスキーワード（上流・下流の単一正本）
 const WAITING_COMMAND_JA: &[&str] = &["実行待ち"];
@@ -120,6 +120,7 @@ const WAITING_DECISION_EN: &[&str] = &[
 
 #[derive(Debug, Clone)]
 struct ProseLine {
+    raw_line_idx: usize,
     text: String,
     is_heading: bool,
     in_tail_window: bool,
@@ -150,8 +151,7 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
 
     // 評価対象行（末尾ウィンドウまたは明示的な待機ステータス行）から、
     // 定型クロージングを取り除いた候補文を収集する。
-    let mut candidate_sentences: Vec<(String, bool, bool)> = Vec::new(); // (sentence, is_heading, is_waiting_line)
-    let mut summary_fragments: Vec<String> = Vec::new();
+    let mut candidate_sentences = Vec::new();
 
     for line in &prep.lines {
         if !line.in_tail_window && !line.has_waiting_status {
@@ -162,8 +162,7 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
             continue;
         }
         for sentence in cleaned_sentences {
-            summary_fragments.push(sentence.clone());
-            candidate_sentences.push((sentence, line.is_heading, line.has_waiting_status));
+            candidate_sentences.push((sentence, line));
         }
     }
 
@@ -186,19 +185,18 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
 
     // 1. CommandExecution
     if !all_commands.is_empty() {
-        for (sentence, is_heading, is_waiting) in candidate_sentences.iter().rev() {
-            if *is_heading || is_completion_report_only(sentence) {
+        for (sentence, line) in candidate_sentences.iter().rev() {
+            if line.is_heading || is_completion_report_only(sentence) {
                 continue;
             }
-            if is_command_execution_request(sentence, *is_waiting) {
+            if is_command_execution_request(sentence, line.has_waiting_status) {
                 let primary_cmd = extract_inline_commands(sentence)
                     .into_iter()
                     .next()
                     .or_else(|| all_commands.first().cloned())
                     .unwrap_or_else(|| sentence.clone());
                 let title = build_title(AssistantRequestCategory::CommandExecution, &primary_cmd);
-                let description =
-                    build_description(&summary_fragments, sentence, Some(&primary_cmd));
+                let description = build_description(trimmed, line, Some(&primary_cmd));
                 return Some(DetectedAssistantRequest {
                     options: Vec::new(),
                     category: AssistantRequestCategory::CommandExecution,
@@ -210,13 +208,13 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
     }
 
     // 2. Verification
-    for (sentence, is_heading, is_waiting) in candidate_sentences.iter().rev() {
-        if *is_heading || is_completion_report_only(sentence) {
+    for (sentence, line) in candidate_sentences.iter().rev() {
+        if line.is_heading || is_completion_report_only(sentence) {
             continue;
         }
-        if is_verification_request(sentence, *is_waiting) {
+        if is_verification_request(sentence, line.has_waiting_status) {
             let title = build_title(AssistantRequestCategory::Verification, sentence);
-            let description = build_description(&summary_fragments, sentence, None);
+            let description = build_description(trimmed, line, None);
             return Some(DetectedAssistantRequest {
                 options: Vec::new(),
                 category: AssistantRequestCategory::Verification,
@@ -227,13 +225,13 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
     }
 
     // 3. UserAction
-    for (sentence, is_heading, is_waiting) in candidate_sentences.iter().rev() {
-        if *is_heading || is_completion_report_only(sentence) {
+    for (sentence, line) in candidate_sentences.iter().rev() {
+        if line.is_heading || is_completion_report_only(sentence) {
             continue;
         }
-        if is_user_action_request(sentence, *is_waiting) {
+        if is_user_action_request(sentence, line.has_waiting_status) {
             let title = build_title(AssistantRequestCategory::UserAction, sentence);
-            let description = build_description(&summary_fragments, sentence, None);
+            let description = build_description(trimmed, line, None);
             return Some(DetectedAssistantRequest {
                 options: Vec::new(),
                 category: AssistantRequestCategory::UserAction,
@@ -244,13 +242,13 @@ pub fn detect_assistant_request(content: &str) -> Option<DetectedAssistantReques
     }
 
     // 4. DecisionOrQuestion
-    for (sentence, is_heading, is_waiting) in candidate_sentences.iter().rev() {
-        if *is_heading || is_completion_report_only(sentence) {
+    for (sentence, line) in candidate_sentences.iter().rev() {
+        if line.is_heading || is_completion_report_only(sentence) {
             continue;
         }
-        if is_decision_or_question(sentence, *is_waiting) {
+        if is_decision_or_question(sentence, line.has_waiting_status) {
             let title = build_title(AssistantRequestCategory::DecisionOrQuestion, sentence);
-            let description = build_description(&summary_fragments, sentence, None);
+            let description = build_description(trimmed, line, None);
             return Some(DetectedAssistantRequest {
                 options: extract_choices(trimmed),
                 category: AssistantRequestCategory::DecisionOrQuestion,
@@ -404,7 +402,7 @@ fn preprocess_response(content: &str) -> PreprocessedResponse {
     let mut active_fence: Option<(char, usize, bool)> = None;
     let mut current_fence_candidates: Vec<String> = Vec::new();
 
-    for raw_line in content.lines() {
+    for (raw_line_idx, raw_line) in content.lines().enumerate() {
         let trimmed_start = raw_line.trim_start();
 
         if let Some((fence_char, fence_len, is_shell_fence)) = active_fence {
@@ -444,6 +442,7 @@ fn preprocess_response(content: &str) -> PreprocessedResponse {
         let has_waiting_status = !is_heading && has_explicit_waiting_status(trimmed);
 
         prose_lines.push(ProseLine {
+            raw_line_idx,
             text: trimmed.to_owned(),
             is_heading,
             in_tail_window: false,
@@ -1471,31 +1470,127 @@ fn build_title(category: AssistantRequestCategory, body: &str) -> String {
     truncate_chars(&combined, TITLE_MAX_CHARS)
 }
 
-fn build_description(
-    summary_fragments: &[String],
-    trigger_sentence: &str,
-    command_hint: Option<&str>,
-) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for frag in summary_fragments.iter().rev().take(4).rev() {
-        let norm = normalize_one_line(frag);
-        if !norm.is_empty() && !parts.contains(&norm) {
-            parts.push(norm);
+struct MarkdownBlock {
+    start: usize,
+    fenced: bool,
+}
+
+fn build_description(content: &str, trigger: &ProseLine, command_hint: Option<&str>) -> String {
+    let mut lines: Vec<_> = content.lines().collect();
+    let mut blocks = Vec::new();
+    let mut fence = None;
+    let mut in_prose = false;
+    for (start, line) in lines.iter().enumerate() {
+        let text = line.trim_start();
+        if let Some((ch, len)) = fence {
+            if is_closing_fence(text, ch, len) {
+                fence = None;
+            }
+        } else if let Some((ch, len, _)) = detect_opening_fence(text) {
+            blocks.push(MarkdownBlock {
+                start,
+                fenced: true,
+            });
+            fence = Some((ch, len));
+            in_prose = false;
+        } else if text.is_empty() {
+            in_prose = false;
+        } else if !in_prose {
+            blocks.push(MarkdownBlock {
+                start,
+                fenced: false,
+            });
+            in_prose = true;
         }
     }
-    // 末尾 8 行より前の待機ステータス行がトリガーになった場合でも要約から脱落させない。
-    let trigger_norm = normalize_one_line(trigger_sentence);
-    if !trigger_norm.is_empty() && !parts.iter().any(|p| p.contains(&trigger_norm)) {
-        parts.insert(0, trigger_norm);
+    let closing;
+    if let Some((ch, len)) = fence {
+        closing = ch.to_string().repeat(len);
+        lines.push(&closing);
     }
-    let mut joined = parts.join(" ");
-    if let Some(cmd) = command_hint {
-        let cmd_norm = normalize_one_line(cmd);
-        if !cmd_norm.is_empty() && !joined.contains(&cmd_norm) {
-            joined = format!("{cmd_norm} — {joined}");
+
+    let mut prefix = String::new();
+    loop {
+        let limit = DESCRIPTION_MAX_CHARS - prefix.chars().count();
+        let (start, body) = markdown_tail(&lines, &blocks, limit);
+        if trigger.has_waiting_status && trigger.raw_line_idx < start && prefix.is_empty() {
+            let status = truncate_chars(lines[trigger.raw_line_idx], DESCRIPTION_MAX_CHARS / 2);
+            prefix = format!("{status}\n\n…\n\n");
+        } else if let Some(cmd) = command_hint
+            && !body.contains(cmd)
+            && !prefix.contains(cmd)
+            && cmd.chars().count() + 16 < limit
+        {
+            let hint = if cmd.contains('`') {
+                format!("```sh\n{cmd}\n```")
+            } else {
+                format!("`{cmd}`")
+            };
+            prefix.push_str(&format!("{hint}\n\n…\n\n"));
+        } else {
+            return prefix + &body;
         }
     }
-    truncate_chars(&joined, DESCRIPTION_MAX_CHARS)
+}
+
+fn markdown_tail(lines: &[&str], blocks: &[MarkdownBlock], limit: usize) -> (usize, String) {
+    let mut start = lines.len();
+    let mut remaining = limit;
+    for block in blocks.iter().rev() {
+        let size = lines[block.start..start]
+            .iter()
+            .map(|line| line.chars().count() + 1)
+            .sum::<usize>()
+            - usize::from(start == lines.len());
+        if size > remaining {
+            break;
+        }
+        remaining -= size;
+        start = block.start;
+    }
+    if start < lines.len() {
+        return (start, lines[start..].join("\n"));
+    }
+
+    // 末尾ブロックだけでも収まらない場合は、フェンスの内側で行単位に切る。
+    let last = blocks.last().unwrap();
+    let mut end = lines.len();
+    let mut budget = limit - 2;
+    if last.fenced {
+        end -= 1;
+        let overhead = lines[last.start].chars().count() + lines[end].chars().count() + 2;
+        if overhead >= budget || end == last.start + 1 {
+            return (last.start, "…".to_owned());
+        }
+        budget -= overhead;
+    }
+    start = end;
+    while start > last.start + usize::from(last.fenced) {
+        let size = lines[start - 1].chars().count() + usize::from(start < end);
+        if size > budget {
+            break;
+        }
+        budget -= size;
+        start -= 1;
+    }
+    let excerpt = if start == end {
+        start -= 1;
+        let mut tail = tail_chars(lines[start], budget + 1);
+        if !last.fenced && tail.matches('`').count() % 2 == 1 {
+            tail = tail.replacen('`', "", 1);
+        }
+        format!("…{tail}")
+    } else {
+        format!("…\n{}", lines[start..end].join("\n"))
+    };
+    if last.fenced {
+        (
+            start,
+            format!("{}\n{excerpt}\n{}", lines[last.start], lines[end]),
+        )
+    } else {
+        (start, excerpt)
+    }
 }
 
 fn normalize_one_line(text: &str) -> String {

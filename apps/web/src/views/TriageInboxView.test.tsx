@@ -112,6 +112,18 @@ const listPane = () => document.querySelector<HTMLElement>(".inbox-list-pane")!;
 const expandButton = () => document.querySelector<HTMLButtonElement>(".inbox-detail-pane > .inbox-expand-list-btn");
 
 describe("TriageInboxView", () => {
+  it("詳細の段落、番号付きリスト、強調、コードと改行を保持する", async () => {
+    const description = "手順です。\n順番に確認します。\n\n1. **準備**\n   続き\n2. `pnpm dev`\n\n確認できますか？";
+    await setup([attention("steps", { description })]);
+    const body = detail().querySelector(".inbox-rich-description")!;
+    expect(body.querySelectorAll("p")).toHaveLength(2);
+    expect(body.querySelector("p br")).toBeTruthy();
+    expect(body.querySelectorAll("ol > li")).toHaveLength(2);
+    expect(body.querySelector("li strong")?.textContent).toBe("準備");
+    expect(body.querySelector("li br")).toBeTruthy();
+    expect(body.querySelector("li code")?.textContent).toBe("pnpm dev");
+  });
+
   afterEach(() => {
     cleanup();
     resetAllKeybinds();
