@@ -1,5 +1,7 @@
 import {
   createContext,
+  Fragment,
+  startTransition,
   createElement,
   lazy,
   memo,
@@ -52,6 +54,7 @@ import { CsvTableBlock } from "./CsvTableBlock";
 import { HtmlSandboxBlock } from "./HtmlSandboxBlock";
 import { LocalImagePreview, VIDEO_PATH } from "./LocalImagePreview";
 import "./rich-message.css";
+import { COMPACT, INITIAL, SAFE, exceedsSafeSize, messageWindow, plainChunks } from "./messageWindow";
 
 const MermaidBlock = lazy(() => import("./MermaidBlock"));
 
@@ -97,6 +100,9 @@ export function clearMarkdownLexCache(): void {
 }
 
 export interface RichMessageViewProps {
+  compact?: boolean;
+  /** 本文を描画するたびに、断片間で注釈数を共有する変換関数を作る。 */
+  createAnnotator?: () => (text: string) => ReactNode;
   text: string;
   running?: boolean;
   /** 略語ハイライト等の本文テキスト変換フック。コード・Mermaid・CSV・HTML ブロック内には適用しない。 */
@@ -341,10 +347,12 @@ function GenericCodeBlock({ code, lang, running }: { code: string; lang: string;
 
 function GfmTableBlock({
   token,
-  renderInline,
+  header,
+  cells,
 }: {
   token: Tokens.Table;
-  renderInline: (tokens: Token[] | undefined, keyPrefix: string) => ReactNode;
+  header: ReactNode[];
+  cells: ReactNode[][];
 }) {
   const { t } = useTranslation();
   const [copiedKind, setCopiedKind] = useState<"md" | "csv" | null>(null);
@@ -385,25 +393,25 @@ function GfmTableBlock({
         <table className="rm-table">
           <thead>
             <tr>
-              {token.header.map((cell, colIdx) => (
+              {header.map((cell, colIdx) => (
                 <th
                   key={colIdx}
                   style={token.align[colIdx] ? { textAlign: token.align[colIdx] ?? undefined } : undefined}
                 >
-                  {renderInline(cell.tokens, `th-${colIdx}`)}
+                  {cell}
                 </th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {token.rows.map((row, rowIdx) => (
+            {cells.map((row, rowIdx) => (
               <tr key={rowIdx}>
                 {row.map((cell, colIdx) => (
                   <td
                     key={colIdx}
                     style={token.align[colIdx] ? { textAlign: token.align[colIdx] ?? undefined } : undefined}
                   >
-                    {renderInline(cell.tokens, `td-${rowIdx}-${colIdx}`)}
+                    {cell}
                   </td>
                 ))}
               </tr>
@@ -415,11 +423,71 @@ function GfmTableBlock({
   );
 }
 
+function useMessageWindow(text: string, {
+  running = false, compact = false, raw = false, markdown = true,
+}: { running?: boolean; compact?: boolean; raw?: boolean; markdown?: boolean }) {
+  const [step, setStep] = useState(0);
+  const initial = compact ? COMPACT : INITIAL;
+  const view = useMemo(() => {
+    const limit = {
+      chars: Math.min(SAFE.chars, initial.chars + step * 24_000),
+      lines: Math.min(SAFE.lines, initial.lines + step * 400),
+    };
+    const chunked = (raw || step === Infinity) && exceedsSafeSize(text);
+    if (raw || chunked) {
+      const chunks = chunked ? plainChunks(text) : [text];
+      return {
+        body: "", chars: 0, lines: 0,
+        plain: chunked ? (
+          <div className="rm-raw-pre">
+            {chunks.map((chunk, i) => <pre key={i} className="rm-chunk">{chunk}</pre>)}
+          </div>
+        ) : <pre className="rm-raw-pre">{text}</pre>,
+      };
+    }
+    return { ...messageWindow(text, limit, running, markdown), plain: null };
+  }, [text, initial, step, running, raw, markdown]);
+  const controls = view.chars > 0 && (
+    <ExpansionControls chars={view.chars} lines={view.lines} step={step} setStep={setStep} />
+  );
+  return { ...view, controls };
+}
+
+function ExpansionControls({ chars, lines, step, setStep }: {
+  chars: number;
+  lines: number;
+  step: number;
+  setStep: (step: number) => void;
+}) {
+  const { i18n } = useTranslation();
+  const ja = i18n.resolvedLanguage === "ja";
+  return (
+    <div className="rm-block-actions">
+      <span className="muted">{ja ? `残り ${chars} 文字・${lines} 行` : `${chars} characters, ${lines} lines remaining`}</span>
+      {step < 4 && (
+        <button type="button" className="rm-action-btn" onClick={() => startTransition(() => setStep(step + 1))}>
+          {ja ? "続きを表示" : "Show more"}
+        </button>
+      )}
+      <button type="button" className="rm-action-btn" onClick={() => startTransition(() => setStep(Infinity))}>
+        {ja ? "全文を表示" : "Show all"}
+      </button>
+    </div>
+  );
+}
+
+export function UserMessageBody({ text }: { text: string }) {
+  const view = useMessageWindow(text, { markdown: false });
+  return <><div className="message-body">{view.plain ?? view.body}</div>{view.controls}</>;
+}
+
 /**
  * GitHub 風リッチプレビュー。
  * `marked.lexer()` の GFM AST から Pure React 要素のみを生成し、`dangerouslySetInnerHTML` を一切使用しない。
  */
 export const RichMessageView = memo(function RichMessageView({
+  compact,
+  createAnnotator,
   text,
   running = false,
   renderText,
@@ -461,310 +529,321 @@ export const RichMessageView = memo(function RichMessageView({
     modeOverride ?? defaultMode ?? promptSettings.defaultMessageViewMode;
 
   const deferredText = useDeferredValue(text);
-  const markdown = running ? deferredText : text;
+  const view = useMessageWindow(running ? deferredText : text, { running, compact, raw: activeMode === "raw" });
+  const markdown = view.body;
   const tokens = useMemo(() => {
-    if (activeMode === "raw") return [] as Token[];
+    if (!markdown) return [] as Token[];
     return lexMarkdown(markdown, !running);
   }, [markdown, activeMode, running]);
 
-  const applyTextNode = (value: string): ReactNode => {
-    return renderText ? renderText(value, running) : value;
-  };
+  function renderBody() {
+    const annotate = createAnnotator?.();
+    const applyTextNode = (value: string): ReactNode => {
+      return annotate ? annotate(value) : renderText ? renderText(value, running) : value;
+    };
 
-  const renderInlineTokens = (
-    inlineTokens: Token[] | undefined,
-    keyPrefix: string,
-  ): ReactNode => {
-    if (!inlineTokens || inlineTokens.length === 0) return null;
+    const renderInlineTokens = (
+      inlineTokens: Token[] | undefined,
+      keyPrefix: string,
+    ): ReactNode => {
+      if (!inlineTokens || inlineTokens.length === 0) return null;
 
-    return inlineTokens.map((token, idx) => {
-      const key = `${keyPrefix}-${idx}`;
-      switch (token.type) {
-        case "text": {
-          const textToken = token as Tokens.Text;
-          if (inlineTokens.length === 1 && VIDEO_PATH.test(textToken.text) && !/\s/.test(textToken.text)
-            && parseLinkTarget(textToken.text).kind === "file") {
-            return <LocalImagePreview key={key} src={textToken.text} previewImage={previewImage} />;
+      return inlineTokens.map((token, idx) => {
+        const key = `${keyPrefix}-${idx}`;
+        switch (token.type) {
+          case "text": {
+            const textToken = token as Tokens.Text;
+            if (inlineTokens.length === 1 && VIDEO_PATH.test(textToken.text) && !/\s/.test(textToken.text)
+              && parseLinkTarget(textToken.text).kind === "file") {
+              return <LocalImagePreview key={key} src={textToken.text} previewImage={previewImage} />;
+            }
+            if (textToken.tokens && textToken.tokens.length > 0) {
+              return (
+                <span key={key}>{renderInlineTokens(textToken.tokens, key)}</span>
+              );
+            }
+            return annotate || renderText
+              ? <Fragment key={key}>{applyTextNode(textToken.text)}</Fragment>
+              : textToken.text;
           }
-          if (textToken.tokens && textToken.tokens.length > 0) {
+          case "escape":
+            return <span key={key}>{applyTextNode((token as Tokens.Escape).text)}</span>;
+          case "strong":
             return (
-              <span key={key}>{renderInlineTokens(textToken.tokens, key)}</span>
+              <strong key={key}>
+                {renderInlineTokens((token as Tokens.Strong).tokens, key)}
+              </strong>
             );
-          }
-          return <span key={key}>{applyTextNode(textToken.text)}</span>;
-        }
-        case "escape":
-          return <span key={key}>{applyTextNode((token as Tokens.Escape).text)}</span>;
-        case "strong":
-          return (
-            <strong key={key}>
-              {renderInlineTokens((token as Tokens.Strong).tokens, key)}
-            </strong>
-          );
-        case "em":
-          return (
-            <em key={key}>
-              {renderInlineTokens((token as Tokens.Em).tokens, key)}
-            </em>
-          );
-        case "del":
-          return (
-            <del key={key}>
-              {renderInlineTokens((token as Tokens.Del).tokens, key)}
-            </del>
-          );
-        case "codespan": {
-          // インラインコードには辞書ハイライトを一切適用しない。
-          const codeText = (token as Tokens.Codespan).text;
-          const fileTarget = linkActions?.onOpenFile ? detectFilePathText(codeText) : null;
-          if (fileTarget) {
-            const handlers = fileHandlers(fileTarget);
+          case "em":
             return (
-              <code
-                key={key}
-                className="rm-inline-code rm-inline-file-link"
-                role="link"
-                tabIndex={0}
-                data-local-file-path={fileTarget.path}
-                data-file-kind={classifyFileKind(fileTarget.path)}
-                onClick={handlers.onOpen}
-                onKeyDown={(event) => {
-                  if (event.key !== "Enter") return;
-                  event.preventDefault();
-                  handlers.onOpen?.();
-                }}
-                onContextMenu={handlers.onContextMenu}
-              >
+              <em key={key}>
+                {renderInlineTokens((token as Tokens.Em).tokens, key)}
+              </em>
+            );
+          case "del":
+            return (
+              <del key={key}>
+                {renderInlineTokens((token as Tokens.Del).tokens, key)}
+              </del>
+            );
+          case "codespan": {
+            // インラインコードには辞書ハイライトを一切適用しない。
+            const codeText = (token as Tokens.Codespan).text;
+            const fileTarget = linkActions?.onOpenFile ? detectFilePathText(codeText) : null;
+            if (fileTarget) {
+              const handlers = fileHandlers(fileTarget);
+              return (
+                <code
+                  key={key}
+                  className="rm-inline-code rm-inline-file-link"
+                  role="link"
+                  tabIndex={0}
+                  data-local-file-path={fileTarget.path}
+                  data-file-kind={classifyFileKind(fileTarget.path)}
+                  onClick={handlers.onOpen}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter") return;
+                    event.preventDefault();
+                    handlers.onOpen?.();
+                  }}
+                  onContextMenu={handlers.onContextMenu}
+                >
+                  {codeText}
+                </code>
+              );
+            }
+            return (
+              <code key={key} className="rm-inline-code">
                 {codeText}
               </code>
             );
           }
-          return (
-            <code key={key} className="rm-inline-code">
-              {codeText}
-            </code>
-          );
-        }
-        case "br":
-          return <br key={key} />;
-        case "link": {
-          const link = token as Tokens.Link;
-          const classified = parseLinkTarget(link.href);
-          const children =
-            link.tokens && link.tokens.length > 0
-              ? renderInlineTokens(link.tokens, key)
-              : link.text;
+          case "br":
+            return <br key={key} />;
+          case "link": {
+            const link = token as Tokens.Link;
+            const classified = parseLinkTarget(link.href);
+            const children =
+              link.tokens && link.tokens.length > 0
+                ? renderInlineTokens(link.tokens, key)
+                : link.text;
 
-          if (classified.kind === "url") {
-            const href = classified.href;
-            return (
-              <a
-                key={key}
-                href={href}
-                title={link.title ?? undefined}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="rm-link"
-                onClick={
-                  linkActions?.onOpenUrl
-                    ? (event) => {
-                        event.preventDefault();
-                        linkActions.onOpenUrl?.(href);
-                      }
-                    : undefined
-                }
-                onContextMenu={
-                  linkActions
-                    ? (event) => openMenu(event, buildUrlMenuItems(href, linkActions, t, reportError))
-                    : undefined
-                }
-              >
-                {children}
-              </a>
-            );
-          }
-          if (classified.kind === "mailto") {
-            return (
-              <a key={key} href={classified.href} title={link.title ?? undefined} className="rm-link">
-                {children}
-              </a>
-            );
-          }
-          if (classified.kind === "file") {
-            if (inlineTokens.length === 1 && VIDEO_PATH.test(classified.target.path)) {
-              return <LocalImagePreview key={key} src={classified.target.path} alt={link.text} previewImage={previewImage} />;
+            if (classified.kind === "url") {
+              const href = classified.href;
+              return (
+                <a
+                  key={key}
+                  href={href}
+                  title={link.title ?? undefined}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rm-link"
+                  onClick={
+                    linkActions?.onOpenUrl
+                      ? (event) => {
+                          event.preventDefault();
+                          linkActions.onOpenUrl?.(href);
+                        }
+                      : undefined
+                  }
+                  onContextMenu={
+                    linkActions
+                      ? (event) => openMenu(event, buildUrlMenuItems(href, linkActions, t, reportError))
+                      : undefined
+                  }
+                >
+                  {children}
+                </a>
+              );
+            }
+            if (classified.kind === "mailto") {
+              return (
+                <a key={key} href={classified.href} title={link.title ?? undefined} className="rm-link">
+                  {children}
+                </a>
+              );
+            }
+            if (classified.kind === "file") {
+              if (inlineTokens.length === 1 && VIDEO_PATH.test(classified.target.path)) {
+                return <LocalImagePreview key={key} src={classified.target.path} alt={link.text} previewImage={previewImage} />;
+              }
+              return (
+                <FileChipLink
+                  key={key}
+                  label={children}
+                  path={classified.target.path}
+                  {...fileHandlers(classified.target)}
+                />
+              );
             }
             return (
-              <FileChipLink
+              <span key={key} className="rm-blocked-link" data-blocked-link="true">
+                {children}
+              </span>
+            );
+          }
+          case "image": {
+            const image = token as Tokens.Image;
+            return (
+              <LocalImagePreview
                 key={key}
-                label={children}
-                path={classified.target.path}
-                {...fileHandlers(classified.target)}
+                src={image.href}
+                alt={image.text}
+                previewImage={previewImage}
               />
             );
           }
-          return (
-            <span key={key} className="rm-blocked-link" data-blocked-link="true">
-              {children}
-            </span>
-          );
+          case "html":
+            // 生 HTML は必ずエスケープ済みテキストとして描画する。
+            return <span key={key}>{(token as Tokens.HTML).text}</span>;
+          default:
+            return "raw" in token && typeof token.raw === "string" ? (
+              <span key={key}>{applyTextNode(token.raw)}</span>
+            ) : null;
         }
-        case "image": {
-          const image = token as Tokens.Image;
-          return (
-            <LocalImagePreview
-              key={key}
-              src={image.href}
-              alt={image.text}
-              previewImage={previewImage}
-            />
-          );
-        }
-        case "html":
-          // 生 HTML は必ずエスケープ済みテキストとして描画する。
-          return <span key={key}>{(token as Tokens.HTML).text}</span>;
-        default:
-          return "raw" in token && typeof token.raw === "string" ? (
-            <span key={key}>{applyTextNode(token.raw)}</span>
-          ) : null;
-      }
-    });
-  };
+      });
+    };
 
-  const renderBlockTokens = (blockTokens: Token[], keyPrefix: string): ReactNode => {
-    return blockTokens.map((token, idx) => {
-      const key = `${keyPrefix}-${idx}`;
-      switch (token.type) {
-        case "space":
-          return null;
-        case "heading": {
-          const heading = token as Tokens.Heading;
-          const depth = Math.min(6, Math.max(1, heading.depth));
-          return createElement(
-            `h${depth}`,
-            { key, className: `rm-heading rm-h${depth}` },
-            renderInlineTokens(heading.tokens, key),
-          );
-        }
-        case "paragraph": {
-          const paragraph = token as Tokens.Paragraph;
-          return (
-            <p key={key} className="rm-paragraph">
-              {renderInlineTokens(paragraph.tokens, key)}
-            </p>
-          );
-        }
-        case "text": {
-          const textToken = token as Tokens.Text;
-          if (textToken.tokens && textToken.tokens.length > 0) {
-            return <span key={key}>{renderInlineTokens(textToken.tokens, key)}</span>;
-          }
-          return <span key={key}>{applyTextNode(textToken.text)}</span>;
-        }
-        case "blockquote": {
-          const quote = token as Tokens.Blockquote;
-          return (
-            <blockquote key={key} className="rm-blockquote">
-              {renderBlockTokens(quote.tokens, key)}
-            </blockquote>
-          );
-        }
-        case "hr":
-          return <hr key={key} className="rm-hr" />;
-        case "list": {
-          const list = token as Tokens.List;
-          const items = list.items.map((item, itemIdx) => {
-            const itemKey = `${key}-li-${itemIdx}`;
-            return (
-              <li key={itemKey} className={item.task ? "rm-task-item" : undefined}>
-                {item.task && (
-                  <input
-                    type="checkbox"
-                    className="rm-task-checkbox"
-                    checked={Boolean(item.checked)}
-                    readOnly
-                    disabled
-                    aria-label={item.checked ? "completed" : "incomplete"}
-                  />
-                )}
-                <div className="rm-list-item-body">
-                  {renderBlockTokens(item.tokens, itemKey)}
-                </div>
-              </li>
-            );
-          });
-          if (list.ordered) {
-            return (
-              <ol
-                key={key}
-                className="rm-list rm-list-ordered"
-                start={typeof list.start === "number" ? list.start : undefined}
-              >
-                {items}
-              </ol>
+    const renderBlockTokens = (blockTokens: Token[], keyPrefix: string): ReactNode => {
+      return blockTokens.map((token, idx) => {
+        const key = `${keyPrefix}-${idx}`;
+        switch (token.type) {
+          case "space":
+            return null;
+          case "heading": {
+            const heading = token as Tokens.Heading;
+            const depth = Math.min(6, Math.max(1, heading.depth));
+            return createElement(
+              `h${depth}`,
+              { key, className: `rm-heading rm-h${depth}` },
+              renderInlineTokens(heading.tokens, key),
             );
           }
-          return (
-            <ul key={key} className="rm-list rm-list-unordered">
-              {items}
-            </ul>
-          );
-        }
-        case "table": {
-          const table = token as Tokens.Table;
-          return (
-            <GfmTableBlock
-              key={key}
-              token={table}
-              renderInline={renderInlineTokens}
-            />
-          );
-        }
-        case "code": {
-          const codeToken = token as Tokens.Code;
-          const lang = (codeToken.lang ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-          if (lang === "mermaid") {
-            // ストリーミング中でフェンスが閉じていない場合は待機表示にする。
-            const isLast = idx === blockTokens.length - 1;
-            const rawTrimmed = codeToken.raw.trimEnd();
-            const isUnclosedFence = running && isLast && !/(?:```|~~~)\s*$/.test(rawTrimmed);
+          case "paragraph": {
+            const paragraph = token as Tokens.Paragraph;
             return (
-              <Suspense
-                key={key}
-                fallback={
-                  <div className="rm-block rm-mermaid-block">
-                    <p className="muted">{t("richMessage.mermaidPending")}</p>
+              <p key={key} className="rm-paragraph">
+                {renderInlineTokens(paragraph.tokens, key)}
+              </p>
+            );
+          }
+          case "text": {
+            const textToken = token as Tokens.Text;
+            if (textToken.tokens && textToken.tokens.length > 0) {
+              return <span key={key}>{renderInlineTokens(textToken.tokens, key)}</span>;
+            }
+            return <span key={key}>{applyTextNode(textToken.text)}</span>;
+          }
+          case "blockquote": {
+            const quote = token as Tokens.Blockquote;
+            return (
+              <blockquote key={key} className="rm-blockquote">
+                {renderBlockTokens(quote.tokens, key)}
+              </blockquote>
+            );
+          }
+          case "hr":
+            return <hr key={key} className="rm-hr" />;
+          case "list": {
+            const list = token as Tokens.List;
+            const items = list.items.map((item, itemIdx) => {
+              const itemKey = `${key}-li-${itemIdx}`;
+              return (
+                <li key={itemKey} className={item.task ? "rm-task-item" : undefined}>
+                  {item.task && (
+                    <input
+                      type="checkbox"
+                      className="rm-task-checkbox"
+                      checked={Boolean(item.checked)}
+                      readOnly
+                      disabled
+                      aria-label={item.checked ? "completed" : "incomplete"}
+                    />
+                  )}
+                  <div className="rm-list-item-body">
+                    {renderBlockTokens(item.tokens, itemKey)}
                   </div>
-                }
-              >
-                <MermaidBlock source={codeToken.text} streaming={isUnclosedFence} />
-              </Suspense>
+                </li>
+              );
+            });
+            if (list.ordered) {
+              return (
+                <ol
+                  key={key}
+                  className="rm-list rm-list-ordered"
+                  start={typeof list.start === "number" ? list.start : undefined}
+                >
+                  {items}
+                </ol>
+              );
+            }
+            return (
+              <ul key={key} className="rm-list rm-list-unordered">
+                {items}
+              </ul>
             );
           }
-          if (lang === "csv" || lang === "tsv") {
-            return <CsvTableBlock key={key} source={codeToken.text} format={lang} />;
+          case "table": {
+            const table = token as Tokens.Table;
+            return (
+              <GfmTableBlock
+                key={key}
+                token={table}
+                header={table.header.map((cell, col) => renderInlineTokens(cell.tokens, `th-${col}`))}
+                cells={table.rows.map((row, i) => row.map((cell, col) => renderInlineTokens(cell.tokens, `td-${i}-${col}`)))}
+              />
+            );
           }
-          if (lang === "html" || lang === "css") {
-            return <HtmlSandboxBlock key={key} source={codeToken.text} language={lang} />;
+          case "code": {
+            const codeToken = token as Tokens.Code;
+            const lang = (codeToken.lang ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+            if (lang === "mermaid") {
+              // ストリーミング中でフェンスが閉じていない場合は待機表示にする。
+              const isLast = idx === blockTokens.length - 1;
+              const rawTrimmed = codeToken.raw.trimEnd();
+              const isUnclosedFence = running && isLast && !/(?:```|~~~)\s*$/.test(rawTrimmed);
+              return (
+                <Suspense
+                  key={key}
+                  fallback={
+                    <div className="rm-block rm-mermaid-block">
+                      <p className="muted">{t("richMessage.mermaidPending")}</p>
+                    </div>
+                  }
+                >
+                  <MermaidBlock source={codeToken.text} streaming={isUnclosedFence} />
+                </Suspense>
+              );
+            }
+            if (lang === "csv" || lang === "tsv") {
+              return <CsvTableBlock key={key} source={codeToken.text} format={lang} />;
+            }
+            if (lang === "html" || lang === "css") {
+              return <HtmlSandboxBlock key={key} source={codeToken.text} language={lang} />;
+            }
+            return <GenericCodeBlock key={key} code={codeToken.text} lang={lang} running={running} />;
           }
-          return <GenericCodeBlock key={key} code={codeToken.text} lang={lang} running={running} />;
+          case "html":
+            // 生 HTML ブロックも決して評価せず文字列として安全表示する。
+            return (
+              <pre key={key} className="rm-raw-html-text">
+                {(token as Tokens.HTML).text}
+              </pre>
+            );
+          default:
+            return "raw" in token && typeof token.raw === "string" ? (
+              <p key={key} className="rm-paragraph">
+                {applyTextNode(token.raw)}
+              </p>
+            ) : null;
         }
-        case "html":
-          // 生 HTML ブロックも決して評価せず文字列として安全表示する。
-          return (
-            <pre key={key} className="rm-raw-html-text">
-              {(token as Tokens.HTML).text}
-            </pre>
-          );
-        default:
-          return "raw" in token && typeof token.raw === "string" ? (
-            <p key={key} className="rm-paragraph">
-              {applyTextNode(token.raw)}
-            </p>
-          ) : null;
-      }
-    });
-  };
+      });
+    };
+
+    return renderBlockTokens(tokens, "blk");
+  }
+
+  const rendered = useMemo(renderBody, [tokens, running, createAnnotator, renderText, previewImage, linkActions, t]);
 
   const handleCopyMarkdown = async () => {
     const ok = await copyToClipboard(text);
@@ -816,11 +895,9 @@ export const RichMessageView = memo(function RichMessageView({
           </button>
         </div>
       )}
-      {activeMode === "raw" ? (
-        <pre className="rm-raw-pre">{text}</pre>
-      ) : (
-        <div className="rm-body">{renderBlockTokens(tokens, "blk")}</div>
-      )}
+      {running && view.controls}
+      {view.plain ?? <div className="rm-body">{rendered}</div>}
+      {!running && view.controls}
 
       {actionError && (
         <p className="rm-link-action-error" role="alert">

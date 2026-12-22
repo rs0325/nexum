@@ -2433,6 +2433,76 @@ describe("AgentSessionPanel", () => {
       }
     });
 
+    it("単一ターンの長文を末尾から配分し、分割された略語を本文ごとに制限する", async () => {
+      vi.stubGlobal("requestAnimationFrame", () => 1);
+      const delta = "DRP の説明 1234567\n".repeat(31_500);
+      await mount("claude-cli", {
+        overrides: { project_id: "p1" },
+        events: [
+          persisted(1, { kind: "user_message", turn_id: "old", content: "過去" }),
+          persisted(2, { kind: "user_message", turn_id: "t1", content: "質問".repeat(7000) + "末尾" }),
+          persisted(3, { kind: "turn_started", turn_id: "t1" }),
+          persisted(4, { kind: "text_delta", turn_id: "t1", delta }),
+          persisted(5, { kind: "thought_delta", turn_id: "t1", delta: "調査" }),
+          persisted(6, { kind: "text_delta", turn_id: "t1", delta }),
+          persisted(7, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+        ],
+        handlers: {
+          "glossary.settings.get": () => ({
+            annotations_enabled: true, highlight_unknown_acronyms: true, auto_extract_conversation: false,
+          }),
+        },
+      });
+      const bodies = await waitFor(() => {
+        const found = document.querySelectorAll(".rm-body");
+        expect(found).toHaveLength(2);
+        return found;
+      });
+      expect(document.querySelectorAll("article.turn")).toHaveLength(1);
+      for (const body of bodies) {
+        expect(body.querySelectorAll("br").length).toBeLessThanOrEqual(199);
+        await waitFor(() => expect(body.querySelectorAll(".nx-glossary-term")).toHaveLength(160));
+      }
+      const user = document.querySelector<HTMLElement>('[data-role="user"]')!;
+      expect(user.querySelector(".message-body")?.textContent).toHaveLength(12_000);
+      fireEvent.click(within(user).getByText("全文を表示"));
+      expect(user.textContent).toContain("末尾");
+    });
+
+    it("同一ターンの3つ目より前の長文を40行に収める", async () => {
+      const delta = "本文\n".repeat(300);
+      await mount("claude-cli", {
+        events: [
+          persisted(1, { kind: "turn_started", turn_id: "t1" }),
+          persisted(2, { kind: "text_delta", turn_id: "t1", delta }),
+          persisted(3, { kind: "thought_delta", turn_id: "t1", delta: "思考1" }),
+          persisted(4, { kind: "text_delta", turn_id: "t1", delta }),
+          persisted(5, { kind: "thought_delta", turn_id: "t1", delta: "思考2" }),
+          persisted(6, { kind: "text_delta", turn_id: "t1", delta }),
+          persisted(7, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+        ],
+      });
+      await waitFor(() => expect(Array.from(document.querySelectorAll(".rm-body"),
+        (body) => body.querySelectorAll("br").length)).toEqual([39, 199, 199]));
+    });
+
+    it("大量行の24ターンは自動・手動の各展開を900行以内に抑える", async () => {
+      const events = [];
+      let seq = 1;
+      for (let i = 1; i <= 24; i++) {
+        const turn_id = `t${i}`;
+        events.push(persisted(seq++, { kind: "user_message", turn_id, content: `質問-${i}` }));
+        events.push(persisted(seq++, { kind: "turn_started", turn_id }));
+        events.push(persisted(seq++, { kind: "text_delta", turn_id, delta: "12345678\n".repeat(2417) }));
+        events.push(persisted(seq++, { kind: "turn_finished", turn_id, stop_reason: "completed" }));
+      }
+      await mount("claude-cli", { events });
+      const older = await screen.findByRole("button", { name: "以前の 20 件を表示" });
+      expect(document.querySelectorAll("article.turn")).toHaveLength(4);
+      fireEvent.click(older);
+      expect(document.querySelectorAll("article.turn")).toHaveLength(8);
+    });
+
     it("24 件を超える会話では末尾 24 件まで自動展開し、ボタン操作で過去のターンを段階展開する", async () => {
       const events = [];
       let seq = 1;
@@ -2445,7 +2515,8 @@ describe("AgentSessionPanel", () => {
       }
       await mount("claude-cli", { events });
 
-      const loadOlderBtn = await screen.findByRole("button", { name: "以前の 6 件を表示" });
+      await screen.findByText("以前の 6 件を表示", { selector: "button" });
+      const loadOlderBtn = screen.getByRole("button", { name: "以前の 6 件を表示" });
       expect(document.querySelectorAll("article.turn")).toHaveLength(24);
       expect(screen.queryByText("質問-1")).toBeNull();
       expect(screen.getByText("質問-7")).toBeTruthy();
@@ -2505,7 +2576,7 @@ describe("AgentSessionPanel", () => {
         events.push(persisted(seq++, { kind: "turn_finished", turn_id: turnId, stop_reason: "completed" }));
       }
       const { store } = await mount("claude-cli", { events });
-      await screen.findByRole("button", { name: "以前の 6 件を表示" });
+      await screen.findByText("以前の 6 件を表示", { selector: "button" });
 
       const timelineEl = document.querySelector<HTMLElement>(".timeline")!;
       // 上へスクロールして末尾張り付きを解除した状態で新規ターンが届いても先頭ターン（質問-7）がアンマウントされないこと。

@@ -21,7 +21,6 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
-  type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -84,7 +83,7 @@ import {
   type UsageView,
 } from "../core-store";
 import {
-  AnnotatedMessageText,
+  createInlineAnnotator,
   useGlossaryAnchor,
   useSessionGlossary,
   type GlossaryAnnotation,
@@ -105,7 +104,8 @@ import {
 import { RichMessageView } from "../rich-message";
 import { LocalImagePreview, VIDEO_PATH } from "../rich-message/LocalImagePreview";
 import { copyToClipboard } from "../rich-message/clipboardFormatters";
-import { LinkActionContext, type LinkActionContextValue } from "../rich-message/RichMessageView";
+import { LinkActionContext, UserMessageBody, type LinkActionContextValue } from "../rich-message/RichMessageView";
+import { COMPACT, measure } from "../rich-message/messageWindow";
 import type { PaneActions, SessionShellActions } from "../views/dockTypes";
 
 const GlossaryPopover = lazy(() => import("../glossary/GlossaryPopover"));
@@ -115,16 +115,15 @@ const LocalPathBrowserModal = lazy(() => import("../components/LocalPathBrowserM
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 /** 「今すぐ反映」で現行ターンの停止を待つ上限。 */
 const INTERRUPT_WAIT_MS = 5000;
-/** 長い会話で初回に描画する末尾アイテム数。 */
+/** 長い会話で自動展開する末尾アイテム数の上限。 */
 export const INITIAL_VISIBLE_ITEMS = 24;
 const FRAME_ITEMS = 4;
 /** 「以前の件数を表示」ボタン 1 回あたりに展開する過去アイテム数。 */
-const OLDER_ITEMS_CHUNK = 24;
+const OLDER_ITEMS_CHUNK = INITIAL_VISIBLE_ITEMS;
 const NO_QUEUE: QueuedPromptItem[] = [];
 const NO_DRIVERS: DriverDescriptor[] = [];
 const NO_STEERS: PendingSteer[] = [];
 
-type RenderText = (text: string, running: boolean) => ReactNode;
 type PreviewImage = NonNullable<Parameters<typeof RichMessageView>[0]["previewImage"]>;
 
 const HARNESS_DRIVER_ID = "nexum-harness";
@@ -526,7 +525,7 @@ function UserMessage({
         </div>
       </div>
       <Collapsible open={open} id={bodyId} lazy>
-        <div className="message-body">{text}</div>
+        <UserMessageBody text={text} />
         {attachments?.map((file) => {
           const path = file.staged_path;
           const media = file.kind === "image" || file.mime_type?.startsWith("video/") || VIDEO_PATH.test(path);
@@ -560,6 +559,57 @@ export function groupTurnParts(parts: AssistantTurnPart[]): TurnSegment[] {
     else segments.push({ kind: "work", index, parts: [part] });
   });
   return segments;
+}
+
+function segmentBudget(segments: TurnSegment[]) {
+  let chars = 0;
+  let lines = 0;
+  let compactBefore = 0;
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const segment = segments[i];
+    if (segment.kind !== "text") continue;
+    let size = measure(segment.text, compactBefore ? COMPACT : undefined);
+    if (!compactBefore && (chars + size.chars > 24_000 || lines + size.lines > 400)) {
+      compactBefore = i + 1;
+      size = measure(segment.text, COMPACT);
+    }
+    chars += size.chars;
+    lines += size.lines;
+  }
+  return { chars, lines, compactBefore };
+}
+
+const turnSizes = new WeakMap<TurnView, ReturnType<typeof measure>>();
+
+function turnSize(turn: TurnView) {
+  const cached = turnSizes.get(turn);
+  if (cached) return cached;
+  const size = { chars: 0, lines: 0 };
+  for (const epoch of splitTurnEpochs(turn, NO_STEERS)) {
+    const user = measure(epoch.userMessage ?? "");
+    const assistant = segmentBudget(groupTurnParts(epoch.parts));
+    size.chars += user.chars + assistant.chars;
+    size.lines += user.lines + assistant.lines;
+  }
+  turnSizes.set(turn, size);
+  return size;
+}
+
+/** 末尾から予算に収まる件数を求める。単独で超過するターンも必ず読み進められる。 */
+function visibleBudget(timeline: SessionTimeline | undefined, end: number, frame = false) {
+  if (!timeline) return 0;
+  const max = Math.min(end, frame ? FRAME_ITEMS : INITIAL_VISIBLE_ITEMS);
+  let chars = frame ? 16_000 : 48_000;
+  let lines = frame ? 300 : 900;
+  for (let n = 0; n < max; n++) {
+    const item = timeline.items[end - n - 1];
+    if (item.type !== "turn") continue;
+    const size = turnSize(timeline.turns[item.turnId]);
+    chars -= size.chars;
+    lines -= size.lines;
+    if (chars < 0 || lines < 0) return Math.max(1, n);
+  }
+  return max;
 }
 
 /** ユーザー発話とそれに続くアシスタント出力の区間。 */
@@ -760,7 +810,6 @@ interface TurnProps {
   waitingForAttention?: boolean;
   waitingCallIds?: Set<string>;
   annotation: GlossaryAnnotation | null;
-  renderText: RenderText | undefined;
   previewImage: PreviewImage;
   editDisabled: boolean;
   onEditPrompt: (text: string) => void;
@@ -783,7 +832,6 @@ function AssistantMessage({
   waitingForAttention = false,
   waitingCallIds,
   annotation,
-  renderText,
   previewImage,
   collapseCommand,
   initialOpen = true,
@@ -793,6 +841,11 @@ function AssistantMessage({
   const bodyId = useId();
   const previewId = `${bodyId}-preview`;
   const segments = groupTurnParts(epoch.parts);
+  const createAnnotator = useMemo(
+    () => annotation ? () => createInlineAnnotator(annotation) : undefined,
+    [annotation],
+  );
+  const { compactBefore } = segmentBudget(segments);
   const effectiveTurnRunning = turnLive && isLastEpoch;
   const stopReason = isLastEpoch ? turn.stopReason : undefined;
   const usage = isLastEpoch ? turn.usage : undefined;
@@ -859,7 +912,8 @@ function AssistantMessage({
                 key={segment.index}
                 text={segment.text}
                 running={effectiveTurnRunning && last}
-                renderText={annotation ? renderText : undefined}
+                createAnnotator={createAnnotator}
+                compact={position < compactBefore}
                 previewImage={previewImage}
               />
             );
@@ -922,7 +976,6 @@ const Turn = memo(function Turn({
   waitingForAttention = false,
   waitingCallIds,
   annotation,
-  renderText,
   previewImage,
   editDisabled,
   onEditPrompt,
@@ -963,7 +1016,6 @@ const Turn = memo(function Turn({
                 waitingForAttention={waitingForAttention}
                 waitingCallIds={waitingCallIds}
                 annotation={annotation}
-                renderText={renderText}
                 previewImage={previewImage}
                 collapseCommand={collapseCommand}
                 initialOpen={epochOpen}
@@ -1225,6 +1277,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const stickToBottom = useRef(true);
   const pendingScrollAdjustRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
   const totalItems = timeline?.items.length ?? 0;
+  const firstFrame = visibleBudget(timeline, totalItems, true);
   const remoteOlderCount = timeline?.olderItemCount ?? 0;
   const knownTotalItems = totalItems + remoteOlderCount;
   const [loadingOlderSessionId, setLoadingOlderSessionId] = useState<string | null>(null);
@@ -1236,15 +1289,15 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     prevOlderCount: number;
   }>({
     sessionId,
-    count: FRAME_ITEMS,
+    count: firstFrame,
     prevTotal: totalItems,
     prevOlderCount: remoteOlderCount,
   });
-  let effectiveVisibleCount = visibleState.sessionId === sessionId ? visibleState.count : FRAME_ITEMS;
+  let effectiveVisibleCount = visibleState.sessionId === sessionId ? visibleState.count : firstFrame;
   if (visibleState.sessionId !== sessionId) {
     setVisibleState({
       sessionId,
-      count: FRAME_ITEMS,
+      count: firstFrame,
       prevTotal: totalItems,
       prevOlderCount: remoteOlderCount,
     });
@@ -1261,24 +1314,27 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     // 先頭の表示ターンが押し出されないよう表示枠を広げる。
     const shouldExpand =
       olderPrepended || (delta > 0 && visibleState.prevTotal > 0 && !stickToBottom.current && totalItems > visibleState.count);
-    const nextCount = shouldExpand ? visibleState.count + delta : visibleState.count;
+    const nextCount = visibleState.prevTotal === 0 ? firstFrame
+      : shouldExpand ? visibleState.count + delta : visibleState.count;
     effectiveVisibleCount = nextCount;
     setVisibleState({ sessionId, count: nextCount, prevTotal: totalItems, prevOlderCount: remoteOlderCount });
   }
   const localHiddenCount = Math.max(0, totalItems - effectiveVisibleCount);
-  const expanding = localHiddenCount > 0 && effectiveVisibleCount < INITIAL_VISIBLE_ITEMS;
+  const target = visibleBudget(timeline, totalItems);
+  const expanding = localHiddenCount > 0 && effectiveVisibleCount < target;
+  const nextFrame = expanding ? Math.min(target, effectiveVisibleCount + visibleBudget(timeline, localHiddenCount, true)) : 0;
   useLayoutEffect(() => {
     if (!expanding) return;
     const frame = requestAnimationFrame(() => {
       startTransition(() => {
         setVisibleState((prev) => {
           if (prev.sessionId !== sessionId || prev.count !== effectiveVisibleCount) return prev;
-          return { ...prev, count: Math.min(INITIAL_VISIBLE_ITEMS, prev.count + FRAME_ITEMS) };
+          return { ...prev, count: nextFrame };
         });
       });
     });
     return () => cancelAnimationFrame(frame);
-  }, [sessionId, expanding, effectiveVisibleCount]);
+  }, [sessionId, expanding, effectiveVisibleCount, nextFrame]);
   const totalHiddenCount = localHiddenCount + remoteOlderCount;
   const visibleItems = useMemo(() => {
     if (!timeline) return [];
@@ -1302,7 +1358,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       }
       setVisibleState((prev) => ({
         sessionId,
-        count: (prev.sessionId === sessionId ? prev.count : INITIAL_VISIBLE_ITEMS) + OLDER_ITEMS_CHUNK,
+        count: effectiveVisibleCount + visibleBudget(timeline, localHiddenCount),
         prevTotal: prev.sessionId === sessionId ? prev.prevTotal : totalItems,
         prevOlderCount: prev.sessionId === sessionId ? prev.prevOlderCount : remoteOlderCount,
       }));
@@ -1317,7 +1373,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       .finally(() => {
         setLoadingOlderSessionId((prev) => (prev === sessionId ? null : prev));
       });
-  }, [localHiddenCount, remoteOlderCount, loadingOlder, sessionId, totalItems, store]);
+  }, [localHiddenCount, remoteOlderCount, loadingOlder, sessionId, totalItems, store, timeline, effectiveVisibleCount]);
   const latestTurnId = useMemo(() => findLatestTurnId(timeline), [timeline]);
   const waitingCallIds = useMemo(() => {
     const ids = new Set<string>();
@@ -1596,19 +1652,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     onFileSizeExceeded: reportTooLarge,
   });
 
-  const renderText = useCallback<RenderText>(
-    (text, running) => (
-      <AnnotatedMessageText
-        inline
-        text={text}
-        running={running}
-        annotation={annotation}
-        projectId={glossaryProjectId}
-        sessionId={glossarySessionId}
-      />
-    ),
-    [annotation, glossaryProjectId, glossarySessionId],
-  );
   const previewImage = useCallback<PreviewImage>(
     (path) => connection.callRpc("fs.preview_image", { workspace_id: workspaceId ?? "", session_id: sessionId, path }),
     [connection, workspaceId, sessionId],
@@ -2196,7 +2239,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                     waitingForAttention={item.turnId === latestTurnId && waitingForAttention}
                     waitingCallIds={item.turnId === latestTurnId ? waitingCallIds : undefined}
                     annotation={annotation}
-                    renderText={renderText}
                     previewImage={previewImage}
                     editDisabled={composerDisabled}
                     onEditPrompt={editPrompt}
@@ -2215,7 +2257,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                   turn={optimisticTurn}
                   turnLive
                   annotation={annotation}
-                  renderText={renderText}
                   previewImage={previewImage}
                   editDisabled={composerDisabled}
                   onEditPrompt={editPrompt}

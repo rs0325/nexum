@@ -14,7 +14,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import type { SessionTimeline, TurnView } from "../core-store";
-import { annotateMessageText, createGlossaryTermMatcher, type GlossaryTermMatcher } from "./annotator";
+import { annotateMessageText, createGlossaryTermMatcher, MAX_ANNOTATIONS_PER_PART, type GlossaryTermMatcher } from "./annotator";
 import { extractConversationTerms } from "./extractor";
 import { glossaryLanguage, useGlossaryState, useGlossaryStore } from "./glossaryStore";
 import { createGlossaryResolver, type GlossaryResolver } from "./resolver";
@@ -120,8 +120,20 @@ const TERM_SELECTOR = ".nx-glossary-term";
 const HOVER_OPEN_MS = 140;
 const LEAVE_GRACE_MS = 180;
 
-function renderSegments(text: string, offset: number, annotation: GlossaryAnnotation): ReactNode[] {
-  return annotateMessageText(text, annotation).map((segment) => {
+/** 本文の描画ごとに作り、表セルを含む全断片で上限を共有する。 */
+export function createInlineAnnotator(annotation: GlossaryAnnotation) {
+  let remaining = MAX_ANNOTATIONS_PER_PART;
+  return (text: string) => {
+    if (!remaining || !/[a-z0-9]/i.test(text)) return text;
+    const nodes = renderSegments(text, 0, annotation, remaining);
+    if (nodes.length === 1 && typeof nodes[0] === "string") return text;
+    for (const node of nodes) if (typeof node !== "string") remaining--;
+    return <span className="message-body">{nodes}</span>;
+  };
+}
+
+function renderSegments(text: string, offset: number, annotation: GlossaryAnnotation, remaining?: number): ReactNode[] {
+  return annotateMessageText(text, annotation, remaining).map((segment) => {
     if (segment.kind === "text") return segment.text;
     const start = offset + segment.start;
     const source = segment.registered ? annotation.resolver.resolve(segment.text).source : "unregistered_candidate";

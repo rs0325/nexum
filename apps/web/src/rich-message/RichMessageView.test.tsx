@@ -31,6 +31,52 @@ vi.mock("mermaid", () => ({
 
 const writeTextMock = vi.fn<(text: string) => Promise<void>>();
 
+describe("長大本文の表示範囲", () => {
+  it("段階展開でも全文を解析せず、コピーと分割表示は末尾まで保持する", async () => {
+    const text = "# 見出し\n" + "0123456789abcde\n".repeat(31_500) + "終端";
+    const lexer = vi.spyOn(marked, "lexer");
+    try {
+      const { container } = render(<RichMessageView text={text} />);
+      expect(lexer.mock.calls[0][0].split("\n")).toHaveLength(201);
+      expect(container.textContent).not.toContain("終端");
+      fireEvent.click(screen.getByText("Markdown コピー"));
+      expect(writeTextMock).toHaveBeenCalledWith(text);
+      fireEvent.click(screen.getByText("テキストコピー"));
+      expect(writeTextMock).toHaveBeenCalledWith(text.slice(2));
+      fireEvent.click(screen.getByText("続きを表示"));
+      expect(lexer.mock.calls.at(-1)![0].split("\n")).toHaveLength(601);
+      fireEvent.click(screen.getByText("全文を表示"));
+      const chunks = () => Array.from(container.querySelectorAll(".rm-chunk"), (el) => el.textContent!);
+      expect(chunks().join("")).toBe(text);
+      expect(chunks().every((chunk) => chunk.length <= 16_000 && chunk.split("\n").length <= 201)).toBe(true);
+      fireEvent.click(screen.getByText("生テキスト"));
+      expect(chunks().join("")).toBe(text);
+      expect(lexer.mock.calls.every(([source]) => source.length <= 36_000)).toBe(true);
+      await act(async () => {});
+    } finally {
+      lexer.mockRestore();
+    }
+  });
+
+  it.each(["mermaid", "html", "css", "csv", "tsv"])("%s の切断部分を通常コードで表示する", (lang) => {
+    const text = "  ~~~~" + lang + "\n" + "データ\n".repeat(300) + "最新\n~~~~";
+    const { container, rerender } = render(<RichMessageView text={text} />);
+    expect(container.querySelector(".rm-code-block")).toBeTruthy();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.textContent).not.toContain("最新");
+    rerender(<RichMessageView text={text} running />);
+    expect(container.querySelector(".rm-code-block")?.textContent).toContain("最新");
+  });
+
+  it("長い単一行のサロゲートペアを分断しない", () => {
+    const text = "あ".repeat(11_999) + "🌸" + "い".repeat(11_999);
+    const { container, rerender } = render(<RichMessageView text={text} />);
+    expect(container.querySelector(".rm-body")?.textContent).toBe("あ".repeat(11_999));
+    rerender(<RichMessageView text={text} running />);
+    expect(container.querySelector(".rm-body")?.textContent).toBe("い".repeat(11_999));
+  });
+});
+
 it("段落内の単一改行を表示する", () => {
   const { container } = render(<RichMessageView text={"前半\n後半"} defaultMode="preview" />);
   const p = container.querySelector("p");

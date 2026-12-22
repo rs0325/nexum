@@ -325,7 +325,12 @@ export interface AnnotateOptions {
  * Stage B: 保護スパン以外から辞書登録語（最長一致）と、`highlightUnknownAcronyms` 時は未登録の大文字略語候補を
  * ASCII Run 境界規則で検出し、表示用セグメント列へ分割する。1 パートの注釈は `MAX_ANNOTATIONS_PER_PART` 件まで。
  */
-export function annotateMessageText(text: string, { matcher, highlightUnknownAcronyms }: AnnotateOptions): GlossarySegment[] {
+export function annotateMessageText(
+  text: string,
+  { matcher, highlightUnknownAcronyms }: AnnotateOptions,
+  remaining = MAX_ANNOTATIONS_PER_PART,
+): GlossarySegment[] {
+  const limit = Math.min(remaining, MAX_ANNOTATIONS_PER_PART);
   const segments: GlossarySegment[] = [];
   let plainStart = 0;
   let count = 0;
@@ -339,13 +344,13 @@ export function annotateMessageText(text: string, { matcher, highlightUnknownAcr
 
   const pathChainInfo = createPathChainCheck(text);
   for (const span of splitProtectedSpans(text)) {
-    if (count >= MAX_ANNOTATIONS_PER_PART) break;
+    if (count >= limit) break;
     if (span.kind === "protected") continue;
     const spanEnd = span.start + span.text.length;
     const headings = highlightUnknownAcronyms ? allCapsHeadingRanges(text, span.start, spanEnd) : [];
     let heading = 0;
     let i = span.start;
-    while (i < spanEnd && count < MAX_ANNOTATIONS_PER_PART) {
+    while (i < spanEnd && count < limit) {
       const word = isAsciiWord(text[i]);
       if (!leftBoundaryOk(text, i, pathChainInfo)) {
         i += 1;

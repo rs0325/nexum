@@ -1,4 +1,5 @@
 import { marked, type Token, type Tokens } from "marked";
+import { exceedsSafeSize } from "./messageWindow";
 
 /** クリップボードへテキストを書き込む。失敗時は例外を投げず false を返す。 */
 export async function copyToClipboard(text: string): Promise<boolean> {
@@ -265,6 +266,20 @@ function blockTokensToPlainText(tokens: Token[]): string {
 
 /** Markdown 文字列を整形済みのプレーンテキストへ変換する。 */
 export function markdownToPlainText(markdown: string): string {
+  if (exceedsSafeSize(markdown)) {
+    // 巨大本文では行頭の装飾とフェンスだけを除き、コードの内容は保持する。
+    let marker = "";
+    return markdown.replace(/^ {0,3}(?:([`~]{3,})([^\n]*)|(?:#{1,6}|>|[-+*])[ \t]+)/gm,
+      (prefix, fence: string | undefined, info: string) => {
+        if (!marker) {
+          if (fence) marker = fence;
+          return "";
+        }
+        if (!fence?.startsWith(marker) || info.trim()) return prefix;
+        marker = "";
+        return "";
+      });
+  }
   const tokens = marked.lexer(markdown, { gfm: true, breaks: false });
   return blockTokensToPlainText(tokens);
 }
