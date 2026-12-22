@@ -23,7 +23,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { useCore, useCoreState } from "../core-store";
+import { useCore, useCoreState, type CoreState, type SessionTimeline } from "../core-store";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import type { RemoteToolTab } from "../modals/RemoteToolsModal";
 import {
@@ -36,7 +36,7 @@ import type { ContextMenuItem } from "./ContextMenu";
 import { Icon } from "./icons";
 import { ModelIcon } from "./ModelIcon";
 import { PathPickerInput } from "./PathPickerInput";
-import { isBlockingPendingAttention, sessionTone } from "./sessionTone";
+import { isBlockingPendingAttention, sessionTone, type SessionTone } from "./sessionTone";
 import { useAction } from "./useAction";
 import "./sidebar-v15.css";
 import "./sidebar.css";
@@ -79,6 +79,36 @@ export type DropPosition = "before" | "after" | "inside";
 const DRAG_MIME = "application/x-nexum-sidebar";
 const PEER_COLLAPSE_KEY = "nexum.sidebar.peerCollapsed";
 const NO_PEER_SESSIONS: PeerSessionRecord[] = [];
+const EMPTY_LEASE_WAIT_SESSIONS: ReadonlySet<string> = new Set();
+
+function isLeaseWaitingTimeline(timeline: SessionTimeline | undefined): boolean {
+  const items = timeline?.items;
+  if (!items) return false;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.type === "turn") {
+      const turn = timeline.turns[item.turnId];
+      return Boolean(turn?.running && turn.leases.length > 0);
+    }
+  }
+  return false;
+}
+
+function sidebarSessionTone(session: SessionSummary, leaseWaiting: boolean, hasPendingAttention: boolean): SessionTone {
+  if (session.status === "running" && leaseWaiting) return "lease-wait";
+  return sessionTone(session, undefined, hasPendingAttention);
+}
+
+/** 稼働中セッションの経過時間だけを 1 秒ごとに再描画するリーフコンポーネント。 */
+function RunningDuration({ startedAt }: { startedAt: number }) {
+  const { t } = useTranslation();
+  const now = useNow(1000);
+  return (
+    <span className="nx-sb-running">
+      {t("sidebar.workingFor", { defaultValue: "作業中 {{time}}", time: formatDuration(now - startedAt) })}
+    </span>
+  );
+}
 const PEER_STATUS_LABELS: Record<PeerMemberStatus, string> = {
   online: "peerGroup.sidebarPeerOnline",
   connecting: "peerGroup.sidebarPeerConnecting",
@@ -264,11 +294,10 @@ function InlineRename({ value, onCommit, onCancel }: { value: string; onCommit: 
   );
 }
 
-/** 稼働中は `作業中 01:23`、それ以外は最終出力・更新からの経過時間を示す。 */
+/** 非稼働セッションの最終出力・更新からの経過時間ラベルを返す。 */
 function useTimeLabels() {
   const { t, i18n } = useTranslation();
   return {
-    working: (ms: number) => t("sidebar.workingFor", { defaultValue: "作業中 {{time}}", time: formatDuration(ms) }),
     elapsed: (ms: number) => {
       const minutes = Math.floor(ms / 60_000);
       if (minutes < 1) return t("sidebar.justNow", { defaultValue: "たった今" });
@@ -338,7 +367,37 @@ export function Sidebar({
   const activeId = useCoreState((s) => s.activeWorkspaceId);
   const projects = useCoreState((s) => s.projects);
   const sessionMap = useCoreState((s) => s.sessions);
-  const timelines = useCoreState((s) => s.sessionTurns);
+  const selectLeaseWaitSessions = useMemo(() => {
+    let lastTurns: Record<string, SessionTimeline> | null = null;
+    let lastSet: ReadonlySet<string> = EMPTY_LEASE_WAIT_SESSIONS;
+    return (state: CoreState): ReadonlySet<string> => {
+      if (state.sessionTurns === lastTurns) return lastSet;
+      lastTurns = state.sessionTurns;
+      let next: Set<string> | null = null;
+      for (const id in state.sessionTurns) {
+        if (isLeaseWaitingTimeline(state.sessionTurns[id])) {
+          (next ??= new Set()).add(id);
+        }
+      }
+      if (!next) {
+        lastSet = EMPTY_LEASE_WAIT_SESSIONS;
+        return lastSet;
+      }
+      if (next.size === lastSet.size) {
+        let same = true;
+        for (const id of next) {
+          if (!lastSet.has(id)) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return lastSet;
+      }
+      lastSet = next;
+      return lastSet;
+    };
+  }, []);
+  const leaseWaitSessions = useCoreState(selectLeaseWaitSessions);
   const attentionItems = useCoreState((s) => s.attentionItems);
   const drivers = useCoreState((s) => s.drivers);
   const peerDriversByPeer = useCoreState((s) => s.peerDriversByPeer);
@@ -380,10 +439,9 @@ export function Sidebar({
     }
     return set;
   }, [attentionItems, peerGroup]);
-  const hasRunning =
-    sessions.some((s) => s.status === "running" && !blockingAttentionSessions.has(s.session_id)) ||
-    peerSessions.some((r) => r.session.status === "running" && !blockingAttentionSessions.has(r.session.session_id));
-  const now = useNow(sessions.length + peerSessions.length === 0 ? null : hasRunning ? 1000 : 30_000);
+  const hasIdle =
+    sessions.some((s) => s.status !== "running") || peerSessions.some((r) => r.session.status !== "running");
+  const now = useNow(hasIdle ? 30_000 : null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const closeProjectModal = useCallback(() => setEditingProject(null), []);
 
@@ -746,7 +804,11 @@ export function Sidebar({
 
   const restartSession = (session: SessionSummary) => {
     if (restartingIds.has(session.session_id)) return;
-    const tone = sessionTone(session, timelines[session.session_id], blockingAttentionSessions.has(session.session_id));
+    const tone = sidebarSessionTone(
+      session,
+      leaseWaitSessions.has(session.session_id),
+      blockingAttentionSessions.has(session.session_id),
+    );
     const needsConfirm =
       tone === "running" ||
       tone === "attention" ||
@@ -963,7 +1025,11 @@ export function Sidebar({
   // --- 描画 ---------------------------------------------------------------------
 
   const renderSession = (group: SidebarGroup, session: SessionSummary) => {
-    const tone = sessionTone(session, timelines[session.session_id], blockingAttentionSessions.has(session.session_id));
+    const tone = sidebarSessionTone(
+      session,
+      leaseWaitSessions.has(session.session_id),
+      blockingAttentionSessions.has(session.session_id),
+    );
     const modelMeta = sessionModelMeta(session);
     const pending = pendingBySession.get(session.session_id) ?? 0;
     const workspace = workspaces[session.workspace_id];
@@ -1035,7 +1101,7 @@ export function Sidebar({
                       {t("sessionStatus.lease-wait")}
                     </span>
                   ) : (
-                    <span className="nx-sb-running">{labels.working(now - startedAt)}</span>
+                    <RunningDuration startedAt={startedAt} />
                   )
                 ) : (
                   <time className="nx-sb-elapsed" dateTime={new Date(lastActivity).toISOString()} title={labels.exact(lastActivity)}>
@@ -1207,7 +1273,11 @@ export function Sidebar({
   ];
 
   const renderPeerSession = ({ peer_id, session }: PeerSessionRecord) => {
-    const tone = sessionTone(session, timelines[session.session_id], blockingAttentionSessions.has(session.session_id));
+    const tone = sidebarSessionTone(
+      session,
+      leaseWaitSessions.has(session.session_id),
+      blockingAttentionSessions.has(session.session_id),
+    );
     const modelMeta = sessionModelMeta(session, peer_id);
     const pending = peerPending.get(session.session_id) ?? 0;
     const workspaceLabel = peerWorkspaceNames.get(`${peer_id}:${session.workspace_id}`);
@@ -1254,7 +1324,7 @@ export function Sidebar({
                       {t("sessionStatus.lease-wait")}
                     </span>
                   ) : (
-                    <span className="nx-sb-running">{labels.working(now - startedAt)}</span>
+                    <RunningDuration startedAt={startedAt} />
                   )
                 ) : (
                   <time className="nx-sb-elapsed" dateTime={new Date(lastActivity).toISOString()} title={labels.exact(lastActivity)}>

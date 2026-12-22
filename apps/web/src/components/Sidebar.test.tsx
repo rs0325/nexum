@@ -8,6 +8,7 @@ import type {
   WorkspaceRecord,
   WsServerEnvelope,
 } from "@nexum/rpc-types";
+import { Profiler } from "react";
 import { act, cleanup, createEvent, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoreProvider, CoreStore } from "../core-store";
@@ -1366,5 +1367,98 @@ describe("Sidebar PC グループ", () => {
     fireEvent.contextMenu(card("Refactor api"));
     const retryItem = await screen.findByRole("menuitem", { name: "ランタイムを再起動" });
     expect((retryItem as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("他セッションの text_delta と 1 秒経過で Sidebar 本体を再レンダーせず、lease-wait 変化時のみ更新する", async () => {
+    const fake = fakeRpc({
+      "session.events": () => ({ events: [], has_more: false }),
+    });
+    const store = new CoreStore(fake.rpc);
+    store.onEnvelope(connected(1));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    await act(async () => {
+      await store.ensureSessionEvents("s1");
+      await store.ensureSessionEvents("s2");
+    });
+
+    const onRender = vi.fn();
+    render(
+      <CoreProvider value={{ store, connection: { callRpc: fake.rpc } as unknown as DaemonConnection }}>
+        <Profiler id="sidebar" onRender={onRender}>
+          <Sidebar onOpen={vi.fn()} />
+        </Profiler>
+      </CoreProvider>,
+    );
+    await screen.findByText("develop");
+    expect(within(card("Fix login")).getByText("作業中 01:23")).toBeTruthy();
+
+    // 初期描画後のカウントをリセット
+    onRender.mockClear();
+
+    // 他セッションの text_delta は sessionTurns を更新するが Sidebar 本体は再レンダーしない
+    const turnsBefore = store.getState().sessionTurns;
+    act(() => {
+      store.onEnvelope({
+        seq_id: 2,
+        timestamp_ms: NOW + 100,
+        event: {
+          type: "agent_event",
+          session_id: "s2",
+          event: { kind: "text_delta", turn_id: "t1", delta: "streaming..." },
+        },
+      });
+    });
+    expect(store.getState().sessionTurns).not.toBe(turnsBefore);
+    expect(onRender).not.toHaveBeenCalled();
+
+    // 1 秒経過で稼働中セッションの時計は更新されるが、Sidebar 本体の再レンダーは起きない
+    const getStateSpy = vi.spyOn(store, "getState");
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(within(card("Fix login")).getByText("作業中 01:24")).toBeTruthy();
+    expect(getStateSpy).not.toHaveBeenCalled();
+    getStateSpy.mockRestore();
+
+    // 実行中セッションが lease_required を受けると lease-wait 表示へ更新される
+    act(() => {
+      store.onEnvelope({
+        seq_id: 3,
+        timestamp_ms: NOW + 1100,
+        event: {
+          type: "agent_event",
+          session_id: "s1",
+          event: { kind: "turn_started", turn_id: "t-lease" },
+        },
+      });
+    });
+    onRender.mockClear();
+    act(() => {
+      store.onEnvelope({
+        seq_id: 4,
+        timestamp_ms: NOW + 1200,
+        event: {
+          type: "agent_event",
+          session_id: "s1",
+          event: { kind: "lease_required", turn_id: "t-lease", target_id: "srv-1", os_user: "deploy", scope: "exec" },
+        },
+      });
+    });
+    expect(onRender).toHaveBeenCalled();
+    expect(within(card("Fix login")).getByText("リース待ち")).toBeTruthy();
+
+    // turn_finished で lease-wait が解除される
+    act(() => {
+      store.onEnvelope({
+        seq_id: 5,
+        timestamp_ms: NOW + 1300,
+        event: {
+          type: "agent_event",
+          session_id: "s1",
+          event: { kind: "turn_finished", turn_id: "t-lease", stop_reason: "completed" },
+        },
+      });
+    });
+    expect(within(card("Fix login")).queryByText("リース待ち")).toBeNull();
   });
 });

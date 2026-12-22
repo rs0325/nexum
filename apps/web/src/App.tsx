@@ -393,8 +393,9 @@ function HydrationErrorNotice({ connection }: { connection: DaemonConnection }) 
 }
 
 /** 初期ハイドレーション前に表示するデーモン接続状態ページ。 */
-function StatusPage({ connection, snapshot }: { connection: DaemonConnection; snapshot: ConnectionSnapshot }) {
+function StatusPage({ connection }: { connection: DaemonConnection }) {
   const { t, i18n } = useTranslation();
+  const snapshot = useSyncExternalStore(connection.subscribeDetail, connection.getSnapshot);
   const now = useNow(snapshot.nextRetryAt !== null);
   const unknown = t("daemon.unknown");
   const { info, config } = snapshot;
@@ -1221,7 +1222,7 @@ function CardOpacitySync() {
  */
 export function App({ connection, pairingToken = null, initialAttentionId = null }: AppProps) {
   const { t } = useTranslation();
-  const snapshot = useSyncExternalStore(connection.subscribe, connection.getSnapshot);
+  const snapshot = useSyncExternalStore(connection.subscribe, connection.getStateSnapshot);
   const store = useMemo(() => new CoreStore(connection.callRpc), [connection]);
   const sync = useSyncExternalStore(store.subscribe, () => store.getState().connectionStatus);
   const hydrated = useSyncExternalStore(store.subscribe, () => store.getState().hydrated);
@@ -1519,7 +1520,7 @@ export function App({ connection, pairingToken = null, initialAttentionId = null
               overlayOpen={closeConfirmOpen || updateOpen}
             />
           ) : (
-            <StatusPage connection={connection} snapshot={snapshot} />
+            <StatusPage connection={connection} />
           )}
           {modal?.kind === "resources" && (
             <Suspense fallback={null}>
