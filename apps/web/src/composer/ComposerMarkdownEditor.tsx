@@ -133,6 +133,22 @@ interface UndoEntry {
 const MAX_UNDO = 100;
 type CrossSelection = { anchor: number; focus: number };
 
+function rowAtPoint(surface: HTMLElement, x: number, y: number, target: EventTarget | null) {
+  const hit = document.elementFromPoint ? document.elementFromPoint(x, y) : target;
+  const row = hit instanceof Element && hit.closest(".nx-live-block");
+  const rows = surface.children;
+  if (row && row.parentElement === surface) return [...rows].indexOf(row);
+
+  let bottom = -Infinity;
+  for (let i = 0; i < rows.length; i++) {
+    const rect = rows[i].getBoundingClientRect();
+    if (y < rect.top) return y - bottom < rect.top - y ? i - 1 : i;
+    if (y <= rect.bottom && rect.height) return i;
+    bottom = rect.bottom;
+  }
+  return rows.length - 1;
+}
+
 function mirrorOffset(mirror: HTMLElement, x: number, y: number, fallback: number) {
   const point = document.caretPositionFromPoint?.(x, y);
   const range = point ? null : document.caretRangeFromPoint?.(x, y);
@@ -260,6 +276,8 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
       blocksRef.current = blocksRef.current ? reconcileLiveBlockIds(blocksRef.current, parsed) : parsed;
     }
     const blocks = live ? blocksRef.current! : [];
+    const starts = blockStarts(blocks);
+    const bodyStart = (index: number) => starts[index] + blocks[index].prefix.length;
 
     const requestSelection = (start: number, end = start) => {
       selectionRef.current = { start: Math.min(start, end), end: Math.max(start, end) };
@@ -302,12 +320,18 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
       if (!target || composingRef.current || serializeLiveBlocks(current) !== value) return;
       const from = globalOffsetToLocal(current, target.start);
       const to = globalOffsetToLocal(current, target.end);
-      const cross = from.id !== to.id;
+      // 同一行でも構文記号を含む範囲は textarea だけでは表せない。
+      const cross = from.id !== to.id ||
+        (target.start !== target.end && selectionRef.current.start < bodyStart(from.index));
       const el = textareas.current.get(to.id);
       if (!el) return;
       pendingSelection.current = null;
       if (cross || crossSelection.current) {
         crossSelection.current = cross ? { anchor: target.start, focus: target.end } : null;
+        const previous = activeId && textareas.current.get(activeId);
+        if (cross && previous && previous !== el && previous.selectionStart !== previous.selectionEnd) {
+          previous.setSelectionRange(previous.selectionStart, previous.selectionStart);
+        }
         forceRender();
       }
       activeIdRef.current = to.id;
@@ -515,7 +539,7 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
     const extendSelection = (index: number, event: KeyboardEvent<HTMLTextAreaElement>) => {
       const el = event.currentTarget;
       const backward = el.selectionDirection === "backward";
-      const base = contentStart(blocks, index);
+      const base = bodyStart(index);
       const cross = crossSelection.current;
       const anchor = cross?.anchor ?? base + (backward ? el.selectionEnd : el.selectionStart);
       const focus = cross?.focus ?? base + (backward ? el.selectionStart : el.selectionEnd);
@@ -528,13 +552,17 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
       const prev = up || left;
       const adjacent = index + (prev ? -1 : 1);
       let next = focus;
-      if (key === "Home" || key === "End") {
+      if (cross && left && index === 0 && offset === 0 && focus > 0) {
+        next = 0;
+      } else if (cross && key === "ArrowRight" && focus < base) {
+        next = base;
+      } else if (key === "Home" || key === "End") {
         if (event.ctrlKey || event.metaKey) next = left ? 0 : value.length;
         else if (left ? offset > 0 : offset < text.length) {
           if (!cross) return;
           next = left ? base : base + text.length;
         } else if (blocks[adjacent]) {
-          next = left ? contentStart(blocks, adjacent) : contentEnd(blocks, adjacent);
+          next = left ? bodyStart(adjacent) : contentEnd(blocks, adjacent);
         }
       } else if (left || right) {
         if (left ? offset > 0 : offset < text.length) {
@@ -542,7 +570,7 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
           const pair = left ? text.slice(offset - 2, offset) : text.slice(offset, offset + 2);
           next += (left ? -1 : 1) * (/^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(pair) ? 2 : 1);
         } else if (blocks[adjacent]) {
-          next = left ? contentEnd(blocks, adjacent) : contentStart(blocks, adjacent);
+          next = left ? contentEnd(blocks, adjacent) : bodyStart(adjacent);
         }
       } else if (up || key === "ArrowDown") {
         const lines = text.split("\n");
@@ -555,7 +583,7 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
         if (blocks[target]) {
           const rows = within ? lines : blocks[target].content.split("\n");
           const row = within ? line + (up ? -1 : 1) : up ? rows.length - 1 : 0;
-          next = contentStart(blocks, target) + Math.min(column, rows[row].length);
+          next = bodyStart(target) + Math.min(column, rows[row].length);
           for (let i = 0; i < row; i++) next += rows[i].length + 1;
         } else next = up ? 0 : value.length;
       } else return;
@@ -701,38 +729,61 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
       onBlur?.(event);
     };
 
-    const starts = blockStarts(blocks);
-    const handleMouseDown = (event: MouseEvent<HTMLTextAreaElement>, index: number) => {
+    const handleSurfaceMouseDown = (event: MouseEvent<HTMLDivElement>) => {
       if (disabled || event.button !== 0 || composingRef.current) return;
-      const input = event.currentTarget;
-      const surface = input.closest(".nx-md-live-blocks")!;
+      if (event.target instanceof Element && event.target.closest(".nx-live-check")) return;
+      if (!event.shiftKey) clearCrossSelection();
+      const surface = event.currentTarget;
+      const input = event.target instanceof HTMLTextAreaElement ? event.target : null;
+      const index = rowAtPoint(surface, event.clientX, event.clientY, event.target);
       const active = blocks.findIndex((b) => textareas.current.get(b.id) === document.activeElement);
-      const shift = event.shiftKey && (crossSelection.current || (active >= 0 && active !== index));
+      const shift = event.shiftKey && (crossSelection.current || (active >= 0 && (!input || active !== index)));
       let anchor = crossSelection.current?.anchor;
       if (shift && anchor == null) {
         const el = textareas.current.get(blocks[active].id)!;
-        anchor = contentStart(blocks, active) + (el.selectionDirection === "backward" ? el.selectionEnd : el.selectionStart);
+        const local = el.selectionDirection === "backward" ? el.selectionEnd : el.selectionStart;
+        const { start, end } = selectionRef.current;
+        // ガターを単クリックした直後は本文先頭と記号先頭が同じローカル位置になる。
+        anchor = local === 0 && start === end && start === starts[active]
+          ? start
+          : bodyStart(active) + local;
       }
-      const update = (target: number, x: number, y: number) => {
-        anchor ??= contentStart(blocks, index) + (input.selectionDirection === "backward" ? input.selectionEnd : input.selectionStart);
+      const offsetAt = (target: number, x: number, y: number) => {
         if (!dragging.current) {
           dragging.current = true;
           flushSync(forceRender);
         }
         const block = blocks[target];
         const mirror = textareas.current.get(block.id)!.parentElement!.querySelector<HTMLElement>(".nx-live-mirror")!;
-        const base = starts[target] + block.prefix.length;
-        const offset = mirrorOffset(mirror, x, y, base < anchor ? 0 : block.content.length);
-        requestSelection(anchor, base + offset);
+        const base = bodyStart(target);
+        const rect = mirror.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) {
+          const code = block.kind === "code_fence";
+          if (y < rect.top) return code ? base : starts[target];
+          if (y > rect.bottom) return base + block.content.length;
+          if (x < rect.left) {
+            const lineHeight = parseFloat(getComputedStyle(mirror).lineHeight) || rect.height;
+            if (!code && y < rect.top + lineHeight) return starts[target];
+            x = rect.left + 1;
+          } else if (x > rect.right) x = rect.right - 1;
+          y = Math.max(rect.top + 1, Math.min(y, rect.bottom - 1));
+          return base + mirrorOffset(mirror, x, y, x < rect.left + rect.width / 2 ? 0 : block.content.length);
+        }
+        return base + mirrorOffset(mirror, x, y, anchor != null && base < anchor ? 0 : block.content.length);
       };
       const move = (e: globalThis.MouseEvent) => {
-        const hit = document.elementFromPoint?.(e.clientX, e.clientY) ?? e.target;
-        const row = hit instanceof Element && hit.closest(".nx-live-block");
-        if (!row || row.parentElement !== surface) return;
-        const target = [...surface.children].indexOf(row);
-        if (target === index && !dragging.current) return;
+        anchor ??= bodyStart(index) + (input!.selectionDirection === "backward" ? input!.selectionEnd : input!.selectionStart);
+        const { clientX: x, clientY: y } = e;
+        const rect = surface.getBoundingClientRect();
+        if (y < rect.top) surface.scrollTop += y - rect.top;
+        else if (y > rect.bottom) surface.scrollTop += y - rect.bottom;
+        const target = rowAtPoint(surface, x, y, e.target);
+        if (input && target === index && !dragging.current) {
+          const field = input.getBoundingClientRect();
+          if (x >= field.left && x <= field.right && y >= field.top && y <= field.bottom) return;
+        }
         e.preventDefault();
-        update(target, e.clientX, e.clientY);
+        requestSelection(anchor, offsetAt(target, x, y));
       };
       const stop = () => {
         window.removeEventListener("mousemove", move, true);
@@ -744,11 +795,16 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
           forceRender();
         }
       };
-      if (shift) {
+      if (shift || !input) {
         event.preventDefault();
-        update(index, event.clientX, event.clientY);
-        stop();
-        return;
+        const below = event.target === surface && event.clientY >= surface.lastElementChild!.getBoundingClientRect().bottom;
+        const focus = below ? value.length : offsetAt(index, event.clientX, event.clientY);
+        anchor ??= focus;
+        requestSelection(anchor, focus);
+        if (shift) {
+          stop();
+          return;
+        }
       }
       stopDrag.current = stop;
       window.addEventListener("mousemove", move, true);
@@ -756,16 +812,9 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
       window.addEventListener("blur", stop);
     };
 
-    // ブロック外の余白クリックは末尾へカーソルを置く。
-    const handleSurfaceMouseDown = (event: MouseEvent<HTMLDivElement>) => {
-      if (disabled || event.target !== event.currentTarget) return;
-      event.preventDefault();
-      requestSelection(value.length);
-    };
-
     const renderMirror = (block: LiveBlock, index: number) => {
       if (!crossSelection.current && !dragging.current) return null;
-      const base = starts[index] + block.prefix.length;
+      const base = bodyStart(index);
       const { start, end } = selectionRef.current;
       const from = Math.max(0, start - base);
       const to = Math.max(0, end - base);
@@ -784,6 +833,9 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
         key={block.id}
         className="nx-live-block"
         data-kind={block.kind}
+        data-prefix-selected={crossSelection.current && block.prefix &&
+          selectionRef.current.start <= starts[index] && selectionRef.current.end >= bodyStart(index)
+          ? "true" : undefined}
         data-level={block.level}
         data-checked={block.kind === "task_item" ? String(block.checked) : undefined}
         style={block.indent ? { marginLeft: `${block.indent.replace(/\t/g, "  ").length}ch` } : undefined}
@@ -806,7 +858,6 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
             onChange={(e) => handleBlockChange(index, e)}
             onSelect={(e) => handleBlockSelect(block.id, e.currentTarget)}
             onKeyDown={(e) => handleBlockKeyDown(index, e)}
-            onMouseDown={(e) => handleMouseDown(e, index)}
             onCopy={handleClipboard}
             onCut={handleClipboard}
             onPaste={handleClipboard}
@@ -839,9 +890,6 @@ export const ComposerMarkdownEditor = forwardRef<ComposerMarkdownEditorHandle, C
         {live ? (
           <div
             className={dragging.current ? "nx-md-live-blocks is-cross-selecting" : "nx-md-live-blocks"}
-            onMouseDownCapture={(e) => {
-              if (!e.shiftKey && e.button === 0) clearCrossSelection();
-            }}
             onMouseDown={handleSurfaceMouseDown}
           >
             {blocks.map(renderBlock)}

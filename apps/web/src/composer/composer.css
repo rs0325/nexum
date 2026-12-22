@@ -672,11 +672,19 @@
 
 .nx-live-sel {
   color: transparent;
+}
+
+.nx-live-sel,
+.nx-live-block[data-prefix-selected="true"] .nx-live-gutter {
   background: color-mix(in srgb, var(--nx-accent) 35%, transparent);
 }
 
 .nx-live-mirror + .nx-live-input {
   caret-color: transparent;
+}
+
+.nx-live-mirror + .nx-live-input::selection {
+  background: transparent;
 }
 
 .is-cross-selecting .nx-live-input {
