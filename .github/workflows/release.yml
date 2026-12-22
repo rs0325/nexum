@@ -198,6 +198,7 @@ jobs:
             --out target/tauri-brand-override.json
 
       - name: Build Tauri bundle
+        shell: bash
         working-directory: crates/nexum-desktop
         env:
           NEXUM_REQUIRE_WEB_DIST: "1"
@@ -206,11 +207,21 @@ jobs:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: >-
-          npx --yes @tauri-apps/cli@2.13.1 build
-          --target ${{ matrix.target }}
-          --bundles ${{ matrix.bundle_type }}
-          --config ../../target/tauri-brand-override.json
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            unset APPLE_CERTIFICATE
+          fi
+          if [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
+            unset APPLE_CERTIFICATE_PASSWORD
+          fi
+          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            unset APPLE_SIGNING_IDENTITY
+          fi
+          npx --yes @tauri-apps/cli@2.13.1 build \
+            --target "${{ matrix.target }}" \
+            --bundles "${{ matrix.bundle_type }}" \
+            --config ../../target/tauri-brand-override.json
 
       - name: Package macOS .dmg with bundled daemon
         if: runner.os == 'macOS'
