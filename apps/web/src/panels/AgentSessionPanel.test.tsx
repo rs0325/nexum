@@ -875,6 +875,29 @@ describe("AgentSessionPanel", () => {
       expect(prompt.value).toBe("");
     });
 
+    it("conflict で待機キューへ退避した途中送信が tool_call_completed 境界で自動的に FIFO ステアリングドレインされる", async () => {
+      const steerMock = vi
+        .fn()
+        .mockRejectedValueOnce(conflict())
+        .mockResolvedValueOnce(STEERED)
+        .mockResolvedValueOnce(STEERED);
+      const { prompt, emit, store } = await mountRunning({ "session.steer": steerMock });
+      send(prompt, "追加1");
+      send(prompt, "追加2");
+      await waitFor(() =>
+        expect(store.getState().queuedPrompts.s1?.map((item) => item.prompt)).toEqual(["追加1", "追加2"]),
+      );
+      // ランナーの遅延ロード完了を待ってからツール完了境界を通知
+      await store.getQueueRunner();
+      emit(agentEvent({ kind: "tool_call_completed", turn_id: "t1", call_id: "c1", is_error: false }));
+      await waitFor(() => expect(store.getState().queuedPrompts.s1).toBeUndefined());
+      expect(steerMock.mock.calls.map((c) => c[0])).toEqual([
+        { session_id: "s1", prompt: "追加1" },
+        { session_id: "s1", prompt: "追加1" },
+        { session_id: "s1", prompt: "追加2" },
+      ]);
+    });
+
     it.each([
       ["セッションが待機中", true],
       ["ターン終了だけが先に届いた", false],

@@ -1711,6 +1711,14 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
 
   const shouldQueue = effectivelyRunning || (latestTurnId !== undefined && timeline?.turns[latestTurnId].running);
   const sendBlocked = sendAction.pending && !shouldQueue;
+  const enqueuePromptFor = (
+    targetSessionId: string,
+    id: string,
+    text: string,
+    inputs: PromptAttachmentInput[],
+    createdAtMs: number,
+    autoDrainIfIdle = true,
+  ) => store.enqueuePrompt(targetSessionId, buildQueuedItem(id, text, inputs, createdAtMs), autoDrainIfIdle);
   const sendOrQueue = (text: string, inputs: PromptAttachmentInput[], enqueue: (autoDrainIfIdle?: boolean) => void) =>
     runSend(async () => {
       if (!(await trySend(text, inputs))) enqueue(false);
@@ -1723,7 +1731,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     retainToken: AttachmentRetainToken | null,
   ) => {
     const enqueue = (autoDrainIfIdle = true) =>
-      store.enqueuePrompt(targetSessionId, buildQueuedItem(id, text, inputs, startedAtMs), autoDrainIfIdle);
+      enqueuePromptFor(targetSessionId, id, text, inputs, startedAtMs, autoDrainIfIdle);
     const discardPending = () =>
       setPendingSteers((prev) => {
         const index = prev.findIndex((entry) => entry.id === id);
@@ -1737,7 +1745,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       // 先行の途中送信が待機キューへ退避された場合は、追い越さないよう後ろへ並べる。
       if (store.getState().queuedPrompts[targetSessionId]) {
         discardPending();
-        enqueue();
+        enqueue(false);
         return;
       }
       try {
@@ -1747,15 +1755,14 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
         discardPending();
         const state = store.getState();
         const status = selectAnySession(state, targetSessionId)?.status;
-        const current = state.sessionTurns[targetSessionId];
-        // `turn_finished` はセッション状態の更新より先に届くため、終了済みのターンを待つキューへは積まない。
-        const turnFinished = current?.turns[findLatestTurnId(current) ?? ""]?.stopReason !== undefined;
-        const conflict = failureCode(err) === "conflict";
-        if (conflict && status === "running" && !turnFinished) {
-          enqueue();
-          return;
-        }
-        if (conflict && status !== undefined && status !== "stopped") {
+        if (failureCode(err) === "conflict" && status !== undefined && status !== "stopped") {
+          const current = state.sessionTurns[targetSessionId];
+          const turnFinished = current?.turns[findLatestTurnId(current) ?? ""]?.stopReason !== undefined;
+          if (status === "running" && !turnFinished) {
+            // 次のツール完了・ターン境界で promptQueueRunner が実行中ステアリングドレインを再試行する。
+            enqueue(false);
+            return;
+          }
           if (await sendOrQueue(text, inputs, enqueue)) return;
         } else {
           await runSend(() => Promise.reject(err));
@@ -1763,7 +1770,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       }
       if (store.getState().sessionDrafts[targetSessionId]) {
         enqueue();
-        // 実行中でなければ自動送信の契機が無いため、再開操作を出す。
         if (selectAnySession(store.getState(), targetSessionId)?.status !== "running") {
           store.setQueuePaused(targetSessionId, true);
         }
@@ -1803,7 +1809,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     }
     // 推論中・起動中は待機キューへ積み、入力欄を空けて続けて書けるようにする。
     const enqueue = (autoDrainIfIdle = true) =>
-      store.enqueuePrompt(targetSessionId, buildQueuedItem(newId(), text, inputs, Date.now()), autoDrainIfIdle);
+      enqueuePromptFor(targetSessionId, newId(), text, inputs, Date.now(), autoDrainIfIdle);
     if (shouldQueue) {
       enqueue();
       clearComposer(targetSessionId);
