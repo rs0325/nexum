@@ -9,6 +9,7 @@ import type {
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getPromptSettings, resetPromptSettingsForTests } from "../composer/promptSettingsStore";
+import { resetAttachmentDraftStoreForTests } from "../composer/attachmentDraftStore";
 import {
   applyAgentEvent,
   emptyTimeline,
@@ -198,6 +199,7 @@ describe("AgentSessionPanel", () => {
     vi.useRealTimers();
     cleanup();
     localStorage.clear();
+    resetAttachmentDraftStoreForTests();
     resetPromptSettingsForTests();
     reloadKeybindsForTests();
     vi.unstubAllGlobals();
@@ -2762,6 +2764,250 @@ describe("AgentSessionPanel", () => {
       // 不正な巨大 JSON は空文字を返す
       expect(summarizeArguments(`{"content":"${largeBody}`)).toBe("");
       parseSpy.mockRestore();
+    });
+  });
+
+  describe("セッション切替時の添付ドラフト保持と ObjectURL 解放", () => {
+    it("セッション切替でアンマウント・再マウントしても未送信の添付ファイルと画像プレビューを保持し、送信完了時に revokeObjectURL する", async () => {
+      let urlSeq = 0;
+      const createObjectURL = vi.fn(() => `blob:preview-${++urlSeq}`);
+      const revokeObjectURL = vi.fn();
+      vi.stubGlobal("URL", Object.assign(URL, { createObjectURL, revokeObjectURL }));
+
+      const { prompt, callsOf, view } = await mount("claude-cli", {
+        handlers: {
+          "session.stage_attachment": (params) => {
+            const p = params as { file_name: string };
+            return {
+              attachment_id: `att-${p.file_name}`,
+              kind: p.file_name.endsWith(".png") ? "image" : "text_file",
+              display_name: p.file_name,
+              staged_path: `/data/${p.file_name}`,
+              byte_length: 4,
+            };
+          },
+        },
+      });
+
+      const fileInput = screen.getByLabelText("ファイルを添付", { selector: "input" }) as HTMLInputElement;
+      const image = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+      const text = new File(["memo"], "notes.txt", { type: "text/plain" });
+      fireEvent.change(fileInput, { target: { files: [image, text] } });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(2));
+      expect(document.querySelector("img.nx-attachment-thumb")?.getAttribute("src")).toBe("blob:preview-1");
+
+      // 別セッションへ切り替わってパネルがアンマウントされてもプレビュー URL を解放しない
+      view.unmount();
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+
+      // 同じセッションを再マウントすると添付ファイル・画像プレビューがそのまま復元される
+      const remounted = await mount("claude-cli", {
+        handlers: {
+          "session.send_turn": () => ({}),
+        },
+      });
+      expect(screen.getByText("shot.png")).toBeTruthy();
+      expect(screen.getByText("notes.txt")).toBeTruthy();
+      expect(document.querySelector("img.nx-attachment-thumb")?.getAttribute("src")).toBe("blob:preview-1");
+
+      fireEvent.change(remounted.prompt, { target: { value: "確認して" } });
+      fireEvent.click(screen.getByRole("button", { name: "送信" }));
+      await waitFor(() =>
+        expect(remounted.callsOf("session.send_turn")).toEqual([
+          {
+            session_id: "s1",
+            prompt: "確認して",
+            attachments: [
+              { source: "staged", attachment_id: "att-shot.png" },
+              { source: "staged", attachment_id: "att-notes.txt" },
+            ],
+          },
+        ]),
+      );
+      await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:preview-1"));
+      expect(revokeObjectURL).toHaveBeenCalledTimes(1);
+    });
+
+    it("同一インスタンスの sessionId 切替中も進行中のステージング結果を元のセッションへ保持し、別セッションへ混線しない", async () => {
+      let urlSeq = 0;
+      const createObjectURL = vi.fn(() => `blob:switch-${++urlSeq}`);
+      const revokeObjectURL = vi.fn();
+      vi.stubGlobal("URL", Object.assign(URL, { createObjectURL, revokeObjectURL }));
+
+      const staging = deferred<{
+        attachment_id: string;
+        kind: "image";
+        display_name: string;
+        staged_path: string;
+        byte_length: number;
+      }>();
+      let switchSession!: (id: string) => void;
+      function Switcher() {
+        const [id, setId] = useState("s1");
+        switchSession = setId;
+        return <AgentSessionPanel sessionId={id} onTitle={() => {}} />;
+      }
+
+      const { callsOf } = await mountPanel(
+        {
+          "driver.list": () => ({
+            drivers: [{ driver_id: "claude-cli", display_name: "Claude Code", capabilities: {}, availability: { available: true } }],
+          }),
+          "session.list": () => ({ sessions: [session("s1", "claude-cli"), session("s2", "claude-cli")] }),
+          "session.events": () => ({ events: [], has_more: false }),
+          "session.stage_attachment": () => staging.promise,
+          "harness.list": () => ({ harnesses: [], providers: PROVIDERS }),
+          "provider.connections.list": () => ({ providers: CONNECTIONS, checked_at_ms: 1 }),
+          "glossary.settings.get": () => ({ annotations_enabled: false }),
+          "glossary.list": () => ({ entries: [] }),
+        },
+        <Switcher />,
+      );
+
+      const image = new File([new Uint8Array([137, 80, 78, 71])], "s1-shot.png", { type: "image/png" });
+      fireEvent.change(screen.getByLabelText("ファイルを添付", { selector: "input" }), { target: { files: [image] } });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(1));
+      expect(screen.getByText("s1-shot.png")).toBeTruthy();
+
+      // ステージング完了前に同一インスタンスで s2 へ切り替える
+      act(() => switchSession("s2"));
+      expect(screen.queryByText("s1-shot.png")).toBeNull();
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+
+      // s2 表示中に s1 のステージングが完了しても s2 に表示されない
+      await act(async () => {
+        staging.resolve({
+          attachment_id: "att-s1-shot",
+          kind: "image",
+          display_name: "s1-shot.png",
+          staged_path: "/data/s1-shot.png",
+          byte_length: 4,
+        });
+      });
+      expect(screen.queryByText("s1-shot.png")).toBeNull();
+
+      // s1 に戻すと完了済みの添付とプレビューが表示され、送信可能になっている
+      act(() => switchSession("s1"));
+      expect(screen.getByText("s1-shot.png")).toBeTruthy();
+      expect(document.querySelector("img.nx-attachment-thumb")?.getAttribute("src")).toBe("blob:switch-1");
+      expect(document.querySelector(".nx-attachment-status")).toBeNull();
+    });
+
+    it("ステージング中に個別削除した添付は完了・失敗後も復活せず、セッション削除時もプレビュー URL を解放して復活させない", async () => {
+      let urlSeq = 0;
+      const createObjectURL = vi.fn(() => `blob:del-${++urlSeq}`);
+      const revokeObjectURL = vi.fn();
+      vi.stubGlobal("URL", Object.assign(URL, { createObjectURL, revokeObjectURL }));
+
+      const firstStaging = deferred<unknown>();
+      const secondStaging = deferred<unknown>();
+      let stageIndex = 0;
+      const { callsOf, emit } = await mount("claude-cli", {
+        handlers: {
+          "session.stage_attachment": () => (stageIndex++ === 0 ? firstStaging.promise : secondStaging.promise),
+        },
+      });
+
+      const fileInput = screen.getByLabelText("ファイルを添付", { selector: "input" }) as HTMLInputElement;
+      const img1 = new File([new Uint8Array([137, 80, 78, 71])], "cancel-me.png", { type: "image/png" });
+      fireEvent.change(fileInput, { target: { files: [img1] } });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(1));
+
+      // ステージング完了前に個別削除する
+      fireEvent.click(screen.getByRole("button", { name: "cancel-me.png を削除" }));
+      expect(screen.queryByText("cancel-me.png")).toBeNull();
+      expect(revokeObjectURL).toHaveBeenCalledWith("blob:del-1");
+
+      // 後からステージングが失敗しても復活・エラー表示されない
+      await act(async () => firstStaging.reject(new Error("late failure")));
+      expect(screen.queryByText("cancel-me.png")).toBeNull();
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      // 別ファイルをステージング中にセッション削除された場合も解放され復活しない
+      const img2 = new File([new Uint8Array([137, 80, 78, 71])], "session-del.png", { type: "image/png" });
+      fireEvent.change(fileInput, { target: { files: [img2] } });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(2));
+      emit({ type: "session_deleted", session_id: "s1", workspace_id: "w1" });
+      expect(revokeObjectURL).toHaveBeenCalledWith("blob:del-2");
+
+      await act(async () =>
+        secondStaging.resolve({
+          attachment_id: "att-late",
+          kind: "image",
+          display_name: "session-del.png",
+          staged_path: "/data/session-del.png",
+          byte_length: 4,
+        }),
+      );
+      expect(revokeObjectURL).toHaveBeenCalledTimes(2);
+    });
+
+    it("待機キュー投入・再編集ではプレビュー URL を維持し、背景でのキュー消化または取消で確実に revokeObjectURL する", async () => {
+      let urlSeq = 0;
+      const createObjectURL = vi.fn(() => `blob:queue-${++urlSeq}`);
+      const revokeObjectURL = vi.fn();
+      vi.stubGlobal("URL", Object.assign(URL, { createObjectURL, revokeObjectURL }));
+
+      const { prompt, callsOf, emit, view } = await mount("claude-cli", {
+        overrides: { status: "running" },
+        handlers: {
+          "driver.list": () => ({
+            drivers: [
+              {
+                driver_id: "claude-cli",
+                display_name: "Claude Code",
+                capabilities: { supports_mid_turn_steer: false },
+                availability: { available: true },
+              },
+            ],
+          }),
+          "session.stage_attachment": (params) => {
+            const p = params as { file_name: string };
+            return {
+              attachment_id: `att-${p.file_name}`,
+              kind: "image",
+              display_name: p.file_name,
+              staged_path: `/data/${p.file_name}`,
+              byte_length: 4,
+            };
+          },
+        },
+      });
+
+      const fileInput = screen.getByLabelText("ファイルを添付", { selector: "input" }) as HTMLInputElement;
+      const img = new File([new Uint8Array([137, 80, 78, 71])], "queued.png", { type: "image/png" });
+      fireEvent.change(fileInput, { target: { files: [img] } });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(1));
+
+      // 実行中にキューへ投入してもプレビュー URL は保持される
+      fireEvent.change(prompt, { target: { value: "あとで送る" } });
+      fireEvent.keyDown(prompt, { key: "Enter" });
+      expect(screen.getByRole("region", { name: "待機キュー (1)" })).toBeTruthy();
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+
+      // キューから編集へ戻してもプレビュー URL が維持される
+      fireEvent.click(screen.getByRole("button", { name: "編集" }));
+      expect(prompt.value).toBe("あとで送る");
+      expect(document.querySelector("img.nx-attachment-thumb")?.getAttribute("src")).toBe("blob:queue-1");
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+
+      // 再度キューへ投入し、パネルをアンマウントした後にターン完了で自動消化されると解放される
+      fireEvent.keyDown(prompt, { key: "Enter" });
+      view.unmount();
+      expect(revokeObjectURL).not.toHaveBeenCalled();
+
+      emit({ type: "agent_event", session_id: "s1", event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" } });
+      await waitFor(() =>
+        expect(callsOf("session.send_turn")).toEqual([
+          {
+            session_id: "s1",
+            prompt: "あとで送る",
+            attachments: [{ source: "staged", attachment_id: "att-queued.png" }],
+          },
+        ]),
+      );
+      await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:queue-1"));
+      expect(revokeObjectURL).toHaveBeenCalledTimes(1);
     });
   });
 });
