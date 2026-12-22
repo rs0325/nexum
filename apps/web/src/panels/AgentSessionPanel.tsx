@@ -3,6 +3,7 @@ import type {
   ErrorCode,
   PermissionMode,
   PromptAttachmentInput,
+  StagedAttachment,
   SessionSendTurnParams,
   WorkspaceRecord,
 } from "@nexum/rpc-types";
@@ -101,6 +102,7 @@ import {
   resolveEffectiveSessionModelEffort,
 } from "../model-meta/modelMeta";
 import { RichMessageView } from "../rich-message";
+import { LocalImagePreview, VIDEO_PATH } from "../rich-message/LocalImagePreview";
 import { copyToClipboard } from "../rich-message/clipboardFormatters";
 import { LinkActionContext, type LinkActionContextValue } from "../rich-message/RichMessageView";
 import type { PaneActions, SessionShellActions } from "../views/dockTypes";
@@ -143,6 +145,7 @@ function newId(): string {
 
 /** 途中送信し、永続化イベントがまだ届いていないユーザー発話。 */
 interface PendingSteer {
+  attachments: StagedAttachment[];
   id: string;
   sessionId: string;
   prompt: string;
@@ -419,13 +422,28 @@ function useCollapseState(command: CollapseCommand | undefined, initialOpen = tr
 }
 
 /** 送信済みのユーザープロンプト。原文のコピーと、コンポーザへ戻して編集・再送信する操作を持つ。 */
+function pendingAttachment(item: ComposerAttachmentItem): StagedAttachment {
+  return {
+    attachment_id: item.stagedId ?? item.id,
+    staged_path: item.stagedPath ?? item.hostPath ?? "",
+    display_name: item.displayName,
+    kind: item.kind,
+    mime_type: item.mimeType,
+    byte_length: item.byteLength ?? 0,
+  };
+}
+
 function UserMessage({
+  attachments,
+  previewImage,
   text,
   editDisabled,
   onEdit,
   collapseCommand,
   initialOpen = true,
 }: {
+  attachments?: StagedAttachment[];
+  previewImage: PreviewImage;
   text: string;
   editDisabled: boolean;
   onEdit: (text: string) => void;
@@ -492,6 +510,15 @@ function UserMessage({
       </div>
       <Collapsible open={open} id={bodyId} lazy>
         <div className="message-body">{text}</div>
+        {attachments?.map((file) => {
+          const path = file.staged_path;
+          const media = file.kind === "image" || file.mime_type?.startsWith("video/") || VIDEO_PATH.test(path);
+          return path && media && file.kind !== "directory" ? (
+            <LocalImagePreview key={file.attachment_id} src={path} alt={file.display_name} previewImage={previewImage} />
+          ) : (
+            <span key={file.attachment_id} className="rm-file-chip" title={path}>{file.display_name}</span>
+          );
+        })}
       </Collapsible>
     </div>
   );
@@ -521,28 +548,29 @@ export function groupTurnParts(parts: AssistantTurnPart[]): TurnSegment[] {
 /** ユーザー発話とそれに続くアシスタント出力の区間。 */
 interface TurnEpoch {
   userMessage?: string;
+  attachments?: StagedAttachment[];
   parts: AssistantTurnPart[];
   startedAtMs?: number;
 }
 
 /** 途中送信されたユーザー発話を境界に、ターンを時系列の区間へ分ける。 */
 function splitTurnEpochs(turn: TurnView, pendingSteers: PendingSteer[]): TurnEpoch[] {
-  const { userMessage, startedAtMs } = turn;
+  const { userMessage, attachments, startedAtMs } = turn;
   if (pendingSteers.length === 0 && !turn.parts.some((part) => part.kind === "user")) {
-    return [{ userMessage, startedAtMs, parts: turn.parts as AssistantTurnPart[] }];
+    return [{ userMessage, attachments, startedAtMs, parts: turn.parts as AssistantTurnPart[] }];
   }
-  let current: TurnEpoch = { userMessage, startedAtMs, parts: [] };
+  let current: TurnEpoch = { userMessage, attachments, startedAtMs, parts: [] };
   const epochs = [current];
   for (const part of turn.parts) {
     if (part.kind === "user") {
-      current = { userMessage: part.text, startedAtMs: part.startedAtMs, parts: [] };
+      current = { userMessage: part.text, attachments: part.attachments, startedAtMs: part.startedAtMs, parts: [] };
       epochs.push(current);
     } else {
       current.parts.push(part);
     }
   }
   for (const steer of pendingSteers) {
-    epochs.push({ userMessage: steer.prompt, startedAtMs: steer.startedAtMs, parts: [] });
+    epochs.push({ userMessage: steer.prompt, attachments: steer.attachments, startedAtMs: steer.startedAtMs, parts: [] });
   }
   return epochs;
 }
@@ -900,6 +928,8 @@ const Turn = memo(function Turn({
             {epoch.userMessage !== undefined && (
               <UserMessage
                 text={epoch.userMessage}
+                attachments={epoch.attachments}
+                previewImage={previewImage}
                 editDisabled={editDisabled}
                 onEdit={onEditPrompt}
                 collapseCommand={collapseCommand}
@@ -1291,6 +1321,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
         ? {
             turnId: pendingSend.tempTurnId,
             userMessage: pendingSend.prompt,
+            attachments: pendingSend.attachments.map((input) => pendingAttachment(describeAttachmentInput(attachmentDraft, input))),
             parts: [],
             toolCalls: {},
             attention: [],
@@ -1299,7 +1330,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
             startedAtMs: pendingSend.startedAtMs,
           }
         : null,
-    [pendingSend, sendInFlight],
+    [pendingSend, sendInFlight, attachmentDraft],
   );
   const glossary = useGlossaryStore();
   const glossaryAnchor = useGlossaryAnchor();
@@ -1447,6 +1478,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
             updateSessionAttachment(targetSessionId, id, {
               staging: false,
               stagedId: staged.attachment_id,
+              stagedPath: staged.staged_path,
+              mimeType: staged.mime_type,
               kind: staged.kind,
             }),
           (err: unknown) => {
@@ -1792,6 +1825,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     // 途中送信に対応するドライバーの実行中ターンへは即時に送る。先に待機中のプロンプトがあれば追い越さない。
     if (running && !sendInFlight && supportsMidTurnSteer && queue.length === 0) {
       const item: PendingSteer = {
+        attachments: savedAttachments.filter((file) => !file.error).map(pendingAttachment),
         id: newId(),
         sessionId: targetSessionId,
         prompt: text,

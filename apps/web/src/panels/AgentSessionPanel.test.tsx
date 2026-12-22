@@ -258,6 +258,27 @@ describe("AgentSessionPanel", () => {
     expect(document.activeElement).toBe(prompt);
   });
 
+  it("履歴の通常送信と途中送信で画像・動画・ファイルを表示する", async () => {
+    const preview = vi.fn(({ path }: { path: string }) => ({
+      mime_type: path.endsWith(".png") ? "image/png" : "video/mp4", data_base64: "AQ==", byte_length: 1,
+    }));
+    const file = { attachment_id: "a", display_name: "a.png", staged_path: "\\\\?\\C:\\docs\\a.png", kind: "image" as const, byte_length: 1 };
+    await mount("claude-cli", {
+      events: [
+        persisted(1, { kind: "user_message", turn_id: "t1", content: "画像", attachments: [file] }),
+        persisted(2, { kind: "user_message", turn_id: "t1", content: "動画", attachments: [
+          { ...file, attachment_id: "b", kind: "binary_file", display_name: "b.mp4", staged_path: "./b.mp4" },
+          { ...file, attachment_id: "c", kind: "text_file", display_name: "c.txt", staged_path: "./c.txt" },
+        ] }),
+      ],
+      handlers: { "fs.preview_image": (p) => preview(p as { path: string }) },
+    });
+    await screen.findByAltText("a.png");
+    expect(preview).toHaveBeenCalledWith(expect.objectContaining({ path: "C:\\docs\\a.png" }));
+    await waitFor(() => expect(document.querySelector('[data-role="user"] video[controls]')).toBeTruthy());
+    expect(screen.getByText("c.txt")).toBeTruthy();
+  });
+
   it("送信済みプロンプトを個別に折りたたみ、1 行要約を出してもコピー・編集は開閉に影響しない", async () => {
     const writeText = vi.fn(async () => {});
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
@@ -560,7 +581,7 @@ describe("AgentSessionPanel", () => {
     fireEvent.change(prompt, { target: { value: "見て" } });
     await waitFor(() => expect(send().disabled).toBe(false));
     fireEvent.click(send());
-    expect(screen.queryByText("notes.txt")).toBeNull();
+    expect(screen.getByText("notes.txt").closest('[data-role="user"]')).toBeTruthy();
     await act(async () => sending.reject(new Error("send failed")));
     await waitFor(() => expect(prompt.value).toBe("見て"));
     expect(screen.getByText("notes.txt")).toBeTruthy();

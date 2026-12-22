@@ -1,4 +1,4 @@
-import type { AttentionKind, NormalizedAgentEvent, TurnStopReason } from "@nexum/rpc-types";
+import type { AttentionKind, NormalizedAgentEvent, StagedAttachment, TurnStopReason } from "@nexum/rpc-types";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 
 export type ToolCallStatus = "running" | "ok" | "error" | "cancelled" | "incomplete";
@@ -25,7 +25,7 @@ export type AssistantTurnPart =
   | ({ kind: "tool"; callId: string } & PartTiming);
 
 /** ターン内の表示順を保つ断片。`user` は実行中に途中送信されたユーザー発話。 */
-export type TurnPart = AssistantTurnPart | ({ kind: "user"; text: string } & PartTiming);
+export type TurnPart = AssistantTurnPart | ({ kind: "user"; text: string; attachments?: StagedAttachment[] } & PartTiming);
 
 /** ターン内の要対応通知。旧イベントには `kind` / `title` / `description` がない。 */
 export interface AttentionNotice {
@@ -55,6 +55,7 @@ export interface ContextUsage {
 export interface TurnView {
   turnId: string;
   userMessage?: string;
+  attachments?: StagedAttachment[];
   parts: TurnPart[];
   toolCalls: Record<string, ToolCallView>;
   attention: AttentionNotice[];
@@ -234,8 +235,10 @@ export function applyAgentEventsBatch(
         break;
       case "user_message": {
         const cow = ensureTurn(event.turn_id);
-        if (cow.turn.userMessage === undefined && cow.turn.parts.length === 0) cow.turn.userMessage = event.content;
-        else ensureParts(cow).push({ kind: "user", text: event.content, ...timing(at) });
+        if (cow.turn.userMessage === undefined && cow.turn.parts.length === 0) {
+          cow.turn.userMessage = event.content;
+          cow.turn.attachments = event.attachments;
+        } else ensureParts(cow).push({ kind: "user", text: event.content, attachments: event.attachments, ...timing(at) });
         break;
       }
       case "turn_started": {

@@ -291,6 +291,22 @@ describe("RichMessageView", () => {
     expect(container.querySelector("img")).toBeNull();
   });
 
+  it("ローカル動画だけを再生し、破棄時に URL を解放する", async () => {
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const previewImage = vi.fn().mockResolvedValue({ mime_type: "video/mp4", data_base64: "AQ==" });
+    const { container, unmount } = render(
+      <RichMessageView text={"![動画](./a.mp4)\n\n[録画](./b.mp4)\n\n![外部](https://example.org/movie.mp4)"} previewImage={previewImage} />,
+    );
+    await waitFor(() => expect(container.querySelectorAll("video[controls]")).toHaveLength(2));
+    expect(container.querySelector("a[href='https://example.org/movie.mp4']")).toBeTruthy();
+    expect(container.querySelector("img")).toBeNull();
+    expect(previewImage).toHaveBeenCalledTimes(2);
+    const urls = Array.from(container.querySelectorAll("video"), (v) => v.src);
+    unmount();
+    for (const url of urls) expect(revoke).toHaveBeenCalledWith(url);
+    revoke.mockRestore();
+  });
+
   it("ローカル画像は previewImage で ObjectURL 描画しアンマウント時に revokeObjectURL を必ず呼ぶ", async () => {
     const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:nexum-test-1");
     const revokeObjectUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});

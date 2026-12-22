@@ -2793,7 +2793,7 @@ async fn handle_session_update(
             let Some(turn_id) = turn_id else {
                 return;
             };
-            if let Some(text) = extract_content_block_text(&chunk.content)
+            if let Some(text) = message_content(&chunk.content)
                 && !text.is_empty()
             {
                 let _ = event_tx
@@ -3025,6 +3025,24 @@ async fn handle_session_update(
                 .await;
         }
         _ => {}
+    }
+}
+
+fn message_content(block: &ContentBlock) -> Option<String> {
+    use agent_client_protocol::v1::schema::EmbeddedResourceResource;
+    match block {
+        ContentBlock::Image(image) => crate::media::inline(&image.mime_type, &image.data)
+            .or_else(|| image.uri.as_deref().and_then(crate::media::local)),
+        ContentBlock::ResourceLink(link) => crate::media::local(&link.uri),
+        ContentBlock::Resource(resource) => match &resource.resource {
+            EmbeddedResourceResource::BlobResourceContents(blob) => blob
+                .mime_type
+                .as_deref()
+                .and_then(|mime| crate::media::inline(mime, &blob.blob))
+                .or_else(|| crate::media::local(&blob.uri)),
+            _ => None,
+        },
+        _ => extract_content_block_text(block),
     }
 }
 
@@ -3517,6 +3535,13 @@ mod tests {
         let tool_names = Arc::new(std::sync::Mutex::new(HashMap::new()));
         handle_session_update(update, Some("turn-acp-1"), &emitted, &tool_names, None, &tx).await;
 
+        let image = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}
+        }))
+        .unwrap();
+        handle_session_update(image, Some("turn-acp-1"), &emitted, &tool_names, None, &tx).await;
+
         // 3. 補助的な通知（available_commands_update 等）もエラーなく無視される
         let aux_update_json = serde_json::json!({
             "sessionUpdate": "available_commands_update",
@@ -3540,7 +3565,11 @@ mod tests {
         while let Some(ev) = rx.recv().await {
             events.push(ev);
         }
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
+        assert!(
+            matches!(&events[1], NormalizedAgentEvent::TextDelta { delta, .. }
+            if delta == "![](data:image/png;base64,iVBORw0KGgo=)")
+        );
         assert!(matches!(
             &events[0],
             NormalizedAgentEvent::TextDelta { turn_id, delta }

@@ -53,6 +53,8 @@ async function setup(
   const resolved: { attention_id: string; decision: unknown }[] = [];
   const rpc = (async (method: string, params?: unknown) => {
     switch (method) {
+      case "fs.preview_image":
+        return { mime_type: "video/webm", data_base64: "AQ==", byte_length: 1 };
       case "workspace.list":
         return { workspaces };
       case "driver.list":
@@ -112,6 +114,11 @@ const listPane = () => document.querySelector<HTMLElement>(".inbox-list-pane")!;
 const expandButton = () => document.querySelector<HTMLButtonElement>(".inbox-detail-pane > .inbox-expand-list-btn");
 
 describe("TriageInboxView", () => {
+  it("受信箱の説明内の動画をプレビューする", async () => {
+    await setup([attention("media", { description: "![動画](./demo.webm)" })]);
+    await waitFor(() => expect(detail().querySelector("video[controls]")?.getAttribute("src")).toMatch(/^blob:/));
+  });
+
   it("詳細の段落、番号付きリスト、強調、コードと改行を保持する", async () => {
     const description = "手順です。\n順番に確認します。\n\n1. **準備**\n   続き\n2. `pnpm dev`\n\n確認できますか？";
     await setup([attention("steps", { description })]);

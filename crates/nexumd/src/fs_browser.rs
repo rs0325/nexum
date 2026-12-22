@@ -32,7 +32,7 @@ const MIN_BROWSE_LIMIT: u32 = 1;
 const MAX_BROWSE_LIMIT: u32 = 1_000;
 const MAX_SCAN_ENTRIES: usize = 10_000;
 const BROWSE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_PREVIEW_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_PREVIEW_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_READ_FILE_TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_READ_FILE_BINARY_BYTES: u64 = 16 * 1024 * 1024;
 const MIN_READ_FILE_BYTES: u64 = 1;
@@ -924,7 +924,10 @@ fn normalize_bounded_input_path(raw: &str) -> Result<PathBuf, RpcError> {
         ));
     }
 
-    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:") {
+    if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
         reject_disallowed_file_url_encodings(trimmed)?;
         let parsed_url = url::Url::parse(trimmed).map_err(|err| {
             RpcError::new(
@@ -963,7 +966,45 @@ fn normalize_bounded_input_path(raw: &str) -> Result<PathBuf, RpcError> {
     Ok(PathBuf::from(trimmed))
 }
 
-fn detect_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+fn normalize_preview_input_path(raw: &str) -> Result<PathBuf, RpcError> {
+    if raw.bytes().any(|b| b == 0) || raw.chars().any(char::is_control) {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "path must not contain NUL or control characters",
+        ));
+    }
+
+    let trimmed = raw.trim();
+    let normalized = trimmed
+        .strip_prefix(r"\\?\")
+        .filter(|path| {
+            matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+        })
+        .unwrap_or(trimmed);
+    normalize_bounded_input_path(normalized)
+}
+
+fn detect_video_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return match bytes.get(8..12)? {
+            b"qt  " => Some("video/quicktime"),
+            b"isom" | b"iso2" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"avc1" | b"M4V " => {
+                Some("video/mp4")
+            }
+            _ => None,
+        };
+    }
+    let header = &bytes[..bytes.len().min(4096)];
+    if header.starts_with(b"\x1a\x45\xdf\xa3") && header.windows(4).any(|w| w == b"webm") {
+        return Some("video/webm");
+    }
+    if header.starts_with(b"OggS") && header.windows(7).any(|w| w == b"\x80theora") {
+        return Some("video/ogg");
+    }
+    None
+}
+
+pub(crate) fn detect_media_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Some("image/png");
     }
@@ -976,7 +1017,7 @@ fn detect_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
-    None
+    detect_video_mime(bytes)
 }
 
 fn extension_matches_mime(path: &Path, mime: &str) -> bool {
@@ -992,15 +1033,31 @@ fn extension_matches_mime(path: &Path, mime: &str) -> bool {
         "image/jpeg" => lower == "jpg" || lower == "jpeg",
         "image/gif" => lower == "gif",
         "image/webp" => lower == "webp",
+        _ if mime.starts_with("video/") => guess_mime_type(path, true).as_deref() == Some(mime),
         _ => false,
     }
 }
 
-fn is_raster_image_extension(path: &Path) -> bool {
+fn is_media_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
-        .is_some_and(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
+        .is_some_and(|ext| {
+            matches!(
+                ext.as_str(),
+                "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "mp4"
+                    | "m4v"
+                    | "mov"
+                    | "webm"
+                    | "ogv"
+                    | "ogg"
+            )
+        })
 }
 
 fn guess_mime_type(path: &Path, is_binary: bool) -> Option<String> {
@@ -1009,6 +1066,10 @@ fn guess_mime_type(path: &Path, is_binary: bool) -> Option<String> {
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
     let mime = match ext.as_deref() {
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("ogv" | "ogg") => "video/ogg",
         Some("md" | "markdown" | "mdx") => "text/markdown",
         Some("html" | "htm") => "text/html",
         Some("css") => "text/css",
@@ -1074,7 +1135,7 @@ async fn handle_fs_preview_image(
     params: FsPreviewImageParams,
 ) -> Result<Value, RpcError> {
     // 第 1 層: I/O 発行前に生パス・file:// リモートホスト・UNC・予約デバイス名を厳格遮断
-    let parsed_path = normalize_bounded_input_path(&params.path)?;
+    let parsed_path = normalize_preview_input_path(&params.path)?;
     let boundary_input =
         resolve_workspace_boundary_input(state, &params.workspace_id, params.session_id.as_deref())
             .await?;
@@ -1126,7 +1187,7 @@ fn preview_image_blocking(
         ));
     }
 
-    // 第 5 層: 最大 8 MiB 上限チェック + File::open 後のメタデータ再検証 + Read::take による TOCTOU 防御
+    // 第 5 層: 上限チェック + File::open 後のメタデータ再検証 + Read::take による TOCTOU 防御
     if meta.len() > MAX_PREVIEW_IMAGE_BYTES {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
@@ -1170,11 +1231,10 @@ fn preview_image_blocking(
         ));
     }
 
-    // ラスタ 4 形式（PNG / JPEG / GIF / WebP）のマジックバイト厳格検証 & 拡張子整合性
-    let Some(mime_type) = detect_raster_image_mime(&bytes) else {
+    let Some(mime_type) = detect_media_mime(&bytes) else {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
-            "unsupported image format; only PNG, JPEG, GIF, and WebP raster images are allowed",
+            "unsupported image format or video signature",
         ));
     };
 
@@ -1286,9 +1346,7 @@ fn read_file_blocking(
             .clamp(MIN_READ_FILE_BYTES, MAX_READ_FILE_BINARY_BYTES)
     } else if let Some(requested) = max_bytes {
         requested.clamp(MIN_READ_FILE_BYTES, DEFAULT_READ_FILE_TEXT_MAX_BYTES)
-    } else if is_raster_image_extension(&canonical_target)
-        && file_meta.len() <= MAX_PREVIEW_IMAGE_BYTES
-    {
+    } else if is_media_extension(&canonical_target) && file_meta.len() <= MAX_PREVIEW_IMAGE_BYTES {
         MAX_PREVIEW_IMAGE_BYTES
     } else {
         DEFAULT_READ_FILE_TEXT_MAX_BYTES
@@ -1314,8 +1372,7 @@ fn read_file_blocking(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    // マジックバイト（ラスタ画像）→ NUL バイト検査 → UTF-8 デコードの順で種別判定
-    if let Some(image_mime) = detect_raster_image_mime(&bytes) {
+    if let Some(image_mime) = detect_media_mime(&bytes) {
         let (content_kind, data_base64) = if !truncated {
             (
                 FsFileContentKind::Base64Binary,
@@ -1583,4 +1640,91 @@ fn list_dir_blocking(
         entries,
         truncated,
     })
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    #[test]
+    fn 通常ドライブだけを正規化する() {
+        assert_eq!(
+            normalize_preview_input_path(r"\\?\C:\docs\a.png").unwrap(),
+            Path::new(r"C:\docs\a.png")
+        );
+        for path in [
+            r"\\?\UNC\server\share",
+            r"\\.\C:\docs",
+            r"\\server\share",
+            r"\\?\C:\a:stream",
+            "a\0.png",
+        ] {
+            assert!(normalize_preview_input_path(path).is_err());
+        }
+        assert_eq!(
+            normalize_bounded_input_path(r"\\?\C:\Windows\win.ini")
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn 動画の識別と拡張子の整合性() {
+        for (bytes, name, mime) in [
+            (&b"\0\0\0\x18ftypisom"[..], "a.mp4", "video/mp4"),
+            (b"\0\0\0\x18ftypqt  ", "a.mov", "video/quicktime"),
+            (b"\x1a\x45\xdf\xa3\x42\x82\x84webm", "a.webm", "video/webm"),
+            (b"OggS\x80theora", "a.ogv", "video/ogg"),
+        ] {
+            assert_eq!(detect_media_mime(bytes), Some(mime));
+            assert!(extension_matches_mime(Path::new(name), mime));
+            assert!(!extension_matches_mime(Path::new("a.png"), mime));
+        }
+    }
+
+    #[tokio::test]
+    async fn 出力を添付へ実体化し秘密ファイルと上限超過を拒否する() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        fs::create_dir(&data_dir).unwrap();
+        let mut event = nexum_contracts::NormalizedAgentEvent::TextDelta {
+            turn_id: "turn_1".into(),
+            delta: "![](data:image/png;base64,iVBORw0KGgo=)".into(),
+        };
+        crate::rpc_v15::stage_agent_media(Some(&data_dir), "ses_1", &mut event).await;
+        let nexum_contracts::NormalizedAgentEvent::TextDelta { delta, .. } = event else {
+            unreachable!()
+        };
+        let path = Path::new(
+            delta
+                .trim()
+                .strip_prefix("![](<")
+                .unwrap()
+                .strip_suffix(">)")
+                .unwrap(),
+        );
+        let input = WorkspaceBoundaryInput {
+            workspace_root: root.path().to_owned(),
+            managed_worktrees_root: root.path().join("worktrees"),
+            session_working_dir: None,
+            session_attachments_dir: Some(data_dir.join("attachments/ses_1")),
+            data_dir: data_dir.clone(),
+        };
+        assert_eq!(
+            preview_image_blocking(path, &input).unwrap().mime_type,
+            "image/png"
+        );
+        let secret = data_dir.join("secret.png");
+        fs::copy(path, &secret).unwrap();
+        assert!(preview_image_blocking(&secret, &input).is_err());
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(10 * 1024 * 1024).unwrap();
+        assert_eq!(
+            preview_image_blocking(path, &input).unwrap().byte_length,
+            10 * 1024 * 1024
+        );
+        file.set_len(10 * 1024 * 1024 + 1).unwrap();
+        assert!(preview_image_blocking(path, &input).is_err());
+    }
 }

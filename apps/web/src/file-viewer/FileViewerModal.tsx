@@ -21,6 +21,7 @@ import { OpenViewsSidebar, type OpenViewsSidebarProps } from "../open-views/Open
 import { copyToClipboard } from "../rich-message/clipboardFormatters";
 import { buildSandboxedSrcDoc } from "../rich-message/HtmlSandboxBlock";
 import { buildFileMenuItems, LinkActionContext, RichMessageView } from "../rich-message/RichMessageView";
+import { mediaBlob, VIDEO_MIMES } from "../rich-message/LocalImagePreview";
 import { tokenizeCodeLinesAsync, type SyntaxLineTokens } from "../syntax/highlightBridge";
 import { FileTreePane, type RevealRequest } from "./FileTreePane";
 import { classifyFileKind } from "./fileKind";
@@ -57,6 +58,16 @@ type LoadState =
   | { status: "error"; message: string };
 
 const EDITOR_STORAGE_KEY = "nexum.fileViewer.editor";
+function VideoPreview({ data, mime }: { data: string; mime: string }) {
+  const [url, setUrl] = useState<string>();
+  useEffect(() => {
+    const src = URL.createObjectURL(mediaBlob(data, mime));
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [data, mime]);
+  return <div className="fv-image"><video className="rm-image" controls src={url} /></div>;
+}
+
 const RASTER_IMAGE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif)$/i;
 /** `data:` URL で表示してよいラスタ画像 MIME。SVG などスクリプトを含み得る形式は除外する。 */
 const RASTER_IMAGE_MIMES = new Set([
@@ -424,6 +435,9 @@ export function FileViewerModal({
     }
     const file = load.result;
     const imageMime = file.mime_type?.split(";")[0]?.trim().toLowerCase();
+    if (file.data_base64 && !file.truncated && imageMime && VIDEO_MIMES.has(imageMime)) {
+      return <VideoPreview data={file.data_base64} mime={imageMime} />;
+    }
     if (file.data_base64 && imageMime && RASTER_IMAGE_MIMES.has(imageMime)) {
       return (
         <div className="fv-image">

@@ -3550,7 +3550,7 @@ impl SessionOrchestrator {
         workspace_id: &str,
         session_id: &str,
         remote_worker: &Arc<RemoteWorkerLiveSession>,
-        seq_ev: WorkerSequencedEvent,
+        mut seq_ev: WorkerSequencedEvent,
         assistant_buffers: &mut HashMap<String, String>,
         last_error_msg: &mut Option<String>,
         turn_in_progress: &Arc<AtomicBool>,
@@ -3580,6 +3580,14 @@ impl SessionOrchestrator {
             .await;
         }
 
+        if let WorkerSessionEvent::Normalized { event } = &mut seq_ev.event {
+            crate::rpc_v15::stage_agent_media(
+                self.worker_ctx.as_ref().map(|ctx| ctx.data_dir.as_path()),
+                session_id,
+                event,
+            )
+            .await;
+        }
         match seq_ev.event {
             WorkerSessionEvent::Normalized { event } => match &event {
                 NormalizedAgentEvent::ExternalSessionBound {
@@ -4407,11 +4415,14 @@ impl SessionOrchestrator {
         let lease_context = self.lease_context.clone();
         let sql_approval_context = self.sql_approval_context.clone();
 
+        let data_dir = self.worker_ctx.as_ref().map(|ctx| ctx.data_dir.clone());
         tokio::spawn(async move {
             let mut assistant_buffers: HashMap<String, String> = HashMap::new();
             let mut last_error_msg: Option<String> = None;
 
-            while let Some(event) = event_rx.recv().await {
+            while let Some(mut event) = event_rx.recv().await {
+                crate::rpc_v15::stage_agent_media(data_dir.as_deref(), &session_id, &mut event)
+                    .await;
                 if let Some(ev_turn_id) = event.turn_id() {
                     // R2 + R4: 対象 turn_id が send_turn 受理〜UserMessage 永続化中なら完了を待機し、
                     // UserMessage.seq_id < TextDelta/TurnFinished.seq_id の順序を保証する。
@@ -5942,6 +5953,25 @@ mod tests {
         panic!("session {session_id} did not become idle in time");
     }
 
+    // Idle の保存後に確認依頼が作られるため、一覧への反映まで待つ。
+    async fn wait_for_pending_requests(
+        storage: &SqliteStorage,
+        session_id: &str,
+        count: usize,
+    ) -> Vec<AttentionItem> {
+        for _ in 0..100 {
+            let items = storage
+                .list_attention_items(None, Some(session_id), Some(AttentionStatus::Pending), 10)
+                .await
+                .expect("list pending requests");
+            if items.len() >= count {
+                return items;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("確認依頼が一覧に反映されませんでした: {session_id}");
+    }
+
     #[tokio::test]
     async fn assistant_request_auto_created_and_resolved_via_text_ack_and_chat() {
         let storage = SqliteStorage::open_in_memory()
@@ -6022,10 +6052,7 @@ mod tests {
             .expect("send turn 1");
         wait_until_idle(&storage, "ses_req").await;
 
-        let pending_1 = storage
-            .list_attention_items(None, Some("ses_req"), Some(AttentionStatus::Pending), 10)
-            .await
-            .expect("list pending 1");
+        let pending_1 = wait_for_pending_requests(&storage, "ses_req", 1).await;
         assert_eq!(pending_1.len(), 1);
         let att_1 = &pending_1[0];
         assert_eq!(att_1.kind, AttentionKind::AgentTask);
@@ -6060,10 +6087,7 @@ mod tests {
         }
 
         // ターン 2 の実機確認依頼が自動起票されている
-        let pending_2 = storage
-            .list_attention_items(None, Some("ses_req"), Some(AttentionStatus::Pending), 10)
-            .await
-            .expect("list pending 2");
+        let pending_2 = wait_for_pending_requests(&storage, "ses_req", 1).await;
         assert_eq!(pending_2.len(), 1);
         let att_2 = &pending_2[0];
         assert!(att_2.title.starts_with("動作確認依頼: "));
@@ -6095,10 +6119,7 @@ mod tests {
             .expect("send turn 3");
         wait_until_idle(&storage, "ses_req").await;
 
-        let pending_3 = storage
-            .list_attention_items(None, Some("ses_req"), Some(AttentionStatus::Pending), 10)
-            .await
-            .expect("list pending 3");
+        let pending_3 = wait_for_pending_requests(&storage, "ses_req", 1).await;
         assert_eq!(pending_3.len(), 1);
         let att_3 = &pending_3[0];
         assert!(att_3.title.starts_with("確認・質問: "));
@@ -6133,10 +6154,7 @@ mod tests {
             .await
             .unwrap();
         wait_until_idle(&storage, "ses_req").await;
-        let pending = storage
-            .list_attention_items(None, Some("ses_req"), Some(AttentionStatus::Pending), 10)
-            .await
-            .unwrap();
+        let pending = wait_for_pending_requests(&storage, "ses_req", 1).await;
         assert_eq!(pending[0].options[1].description.as_deref(), Some("長期"));
         let resolved = orchestrator
             .resolve_attention(
@@ -6243,10 +6261,8 @@ mod tests {
             .expect("send turn 1");
         wait_until_idle(&storage, "ses_reg").await;
 
-        let auto_1 = storage
-            .list_attention_items(None, Some("ses_reg"), Some(AttentionStatus::Pending), 10)
+        let auto_1 = wait_for_pending_requests(&storage, "ses_reg", 2)
             .await
-            .expect("list pending 1")
             .into_iter()
             .find(|i| i.attention_id != manual_task.attention_id)
             .expect("auto attention 1 should exist");
@@ -6271,10 +6287,8 @@ mod tests {
             .expect("send turn 2");
         wait_until_idle(&storage, "ses_reg").await;
 
-        let auto_2 = storage
-            .list_attention_items(None, Some("ses_reg"), Some(AttentionStatus::Pending), 10)
+        let auto_2 = wait_for_pending_requests(&storage, "ses_reg", 2)
             .await
-            .expect("list pending 2")
             .into_iter()
             .find(|i| i.attention_id != manual_task.attention_id)
             .expect("auto attention 2 should exist");

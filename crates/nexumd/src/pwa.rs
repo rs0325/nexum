@@ -478,7 +478,12 @@ pub(crate) async fn handle_manifest(State(state): State<Arc<AppState>>) -> Respo
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web_dist.rs"));
 
-const HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; frame-src 'self' https: http:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; frame-src 'self' https: http:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+#[test]
+fn 動画の配信元を自身とblobに限定する() {
+    assert!(HTML_CSP.contains("; media-src 'self' blob:;"));
+}
 
 fn secure(mut response: Response) -> Response {
     let headers = response.headers_mut();

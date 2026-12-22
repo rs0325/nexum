@@ -2458,6 +2458,25 @@ async fn process_stream_json_line(
             };
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
+                    Some("image" | "video") => {
+                        let source = &block["source"];
+                        let media = match source["type"].as_str() {
+                            Some("base64") => source["media_type"]
+                                .as_str()
+                                .zip(source["data"].as_str())
+                                .and_then(|(mime, data)| crate::media::inline(mime, data)),
+                            Some("url") => source["url"].as_str().and_then(crate::media::local),
+                            _ => None,
+                        };
+                        if let Some(delta) = media {
+                            let _ = event_tx
+                                .send(NormalizedAgentEvent::TextDelta {
+                                    turn_id: turn_id.to_owned(),
+                                    delta,
+                                })
+                                .await;
+                        }
+                    }
                     Some("text") => {
                         if !state.streamed_text
                             && let Some(text) = block.get("text").and_then(Value::as_str)

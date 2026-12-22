@@ -1801,6 +1801,21 @@ async fn handle_server_notification(transport: &SharedTransport, method: &str, p
                             })
                             .await;
                     }
+                } else if item_type == Some("imageGeneration") {
+                    if let Some(delta) = item["savedPath"]
+                        .as_str()
+                        .and_then(crate::media::local)
+                        .or_else(|| {
+                            item["result"]
+                                .as_str()
+                                .and_then(|data| crate::media::inline("image/png", data))
+                        })
+                    {
+                        let _ = transport
+                            .event_tx
+                            .send(NormalizedAgentEvent::TextDelta { turn_id, delta })
+                            .await;
+                    }
                 } else if let Some(ev) = map_item_completed_event(&turn_id, item) {
                     let _ = transport.event_tx.send(ev).await;
                 }

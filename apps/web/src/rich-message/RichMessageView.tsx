@@ -48,7 +48,7 @@ import {
 } from "./clipboardFormatters";
 import { CsvTableBlock } from "./CsvTableBlock";
 import { HtmlSandboxBlock } from "./HtmlSandboxBlock";
-import { LocalImagePreview } from "./LocalImagePreview";
+import { LocalImagePreview, VIDEO_PATH } from "./LocalImagePreview";
 import "./rich-message.css";
 
 const MermaidBlock = lazy(() => import("./MermaidBlock"));
@@ -478,6 +478,10 @@ export function RichMessageView({
       switch (token.type) {
         case "text": {
           const textToken = token as Tokens.Text;
+          if (inlineTokens.length === 1 && VIDEO_PATH.test(textToken.text) && !/\s/.test(textToken.text)
+            && parseLinkTarget(textToken.text).kind === "file") {
+            return <LocalImagePreview key={key} src={textToken.text} previewImage={previewImage} />;
+          }
           if (textToken.tokens && textToken.tokens.length > 0) {
             return (
               <span key={key}>{renderInlineTokens(textToken.tokens, key)}</span>
@@ -583,6 +587,9 @@ export function RichMessageView({
             );
           }
           if (classified.kind === "file") {
+            if (inlineTokens.length === 1 && VIDEO_PATH.test(classified.target.path)) {
+              return <LocalImagePreview key={key} src={classified.target.path} alt={link.text} previewImage={previewImage} />;
+            }
             return (
               <FileChipLink
                 key={key}
