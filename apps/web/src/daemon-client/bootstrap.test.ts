@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDesktopBootstrapLoader, resolveBootstrap } from "./bootstrap";
+import { createDesktopBootstrapLoader, createSameOriginBootstrapLoader, resolveBootstrap } from "./bootstrap";
 
 describe("resolveBootstrap", () => {
   afterEach(() => {
@@ -67,5 +67,51 @@ describe("resolveBootstrap", () => {
     expect(loader).toBeDefined();
     await Promise.resolve();
     await expect(loader!(false)).rejects.toThrow("prefetch failed");
+  });
+});
+
+describe("createSameOriginBootstrapLoader", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("有効な RemoteAuthStatusResponse のみ同一オリジン接続設定として採用する", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          authenticated: false,
+          auth_mode: "unauthenticated",
+          has_registered_passkeys: true,
+        }),
+      })),
+    );
+    const loader = createSameOriginBootstrapLoader();
+    const cfg = await loader(false);
+    expect(cfg).toEqual({
+      daemon_http_url: window.location.origin,
+      daemon_ws_url: `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`,
+      auth_token: "",
+    });
+  });
+
+  it("has_registered_passkeys 欠落や不正 auth_mode の別アプリ応答は null を返す", async () => {
+    const cases = [
+      { authenticated: true },
+      { authenticated: false, auth_mode: "unauthenticated", has_registered_passkeys: "yes" },
+      { authenticated: true, auth_mode: "other_app_session", has_registered_passkeys: false },
+    ];
+    for (const payload of cases) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => ({
+          ok: true,
+          json: async () => payload,
+        })),
+      );
+      const loader = createSameOriginBootstrapLoader();
+      await expect(loader(false)).resolves.toBeNull();
+    }
   });
 });

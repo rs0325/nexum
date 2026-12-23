@@ -2,13 +2,14 @@
 
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nexum_contracts::{
     DaemonRuntimeInfo, HealthResponse, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse,
-    NexumBootstrapConfig, SystemShutdownParams,
+    NexumBootstrapConfig, SystemInfoResult, SystemShutdownParams,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +20,9 @@ use crate::state::current_epoch_ms;
 
 /// 既存デーモン確認時の HTTP タイムアウト。
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 既定ポート占有検知時の TCP プローブタイムアウト。
+const PORT_CONFLICT_PROBE_TIMEOUT: Duration = Duration::from_millis(180);
 
 /// 自動起動直後の高速ヘルスチェックポーリング間隔。
 const STARTUP_FAST_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -119,6 +123,20 @@ pub fn daemon_port_override_for_data_dir(brand: &BrandConfig, data_dir: &Path) -
     }
 }
 
+/// 指定ポートが IPv4 / IPv6 ループバック上で既に他プロセスに占有されているかを短タイムアウトで検知する。
+async fn is_loopback_port_in_use(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+    let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+    let (res_v4, res_v6) = tokio::join!(
+        tokio::time::timeout(PORT_CONFLICT_PROBE_TIMEOUT, TcpStream::connect(v4)),
+        tokio::time::timeout(PORT_CONFLICT_PROBE_TIMEOUT, TcpStream::connect(v6)),
+    );
+    matches!(res_v4, Ok(Ok(_))) || matches!(res_v6, Ok(Ok(_)))
+}
+
 /// 既存稼働中の `nexumd` を再利用し、未起動または旧版であれば自動起動・入替する。
 pub async fn ensure_daemon_running(
     brand: &BrandConfig,
@@ -126,7 +144,7 @@ pub async fn ensure_daemon_running(
 ) -> io::Result<DaemonSession> {
     let expected_version = simver();
     if let ExistingDaemonProbe::Matching(bootstrap) =
-        probe_existing_daemon(data_dir, expected_version).await
+        probe_existing_daemon_for_brand(data_dir, expected_version, &brand.daemon_name).await
     {
         return Ok(DaemonSession {
             bootstrap,
@@ -135,12 +153,17 @@ pub async fn ensure_daemon_running(
     }
 
     let binary = resolve_daemon_binary(brand)?;
-    let port_override = daemon_port_override_for_data_dir(brand, data_dir);
-    ensure_daemon_running_with_binary(
+    let mut port_override = daemon_port_override_for_data_dir(brand, data_dir);
+    if port_override.is_none() && is_loopback_port_in_use(brand.default_daemon_port).await {
+        port_override = Some(0);
+    }
+    ensure_daemon_running_with_binary_for_brand(
         &binary,
         data_dir,
         port_override,
         expected_version,
+        &brand.daemon_name,
+        brand.default_daemon_port,
         STARTUP_TIMEOUT,
     )
     .await
@@ -154,7 +177,29 @@ pub async fn ensure_daemon_running_with_binary(
     expected_version: &str,
     timeout: Duration,
 ) -> io::Result<DaemonSession> {
-    match probe_existing_daemon(data_dir, expected_version).await {
+    let brand = BrandConfig::load();
+    ensure_daemon_running_with_binary_for_brand(
+        binary,
+        data_dir,
+        port_override,
+        expected_version,
+        &brand.daemon_name,
+        brand.default_daemon_port,
+        timeout,
+    )
+    .await
+}
+
+async fn ensure_daemon_running_with_binary_for_brand(
+    binary: &Path,
+    data_dir: &Path,
+    port_override: Option<u16>,
+    expected_version: &str,
+    expected_daemon_name: &str,
+    default_daemon_port: u16,
+    timeout: Duration,
+) -> io::Result<DaemonSession> {
+    match probe_existing_daemon_for_brand(data_dir, expected_version, expected_daemon_name).await {
         ExistingDaemonProbe::Matching(bootstrap) => {
             return Ok(DaemonSession {
                 bootstrap,
@@ -182,17 +227,31 @@ pub async fn ensure_daemon_running_with_binary(
         ExistingDaemonProbe::AbsentOrUnreachable => {}
     }
 
-    let mut child = spawn_daemon_process(binary, data_dir, port_override)?;
+    let mut effective_port = port_override;
+    if effective_port.is_none() && is_loopback_port_in_use(default_daemon_port).await {
+        effective_port = Some(0);
+    }
+
+    let mut child = spawn_daemon_process(binary, data_dir, effective_port)?;
+    let mut ephemeral_fallback_tried = effective_port == Some(0);
 
     let deadline = Instant::now() + timeout;
     let mut attempts = 0usize;
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
+            if !ephemeral_fallback_tried {
+                ephemeral_fallback_tried = true;
+                child = spawn_daemon_process(binary, data_dir, Some(0))?;
+                attempts = 0;
+                continue;
+            }
             return Err(io::Error::other(format!(
                 "daemon process exited prematurely with status {status}"
             )));
         }
-        if let Some(bootstrap) = try_connect_existing(data_dir, expected_version).await {
+        if let ExistingDaemonProbe::Matching(bootstrap) =
+            probe_existing_daemon_for_brand(data_dir, expected_version, expected_daemon_name).await
+        {
             return Ok(DaemonSession {
                 bootstrap,
                 daemon_spawned: true,
@@ -255,10 +314,19 @@ fn read_existing_daemon_metadata(data_dir: &Path) -> Option<(NexumBootstrapConfi
     ))
 }
 
-/// 既存稼働デーモンの疎通とバージョン一致性をプローブする。
+/// 既存稼働デーモンの疎通・認証付き識別（`system.info`）・バージョン一致性をプローブする。
 pub(crate) async fn probe_existing_daemon(
     data_dir: &Path,
     expected_version: &str,
+) -> ExistingDaemonProbe {
+    let brand = BrandConfig::load();
+    probe_existing_daemon_for_brand(data_dir, expected_version, &brand.daemon_name).await
+}
+
+async fn probe_existing_daemon_for_brand(
+    data_dir: &Path,
+    expected_version: &str,
+    expected_daemon_name: &str,
 ) -> ExistingDaemonProbe {
     let Some((bootstrap, pid)) = read_existing_daemon_metadata(data_dir) else {
         return ExistingDaemonProbe::AbsentOrUnreachable;
@@ -271,12 +339,19 @@ pub(crate) async fn probe_existing_daemon(
         return ExistingDaemonProbe::AbsentOrUnreachable;
     }
 
-    if health.version == expected_version {
+    let Ok(info) = fetch_system_info(&bootstrap, HEALTH_CHECK_TIMEOUT).await else {
+        return ExistingDaemonProbe::AbsentOrUnreachable;
+    };
+    if info.daemon_name != expected_daemon_name {
+        return ExistingDaemonProbe::AbsentOrUnreachable;
+    }
+
+    if health.version == expected_version && info.version == expected_version {
         ExistingDaemonProbe::Matching(bootstrap)
     } else {
         ExistingDaemonProbe::VersionMismatch {
             bootstrap,
-            running_version: health.version,
+            running_version: info.version,
             pid,
         }
     }
@@ -485,6 +560,62 @@ pub async fn fetch_health(base_http_url: &str, timeout: Duration) -> io::Result<
     }
     serde_json::from_slice(&body)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("invalid health: {err}")))
+}
+
+/// `POST /api/rpc` で認証付き `system.info` を呼び出し、対象プロセスが自ブランドのデーモンかを検証する。
+async fn fetch_system_info(
+    bootstrap: &NexumBootstrapConfig,
+    timeout: Duration,
+) -> io::Result<SystemInfoResult> {
+    let req = JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: Value::from(1),
+        method: "system.info".to_owned(),
+        params: None,
+    };
+    let payload = serde_json::to_vec(&req)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+
+    let (status, body) = loopback_http_request(
+        &bootstrap.daemon_http_url,
+        "POST",
+        "/api/rpc",
+        Some(&bootstrap.auth_token),
+        Some(&payload),
+        timeout,
+    )
+    .await?;
+
+    if status != 200 {
+        return Err(io::Error::other(format!(
+            "system.info returned HTTP {status}"
+        )));
+    }
+
+    let resp: JsonRpcResponse = serde_json::from_slice(&body).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid system.info response: {err}"),
+        )
+    })?;
+    if let Some(err) = resp.error {
+        return Err(io::Error::other(format!(
+            "system.info failed: {}",
+            err.message
+        )));
+    }
+    let result = resp.result.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "system.info returned empty result",
+        )
+    })?;
+    serde_json::from_value(result).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid system.info result: {err}"),
+        )
+    })
 }
 
 /// `POST /api/rpc` で `system.shutdown` を送信し、デーモンをグレースフル終了させる。

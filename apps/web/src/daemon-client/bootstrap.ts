@@ -64,7 +64,15 @@ export function createSameOriginBootstrapLoader(): BootstrapLoader {
     const res = await fetch("/api/auth/status", { credentials: "same-origin" });
     if (!res.ok) return null;
     const status = (await res.json().catch(() => null)) as RemoteAuthStatusResponse | null;
-    if (typeof status?.authenticated !== "boolean") return null;
+    if (
+      typeof status?.authenticated !== "boolean" ||
+      typeof status.has_registered_passkeys !== "boolean" ||
+      (status.auth_mode !== "loopback_token" &&
+        status.auth_mode !== "remote_passkey" &&
+        status.auth_mode !== "unauthenticated")
+    ) {
+      return null;
+    }
     const { origin, protocol, host } = window.location;
     return {
       daemon_http_url: origin,

@@ -1,6 +1,6 @@
 //! Loopback / Remote Passkey 二層認証・トークン定数時間比較・安全なファイル保存。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::hint::black_box;
 use std::io::{self, Write};
@@ -191,10 +191,11 @@ pub fn resolve_proxy_https_origin(headers: &HeaderMap) -> Option<String> {
 ///
 /// リクエストの `X-Forwarded-Host` / `Host` を反射許可せず、サーバー側の信頼済みソースのみから構築する:
 /// 1. `DaemonOptions.allowed_remote_origins` / `--remote-origin` / `NEXUM_REMOTE_ORIGINS` / ペアリング開始済み RP Origin
-/// 2. DB に登録済みの有効 `passkey_credentials.rp_id` (`https://<rp_id>`)
-/// 3. DB の完了済み `remote_pairing_tokens.rp_origin`（非 443 ポートの再起動後復元を含む）
+/// 2. DB の完了済み `remote_pairing_tokens.rp_origin`（非 443 ポートの再起動後復元を含む）
+/// 3. DB に登録済みの有効 `passkey_credentials.rp_id`（同一 `rp_id` に完了済みペアリング Origin が無い旧互換ケースのみ `https://<rp_id>` を補完）
 pub async fn collect_allowed_remote_origins(state: &AppState) -> Vec<String> {
     let mut set = BTreeSet::new();
+    let mut paired_rp_ids = HashSet::new();
 
     if let Ok(guard) = state.known_rp_origins.lock() {
         for origin in guard.iter() {
@@ -202,18 +203,21 @@ pub async fn collect_allowed_remote_origins(state: &AppState) -> Vec<String> {
         }
     }
 
-    if let Ok(creds) = state.storage.list_active_passkey_credentials(None).await {
-        for cred in creds {
-            let candidate = format!("https://{}", cred.rp_id);
-            if let Ok(normalized) = remote_auth::validate_rp_origin(&candidate) {
+    if let Ok(origins) = state.storage.list_completed_pairing_origins().await {
+        for origin in origins {
+            if let Ok(normalized) = remote_auth::validate_rp_origin(&origin) {
+                paired_rp_ids.insert(normalized.rp_id);
                 set.insert(normalized.origin);
             }
         }
     }
 
-    if let Ok(origins) = state.storage.list_completed_pairing_origins().await {
-        for origin in origins {
-            if let Ok(normalized) = remote_auth::validate_rp_origin(&origin) {
+    if let Ok(creds) = state.storage.list_active_passkey_credentials(None).await {
+        for cred in creds {
+            let candidate = format!("https://{}", cred.rp_id);
+            if let Ok(normalized) = remote_auth::validate_rp_origin(&candidate)
+                && !paired_rp_ids.contains(&normalized.rp_id)
+            {
                 set.insert(normalized.origin);
             }
         }
