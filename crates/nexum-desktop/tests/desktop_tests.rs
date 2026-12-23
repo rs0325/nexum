@@ -2891,3 +2891,233 @@ async fn foreign_app_on_daemon_port_is_not_reused_or_shutdown_and_falls_back_to_
     .expect("stop fallback daemon");
     assert!(stopped);
 }
+
+fn compile_fake_daemon_binary(dir: &std::path::Path, name: &str, source: &str) -> PathBuf {
+    let src_path = dir.join(format!("{name}.rs"));
+    let bin_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    let bin_path = dir.join(bin_name);
+    fs::write(&src_path, source).expect("write fake daemon source");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let output = std::process::Command::new(rustc)
+        .arg("--edition=2024")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke rustc for fake daemon");
+    assert!(
+        output.status.success(),
+        "rustc failed to compile fake daemon: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    bin_path
+}
+
+#[tokio::test]
+async fn ensure_daemon_running_waits_for_lock_holding_daemon_without_spawning_duplicate() {
+    use nexum_core::daemon_lock::DaemonDataDirLock;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDirGuard::new("wait-for-lock-holder");
+    // 先に daemon.lock を保持（daemon.json 未作成＝初期化中の既存デーモンを模擬）
+    let lock = DaemonDataDirLock::try_acquire(&tmp.path).expect("acquire lock");
+    let brand = BrandConfig::load();
+    let expected_daemon_name = brand.daemon_name.clone();
+    let expected_version = simver().to_owned();
+
+    let data_dir_for_task = tmp.path.clone();
+    let mock_init_task = tokio::spawn(async move {
+        let _held_lock = lock;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock daemon listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let token = "lock-holder-ready-token-0123456789";
+        let token_path = data_dir_for_task.join("daemon.token");
+        let json_path = data_dir_for_task.join("daemon.json");
+        fs::write(&token_path, token).expect("write token");
+        let info = DaemonRuntimeInfo {
+            pid: std::process::id(),
+            port,
+            http_url: format!("http://127.0.0.1:{port}"),
+            ws_url: format!("ws://127.0.0.1:{port}/ws"),
+            token_path: token_path.to_string_lossy().into_owned(),
+            version: expected_version.clone(),
+        };
+        fs::write(
+            &json_path,
+            serde_json::to_string(&info).expect("serialize daemon.json"),
+        )
+        .expect("write daemon.json");
+
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream).await else {
+                continue;
+            };
+            if req.starts_with("GET /health ") {
+                let body = format!(
+                    r#"{{"status":"ok","version":"{expected_version}","pid":{},"uptime_ms":10}}"#,
+                    std::process::id()
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if req.starts_with("POST /api/rpc ") && req.contains("system.info") {
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"app_name":"Nexum","daemon_name":"{expected_daemon_name}","version":"{expected_version}","pid":{},"uptime_ms":10}}}}"#,
+                    std::process::id()
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+            let _ = stream.flush().await;
+        }
+    });
+
+    // 存在しないバイナリを指定しているため、万一ロック保持中にスポーンを試みれば即失敗する。
+    let session = ensure_daemon_running_with_binary(
+        std::path::Path::new("nonexistent-binary-must-not-spawn"),
+        &tmp.path,
+        None,
+        simver(),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("must wait for lock-holding daemon and attach without spawning");
+
+    assert!(!session.daemon_spawned);
+    mock_init_task.abort();
+}
+
+#[tokio::test]
+async fn exit_code_lock_conflict_does_not_retry_with_ephemeral_port() {
+    let tmp = TempDirGuard::new("lock-conflict-no-retry");
+    let bin_dir = TempDirGuard::new("lock-conflict-bin");
+    let fake_bin = compile_fake_daemon_binary(
+        &bin_dir.path,
+        "fake_lock_conflict",
+        r#"
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut data_dir = None;
+    let mut port_arg = String::from("none");
+    while let Some(arg) = args.next() {
+        if arg == "--data-dir" {
+            data_dir = args.next().map(PathBuf::from);
+        } else if arg == "--port" {
+            port_arg = args.next().unwrap_or_default();
+        }
+    }
+    if let Some(dir) = data_dir {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("spawns.log"))
+            .expect("open spawns.log");
+        writeln!(f, "{port_arg}").expect("write spawn log");
+    }
+    std::process::exit(73);
+}
+"#,
+    );
+
+    let err = ensure_daemon_running_with_binary(
+        &fake_bin,
+        &tmp.path,
+        Some(47_899),
+        simver(),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err("exit code 73 without ready daemon must fail without retrying --port 0");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    let log = fs::read_to_string(tmp.path.join("spawns.log")).expect("read spawns.log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["47899"],
+        "EXIT_CODE_LOCK_CONFLICT (73) must never retry with --port 0"
+    );
+}
+
+#[tokio::test]
+async fn startup_timeout_kills_unready_child_and_releases_daemon_lock() {
+    use nexum_core::daemon_lock::{DaemonDataDirLock, probe_daemon_data_dir_lock};
+
+    let tmp = TempDirGuard::new("timeout-reaps-child");
+    let bin_dir = TempDirGuard::new("timeout-reaps-bin");
+    let fake_bin = compile_fake_daemon_binary(
+        &bin_dir.path,
+        "fake_hang_with_lock",
+        r#"
+use std::fs::{self, OpenOptions};
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut data_dir = None;
+    while let Some(arg) = args.next() {
+        if arg == "--data-dir" {
+            data_dir = args.next().map(PathBuf::from);
+        }
+    }
+    let dir = data_dir.expect("--data-dir required");
+    fs::create_dir_all(&dir).expect("create data_dir");
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(dir.join("daemon.lock"))
+        .expect("open daemon.lock");
+    lock_file.try_lock().expect("acquire daemon.lock");
+    fs::write(dir.join("locked.marker"), b"held").expect("write marker");
+    std::thread::sleep(Duration::from_secs(30));
+    drop(lock_file);
+}
+"#,
+    );
+
+    let err = ensure_daemon_running_with_binary(
+        &fake_bin,
+        &tmp.path,
+        Some(0),
+        simver(),
+        Duration::from_millis(600),
+    )
+    .await
+    .expect_err("unready child must time out");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        tmp.path.join("locked.marker").is_file(),
+        "fake child must have acquired daemon.lock before timeout"
+    );
+    assert!(
+        !probe_daemon_data_dir_lock(&tmp.path).expect("probe lock after timeout"),
+        "daemon.lock must be released immediately after unready child is killed and waited"
+    );
+    let reacquired =
+        DaemonDataDirLock::try_acquire(&tmp.path).expect("must be able to reacquire daemon.lock");
+    drop(reacquired);
+}

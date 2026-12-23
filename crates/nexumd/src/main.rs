@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use nexum_core::daemon_lock::{EXIT_CODE_LOCK_CONFLICT, EXIT_CODE_PORT_IN_USE};
 use nexum_worker::WorkerMode;
 use nexumd::{BrandConfig, DaemonOptions, ServerConfig, ShutdownMode, start_daemon_with_options};
 
@@ -176,7 +177,11 @@ fn main() -> ExitCode {
             Ok(daemon) => daemon,
             Err(err) => {
                 eprintln!("{}: failed to start: {err}", brand.daemon_name);
-                return ExitCode::FAILURE;
+                return match err.kind() {
+                    std::io::ErrorKind::AlreadyExists => ExitCode::from(EXIT_CODE_LOCK_CONFLICT),
+                    std::io::ErrorKind::AddrInUse => ExitCode::from(EXIT_CODE_PORT_IN_USE),
+                    _ => ExitCode::FAILURE,
+                };
             }
         };
 
