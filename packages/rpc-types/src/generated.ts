@@ -1003,7 +1003,7 @@ export type PeerMemberStatus = "online" | "connecting" | "offline" | "revoked";
 
 export type LocalPeerInfo = { peer_id: string, display_name: string, detected_lan_urls: Array<string>, lan_listener_active: boolean, lan_listen_port?: number, };
 
-export type PeerGroupRecord = { group_id: string, name: string, role: PeerGroupRole, coordinator_url: string, public_url?: string, lan_enabled: boolean, lan_port?: number, created_at_ms: number, updated_at_ms: number, };
+export type PeerGroupRecord = { group_id: string, name: string, role: PeerGroupRole, coordinator_url: string, candidate_urls: Array<string>, public_url?: string, lan_enabled: boolean, lan_port?: number, created_at_ms: number, updated_at_ms: number, };
 
 export type PeerMemberSummary = { peer_id: string, display_name: string, role: PeerGroupRole, is_self: boolean, status: PeerMemberStatus, last_seen_at_ms?: number, workspace_count: number, session_count: number, drivers: Array<DriverDescriptor>, };
 
@@ -1017,11 +1017,11 @@ export type PeerGroupStatusResult = { local_peer: LocalPeerInfo, group?: PeerGro
 
 export type PeerGroupCreateParams = { name: string, display_name?: string, public_url?: string, enable_lan_listener?: boolean, lan_port?: number, };
 
-export type PeerGroupUpdateSettingsParams = { name?: string, display_name?: string, public_url?: string, clear_public_url?: boolean, enable_lan_listener?: boolean, lan_port?: number, clear_lan_port?: boolean, };
+export type PeerGroupUpdateSettingsParams = { name?: string, display_name?: string, public_url?: string, clear_public_url?: boolean, enable_lan_listener?: boolean, lan_port?: number, clear_lan_port?: boolean, coordinator_url?: string, candidate_urls?: Array<string>, };
 
 export type PeerGroupCreateInviteParams = { ttl_secs?: number, };
 
-export type PeerGroupCreateInviteResult = { invite_code: string, invite_uri: string, join_url: string, expires_at_ms: number, qr_svg: string, };
+export type PeerGroupCreateInviteResult = { invite_code: string, invite_uri: string, join_url: string, candidate_urls: Array<string>, expires_at_ms: number, qr_svg: string, };
 
 export type PeerGroupJoinParams = { invite_uri?: string, coordinator_url?: string, invite_code?: string, display_name?: string, };
 

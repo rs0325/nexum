@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -44,10 +45,11 @@ use qrcode::render::svg;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::HeaderName;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as TungsteniteError, Message as ClientWsMessage};
 use tokio_util::sync::CancellationToken;
@@ -61,10 +63,28 @@ use crate::{AppState, auth};
 const MAX_PEER_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// ピア WS キープアライブ ping 間隔。
 const PEER_WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// ピア WS 受信アクティビティ無通信タイムアウト（半開ブラックホール TCP 検知用）。
+const PEER_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 /// ピア WS 単一フレーム送信タイムアウト。
 const PEER_WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-/// Member 側アウトバウンド WS 接続タイムアウト。
-const PEER_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Member 側アウトバウンド WS 接続タイムアウト（複数候補時）。
+const PEER_WS_CONNECT_TIMEOUT_MULTI: Duration = Duration::from_millis(3500);
+/// Member 側アウトバウンド WS 接続タイムアウト（単一候補時）。
+const PEER_WS_CONNECT_TIMEOUT_SINGLE: Duration = Duration::from_secs(10);
+/// WS 接続時の個別 `SocketAddr` TCP 接続タイムアウト。
+const PEER_WS_TCP_ADDR_TIMEOUT: Duration = Duration::from_secs(3);
+/// `rpc_join` 複数候補時の `GET /api/peer/health` プリフライトタイムアウト。
+const PEER_HEALTH_PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Owner 側ローカルエンドポイント変化監視間隔。
+const LOCAL_ENDPOINT_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// ピア本人性確認チャレンジ要求ヘッダ（16..=64 文字 ASCII 16 進ノンス）。
+const PEER_CHALLENGE_HEADER_NAME: &str = "x-nexum-peer-challenge";
+/// ピア本人性確認・正当 401 失効証明応答ヘッダ。
+const PEER_PROOF_HEADER_NAME: &str = "x-nexum-peer-proof";
+/// 保持・同期する候補 URL の最大件数。
+const MAX_CANDIDATE_URLS: usize = 16;
+/// 招待 URI へ埋め込む候補 URL の最大件数。
+const MAX_INVITE_URI_URLS: usize = 8;
 /// ピア RPC 転送タイムアウト。
 const PEER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// 同時進行中のピア RPC 上限。
@@ -212,7 +232,7 @@ struct RelayedRpcEntry {
 struct LanListenerHandle {
     listen_port: u16,
     cancel: CancellationToken,
-    task: JoinHandle<()>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 struct MemberClientHandle {
@@ -296,6 +316,7 @@ pub struct PeerGroupManager {
     next_conn_id: StdMutex<u64>,
     outbound_tx: RwLock<Option<(u64, mpsc::Sender<PeerWireFrame>)>>,
     member_connection_status: RwLock<PeerMemberStatus>,
+    member_candidate_urls: RwLock<Vec<String>>,
     synced_members: RwLock<Vec<PeerMemberSummary>>,
     remote_snapshots: RwLock<BTreeMap<String, CachedPeerSnapshot>>,
     pending_rpcs: tokio::sync::Mutex<HashMap<String, PendingRpcEntry>>,
@@ -331,6 +352,7 @@ impl PeerGroupManager {
             next_conn_id: StdMutex::new(1),
             outbound_tx: RwLock::new(None),
             member_connection_status: RwLock::new(PeerMemberStatus::Offline),
+            member_candidate_urls: RwLock::new(Vec::new()),
             synced_members: RwLock::new(Vec::new()),
             remote_snapshots: RwLock::new(BTreeMap::new()),
             pending_rpcs: tokio::sync::Mutex::new(HashMap::new()),
@@ -350,55 +372,62 @@ impl PeerGroupManager {
 
     /// 起動時の永続グループ復元・LAN リスナー/アウトバウンド WS クライアント・EventBus 転送タスクを起動する。
     pub async fn start_background(self: &Arc<Self>, state: Arc<AppState>) {
-        // 1. ローカル EventBus -> ピア WS トンネル転送タスクを起動する。
-        let forwarder_state = Arc::clone(&state);
-        let cancel = self.shutdown_cancel.clone();
-        let mut rx = state.events.subscribe();
-        let handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    recv = rx.recv() => {
-                        match recv {
-                            Ok(envelope) => {
-                                forwarder_state
-                                    .peer_group
-                                    .handle_local_bus_event(&forwarder_state, envelope.event)
-                                    .await;
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                forwarder_state
-                                    .peer_group
-                                    .broadcast_local_snapshot(&forwarder_state)
-                                    .await;
-                            }
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                }
-            }
-        });
-        *self.event_forwarder_task.lock().await = Some(handle);
-
-        // 2. 永続化済みアクティブグループがあれば復元する。
+        // 1. 永続化済みアクティブグループがあれば先に復元し、初期ポート・広告 URL を確定する。
+        let mut initial_advertised_urls: Vec<String> = Vec::new();
         match state.storage.get_active_peer_group().await {
-            Ok(Some(group)) => match group.role {
+            Ok(Some(mut group)) => match group.role {
                 PeerGroupRole::Owner => {
-                    if group.lan_enabled
-                        && let Err(err) = self
+                    if group.lan_enabled {
+                        match self
                             .start_lan_listener(Arc::clone(&state), group.lan_port)
                             .await
-                    {
-                        warn!("failed to restore peer LAN listener on startup: {err}");
+                        {
+                            Ok(actual_port) => {
+                                if group.lan_port != Some(actual_port) {
+                                    group.lan_port = Some(actual_port);
+                                    group.updated_at_ms = unix_time_ms();
+                                    let _ = state.storage.save_peer_group(&group).await;
+                                }
+                            }
+                            Err((Some(ErrorKind::AddrInUse), err)) if group.lan_port.is_some() => {
+                                warn!(
+                                    port = ?group.lan_port,
+                                    "persisted peer LAN port is in use ({err}); falling back to ephemeral port"
+                                );
+                                match self.start_lan_listener(Arc::clone(&state), None).await {
+                                    Ok(actual_port) => {
+                                        group.lan_port = Some(actual_port);
+                                        group.updated_at_ms = unix_time_ms();
+                                        let _ = state.storage.save_peer_group(&group).await;
+                                    }
+                                    Err((_, fallback_err)) => {
+                                        warn!(
+                                            "failed to restore peer LAN listener on fallback port: {fallback_err}"
+                                        );
+                                    }
+                                }
+                            }
+                            Err((_, err)) => {
+                                warn!("failed to restore peer LAN listener on startup: {err}");
+                            }
+                        }
                     }
+                    initial_advertised_urls =
+                        self.owner_advertised_candidate_urls(&state, &group).await;
                 }
                 PeerGroupRole::Member => {
                     let key = peer_token_secret_key(&group.group_id);
                     match state.secret_store.get_provider_key(&key) {
                         Ok(Some(secret)) if !secret.is_empty() => {
+                            let candidates = merge_candidate_urls(
+                                std::slice::from_ref(&group.coordinator_url),
+                                &group.candidate_urls,
+                                MAX_CANDIDATE_URLS,
+                            );
+                            *self.member_candidate_urls.write().await = candidates;
                             self.start_member_client(
                                 Arc::clone(&state),
-                                group.coordinator_url.clone(),
+                                group.group_id.clone(),
                                 secret,
                             )
                             .await;
@@ -423,6 +452,67 @@ impl PeerGroupManager {
                 warn!("failed to load active peer group on startup: {err}");
             }
         }
+
+        // 2. ローカル EventBus -> ピア WS トンネル転送タスク + Owner ローカル IP 変化監視を起動する。
+        let forwarder_state = Arc::clone(&state);
+        let cancel = self.shutdown_cancel.clone();
+        let mut rx = state.events.subscribe();
+        let handle = tokio::spawn(async move {
+            let mut endpoint_poll = tokio::time::interval(LOCAL_ENDPOINT_POLL_INTERVAL);
+            endpoint_poll.tick().await;
+            let mut last_advertised_urls: Vec<String> = initial_advertised_urls;
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = endpoint_poll.tick() => {
+                        if let Ok(Some(group)) = forwarder_state.storage.get_active_peer_group().await
+                            && group.role == PeerGroupRole::Owner
+                        {
+                            let advertised = forwarder_state
+                                .peer_group
+                                .owner_advertised_candidate_urls(&forwarder_state, &group)
+                                .await;
+                            let changed = if last_advertised_urls.is_empty() {
+                                !forwarder_state.peer_group.hub_connections.read().await.is_empty()
+                            } else {
+                                advertised != last_advertised_urls
+                            };
+                            if changed {
+                                forwarder_state
+                                    .peer_group
+                                    .broadcast_members_sync(&forwarder_state)
+                                    .await;
+                                forwarder_state
+                                    .peer_group
+                                    .emit_peer_group_changed(&forwarder_state)
+                                    .await;
+                            }
+                            last_advertised_urls = advertised;
+                        } else {
+                            last_advertised_urls.clear();
+                        }
+                    }
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(envelope) => {
+                                forwarder_state
+                                    .peer_group
+                                    .handle_local_bus_event(&forwarder_state, envelope.event)
+                                    .await;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                forwarder_state
+                                    .peer_group
+                                    .broadcast_local_snapshot(&forwarder_state)
+                                    .await;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+        *self.event_forwarder_task.lock().await = Some(handle);
     }
 
     /// デーモン終了時のグレースフル停止。
@@ -463,10 +553,7 @@ impl PeerGroupManager {
             .or_else(|| group.and_then(|g| g.lan_port).filter(|&p| p > 0))
             .unwrap_or(state.bound_port);
 
-        let detected_lan_urls = detect_lan_ipv4_addresses()
-            .into_iter()
-            .map(|ip| format!("http://{ip}:{port_hint}"))
-            .collect();
+        let detected_lan_urls = detect_local_reachable_urls(port_hint);
 
         LocalPeerInfo {
             peer_id: identity.peer_id,
@@ -475,6 +562,38 @@ impl PeerGroupManager {
             lan_listener_active,
             lan_listen_port,
         }
+    }
+
+    /// 既に取得済みの `LocalPeerInfo` から Owner 広告候補 URL 一覧を構築する。
+    fn owner_advertised_candidate_urls_from_local_info(
+        group: &StoredPeerGroup,
+        local_info: &LocalPeerInfo,
+    ) -> Vec<String> {
+        let detected = if local_info.lan_listener_active {
+            local_info.detected_lan_urls.as_slice()
+        } else {
+            &[]
+        };
+        let mut urls = build_advertised_candidate_urls(
+            group.public_url.as_deref(),
+            &group.candidate_urls,
+            detected,
+            MAX_CANDIDATE_URLS,
+        );
+        if urls.is_empty() {
+            urls.push(group.coordinator_url.clone());
+        }
+        urls
+    }
+
+    /// Owner が招待・`MembersSync`・状態応答で広告する優先度順の候補 URL 一覧を構築する。
+    async fn owner_advertised_candidate_urls(
+        &self,
+        state: &AppState,
+        group: &StoredPeerGroup,
+    ) -> Vec<String> {
+        let local_info = self.local_peer_info(state, Some(group)).await;
+        Self::owner_advertised_candidate_urls_from_local_info(group, &local_info)
     }
 
     /// 現在のグループ状態全体（`PeerGroupStatusResult`）を構築する。
@@ -500,9 +619,21 @@ impl PeerGroupManager {
             .collect_scoped_remote_records(&local_peer.peer_id)
             .await;
 
+        let mut group_record = stored_group.to_contract_record();
+        group_record.candidate_urls = match stored_group.role {
+            PeerGroupRole::Owner => {
+                Self::owner_advertised_candidate_urls_from_local_info(&stored_group, &local_peer)
+            }
+            PeerGroupRole::Member => merge_candidate_urls(
+                std::slice::from_ref(&stored_group.coordinator_url),
+                &stored_group.candidate_urls,
+                MAX_CANDIDATE_URLS,
+            ),
+        };
+
         Ok(PeerGroupStatusResult {
             local_peer,
-            group: Some(stored_group.to_contract_record()),
+            group: Some(group_record),
             members,
             peer_workspaces,
             peer_sessions,
@@ -747,8 +878,10 @@ impl PeerGroupManager {
         let Ok(members) = self.build_members_list(state, &group).await else {
             return;
         };
+        let mut group_record = group.to_contract_record();
+        group_record.candidate_urls = self.owner_advertised_candidate_urls(state, &group).await;
         let frame = PeerWireFrame::MembersSync {
-            group: group.to_contract_record(),
+            group: group_record,
             members,
         };
         self.broadcast_to_hub_peers(frame, None).await;
@@ -905,7 +1038,7 @@ impl PeerGroupManager {
         let bound_lan = if lan_enabled {
             match bind_lan_listener(lan_port).await {
                 Ok(bound) => Some(bound),
-                Err(err) => {
+                Err((_, err)) => {
                     if let Some(ref prev) = previous_group
                         && prev.role == PeerGroupRole::Owner
                         && prev.lan_enabled
@@ -923,11 +1056,13 @@ impl PeerGroupManager {
 
         self.remote_snapshots.write().await.clear();
         self.synced_members.write().await.clear();
+        self.member_candidate_urls.write().await.clear();
         *self.member_connection_status.write().await = PeerMemberStatus::Offline;
         if let Ok(mut guard) = self.active_invite.lock() {
             *guard = None;
         }
 
+        let persisted_lan_port = bound_lan.as_ref().map(|(_, _, port)| *port).or(lan_port);
         let group_id = new_id("pgrp");
         let coordinator_url = public_url
             .clone()
@@ -938,9 +1073,10 @@ impl PeerGroupManager {
             name: group_name,
             role: PeerGroupRole::Owner,
             coordinator_url,
+            candidate_urls: Vec::new(),
             public_url,
             lan_enabled,
-            lan_port,
+            lan_port: persisted_lan_port,
             created_at_ms: now,
             updated_at_ms: now,
         };
@@ -953,8 +1089,8 @@ impl PeerGroupManager {
             let _ = state.secret_store.delete_provider_key(&old_key);
         }
 
-        if let Some((listener, actual_port)) = bound_lan {
-            self.spawn_lan_listener(Arc::clone(state), listener, actual_port)
+        if let Some((v4_listener, v6_listener, actual_port)) = bound_lan {
+            self.spawn_lan_listener(Arc::clone(state), v4_listener, v6_listener, actual_port)
                 .await;
         }
 
@@ -1049,6 +1185,57 @@ impl PeerGroupManager {
             group.lan_port = if port == 0 { None } else { Some(port) };
         }
 
+        let mut member_endpoints_changed = false;
+
+        if let Some(raw_coord) = params.coordinator_url.as_deref() {
+            if group.role != PeerGroupRole::Member {
+                return Err(RpcError::new(
+                    ErrorCode::PermissionDenied,
+                    "only group member can update coordinator_url",
+                ));
+            }
+            let validated = validate_peer_coordinator_url(raw_coord)?;
+            if group.coordinator_url != validated {
+                group.coordinator_url = validated.clone();
+                member_endpoints_changed = true;
+            }
+            group.candidate_urls =
+                merge_candidate_urls(&[validated], &group.candidate_urls, MAX_CANDIDATE_URLS);
+        }
+
+        if let Some(raw_candidates) = params.candidate_urls.as_ref() {
+            let mut validated = Vec::with_capacity(raw_candidates.len());
+            for raw in raw_candidates {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let normalized = validate_peer_coordinator_url(trimmed)?;
+                if !validated.contains(&normalized) {
+                    validated.push(normalized);
+                }
+                if validated.len() >= MAX_CANDIDATE_URLS {
+                    break;
+                }
+            }
+            match group.role {
+                PeerGroupRole::Owner => {
+                    group.candidate_urls = validated;
+                }
+                PeerGroupRole::Member => {
+                    let merged = merge_candidate_urls(
+                        std::slice::from_ref(&group.coordinator_url),
+                        &validated,
+                        MAX_CANDIDATE_URLS,
+                    );
+                    if group.candidate_urls != merged {
+                        group.candidate_urls = merged;
+                        member_endpoints_changed = true;
+                    }
+                }
+            }
+        }
+
         if group.role == PeerGroupRole::Owner {
             group.coordinator_url = group
                 .public_url
@@ -1063,8 +1250,11 @@ impl PeerGroupManager {
             self.stop_lan_listener().await;
             if group.lan_enabled {
                 match bind_lan_listener(group.lan_port).await {
-                    Ok(bound) => Some(bound),
-                    Err(err) => {
+                    Ok(bound) => {
+                        group.lan_port = Some(bound.2);
+                        Some(bound)
+                    }
+                    Err((_, err)) => {
                         if prev_lan_enabled {
                             let _ = self
                                 .start_lan_listener(Arc::clone(state), prev_lan_port)
@@ -1080,6 +1270,15 @@ impl PeerGroupManager {
             None
         };
 
+        // Member 接続先変更時は旧接続タスクによる SQLite 上書き競合を防ぐため、保存前に必ず停止する。
+        let prev_member_candidates = if member_endpoints_changed {
+            let prev = self.member_candidate_urls.read().await.clone();
+            self.stop_member_client().await;
+            Some(prev)
+        } else {
+            None
+        };
+
         if let Err(err) = state.storage.save_peer_group(&group).await {
             if lan_changed && prev_lan_enabled {
                 drop(bound_lan);
@@ -1087,17 +1286,41 @@ impl PeerGroupManager {
                     .start_lan_listener(Arc::clone(state), prev_lan_port)
                     .await;
             }
+            if let Some(prev_candidates) = prev_member_candidates {
+                *self.member_candidate_urls.write().await = prev_candidates;
+                let key = peer_token_secret_key(&group.group_id);
+                if let Ok(Some(secret)) = state.secret_store.get_provider_key(&key)
+                    && !secret.is_empty()
+                {
+                    self.start_member_client(Arc::clone(state), group.group_id.clone(), secret)
+                        .await;
+                }
+            }
             return Err(err.into());
         }
 
-        if let Some((listener, actual_port)) = bound_lan {
-            self.spawn_lan_listener(Arc::clone(state), listener, actual_port)
+        if let Some((v4_listener, v6_listener, actual_port)) = bound_lan {
+            self.spawn_lan_listener(Arc::clone(state), v4_listener, v6_listener, actual_port)
                 .await;
         }
 
         if group.role == PeerGroupRole::Owner {
             self.broadcast_members_sync(state).await;
             self.broadcast_local_snapshot(state).await;
+        } else if member_endpoints_changed {
+            let candidates = merge_candidate_urls(
+                std::slice::from_ref(&group.coordinator_url),
+                &group.candidate_urls,
+                MAX_CANDIDATE_URLS,
+            );
+            *self.member_candidate_urls.write().await = candidates;
+            let key = peer_token_secret_key(&group.group_id);
+            if let Ok(Some(secret)) = state.secret_store.get_provider_key(&key)
+                && !secret.is_empty()
+            {
+                self.start_member_client(Arc::clone(state), group.group_id.clone(), secret)
+                    .await;
+            }
         } else {
             self.broadcast_local_snapshot(state).await;
         }
@@ -1146,18 +1369,21 @@ impl PeerGroupManager {
             });
         }
 
-        let local_info = self.local_peer_info(state, Some(&group)).await;
+        let candidate_urls = self.owner_advertised_candidate_urls(state, &group).await;
         let join_url = if let Some(ref pub_url) = group.public_url {
             pub_url.clone()
-        } else if local_info.lan_listener_active
-            && let Some(first_lan) = local_info.detected_lan_urls.first()
-        {
-            first_lan.clone()
+        } else if let Some(first) = candidate_urls.first() {
+            first.clone()
         } else {
             format!("http://127.0.0.1:{}", state.bound_port)
         };
+        let invite_urls = merge_candidate_urls(
+            std::slice::from_ref(&join_url),
+            &candidate_urls,
+            MAX_INVITE_URI_URLS,
+        );
 
-        let invite_uri = encode_invite_uri(&join_url, &invite_code, &group.name)?;
+        let invite_uri = encode_invite_uri(&join_url, &invite_urls, &invite_code, &group.name)?;
         let qr = QrCode::new(invite_uri.as_bytes()).map_err(|err| {
             RpcError::new(
                 ErrorCode::InternalError,
@@ -1175,6 +1401,7 @@ impl PeerGroupManager {
             invite_code,
             invite_uri,
             join_url,
+            candidate_urls,
             expires_at_ms,
             qr_svg,
         })
@@ -1197,14 +1424,17 @@ impl PeerGroupManager {
             *self.local_identity.write().await = updated;
         }
 
-        let (raw_url, invite_code) = if let Some(uri) = params
+        let (raw_urls, invite_code) = if let Some(uri) = params
             .invite_uri
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             let parsed = decode_invite_uri(uri)?;
-            (parsed.u, parsed.c)
+            let mut urls = Vec::with_capacity(1 + parsed.urls.len());
+            urls.push(parsed.u);
+            urls.extend(parsed.urls);
+            (urls, parsed.c)
         } else {
             let url = params
                 .coordinator_url
@@ -1225,66 +1455,160 @@ impl PeerGroupManager {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "invite_code is required"))?
                 .to_owned();
-            (url, code)
+            (vec![url], code)
         };
 
-        let coordinator_url = validate_peer_coordinator_url(&raw_url)?;
-        let local = self.local_identity.read().await.clone();
-
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(SsrfGuardDnsResolver))
-            .build()
-            .map_err(|err| {
-                RpcError::new(
-                    ErrorCode::InternalError,
-                    format!("failed to build HTTP client: {err}"),
-                )
-            })?;
-
-        let join_endpoint = format!("{coordinator_url}/api/peer/join");
-        let resp = http_client
-            .post(&join_endpoint)
-            .json(&PeerJoinRequest {
-                invite_code,
-                peer_id: local.peer_id.clone(),
-                display_name: local.display_name.clone(),
-            })
-            .send()
-            .await
-            .map_err(|err| {
-                RpcError::new(
-                    ErrorCode::PeerUnavailable,
-                    format!("failed to connect to peer coordinator: {err}"),
-                )
-            })?;
-
-        let status = resp.status();
-        let body_bytes = read_response_bytes_limited(resp, MAX_PEER_JOIN_RESPONSE_BYTES).await?;
-        if !status.is_success() {
-            if let Ok(parsed) = serde_json::from_slice::<PeerHttpErrorBody>(&body_bytes) {
-                return Err(RpcError::new(parsed.code, parsed.message));
+        let mut initial_candidates = Vec::new();
+        for (idx, raw) in raw_urls.iter().enumerate() {
+            match validate_peer_coordinator_url(raw) {
+                Ok(valid) => {
+                    if !initial_candidates.contains(&valid) {
+                        initial_candidates.push(valid);
+                    }
+                    if initial_candidates.len() >= MAX_CANDIDATE_URLS {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if idx == 0 {
+                        return Err(err);
+                    }
+                }
             }
-            let code = if status == StatusCode::UNAUTHORIZED {
-                ErrorCode::PeerInviteInvalid
-            } else {
-                ErrorCode::PeerUnavailable
-            };
+        }
+        if initial_candidates.is_empty() {
             return Err(RpcError::new(
-                code,
-                format!("peer join rejected with HTTP {status}"),
+                ErrorCode::InvalidParams,
+                "no valid coordinator URL in invite",
             ));
         }
 
-        let join_resp: PeerJoinResponse = serde_json::from_slice(&body_bytes).map_err(|err| {
-            RpcError::new(
-                ErrorCode::InternalError,
-                format!("invalid peer join response: {err}"),
-            )
-        })?;
-        // 既存グループを停止・上書きする前に応答全体を検証する。
-        validate_peer_join_response(&join_resp, &local.peer_id)?;
+        // 単一・複数いずれの場合も invite_code 送信前にチャレンジ・レスポンスで正規 Owner の本人性を検証する。
+        let invite_code_sha256 = sha256_hex(invite_code.as_bytes());
+        let preflight =
+            preflight_verify_invite_candidates(&initial_candidates, &invite_code_sha256).await;
+        if preflight.verified.is_empty() {
+            if preflight.saw_owner_without_matching_invite {
+                return Err(RpcError::new(
+                    ErrorCode::PeerInviteInvalid,
+                    "invite code is invalid, expired, or already used",
+                ));
+            }
+            return Err(RpcError::new(
+                ErrorCode::PeerUnavailable,
+                "failed to verify peer coordinator identity before sending invite code",
+            ));
+        }
+
+        let local = self.local_identity.read().await.clone();
+        let mut joined: Option<(String, PeerJoinResponse)> = None;
+        let mut last_err: Option<RpcError> = None;
+
+        for (candidate_url, pinned_addr) in &preflight.verified {
+            let http_client = match build_peer_http_client_pinned(
+                candidate_url,
+                *pinned_addr,
+                Duration::from_secs(15),
+            ) {
+                Ok(client) => client,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            let join_endpoint = format!("{candidate_url}/api/peer/join");
+            let resp = match http_client
+                .post(&join_endpoint)
+                .json(&PeerJoinRequest {
+                    invite_code: invite_code.clone(),
+                    peer_id: local.peer_id.clone(),
+                    display_name: local.display_name.clone(),
+                })
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    last_err = Some(RpcError::new(
+                        ErrorCode::PeerUnavailable,
+                        format!("failed to connect to peer coordinator: {err}"),
+                    ));
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+            let body_bytes =
+                match read_response_bytes_limited(resp, MAX_PEER_JOIN_RESPONSE_BYTES).await {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        last_err = Some(err);
+                        continue;
+                    }
+                };
+            if !status.is_success() {
+                if let Ok(parsed) = serde_json::from_slice::<PeerHttpErrorBody>(&body_bytes) {
+                    let rpc_err = RpcError::new(parsed.code, parsed.message);
+                    if parsed.code == ErrorCode::PeerInviteInvalid {
+                        return Err(rpc_err);
+                    }
+                    last_err = Some(rpc_err);
+                    continue;
+                }
+                let code = if status == StatusCode::UNAUTHORIZED {
+                    ErrorCode::PeerInviteInvalid
+                } else {
+                    ErrorCode::PeerUnavailable
+                };
+                last_err = Some(RpcError::new(
+                    code,
+                    format!("peer join rejected with HTTP {status}"),
+                ));
+                continue;
+            }
+
+            let join_resp: PeerJoinResponse = match serde_json::from_slice(&body_bytes) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    last_err = Some(RpcError::new(
+                        ErrorCode::InternalError,
+                        format!("invalid peer join response: {err}"),
+                    ));
+                    continue;
+                }
+            };
+            // 既存グループを停止・上書きする前に応答全体を検証する。
+            validate_peer_join_response(&join_resp, &local.peer_id)?;
+            joined = Some((candidate_url.clone(), join_resp));
+            break;
+        }
+
+        let (coordinator_url, join_resp) = match joined {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::PeerUnavailable,
+                        "failed to connect to any peer coordinator candidate",
+                    )
+                }));
+            }
+        };
+
+        let validated_owner_urls: Vec<String> = join_resp
+            .candidate_urls
+            .iter()
+            .filter_map(|u| validate_peer_coordinator_url(u).ok())
+            .collect();
+        let merged_candidates = merge_candidate_urls(
+            std::slice::from_ref(&coordinator_url),
+            &merge_candidate_urls(
+                &validated_owner_urls,
+                &initial_candidates,
+                MAX_CANDIDATE_URLS,
+            ),
+            MAX_CANDIDATE_URLS,
+        );
 
         let previous_group = state.storage.get_active_peer_group().await?;
 
@@ -1310,6 +1634,7 @@ impl PeerGroupManager {
             name: join_resp.group_name,
             role: PeerGroupRole::Member,
             coordinator_url: coordinator_url.clone(),
+            candidate_urls: merged_candidates.clone(),
             public_url: None,
             lan_enabled: false,
             lan_port: None,
@@ -1326,10 +1651,11 @@ impl PeerGroupManager {
         }
 
         *self.synced_members.write().await = join_resp.members;
+        *self.member_candidate_urls.write().await = merged_candidates;
         *self.member_connection_status.write().await = PeerMemberStatus::Connecting;
 
         let notified = self.connected_notify.notified();
-        self.start_member_client(Arc::clone(state), coordinator_url, peer_token)
+        self.start_member_client(Arc::clone(state), join_resp.group_id, peer_token)
             .await;
         // 初回 WS 接続 & スナップショット同期を短時間待機する。
         let _ = tokio::time::timeout(JOIN_INITIAL_CONNECT_WAIT, notified).await;
@@ -1354,6 +1680,7 @@ impl PeerGroupManager {
         }
         self.remote_snapshots.write().await.clear();
         self.synced_members.write().await.clear();
+        self.member_candidate_urls.write().await.clear();
         *self.member_connection_status.write().await = PeerMemberStatus::Offline;
 
         let mut left = false;
@@ -1459,12 +1786,14 @@ impl PeerGroupManager {
                     if let Ok(Some(secret)) = state.secret_store.get_provider_key(&key)
                         && !secret.is_empty()
                     {
-                        self.start_member_client(
-                            Arc::clone(state),
-                            group.coordinator_url.clone(),
-                            secret,
-                        )
-                        .await;
+                        let candidates = merge_candidate_urls(
+                            std::slice::from_ref(&group.coordinator_url),
+                            &group.candidate_urls,
+                            MAX_CANDIDATE_URLS,
+                        );
+                        *self.member_candidate_urls.write().await = candidates;
+                        self.start_member_client(Arc::clone(state), group.group_id.clone(), secret)
+                            .await;
                     }
                 }
             }
@@ -1734,53 +2063,76 @@ impl PeerGroupManager {
         &self,
         state: Arc<AppState>,
         lan_port: Option<u16>,
-    ) -> Result<u16, String> {
+    ) -> Result<u16, (Option<ErrorKind>, String)> {
         self.stop_lan_listener().await;
-        let (listener, actual_port) = bind_lan_listener(lan_port).await?;
-        self.spawn_lan_listener(state, listener, actual_port).await;
+        let (v4_listener, v6_listener, actual_port) = bind_lan_listener(lan_port).await?;
+        self.spawn_lan_listener(state, v4_listener, v6_listener, actual_port)
+            .await;
         Ok(actual_port)
     }
 
     async fn spawn_lan_listener(
         &self,
         state: Arc<AppState>,
-        listener: TcpListener,
+        v4_listener: TcpListener,
+        v6_listener: Option<TcpListener>,
         actual_port: u16,
     ) {
-        let router = build_peer_only_router(state);
         let cancel = CancellationToken::new();
-        let cancel_for_serve = cancel.clone();
+        let mut tasks = Vec::with_capacity(2);
 
-        let task = tokio::spawn(async move {
+        let router_v4 = build_peer_only_router(Arc::clone(&state));
+        let cancel_v4 = cancel.clone();
+        tasks.push(tokio::spawn(async move {
             let serve = axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
+                v4_listener,
+                router_v4.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
-                cancel_for_serve.cancelled().await;
+                cancel_v4.cancelled().await;
             })
             .await;
             if let Err(err) = serve {
-                warn!("LAN peer listener exited with error: {err}");
+                warn!("LAN peer IPv4 listener exited with error: {err}");
             }
-        });
+        }));
+
+        if let Some(v6_listener) = v6_listener {
+            let router_v6 = build_peer_only_router(state);
+            let cancel_v6 = cancel.clone();
+            tasks.push(tokio::spawn(async move {
+                let serve = axum::serve(
+                    v6_listener,
+                    router_v6.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    cancel_v6.cancelled().await;
+                })
+                .await;
+                if let Err(err) = serve {
+                    warn!("LAN peer IPv6 listener exited with error: {err}");
+                }
+            }));
+        }
 
         *self.lan_listener.lock().await = Some(LanListenerHandle {
             listen_port: actual_port,
             cancel,
-            task,
+            tasks,
         });
     }
 
     async fn stop_lan_listener(&self) {
         let handle = self.lan_listener.lock().await.take();
-        if let Some(mut handle) = handle {
+        if let Some(handle) = handle {
             handle.cancel.cancel();
-            if tokio::time::timeout(Duration::from_secs(2), &mut handle.task)
-                .await
-                .is_err()
-            {
-                handle.task.abort();
+            for mut task in handle.tasks {
+                if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                    .await
+                    .is_err()
+                {
+                    task.abort();
+                }
             }
         }
     }
@@ -2105,7 +2457,7 @@ impl PeerGroupManager {
     async fn start_member_client(
         self: &Arc<Self>,
         state: Arc<AppState>,
-        coordinator_url: String,
+        expected_group_id: String,
         peer_token: SecretString,
     ) {
         self.stop_member_client().await;
@@ -2120,7 +2472,7 @@ impl PeerGroupManager {
             manager
                 .run_member_ws_loop(
                     state,
-                    coordinator_url,
+                    expected_group_id,
                     peer_token,
                     cancel_for_task,
                     reconnect_for_task,
@@ -2149,10 +2501,32 @@ impl PeerGroupManager {
         }
     }
 
+    async fn promote_successful_member_url(&self, state: &AppState, connected_url: &str) {
+        let updated_list = {
+            let mut guard = self.member_candidate_urls.write().await;
+            let merged =
+                merge_candidate_urls(&[connected_url.to_owned()], &guard, MAX_CANDIDATE_URLS);
+            let changed = *guard != merged;
+            *guard = merged.clone();
+            (changed, merged)
+        };
+        if let Ok(Some(mut group)) = state.storage.get_active_peer_group().await
+            && group.role == PeerGroupRole::Member
+            && (group.coordinator_url != connected_url
+                || group.candidate_urls != updated_list.1
+                || updated_list.0)
+        {
+            group.coordinator_url = connected_url.to_owned();
+            group.candidate_urls = updated_list.1;
+            group.updated_at_ms = unix_time_ms();
+            let _ = state.storage.save_peer_group(&group).await;
+        }
+    }
+
     async fn run_member_ws_loop(
         self: Arc<Self>,
         state: Arc<AppState>,
-        coordinator_url: String,
+        expected_group_id: String,
         peer_token: SecretString,
         cancel: CancellationToken,
         reconnect_notify: Arc<Notify>,
@@ -2160,237 +2534,254 @@ impl PeerGroupManager {
         let mut backoff = Duration::from_millis(250);
         let max_backoff = Duration::from_secs(10);
 
-        loop {
+        'outer: loop {
             if cancel.is_cancelled() || self.shutdown_cancel.is_cancelled() {
+                break;
+            }
+
+            let candidates = {
+                let current = self.member_candidate_urls.read().await.clone();
+                if current.is_empty() {
+                    if let Ok(Some(group)) = state.storage.get_active_peer_group().await {
+                        merge_candidate_urls(
+                            &[group.coordinator_url],
+                            &group.candidate_urls,
+                            MAX_CANDIDATE_URLS,
+                        )
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    current
+                }
+            };
+            if candidates.is_empty() {
+                *self.member_connection_status.write().await = PeerMemberStatus::Offline;
+                self.emit_peer_group_changed(&state).await;
                 break;
             }
 
             *self.member_connection_status.write().await = PeerMemberStatus::Connecting;
             self.emit_peer_group_changed(&state).await;
 
-            // DNS 解決先 IP の SSRF 検証（ドメイン名指定時の禁止帯域解決を防御）。
-            if let Err(err) = validate_ws_target_dns(&coordinator_url).await {
-                warn!("blocked member peer WS connection by SSRF DNS guard: {err}");
-                *self.member_connection_status.write().await = PeerMemberStatus::Offline;
-                self.emit_peer_group_changed(&state).await;
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = self.shutdown_cancel.cancelled() => break,
+            let attempt_timeout = if candidates.len() > 1 {
+                PEER_WS_CONNECT_TIMEOUT_MULTI
+            } else {
+                PEER_WS_CONNECT_TIMEOUT_SINGLE
+            };
+
+            let mut connected_once_in_round = false;
+
+            for candidate_url in &candidates {
+                if cancel.is_cancelled() || self.shutdown_cancel.is_cancelled() {
+                    break 'outer;
+                }
+
+                let mut ws_config = WebSocketConfig::default();
+                ws_config.max_message_size = Some(MAX_PEER_WS_MESSAGE_BYTES);
+                ws_config.max_frame_size = Some(MAX_PEER_WS_MESSAGE_BYTES);
+
+                let connect_res = tokio::select! {
+                    _ = cancel.cancelled() => break 'outer,
+                    _ = self.shutdown_cancel.cancelled() => break 'outer,
                     _ = reconnect_notify.notified() => {
                         backoff = Duration::from_millis(250);
+                        continue 'outer;
                     }
-                    _ = tokio::time::sleep(backoff) => {
-                        backoff = (backoff * 2).min(max_backoff);
-                    }
-                }
-                continue;
-            }
-
-            let ws_url = match http_to_ws_peer_url(&coordinator_url) {
-                Ok(u) => u,
-                Err(err) => {
-                    warn!("invalid coordinator WS URL: {err}");
-                    *self.member_connection_status.write().await = PeerMemberStatus::Offline;
-                    self.emit_peer_group_changed(&state).await;
-                    break;
-                }
-            };
-
-            let mut request = match ws_url.into_client_request() {
-                Ok(r) => r,
-                Err(err) => {
-                    warn!("failed to build WS client request: {err}");
-                    break;
-                }
-            };
-            let auth_header =
-                match HeaderValue::from_str(&format!("Bearer {}", peer_token.expose_secret())) {
-                    Ok(h) => h,
-                    Err(_) => break,
+                    res = tokio::time::timeout(
+                        attempt_timeout,
+                        connect_peer_ws(
+                            candidate_url,
+                            &expected_group_id,
+                            &peer_token,
+                            ws_config,
+                        ),
+                    ) => match res {
+                        Ok(inner) => inner,
+                        Err(_) => {
+                            debug!(url = %candidate_url, "member peer WS connect timed out");
+                            continue;
+                        }
+                    },
                 };
-            request.headers_mut().insert(AUTHORIZATION, auth_header);
 
-            let mut ws_config = WebSocketConfig::default();
-            ws_config.max_message_size = Some(MAX_PEER_WS_MESSAGE_BYTES);
-            ws_config.max_frame_size = Some(MAX_PEER_WS_MESSAGE_BYTES);
+                match connect_res {
+                    Ok((ws_stream, _resp)) => {
+                        connected_once_in_round = true;
+                        backoff = Duration::from_millis(250);
+                        self.promote_successful_member_url(&state, candidate_url)
+                            .await;
+                        *self.member_connection_status.write().await = PeerMemberStatus::Online;
 
-            let connect_res = tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = self.shutdown_cancel.cancelled() => break,
-                _ = reconnect_notify.notified() => {
-                    backoff = Duration::from_millis(250);
-                    continue;
-                }
-                res = tokio::time::timeout(
-                    PEER_WS_CONNECT_TIMEOUT,
-                    tokio_tungstenite::connect_async_with_config(request, Some(ws_config), false),
-                ) => match res {
-                    Ok(inner) => inner,
-                    Err(_) => {
-                        debug!("member peer WS connect timed out");
-                        *self.member_connection_status.write().await = PeerMemberStatus::Offline;
+                        let conn_gen = self.allocate_conn_id();
+                        let (tx, mut rx) = mpsc::channel::<PeerWireFrame>(PEER_WS_TX_CAPACITY);
+                        *self.outbound_tx.write().await = Some((conn_gen, tx.clone()));
+
+                        // 接続直後にローカルスナップショットを Hub へ送信する。
+                        let local_snap = self.build_local_snapshot_frame(&state).await;
+                        let _ = tx.try_send(local_snap);
+
+                        self.connected_notify.notify_waiters();
                         self.emit_peer_group_changed(&state).await;
-                        tokio::select! {
-                            _ = cancel.cancelled() => break,
-                            _ = self.shutdown_cancel.cancelled() => break,
-                            _ = reconnect_notify.notified() => {
-                                backoff = Duration::from_millis(250);
-                            }
-                            _ = tokio::time::sleep(backoff) => {
-                                backoff = (backoff * 2).min(max_backoff);
-                            }
-                        }
-                        continue;
-                    }
-                },
-            };
 
-            match connect_res {
-                Ok((ws_stream, _resp)) => {
-                    backoff = Duration::from_millis(250);
-                    *self.member_connection_status.write().await = PeerMemberStatus::Online;
+                        let (mut ws_sink, mut ws_source) = ws_stream.split();
+                        let mut ping_interval = tokio::time::interval(PEER_WS_PING_INTERVAL);
+                        ping_interval.tick().await;
+                        let mut last_rx_at = tokio::time::Instant::now();
+                        let mut was_revoked = false;
 
-                    let conn_gen = self.allocate_conn_id();
-                    let (tx, mut rx) = mpsc::channel::<PeerWireFrame>(PEER_WS_TX_CAPACITY);
-                    *self.outbound_tx.write().await = Some((conn_gen, tx.clone()));
-
-                    // 接続直後にローカルスナップショットを Hub へ送信する。
-                    let local_snap = self.build_local_snapshot_frame(&state).await;
-                    let _ = tx.try_send(local_snap);
-
-                    self.connected_notify.notify_waiters();
-                    self.emit_peer_group_changed(&state).await;
-
-                    let (mut ws_sink, mut ws_source) = ws_stream.split();
-                    let mut ping_interval = tokio::time::interval(PEER_WS_PING_INTERVAL);
-                    ping_interval.tick().await;
-                    let mut was_revoked = false;
-
-                    loop {
-                        tokio::select! {
-                            _ = cancel.cancelled() => {
-                                let _ = tokio::time::timeout(
-                                    PEER_WS_SEND_TIMEOUT,
-                                    ws_sink.send(ClientWsMessage::Close(None)),
-                                )
-                                .await;
-                                break;
-                            }
-                            _ = self.shutdown_cancel.cancelled() => {
-                                let _ = tokio::time::timeout(
-                                    PEER_WS_SEND_TIMEOUT,
-                                    ws_sink.send(ClientWsMessage::Close(None)),
-                                )
-                                .await;
-                                break;
-                            }
-                            _ = reconnect_notify.notified() => {
-                                let _ = tokio::time::timeout(
-                                    PEER_WS_SEND_TIMEOUT,
-                                    ws_sink.send(ClientWsMessage::Close(None)),
-                                )
-                                .await;
-                                break;
-                            }
-                            _ = ping_interval.tick() => {
-                                if !matches!(
-                                    tokio::time::timeout(
+                        loop {
+                            let idle_deadline = last_rx_at + PEER_WS_IDLE_TIMEOUT;
+                            tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    let _ = tokio::time::timeout(
                                         PEER_WS_SEND_TIMEOUT,
-                                        ws_sink.send(ClientWsMessage::Ping(Vec::new().into())),
+                                        ws_sink.send(ClientWsMessage::Close(None)),
                                     )
-                                    .await,
-                                    Ok(Ok(()))
-                                ) {
+                                    .await;
                                     break;
                                 }
-                            }
-                            maybe_frame = rx.recv() => {
-                                let Some(frame) = maybe_frame else { break; };
-                                let Some(text) = serialize_outbound_peer_frame(frame) else {
-                                    continue;
-                                };
-                                if !matches!(
-                                    tokio::time::timeout(
+                                _ = self.shutdown_cancel.cancelled() => {
+                                    let _ = tokio::time::timeout(
                                         PEER_WS_SEND_TIMEOUT,
-                                        ws_sink.send(ClientWsMessage::Text(text.into())),
+                                        ws_sink.send(ClientWsMessage::Close(None)),
                                     )
-                                    .await,
-                                    Ok(Ok(()))
-                                ) {
+                                    .await;
                                     break;
                                 }
-                            }
-                            maybe_msg = ws_source.next() => {
-                                match maybe_msg {
-                                    Some(Ok(ClientWsMessage::Text(text))) => {
-                                        if text.len() > MAX_PEER_WS_MESSAGE_BYTES {
-                                            break;
-                                        }
-                                        if let Ok(frame) = serde_json::from_str::<PeerWireFrame>(&text) {
-                                            self.handle_member_inbound_frame(&state, &tx, frame).await;
-                                        }
-                                    }
-                                    Some(Ok(ClientWsMessage::Ping(payload))) => {
-                                        if !matches!(
-                                            tokio::time::timeout(
-                                                PEER_WS_SEND_TIMEOUT,
-                                                ws_sink.send(ClientWsMessage::Pong(payload)),
-                                            )
-                                            .await,
-                                            Ok(Ok(()))
-                                        ) {
-                                            break;
-                                        }
-                                    }
-                                    Some(Ok(ClientWsMessage::Pong(_))) => {}
-                                    Some(Ok(ClientWsMessage::Close(frame))) => {
-                                        if let Some(cf) = frame
-                                            && u16::from(cf.code) == WS_CLOSE_CODE_PEER_REVOKED
-                                        {
-                                            was_revoked = true;
-                                        }
+                                _ = reconnect_notify.notified() => {
+                                    let _ = tokio::time::timeout(
+                                        PEER_WS_SEND_TIMEOUT,
+                                        ws_sink.send(ClientWsMessage::Close(None)),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                _ = tokio::time::sleep_until(idle_deadline) => {
+                                    debug!(url = %candidate_url, "member peer WS idle watchdog triggered; reconnecting");
+                                    let _ = tokio::time::timeout(
+                                        PEER_WS_SEND_TIMEOUT,
+                                        ws_sink.send(ClientWsMessage::Close(None)),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                _ = ping_interval.tick() => {
+                                    if !matches!(
+                                        tokio::time::timeout(
+                                            PEER_WS_SEND_TIMEOUT,
+                                            ws_sink.send(ClientWsMessage::Ping(Vec::new().into())),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    ) {
                                         break;
                                     }
-                                    Some(Ok(_)) => {}
-                                    Some(Err(err)) => {
-                                        debug!("member peer WS read error: {err}");
+                                }
+                                maybe_frame = rx.recv() => {
+                                    let Some(frame) = maybe_frame else { break; };
+                                    let Some(text) = serialize_outbound_peer_frame(frame) else {
+                                        continue;
+                                    };
+                                    if !matches!(
+                                        tokio::time::timeout(
+                                            PEER_WS_SEND_TIMEOUT,
+                                            ws_sink.send(ClientWsMessage::Text(text.into())),
+                                        )
+                                        .await,
+                                        Ok(Ok(()))
+                                    ) {
                                         break;
                                     }
-                                    None => break,
+                                }
+                                maybe_msg = ws_source.next() => {
+                                    match maybe_msg {
+                                        Some(Ok(ClientWsMessage::Text(text))) => {
+                                            last_rx_at = tokio::time::Instant::now();
+                                            if text.len() > MAX_PEER_WS_MESSAGE_BYTES {
+                                                break;
+                                            }
+                                            if let Ok(frame) = serde_json::from_str::<PeerWireFrame>(&text) {
+                                                self.handle_member_inbound_frame(&state, &tx, frame).await;
+                                            }
+                                        }
+                                        Some(Ok(ClientWsMessage::Ping(payload))) => {
+                                            last_rx_at = tokio::time::Instant::now();
+                                            if !matches!(
+                                                tokio::time::timeout(
+                                                    PEER_WS_SEND_TIMEOUT,
+                                                    ws_sink.send(ClientWsMessage::Pong(payload)),
+                                                )
+                                                .await,
+                                                Ok(Ok(()))
+                                            ) {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(ClientWsMessage::Pong(_))) => {
+                                            last_rx_at = tokio::time::Instant::now();
+                                        }
+                                        Some(Ok(ClientWsMessage::Close(frame))) => {
+                                            if let Some(cf) = frame
+                                                && u16::from(cf.code) == WS_CLOSE_CODE_PEER_REVOKED
+                                            {
+                                                was_revoked = true;
+                                            }
+                                            break;
+                                        }
+                                        Some(Ok(_)) => {}
+                                        Some(Err(err)) => {
+                                            debug!("member peer WS read error: {err}");
+                                            break;
+                                        }
+                                        None => break,
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    {
-                        let mut out = self.outbound_tx.write().await;
-                        if out.as_ref().is_some_and(|(g, _)| *g == conn_gen) {
-                            *out = None;
+                        {
+                            let mut out = self.outbound_tx.write().await;
+                            if out.as_ref().is_some_and(|(g, _)| *g == conn_gen) {
+                                *out = None;
+                            }
                         }
-                    }
-                    self.fail_all_pending_rpcs("disconnected from peer hub")
-                        .await;
+                        self.fail_all_pending_rpcs("disconnected from peer hub")
+                            .await;
 
-                    if was_revoked {
-                        *self.member_connection_status.write().await = PeerMemberStatus::Revoked;
-                        self.remote_snapshots.write().await.clear();
+                        if was_revoked {
+                            *self.member_connection_status.write().await =
+                                PeerMemberStatus::Revoked;
+                            self.remote_snapshots.write().await.clear();
+                            self.emit_peer_group_changed(&state).await;
+                            break 'outer;
+                        }
+                        *self.member_connection_status.write().await = PeerMemberStatus::Offline;
                         self.emit_peer_group_changed(&state).await;
                         break;
                     }
-                    *self.member_connection_status.write().await = PeerMemberStatus::Offline;
-                    self.emit_peer_group_changed(&state).await;
+                    Err(PeerWsConnectError::Unauthorized { verified_revoked }) => {
+                        if verified_revoked {
+                            *self.member_connection_status.write().await =
+                                PeerMemberStatus::Revoked;
+                            self.remote_snapshots.write().await.clear();
+                            self.emit_peer_group_changed(&state).await;
+                            break 'outer;
+                        }
+                        debug!(
+                            url = %candidate_url,
+                            "received HTTP 401 without valid x-nexum-peer-proof; trying next candidate"
+                        );
+                    }
+                    Err(PeerWsConnectError::Failed(err)) => {
+                        debug!(url = %candidate_url, "member peer WS connect failed: {err}");
+                    }
                 }
-                Err(TungsteniteError::Http(resp)) if resp.status() == StatusCode::UNAUTHORIZED => {
-                    *self.member_connection_status.write().await = PeerMemberStatus::Revoked;
-                    self.remote_snapshots.write().await.clear();
-                    self.emit_peer_group_changed(&state).await;
-                    break;
-                }
-                Err(err) => {
-                    debug!("member peer WS connect failed: {err}");
-                    *self.member_connection_status.write().await = PeerMemberStatus::Offline;
-                    self.emit_peer_group_changed(&state).await;
-                }
+            }
+
+            if !connected_once_in_round {
+                *self.member_connection_status.write().await = PeerMemberStatus::Offline;
+                self.emit_peer_group_changed(&state).await;
             }
 
             tokio::select! {
@@ -2413,7 +2804,7 @@ impl PeerGroupManager {
         frame: PeerWireFrame,
     ) {
         match frame {
-            PeerWireFrame::MembersSync { members, .. } => {
+            PeerWireFrame::MembersSync { group, members } => {
                 // 切断・失効済みピアのスナップショットをキャッシュから掃除する。
                 let online_ids: BTreeSet<String> = members
                     .iter()
@@ -2425,6 +2816,37 @@ impl PeerGroupManager {
                     .await
                     .retain(|pid, _| online_ids.contains(pid));
                 *self.synced_members.write().await = members;
+
+                // Owner から配信された候補 URL を検証の上マージ・永続化する（現在の接続 URL を先頭維持）。
+                let validated_incoming: Vec<String> = group
+                    .candidate_urls
+                    .iter()
+                    .filter_map(|u| validate_peer_coordinator_url(u).ok())
+                    .collect();
+                if !validated_incoming.is_empty() {
+                    let updated_candidates = {
+                        let mut guard = self.member_candidate_urls.write().await;
+                        let merged = merge_members_sync_candidates(
+                            &guard,
+                            &validated_incoming,
+                            MAX_CANDIDATE_URLS,
+                        );
+                        let changed = *guard != merged;
+                        *guard = merged.clone();
+                        (changed, merged)
+                    };
+                    if let Ok(Some(mut stored)) = state.storage.get_active_peer_group().await
+                        && stored.role == PeerGroupRole::Member
+                        && (updated_candidates.0
+                            || stored.candidate_urls != updated_candidates.1
+                            || stored.name != group.name)
+                    {
+                        stored.name = group.name;
+                        stored.candidate_urls = updated_candidates.1;
+                        stored.updated_at_ms = unix_time_ms();
+                        let _ = state.storage.save_peer_group(&stored).await;
+                    }
+                }
                 self.emit_peer_group_changed(state).await;
             }
             PeerWireFrame::Snapshot {
@@ -2545,6 +2967,10 @@ pub(crate) fn build_peer_only_router(state: Arc<AppState>) -> Router {
 pub(crate) struct PeerHealthResponse {
     ok: bool,
     group_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_proof: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invite_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2572,6 +2998,8 @@ struct PeerJoinResponse {
     owner_display_name: String,
     peer_token: String,
     members: Vec<PeerMemberSummary>,
+    #[serde(default)]
+    candidate_urls: Vec<String>,
 }
 
 impl fmt::Debug for PeerJoinResponse {
@@ -2583,6 +3011,7 @@ impl fmt::Debug for PeerJoinResponse {
             .field("owner_display_name", &self.owner_display_name)
             .field("peer_token", &"[redacted]")
             .field("members", &self.members)
+            .field("candidate_urls", &self.candidate_urls)
             .finish()
     }
 }
@@ -2604,17 +3033,42 @@ fn peer_http_error(status: StatusCode, code: ErrorCode, message: impl Into<Strin
         .into_response()
 }
 
-/// `GET /api/peer/health` — 最小限のヘルス応答（機密情報ゼロ）。
+/// `GET /api/peer/health` — 最小限のヘルス応答（`x-nexum-peer-challenge` 指定時のみ秘密を含まないハッシュ証明を返す）。
 pub(crate) async fn handle_peer_health(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
 ) -> Json<PeerHealthResponse> {
-    let group_active = matches!(
-        state.storage.get_active_peer_group().await,
-        Ok(Some(g)) if g.role == PeerGroupRole::Owner
-    );
+    let active_owner = match state.storage.get_active_peer_group().await {
+        Ok(Some(g)) if g.role == PeerGroupRole::Owner => Some(g),
+        _ => None,
+    };
+    let group_active = active_owner.is_some();
+    let challenge = extract_peer_challenge(&headers);
+
+    let (owner_proof, invite_proof) = match (active_owner.as_ref(), challenge) {
+        (Some(group), Some(nonce)) => {
+            let owner = Some(compute_owner_proof(&group.group_id, nonce));
+            let now = unix_time_ms();
+            let invite = {
+                let guard = match state.peer_group.active_invite.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard
+                    .as_ref()
+                    .filter(|inv| inv.group_id == group.group_id && now <= inv.expires_at_ms)
+                    .map(|inv| compute_invite_proof(&inv.code_sha256, nonce))
+            };
+            (owner, invite)
+        }
+        _ => (None, None),
+    };
+
     Json(PeerHealthResponse {
         ok: true,
         group_active,
+        owner_proof,
+        invite_proof,
     })
 }
 
@@ -2772,6 +3226,10 @@ pub(crate) async fn handle_peer_join(
         .build_members_list(&state, &group)
         .await
         .unwrap_or_default();
+    let candidate_urls = state
+        .peer_group
+        .owner_advertised_candidate_urls(&state, &group)
+        .await;
     state.peer_group.broadcast_members_sync(&state).await;
     state.peer_group.emit_peer_group_changed(&state).await;
 
@@ -2784,9 +3242,24 @@ pub(crate) async fn handle_peer_join(
             owner_display_name: local_identity.display_name,
             peer_token,
             members,
+            candidate_urls,
         }),
     )
         .into_response()
+}
+
+fn peer_ws_unauthorized(group_id: &str, challenge: Option<&str>) -> Response {
+    let mut resp = StatusCode::UNAUTHORIZED.into_response();
+    if let Some(nonce) = challenge {
+        let proof = compute_revoked_proof(group_id, nonce);
+        if let Ok(val) = HeaderValue::from_str(&proof) {
+            resp.headers_mut().insert(
+                axum::http::header::HeaderName::from_static(PEER_PROOF_HEADER_NAME),
+                val,
+            );
+        }
+    }
+    resp
 }
 
 /// `GET /ws/peer` — `Authorization: Bearer <peer_token>` 厳格認証付き双方向ピア WS トンネル。
@@ -2795,16 +3268,20 @@ pub(crate) async fn handle_peer_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(bearer) = extract_bearer_token(&headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let group = match state.storage.get_active_peer_group().await {
+        Ok(Some(g)) if g.role == PeerGroupRole::Owner => g,
+        Ok(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(err) => {
+            warn!("failed to read active peer group during WS auth: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
 
-    let Ok(Some(group)) = state.storage.get_active_peer_group().await else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let challenge = extract_peer_challenge(&headers);
+
+    let Some(bearer) = extract_bearer_token(&headers) else {
+        return peer_ws_unauthorized(&group.group_id, challenge);
     };
-    if group.role != PeerGroupRole::Owner {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     let token_hash = sha256_hex(bearer.as_bytes());
     let member = match state
@@ -2820,7 +3297,11 @@ pub(crate) async fn handle_peer_ws(
         {
             m
         }
-        _ => return StatusCode::UNAUTHORIZED.into_response(),
+        Ok(_) => return peer_ws_unauthorized(&group.group_id, challenge),
+        Err(err) => {
+            warn!("failed to verify peer token in SQLite during WS auth: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
 
     ws.max_message_size(MAX_PEER_WS_MESSAGE_BYTES)
@@ -2935,9 +3416,11 @@ async fn handle_hub_peer_ws_connection(
 
     let mut ping_interval = tokio::time::interval(PEER_WS_PING_INTERVAL);
     ping_interval.tick().await;
+    let mut last_rx_at = tokio::time::Instant::now();
     let shutdown_cancel = state.peer_group.shutdown_cancel.clone();
 
     loop {
+        let idle_deadline = last_rx_at + PEER_WS_IDLE_TIMEOUT;
         tokio::select! {
             _ = shutdown_cancel.cancelled() => {
                 let _ = tokio::time::timeout(
@@ -2948,6 +3431,15 @@ async fn handle_hub_peer_ws_connection(
                 break;
             }
             _ = conn_cancel.cancelled() => {
+                let _ = tokio::time::timeout(
+                    PEER_WS_SEND_TIMEOUT,
+                    socket.send(AxumWsMessage::Close(None)),
+                )
+                .await;
+                break;
+            }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                debug!(peer_id = %peer_id, "hub peer WS idle watchdog triggered; closing half-open socket");
                 let _ = tokio::time::timeout(
                     PEER_WS_SEND_TIMEOUT,
                     socket.send(AxumWsMessage::Close(None)),
@@ -2999,6 +3491,7 @@ async fn handle_hub_peer_ws_connection(
             maybe_msg = socket.recv() => {
                 match maybe_msg {
                     Some(Ok(AxumWsMessage::Text(text))) => {
+                        last_rx_at = tokio::time::Instant::now();
                         if text.len() > MAX_PEER_WS_MESSAGE_BYTES {
                             break;
                         }
@@ -3015,6 +3508,7 @@ async fn handle_hub_peer_ws_connection(
                         }
                     }
                     Some(Ok(AxumWsMessage::Ping(payload))) => {
+                        last_rx_at = tokio::time::Instant::now();
                         if !matches!(
                             tokio::time::timeout(
                                 PEER_WS_SEND_TIMEOUT,
@@ -3027,6 +3521,7 @@ async fn handle_hub_peer_ws_connection(
                         }
                     }
                     Some(Ok(AxumWsMessage::Pong(_))) => {
+                        last_rx_at = tokio::time::Instant::now();
                         state
                             .peer_group
                             .touch_member_last_seen_throttled(
@@ -3683,20 +4178,78 @@ fn serialize_outbound_peer_frame(frame: PeerWireFrame) -> Option<String> {
     }
 }
 
-async fn bind_lan_listener(lan_port: Option<u16>) -> Result<(TcpListener, u16), String> {
+fn bind_ipv6_only_listener(port: u16) -> Option<TcpListener> {
+    let socket = match socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            debug!(port, "IPv6 socket creation skipped for LAN listener: {err}");
+            return None;
+        }
+    };
+    if let Err(err) = socket.set_only_v6(true) {
+        debug!(port, "IPV6_V6ONLY setup failed for LAN listener: {err}");
+        return None;
+    }
+    if let Err(err) = socket.set_nonblocking(true) {
+        debug!(
+            port,
+            "IPv6 nonblocking setup failed for LAN listener: {err}"
+        );
+        return None;
+    }
+    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    if let Err(err) = socket.bind(&addr.into()) {
+        debug!(port, "IPv6 dual-stack bind skipped for LAN listener: {err}");
+        return None;
+    }
+    if let Err(err) = socket.listen(128) {
+        debug!(port, "IPv6 listen skipped for LAN listener: {err}");
+        return None;
+    }
+    let std_listener: std::net::TcpListener = socket.into();
+    match TcpListener::from_std(std_listener) {
+        Ok(listener) => Some(listener),
+        Err(err) => {
+            debug!(port, "IPv6 tokio TcpListener conversion failed: {err}");
+            None
+        }
+    }
+}
+
+async fn bind_lan_listener(
+    lan_port: Option<u16>,
+) -> Result<(TcpListener, Option<TcpListener>, u16), (Option<ErrorKind>, String)> {
     let bind_port = lan_port.unwrap_or(0);
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bind_port);
     crate::ensure_port_not_in_use(bind_port)
         .await
-        .map_err(|err| format!("failed to bind LAN peer listener on {bind_addr}: {err}"))?;
-    let listener = TcpListener::bind(bind_addr)
-        .await
-        .map_err(|err| format!("failed to bind LAN peer listener on {bind_addr}: {err}"))?;
-    let actual_port = listener
+        .map_err(|err| {
+            (
+                Some(err.kind()),
+                format!("failed to bind LAN peer listener on {bind_addr}: {err}"),
+            )
+        })?;
+    let v4_listener = TcpListener::bind(bind_addr).await.map_err(|err| {
+        (
+            Some(err.kind()),
+            format!("failed to bind LAN peer listener on {bind_addr}: {err}"),
+        )
+    })?;
+    let actual_port = v4_listener
         .local_addr()
-        .map_err(|err| format!("failed to read LAN listener local_addr: {err}"))?
+        .map_err(|err| {
+            (
+                Some(err.kind()),
+                format!("failed to read LAN listener local_addr: {err}"),
+            )
+        })?
         .port();
-    Ok((listener, actual_port))
+    let v6_listener = bind_ipv6_only_listener(actual_port);
+    Ok((v4_listener, v6_listener, actual_port))
 }
 
 async fn read_response_bytes_limited(
@@ -3944,10 +4497,46 @@ fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_multicast()
 }
 
-fn is_allowed_http_ipv4(v4: Ipv4Addr) -> bool {
+fn is_cgnat_ipv4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
-    let is_tailscale_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
-    v4.is_private() || v4.is_loopback() || is_tailscale_cgnat
+    o[0] == 100 && (o[1] & 0b1100_0000) == 64
+}
+
+fn is_allowed_http_ipv4(v4: Ipv4Addr) -> bool {
+    v4.is_private() || v4.is_loopback() || is_cgnat_ipv4(v4)
+}
+
+fn is_ula_ipv6(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_allowed_http_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !is_forbidden_ipv4(v4) && is_allowed_http_ipv4(v4),
+        IpAddr::V6(v6) => !is_forbidden_ipv6(v6) && is_allowed_http_ipv6(v6),
+    }
+}
+
+fn validate_resolved_peer_ips(
+    host_label: &str,
+    addrs: &[SocketAddr],
+    require_http_allowed_ip: bool,
+) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!("DNS lookup returned no addresses for {host_label}"));
+    }
+    for addr in addrs {
+        let ip = addr.ip();
+        if is_forbidden_ip(ip) {
+            return Err(format!("host '{host_label}' resolved to forbidden IP {ip}"));
+        }
+        if require_http_allowed_ip && !is_allowed_http_ip(ip) {
+            return Err(format!(
+                "plaintext http/ws host '{host_label}' resolved to non-private IP {ip}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
@@ -3986,53 +4575,178 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// DNS 解決後の禁止 IP 帯域への接続を拒否する `reqwest` カスタムリゾルバ。
-struct SsrfGuardDnsResolver;
+fn is_valid_peer_challenge(raw: &str) -> bool {
+    (16..=64).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
-impl reqwest::dns::Resolve for SsrfGuardDnsResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?
-                .collect();
-            if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "DNS resolution returned no addresses",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            if addrs.iter().any(|addr| is_forbidden_ip(addr.ip())) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "resolved peer coordinator IP is in a forbidden range",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
+fn extract_peer_challenge(headers: &HeaderMap) -> Option<&str> {
+    let mut iter = headers.get_all(PEER_CHALLENGE_HEADER_NAME).iter();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    let trimmed = first.to_str().ok()?.trim();
+    is_valid_peer_challenge(trimmed).then_some(trimmed)
+}
+
+fn compute_owner_proof(group_id: &str, nonce: &str) -> String {
+    sha256_hex(format!("nexum-peer-owner-v1:{group_id}:{nonce}").as_bytes())
+}
+
+fn compute_invite_proof(code_sha256: &str, nonce: &str) -> String {
+    sha256_hex(format!("nexum-peer-invite-v1:{code_sha256}:{nonce}").as_bytes())
+}
+
+fn compute_revoked_proof(group_id: &str, nonce: &str) -> String {
+    sha256_hex(format!("nexum-peer-revoked-v1:{group_id}:{nonce}").as_bytes())
+}
+
+fn should_bypass_proxy(target_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(target_url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) => is_allowed_http_ipv4(v4),
+        Some(Host::Ipv6(v6)) => is_allowed_http_ipv6(v6),
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            is_allowed_http_domain(&lower)
+        }
+        None => false,
     }
 }
 
-/// WS 接続前にドメイン名の DNS 解決先 IP が禁止帯域に含まれないことを検証する。
-async fn validate_ws_target_dns(coordinator_url: &str) -> Result<(), String> {
+fn build_peer_http_client_pinned(
+    target_url: &str,
+    pinned_addr: SocketAddr,
+    timeout: Duration,
+) -> Result<reqwest::Client, RpcError> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Ok(parsed) = Url::parse(target_url)
+        && let Some(Host::Domain(domain)) = parsed.host()
+    {
+        builder = builder.resolve(domain, pinned_addr);
+    }
+    if should_bypass_proxy(target_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|err| {
+        RpcError::new(
+            ErrorCode::InternalError,
+            format!("failed to build HTTP client: {err}"),
+        )
+    })
+}
+
+#[derive(Deserialize)]
+struct PeerHealthProbeBody {
+    ok: bool,
+    group_active: bool,
+    #[serde(default)]
+    owner_proof: Option<String>,
+    #[serde(default)]
+    invite_proof: Option<String>,
+}
+
+async fn probe_peer_health_at_addr(
+    target_url: &str,
+    pinned_addr: SocketAddr,
+    nonce: &str,
+    timeout: Duration,
+) -> Option<PeerHealthProbeBody> {
+    let client = build_peer_http_client_pinned(target_url, pinned_addr, timeout).ok()?;
+    let resp = client
+        .get(format!("{target_url}/api/peer/health"))
+        .header(PEER_CHALLENGE_HEADER_NAME, nonce)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<PeerHealthProbeBody>().await.ok()
+}
+
+struct InvitePreflightResult {
+    verified: Vec<(String, SocketAddr)>,
+    saw_owner_without_matching_invite: bool,
+}
+
+async fn preflight_verify_invite_candidates(
+    candidates: &[String],
+    invite_code_sha256: &str,
+) -> InvitePreflightResult {
+    let mut tasks = Vec::with_capacity(candidates.len());
+    for url in candidates.iter().cloned() {
+        let code_hash = invite_code_sha256.to_owned();
+        tasks.push(tokio::spawn(async move {
+            let Ok(addrs) = resolve_and_validate_ws_addrs(&url).await else {
+                return (None, false);
+            };
+            let mut saw_owner = false;
+            for addr in addrs {
+                let Ok(nonce) = generate_random_hex_32() else {
+                    continue;
+                };
+                let Some(body) =
+                    probe_peer_health_at_addr(&url, addr, &nonce, PEER_HEALTH_PREFLIGHT_TIMEOUT)
+                        .await
+                else {
+                    continue;
+                };
+                if !body.ok || !body.group_active {
+                    continue;
+                }
+                let expected = compute_invite_proof(&code_hash, &nonce);
+                if body.invite_proof.as_deref().is_some_and(|proof| {
+                    auth::constant_time_eq(proof.as_bytes(), expected.as_bytes())
+                }) {
+                    return (Some((url, addr)), false);
+                }
+                if body.owner_proof.is_some() {
+                    saw_owner = true;
+                }
+            }
+            (None, saw_owner)
+        }));
+    }
+
+    let mut verified = Vec::new();
+    let mut saw_owner_without_matching_invite = false;
+    for handle in tasks {
+        if let Ok((matched, saw_owner)) = handle.await {
+            if let Some(pair) = matched {
+                verified.push(pair);
+            } else if saw_owner {
+                saw_owner_without_matching_invite = true;
+            }
+        }
+    }
+    InvitePreflightResult {
+        verified,
+        saw_owner_without_matching_invite,
+    }
+}
+
+/// WS 接続前に DNS 解決と SSRF・平文保護検証を行い、接続先の検証済み `SocketAddr` 一覧を返す。
+async fn resolve_and_validate_ws_addrs(coordinator_url: &str) -> Result<Vec<SocketAddr>, String> {
     let parsed = Url::parse(coordinator_url).map_err(|err| format!("invalid URL: {err}"))?;
-    let port = parsed.port_or_known_default().unwrap_or(80);
+    let require_http_allowed_ip = parsed.scheme() == "http";
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if require_http_allowed_ip { 80 } else { 443 });
     match parsed.host() {
         Some(Host::Ipv4(v4)) => {
-            if is_forbidden_ipv4(v4) {
-                return Err(format!("forbidden IPv4 target: {v4}"));
-            }
-            Ok(())
+            let addr = SocketAddr::new(IpAddr::V4(v4), port);
+            validate_resolved_peer_ips(&v4.to_string(), &[addr], require_http_allowed_ip)?;
+            Ok(vec![addr])
         }
         Some(Host::Ipv6(v6)) => {
-            if is_forbidden_ipv6(v6) {
-                return Err(format!("forbidden IPv6 target: {v6}"));
-            }
-            Ok(())
+            let addr = SocketAddr::new(IpAddr::V6(v6), port);
+            validate_resolved_peer_ips(&v6.to_string(), &[addr], require_http_allowed_ip)?;
+            Ok(vec![addr])
         }
         Some(Host::Domain(domain)) => {
             let addrs: Vec<SocketAddr> = tokio::time::timeout(
@@ -4043,32 +4757,155 @@ async fn validate_ws_target_dns(coordinator_url: &str) -> Result<(), String> {
             .map_err(|_| format!("DNS lookup timed out for {domain}"))?
             .map_err(|err| format!("DNS lookup failed for {domain}: {err}"))?
             .collect();
-            if addrs.is_empty() {
-                return Err(format!("DNS lookup returned no addresses for {domain}"));
-            }
-            if let Some(bad) = addrs.iter().find(|addr| is_forbidden_ip(addr.ip())) {
-                return Err(format!(
-                    "host '{domain}' resolved to forbidden IP {}",
-                    bad.ip()
-                ));
-            }
-            Ok(())
+            validate_resolved_peer_ips(domain, &addrs, require_http_allowed_ip)?;
+            Ok(addrs)
         }
         None => Err("coordinator URL has no host".to_owned()),
     }
 }
 
+enum PeerWsConnectError {
+    Unauthorized { verified_revoked: bool },
+    Failed(String),
+}
+
+async fn connect_peer_ws(
+    coordinator_url: &str,
+    expected_group_id: &str,
+    peer_token: &SecretString,
+    ws_config: WebSocketConfig,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    PeerWsConnectError,
+> {
+    let addrs = resolve_and_validate_ws_addrs(coordinator_url)
+        .await
+        .map_err(PeerWsConnectError::Failed)?;
+    let ws_url = http_to_ws_peer_url(coordinator_url).map_err(PeerWsConnectError::Failed)?;
+
+    let mut verified_addr_and_stream = None;
+    let mut last_err = String::new();
+
+    // Bearer トークン送信前に、同一検証済み SocketAddr 上で Owner の本人性をチャレンジ・レスポンスで検証する。
+    for addr in addrs {
+        let probe_nonce = match generate_random_hex_32() {
+            Ok(n) => n,
+            Err(err) => {
+                last_err = err;
+                continue;
+            }
+        };
+        let Some(health) = probe_peer_health_at_addr(
+            coordinator_url,
+            addr,
+            &probe_nonce,
+            PEER_WS_TCP_ADDR_TIMEOUT,
+        )
+        .await
+        else {
+            last_err = format!("peer health preflight failed on {addr}");
+            continue;
+        };
+        if !health.ok || !health.group_active {
+            last_err = format!("peer group not active on {addr}");
+            continue;
+        }
+        let expected_owner_proof = compute_owner_proof(expected_group_id, &probe_nonce);
+        let owner_verified = health.owner_proof.as_deref().is_some_and(|proof| {
+            auth::constant_time_eq(proof.as_bytes(), expected_owner_proof.as_bytes())
+        });
+        if !owner_verified {
+            last_err = format!("peer owner identity proof mismatch on {addr}");
+            continue;
+        }
+
+        match tokio::time::timeout(PEER_WS_TCP_ADDR_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                verified_addr_and_stream = Some(stream);
+                break;
+            }
+            Ok(Err(err)) => {
+                last_err = format!("TCP connect to {addr} failed: {err}");
+            }
+            Err(_) => {
+                last_err = format!("TCP connect to {addr} timed out");
+            }
+        }
+    }
+
+    let Some(stream) = verified_addr_and_stream else {
+        return Err(PeerWsConnectError::Failed(if last_err.is_empty() {
+            "no verified peer coordinator address reachable".to_owned()
+        } else {
+            last_err
+        }));
+    };
+
+    let ws_nonce = generate_random_hex_32().map_err(PeerWsConnectError::Failed)?;
+    let mut request = ws_url
+        .into_client_request()
+        .map_err(|err| PeerWsConnectError::Failed(err.to_string()))?;
+    let auth_header = HeaderValue::from_str(&format!("Bearer {}", peer_token.expose_secret()))
+        .map_err(|err| PeerWsConnectError::Failed(err.to_string()))?;
+    request.headers_mut().insert(AUTHORIZATION, auth_header);
+    if let Ok(challenge_val) = HeaderValue::from_str(&ws_nonce) {
+        request.headers_mut().insert(
+            HeaderName::from_static(PEER_CHALLENGE_HEADER_NAME),
+            challenge_val,
+        );
+    }
+
+    tokio_tungstenite::client_async_tls_with_config(request, stream, Some(ws_config), None)
+        .await
+        .map_err(|err| match err {
+            TungsteniteError::Http(resp) if resp.status() == StatusCode::UNAUTHORIZED => {
+                let expected_revoked_proof = compute_revoked_proof(expected_group_id, &ws_nonce);
+                let verified_revoked = resp
+                    .headers()
+                    .get(PEER_PROOF_HEADER_NAME)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .is_some_and(|proof| {
+                        auth::constant_time_eq(proof.as_bytes(), expected_revoked_proof.as_bytes())
+                    });
+                PeerWsConnectError::Unauthorized { verified_revoked }
+            }
+            other => PeerWsConnectError::Failed(other.to_string()),
+        })
+}
+
 fn is_allowed_http_ipv6(v6: Ipv6Addr) -> bool {
-    let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
     let mapped_allowed = v6.to_ipv4_mapped().is_some_and(is_allowed_http_ipv4);
-    v6.is_loopback() || is_ula || mapped_allowed
+    v6.is_loopback() || is_ula_ipv6(v6) || mapped_allowed
 }
 
 fn is_allowed_http_domain(lower: &str) -> bool {
+    if lower.is_empty() {
+        return false;
+    }
+    if !lower.contains('.') {
+        return true;
+    }
     lower == "localhost"
+        || lower.ends_with(".localhost")
         || lower.ends_with(".local")
         || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".intranet")
+        || lower.ends_with(".corp")
+        || lower.ends_with(".home")
+        || lower.ends_with(".localdomain")
+        || lower.ends_with(".priv")
+        || lower.ends_with(".vpn")
         || lower.ends_with(".ts.net")
+        || lower.ends_with(".netbird.cloud")
+        || lower.ends_with(".netbird.selfhosted")
+        || lower.ends_with(".zt")
 }
 
 fn http_to_ws_peer_url(coordinator_url: &str) -> Result<String, String> {
@@ -4088,6 +4925,8 @@ struct InviteUriPayload {
     u: String,
     c: String,
     g: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    urls: Vec<String>,
 }
 
 impl fmt::Debug for InviteUriPayload {
@@ -4097,20 +4936,24 @@ impl fmt::Debug for InviteUriPayload {
             .field("u", &self.u)
             .field("c", &"[redacted]")
             .field("g", &self.g)
+            .field("urls", &self.urls)
             .finish()
     }
 }
 
 fn encode_invite_uri(
     join_url: &str,
+    candidate_urls: &[String],
     invite_code: &str,
     group_name: &str,
 ) -> Result<String, RpcError> {
+    let urls = merge_candidate_urls(&[join_url.to_owned()], candidate_urls, MAX_INVITE_URI_URLS);
     let payload = InviteUriPayload {
         v: 1,
         u: join_url.to_owned(),
         c: invite_code.to_owned(),
         g: group_name.to_owned(),
+        urls,
     };
     let bytes = serde_json::to_vec(&payload).map_err(|err| {
         RpcError::new(
@@ -4228,32 +5071,219 @@ fn default_local_display_name() -> String {
         .unwrap_or_else(|| "Desktop".to_owned())
 }
 
-/// `unsafe` なしでローカルの非ループバック・非リンクローカル IPv4 アドレスを検出する。
-fn detect_lan_ipv4_addresses() -> Vec<Ipv4Addr> {
-    let probes = [
-        "192.0.2.1:80",
+/// 優先度付き候補 URL リストを重複排除・上限付きでマージする。
+fn merge_candidate_urls(primary: &[String], secondary: &[String], limit: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(limit.min(primary.len() + secondary.len()));
+    for raw in primary.iter().chain(secondary.iter()) {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// `MembersSync` 受信時の候補 URL マージ。
+/// 現在の接続成功 URL（先頭）を維持しつつ、最新の Owner 通知候補を旧候補より優先して上限内に収める。
+fn merge_members_sync_candidates(
+    current: &[String],
+    incoming: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let Some(head) = current.first() else {
+        return merge_candidate_urls(incoming, &[], limit);
+    };
+    let rest = &current[1..];
+    let prioritized = merge_candidate_urls(std::slice::from_ref(head), incoming, limit);
+    merge_candidate_urls(&prioritized, rest, limit)
+}
+
+/// Owner の広告候補 URL を優先度順（`public_url` → 明示 `candidate_urls` → 検出済みローカル URL）で構築する。
+fn build_advertised_candidate_urls(
+    public_url: Option<&str>,
+    explicit_candidates: &[String],
+    detected_urls: &[String],
+    limit: usize,
+) -> Vec<String> {
+    let mut primary = Vec::with_capacity(1 + explicit_candidates.len());
+    if let Some(pub_url) = public_url.map(str::trim).filter(|s| !s.is_empty()) {
+        primary.push(pub_url.to_owned());
+    }
+    primary.extend(explicit_candidates.iter().cloned());
+    merge_candidate_urls(&primary, detected_urls, limit)
+}
+
+fn is_valid_rfc1123_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn hostname_candidate_urls(raw_hostname: &str, port: u16) -> Vec<String> {
+    let host = raw_hostname
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if !is_valid_rfc1123_hostname(&host) || !is_allowed_http_domain(&host) {
+        return Vec::new();
+    }
+    let mut urls = vec![format!("http://{host}:{port}")];
+    if !host.contains('.') {
+        urls.push(format!("http://{host}.local:{port}"));
+    }
+    urls
+}
+
+fn rank_local_endpoint_urls(
+    v4_addrs: &BTreeSet<Ipv4Addr>,
+    default_route_v4: Option<Ipv4Addr>,
+    v6_addrs: &BTreeSet<Ipv6Addr>,
+    hostname: Option<&str>,
+    port: u16,
+) -> Vec<String> {
+    let mut cgnat = Vec::new();
+    let mut default_rfc1918 = Vec::new();
+    let mut other_rfc1918 = Vec::new();
+
+    for &ip in v4_addrs {
+        if is_forbidden_ipv4(ip) || ip.is_loopback() || !is_allowed_http_ipv4(ip) {
+            continue;
+        }
+        let url = format!("http://{ip}:{port}");
+        if is_cgnat_ipv4(ip) {
+            cgnat.push(url);
+        } else if default_route_v4 == Some(ip) {
+            default_rfc1918.push(url);
+        } else {
+            other_rfc1918.push(url);
+        }
+    }
+
+    let mut ula_v6 = Vec::new();
+    for &ip in v6_addrs {
+        if is_forbidden_ipv6(ip) || ip.is_loopback() || ip.to_ipv4_mapped().is_some() {
+            continue;
+        }
+        if is_ula_ipv6(ip) {
+            ula_v6.push(format!("http://[{ip}]:{port}"));
+        }
+    }
+
+    let host_urls = hostname
+        .map(|h| hostname_candidate_urls(h, port))
+        .unwrap_or_default();
+
+    let mut combined = Vec::with_capacity(
+        cgnat.len() + default_rfc1918.len() + other_rfc1918.len() + ula_v6.len() + host_urls.len(),
+    );
+    combined.extend(cgnat);
+    combined.extend(default_rfc1918);
+    combined.extend(other_rfc1918);
+    combined.extend(ula_v6);
+    combined.extend(host_urls);
+    merge_candidate_urls(&combined, &[], MAX_CANDIDATE_URLS)
+}
+
+/// `unsafe` なしでローカル到達可能アドレス（`sysinfo::Networks`・ホスト名 OS 解決・UDP ルートプローブ）を
+/// 統合列挙し、優先度順の URL 一覧を返す。
+fn detect_local_reachable_urls(port: u16) -> Vec<String> {
+    let mut v4_addrs = BTreeSet::new();
+    let mut v6_addrs = BTreeSet::new();
+    let mut default_route_v4 = None;
+
+    // 1. sysinfo::Networks で全 NIC（VPN/仮想インタフェース含む）の IP を収集
+    if let Ok(networks) = sysinfo::Networks::new_with_refreshed_list() {
+        for (_if_name, data) in &networks {
+            for ip_net in data.ip_networks() {
+                match ip_net.addr {
+                    IpAddr::V4(v4) => {
+                        v4_addrs.insert(v4);
+                    }
+                    IpAddr::V6(v6) => {
+                        v6_addrs.insert(v6);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. ローカルホスト名の OS 名前解決（Windows の L3 Wintun/Tailscale/WireGuard アダプタを含む）
+    let host_name = sysinfo::System::host_name().ok();
+    if let Some(ref host) = host_name
+        && let Ok(iter) = (host.as_str(), port).to_socket_addrs()
+    {
+        for sock_addr in iter {
+            match sock_addr.ip() {
+                IpAddr::V4(v4) => {
+                    v4_addrs.insert(v4);
+                }
+                IpAddr::V6(v6) => {
+                    v6_addrs.insert(v6);
+                }
+            }
+        }
+    }
+
+    // 3. 拡張 UDP ルートプローブ（デフォルトルート + CGNAT + RFC1918 + IPv6 ULA）
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("192.0.2.1:80").is_ok()
+        && let Ok(SocketAddr::V4(addr)) = sock.local_addr()
+    {
+        let ip = *addr.ip();
+        if !is_forbidden_ipv4(ip) && !ip.is_loopback() && is_allowed_http_ipv4(ip) {
+            default_route_v4 = Some(ip);
+            v4_addrs.insert(ip);
+        }
+    }
+    for target in [
+        "100.64.0.1:80",
+        "100.100.100.100:80",
         "10.255.255.255:1",
         "172.16.0.1:80",
         "192.168.0.1:80",
-    ];
-    let mut found = BTreeSet::new();
-    for target in probes {
+    ] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
             && sock.connect(target).is_ok()
             && let Ok(SocketAddr::V4(addr)) = sock.local_addr()
         {
-            let ip = *addr.ip();
-            if !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_unspecified()
-                && !ip.is_broadcast()
-                && !ip.is_multicast()
-            {
-                found.insert(ip);
-            }
+            v4_addrs.insert(*addr.ip());
         }
     }
-    found.into_iter().collect()
+    for target in ["[fd00::1]:80", "[fc00::1]:80"] {
+        if let Ok(sock) = UdpSocket::bind("[::]:0")
+            && sock.connect(target).is_ok()
+            && let Ok(SocketAddr::V6(addr)) = sock.local_addr()
+        {
+            v6_addrs.insert(*addr.ip());
+        }
+    }
+
+    rank_local_endpoint_urls(
+        &v4_addrs,
+        default_route_v4,
+        &v6_addrs,
+        host_name.as_deref(),
+        port,
+    )
 }
 
 fn scope_workspace_record(peer_id: &str, ws: &WorkspaceRecord) -> WorkspaceRecord {
@@ -4342,17 +5372,40 @@ mod tests {
 
     #[test]
     fn 招待uriのエンコードとデコードが往復一致する() {
-        let uri = encode_invite_uri("http://192.168.1.10:39200", "abc123", "My Group").unwrap();
+        let candidates = vec![
+            "http://192.168.1.10:39200".to_owned(),
+            "http://100.64.1.2:39200".to_owned(),
+            "http://[fd00::1]:39200".to_owned(),
+        ];
+        let uri = encode_invite_uri(
+            "http://192.168.1.10:39200",
+            &candidates,
+            "abc123",
+            "My Group",
+        )
+        .unwrap();
         assert!(uri.starts_with("nexum-group://"));
         let decoded = decode_invite_uri(&uri).unwrap();
         assert_eq!(decoded.v, 1);
         assert_eq!(decoded.u, "http://192.168.1.10:39200");
         assert_eq!(decoded.c, "abc123");
         assert_eq!(decoded.g, "My Group");
+        assert_eq!(decoded.urls, candidates);
 
         // レガシー接頭辞も許容する
         let legacy = uri.replacen("nexum-group://", "nexum-peer://", 1);
         assert_eq!(decode_invite_uri(&legacy).unwrap().c, "abc123");
+
+        // urls フィールドを持たない旧形式 InviteUriPayload との後方互換
+        let old_json = r#"{"v":1,"u":"http://192.168.1.10:39200","c":"oldcode","g":"Legacy"}"#;
+        let old_uri = format!(
+            "{INVITE_URI_PREFIX}{}",
+            BASE64_URL_NO_PAD.encode(old_json.as_bytes())
+        );
+        let decoded_old = decode_invite_uri(&old_uri).unwrap();
+        assert_eq!(decoded_old.u, "http://192.168.1.10:39200");
+        assert_eq!(decoded_old.c, "oldcode");
+        assert!(decoded_old.urls.is_empty());
     }
 
     #[test]
@@ -4531,6 +5584,7 @@ mod tests {
             owner_display_name: "Owner".to_owned(),
             peer_token: "super-secret-peer-token-123".to_owned(),
             members: Vec::new(),
+            candidate_urls: vec!["http://100.64.1.2:39200".to_owned()],
         };
         let resp_dbg = format!("{resp:?}");
         assert!(!resp_dbg.contains("super-secret-peer-token-123"));
@@ -4541,6 +5595,7 @@ mod tests {
             u: "http://127.0.0.1:39200".to_owned(),
             c: "secret-uri-code-999".to_owned(),
             g: "G".to_owned(),
+            urls: vec!["http://127.0.0.1:39200".to_owned()],
         };
         let inv_dbg = format!("{inv:?}");
         assert!(!inv_dbg.contains("secret-uri-code-999"));
@@ -4571,5 +5626,224 @@ mod tests {
             }
             _ => panic!("expected RpcResponse"),
         }
+    }
+
+    #[test]
+    fn 汎用vpnドメインとシングルラベルホスト名とipv6_ulaが許可され公衆fqdn平文は拒否される() {
+        // 許可される平文 http:// URL
+        for allowed in [
+            "http://100.64.0.1:48200",
+            "http://100.127.255.254:48200",
+            "http://192.168.10.20:48200",
+            "http://10.1.2.3:48200",
+            "http://172.16.5.6:48200",
+            "http://[fd12:3456:789a::1]:48200",
+            "http://[fc00::1]:48200",
+            "http://devbox:48200",
+            "http://devbox.local:48200",
+            "http://host.localhost:48200",
+            "http://node.lan:48200",
+            "http://box.home.arpa:48200",
+            "http://svc.internal:48200",
+            "http://app.intranet:48200",
+            "http://pc.corp:48200",
+            "http://nas.home:48200",
+            "http://wk.localdomain:48200",
+            "http://peer.priv:48200",
+            "http://peer.vpn:48200",
+            "http://pc.tail123.ts.net:48200",
+            "http://pc.netbird.cloud:48200",
+            "http://pc.netbird.selfhosted:48200",
+            "http://pc.zt:48200",
+        ] {
+            assert!(
+                validate_peer_coordinator_url(allowed).is_ok(),
+                "expected allowed URL: {allowed}"
+            );
+            assert!(
+                should_bypass_proxy(allowed),
+                "expected proxy bypass for local/VPN URL: {allowed}"
+            );
+        }
+
+        // 拒否される平文 http:// 公衆 FQDN・公衆 IP
+        for rejected in [
+            "http://example.com:48200",
+            "http://sub.example.org:48200",
+            "http://1.1.1.1:48200",
+            "http://[2001:db8::1]:48200",
+            "http://[fe80::1]:48200",
+        ] {
+            assert!(
+                validate_peer_coordinator_url(rejected).is_err(),
+                "expected rejected URL: {rejected}"
+            );
+        }
+
+        // HTTPS 公衆 FQDN は許可されプロキシバイパス対象外
+        assert!(validate_peer_coordinator_url("https://hub.example.com").is_ok());
+        assert!(!should_bypass_proxy("https://hub.example.com"));
+    }
+
+    #[test]
+    fn dns解決先ip検証がhttp平文のグローバルipと禁止ipを遮断する() {
+        let global_v4 = [SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            48200,
+        )];
+        assert!(validate_resolved_peer_ips("devbox", &global_v4, true).is_err());
+        assert!(validate_resolved_peer_ips("hub.example.com", &global_v4, false).is_ok());
+
+        let global_v6 = [SocketAddr::new(
+            IpAddr::V6("2001:4860:4860::8888".parse().unwrap()),
+            48200,
+        )];
+        assert!(validate_resolved_peer_ips("devbox", &global_v6, true).is_err());
+
+        let private_and_global = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 48200),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 48200),
+        ];
+        assert!(validate_resolved_peer_ips("devbox", &private_and_global, true).is_err());
+
+        let private_and_cgnat_and_ula = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2)), 48200),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 48200),
+            SocketAddr::new(IpAddr::V6("fd00::1".parse().unwrap()), 48200),
+        ];
+        assert!(validate_resolved_peer_ips("devbox", &private_and_cgnat_and_ula, true).is_ok());
+
+        let link_local = [SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+            80,
+        )];
+        assert!(validate_resolved_peer_ips("hub.example.com", &link_local, false).is_err());
+    }
+
+    #[test]
+    fn ローカルエンドポイント優先順と候補urlマージが正しく機能する() {
+        let mut v4 = BTreeSet::new();
+        v4.insert(Ipv4Addr::new(192, 168, 1, 50));
+        v4.insert(Ipv4Addr::new(10, 0, 0, 2));
+        v4.insert(Ipv4Addr::new(100, 64, 10, 20));
+        v4.insert(Ipv4Addr::new(169, 254, 1, 2)); // 除外
+        v4.insert(Ipv4Addr::new(127, 0, 0, 1)); // 除外
+
+        let mut v6 = BTreeSet::new();
+        v6.insert("fd12::1".parse().unwrap());
+        v6.insert("fe80::1".parse().unwrap()); // 除外
+        v6.insert("::1".parse().unwrap()); // 除外
+
+        let ranked = rank_local_endpoint_urls(
+            &v4,
+            Some(Ipv4Addr::new(192, 168, 1, 50)),
+            &v6,
+            Some("My-Workstation"),
+            48200,
+        );
+        assert_eq!(
+            ranked,
+            vec![
+                "http://100.64.10.20:48200",
+                "http://192.168.1.50:48200",
+                "http://10.0.0.2:48200",
+                "http://[fd12::1]:48200",
+                "http://my-workstation:48200",
+                "http://my-workstation.local:48200",
+            ]
+        );
+
+        let advertised = build_advertised_candidate_urls(
+            Some("https://hub.example.ts.net"),
+            &["http://100.64.99.1:48200".to_owned()],
+            &ranked,
+            4,
+        );
+        assert_eq!(
+            advertised,
+            vec![
+                "https://hub.example.ts.net",
+                "http://100.64.99.1:48200",
+                "http://100.64.10.20:48200",
+                "http://192.168.1.50:48200",
+            ]
+        );
+
+        // 不正ホスト名（空白や先頭ハイフン等）は候補に含めない
+        assert!(hostname_candidate_urls("-bad-host", 48200).is_empty());
+        assert!(hostname_candidate_urls("host name", 48200).is_empty());
+        assert!(hostname_candidate_urls("localhost", 48200).is_empty());
+    }
+
+    #[test]
+    fn members_sync上限到達時に現在接続urlを維持しつつ新owner候補を優先して旧候補を押し出す() {
+        let mut current: Vec<String> = (0..MAX_CANDIDATE_URLS)
+            .map(|i| format!("http://192.168.1.{}:48200", 10 + i))
+            .collect();
+        let active_url = current[0].clone();
+        let oldest_tail = current[MAX_CANDIDATE_URLS - 1].clone();
+        let new_vpn_url = "http://100.64.200.5:48200".to_owned();
+        let new_ula_url = "http://[fd00::99]:48200".to_owned();
+
+        let merged = merge_members_sync_candidates(
+            &current,
+            &[new_vpn_url.clone(), new_ula_url.clone()],
+            MAX_CANDIDATE_URLS,
+        );
+        assert_eq!(merged.len(), MAX_CANDIDATE_URLS);
+        assert_eq!(merged[0], active_url);
+        assert_eq!(merged[1], new_vpn_url);
+        assert_eq!(merged[2], new_ula_url);
+        assert!(!merged.contains(&oldest_tail));
+
+        // 既存が空なら incoming をそのまま採用
+        current.clear();
+        assert_eq!(
+            merge_members_sync_candidates(
+                &current,
+                std::slice::from_ref(&new_vpn_url),
+                MAX_CANDIDATE_URLS,
+            ),
+            vec![new_vpn_url]
+        );
+    }
+
+    #[test]
+    fn チャレンジ検証とowner_invite_revoked各証明のドメイン分離が機能する() {
+        assert!(is_valid_peer_challenge("0123456789abcdef"));
+        assert!(is_valid_peer_challenge(&"a".repeat(64)));
+        assert!(!is_valid_peer_challenge("0123456789abcde")); // 15文字（短すぎ）
+        assert!(!is_valid_peer_challenge(&"a".repeat(65))); // 65文字（長すぎ）
+        assert!(!is_valid_peer_challenge("0123456789abcdeg")); // 非16進
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            PEER_CHALLENGE_HEADER_NAME,
+            HeaderValue::from_static("deadbeef0123456789abcdef01234567"),
+        );
+        assert_eq!(
+            extract_peer_challenge(&headers),
+            Some("deadbeef0123456789abcdef01234567")
+        );
+        headers.insert(
+            PEER_CHALLENGE_HEADER_NAME,
+            HeaderValue::from_static("not-a-valid-hex!"),
+        );
+        assert_eq!(extract_peer_challenge(&headers), None);
+
+        let nonce = "deadbeef0123456789abcdef01234567";
+        let owner_p = compute_owner_proof("pgrp_1", nonce);
+        let revoked_p = compute_revoked_proof("pgrp_1", nonce);
+        let invite_p = compute_invite_proof("pgrp_1", nonce);
+        // 同一入力でもドメイン分離により互いに一致しない
+        assert_ne!(owner_p, revoked_p);
+        assert_ne!(owner_p, invite_p);
+        assert_ne!(revoked_p, invite_p);
+        // 別グループ・別ノンスとも一致しない
+        assert_ne!(owner_p, compute_owner_proof("pgrp_2", nonce));
+        assert_ne!(
+            owner_p,
+            compute_owner_proof("pgrp_1", "00000000000000000000000000000000")
+        );
     }
 }

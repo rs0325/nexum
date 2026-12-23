@@ -37,6 +37,7 @@ pub struct StoredPeerGroup {
     pub name: String,
     pub role: PeerGroupRole,
     pub coordinator_url: String,
+    pub candidate_urls: Vec<String>,
     pub public_url: Option<String>,
     pub lan_enabled: bool,
     pub lan_port: Option<u16>,
@@ -52,6 +53,7 @@ impl StoredPeerGroup {
             name: self.name.clone(),
             role: self.role,
             coordinator_url: self.coordinator_url.clone(),
+            candidate_urls: self.candidate_urls.clone(),
             public_url: self.public_url.clone(),
             lan_enabled: self.lan_enabled,
             lan_port: self.lan_port,
@@ -119,6 +121,7 @@ struct PeerGroupRow {
     name: String,
     role: String,
     coordinator_url: String,
+    candidate_urls_json: String,
     public_url: Option<String>,
     lan_enabled: i64,
     lan_port: Option<i64>,
@@ -139,11 +142,20 @@ impl TryFrom<PeerGroupRow> for StoredPeerGroup {
             })?),
             None => None,
         };
+        let trimmed_candidates = row.candidate_urls_json.trim();
+        let candidate_urls: Vec<String> = if trimmed_candidates.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(trimmed_candidates).map_err(|err| {
+                StorageError::InvalidData(format!("invalid peer group candidate_urls_json: {err}"))
+            })?
+        };
         Ok(Self {
             group_id: row.group_id,
             name: row.name,
             role,
             coordinator_url: row.coordinator_url,
+            candidate_urls,
             public_url: row.public_url,
             lan_enabled: row.lan_enabled != 0,
             lan_port,
@@ -312,7 +324,7 @@ impl SqliteStorage {
         let row: Option<PeerGroupRow> = sqlx::query_as(
             r#"
             SELECT
-                group_id, name, role, coordinator_url, public_url,
+                group_id, name, role, coordinator_url, candidate_urls_json, public_url,
                 lan_enabled, lan_port, created_at_ms, updated_at_ms
             FROM peer_groups
             ORDER BY updated_at_ms DESC, created_at_ms DESC
@@ -338,6 +350,14 @@ impl SqliteStorage {
                 "peer group coordinator_url must not be empty".to_owned(),
             ));
         }
+        let mut normalized_candidates: Vec<String> = Vec::with_capacity(group.candidate_urls.len());
+        for raw in &group.candidate_urls {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !normalized_candidates.iter().any(|u| u == trimmed) {
+                normalized_candidates.push(trimmed.to_owned());
+            }
+        }
+        let candidate_urls_json = serde_json::to_string(&normalized_candidates)?;
         let public_url = group
             .public_url
             .as_deref()
@@ -357,13 +377,14 @@ impl SqliteStorage {
         sqlx::query(
             r#"
             INSERT INTO peer_groups (
-                group_id, name, role, coordinator_url, public_url,
+                group_id, name, role, coordinator_url, candidate_urls_json, public_url,
                 lan_enabled, lan_port, created_at_ms, updated_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(group_id) DO UPDATE SET
                 name = excluded.name,
                 role = excluded.role,
                 coordinator_url = excluded.coordinator_url,
+                candidate_urls_json = excluded.candidate_urls_json,
                 public_url = excluded.public_url,
                 lan_enabled = excluded.lan_enabled,
                 lan_port = excluded.lan_port,
@@ -374,6 +395,7 @@ impl SqliteStorage {
         .bind(&name)
         .bind(group.role.as_str())
         .bind(coordinator_url)
+        .bind(&candidate_urls_json)
         .bind(public_url)
         .bind(if group.lan_enabled { 1_i64 } else { 0_i64 })
         .bind(lan_port)
@@ -633,6 +655,7 @@ mod tests {
             name: "Home Lab".to_owned(),
             role: PeerGroupRole::Owner,
             coordinator_url: "http://127.0.0.1:48200".to_owned(),
+            candidate_urls: Vec::new(),
             public_url: Some("https://lab.example.ts.net".to_owned()),
             lan_enabled: true,
             lan_port: Some(48200),
@@ -732,6 +755,7 @@ mod tests {
             name: "Studio".to_owned(),
             role: PeerGroupRole::Owner,
             coordinator_url: "http://192.168.1.10:48200".to_owned(),
+            candidate_urls: Vec::new(),
             public_url: None,
             lan_enabled: true,
             lan_port: Some(48200),
@@ -822,6 +846,7 @@ mod tests {
             name: "Group A".to_owned(),
             role: PeerGroupRole::Owner,
             coordinator_url: "http://127.0.0.1:1".to_owned(),
+            candidate_urls: Vec::new(),
             public_url: None,
             lan_enabled: false,
             lan_port: None,
@@ -848,6 +873,7 @@ mod tests {
             name: "Group B".to_owned(),
             role: PeerGroupRole::Member,
             coordinator_url: "https://hub.example.ts.net".to_owned(),
+            candidate_urls: Vec::new(),
             public_url: None,
             lan_enabled: false,
             lan_port: None,
@@ -908,6 +934,7 @@ mod tests {
                 name: "Clean".to_owned(),
                 role: PeerGroupRole::Owner,
                 coordinator_url: "http://127.0.0.1:1".to_owned(),
+                candidate_urls: Vec::new(),
                 public_url: None,
                 lan_enabled: false,
                 lan_port: None,
@@ -961,5 +988,81 @@ mod tests {
         let id2 = r2.expect("init 2");
         assert_eq!(id1.peer_id, id2.peer_id);
         assert_eq!(id1.display_name, id2.display_name);
+    }
+
+    #[tokio::test]
+    async fn candidate_urlsの保存更新と既存db空既定値互換が動作する() {
+        let storage = open_memory_storage().await;
+
+        // マイグレーション 0014 の DEFAULT '[]' 互換（candidate_urls_json 未指定 INSERT）
+        sqlx::query(
+            r#"
+            INSERT INTO peer_groups (
+                group_id, name, role, coordinator_url, public_url,
+                lan_enabled, lan_port, created_at_ms, updated_at_ms
+            ) VALUES ('grp-legacy', 'Legacy', 'member', 'http://192.168.1.10:48200', NULL, 0, NULL, 100, 100)
+            "#,
+        )
+        .execute(&storage.pool)
+        .await
+        .expect("insert legacy row");
+
+        let legacy = storage
+            .get_active_peer_group()
+            .await
+            .expect("get legacy")
+            .expect("legacy exists");
+        assert!(legacy.candidate_urls.is_empty());
+        assert!(legacy.to_contract_record().candidate_urls.is_empty());
+
+        // candidate_urls の保存（トリム・空要素除去・重複排除）
+        let with_urls = StoredPeerGroup {
+            candidate_urls: vec![
+                " https://hub.example.ts.net ".to_owned(),
+                "".to_owned(),
+                "http://100.64.1.2:48200".to_owned(),
+                "https://hub.example.ts.net".to_owned(),
+            ],
+            updated_at_ms: 200,
+            ..legacy
+        };
+        storage
+            .save_peer_group(&with_urls)
+            .await
+            .expect("save with candidate_urls");
+
+        let fetched = storage
+            .get_active_peer_group()
+            .await
+            .expect("fetch updated")
+            .expect("exists");
+        assert_eq!(
+            fetched.candidate_urls,
+            vec![
+                "https://hub.example.ts.net".to_owned(),
+                "http://100.64.1.2:48200".to_owned(),
+            ]
+        );
+        assert_eq!(
+            fetched.to_contract_record().candidate_urls,
+            fetched.candidate_urls
+        );
+
+        // インプレース更新で candidate_urls が書き換わること
+        let updated = StoredPeerGroup {
+            candidate_urls: vec!["http://[fd00::1]:48200".to_owned()],
+            updated_at_ms: 300,
+            ..fetched
+        };
+        storage
+            .save_peer_group(&updated)
+            .await
+            .expect("update candidate_urls");
+        let after = storage
+            .get_active_peer_group()
+            .await
+            .expect("fetch after update")
+            .expect("exists");
+        assert_eq!(after.candidate_urls, vec!["http://[fd00::1]:48200"]);
     }
 }

@@ -26,6 +26,7 @@ const group = (extra: Partial<PeerGroupRecord> = {}): PeerGroupRecord => ({
   name: "Home Lab",
   role: "owner",
   coordinator_url: "http://192.0.2.10:48200",
+  candidate_urls: ["https://host.example.ts.net", "http://192.0.2.10:48200"],
   public_url: "https://host.example.ts.net",
   lan_enabled: true,
   lan_port: 48200,
@@ -384,5 +385,37 @@ describe("PeerGroupSettingsPanel", () => {
     initial.resolve(ownerStatus());
     await flush();
     expect(onStatusChange).not.toHaveBeenCalled();
+  });
+
+  it("メンバーは接続先 URL を編集して保存でき、候補 URL 一覧の表示とコピーを行える", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const updated = status({
+      group: group({
+        role: "member",
+        public_url: undefined,
+        coordinator_url: "http://100.64.1.2:48200",
+        candidate_urls: ["http://100.64.1.2:48200", "http://192.0.2.10:48200"],
+      }),
+      members: [member("peer-owner", "Host PC", { role: "owner" }), member("peer-local-0123456789", "Main PC", { is_self: true })],
+    });
+    const { sent } = renderPanel(memberStatus(), {
+      "peer_group.update_settings": () => updated,
+    });
+    await screen.findByText("グループ設定");
+    const settings = card("グループ設定");
+    expect(within(settings).getByText("https://host.example.ts.net")).toBeTruthy();
+
+    const copyButtons = within(settings).getAllByRole("button", { name: "コピー" });
+    fireEvent.click(copyButtons[0]);
+    await flush();
+    expect(writeText).toHaveBeenCalledWith("https://host.example.ts.net");
+
+    const coordInput = within(settings).getByRole("textbox", { name: "接続先 URL" }) as HTMLInputElement;
+    expect(coordInput.value).toBe("http://192.0.2.10:48200");
+    fireEvent.change(coordInput, { target: { value: " http://100.64.1.2:48200 " } });
+    fireEvent.click(within(settings).getByRole("button", { name: "設定を保存" }));
+    await flush();
+    expect(sent("peer_group.update_settings")).toEqual([{ coordinator_url: "http://100.64.1.2:48200" }]);
   });
 });

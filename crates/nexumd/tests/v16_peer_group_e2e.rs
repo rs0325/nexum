@@ -1528,3 +1528,438 @@ async fn transparent_routing_oversized_response_and_reconnect_recovery() {
     pc1.shutdown().await;
     pc2.shutdown().await;
 }
+
+// =============================================================================
+// Test 5: マルチエンドポイント自動フォールバック・誤 Revoked 防止・MembersSync 学習・
+//         Member URL 更新・未認証 group_id 非漏洩
+// =============================================================================
+
+#[tokio::test]
+async fn multi_endpoint_fallback_ignores_unrelated_401_and_recovers_with_peer_rpc() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pc1 = TestDaemon::start().await;
+    let pc2 = TestDaemon::start().await;
+
+    // なりすまし / 反射 401 サーバーを起動:
+    // - /api/peer/health には偽の group_active: true と偽 proof を返す
+    // - /api/peer/join や /ws/peer には要求ヘッダを反射しつつ 401 を返し、
+    //   認証情報（Authorization / POST /api/peer/join）の到達回数を記録する
+    let leaked_auth_hits = Arc::new(AtomicUsize::new(0));
+    let leaked_join_hits = Arc::new(AtomicUsize::new(0));
+    let auth_hits_for_ws = Arc::clone(&leaked_auth_hits);
+    let join_hits_for_post = Arc::clone(&leaked_join_hits);
+
+    let spoof_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind spoof 401 server");
+    let spoof_port = spoof_listener.local_addr().unwrap().port();
+    let spoof_url = format!("http://127.0.0.1:{spoof_port}");
+    let spoof_router = axum::Router::new()
+        .route(
+            "/api/peer/health",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "ok": true,
+                    "group_active": true,
+                    "owner_proof": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "invite_proof": "1111111111111111111111111111111111111111111111111111111111111111"
+                }))
+            }),
+        )
+        .route(
+            "/api/peer/join",
+            axum::routing::post(move || {
+                let hits = Arc::clone(&join_hits_for_post);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::UNAUTHORIZED
+                }
+            }),
+        )
+        .fallback(move |headers: axum::http::HeaderMap| {
+            let hits = Arc::clone(&auth_hits_for_ws);
+            async move {
+                if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut resp = axum::response::IntoResponse::into_response(
+                    axum::http::StatusCode::UNAUTHORIZED,
+                );
+                // 要求側のチャレンジをそのまま反射しても誤 Revoked にならないことを検証
+                if let Some(ch) = headers.get("x-nexum-peer-challenge").cloned() {
+                    resp.headers_mut().insert("x-nexum-peer-proof", ch);
+                }
+                resp
+            }
+        });
+    let spoof_task = tokio::spawn(async move {
+        let _ = axum::serve(spoof_listener, spoof_router).await;
+    });
+
+    // PC2 側ワークスペースを作成してフォールバック後の透過 RPC 疎通を検証
+    let pc2_repo = TempDir::new().expect("pc2 repo");
+    fs::write(pc2_repo.path().join("probe.txt"), "fallback-ok").expect("write probe");
+    let pc2_ws: WorkspaceRecord = pc2
+        .rpc(
+            "workspace.create",
+            json!({
+                "name": "pc2-fallback-repo",
+                "root_path": pc2_repo.path().to_string_lossy()
+            }),
+        )
+        .await;
+
+    // PC1 がグループ作成（LAN リスナー自動割当ポートが永続化されることも検証）
+    let pc1_status: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Fallback Lab",
+                "display_name": "PC1-Owner",
+                "public_url": pc1.base_url(),
+                "enable_lan_listener": true
+            }),
+        )
+        .await;
+    let lan_port = pc1_status
+        .local_peer
+        .lan_listen_port
+        .expect("lan_listen_port bound");
+    assert_eq!(
+        pc1_status.group.as_ref().and_then(|g| g.lan_port),
+        Some(lan_port),
+        "auto-assigned LAN port must be persisted in StoredPeerGroup.lan_port"
+    );
+
+    let invite: PeerGroupCreateInviteResult = pc1
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 60 }))
+        .await;
+    assert!(!invite.candidate_urls.is_empty());
+
+    // まず偽サーバー宛ての参加試行では invite_code を送信せず拒否することを確認
+    let spoof_join_resp = pc2
+        .rpc_raw(
+            "peer_group.join",
+            json!({
+                "coordinator_url": spoof_url,
+                "invite_code": invite.invite_code,
+                "display_name": "PC2-Member"
+            }),
+        )
+        .await;
+    assert!(
+        spoof_join_resp.error.is_some(),
+        "join to spoof server must fail before sending invite_code"
+    );
+    assert_eq!(
+        leaked_join_hits.load(Ordering::SeqCst),
+        0,
+        "invite_code must never be sent to unverified spoof server"
+    );
+
+    // 正規招待 URI で参加（単回招待コードは未消費のまま成功すること）
+    let pc2_status: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "invite_uri": invite.invite_uri,
+                "display_name": "PC2-Member"
+            }),
+        )
+        .await;
+    let pc2_peer_id = pc2_status.local_peer.peer_id.clone();
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.peer_id == pc2_peer_id && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    // 先頭候補をなりすまし 401 サーバー、第 2 候補を PC1 の LAN リスナーポートへ切り替え
+    let fallback_url = format!("http://127.0.0.1:{lan_port}");
+    let _: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.update_settings",
+            json!({
+                "coordinator_url": spoof_url,
+                "candidate_urls": [spoof_url, fallback_url]
+            }),
+        )
+        .await;
+
+    // なりすましサーバーへ Bearer を一切送らず・誤 Revoked にもならず第 2 候補へ自動フォールバック復帰
+    wait_until(Duration::from_secs(8), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        let is_online = st
+            .members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Online);
+        let promoted = st
+            .group
+            .as_ref()
+            .is_some_and(|g| g.coordinator_url == fallback_url);
+        is_online && promoted
+    })
+    .await;
+
+    assert_eq!(
+        leaked_auth_hits.load(Ordering::SeqCst),
+        0,
+        "Authorization Bearer token must never be sent to unverified spoof server"
+    );
+    assert_eq!(
+        leaked_join_hits.load(Ordering::SeqCst),
+        0,
+        "POST /api/peer/join must never be sent to unverified spoof server"
+    );
+
+    // フォールバック復帰後に透過 Peer RPC（fs.read_file）が成功すること
+    let scoped_ws_id = format_peer_scoped_id(&pc2_peer_id, &pc2_ws.workspace_id);
+    let read_res: FsReadFileResult = pc1
+        .rpc(
+            "fs.read_file",
+            json!({
+                "workspace_id": scoped_ws_id,
+                "path": "probe.txt"
+            }),
+        )
+        .await;
+    assert_eq!(read_res.content.as_deref(), Some("fallback-ok"));
+
+    spoof_task.abort();
+    pc1.shutdown().await;
+    pc2.shutdown().await;
+}
+
+#[tokio::test]
+async fn owner_members_sync_learns_endpoints_member_update_url_and_group_id_non_leak() {
+    let pc1 = TestDaemon::start().await;
+    let pc2 = TestDaemon::start().await;
+
+    let pc1_status: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Sync Lab",
+                "display_name": "PC1-Owner",
+                "public_url": pc1.base_url(),
+                "enable_lan_listener": true
+            }),
+        )
+        .await;
+    let group_id = pc1_status
+        .group
+        .as_ref()
+        .expect("owner group")
+        .group_id
+        .clone();
+    let lan_port = pc1_status
+        .local_peer
+        .lan_listen_port
+        .expect("lan_listen_port bound");
+
+    let invite: PeerGroupCreateInviteResult = pc1
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 60 }))
+        .await;
+    let pc2_status: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "invite_uri": invite.invite_uri,
+                "display_name": "PC2-Member"
+            }),
+        )
+        .await;
+    let pc2_peer_id = pc2_status.local_peer.peer_id.clone();
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.peer_id == pc2_peer_id && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    // 1. Owner が候補 URL を更新すると MembersSync 経由で Member に学習・SQLite 永続化される
+    let learned_url = format!("http://localhost:{}", pc1.daemon.addr.port());
+    let _: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.update_settings",
+            json!({
+                "candidate_urls": [learned_url]
+            }),
+        )
+        .await;
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.group
+            .as_ref()
+            .is_some_and(|g| g.candidate_urls.iter().any(|u| u == &learned_url))
+    })
+    .await;
+
+    let pc2_db_url = format!(
+        "sqlite://{}",
+        pc2.data_dir.join("state.db").to_string_lossy()
+    );
+    let pool = SqlitePool::connect(&pc2_db_url)
+        .await
+        .expect("open pc2 state.db");
+    let (candidates_json,): (String,) =
+        sqlx::query_as("SELECT candidate_urls_json FROM peer_groups LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .expect("read candidate_urls_json");
+    pool.close().await;
+    assert!(
+        candidates_json.contains(&learned_url),
+        "learned URL must be persisted in SQLite: {candidates_json}"
+    );
+
+    // 2. Member の peer_group.update_settings で coordinator_url を別ポートへ更新し再招待なしで復帰
+    let lan_url = format!("http://127.0.0.1:{lan_port}");
+    let _: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.update_settings",
+            json!({
+                "coordinator_url": lan_url,
+                "candidate_urls": [lan_url]
+            }),
+        )
+        .await;
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        let online = st
+            .members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Online);
+        let switched = st
+            .group
+            .as_ref()
+            .is_some_and(|g| g.coordinator_url == lan_url);
+        online && switched
+    })
+    .await;
+
+    // 3. 未認証リクエスト（チャレンジなし / 無効チャレンジ）へは group_id や proof を漏洩しない
+    let health_no_challenge: Value = pc1
+        .http
+        .get(format!("{}/api/peer/health", pc1.base_url()))
+        .send()
+        .await
+        .expect("health without challenge")
+        .json()
+        .await
+        .expect("parse health");
+    assert_eq!(
+        health_no_challenge,
+        json!({ "ok": true, "group_active": true })
+    );
+
+    let ws_endpoint = format!("ws://127.0.0.1:{}/ws/peer", pc1.daemon.addr.port());
+    let err_no_header = tokio_tungstenite::connect_async(&ws_endpoint)
+        .await
+        .expect_err("unauthenticated WS must fail");
+    match err_no_header {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+            assert!(
+                resp.headers().get("x-nexum-peer-proof").is_none(),
+                "unauthenticated request without challenge must not return proof"
+            );
+            assert!(resp.headers().get("x-nexum-peer-group").is_none());
+        }
+        other => panic!("expected HTTP 401, got {other:?}"),
+    }
+
+    let mut req_invalid_challenge = ws_endpoint
+        .as_str()
+        .into_client_request()
+        .expect("build invalid challenge req");
+    req_invalid_challenge.headers_mut().insert(
+        "x-nexum-peer-challenge",
+        HeaderValue::from_static("too-short"),
+    );
+    req_invalid_challenge.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer invalid-token"),
+    );
+    let err_invalid_challenge = tokio_tungstenite::connect_async(req_invalid_challenge)
+        .await
+        .expect_err("invalid challenge WS must fail");
+    match err_invalid_challenge {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+            assert!(
+                resp.headers().get("x-nexum-peer-proof").is_none(),
+                "invalid challenge must not return x-nexum-peer-proof"
+            );
+        }
+        other => panic!("expected HTTP 401, got {other:?}"),
+    }
+
+    // 有効なチャレンジを提示した失効・不正トークン要求には、group_id 生値ではなくハッシュ証明を返す
+    let valid_nonce = "0123456789abcdef0123456789abcdef";
+    let mut req_valid_challenge = ws_endpoint
+        .as_str()
+        .into_client_request()
+        .expect("build valid challenge req");
+    req_valid_challenge.headers_mut().insert(
+        "x-nexum-peer-challenge",
+        HeaderValue::from_static(valid_nonce),
+    );
+    req_valid_challenge.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer invalid-token"),
+    );
+    let err_matched = tokio_tungstenite::connect_async(req_valid_challenge)
+        .await
+        .expect_err("invalid token WS must fail");
+    match err_matched {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+            let proof = resp
+                .headers()
+                .get("x-nexum-peer-proof")
+                .and_then(|v| v.to_str().ok())
+                .expect("valid challenge 401 must include x-nexum-peer-proof");
+            assert_eq!(proof.len(), 64);
+            assert!(!proof.contains(&group_id));
+            assert_ne!(proof, valid_nonce);
+            assert!(resp.headers().get("x-nexum-peer-group").is_none());
+        }
+        other => panic!("expected HTTP 401, got {other:?}"),
+    }
+
+    // 4. 正規 Owner による失効と一致 401 による正当な Revoked 遷移
+    let _: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.revoke_member",
+            json!({ "peer_id": pc2_peer_id }),
+        )
+        .await;
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Revoked)
+    })
+    .await;
+
+    // 失効後に再接続を試みても正規 Owner の一致 401 で Revoked のまま終了する
+    let _: PeerGroupStatusResult = pc2.rpc("peer_group.reconnect", json!({})).await;
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Revoked)
+    })
+    .await;
+
+    pc1.shutdown().await;
+    pc2.shutdown().await;
+}
