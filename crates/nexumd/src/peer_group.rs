@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -412,8 +412,7 @@ impl PeerGroupManager {
                             }
                         }
                     }
-                    initial_advertised_urls =
-                        self.owner_advertised_candidate_urls(&state, &group).await;
+                    initial_advertised_urls = self.owner_advertised_candidate_urls(&group).await;
                 }
                 PeerGroupRole::Member => {
                     let key = peer_token_secret_key(&group.group_id);
@@ -470,7 +469,7 @@ impl PeerGroupManager {
                         {
                             let advertised = forwarder_state
                                 .peer_group
-                                .owner_advertised_candidate_urls(&forwarder_state, &group)
+                                .owner_advertised_candidate_urls(&group)
                                 .await;
                             let changed = if last_advertised_urls.is_empty() {
                                 !forwarder_state.peer_group.hub_connections.read().await.is_empty()
@@ -480,7 +479,10 @@ impl PeerGroupManager {
                             if changed {
                                 forwarder_state
                                     .peer_group
-                                    .broadcast_members_sync(&forwarder_state)
+                                    .broadcast_members_sync_with_candidates(
+                                        &forwarder_state,
+                                        Some(&advertised),
+                                    )
                                     .await;
                                 forwarder_state
                                     .peer_group
@@ -553,7 +555,7 @@ impl PeerGroupManager {
             .or_else(|| group.and_then(|g| g.lan_port).filter(|&p| p > 0))
             .unwrap_or(state.bound_port);
 
-        let detected_lan_urls = detect_local_reachable_urls(port_hint);
+        let detected_lan_urls = detect_local_reachable_urls(port_hint).await;
 
         LocalPeerInfo {
             peer_id: identity.peer_id,
@@ -562,6 +564,22 @@ impl PeerGroupManager {
             lan_listener_active,
             lan_listen_port,
         }
+    }
+
+    fn owner_advertised_candidate_urls_from_detected(
+        group: &StoredPeerGroup,
+        detected_lan_urls: &[String],
+    ) -> Vec<String> {
+        let mut urls = build_advertised_candidate_urls(
+            group.public_url.as_deref(),
+            &group.candidate_urls,
+            detected_lan_urls,
+            MAX_CANDIDATE_URLS,
+        );
+        if urls.is_empty() {
+            urls.push(group.coordinator_url.clone());
+        }
+        urls
     }
 
     /// 既に取得済みの `LocalPeerInfo` から Owner 広告候補 URL 一覧を構築する。
@@ -574,26 +592,22 @@ impl PeerGroupManager {
         } else {
             &[]
         };
-        let mut urls = build_advertised_candidate_urls(
-            group.public_url.as_deref(),
-            &group.candidate_urls,
-            detected,
-            MAX_CANDIDATE_URLS,
-        );
-        if urls.is_empty() {
-            urls.push(group.coordinator_url.clone());
-        }
-        urls
+        Self::owner_advertised_candidate_urls_from_detected(group, detected)
     }
 
     /// Owner が招待・`MembersSync`・状態応答で広告する優先度順の候補 URL 一覧を構築する。
-    async fn owner_advertised_candidate_urls(
-        &self,
-        state: &AppState,
-        group: &StoredPeerGroup,
-    ) -> Vec<String> {
-        let local_info = self.local_peer_info(state, Some(group)).await;
-        Self::owner_advertised_candidate_urls_from_local_info(group, &local_info)
+    async fn owner_advertised_candidate_urls(&self, group: &StoredPeerGroup) -> Vec<String> {
+        let lan_listen_port = self
+            .lan_listener
+            .lock()
+            .await
+            .as_ref()
+            .map(|handle| handle.listen_port);
+        let detected_lan_urls = match lan_listen_port {
+            Some(port) => detect_local_reachable_urls(port).await,
+            None => Vec::new(),
+        };
+        Self::owner_advertised_candidate_urls_from_detected(group, &detected_lan_urls)
     }
 
     /// 現在のグループ状態全体（`PeerGroupStatusResult`）を構築する。
@@ -869,6 +883,15 @@ impl PeerGroupManager {
     }
 
     async fn broadcast_members_sync(&self, state: &AppState) {
+        self.broadcast_members_sync_with_candidates(state, None)
+            .await;
+    }
+
+    async fn broadcast_members_sync_with_candidates(
+        &self,
+        state: &AppState,
+        precomputed_candidates: Option<&[String]>,
+    ) {
         let Ok(Some(group)) = state.storage.get_active_peer_group().await else {
             return;
         };
@@ -879,7 +902,10 @@ impl PeerGroupManager {
             return;
         };
         let mut group_record = group.to_contract_record();
-        group_record.candidate_urls = self.owner_advertised_candidate_urls(state, &group).await;
+        group_record.candidate_urls = match precomputed_candidates {
+            Some(urls) => urls.to_vec(),
+            None => self.owner_advertised_candidate_urls(&group).await,
+        };
         let frame = PeerWireFrame::MembersSync {
             group: group_record,
             members,
@@ -1369,7 +1395,7 @@ impl PeerGroupManager {
             });
         }
 
-        let candidate_urls = self.owner_advertised_candidate_urls(state, &group).await;
+        let candidate_urls = self.owner_advertised_candidate_urls(&group).await;
         let join_url = if let Some(ref pub_url) = group.public_url {
             pub_url.clone()
         } else if let Some(first) = candidate_urls.first() {
@@ -3228,9 +3254,12 @@ pub(crate) async fn handle_peer_join(
         .unwrap_or_default();
     let candidate_urls = state
         .peer_group
-        .owner_advertised_candidate_urls(&state, &group)
+        .owner_advertised_candidate_urls(&group)
         .await;
-    state.peer_group.broadcast_members_sync(&state).await;
+    state
+        .peer_group
+        .broadcast_members_sync_with_candidates(&state, Some(&candidate_urls))
+        .await;
     state.peer_group.emit_peer_group_changed(&state).await;
 
     (
@@ -5205,7 +5234,7 @@ fn rank_local_endpoint_urls(
 
 /// `unsafe` なしでローカル到達可能アドレス（`sysinfo::Networks`・ホスト名 OS 解決・UDP ルートプローブ）を
 /// 統合列挙し、優先度順の URL 一覧を返す。
-fn detect_local_reachable_urls(port: u16) -> Vec<String> {
+async fn detect_local_reachable_urls(port: u16) -> Vec<String> {
     let mut v4_addrs = BTreeSet::new();
     let mut v6_addrs = BTreeSet::new();
     let mut default_route_v4 = None;
@@ -5227,9 +5256,16 @@ fn detect_local_reachable_urls(port: u16) -> Vec<String> {
     }
 
     // 2. ローカルホスト名の OS 名前解決（Windows の L3 Wintun/Tailscale/WireGuard アダプタを含む）
+    // macOS / Linux では sysinfo::Networks (getifaddrs) と UDP ルートプローブで全 NIC を即座に取得できるため、
+    // mDNS (.local) 解決ハングを防ぐ目的で Windows に限定し非同期 250ms 上限を設ける。
     let host_name = sysinfo::System::host_name().ok();
+    #[cfg(target_os = "windows")]
     if let Some(ref host) = host_name
-        && let Ok(iter) = (host.as_str(), port).to_socket_addrs()
+        && let Ok(Ok(iter)) = tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
     {
         for sock_addr in iter {
             match sock_addr.ip() {
