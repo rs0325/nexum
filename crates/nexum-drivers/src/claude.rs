@@ -963,26 +963,12 @@ fn build_claude_user_payload_line_with_limits(
     max_single_image_bytes: usize,
     max_total_image_bytes: usize,
 ) -> Result<String, DriverError> {
-    let image_attachments: Vec<&StagedAttachment> = input
-        .attachments
-        .iter()
-        .filter(|att| att.kind == PromptAttachmentKind::Image)
-        .collect();
+    let mut content_blocks: Vec<Value> = Vec::with_capacity(input.attachments.len() + 1);
+    let mut fallback_refs: Vec<&StagedAttachment> = Vec::new();
+    let mut total_inline_bytes: usize = 0;
 
-    let user_payload = if image_attachments.is_empty() {
-        serde_json::json!({
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": input.prompt,
-            }
-        })
-    } else {
-        let mut content_blocks: Vec<Value> = Vec::with_capacity(image_attachments.len() + 1);
-        let mut fallback_refs: Vec<&StagedAttachment> = Vec::new();
-        let mut total_inline_bytes: usize = 0;
-
-        for att in image_attachments {
+    for att in &input.attachments {
+        if att.kind == PromptAttachmentKind::Image {
             let remaining = max_total_image_bytes.saturating_sub(total_inline_bytes);
             let allowed_bytes = max_single_image_bytes.min(remaining);
             if let Some(media_type) = resolve_supported_image_media_type(att)
@@ -1001,48 +987,53 @@ fn build_claude_user_payload_line_with_limits(
             } else {
                 fallback_refs.push(att);
             }
+        } else if !att.staged_path.is_empty() {
+            fallback_refs.push(att);
         }
+    }
 
-        let missing_fallback_refs: Vec<&StagedAttachment> = fallback_refs
-            .into_iter()
-            .filter(|att| !input.prompt.contains(&att.staged_path))
-            .collect();
+    let missing_fallback_refs: Vec<&StagedAttachment> = fallback_refs
+        .into_iter()
+        .filter(|att| !input.prompt.contains(&att.staged_path))
+        .collect();
 
-        let prompt_text = if missing_fallback_refs.is_empty() {
-            input.prompt.clone()
-        } else {
-            let mut text = String::from("<attached_context>\n");
-            for att in missing_fallback_refs {
-                text.push_str(&format!("- {}: {}\n", att.display_name, att.staged_path));
-            }
-            text.push_str("</attached_context>\n\n");
+    let prompt_text = if missing_fallback_refs.is_empty() {
+        input.prompt.clone()
+    } else {
+        let mut text = String::from("<attached_context>\n");
+        for att in missing_fallback_refs {
+            text.push_str(&format!("- {}: {}\n", att.display_name, att.staged_path));
+        }
+        text.push_str("</attached_context>\n");
+        if !input.prompt.is_empty() {
+            text.push('\n');
             text.push_str(&input.prompt);
-            text
-        };
-
-        if content_blocks.is_empty() {
-            serde_json::json!({
-                "type": "user",
-                "message": {
-                    "role": "user",
-                    "content": prompt_text,
-                }
-            })
-        } else {
-            if !prompt_text.is_empty() {
-                content_blocks.push(serde_json::json!({
-                    "type": "text",
-                    "text": prompt_text,
-                }));
-            }
-            serde_json::json!({
-                "type": "user",
-                "message": {
-                    "role": "user",
-                    "content": content_blocks,
-                }
-            })
         }
+        text
+    };
+
+    let user_payload = if content_blocks.is_empty() {
+        serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": prompt_text,
+            }
+        })
+    } else {
+        if !prompt_text.is_empty() {
+            content_blocks.push(serde_json::json!({
+                "type": "text",
+                "text": prompt_text,
+            }));
+        }
+        serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": content_blocks,
+            }
+        })
     };
 
     let mut payload_line = serde_json::to_string(&user_payload).map_err(|err| {
@@ -7439,6 +7430,71 @@ fn main() {
                 .expect("text block")
                 .contains(&second_png.to_string_lossy().into_owned())
         );
+
+        // 7. 直接呼び出し時の非画像添付 + 空プロンプトは <attached_context> フォールバックへ補完される
+        let txt_path = tmp_dir.join("notes.txt");
+        std::fs::write(&txt_path, b"memo").expect("write notes txt");
+        let non_image_empty_line = build_claude_user_payload_line(&DriverTurnInput {
+            reasoning_effort: None,
+            turn_id: "t7".to_owned(),
+            prompt: String::new(),
+            permission_mode: PermissionMode::ApprovalRequired,
+            attachments: vec![StagedAttachment {
+                attachment_id: "att_txt".to_owned(),
+                kind: PromptAttachmentKind::TextFile,
+                display_name: "notes.txt".to_owned(),
+                staged_path: txt_path.to_string_lossy().into_owned(),
+                mime_type: Some("text/plain".to_owned()),
+                byte_length: 4,
+            }],
+        })
+        .expect("build non-image empty prompt payload");
+        let non_image_empty_json: Value = serde_json::from_str(non_image_empty_line.trim())
+            .expect("parse non-image empty prompt json");
+        let non_image_content = non_image_empty_json["message"]["content"]
+            .as_str()
+            .expect("non-image empty prompt should remain string");
+        assert!(non_image_content.contains("<attached_context>"));
+        assert!(non_image_content.contains("notes.txt"));
+        assert!(non_image_content.contains(&txt_path.to_string_lossy().into_owned()));
+
+        // 8. 画像 + 非画像添付 + 空プロンプトでは image ブロックと <attached_context> text ブロックの両方を含む
+        let mixed_empty_line = build_claude_user_payload_line(&DriverTurnInput {
+            reasoning_effort: None,
+            turn_id: "t8".to_owned(),
+            prompt: String::new(),
+            permission_mode: PermissionMode::ApprovalRequired,
+            attachments: vec![
+                StagedAttachment {
+                    attachment_id: "att_mix_img".to_owned(),
+                    kind: PromptAttachmentKind::Image,
+                    display_name: "sample.png".to_owned(),
+                    staged_path: png_path.to_string_lossy().into_owned(),
+                    mime_type: Some("image/png".to_owned()),
+                    byte_length: png_bytes.len() as u64,
+                },
+                StagedAttachment {
+                    attachment_id: "att_mix_txt".to_owned(),
+                    kind: PromptAttachmentKind::TextFile,
+                    display_name: "notes.txt".to_owned(),
+                    staged_path: txt_path.to_string_lossy().into_owned(),
+                    mime_type: Some("text/plain".to_owned()),
+                    byte_length: 4,
+                },
+            ],
+        })
+        .expect("build mixed empty prompt payload");
+        let mixed_empty_json: Value =
+            serde_json::from_str(mixed_empty_line.trim()).expect("parse mixed empty prompt json");
+        let mixed_blocks = mixed_empty_json["message"]["content"]
+            .as_array()
+            .expect("mixed empty prompt content must be array");
+        assert_eq!(mixed_blocks.len(), 2);
+        assert_eq!(mixed_blocks[0]["type"], "image");
+        assert_eq!(mixed_blocks[1]["type"], "text");
+        let mixed_text = mixed_blocks[1]["text"].as_str().expect("mixed text block");
+        assert!(mixed_text.contains("<attached_context>"));
+        assert!(mixed_text.contains(&txt_path.to_string_lossy().into_owned()));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

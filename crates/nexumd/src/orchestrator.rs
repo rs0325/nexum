@@ -728,6 +728,7 @@ impl SessionOrchestrator {
                 if session.reasoning_effort.is_some() {
                     entry.set_reasoning_effort(session.reasoning_effort.clone());
                 }
+                let stored_content = user_message_search_content(&prompt, &attachments);
                 let user_attachments = if attachments.is_empty() {
                     None
                 } else {
@@ -751,7 +752,7 @@ impl SessionOrchestrator {
                         session_id,
                         &active_turn_id,
                         "user",
-                        &prompt,
+                        &stored_content,
                         user_env.seq_id,
                         user_env.timestamp_ms,
                     )
@@ -1112,6 +1113,7 @@ impl SessionOrchestrator {
 
         // ドライバー受理成功後に turn_gate 下で UserMessage 永続化・active_turn_id 設定・Running 遷移を行う。
         // 完了後に pending_guard.settle() で待機中コンシューマを起床させ、UserMessage.seq_id < TextDelta/TurnFinished.seq_id を保証する。
+        let stored_content = user_message_search_content(&prompt, &attachments);
         let user_attachments = if attachments.is_empty() {
             None
         } else {
@@ -1143,7 +1145,7 @@ impl SessionOrchestrator {
                             session_id,
                             &turn_id,
                             "user",
-                            &prompt,
+                            &stored_content,
                             env.seq_id,
                             env.timestamp_ms,
                         )
@@ -5526,6 +5528,31 @@ fn is_daemon_managed_attention(item: &AttentionItem) -> bool {
         return true;
     }
     false
+}
+
+/// 本文が空かつ添付ありのターンでも FTS 検索とフォーク引き継ぎ文脈に履歴が残るよう、
+/// `session_messages` 保存用のテキストを補完する。
+fn user_message_search_content(prompt: &str, attachments: &[StagedAttachment]) -> String {
+    if !prompt.trim().is_empty() || attachments.is_empty() {
+        return prompt.to_owned();
+    }
+    let names: Vec<&str> = attachments
+        .iter()
+        .map(|att| {
+            let name = att.display_name.trim();
+            if !name.is_empty() {
+                name
+            } else {
+                att.staged_path.as_str()
+            }
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        "[attachment]".to_owned()
+    } else {
+        format!("[attachment: {}]", names.join(", "))
+    }
 }
 
 /// 親セッションの履歴行から `<prior_conversation_context>` ブロックを組み立てる。

@@ -15,10 +15,10 @@ use nexum_contracts::{
     NormalizedAgentEvent, ProjectDeleteResult, ProjectListResult, ProjectRecord,
     ProjectReorderResult, PromptAttachmentInput, PromptAttachmentKind, PtyDeleteResult, PtyInfo,
     SessionDeleteResult, SessionEventsResult, SessionListResult, SessionReorderResult,
-    SessionReorderScope, SessionSendTurnResult, SessionSetCompletedResult, SessionStatus,
-    SessionSummary, StagedAttachment, TurnStopReason, UsageSummaryResult,
-    WorkspaceListSkillsResult, WorkspaceRecord, WorkspaceReorderResult, WorkspaceSearchFilesResult,
-    rpc_methods,
+    SessionReorderScope, SessionSearchResult, SessionSendTurnResult, SessionSetCompletedResult,
+    SessionStatus, SessionSteerDelivery, SessionSteerResult, SessionSummary, StagedAttachment,
+    TurnStopReason, UsageSummaryResult, WorkspaceListSkillsResult, WorkspaceRecord,
+    WorkspaceReorderResult, WorkspaceSearchFilesResult, rpc_methods,
 };
 use nexum_core::driver::{AgentDriver, BoxFuture, DriverError, LiveSession, SessionStartSpec};
 use nexum_core::id::unix_time_ms;
@@ -1231,6 +1231,394 @@ async fn v15_security_and_edge_case_regressions() {
     .await;
     assert!(del_s1.deleted);
     assert!(!scratch_s1.exists());
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon clean shutdown");
+}
+
+struct SteerableAttachmentTestDriver {
+    driver_id: String,
+    recorded_prompts: Arc<Mutex<Vec<String>>>,
+    turn_started: Arc<Notify>,
+    release_turn: Arc<Notify>,
+    hold_next_turn: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct SteerableAttachmentLiveSession {
+    event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    recorded_prompts: Arc<Mutex<Vec<String>>>,
+    turn_started: Arc<Notify>,
+    release_turn: Arc<Notify>,
+    hold_next_turn: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LiveSession for SteerableAttachmentLiveSession {
+    fn external_session_id(&self) -> Option<String> {
+        None
+    }
+
+    fn send_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
+        let tx = self.event_tx.clone();
+        let prompts = Arc::clone(&self.recorded_prompts);
+        let turn_started = Arc::clone(&self.turn_started);
+        let release_turn = Arc::clone(&self.release_turn);
+        let should_hold = self
+            .hold_next_turn
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        Box::pin(async move {
+            prompts.lock().unwrap().push(input.prompt.clone());
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnStarted {
+                        turn_id: input.turn_id.clone(),
+                    })
+                    .await;
+                if should_hold {
+                    turn_started.notify_waiters();
+                    release_turn.notified().await;
+                }
+                let _ = tx
+                    .send(NormalizedAgentEvent::TextDelta {
+                        turn_id: input.turn_id.clone(),
+                        delta: "attachment turn ok".to_owned(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(NormalizedAgentEvent::TurnFinished {
+                        turn_id: input.turn_id,
+                        stop_reason: TurnStopReason::Completed,
+                    })
+                    .await;
+            });
+            Ok(())
+        })
+    }
+
+    fn steer_turn<'a>(&'a self, input: DriverTurnInput) -> BoxFuture<'a, Result<(), DriverError>> {
+        let prompts = Arc::clone(&self.recorded_prompts);
+        Box::pin(async move {
+            prompts.lock().unwrap().push(input.prompt);
+            Ok(())
+        })
+    }
+
+    fn cancel_turn(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.release_turn.notify_waiters();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shutdown(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.release_turn.notify_waiters();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl AgentDriver for SteerableAttachmentTestDriver {
+    fn driver_id(&self) -> &str {
+        &self.driver_id
+    }
+
+    fn display_name(&self) -> &str {
+        "Steerable Attachment Test Driver"
+    }
+
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            supports_streaming: true,
+            supports_native_resume: false,
+            supports_fork_session: false,
+            supports_cancel: true,
+            supports_remote_target: false,
+            auth_layer: AuthLayer::Mock,
+            supports_mid_turn_steer: true,
+        }
+    }
+
+    fn check_availability(&self) -> BoxFuture<'_, DriverAvailability> {
+        Box::pin(async {
+            DriverAvailability {
+                available: true,
+                resolved_command: Some("mock".to_owned()),
+                reason: None,
+            }
+        })
+    }
+
+    fn start_session<'a>(
+        &'a self,
+        _spec: SessionStartSpec,
+        event_tx: mpsc::Sender<NormalizedAgentEvent>,
+    ) -> BoxFuture<'a, Result<Arc<dyn LiveSession>, DriverError>> {
+        let recorded_prompts = Arc::clone(&self.recorded_prompts);
+        let turn_started = Arc::clone(&self.turn_started);
+        let release_turn = Arc::clone(&self.release_turn);
+        let hold_next_turn = Arc::clone(&self.hold_next_turn);
+        Box::pin(async move {
+            Ok(Arc::new(SteerableAttachmentLiveSession {
+                event_tx,
+                recorded_prompts,
+                turn_started,
+                release_turn,
+                hold_next_turn,
+            }) as Arc<dyn LiveSession>)
+        })
+    }
+}
+
+#[tokio::test]
+async fn attachment_only_empty_prompt_send_turn_steer_search_and_fork_handover() {
+    let temp = TempDir::new().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let ws_root = temp.path().join("ws_empty_prompt");
+    fs::create_dir_all(&ws_root).expect("create ws");
+
+    let recorded_prompts = Arc::new(Mutex::new(Vec::new()));
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    let hold_next_turn = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let driver = SteerableAttachmentTestDriver {
+        driver_id: "steer_att_test".to_owned(),
+        recorded_prompts: Arc::clone(&recorded_prompts),
+        turn_started: Arc::clone(&turn_started),
+        release_turn: Arc::clone(&release_turn),
+        hold_next_turn: Arc::clone(&hold_next_turn),
+    };
+
+    let daemon = start_daemon_with_options(
+        ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            data_dir,
+            heartbeat_interval: Duration::from_secs(30),
+        },
+        vec![Arc::new(driver)],
+        DaemonOptions {
+            secret_store: Some(Arc::new(InMemorySecretStore::new())),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .expect("start daemon");
+
+    let base_url = format!("http://{}", daemon.addr);
+    let token = daemon.token.clone();
+    let client = Client::new();
+
+    let workspace: WorkspaceRecord = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        "workspace.create",
+        json!({ "name": "EmptyPromptWS", "root_path": ws_root }),
+    )
+    .await;
+
+    let session: SessionSummary = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        "session.create",
+        json!({
+            "workspace_id": workspace.workspace_id,
+            "driver_id": "steer_att_test",
+            "title": "Attachment Only Session",
+        }),
+    )
+    .await;
+
+    let staged_img: StagedAttachment = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        rpc_methods::SESSION_STAGE_ATTACHMENT,
+        json!({
+            "session_id": session.session_id,
+            "file_name": "diagram.png",
+            "mime_type": "image/png",
+            "data_base64": BASE64_STANDARD.encode(b"\x89PNG\r\n\x1a\nfake"),
+        }),
+    )
+    .await;
+
+    let staged_txt: StagedAttachment = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        rpc_methods::SESSION_STAGE_ATTACHMENT,
+        json!({
+            "session_id": session.session_id,
+            "file_name": "extra_note.txt",
+            "mime_type": "text/plain",
+            "data_base64": BASE64_STANDARD.encode(b"follow-up note"),
+        }),
+    )
+    .await;
+
+    // 1. 本文空 + 添付で session.send_turn を開始（実行中で一時停止）
+    let started_waiter = turn_started.notified();
+    let send_res: SessionSendTurnResult = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        "session.send_turn",
+        json!({
+            "session_id": session.session_id,
+            "prompt": "",
+            "attachments": [
+                PromptAttachmentInput::Staged {
+                    attachment_id: staged_img.attachment_id.clone(),
+                }
+            ]
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), started_waiter)
+        .await
+        .expect("turn should start");
+
+    // 2. 実行中ターンに対して本文空 + 添付で session.steer を送信
+    let steer_res: SessionSteerResult = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        "session.steer",
+        json!({
+            "session_id": session.session_id,
+            "prompt": "",
+            "attachments": [
+                PromptAttachmentInput::Staged {
+                    attachment_id: staged_txt.attachment_id.clone(),
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(steer_res.turn_id, send_res.turn_id);
+    assert_eq!(steer_res.delivery, SessionSteerDelivery::Steered);
+
+    // ターンを完走させる
+    release_turn.notify_waiters();
+    wait_session_idle(&client, &base_url, &token, &session.session_id).await;
+
+    // 3. NormalizedAgentEvent::UserMessage.content は "" のまま添付が保持されること
+    let events_res: SessionEventsResult = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        "session.events",
+        json!({ "session_id": session.session_id, "after_seq_id": 0, "limit": 50 }),
+    )
+    .await;
+    let user_messages: Vec<(&str, Vec<&str>)> = events_res
+        .events
+        .iter()
+        .filter_map(|ev| match &ev.event {
+            NormalizedAgentEvent::UserMessage {
+                content,
+                attachments,
+                ..
+            } => Some((
+                content.as_str(),
+                attachments
+                    .as_ref()
+                    .map(|list| list.iter().map(|a| a.display_name.as_str()).collect())
+                    .unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_messages,
+        vec![("", vec!["diagram.png"]), ("", vec!["extra_note.txt"])]
+    );
+
+    // 4. FTS 検索（session.search）で添付名サマリがヒットすること
+    let search_img: SessionSearchResult = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        "session.search",
+        json!({
+            "workspace_id": workspace.workspace_id,
+            "query": "diagram",
+            "limit": 20,
+        }),
+    )
+    .await;
+    assert!(
+        search_img
+            .hits
+            .iter()
+            .any(|hit| hit.session_id == session.session_id && hit.role == "user"),
+        "attachment-only send_turn must be searchable via FTS: {:?}",
+        search_img.hits
+    );
+
+    let search_steer: SessionSearchResult = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        "session.search",
+        json!({
+            "workspace_id": workspace.workspace_id,
+            "query": "extra_note",
+            "limit": 20,
+        }),
+    )
+    .await;
+    assert!(
+        search_steer
+            .hits
+            .iter()
+            .any(|hit| hit.session_id == session.session_id && hit.role == "user"),
+        "attachment-only steer must be searchable via FTS: {:?}",
+        search_steer.hits
+    );
+
+    // 5. session.fork の引き継ぎ文脈に添付ターンのサマリが含まれること
+    let forked: SessionSummary = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        "session.fork",
+        json!({
+            "source_session_id": session.session_id,
+            "target_driver_id": "steer_att_test",
+            "title": "Forked Attachment Session",
+        }),
+    )
+    .await;
+
+    let _fork_turn: SessionSendTurnResult = rpc_ok(
+        &client,
+        &base_url,
+        &token,
+        "session.send_turn",
+        json!({
+            "session_id": forked.session_id,
+            "prompt": "follow up after fork",
+        }),
+    )
+    .await;
+    wait_session_idle(&client, &base_url, &token, &forked.session_id).await;
+
+    {
+        let prompts = recorded_prompts.lock().unwrap();
+        let fork_prompt = prompts.last().expect("fork turn prompt recorded");
+        assert!(
+            fork_prompt.contains("<prior_conversation_context>"),
+            "fork handover block missing: {fork_prompt}"
+        );
+        assert!(
+            fork_prompt.contains("[user] [attachment: diagram.png]"),
+            "send_turn attachment summary missing from fork handover: {fork_prompt}"
+        );
+        assert!(
+            fork_prompt.contains("[user] [attachment: extra_note.txt]"),
+            "steer attachment summary missing from fork handover: {fork_prompt}"
+        );
+    }
 
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon clean shutdown");

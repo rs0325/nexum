@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 import { CoreStore, formatPeerScopedId } from "../core-store/coreStore";
 import type { RpcCaller, RpcMethod } from "../daemon-client";
 import { DaemonRpcError } from "../daemon-client/http";
-import { sessionSupportsMidTurnSteer } from "./promptQueueRunner";
+import { getActiveQueueItemId, sessionSupportsMidTurnSteer } from "./promptQueueRunner";
 
 const workspace: WorkspaceRecord = {
   workspace_id: "w1",
@@ -312,6 +312,52 @@ describe("promptQueueRunner 実行中ステアリングドレイン", () => {
       expect(calls.filter((c) => c.method === "session.steer").map((c) => c.params)).toEqual([
         { session_id: peerSid, prompt: "ピア追加" },
       ]);
+    } finally {
+      runner.dispose();
+    }
+  });
+
+  it("現在送出中のキュー項目 ID をセッション単位で追跡し完了時に解除する", async () => {
+    let resolveSend!: () => void;
+    const sendPromise = new Promise<void>((resolve) => {
+      resolveSend = resolve;
+    });
+    const { store, emit } = await createHydratedStore({
+      drivers: [makeDriver("acp:gemini", false)],
+      sessions: [makeSession({ driver_id: "acp:gemini", status: "running" })],
+      handlers: {
+        "session.send_turn": async () => {
+          await sendPromise;
+          return {};
+        },
+      },
+    });
+    const runner = await store.getQueueRunner();
+    try {
+      store.enqueuePrompt(
+        "s1",
+        {
+          id: "q-att",
+          prompt: "",
+          attachments: [{ source: "staged", attachment_id: "att-1" }],
+          createdAtMs: 1,
+        },
+        false,
+      );
+      expect(getActiveQueueItemId(store, "s1")).toBeNull();
+
+      emit({
+        type: "agent_event",
+        session_id: "s1",
+        event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" },
+      });
+
+      await vi.waitFor(() => expect(getActiveQueueItemId(store, "s1")).toBe("q-att"));
+      expect(getActiveQueueItemId(store, "s2")).toBeNull();
+
+      resolveSend();
+      await vi.waitFor(() => expect(getActiveQueueItemId(store, "s1")).toBeNull());
+      expect(store.getState().queuedPrompts.s1).toBeUndefined();
     } finally {
       runner.dispose();
     }

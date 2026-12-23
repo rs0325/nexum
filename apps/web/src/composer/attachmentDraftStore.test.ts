@@ -9,6 +9,7 @@ import {
   clearSessionComposerAttachments,
   deleteSessionAttachmentDraft,
   getSessionAttachmentDraft,
+  hasSessionAttachmentDraft,
   releaseSessionAttachments,
   removeSessionAttachment,
   replaceSessionAttachments,
@@ -212,5 +213,15 @@ describe("attachmentDraftStore", () => {
     expect(getSessionAttachmentDraft("s2").items).toEqual([]);
     expect(revokeSpy).toHaveBeenCalledTimes(1);
     expect(revokeSpy).toHaveBeenCalledWith("blob:s2-del");
+  });
+
+  it("hasSessionAttachmentDraft で未送信添付ドラフトの有無を参照できる", () => {
+    expect(hasSessionAttachmentDraft("s1")).toBe(false);
+    addSessionAttachment("s1", imageItem("a1", "blob:s1-has", { staging: false, stagedId: "att-1" }));
+    expect(hasSessionAttachmentDraft("s1")).toBe(true);
+    expect(hasSessionAttachmentDraft("s2")).toBe(false);
+
+    clearSessionComposerAttachments("s1");
+    expect(hasSessionAttachmentDraft("s1")).toBe(false);
   });
 });
