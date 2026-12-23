@@ -124,6 +124,53 @@ const NO_QUEUE: QueuedPromptItem[] = [];
 const NO_DRIVERS: DriverDescriptor[] = [];
 const NO_STEERS: PendingSteer[] = [];
 
+/** セッション切替・再マウントをまたいで復元するタイムラインのスクロール状態。 */
+interface SessionScrollSnapshot {
+  stickToBottom: boolean;
+  scrollTop: number;
+  visibleCount: number;
+  totalItems: number;
+}
+
+const scrollSnapshotsBySession = new Map<string, SessionScrollSnapshot>();
+const boundScrollSnapshotStores = new Map<CoreStore, () => void>();
+
+function bindScrollSnapshotStore(store: CoreStore): void {
+  if (boundScrollSnapshotStores.has(store)) return;
+  const unsubscribe = store.subscribe(() => {
+    if (scrollSnapshotsBySession.size === 0) return;
+    const state = store.getState();
+    if (!state.hydrated || state.connectionStatus === "hydrating") return;
+    for (const sessionId of scrollSnapshotsBySession.keys()) {
+      if (!selectAnySession(state, sessionId)) {
+        scrollSnapshotsBySession.delete(sessionId);
+      }
+    }
+  });
+  boundScrollSnapshotStores.set(store, unsubscribe);
+}
+
+function initialVisibleCountForSession(
+  timeline: SessionTimeline | undefined,
+  totalItems: number,
+  saved: SessionScrollSnapshot | undefined,
+): number {
+  if (saved && !saved.stickToBottom) {
+    const addedWhileHidden = Math.max(0, totalItems - saved.totalItems);
+    return Math.min(totalItems, saved.visibleCount + addedWhileHidden);
+  }
+  return visibleBudget(timeline, totalItems, true);
+}
+
+/** テスト間でセッション別スクロールスナップショットと `CoreStore` 購読を初期化する。 */
+export function resetSessionScrollSnapshotsForTests(): void {
+  for (const unsubscribe of boundScrollSnapshotStores.values()) {
+    unsubscribe();
+  }
+  boundScrollSnapshotStores.clear();
+  scrollSnapshotsBySession.clear();
+}
+
 type PreviewImage = NonNullable<Parameters<typeof RichMessageView>[0]["previewImage"]>;
 
 const HARNESS_DRIVER_ID = "nexum-harness";
@@ -1274,10 +1321,35 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const editorRef = useRef<ComposerMarkdownEditorHandle>(null);
   const autocompleteRef = useRef<PromptAutocompleteHandle>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
+  const savedScrollSnapshot = scrollSnapshotsBySession.get(sessionId);
+  const stickToBottom = useRef(savedScrollSnapshot ? savedScrollSnapshot.stickToBottom : true);
+  const pendingRestoreRef = useRef<SessionScrollSnapshot | null>(
+    savedScrollSnapshot && !savedScrollSnapshot.stickToBottom ? savedScrollSnapshot : null,
+  );
   const pendingScrollAdjustRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
+  const committedScrollRef = useRef<{
+    sessionId: string;
+    loaded: boolean;
+    visibleCount: number;
+    totalItems: number;
+    scrollTop: number;
+  } | null>(null);
+  const saveScrollSnapshot = useCallback(
+    (targetSessionId: string, snapshot: SessionScrollSnapshot) => {
+      const state = store.getState();
+      if (state.hydrated && state.connectionStatus !== "hydrating" && !selectAnySession(state, targetSessionId)) {
+        scrollSnapshotsBySession.delete(targetSessionId);
+        return;
+      }
+      scrollSnapshotsBySession.set(targetSessionId, snapshot);
+    },
+    [store],
+  );
+  useEffect(() => {
+    bindScrollSnapshotStore(store);
+  }, [store]);
   const totalItems = timeline?.items.length ?? 0;
-  const firstFrame = visibleBudget(timeline, totalItems, true);
+  const initialVisibleCount = initialVisibleCountForSession(timeline, totalItems, savedScrollSnapshot);
   const remoteOlderCount = timeline?.olderItemCount ?? 0;
   const knownTotalItems = totalItems + remoteOlderCount;
   const [loadingOlderSessionId, setLoadingOlderSessionId] = useState<string | null>(null);
@@ -1289,15 +1361,15 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     prevOlderCount: number;
   }>({
     sessionId,
-    count: firstFrame,
+    count: initialVisibleCount,
     prevTotal: totalItems,
     prevOlderCount: remoteOlderCount,
   });
-  let effectiveVisibleCount = visibleState.sessionId === sessionId ? visibleState.count : firstFrame;
+  let effectiveVisibleCount = visibleState.sessionId === sessionId ? visibleState.count : initialVisibleCount;
   if (visibleState.sessionId !== sessionId) {
     setVisibleState({
       sessionId,
-      count: firstFrame,
+      count: initialVisibleCount,
       prevTotal: totalItems,
       prevOlderCount: remoteOlderCount,
     });
@@ -1314,7 +1386,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     // 先頭の表示ターンが押し出されないよう表示枠を広げる。
     const shouldExpand =
       olderPrepended || (delta > 0 && visibleState.prevTotal > 0 && !stickToBottom.current && totalItems > visibleState.count);
-    const nextCount = visibleState.prevTotal === 0 ? firstFrame
+    const nextCount = visibleState.prevTotal === 0 ? initialVisibleCount
       : shouldExpand ? visibleState.count + delta : visibleState.count;
     effectiveVisibleCount = nextCount;
     setVisibleState({ sessionId, count: nextCount, prevTotal: totalItems, prevOlderCount: remoteOlderCount });
@@ -1349,16 +1421,25 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const loadOlderItems = useCallback(() => {
     if (localHiddenCount > 0) {
       const el = scrollRef.current;
+      const nextCount = effectiveVisibleCount + visibleBudget(timeline, localHiddenCount);
       if (el) {
         const wasOverflowing = el.scrollHeight > el.clientHeight;
         pendingScrollAdjustRef.current = wasOverflowing
           ? { prevScrollHeight: el.scrollHeight, prevScrollTop: el.scrollTop }
           : null;
-        stickToBottom.current = false;
+      }
+      stickToBottom.current = false;
+      if (timeline?.loaded) {
+        saveScrollSnapshot(sessionId, {
+          stickToBottom: false,
+          scrollTop: el?.scrollTop ?? committedScrollRef.current?.scrollTop ?? 0,
+          visibleCount: nextCount,
+          totalItems,
+        });
       }
       setVisibleState((prev) => ({
         sessionId,
-        count: effectiveVisibleCount + visibleBudget(timeline, localHiddenCount),
+        count: nextCount,
         prevTotal: prev.sessionId === sessionId ? prev.prevTotal : totalItems,
         prevOlderCount: prev.sessionId === sessionId ? prev.prevOlderCount : remoteOlderCount,
       }));
@@ -1366,6 +1447,14 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     }
     if (remoteOlderCount <= 0 || loadingOlder) return;
     stickToBottom.current = false;
+    if (timeline?.loaded) {
+      saveScrollSnapshot(sessionId, {
+        stickToBottom: false,
+        scrollTop: scrollRef.current?.scrollTop ?? committedScrollRef.current?.scrollTop ?? 0,
+        visibleCount: effectiveVisibleCount,
+        totalItems,
+      });
+    }
     setLoadingOlderSessionId(sessionId);
     void store
       .loadOlderSessionEvents(sessionId, OLDER_ITEMS_CHUNK)
@@ -1373,7 +1462,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       .finally(() => {
         setLoadingOlderSessionId((prev) => (prev === sessionId ? null : prev));
       });
-  }, [localHiddenCount, remoteOlderCount, loadingOlder, sessionId, totalItems, store, timeline, effectiveVisibleCount]);
+  }, [localHiddenCount, remoteOlderCount, loadingOlder, sessionId, totalItems, store, timeline, effectiveVisibleCount, saveScrollSnapshot]);
   const latestTurnId = useMemo(() => findLatestTurnId(timeline), [timeline]);
   const waitingCallIds = useMemo(() => {
     const ids = new Set<string>();
@@ -1476,15 +1565,33 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const previousWindow = useRef({ hidden: localHiddenCount, height: 0, top: 0, expanding });
   useLayoutEffect(() => {
     if (prevScrollSessionRef.current !== sessionId) {
+      const previousCommitted = committedScrollRef.current;
+      if (previousCommitted?.loaded && previousCommitted.sessionId === prevScrollSessionRef.current) {
+        saveScrollSnapshot(previousCommitted.sessionId, {
+          stickToBottom: stickToBottom.current,
+          scrollTop: previousCommitted.scrollTop,
+          visibleCount: previousCommitted.visibleCount,
+          totalItems: previousCommitted.totalItems,
+        });
+      }
       prevScrollSessionRef.current = sessionId;
-      stickToBottom.current = true;
+      const saved = scrollSnapshotsBySession.get(sessionId);
+      stickToBottom.current = saved ? saved.stickToBottom : true;
+      pendingRestoreRef.current = saved && !saved.stickToBottom ? saved : null;
       pendingScrollAdjustRef.current = null;
     }
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || !timeline?.loaded) {
+      committedScrollRef.current = { sessionId, loaded: false, visibleCount: effectiveVisibleCount, totalItems, scrollTop: 0 };
+      return;
+    }
     const previous = previousWindow.current;
+    const pendingRestore = pendingRestoreRef.current;
     const pending = pendingScrollAdjustRef.current;
-    if (pending) {
+    if (pendingRestore) {
+      pendingRestoreRef.current = null;
+      el.scrollTop = pendingRestore.scrollTop;
+    } else if (pending) {
       pendingScrollAdjustRef.current = null;
       el.scrollTop = pending.prevScrollTop + (el.scrollHeight - pending.prevScrollHeight);
     } else if (stickToBottom.current) {
@@ -1494,7 +1601,33 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       el.scrollTop = previous.top + (el.scrollHeight - previous.height);
     }
     previousWindow.current = { hidden: localHiddenCount, height: el.scrollHeight, top: el.scrollTop, expanding };
-  }, [sessionId, timeline, optimisticTurn, visibleSteers, effectiveVisibleCount, localHiddenCount, expanding]);
+    committedScrollRef.current = {
+      sessionId,
+      loaded: true,
+      visibleCount: effectiveVisibleCount,
+      totalItems,
+      scrollTop: el.scrollTop,
+    };
+    saveScrollSnapshot(sessionId, {
+      stickToBottom: stickToBottom.current,
+      scrollTop: el.scrollTop,
+      visibleCount: effectiveVisibleCount,
+      totalItems,
+    });
+  }, [sessionId, timeline, optimisticTurn, visibleSteers, effectiveVisibleCount, localHiddenCount, expanding, annotation, saveScrollSnapshot]);
+
+  useLayoutEffect(() => {
+    return () => {
+      const committed = committedScrollRef.current;
+      if (!committed?.loaded) return;
+      saveScrollSnapshot(committed.sessionId, {
+        stickToBottom: stickToBottom.current,
+        scrollTop: committed.scrollTop,
+        visibleCount: committed.visibleCount,
+        totalItems: committed.totalItems,
+      });
+    };
+  }, [saveScrollSnapshot]);
 
   const voice = useVoiceInput({
     language: i18n.resolvedLanguage,
@@ -1913,6 +2046,16 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       };
       const retainToken = retainSessionAttachments(targetSessionId, savedAttachments);
       stickToBottom.current = true;
+      if (timeline?.loaded) {
+        const nextScrollTop = scrollRef.current?.scrollHeight ?? committedScrollRef.current?.scrollTop ?? 0;
+        if (committedScrollRef.current?.sessionId === targetSessionId) committedScrollRef.current.scrollTop = nextScrollTop;
+        saveScrollSnapshot(targetSessionId, {
+          stickToBottom: true,
+          scrollTop: nextScrollTop,
+          visibleCount: effectiveVisibleCount,
+          totalItems,
+        });
+      }
       sendAction.clearError();
       controlAction.clearError();
       setPendingSteers([...visibleSteers, item]);
@@ -1929,6 +2072,16 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       return;
     }
     stickToBottom.current = true;
+    if (timeline?.loaded) {
+      const nextScrollTop = scrollRef.current?.scrollHeight ?? committedScrollRef.current?.scrollTop ?? 0;
+      if (committedScrollRef.current?.sessionId === targetSessionId) committedScrollRef.current.scrollTop = nextScrollTop;
+      saveScrollSnapshot(targetSessionId, {
+        stickToBottom: true,
+        scrollTop: nextScrollTop,
+        visibleCount: effectiveVisibleCount,
+        totalItems,
+      });
+    }
     const retainToken = retainSessionAttachments(targetSessionId, savedAttachments);
     clearComposer(targetSessionId);
     try {
@@ -1954,20 +2107,29 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const interruptNow = async (itemId: string) => {
     const item = queue.find((entry) => entry.id === itemId);
     if (!item || busyRef.current !== null) return;
+    const targetSessionId = sessionId;
     busyRef.current = item.id;
     setBusyItemId(item.id);
     try {
       await runSend(async () => {
         const runner = await store.getQueueRunner();
-        const sent = await runner.sendItemExclusive(sessionId, item.id, async () => {
-          if (selectAnySession(store.getState(), sessionId)?.status !== "running") return true;
-          if (!(await runControl(() => store.cancelTurn(sessionId)))) return false;
-          if (!(await waitUntilIdle(store, sessionId, INTERRUPT_WAIT_MS))) throw new Error(t("agent.interruptTimeout"));
+        const sent = await runner.sendItemExclusive(targetSessionId, item.id, async () => {
+          if (selectAnySession(store.getState(), targetSessionId)?.status !== "running") return true;
+          if (!(await runControl(() => store.cancelTurn(targetSessionId)))) return false;
+          if (!(await waitUntilIdle(store, targetSessionId, INTERRUPT_WAIT_MS))) throw new Error(t("agent.interruptTimeout"));
           // 待機中にユーザーが停止したセッションを送信で再起動しない。
-          const current = selectAnySession(store.getState(), sessionId);
+          const current = selectAnySession(store.getState(), targetSessionId);
           return current !== undefined && current.status !== "stopped";
         });
-        if (sent) stickToBottom.current = true;
+        if (sent) {
+          if (prevScrollSessionRef.current === targetSessionId) {
+            stickToBottom.current = true;
+          }
+          const existing = scrollSnapshotsBySession.get(targetSessionId);
+          if (existing) {
+            saveScrollSnapshot(targetSessionId, { ...existing, stickToBottom: true });
+          }
+        }
       });
     } finally {
       busyRef.current = null;
@@ -2191,10 +2353,21 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
           aria-live="polite"
           {...glossaryAnchor.handlers}
           onScroll={(e) => {
+            if (!timeline?.loaded) return;
             const el = e.currentTarget;
-            stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+            const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+            stickToBottom.current = atBottom;
             previousWindow.current.height = el.scrollHeight;
             previousWindow.current.top = el.scrollTop;
+            if (committedScrollRef.current?.sessionId === sessionId) {
+              committedScrollRef.current.scrollTop = el.scrollTop;
+            }
+            saveScrollSnapshot(sessionId, {
+              stickToBottom: atBottom,
+              scrollTop: el.scrollTop,
+              visibleCount: effectiveVisibleCount,
+              totalItems,
+            });
           }}
         >
           {loadError && !timeline ? (
