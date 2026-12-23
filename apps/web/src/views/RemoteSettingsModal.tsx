@@ -29,7 +29,15 @@ const ALL_KINDS: AttentionKind[] = [
 ];
 const WEBHOOK_KINDS: WebhookKind[] = ["discord", "slack", "ntfy"];
 
-function AccessStatus({ status }: { status: RemoteAccessStatusResult }) {
+function AccessStatus({
+  status,
+  onRefresh,
+  refreshing,
+}: {
+  status: RemoteAccessStatusResult;
+  onRefresh: () => void;
+  refreshing: boolean;
+}) {
   const { t } = useTranslation();
   const copy = useAction();
   return (
@@ -48,6 +56,9 @@ function AccessStatus({ status }: { status: RemoteAccessStatusResult }) {
           onClick={() => void copy.run(() => navigator.clipboard.writeText(status.recommended_tailscale_command))}
         >
           {t("remoteSettings.copy")}
+        </button>
+        <button type="button" className="button" disabled={refreshing} onClick={onRefresh}>
+          {t("workspaceMissing.recheckAction")}
         </button>
       </div>
       {copy.failure !== null && <FailureNotice failure={copy.failure} />}
@@ -80,6 +91,7 @@ function Pairing({ status }: { status: RemoteAccessStatusResult }) {
   const [pairing, setPairing] = useState<RemotePairingStartResult | null>(null);
   const [expired, setExpired] = useState(false);
   const action = useAction();
+  const effectiveOrigin = status.detected_rp_origins.includes(origin) ? origin : (status.detected_rp_origins[0] ?? "");
   if (status.auth_mode !== "loopback_token") {
     return (
       <Section title={t("remoteSettings.pairingTitle")}>
@@ -89,7 +101,7 @@ function Pairing({ status }: { status: RemoteAccessStatusResult }) {
   }
   const generate = () =>
     action.run(async () => {
-      const result = await store.startPairing(origin);
+      const result = await store.startPairing(effectiveOrigin);
       setExpired(false);
       setPairing(result);
     });
@@ -99,7 +111,7 @@ function Pairing({ status }: { status: RemoteAccessStatusResult }) {
         <p className="muted">{t("remoteSettings.noOrigins")}</p>
       ) : (
         <div className="rpwa-row">
-          <select aria-label={t("remoteSettings.rpOrigin")} value={origin} onChange={(e) => setOrigin(e.target.value)}>
+          <select aria-label={t("remoteSettings.rpOrigin")} value={effectiveOrigin} onChange={(e) => setOrigin(e.target.value)}>
             {status.detected_rp_origins.map((o) => (
               <option key={o} value={o}>
                 {o}
@@ -109,7 +121,7 @@ function Pairing({ status }: { status: RemoteAccessStatusResult }) {
           <button
             type="button"
             className="button primary"
-            disabled={action.pending || !origin}
+            disabled={action.pending || !effectiveOrigin}
             onClick={() => void generate()}
           >
             {t("remoteSettings.generateQr")}
@@ -419,11 +431,17 @@ export default function RemoteSettingsModal({ onClose }: { onClose: () => void }
     // 初回表示時だけ取得し、以降はイベントで同期する。
   }, [store]);
 
+  const refreshStatus = () => {
+    void action.run(async () => {
+      setStatus(await store.remoteAccessStatus());
+    });
+  };
+
   return (
     <Modal title={t("remoteSettings.title")} onClose={onClose}>
       <div data-remote-settings-root="">
         {action.failure !== null && <FailureNotice failure={action.failure} />}
-        {status && <AccessStatus status={status} />}
+        {status && <AccessStatus status={status} onRefresh={refreshStatus} refreshing={action.pending} />}
         {status && <Pairing status={status} />}
         <Devices />
         <PushSettings />

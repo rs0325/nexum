@@ -215,4 +215,46 @@ describe("RemoteSettingsModal", () => {
     expect((screen.getByLabelText(/Bearer トークン/) as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("名前") as HTMLInputElement).value).toBe("team");
   });
+
+  it("再確認ボタンで remote_access.status を再取得し、コマンドと公開 Origin 選択状態を同期できる", async () => {
+    let statusCalls = 0;
+    const { callsOf } = await mountPanel(
+      handlers({
+        "remote_access.status": () => {
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            return {
+              ...loopbackStatus,
+              recommended_tailscale_command: "tailscale serve --bg --https=8443 http://127.0.0.1:47820",
+              detected_rp_origins: [],
+            };
+          }
+          return {
+            ...loopbackStatus,
+            recommended_tailscale_command: "tailscale serve --bg --https=8443 http://127.0.0.1:47820",
+            detected_rp_origins: ["https://host.example.ts.net:8443"],
+          };
+        },
+        "remote_access.pairing.start": () => ({
+          pairing_id: "p2",
+          pairing_url: "https://host.example.ts.net:8443/#pair=tok2",
+          qr_svg: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+          expires_at_ms: Date.now() + 60_000,
+          ttl_secs: 60,
+        }),
+      }),
+      <RemoteSettingsModal onClose={() => {}} />,
+    );
+
+    expect(screen.getByText(/公開 Origin が検出されていません/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "QR を生成" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "再確認" }));
+    const select = (await screen.findByLabelText("公開 Origin")) as HTMLSelectElement;
+    expect(select.value).toBe("https://host.example.ts.net:8443");
+
+    fireEvent.click(screen.getByRole("button", { name: "QR を生成" }));
+    await screen.findByAltText("ペアリング用 QR コード");
+    expect(callsOf("remote_access.pairing.start")).toEqual([{ rp_origin: "https://host.example.ts.net:8443" }]);
+  });
 });

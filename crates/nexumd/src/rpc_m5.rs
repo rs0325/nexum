@@ -154,16 +154,14 @@ async fn handle_remote_access_status(
         u32::try_from(devices.iter().filter(|d| d.revoked_at_ms.is_none()).count())
             .unwrap_or(u32::MAX);
 
-    let mut origins: BTreeSet<String> = auth::collect_allowed_remote_origins(state)
-        .await
-        .into_iter()
-        .collect();
-    if let Some(ts_origin) = detect_tailscale_rp_origin().await {
-        origins.insert(ts_origin);
-    }
-    let detected_rp_origins: Vec<String> = origins.into_iter().collect();
-    let recommended_tailscale_command =
-        format!("tailscale serve --bg http://127.0.0.1:{}", state.bound_port);
+    let existing_origins = auth::collect_allowed_remote_origins(state).await;
+    let ts_state = detect_tailscale_serve_state(state.bound_port).await;
+    let (detected_rp_origins, recommended_tailscale_command) =
+        resolve_remote_access_origins_and_command(
+            existing_origins,
+            state.bound_port,
+            ts_state.as_ref(),
+        );
 
     to_json_value(RemoteAccessStatusResult {
         auth_mode: auth_ctx.auth_mode(),
@@ -174,9 +172,22 @@ async fn handle_remote_access_status(
     })
 }
 
-/// ローカル OS の `tailscale status --json` から `Self.DNSName` を短タイムアウトで検出し、
-/// 有効な `https://<dns_name>` RP Origin を返す（未導入・タイムアウト・失敗時は無エラーで `None`）。
-async fn detect_tailscale_rp_origin() -> Option<String> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TailscaleServeInspection {
+    matching_https_ports: BTreeSet<u16>,
+    occupied_ports: BTreeSet<u16>,
+    other_target_https_ports: BTreeSet<u16>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TailscaleServeState {
+    dns_name: String,
+    inspection: TailscaleServeInspection,
+}
+
+/// ローカル OS の `tailscale status --json` と `tailscale serve status --json` を短タイムアウトで検出し、
+/// 自端末の `Self.DNSName` と Serve 転送先ポート解析結果を返す（未導入・タイムアウト・失敗時は `None`）。
+async fn detect_tailscale_serve_state(bound_port: u16) -> Option<TailscaleServeState> {
     for cli in [
         "tailscale",
         #[cfg(target_os = "macos")]
@@ -194,34 +205,247 @@ async fn detect_tailscale_rp_origin() -> Option<String> {
         let Some(dns) = status.pointer("/Self/DNSName").and_then(Value::as_str) else {
             continue;
         };
-        let dns = dns.trim().trim_end_matches('.');
+        let dns = dns.trim().trim_end_matches('.').to_ascii_lowercase();
         if dns.is_empty() {
             continue;
         }
-        let serve = tailscale_json(cli, &["serve", "status", "--json"]).await;
-        let port = serve.as_ref().and_then(https_port).unwrap_or(443);
-        let candidate = if port == 443 {
-            format!("https://{dns}")
-        } else {
-            format!("https://{dns}:{port}")
-        };
-        return remote_auth::validate_rp_origin(&candidate)
-            .ok()
-            .map(|normalized| normalized.origin);
+        let serve = tailscale_json(cli, &["serve", "status", "--json"]).await?;
+        let inspection = inspect_tailscale_serve(&dns, &serve, bound_port);
+        return Some(TailscaleServeState {
+            dns_name: dns,
+            inspection,
+        });
     }
     None
 }
 
-fn https_port(serve: &Value) -> Option<u16> {
-    serve
-        .get("TCP")?
-        .as_object()?
-        .iter()
-        .filter_map(|(port, config)| {
-            let port = port.parse::<u16>().ok()?;
-            (port != 0 && config.get("HTTPS")?.as_bool()?).then_some(port)
-        })
-        .min_by_key(|port| (*port != 443, *port))
+fn inspect_tailscale_serve(
+    dns_name: &str,
+    serve: &Value,
+    bound_port: u16,
+) -> TailscaleServeInspection {
+    let dns_lower = dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut inspection = TailscaleServeInspection::default();
+    let mut all_self_https_ports = BTreeSet::new();
+
+    inspect_serve_section(
+        &dns_lower,
+        serve,
+        bound_port,
+        &mut inspection,
+        &mut all_self_https_ports,
+    );
+
+    if let Some(foreground) = serve.get("Foreground").and_then(Value::as_object) {
+        for section in foreground.values() {
+            inspect_serve_section(
+                &dns_lower,
+                section,
+                bound_port,
+                &mut inspection,
+                &mut all_self_https_ports,
+            );
+        }
+    }
+
+    for port in all_self_https_ports {
+        if !inspection.matching_https_ports.contains(&port) {
+            inspection.other_target_https_ports.insert(port);
+        }
+    }
+
+    inspection
+}
+
+fn inspect_serve_section(
+    dns_lower: &str,
+    section: &Value,
+    bound_port: u16,
+    inspection: &mut TailscaleServeInspection,
+    all_self_https_ports: &mut BTreeSet<u16>,
+) {
+    let mut http_only_ports = BTreeSet::new();
+
+    if let Some(tcp) = section.get("TCP").and_then(Value::as_object) {
+        for (port_str, config) in tcp {
+            let Ok(port) = port_str.parse::<u16>() else {
+                continue;
+            };
+            if port == 0 {
+                continue;
+            }
+            inspection.occupied_ports.insert(port);
+            let is_https = config.get("HTTPS").and_then(Value::as_bool) == Some(true);
+            let is_http = config.get("HTTP").and_then(Value::as_bool) == Some(true);
+            if is_https {
+                all_self_https_ports.insert(port);
+            } else if is_http {
+                http_only_ports.insert(port);
+            }
+        }
+    }
+
+    if let Some(web) = section.get("Web").and_then(Value::as_object) {
+        for (host_port, web_cfg) in web {
+            let Some((host, port)) = parse_serve_host_port(host_port) else {
+                continue;
+            };
+            inspection.occupied_ports.insert(port);
+            if host != dns_lower || http_only_ports.contains(&port) {
+                continue;
+            }
+            all_self_https_ports.insert(port);
+
+            let proxy = web_cfg
+                .get("Handlers")
+                .and_then(|handlers| handlers.get("/"))
+                .and_then(|root| root.get("Proxy"))
+                .and_then(Value::as_str);
+            if proxy.is_some_and(|p| proxy_targets_loopback_port(p, bound_port)) {
+                inspection.matching_https_ports.insert(port);
+            }
+        }
+    }
+}
+
+fn parse_serve_host_port(host_port: &str) -> Option<(String, u16)> {
+    let trimmed = host_port.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = Url::parse(&format!("https://{trimmed}")).ok()?;
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn proxy_targets_loopback_port(proxy: &str, expected_port: u16) -> bool {
+    let Ok(url) = Url::parse(proxy.trim()) else {
+        return false;
+    };
+    if url.scheme() != "http"
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let is_loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        None => false,
+    };
+    is_loopback && url.port_or_known_default() == Some(expected_port)
+}
+
+fn format_https_origin(dns_name: &str, port: u16) -> Option<String> {
+    let candidate = if port == 443 {
+        format!("https://{dns_name}")
+    } else {
+        format!("https://{dns_name}:{port}")
+    };
+    remote_auth::validate_rp_origin(&candidate)
+        .ok()
+        .map(|normalized| normalized.origin)
+}
+
+fn is_unmatched_self_dns_origin(
+    origin: &str,
+    dns_name: &str,
+    inspection: &TailscaleServeInspection,
+) -> bool {
+    let Ok(url) = Url::parse(origin) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !host.trim_end_matches('.').eq_ignore_ascii_case(dns_name) {
+        return false;
+    }
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    !inspection.matching_https_ports.contains(&port)
+}
+
+fn pick_recommended_https_port(inspection: &TailscaleServeInspection) -> u16 {
+    if inspection.matching_https_ports.contains(&443) {
+        return 443;
+    }
+    if let Some(&port) = inspection.matching_https_ports.iter().next() {
+        return port;
+    }
+    if !inspection.occupied_ports.contains(&443) {
+        return 443;
+    }
+    [8443u16, 10000u16]
+        .into_iter()
+        .chain(8444u16..=u16::MAX)
+        .find(|port| !inspection.occupied_ports.contains(port))
+        .unwrap_or(8443)
+}
+
+fn format_recommended_tailscale_command(
+    bound_port: u16,
+    inspection: Option<&TailscaleServeInspection>,
+) -> String {
+    let https_port = inspection.map(pick_recommended_https_port).unwrap_or(443);
+    if https_port == 443 {
+        format!("tailscale serve --bg http://127.0.0.1:{bound_port}")
+    } else {
+        format!("tailscale serve --bg --https={https_port} http://127.0.0.1:{bound_port}")
+    }
+}
+
+fn resolve_remote_access_origins_and_command(
+    existing_origins: Vec<String>,
+    bound_port: u16,
+    ts_state: Option<&TailscaleServeState>,
+) -> (Vec<String>, String) {
+    let mut origins: BTreeSet<String> = existing_origins.into_iter().collect();
+    if let Some(ts) = ts_state {
+        origins
+            .retain(|origin| !is_unmatched_self_dns_origin(origin, &ts.dns_name, &ts.inspection));
+        for &port in &ts.inspection.matching_https_ports {
+            if let Some(origin) = format_https_origin(&ts.dns_name, port) {
+                origins.insert(origin);
+            }
+        }
+    }
+    let command =
+        format_recommended_tailscale_command(bound_port, ts_state.map(|ts| &ts.inspection));
+    (origins.into_iter().collect(), command)
+}
+
+fn check_tailscale_pairing_conflict(
+    normalized: &remote_auth::NormalizedRpOrigin,
+    ts_state: Option<&TailscaleServeState>,
+) -> Result<(), RpcError> {
+    let Some(ts) = ts_state else {
+        return Ok(());
+    };
+    if !normalized.rp_id.eq_ignore_ascii_case(&ts.dns_name) {
+        return Ok(());
+    }
+    let port = Url::parse(&normalized.origin)
+        .ok()
+        .and_then(|url| url.port_or_known_default())
+        .unwrap_or(443);
+    if ts.inspection.other_target_https_ports.contains(&port) {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!(
+                "rp_origin '{}' is routed to another local service by Tailscale Serve",
+                normalized.origin
+            ),
+        ));
+    }
+    Ok(())
 }
 
 async fn tailscale_json(cli: &str, args: &[&str]) -> Option<Value> {
@@ -249,18 +473,6 @@ async fn tailscale_json(cli: &str, args: &[&str]) -> Option<Value> {
     serde_json::from_slice(&output.stdout).ok()
 }
 
-#[test]
-fn serve_https_port_selection() {
-    let mut serve = serde_json::json!({"TCP":{"80":{"HTTP":true},"8443":{"HTTPS":true}}});
-    assert_eq!(https_port(&serve), Some(8443));
-    serve["TCP"]["443"] = serde_json::json!({"HTTPS":true});
-    assert_eq!(https_port(&serve), Some(443));
-    assert_eq!(
-        https_port(&serde_json::json!({"TCP":{"80":{"HTTP":true}}})),
-        None
-    );
-}
-
 async fn handle_remote_access_pairing_start(
     state: &Arc<AppState>,
     auth_ctx: &AuthContext,
@@ -274,6 +486,9 @@ async fn handle_remote_access_pairing_start(
     }
 
     let normalized = remote_auth::validate_rp_origin(&params.rp_origin)?;
+    let ts_state = detect_tailscale_serve_state(state.bound_port).await;
+    check_tailscale_pairing_conflict(&normalized, ts_state.as_ref())?;
+
     let result = state
         .remote_auth
         .start_pairing(
@@ -2102,4 +2317,192 @@ fn to_json_value<T: Serialize>(value: T) -> Result<Value, RpcError> {
             format!("failed to serialize RPC result: {err}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tailscale_serve_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn other_app_on_443_does_not_synthesize_origin_and_recommends_8443() {
+        let serve = json!({
+            "TCP": {
+                "443": { "HTTPS": true }
+            },
+            "Web": {
+                "my-host.tailnet.ts.net:443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://127.0.0.1:3000" }
+                    }
+                }
+            }
+        });
+        let inspection = inspect_tailscale_serve("my-host.tailnet.ts.net", &serve, 47820);
+        assert!(inspection.matching_https_ports.is_empty());
+        assert!(inspection.occupied_ports.contains(&443));
+        assert!(inspection.other_target_https_ports.contains(&443));
+
+        let ts_state = TailscaleServeState {
+            dns_name: "my-host.tailnet.ts.net".to_owned(),
+            inspection,
+        };
+        let (origins, cmd) = resolve_remote_access_origins_and_command(
+            vec![
+                "https://my-host.tailnet.ts.net".to_owned(),
+                "https://custom.example.com".to_owned(),
+            ],
+            47820,
+            Some(&ts_state),
+        );
+        // Self.DNSName 上で他アプリに転送中の :443 は DB 履歴からも除外され、外部独自 Origin のみ残る。
+        assert_eq!(origins, vec!["https://custom.example.com".to_owned()]);
+        assert_eq!(
+            cmd,
+            "tailscale serve --bg --https=8443 http://127.0.0.1:47820"
+        );
+    }
+
+    #[test]
+    fn recommended_port_falls_back_from_8443_to_10000_to_8444() {
+        let serve_8443_busy = json!({
+            "TCP": {
+                "443": { "HTTPS": true },
+                "8443": { "HTTPS": true }
+            },
+            "Web": {
+                "my-host.tailnet.ts.net:443": {
+                    "Handlers": { "/": { "Proxy": "http://127.0.0.1:3000" } }
+                },
+                "my-host.tailnet.ts.net:8443": {
+                    "Handlers": { "/": { "Proxy": "http://127.0.0.1:3001" } }
+                }
+            }
+        });
+        let insp1 = inspect_tailscale_serve("my-host.tailnet.ts.net", &serve_8443_busy, 47820);
+        assert_eq!(
+            format_recommended_tailscale_command(47820, Some(&insp1)),
+            "tailscale serve --bg --https=10000 http://127.0.0.1:47820"
+        );
+
+        let mut serve_10000_busy = serve_8443_busy;
+        serve_10000_busy["TCP"]["10000"] = json!({ "HTTPS": true });
+        let insp2 = inspect_tailscale_serve("my-host.tailnet.ts.net", &serve_10000_busy, 47820);
+        assert_eq!(
+            format_recommended_tailscale_command(47820, Some(&insp2)),
+            "tailscale serve --bg --https=8444 http://127.0.0.1:47820"
+        );
+    }
+
+    #[test]
+    fn coexistence_443_other_app_and_8443_nexum_returns_only_8443() {
+        let serve = json!({
+            "TCP": {
+                "443": { "HTTPS": true },
+                "8443": { "HTTPS": true }
+            },
+            "Web": {
+                "my-host.tailnet.ts.net:443": {
+                    "Handlers": { "/": { "Proxy": "http://127.0.0.1:3000" } }
+                },
+                "my-host.tailnet.ts.net:8443": {
+                    "Handlers": { "/": { "Proxy": "http://localhost:47820/" } }
+                }
+            }
+        });
+        let inspection = inspect_tailscale_serve("my-host.tailnet.ts.net.", &serve, 47820);
+        assert_eq!(
+            inspection
+                .matching_https_ports
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![8443]
+        );
+        let ts_state = TailscaleServeState {
+            dns_name: "my-host.tailnet.ts.net".to_owned(),
+            inspection: inspect_tailscale_serve("my-host.tailnet.ts.net", &serve, 47820),
+        };
+        let (origins, cmd) = resolve_remote_access_origins_and_command(
+            vec!["https://my-host.tailnet.ts.net".to_owned()],
+            47820,
+            Some(&ts_state),
+        );
+        assert_eq!(
+            origins,
+            vec!["https://my-host.tailnet.ts.net:8443".to_owned()]
+        );
+        assert_eq!(
+            cmd,
+            "tailscale serve --bg --https=8443 http://127.0.0.1:47820"
+        );
+    }
+
+    #[test]
+    fn foreground_serve_section_is_inspected_for_ipv6_loopback_and_conflicts() {
+        let serve = json!({
+            "Foreground": {
+                "session-abc": {
+                    "TCP": {
+                        "443": { "HTTPS": true },
+                        "10000": { "HTTPS": true }
+                    },
+                    "Web": {
+                        "my-host.tailnet.ts.net:443": {
+                            "Handlers": { "/": { "Proxy": "http://127.0.0.1:8080" } }
+                        },
+                        "my-host.tailnet.ts.net:10000": {
+                            "Handlers": { "/": { "Proxy": "http://[::1]:47820" } }
+                        }
+                    }
+                }
+            }
+        });
+        let inspection = inspect_tailscale_serve("my-host.tailnet.ts.net", &serve, 47820);
+        assert_eq!(
+            inspection
+                .matching_https_ports
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![10000]
+        );
+        assert!(inspection.other_target_https_ports.contains(&443));
+        assert!(!inspection.other_target_https_ports.contains(&10000));
+    }
+
+    #[test]
+    fn pairing_start_rejects_443_routed_to_other_app_with_conflict_but_allows_8443_and_external() {
+        let serve = json!({
+            "TCP": {
+                "443": { "HTTPS": true },
+                "8443": { "HTTPS": true }
+            },
+            "Web": {
+                "my-host.tailnet.ts.net:443": {
+                    "Handlers": { "/": { "Proxy": "http://127.0.0.1:3000" } }
+                },
+                "my-host.tailnet.ts.net:8443": {
+                    "Handlers": { "/": { "Proxy": "http://127.0.0.1:47820" } }
+                }
+            }
+        });
+        let ts_state = TailscaleServeState {
+            dns_name: "my-host.tailnet.ts.net".to_owned(),
+            inspection: inspect_tailscale_serve("my-host.tailnet.ts.net", &serve, 47820),
+        };
+
+        let conflict_origin =
+            remote_auth::validate_rp_origin("https://my-host.tailnet.ts.net").expect("valid");
+        let err = check_tailscale_pairing_conflict(&conflict_origin, Some(&ts_state))
+            .expect_err("must reject 443 routed to other app");
+        assert_eq!(err.code, ErrorCode::Conflict);
+
+        let nexum_origin =
+            remote_auth::validate_rp_origin("https://my-host.tailnet.ts.net:8443").expect("valid");
+        assert!(check_tailscale_pairing_conflict(&nexum_origin, Some(&ts_state)).is_ok());
+
+        let external_origin =
+            remote_auth::validate_rp_origin("https://proxy.example.com").expect("valid");
+        assert!(check_tailscale_pairing_conflict(&external_origin, Some(&ts_state)).is_ok());
+    }
 }

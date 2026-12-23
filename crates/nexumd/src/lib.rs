@@ -61,7 +61,7 @@ use nexum_lease::LeaseEngine;
 use nexum_remote::{FencedRemoteManager, RemoteManagerConfig, TargetResolver};
 use nexum_storage::{PostgresSharedStorage, SqliteStorage};
 use nexum_worker::{ShadowRuntimeManager, WorkerKind, remove_worker_dir_safely, scan_worker_dirs};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -94,6 +94,30 @@ const WORKER_REATTACH_TIMEOUT: Duration = Duration::from_millis(4_000);
 
 /// 起動完了後の非同期 ShadowRuntime GC 遅延時間。
 const STARTUP_SHADOW_GC_DELAY: Duration = Duration::from_secs(5);
+
+/// 明示ポート占有の事前検知プローブタイムアウト（Windows ワイルドカード／IPv6 共存防止）。
+const PORT_CONFLICT_PROBE_TIMEOUT: Duration = Duration::from_millis(180);
+
+/// 明示ポート（`port != 0`）が IPv4 / IPv6 ループバック上で既に他プロセスに占有されていないかを
+/// 並列かつ短タイムアウトの TCP 接続プローブで事前検知する。
+pub(crate) async fn ensure_port_not_in_use(port: u16) -> io::Result<()> {
+    if port == 0 {
+        return Ok(());
+    }
+    let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+    let v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port));
+    let (res_v4, res_v6) = tokio::join!(
+        tokio::time::timeout(PORT_CONFLICT_PROBE_TIMEOUT, TcpStream::connect(v4)),
+        tokio::time::timeout(PORT_CONFLICT_PROBE_TIMEOUT, TcpStream::connect(v6)),
+    );
+    if matches!(res_v4, Ok(Ok(_))) || matches!(res_v6, Ok(Ok(_))) {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("port {port} is already in use on loopback"),
+        ));
+    }
+    Ok(())
+}
 
 /// デーモン終了時のワーカー取り扱いモード。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,7 +488,9 @@ pub async fn start_daemon_with_options(
     })?;
     let bind_addr = SocketAddr::new(ip, config.port);
 
-    // 1. 二重起動時に既存インスタンスの認証ファイルを上書きしないよう、最優先でソケットを bind する。
+    // 1. 二重起動や Windows のワイルドカード／IPv6 共存による他アプリ競合を防ぐため、
+    //    明示ポート占有を事前プローブしたうえで最優先でソケットを bind する。
+    ensure_port_not_in_use(config.port).await?;
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
 

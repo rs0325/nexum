@@ -2649,3 +2649,195 @@ async fn scenario_7_fork_handover_scoping_and_retry_preservation() {
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");
 }
+
+#[tokio::test]
+async fn collect_allowed_remote_origins_skips_443_synthesis_for_non_443_paired_origin_and_keeps_443_compat()
+ {
+    let tmp = TempDir::new().expect("temp dir");
+    let data_dir = tmp.path().join("data");
+    let client = Client::new();
+
+    // 1. 非 443 (:8443) でペアリング・Passkey 登録を完了する
+    let (daemon1, _secrets1) =
+        start_test_daemon(data_dir.clone(), Vec::new(), DaemonOptions::default()).await;
+
+    let rp_id_8443 = "remote-alt.example.ts.net";
+    let rp_origin_8443 = "https://remote-alt.example.ts.net:8443";
+    let pairing: RemotePairingStartResult = rpc_ok(
+        &client,
+        daemon1.addr,
+        Some(&daemon1.token),
+        &[],
+        "remote_access.pairing.start",
+        Some(json!({
+            "rp_origin": rp_origin_8443,
+            "device_label_hint": "phone-8443",
+        })),
+    )
+    .await;
+    let raw_token = pairing
+        .pairing_url
+        .split("#pair=")
+        .nth(1)
+        .expect("pair token");
+    let redeem_resp = client
+        .post(format!("http://{}/api/auth/pairing/redeem", daemon1.addr))
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "remote-alt.example.ts.net:8443")
+        .header("x-forwarded-for", "192.0.2.10")
+        .header("origin", rp_origin_8443)
+        .json(&json!({ "token": raw_token }))
+        .send()
+        .await
+        .expect("redeem");
+    assert_eq!(redeem_resp.status(), StatusCode::OK);
+    let redeemed: PairingRedeemResponse = redeem_resp.json().await.expect("parse redeem");
+
+    let reg_start_resp = client
+        .post(format!(
+            "http://{}/api/auth/webauthn/register/start",
+            daemon1.addr
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "remote-alt.example.ts.net:8443")
+        .header("x-forwarded-for", "192.0.2.10")
+        .header("origin", rp_origin_8443)
+        .json(&json!({
+            "registration_ticket": redeemed.registration_ticket,
+            "device_name": "phone-8443",
+        }))
+        .send()
+        .await
+        .expect("reg start");
+    assert_eq!(reg_start_resp.status(), StatusCode::OK);
+    let reg_start: WebAuthnRegisterStartResponse = reg_start_resp.json().await.expect("parse");
+    let challenge = reg_start.public_key["challenge"]
+        .as_str()
+        .expect("challenge");
+    let passkey = TestPasskey::generate();
+    let cred = passkey.build_registration_credential(challenge, rp_id_8443, rp_origin_8443);
+
+    let reg_finish_resp = client
+        .post(format!(
+            "http://{}/api/auth/webauthn/register/finish",
+            daemon1.addr
+        ))
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "remote-alt.example.ts.net:8443")
+        .header("x-forwarded-for", "192.0.2.10")
+        .header("origin", rp_origin_8443)
+        .json(&json!({
+            "challenge_id": reg_start.challenge_id,
+            "device_name": "phone-8443",
+            "credential": cred,
+        }))
+        .send()
+        .await
+        .expect("reg finish");
+    assert_eq!(reg_finish_resp.status(), StatusCode::OK);
+
+    // 2. 既存 443 のみペアリング済みユーザーの互換確認用に 443 ペアリングも登録する
+    let _ = pair_and_register_remote_device(
+        &client,
+        daemon1.addr,
+        &daemon1.token,
+        "https://remote-443.example.ts.net",
+        "remote-443.example.ts.net",
+        "phone-443",
+    )
+    .await;
+
+    daemon1.request_shutdown();
+    daemon1.wait().await.expect("daemon1 shutdown");
+
+    // 3. 再起動後（known_rp_origins 空）に DB から復元される Origin 集合を確認する
+    let (daemon2, _secrets2) =
+        start_test_daemon(data_dir, Vec::new(), DaemonOptions::default()).await;
+    let status: RemoteAccessStatusResult = rpc_ok(
+        &client,
+        daemon2.addr,
+        Some(&daemon2.token),
+        &[],
+        "remote_access.status",
+        None,
+    )
+    .await;
+
+    assert!(
+        status
+            .detected_rp_origins
+            .contains(&rp_origin_8443.to_owned()),
+        "non-443 paired origin must be restored: {:?}",
+        status.detected_rp_origins
+    );
+    assert!(
+        !status
+            .detected_rp_origins
+            .contains(&format!("https://{rp_id_8443}")),
+        "must not synthesize portless :443 origin when non-443 pairing exists: {:?}",
+        status.detected_rp_origins
+    );
+    assert!(
+        status
+            .detected_rp_origins
+            .contains(&"https://remote-443.example.ts.net".to_owned()),
+        "existing 443 paired origin must remain compatible: {:?}",
+        status.detected_rp_origins
+    );
+
+    daemon2.request_shutdown();
+    daemon2.wait().await.expect("daemon2 shutdown");
+}
+
+#[tokio::test]
+async fn start_daemon_rejects_port_occupied_by_dummy_listener_with_addr_in_use() {
+    let tmp = TempDir::new().expect("temp dir");
+
+    // 1. IPv4 ループバック占有を AddrInUse で拒否する
+    let v4_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dummy ipv4 listener");
+    let v4_port = v4_listener.local_addr().expect("v4 addr").port();
+
+    let err = start_daemon_with_options(
+        ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: v4_port,
+            data_dir: tmp.path().join("data-v4"),
+            heartbeat_interval: Duration::from_secs(30),
+        },
+        Vec::new(),
+        DaemonOptions {
+            secret_store: Some(Arc::new(InMemorySecretStore::default())),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .err()
+    .expect("must reject occupied ipv4 port");
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    drop(v4_listener);
+
+    // 2. IPv6 ループバック ([::1]) 占有時でも 127.0.0.1 明示バインドを AddrInUse で拒否する
+    if let Ok(v6_listener) = TcpListener::bind("[::1]:0").await {
+        let v6_port = v6_listener.local_addr().expect("v6 addr").port();
+        let err = start_daemon_with_options(
+            ServerConfig {
+                host: "127.0.0.1".to_owned(),
+                port: v6_port,
+                data_dir: tmp.path().join("data-v6"),
+                heartbeat_interval: Duration::from_secs(30),
+            },
+            Vec::new(),
+            DaemonOptions {
+                secret_store: Some(Arc::new(InMemorySecretStore::default())),
+                ..DaemonOptions::default()
+            },
+        )
+        .await
+        .err()
+        .expect("must reject port occupied on [::1]");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(v6_listener);
+    }
+}

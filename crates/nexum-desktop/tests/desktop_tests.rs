@@ -1160,6 +1160,7 @@ async fn outdated_daemon_is_gracefully_swapped_to_new_version_on_same_port() {
     let captured_payload_for_task = Arc::clone(&captured_shutdown_payload);
     let json_path_for_task = json_path.clone();
     let expected_auth = format!("authorization: bearer {token}");
+    let expected_daemon_name = brand.daemon_name.clone();
 
     let mock_task = tokio::spawn(async move {
         loop {
@@ -1171,6 +1172,19 @@ async fn outdated_daemon_is_gracefully_swapped_to_new_version_on_same_port() {
             };
             if req.starts_with("GET /health ") {
                 let body = r#"{"status":"ok","version":"1.0","pid":999999,"uptime_ms":100}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            } else if req.starts_with("POST /api/rpc ")
+                && req.to_ascii_lowercase().contains(&expected_auth)
+                && req.contains("system.info")
+            {
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"app_name":"Nexum","daemon_name":"{expected_daemon_name}","version":"1.0","pid":999999,"uptime_ms":100}}}}"#
+                );
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1284,6 +1298,7 @@ async fn outdated_daemon_swap_returns_timed_out_with_version_and_pid_details() {
     .expect("write daemon.json");
 
     // system.shutdown を受けても終了せず /health を返し続けるスタックモック
+    let expected_daemon_name = BrandConfig::load().daemon_name;
     let stuck_task = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -1294,6 +1309,15 @@ async fn outdated_daemon_swap_returns_timed_out_with_version_and_pid_details() {
             };
             if req.starts_with("GET /health ") {
                 let body = r#"{"status":"ok","version":"0.9","pid":424242,"uptime_ms":100}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if req.starts_with("POST /api/rpc ") && req.contains("system.info") {
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"app_name":"Nexum","daemon_name":"{expected_daemon_name}","version":"0.9","pid":424242,"uptime_ms":100}}}}"#
+                );
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1428,6 +1452,7 @@ async fn outdated_daemon_swap_preserves_non_timeout_error_kind() {
     )
     .expect("write json");
 
+    let expected_daemon_name = BrandConfig::load().daemon_name;
     let server_task = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -1438,6 +1463,15 @@ async fn outdated_daemon_swap_preserves_non_timeout_error_kind() {
             };
             if req.starts_with("GET /health ") {
                 let body = r#"{"status":"ok","version":"0.8","pid":515151,"uptime_ms":100}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if req.starts_with("POST /api/rpc ") && req.contains("system.info") {
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"result":{{"app_name":"Nexum","daemon_name":"{expected_daemon_name}","version":"0.8","pid":515151,"uptime_ms":100}}}}"#
+                );
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -2744,4 +2778,116 @@ fn dialog_types_roundtrip_camel_case_json_and_normalize_file_path() {
             "non-UTF-8 Windows path must be rejected"
         );
     }
+}
+
+#[tokio::test]
+async fn foreign_app_on_daemon_port_is_not_reused_or_shutdown_and_falls_back_to_ephemeral_port() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let brand = BrandConfig::load();
+    let binary_path = find_daemon_binary(&brand.daemon_binary_name());
+    let tmp = TempDirGuard::new("foreign-app-fallback");
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind foreign app listener");
+    let foreign_port = listener.local_addr().expect("foreign addr").port();
+
+    let token_path = tmp.path.join("daemon.token");
+    let json_path = tmp.path.join("daemon.json");
+    fs::write(&token_path, "stale-token-0123456789").expect("write stale token");
+    let stale_info = DaemonRuntimeInfo {
+        pid: 888_888,
+        port: foreign_port,
+        http_url: format!("http://127.0.0.1:{foreign_port}"),
+        ws_url: format!("ws://127.0.0.1:{foreign_port}/ws"),
+        token_path: token_path.to_string_lossy().into_owned(),
+        version: "0.1".to_owned(),
+    };
+    fs::write(
+        &json_path,
+        serde_json::to_string(&stale_info).expect("serialize stale info"),
+    )
+    .expect("write stale daemon.json");
+
+    let shutdown_sent = Arc::new(AtomicBool::new(false));
+    let shutdown_flag = Arc::clone(&shutdown_sent);
+    let foreign_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let Some(req) = read_mock_http_request(&mut stream).await else {
+                continue;
+            };
+            if req.contains("system.shutdown") {
+                shutdown_flag.store(true, Ordering::SeqCst);
+            }
+            if req.starts_with("GET /health ") {
+                let body = r#"{"status":"ok","version":"0.1","pid":888888,"uptime_ms":10}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else if req.starts_with("POST /api/rpc ") {
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"app_name":"OtherApp","daemon_name":"otherd","version":"0.1","pid":888888,"uptime_ms":10}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+            let _ = stream.flush().await;
+        }
+    });
+
+    // 1. 他アプリは既存デーモンとして誤認されない
+    assert!(try_connect_existing(&tmp.path, simver()).await.is_none());
+
+    // 2. 占有ポート指定で起動しても他アプリへ system.shutdown を送らず空きエフェメラルポートへフォールバックする
+    let session = ensure_daemon_running_with_binary(
+        &binary_path,
+        &tmp.path,
+        Some(foreign_port),
+        simver(),
+        Duration::from_secs(8),
+    )
+    .await
+    .expect("must fall back to ephemeral port when target port is occupied by foreign app");
+
+    foreign_task.abort();
+    assert!(
+        !shutdown_sent.load(Ordering::SeqCst),
+        "must never send system.shutdown to a foreign app"
+    );
+    assert!(session.daemon_spawned);
+    assert_ne!(
+        session.bootstrap.daemon_http_url,
+        format!("http://127.0.0.1:{foreign_port}")
+    );
+
+    let updated_json: DaemonRuntimeInfo =
+        serde_json::from_str(&fs::read_to_string(&json_path).expect("read daemon.json"))
+            .expect("parse daemon.json");
+    assert_ne!(updated_json.port, foreign_port);
+    assert_eq!(updated_json.http_url, session.bootstrap.daemon_http_url);
+
+    let stopped = stop_running_daemon_and_wait(
+        &tmp.path,
+        Some(&session.bootstrap),
+        false,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("stop fallback daemon");
+    assert!(stopped);
 }

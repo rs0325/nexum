@@ -3686,6 +3686,9 @@ fn serialize_outbound_peer_frame(frame: PeerWireFrame) -> Option<String> {
 async fn bind_lan_listener(lan_port: Option<u16>) -> Result<(TcpListener, u16), String> {
     let bind_port = lan_port.unwrap_or(0);
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bind_port);
+    crate::ensure_port_not_in_use(bind_port)
+        .await
+        .map_err(|err| format!("failed to bind LAN peer listener on {bind_addr}: {err}"))?;
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|err| format!("failed to bind LAN peer listener on {bind_addr}: {err}"))?;
