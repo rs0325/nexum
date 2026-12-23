@@ -4,6 +4,7 @@
 //! および `AgentDriver` / `LiveSession` トレイト契約を単一正本として提供する。
 
 pub mod brand;
+pub mod daemon_lock;
 pub mod driver;
 pub mod id;
 pub mod importer;

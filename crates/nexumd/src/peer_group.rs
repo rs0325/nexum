@@ -236,6 +236,7 @@ struct LanListenerHandle {
 }
 
 struct MemberClientHandle {
+    group_id: String,
     cancel: CancellationToken,
     reconnect_notify: Arc<Notify>,
     task: JoinHandle<()>,
@@ -415,35 +416,77 @@ impl PeerGroupManager {
                     initial_advertised_urls = self.owner_advertised_candidate_urls(&group).await;
                 }
                 PeerGroupRole::Member => {
-                    let key = peer_token_secret_key(&group.group_id);
-                    match state.secret_store.get_provider_key(&key) {
-                        Ok(Some(secret)) if !secret.is_empty() => {
-                            let candidates = merge_candidate_urls(
-                                std::slice::from_ref(&group.coordinator_url),
-                                &group.candidate_urls,
-                                MAX_CANDIDATE_URLS,
-                            );
-                            *self.member_candidate_urls.write().await = candidates;
-                            self.start_member_client(
-                                Arc::clone(&state),
-                                group.group_id.clone(),
-                                secret,
-                            )
+                    let candidates = merge_candidate_urls(
+                        std::slice::from_ref(&group.coordinator_url),
+                        &group.candidate_urls,
+                        MAX_CANDIDATE_URLS,
+                    );
+                    *self.member_candidate_urls.write().await = candidates;
+
+                    // OS Keychain 承認ダイアログでデーモン起動 (/health / daemon.json) をブロックしないよう、
+                    // Member トークン読込とアウトバウンド WS クライアント起動を背景タスクへ分離する。
+                    let manager = Arc::clone(self);
+                    let state_for_member = Arc::clone(&state);
+                    let expected_group_id = group.group_id.clone();
+                    tokio::spawn(async move {
+                        let key = peer_token_secret_key(&expected_group_id);
+                        let secret_store = Arc::clone(&state_for_member.secret_store);
+                        let token_res = tokio::task::spawn_blocking(move || {
+                            secret_store.get_provider_key(&key)
+                        })
+                        .await;
+                        let secret = match token_res {
+                            Ok(Ok(Some(secret))) if !secret.is_empty() => secret,
+                            Ok(Ok(_)) => {
+                                warn!(
+                                    group_id = %expected_group_id,
+                                    "persisted member peer group has no token in secret store"
+                                );
+                                return;
+                            }
+                            Ok(Err(err)) => {
+                                warn!(
+                                    group_id = %expected_group_id,
+                                    "failed to read peer token from secret store: {err}"
+                                );
+                                return;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    group_id = %expected_group_id,
+                                    "peer token secret store task join failed: {err}"
+                                );
+                                return;
+                            }
+                        };
+
+                        let _lifecycle = manager.lifecycle_lock.lock().await;
+                        if manager.shutdown_cancel.is_cancelled() {
+                            return;
+                        }
+                        if manager.member_client.lock().await.is_some() {
+                            return;
+                        }
+                        let Ok(Some(current_group)) =
+                            state_for_member.storage.get_active_peer_group().await
+                        else {
+                            return;
+                        };
+                        if current_group.role != PeerGroupRole::Member
+                            || current_group.group_id != expected_group_id
+                        {
+                            return;
+                        }
+                        let latest_candidates = merge_candidate_urls(
+                            std::slice::from_ref(&current_group.coordinator_url),
+                            &current_group.candidate_urls,
+                            MAX_CANDIDATE_URLS,
+                        );
+                        *manager.member_candidate_urls.write().await = latest_candidates;
+                        manager
+                            .start_member_client(state_for_member, expected_group_id, secret)
                             .await;
-                        }
-                        Ok(_) => {
-                            warn!(
-                                group_id = %group.group_id,
-                                "persisted member peer group has no token in secret store"
-                            );
-                        }
-                        Err(err) => {
-                            warn!(
-                                group_id = %group.group_id,
-                                "failed to read peer token from secret store: {err}"
-                            );
-                        }
-                    }
+                    });
                 }
             },
             Ok(None) => {}
@@ -1780,7 +1823,7 @@ impl PeerGroupManager {
         self: &Arc<Self>,
         state: &Arc<AppState>,
     ) -> Result<PeerGroupStatusResult, RpcError> {
-        let _lifecycle = self.lifecycle_lock.lock().await;
+        let mut lifecycle = Some(self.lifecycle_lock.lock().await);
         let group = state
             .storage
             .get_active_peer_group()
@@ -1793,38 +1836,95 @@ impl PeerGroupManager {
                 self.broadcast_members_sync(state).await;
             }
             PeerGroupRole::Member => {
-                let needs_restart = {
-                    let mut guard = self.member_client.lock().await;
+                let latest_candidates = merge_candidate_urls(
+                    std::slice::from_ref(&group.coordinator_url),
+                    &group.candidate_urls,
+                    MAX_CANDIDATE_URLS,
+                );
+                enum MemberReconnectAction {
+                    NotifyExisting(Arc<Notify>),
+                    Restart { group_changed: bool },
+                }
+                let action = {
+                    let guard = self.member_client.lock().await;
                     match guard.as_ref() {
-                        Some(handle) if !handle.task.is_finished() => {
-                            handle.reconnect_notify.notify_one();
-                            false
+                        Some(handle)
+                            if !handle.task.is_finished() && handle.group_id == group.group_id =>
+                        {
+                            MemberReconnectAction::NotifyExisting(Arc::clone(
+                                &handle.reconnect_notify,
+                            ))
                         }
-                        Some(_) => {
-                            let _ = guard.take();
-                            true
-                        }
-                        None => true,
+                        Some(handle) => MemberReconnectAction::Restart {
+                            group_changed: handle.group_id != group.group_id,
+                        },
+                        None => MemberReconnectAction::Restart {
+                            group_changed: false,
+                        },
                     }
                 };
-                if needs_restart {
-                    let key = peer_token_secret_key(&group.group_id);
-                    if let Ok(Some(secret)) = state.secret_store.get_provider_key(&key)
-                        && !secret.is_empty()
-                    {
-                        let candidates = merge_candidate_urls(
-                            std::slice::from_ref(&group.coordinator_url),
-                            &group.candidate_urls,
-                            MAX_CANDIDATE_URLS,
-                        );
-                        *self.member_candidate_urls.write().await = candidates;
-                        self.start_member_client(Arc::clone(state), group.group_id.clone(), secret)
-                            .await;
+
+                match action {
+                    MemberReconnectAction::NotifyExisting(notify) => {
+                        *self.member_candidate_urls.write().await = latest_candidates;
+                        notify.notify_one();
+                    }
+                    MemberReconnectAction::Restart { group_changed } => {
+                        self.stop_member_client().await;
+                        if group_changed {
+                            self.remote_snapshots.write().await.clear();
+                            self.synced_members.write().await.clear();
+                            self.fail_all_pending_rpcs("switching peer group").await;
+                            *self.member_connection_status.write().await =
+                                PeerMemberStatus::Offline;
+                        }
+                        *self.member_candidate_urls.write().await = latest_candidates;
+
+                        let target_group_id = group.group_id.clone();
+                        // Keychain 承認待ち中に shutdown / rpc_join / rpc_leave をブロックしないよう一旦ロックを解放する。
+                        drop(lifecycle.take());
+
+                        let key = peer_token_secret_key(&target_group_id);
+                        let secret_store = Arc::clone(&state.secret_store);
+                        let token_res = tokio::task::spawn_blocking(move || {
+                            secret_store.get_provider_key(&key)
+                        })
+                        .await;
+
+                        lifecycle = Some(self.lifecycle_lock.lock().await);
+                        if !self.shutdown_cancel.is_cancelled()
+                            && let Ok(Ok(Some(secret))) = token_res
+                            && !secret.is_empty()
+                            && let Ok(Some(current_group)) =
+                                state.storage.get_active_peer_group().await
+                            && current_group.role == PeerGroupRole::Member
+                            && current_group.group_id == target_group_id
+                        {
+                            let refreshed_candidates = merge_candidate_urls(
+                                std::slice::from_ref(&current_group.coordinator_url),
+                                &current_group.candidate_urls,
+                                MAX_CANDIDATE_URLS,
+                            );
+                            *self.member_candidate_urls.write().await = refreshed_candidates;
+                            let already_running_same_group =
+                                self.member_client.lock().await.as_ref().is_some_and(|h| {
+                                    !h.task.is_finished() && h.group_id == target_group_id
+                                });
+                            if !already_running_same_group {
+                                self.start_member_client(
+                                    Arc::clone(state),
+                                    target_group_id,
+                                    secret,
+                                )
+                                .await;
+                            }
+                        }
                     }
                 }
             }
         }
 
+        drop(lifecycle);
         self.emit_peer_group_changed(state).await;
         self.build_status(state).await
     }
@@ -2494,6 +2594,7 @@ impl PeerGroupManager {
         let reconnect_for_task = Arc::clone(&reconnect_notify);
         let manager = Arc::clone(self);
 
+        let group_id = expected_group_id.clone();
         let task = tokio::spawn(async move {
             manager
                 .run_member_ws_loop(
@@ -2507,6 +2608,7 @@ impl PeerGroupManager {
         });
 
         *self.member_client.lock().await = Some(MemberClientHandle {
+            group_id,
             cancel,
             reconnect_notify,
             task,
@@ -2527,7 +2629,22 @@ impl PeerGroupManager {
         }
     }
 
-    async fn promote_successful_member_url(&self, state: &AppState, connected_url: &str) {
+    async fn promote_successful_member_url(
+        &self,
+        state: &AppState,
+        expected_group_id: &str,
+        cancel: &CancellationToken,
+        connected_url: &str,
+    ) {
+        if cancel.is_cancelled() || self.shutdown_cancel.is_cancelled() {
+            return;
+        }
+        let Ok(Some(mut group)) = state.storage.get_active_peer_group().await else {
+            return;
+        };
+        if group.role != PeerGroupRole::Member || group.group_id != expected_group_id {
+            return;
+        }
         let updated_list = {
             let mut guard = self.member_candidate_urls.write().await;
             let merged =
@@ -2536,11 +2653,9 @@ impl PeerGroupManager {
             *guard = merged.clone();
             (changed, merged)
         };
-        if let Ok(Some(mut group)) = state.storage.get_active_peer_group().await
-            && group.role == PeerGroupRole::Member
-            && (group.coordinator_url != connected_url
-                || group.candidate_urls != updated_list.1
-                || updated_list.0)
+        if group.coordinator_url != connected_url
+            || group.candidate_urls != updated_list.1
+            || updated_list.0
         {
             group.coordinator_url = connected_url.to_owned();
             group.candidate_urls = updated_list.1;
@@ -2635,8 +2750,13 @@ impl PeerGroupManager {
                     Ok((ws_stream, _resp)) => {
                         connected_once_in_round = true;
                         backoff = Duration::from_millis(250);
-                        self.promote_successful_member_url(&state, candidate_url)
-                            .await;
+                        self.promote_successful_member_url(
+                            &state,
+                            &expected_group_id,
+                            &cancel,
+                            candidate_url,
+                        )
+                        .await;
                         *self.member_connection_status.write().await = PeerMemberStatus::Online;
 
                         let conn_gen = self.allocate_conn_id();
@@ -2728,7 +2848,14 @@ impl PeerGroupManager {
                                                 break;
                                             }
                                             if let Ok(frame) = serde_json::from_str::<PeerWireFrame>(&text) {
-                                                self.handle_member_inbound_frame(&state, &tx, frame).await;
+                                                self.handle_member_inbound_frame(
+                                                    &state,
+                                                    &expected_group_id,
+                                                    &cancel,
+                                                    &tx,
+                                                    frame,
+                                                )
+                                                .await;
                                             }
                                         }
                                         Some(Ok(ClientWsMessage::Ping(payload))) => {
@@ -2826,11 +2953,26 @@ impl PeerGroupManager {
     async fn handle_member_inbound_frame(
         self: &Arc<Self>,
         state: &Arc<AppState>,
+        expected_group_id: &str,
+        cancel: &CancellationToken,
         tx: &mpsc::Sender<PeerWireFrame>,
         frame: PeerWireFrame,
     ) {
         match frame {
             PeerWireFrame::MembersSync { group, members } => {
+                if cancel.is_cancelled()
+                    || self.shutdown_cancel.is_cancelled()
+                    || group.group_id != expected_group_id
+                {
+                    return;
+                }
+                let Ok(Some(mut stored)) = state.storage.get_active_peer_group().await else {
+                    return;
+                };
+                if stored.role != PeerGroupRole::Member || stored.group_id != expected_group_id {
+                    return;
+                }
+
                 // 切断・失効済みピアのスナップショットをキャッシュから掃除する。
                 let online_ids: BTreeSet<String> = members
                     .iter()
@@ -2861,11 +3003,9 @@ impl PeerGroupManager {
                         *guard = merged.clone();
                         (changed, merged)
                     };
-                    if let Ok(Some(mut stored)) = state.storage.get_active_peer_group().await
-                        && stored.role == PeerGroupRole::Member
-                        && (updated_candidates.0
-                            || stored.candidate_urls != updated_candidates.1
-                            || stored.name != group.name)
+                    if updated_candidates.0
+                        || stored.candidate_urls != updated_candidates.1
+                        || stored.name != group.name
                     {
                         stored.name = group.name;
                         stored.candidate_urls = updated_candidates.1;

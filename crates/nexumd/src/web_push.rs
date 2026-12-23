@@ -37,7 +37,7 @@ use reqwest::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OnceCell, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -1268,7 +1268,8 @@ pub struct PushService {
     storage: SqliteStorage,
     secret_store: Arc<dyn SecretStore>,
     data_dir: PathBuf,
-    vapid: VapidKeyPair,
+    vapid: Arc<OnceCell<VapidKeyPair>>,
+    secret_store_key: String,
     subject: String,
     http: reqwest::Client,
     allow_loopback_for_tests: bool,
@@ -1279,7 +1280,7 @@ impl fmt::Debug for PushService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PushService")
             .field("data_dir", &self.data_dir)
-            .field("vapid", &self.vapid)
+            .field("vapid", &self.vapid.get())
             .field("subject", &self.subject)
             .field("allow_loopback_for_tests", &self.allow_loopback_for_tests)
             .field("request_timeout", &self.request_timeout)
@@ -1288,6 +1289,39 @@ impl fmt::Debug for PushService {
 }
 
 impl PushService {
+    /// VAPID 鍵の読み込み・生成を初回利用時まで遅延してサービスを構築する。
+    ///
+    /// 起動時は `subject` 検証と HTTP クライアント構築のみを行い、OS Keychain や
+    /// `push_vapid_meta` へのアクセスを行わない。
+    pub fn new_lazy(
+        storage: SqliteStorage,
+        secret_store: Arc<dyn SecretStore>,
+        data_dir: PathBuf,
+        subject: impl Into<String>,
+        secret_store_key: impl Into<String>,
+    ) -> Result<Self, PushError> {
+        let subject_str = {
+            let s = subject.into();
+            if s.trim().is_empty() {
+                validate_vapid_subject(&default_vapid_subject())?
+            } else {
+                validate_vapid_subject(&s)?
+            }
+        };
+        let http = build_http_client(DEFAULT_PUSH_HTTP_TIMEOUT, false)?;
+        Ok(Self {
+            storage,
+            secret_store,
+            data_dir,
+            vapid: Arc::new(OnceCell::new()),
+            secret_store_key: secret_store_key.into(),
+            subject: subject_str,
+            http,
+            allow_loopback_for_tests: false,
+            request_timeout: DEFAULT_PUSH_HTTP_TIMEOUT,
+        })
+    }
+
     /// DB の `push_vapid_meta` と `SecretStore`（既定キー `VAPID_SECRET_STORE_KEY` または `<data_dir>/vapid_private.key`）を照合し、
     /// VAPID 鍵ペアを復元または初回生成・永続化してサービスを初期化する。
     pub async fn initialize(
@@ -1315,129 +1349,150 @@ impl PushService {
         subject: impl Into<String>,
         secret_store_key: &str,
     ) -> Result<Self, PushError> {
-        let subject_str = {
-            let s = subject.into();
-            if s.trim().is_empty() {
-                validate_vapid_subject(&default_vapid_subject())?
-            } else {
-                validate_vapid_subject(&s)?
-            }
-        };
+        let service = Self::new_lazy(storage, secret_store, data_dir, subject, secret_store_key)?;
+        let _ = service.ensure_vapid().await?;
+        Ok(service)
+    }
 
-        let existing_meta = storage.get_vapid_meta().await?;
-        let fallback_key_path = data_dir.join(VAPID_FALLBACK_KEY_FILE);
+    /// VAPID 鍵ペアをオンデマンドで読み込みまたは初回生成・永続化して返す。
+    pub async fn ensure_vapid(&self) -> Result<&VapidKeyPair, PushError> {
+        self.vapid
+            .get_or_try_init(|| async {
+                let existing_meta = self.storage.get_vapid_meta().await?;
+                let fallback_key_path = self.data_dir.join(VAPID_FALLBACK_KEY_FILE);
 
-        let restored = load_existing_vapid_key(
-            existing_meta.as_ref(),
-            secret_store.as_ref(),
-            &fallback_key_path,
-            secret_store_key,
-        )?;
+                let secret_store_for_load = Arc::clone(&self.secret_store);
+                let fallback_for_load = fallback_key_path.clone();
+                let key_for_load = self.secret_store_key.clone();
+                let meta_for_load = existing_meta.clone();
+                let restored = tokio::task::spawn_blocking(move || {
+                    load_existing_vapid_key(
+                        meta_for_load.as_ref(),
+                        secret_store_for_load.as_ref(),
+                        &fallback_for_load,
+                        &key_for_load,
+                    )
+                })
+                .await
+                .map_err(|err| PushError::Io(format!("VAPID load task join failed: {err}")))??;
 
-        let vapid = match (existing_meta, restored) {
-            (
-                Some(meta),
-                Some(LoadedVapidKey::Matched {
-                    keypair,
-                    storage_kind,
-                    needs_meta_sync,
-                }),
-            ) => {
-                if needs_meta_sync {
-                    storage
-                        .upsert_vapid_meta(&PushVapidMetaRecord {
-                            public_key_b64url: meta.public_key_b64url,
-                            subject: meta.subject,
-                            secret_storage_kind: storage_kind,
-                            created_at_ms: meta.created_at_ms,
-                            rotated_at_ms: meta.rotated_at_ms,
+                match (existing_meta, restored) {
+                    (
+                        Some(meta),
+                        Some(LoadedVapidKey::Matched {
+                            keypair,
+                            storage_kind,
+                            needs_meta_sync,
+                        }),
+                    ) => {
+                        if needs_meta_sync {
+                            self.storage
+                                .upsert_vapid_meta(&PushVapidMetaRecord {
+                                    public_key_b64url: meta.public_key_b64url,
+                                    subject: meta.subject,
+                                    secret_storage_kind: storage_kind,
+                                    created_at_ms: meta.created_at_ms,
+                                    rotated_at_ms: meta.rotated_at_ms,
+                                })
+                                .await?;
+                        }
+                        Ok(keypair)
+                    }
+                    (
+                        None,
+                        Some(LoadedVapidKey::FoundWithoutMeta {
+                            keypair,
+                            storage_kind,
+                        }),
+                    ) => {
+                        let now = unix_time_ms();
+                        self.storage
+                            .upsert_vapid_meta(&PushVapidMetaRecord {
+                                public_key_b64url: keypair.public_key_b64url().to_owned(),
+                                subject: self.subject.clone(),
+                                secret_storage_kind: storage_kind,
+                                created_at_ms: now,
+                                rotated_at_ms: now,
+                            })
+                            .await?;
+                        Ok(keypair)
+                    }
+                    (Some(meta), None) => {
+                        warn!(
+                            expected_public_key = %meta.public_key_b64url,
+                            storage_kind = %meta.secret_storage_kind,
+                            "VAPID private key is missing or does not match stored metadata; regenerating keypair"
+                        );
+                        let keypair = VapidKeyPair::generate()?;
+                        let kp_for_persist = keypair.clone();
+                        let secret_store_for_persist = Arc::clone(&self.secret_store);
+                        let fallback_for_persist = fallback_key_path.clone();
+                        let key_for_persist = self.secret_store_key.clone();
+                        let storage_kind = tokio::task::spawn_blocking(move || {
+                            persist_vapid_private_key(
+                                &kp_for_persist,
+                                secret_store_for_persist.as_ref(),
+                                &fallback_for_persist,
+                                &key_for_persist,
+                            )
                         })
-                        .await?;
+                        .await
+                        .map_err(|err| {
+                            PushError::Io(format!("VAPID persist task join failed: {err}"))
+                        })??;
+                        let now = unix_time_ms();
+                        self.storage
+                            .upsert_vapid_meta(&PushVapidMetaRecord {
+                                public_key_b64url: keypair.public_key_b64url().to_owned(),
+                                subject: self.subject.clone(),
+                                secret_storage_kind: storage_kind,
+                                created_at_ms: meta.created_at_ms,
+                                rotated_at_ms: now,
+                            })
+                            .await?;
+                        Ok(keypair)
+                    }
+                    (None, None) => {
+                        let keypair = VapidKeyPair::generate()?;
+                        let kp_for_persist = keypair.clone();
+                        let secret_store_for_persist = Arc::clone(&self.secret_store);
+                        let fallback_for_persist = fallback_key_path.clone();
+                        let key_for_persist = self.secret_store_key.clone();
+                        let storage_kind = tokio::task::spawn_blocking(move || {
+                            persist_vapid_private_key(
+                                &kp_for_persist,
+                                secret_store_for_persist.as_ref(),
+                                &fallback_for_persist,
+                                &key_for_persist,
+                            )
+                        })
+                        .await
+                        .map_err(|err| {
+                            PushError::Io(format!("VAPID persist task join failed: {err}"))
+                        })??;
+                        let now = unix_time_ms();
+                        self.storage
+                            .upsert_vapid_meta(&PushVapidMetaRecord {
+                                public_key_b64url: keypair.public_key_b64url().to_owned(),
+                                subject: self.subject.clone(),
+                                secret_storage_kind: storage_kind,
+                                created_at_ms: now,
+                                rotated_at_ms: now,
+                            })
+                            .await?;
+                        Ok(keypair)
+                    }
+                    _ => Err(PushError::Crypto(
+                        "unexpected VAPID key initialization state".to_owned(),
+                    )),
                 }
-                keypair
-            }
-            (
-                None,
-                Some(LoadedVapidKey::FoundWithoutMeta {
-                    keypair,
-                    storage_kind,
-                }),
-            ) => {
-                let now = unix_time_ms();
-                storage
-                    .upsert_vapid_meta(&PushVapidMetaRecord {
-                        public_key_b64url: keypair.public_key_b64url().to_owned(),
-                        subject: subject_str.clone(),
-                        secret_storage_kind: storage_kind,
-                        created_at_ms: now,
-                        rotated_at_ms: now,
-                    })
-                    .await?;
-                keypair
-            }
-            (Some(meta), None) => {
-                warn!(
-                    expected_public_key = %meta.public_key_b64url,
-                    storage_kind = %meta.secret_storage_kind,
-                    "VAPID private key is missing or does not match stored metadata; regenerating keypair"
-                );
-                let keypair = VapidKeyPair::generate()?;
-                let storage_kind = persist_vapid_private_key(
-                    &keypair,
-                    secret_store.as_ref(),
-                    &fallback_key_path,
-                    secret_store_key,
-                )?;
-                let now = unix_time_ms();
-                storage
-                    .upsert_vapid_meta(&PushVapidMetaRecord {
-                        public_key_b64url: keypair.public_key_b64url().to_owned(),
-                        subject: subject_str.clone(),
-                        secret_storage_kind: storage_kind,
-                        created_at_ms: meta.created_at_ms,
-                        rotated_at_ms: now,
-                    })
-                    .await?;
-                keypair
-            }
-            (None, None) => {
-                let keypair = VapidKeyPair::generate()?;
-                let storage_kind = persist_vapid_private_key(
-                    &keypair,
-                    secret_store.as_ref(),
-                    &fallback_key_path,
-                    secret_store_key,
-                )?;
-                let now = unix_time_ms();
-                storage
-                    .upsert_vapid_meta(&PushVapidMetaRecord {
-                        public_key_b64url: keypair.public_key_b64url().to_owned(),
-                        subject: subject_str.clone(),
-                        secret_storage_kind: storage_kind,
-                        created_at_ms: now,
-                        rotated_at_ms: now,
-                    })
-                    .await?;
-                keypair
-            }
-            _ => {
-                return Err(PushError::Crypto(
-                    "unexpected VAPID key initialization state".to_owned(),
-                ));
-            }
-        };
+            })
+            .await
+    }
 
-        let http = build_http_client(DEFAULT_PUSH_HTTP_TIMEOUT, false)?;
-        Ok(Self {
-            storage,
-            secret_store,
-            data_dir,
-            vapid,
-            subject: subject_str,
-            http,
-            allow_loopback_for_tests: false,
-            request_timeout: DEFAULT_PUSH_HTTP_TIMEOUT,
-        })
+    /// オンデマンド初期化を行った上で base64url VAPID 公開鍵を返す。
+    pub async fn ensure_public_key_b64url(&self) -> Result<&str, PushError> {
+        Ok(self.ensure_vapid().await?.public_key_b64url())
     }
 
     /// テスト用にローカルループバック HTTP モックサーバー宛て送信を許可/禁止する。
@@ -1454,14 +1509,32 @@ impl PushService {
         Ok(self)
     }
 
-    /// ブラウザ `pushManager.subscribe` 用の 87 文字 base64url VAPID 公開鍵を返す。
+    /// ブラウザ `pushManager.subscribe` 用の 87 文字 base64url VAPID 公開鍵を同期的に返す。
+    ///
+    /// # 前提条件
+    /// [`PushService::initialize`] / [`PushService::initialize_with_secret_key`] で構築済み、
+    /// または [`PushService::ensure_vapid`] 完了後にのみ呼び出すこと。
+    /// [`PushService::new_lazy`] 経路では [`PushService::ensure_public_key_b64url`] を使用すること。
+    ///
+    /// # Panics
+    /// VAPID 鍵ペアが未初期化の状態で呼び出した場合にパニックする。
     pub fn public_key_b64url(&self) -> &str {
-        self.vapid.public_key_b64url()
+        self.vapid_key_pair().public_key_b64url()
     }
 
-    /// 内部 VAPID 鍵ペア参照を返す。
+    /// 内部 VAPID 鍵ペア参照を同期的に返す。
+    ///
+    /// # 前提条件
+    /// [`PushService::initialize`] / [`PushService::initialize_with_secret_key`] で構築済み、
+    /// または [`PushService::ensure_vapid`] 完了後にのみ呼び出すこと。
+    /// [`PushService::new_lazy`] 経路では [`PushService::ensure_vapid`] を使用すること。
+    ///
+    /// # Panics
+    /// VAPID 鍵ペアが未初期化の状態で呼び出した場合にパニックする。
     pub fn vapid_key_pair(&self) -> &VapidKeyPair {
-        &self.vapid
+        self.vapid
+            .get()
+            .expect("VAPID keypair must be initialized before calling vapid_key_pair()")
     }
 
     /// `push.subscribe` 入力のエンドポイント SSRF 検証および `p256dh` / `auth` 鍵検証を行う。
@@ -1624,9 +1697,29 @@ impl PushService {
             }
         };
 
+        let vapid = match self.ensure_vapid().await {
+            Ok(v) => v,
+            Err(err) => {
+                let reason = format!("vapid_init_error: {err}");
+                let _ = self
+                    .storage
+                    .record_push_subscription_delivery(
+                        &subscription.subscription_id,
+                        false,
+                        now_ms,
+                        Some(&reason),
+                    )
+                    .await;
+                return WebPushDeliveryOutcome::Failed {
+                    subscription_id: subscription.subscription_id.clone(),
+                    reason,
+                };
+            }
+        };
+
         let now_secs = current_unix_secs();
         let auth_header = match build_vapid_authorization_header(
-            &self.vapid,
+            vapid,
             &parsed_url,
             &self.subject,
             now_secs,

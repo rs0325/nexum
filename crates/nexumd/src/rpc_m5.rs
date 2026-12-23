@@ -97,7 +97,7 @@ pub(crate) async fn try_dispatch_m5_method(
             Ok(p) => handle_remote_access_device_revoke(state, p).await,
             Err(err) => Err(err),
         }),
-        rpc_methods::PUSH_VAPID_PUBLIC_KEY => Some(handle_push_vapid_public_key(state)),
+        rpc_methods::PUSH_VAPID_PUBLIC_KEY => Some(handle_push_vapid_public_key(state).await),
         rpc_methods::PUSH_SUBSCRIBE => Some(match parse_params(params) {
             Ok(p) => handle_push_subscribe(state, auth_ctx, p).await,
             Err(err) => Err(err),
@@ -572,10 +572,13 @@ async fn handle_remote_access_device_revoke(
 // 2. push.*
 // =========================================================================
 
-fn handle_push_vapid_public_key(state: &Arc<AppState>) -> Result<Value, RpcError> {
-    to_json_value(PushVapidPublicKeyResult {
-        public_key_b64url: state.push_service.public_key_b64url().to_owned(),
-    })
+async fn handle_push_vapid_public_key(state: &Arc<AppState>) -> Result<Value, RpcError> {
+    let public_key_b64url = state
+        .push_service
+        .ensure_public_key_b64url()
+        .await?
+        .to_owned();
+    to_json_value(PushVapidPublicKeyResult { public_key_b64url })
 }
 
 async fn handle_push_subscribe(

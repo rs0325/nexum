@@ -1963,3 +1963,536 @@ async fn owner_members_sync_learns_endpoints_member_update_url_and_group_id_non_
     pc1.shutdown().await;
     pc2.shutdown().await;
 }
+
+fn test_peer_token_secret_key(group_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("peer_group:{group_id}:token").as_bytes());
+    format!("peer_group_{}", hex::encode(&digest[..16]))
+}
+
+#[tokio::test]
+async fn peer_group_reconnect_syncs_updated_candidate_urls_for_running_member() {
+    let owner_tmp = TempDir::new().expect("owner tempdir");
+    let owner_data_dir = owner_tmp.path().join("data");
+    let owner_store = Arc::new(InMemorySecretStore::new());
+
+    let start_owner = |data_dir: std::path::PathBuf, store: Arc<InMemorySecretStore>| async move {
+        let (driver, _) = PeerTestDriver::new("peer-mock");
+        start_daemon_with_options(
+            ServerConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 0,
+                data_dir,
+                heartbeat_interval: Duration::from_secs(30),
+            },
+            vec![Arc::new(driver)],
+            DaemonOptions {
+                secret_store: Some(store),
+                ..DaemonOptions::default()
+            },
+        )
+        .await
+        .expect("start owner daemon")
+    };
+
+    let owner1 = start_owner(owner_data_dir.clone(), Arc::clone(&owner_store)).await;
+    let owner1_url = format!("http://127.0.0.1:{}", owner1.addr.port());
+    let http = Client::new();
+
+    let create_resp: JsonRpcResponse = http
+        .post(format!("{owner1_url}/api/rpc"))
+        .bearer_auth(&owner1.token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "peer_group.create",
+            "params": {
+                "name": "Reconnect Candidate Sync",
+                "display_name": "Hub PC",
+                "lan_enabled": false
+            }
+        }))
+        .send()
+        .await
+        .expect("create group")
+        .json()
+        .await
+        .expect("parse create");
+    assert!(create_resp.error.is_none());
+
+    let invite_resp: JsonRpcResponse = http
+        .post(format!("{owner1_url}/api/rpc"))
+        .bearer_auth(&owner1.token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "peer_group.create_invite",
+            "params": { "ttl_secs": 120 }
+        }))
+        .send()
+        .await
+        .expect("create invite")
+        .json()
+        .await
+        .expect("parse invite");
+    assert!(invite_resp.error.is_none());
+    let invite: PeerGroupCreateInviteResult =
+        serde_json::from_value(invite_resp.result.expect("invite result")).expect("decode invite");
+
+    let pc2 = TestDaemon::start().await;
+    let joined: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "coordinator_url": owner1_url,
+                "invite_code": invite.invite_code,
+                "display_name": "Member PC"
+            }),
+        )
+        .await;
+    let group_id = joined.group.expect("member group").group_id;
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    // Owner を停止して別ポートで再起動する（Member は稼働中のまま旧ポートしか知らない状態になる）。
+    owner1.request_shutdown();
+    owner1.wait().await.expect("stop owner1");
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.is_self && m.status != PeerMemberStatus::Online)
+    })
+    .await;
+
+    let owner2 = start_owner(owner_data_dir.clone(), Arc::clone(&owner_store)).await;
+    let owner2_url = format!("http://127.0.0.1:{}", owner2.addr.port());
+    assert_ne!(owner1_url, owner2_url);
+
+    // SQLite 上の coordinator_url / candidate_urls を新 Owner URL へ更新した状態で peer_group.reconnect を呼ぶ。
+    let db_url = format!("sqlite://{}", pc2.data_dir.join("state.db").display());
+    let pool = SqlitePool::connect(&db_url)
+        .await
+        .expect("connect member db");
+    let new_candidates_json = serde_json::to_string(&vec![owner2_url.clone()]).expect("json");
+    sqlx::query(
+        "UPDATE peer_groups SET coordinator_url = ?, candidate_urls_json = ? WHERE group_id = ?",
+    )
+    .bind(&owner2_url)
+    .bind(&new_candidates_json)
+    .bind(&group_id)
+    .execute(&pool)
+    .await
+    .expect("update member coordinator_url");
+    pool.close().await;
+
+    let _: PeerGroupStatusResult = pc2.rpc("peer_group.reconnect", json!({})).await;
+
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    owner2.request_shutdown();
+    owner2.wait().await.expect("stop owner2");
+    pc2.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_group_reconnect_restarts_member_client_when_group_id_changes() {
+    let pc1_a = TestDaemon::start().await;
+    let pc1_b = TestDaemon::start().await;
+
+    let member_tmp = TempDir::new().expect("member tempdir");
+    let member_data_dir = member_tmp.path().join("data");
+    let member_store = Arc::new(InMemorySecretStore::new());
+    let (driver, _) = PeerTestDriver::new("peer-mock");
+    let member_daemon = start_daemon_with_options(
+        ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            data_dir: member_data_dir.clone(),
+            heartbeat_interval: Duration::from_secs(30),
+        },
+        vec![Arc::new(driver)],
+        DaemonOptions {
+            secret_store: Some(
+                Arc::clone(&member_store) as Arc<dyn nexum_core::secrets::SecretStore>
+            ),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .expect("start member daemon");
+    let member_base_url = format!("http://127.0.0.1:{}", member_daemon.addr.port());
+    let http = Client::new();
+
+    let member_rpc = |method: &'static str, params: Value| {
+        let http = http.clone();
+        let url = format!("{member_base_url}/api/rpc");
+        let token = member_daemon.token.clone();
+        async move {
+            let resp: JsonRpcResponse = http
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": method,
+                    "params": params
+                }))
+                .send()
+                .await
+                .expect("send member rpc")
+                .json()
+                .await
+                .expect("parse member rpc");
+            assert!(
+                resp.error.is_none(),
+                "RPC {method} failed: {:?}",
+                resp.error
+            );
+            serde_json::from_value::<PeerGroupStatusResult>(resp.result.expect("result"))
+                .expect("decode status")
+        }
+    };
+
+    // 1. Owner A でグループ A を作成し、Member を参加させる
+    let _: PeerGroupStatusResult = pc1_a
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Group Alpha",
+                "display_name": "Owner Alpha",
+                "lan_enabled": false
+            }),
+        )
+        .await;
+    let invite_a: PeerGroupCreateInviteResult = pc1_a
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 120 }))
+        .await;
+
+    let joined_a = member_rpc(
+        "peer_group.join",
+        json!({
+            "coordinator_url": pc1_a.base_url(),
+            "invite_code": invite_a.invite_code,
+            "display_name": "Switching Member"
+        }),
+    )
+    .await;
+    let group_a_id = joined_a.group.expect("group A").group_id;
+    let member_peer_id = joined_a.local_peer.peer_id;
+
+    wait_until(Duration::from_secs(5), || async {
+        let st = member_rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    // 2. Owner B でグループ B を作成し、Member の peer_id でトークンを発行する
+    let owner_b_status: PeerGroupStatusResult = pc1_b
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Group Beta",
+                "display_name": "Owner Beta",
+                "lan_enabled": false
+            }),
+        )
+        .await;
+    let group_b = owner_b_status.group.expect("group B");
+    let owner_b_peer_id = owner_b_status.local_peer.peer_id;
+    let invite_b: PeerGroupCreateInviteResult = pc1_b
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 120 }))
+        .await;
+
+    let join_b_resp: Value = http
+        .post(format!("{}/api/peer/join", pc1_b.base_url()))
+        .json(&json!({
+            "invite_code": invite_b.invite_code,
+            "peer_id": member_peer_id,
+            "display_name": "Switching Member"
+        }))
+        .send()
+        .await
+        .expect("join owner B")
+        .json()
+        .await
+        .expect("parse join B");
+    let peer_token_b = join_b_resp["peer_token"]
+        .as_str()
+        .expect("peer_token from owner B")
+        .to_owned();
+
+    // 3. Member 稼働中のまま SecretStore と SQLite のアクティブグループをグループ B へ切り替える
+    // （MemberClientHandle.group_id == group_a_id と SQLite group_id == group_b.group_id の乖離を再現）
+    use nexum_core::secrets::{SecretStore, SecretString};
+    member_store
+        .set_provider_key(
+            &test_peer_token_secret_key(&group_b.group_id),
+            SecretString::new(peer_token_b),
+        )
+        .expect("store token B");
+
+    let db_url = format!("sqlite://{}", member_data_dir.join("state.db").display());
+    let pool = SqlitePool::connect(&db_url)
+        .await
+        .expect("connect member db");
+    let b_candidates_json = serde_json::to_string(&vec![pc1_b.base_url()]).expect("json");
+    sqlx::query("DELETE FROM peer_groups")
+        .execute(&pool)
+        .await
+        .expect("clear old group");
+    sqlx::query(
+        "INSERT INTO peer_groups (group_id, name, role, coordinator_url, candidate_urls_json, public_url, lan_enabled, lan_port, created_at_ms, updated_at_ms) VALUES (?, ?, 'member', ?, ?, NULL, 0, NULL, 1, 1)",
+    )
+    .bind(&group_b.group_id)
+    .bind(&group_b.name)
+    .bind(pc1_b.base_url())
+    .bind(&b_candidates_json)
+    .execute(&pool)
+    .await
+    .expect("insert group B");
+    pool.close().await;
+    assert_ne!(group_a_id, group_b.group_id);
+
+    // 4. peer_group.reconnect が group_id 不一致を検知して旧タスク停止・新 group_id で再起動することを確認
+    let _ = member_rpc("peer_group.reconnect", json!({})).await;
+
+    wait_until(Duration::from_secs(5), || async {
+        let st = member_rpc("peer_group.status", json!({})).await;
+        st.group
+            .as_ref()
+            .is_some_and(|g| g.group_id == group_b.group_id)
+            && st
+                .members
+                .iter()
+                .any(|m| m.is_self && m.status == PeerMemberStatus::Online)
+            && st
+                .members
+                .iter()
+                .any(|m| m.peer_id == owner_b_peer_id && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    member_daemon.request_shutdown();
+    member_daemon.wait().await.expect("stop member");
+    pc1_a.shutdown().await;
+    pc1_b.shutdown().await;
+}
+
+struct GatedPeerSecretStore {
+    inner: InMemorySecretStore,
+    gate: Mutex<bool>,
+    cvar: std::sync::Condvar,
+}
+
+impl GatedPeerSecretStore {
+    fn new_open() -> Self {
+        Self {
+            inner: InMemorySecretStore::new(),
+            gate: Mutex::new(true),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn close(&self) {
+        let mut open = self.gate.lock().expect("lock gate");
+        *open = false;
+    }
+
+    fn open(&self) {
+        let mut open = self.gate.lock().expect("lock gate");
+        *open = true;
+        self.cvar.notify_all();
+    }
+
+    fn wait_until_open(&self) {
+        let mut open = self.gate.lock().expect("lock gate");
+        while !*open {
+            open = self.cvar.wait(open).expect("wait gate");
+        }
+    }
+}
+
+impl nexum_core::secrets::SecretStore for GatedPeerSecretStore {
+    fn is_available(&self) -> Result<(), nexum_core::secrets::SecretStoreError> {
+        self.inner.is_available()
+    }
+
+    fn set_provider_key(
+        &self,
+        provider_id: &str,
+        secret: nexum_core::secrets::SecretString,
+    ) -> Result<(), nexum_core::secrets::SecretStoreError> {
+        self.inner.set_provider_key(provider_id, secret)
+    }
+
+    fn get_provider_key(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<nexum_core::secrets::SecretString>, nexum_core::secrets::SecretStoreError>
+    {
+        if provider_id.starts_with("peer_group_") {
+            self.wait_until_open();
+        }
+        self.inner.get_provider_key(provider_id)
+    }
+
+    fn delete_provider_key(
+        &self,
+        provider_id: &str,
+    ) -> Result<bool, nexum_core::secrets::SecretStoreError> {
+        self.inner.delete_provider_key(provider_id)
+    }
+}
+
+#[tokio::test]
+async fn member_keychain_blocking_does_not_block_startup_and_connects_after_release() {
+    let pc1 = TestDaemon::start().await;
+    let _: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Delayed Keychain Group",
+                "display_name": "Hub PC",
+                "lan_enabled": false
+            }),
+        )
+        .await;
+    let invite: PeerGroupCreateInviteResult = pc1
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 120 }))
+        .await;
+
+    let member_tmp = TempDir::new().expect("member tempdir");
+    let member_data_dir = member_tmp.path().join("data");
+    let gated_store = Arc::new(GatedPeerSecretStore::new_open());
+    let http = Client::new();
+
+    // 1. 初回起動して Member 参加・永続化を完了したあと正常終了する。
+    let (driver1, _) = PeerTestDriver::new("peer-mock");
+    let member1 = start_daemon_with_options(
+        ServerConfig {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            data_dir: member_data_dir.clone(),
+            heartbeat_interval: Duration::from_secs(30),
+        },
+        vec![Arc::new(driver1)],
+        DaemonOptions {
+            secret_store: Some(
+                Arc::clone(&gated_store) as Arc<dyn nexum_core::secrets::SecretStore>
+            ),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .expect("start member1");
+    let member1_url = format!("http://127.0.0.1:{}", member1.addr.port());
+    let join_resp: JsonRpcResponse = http
+        .post(format!("{member1_url}/api/rpc"))
+        .bearer_auth(&member1.token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "peer_group.join",
+            "params": {
+                "coordinator_url": pc1.base_url(),
+                "invite_code": invite.invite_code,
+                "display_name": "Member Mac"
+            }
+        }))
+        .send()
+        .await
+        .expect("send join")
+        .json()
+        .await
+        .expect("parse join");
+    assert!(join_resp.error.is_none());
+
+    member1.request_shutdown();
+    member1.wait().await.expect("stop member1");
+
+    // 2. peer_group_* の Keychain 読込をブロックした状態で再起動しても、
+    //    start_daemon_with_options がブロックせず /health と daemon.json が即利用可能になる。
+    gated_store.close();
+    let (driver2, _) = PeerTestDriver::new("peer-mock");
+    let member2 = tokio::time::timeout(
+        Duration::from_secs(3),
+        start_daemon_with_options(
+            ServerConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 0,
+                data_dir: member_data_dir.clone(),
+                heartbeat_interval: Duration::from_secs(30),
+            },
+            vec![Arc::new(driver2)],
+            DaemonOptions {
+                secret_store: Some(
+                    Arc::clone(&gated_store) as Arc<dyn nexum_core::secrets::SecretStore>
+                ),
+                ..DaemonOptions::default()
+            },
+        ),
+    )
+    .await
+    .expect("member restart must not block on Keychain approval")
+    .expect("start member2");
+
+    assert!(member2.runtime_info_path.is_file());
+    let member2_url = format!("http://127.0.0.1:{}", member2.addr.port());
+    let health = http
+        .get(format!("{member2_url}/health"))
+        .send()
+        .await
+        .expect("health request");
+    assert!(health.status().is_success());
+
+    // 3. Keychain 承認（ゲート解放）後に自動で Member 接続が確立して Online になる。
+    gated_store.open();
+    wait_until(Duration::from_secs(5), || {
+        let http = http.clone();
+        let url = format!("{member2_url}/api/rpc");
+        let token = member2.token.clone();
+        async move {
+            let resp: JsonRpcResponse = http
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "peer_group.status",
+                    "params": {}
+                }))
+                .send()
+                .await
+                .expect("status rpc")
+                .json()
+                .await
+                .expect("parse status");
+            let st: PeerGroupStatusResult =
+                serde_json::from_value(resp.result.expect("result")).expect("decode status");
+            st.members
+                .iter()
+                .any(|m| m.is_self && m.status == PeerMemberStatus::Online)
+        }
+    })
+    .await;
+
+    member2.request_shutdown();
+    member2.wait().await.expect("stop member2");
+    pc1.shutdown().await;
+}

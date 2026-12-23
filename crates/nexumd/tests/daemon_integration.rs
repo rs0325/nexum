@@ -375,8 +375,22 @@ async fn 二重起動失敗時は稼働中インスタンスの認証ファイ�
     let err = start_test_daemon(cfg2)
         .await
         .err()
-        .expect("second bind must fail");
-    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        .expect("second bind on same data_dir must fail with AlreadyExists");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+    // 別 data_dir ＋ 同一ポートの場合は従来どおり AddrInUse になることも確認する。
+    let other_data_dir = temp_data_dir("duplicate-bind-other-dir");
+    let cfg_other_dir = ServerConfig {
+        host: "127.0.0.1".to_owned(),
+        port: daemon1.addr.port(),
+        data_dir: other_data_dir.clone(),
+        heartbeat_interval: Duration::from_secs(30),
+    };
+    let port_err = start_test_daemon(cfg_other_dir)
+        .await
+        .err()
+        .expect("bind on occupied port with distinct data_dir must fail with AddrInUse");
+    assert_eq!(port_err.kind(), std::io::ErrorKind::AddrInUse);
 
     let after_token = fs::read_to_string(&daemon1.token_path).expect("token must remain");
     let after_info = fs::read_to_string(&daemon1.runtime_info_path).expect("info must remain");
@@ -386,6 +400,7 @@ async fn 二重起動失敗時は稼働中インスタンスの認証ファイ�
     daemon1.request_shutdown();
     daemon1.wait().await.expect("wait daemon1 shutdown");
     let _ = fs::remove_dir_all(data_dir);
+    let _ = fs::remove_dir_all(other_data_dir);
 }
 
 #[tokio::test]
@@ -805,6 +820,199 @@ async fn session_events_http_raw_valueと末尾ページングおよび2mib上�
     assert!(!res3.has_more);
     assert_eq!(res3.older_item_count, Some(0));
     assert_eq!(res3.oldest_seq_id, Some(1));
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("wait shutdown");
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[tokio::test]
+async fn 同一data_dirへのport_0二重起動もalready_existsで拒否し稼働ファイルを破壊しない() {
+    let cfg1 = test_config("duplicate-ephemeral-port");
+    let data_dir = cfg1.data_dir.clone();
+    let daemon1 = start_test_daemon(cfg1).await.expect("start daemon1");
+
+    let original_token = fs::read_to_string(&daemon1.token_path).expect("read original token");
+    let original_info = fs::read_to_string(&daemon1.runtime_info_path).expect("read original info");
+
+    let cfg2 = ServerConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 0,
+        data_dir: data_dir.clone(),
+        heartbeat_interval: Duration::from_secs(30),
+    };
+    let err = start_test_daemon(cfg2)
+        .await
+        .err()
+        .expect("second daemon on same data_dir with port 0 must fail");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+    assert_eq!(
+        fs::read_to_string(&daemon1.token_path).expect("token must remain"),
+        original_token
+    );
+    assert_eq!(
+        fs::read_to_string(&daemon1.runtime_info_path).expect("info must remain"),
+        original_info
+    );
+    let health_resp = http_request(daemon1.addr, "GET", "/health", None, None).await;
+    assert_eq!(health_resp.status, 200);
+
+    daemon1.request_shutdown();
+    daemon1.wait().await.expect("wait daemon1 shutdown");
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[tokio::test]
+async fn 実バイナリ二重起動時はexit_code_lock_conflict_73で即終了する() {
+    let cfg1 = test_config("binary-lock-conflict");
+    let data_dir = cfg1.data_dir.clone();
+    let daemon1 = start_test_daemon(cfg1).await.expect("start daemon1");
+
+    let data_dir_for_bin = data_dir.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nexumd"))
+            .arg("--data-dir")
+            .arg(&data_dir_for_bin)
+            .arg("--port")
+            .arg("0")
+            .output()
+            .expect("spawn nexumd binary")
+    })
+    .await
+    .expect("join binary wait");
+
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(nexum_core::daemon_lock::EXIT_CODE_LOCK_CONFLICT)),
+        "second nexumd binary must exit with EXIT_CODE_LOCK_CONFLICT (73); stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    daemon1.request_shutdown();
+    daemon1.wait().await.expect("wait daemon1 shutdown");
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+struct GatedSecretStore {
+    inner: InMemorySecretStore,
+    gate: std::sync::Mutex<bool>,
+    cvar: std::sync::Condvar,
+    access_count: std::sync::atomic::AtomicUsize,
+}
+
+impl GatedSecretStore {
+    fn new_blocked() -> Self {
+        Self {
+            inner: InMemorySecretStore::new(),
+            gate: std::sync::Mutex::new(false),
+            cvar: std::sync::Condvar::new(),
+            access_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn release(&self) {
+        let mut open = self.gate.lock().expect("lock gate");
+        *open = true;
+        self.cvar.notify_all();
+    }
+
+    fn wait_until_released(&self) {
+        self.access_count.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.gate.lock().expect("lock gate");
+        while !*open {
+            open = self.cvar.wait(open).expect("wait gate");
+        }
+    }
+}
+
+impl nexum_core::secrets::SecretStore for GatedSecretStore {
+    fn is_available(&self) -> Result<(), nexum_core::secrets::SecretStoreError> {
+        self.inner.is_available()
+    }
+
+    fn set_provider_key(
+        &self,
+        provider_id: &str,
+        secret: nexum_core::secrets::SecretString,
+    ) -> Result<(), nexum_core::secrets::SecretStoreError> {
+        self.wait_until_released();
+        self.inner.set_provider_key(provider_id, secret)
+    }
+
+    fn get_provider_key(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<nexum_core::secrets::SecretString>, nexum_core::secrets::SecretStoreError>
+    {
+        self.wait_until_released();
+        self.inner.get_provider_key(provider_id)
+    }
+
+    fn delete_provider_key(
+        &self,
+        provider_id: &str,
+    ) -> Result<bool, nexum_core::secrets::SecretStoreError> {
+        self.wait_until_released();
+        self.inner.delete_provider_key(provider_id)
+    }
+}
+
+#[tokio::test]
+async fn 遅延モックsecret_storeでもデーモン起動とhealthがブロックされない() {
+    let cfg = test_config("lazy-secret-store");
+    let data_dir = cfg.data_dir.clone();
+    let gated_store = Arc::new(GatedSecretStore::new_blocked());
+
+    // Keychain 応答がブロック中でも start_daemon_with_options は即完了し /health と daemon.json が利用可能になる。
+    let daemon = tokio::time::timeout(
+        Duration::from_secs(3),
+        start_daemon_with_options(
+            cfg,
+            Vec::new(),
+            DaemonOptions {
+                secret_store: Some(
+                    Arc::clone(&gated_store) as Arc<dyn nexum_core::secrets::SecretStore>
+                ),
+                ..DaemonOptions::default()
+            },
+        ),
+    )
+    .await
+    .expect("daemon startup must not block on SecretStore")
+    .expect("start daemon");
+
+    assert!(daemon.runtime_info_path.is_file());
+    assert_eq!(
+        gated_store.access_count.load(Ordering::SeqCst),
+        0,
+        "startup without Web Push or Member peer group must not touch SecretStore"
+    );
+
+    let health_resp = http_request(daemon.addr, "GET", "/health", None, None).await;
+    assert_eq!(health_resp.status, 200);
+
+    // ゲート解放後に push.vapid.public_key を呼ぶとオンデマンド初期化が完了して公開鍵が返る。
+    gated_store.release();
+    let req = JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: json!(1),
+        method: "push.vapid.public_key".to_owned(),
+        params: None,
+    };
+    let resp = post_rpc(daemon.addr, Some(&daemon.token), &req).await;
+    assert_eq!(resp.status, 200);
+    let parsed: JsonRpcResponse = serde_json::from_str(&resp.body).expect("parse push vapid resp");
+    assert!(parsed.error.is_none());
+    let pubkey = parsed
+        .result
+        .expect("result")
+        .get("public_key_b64url")
+        .and_then(|v| v.as_str())
+        .expect("public_key_b64url")
+        .to_owned();
+    assert_eq!(pubkey.len(), 87);
+    assert!(gated_store.access_count.load(Ordering::SeqCst) > 0);
 
     daemon.request_shutdown();
     daemon.wait().await.expect("wait shutdown");

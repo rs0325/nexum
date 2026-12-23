@@ -11,6 +11,9 @@ use nexum_contracts::{
     DaemonRuntimeInfo, HealthResponse, JSONRPC_VERSION, JsonRpcRequest, JsonRpcResponse,
     NexumBootstrapConfig, SystemInfoResult, SystemShutdownParams,
 };
+use nexum_core::daemon_lock::{
+    EXIT_CODE_LOCK_CONFLICT, EXIT_CODE_PORT_IN_USE, probe_daemon_data_dir_lock,
+};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -34,7 +37,7 @@ const STARTUP_FAST_POLL_ATTEMPTS: usize = 20;
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// 自動起動時の最大待機時間。
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 明示終了 RPC 送信時のタイムアウト。
 const SHUTDOWN_RPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -89,7 +92,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Clone)]
 pub(crate) enum ExistingDaemonProbe {
     AbsentOrUnreachable,
-    Matching(NexumBootstrapConfig),
+    Matching {
+        bootstrap: NexumBootstrapConfig,
+        pid: u32,
+    },
     VersionMismatch {
         bootstrap: NexumBootstrapConfig,
         running_version: String,
@@ -102,6 +108,12 @@ const SHUTDOWN_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// 停止完了確認時の軽量ヘルスチェックタイムアウト。
 const SHUTDOWN_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// 未準備子プロセスを `kill()` した後の最大回収待機時間。
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 未準備子プロセスの回収待機ポーリング間隔。
+const CHILD_REAP_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Windows 環境で `daemon.json` 削除後に OS プロセス／ファイルハンドル解放を待つ猶予時間。
 #[cfg(target_os = "windows")]
@@ -143,7 +155,7 @@ pub async fn ensure_daemon_running(
     data_dir: &Path,
 ) -> io::Result<DaemonSession> {
     let expected_version = simver();
-    if let ExistingDaemonProbe::Matching(bootstrap) =
+    if let ExistingDaemonProbe::Matching { bootstrap, .. } =
         probe_existing_daemon_for_brand(data_dir, expected_version, &brand.daemon_name).await
     {
         return Ok(DaemonSession {
@@ -153,10 +165,7 @@ pub async fn ensure_daemon_running(
     }
 
     let binary = resolve_daemon_binary(brand)?;
-    let mut port_override = daemon_port_override_for_data_dir(brand, data_dir);
-    if port_override.is_none() && is_loopback_port_in_use(brand.default_daemon_port).await {
-        port_override = Some(0);
-    }
+    let port_override = daemon_port_override_for_data_dir(brand, data_dir);
     ensure_daemon_running_with_binary_for_brand(
         &binary,
         data_dir,
@@ -190,6 +199,148 @@ pub async fn ensure_daemon_running_with_binary(
     .await
 }
 
+/// 同一 `data_dir` の `daemon.lock` が保持されている間、ポート競合判定もスポーンも行わずに
+/// 既存デーモンの起動完了またはロック解放まで待機する。
+///
+/// - `Ok(Some(session))`: 既存デーモンへ接続合流した。
+/// - `Ok(None)`: ロックが解放された（または旧版停止が完了した）ため新規スポーンへ進める。
+/// - `Err(TimedOut)` 等: タイムアウトまたは旧版停止失敗（外部プロセスは自己管理外のため kill しない）。
+async fn wait_for_locked_daemon(
+    data_dir: &Path,
+    expected_version: &str,
+    expected_daemon_name: &str,
+    deadline: Instant,
+    timeout: Duration,
+) -> io::Result<Option<DaemonSession>> {
+    let mut attempts = 0usize;
+    while Instant::now() < deadline {
+        match probe_existing_daemon_for_brand(data_dir, expected_version, expected_daemon_name)
+            .await
+        {
+            ExistingDaemonProbe::Matching { bootstrap, .. } => {
+                return Ok(Some(DaemonSession {
+                    bootstrap,
+                    daemon_spawned: false,
+                }));
+            }
+            ExistingDaemonProbe::VersionMismatch {
+                bootstrap,
+                running_version,
+                pid,
+            } => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                stop_running_daemon_and_wait_for_pid(
+                    data_dir,
+                    Some(&bootstrap),
+                    Some(pid),
+                    true,
+                    remaining,
+                )
+                .await
+                .map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed to stop outdated daemon (running_version={running_version}, expected_version={expected_version}, pid={pid}): {err}"
+                        ),
+                    )
+                })?;
+                if let ExistingDaemonProbe::Matching { bootstrap, .. } =
+                    probe_existing_daemon_for_brand(
+                        data_dir,
+                        expected_version,
+                        expected_daemon_name,
+                    )
+                    .await
+                {
+                    return Ok(Some(DaemonSession {
+                        bootstrap,
+                        daemon_spawned: false,
+                    }));
+                }
+                return Ok(None);
+            }
+            ExistingDaemonProbe::AbsentOrUnreachable => {}
+        }
+
+        if !probe_daemon_data_dir_lock(data_dir)? {
+            return Ok(None);
+        }
+
+        let interval = if attempts < STARTUP_FAST_POLL_ATTEMPTS {
+            STARTUP_FAST_POLL_INTERVAL
+        } else {
+            STARTUP_POLL_INTERVAL
+        };
+        attempts = attempts.saturating_add(1);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(interval.min(remaining)).await;
+    }
+
+    if let ExistingDaemonProbe::Matching { bootstrap, .. } =
+        probe_existing_daemon_for_brand(data_dir, expected_version, expected_daemon_name).await
+    {
+        return Ok(Some(DaemonSession {
+            bootstrap,
+            daemon_spawned: false,
+        }));
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "timed out after {:?} waiting for lock-holding daemon in {}",
+            timeout,
+            data_dir.display()
+        ),
+    ))
+}
+
+/// 自身が起動した未準備子プロセスを停止し、有界時間内で終了回収する。
+async fn reap_unready_child(child: &mut Child) -> io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    match child.kill() {
+        Ok(()) => {
+            let reap_deadline = Instant::now() + CHILD_REAP_TIMEOUT;
+            while Instant::now() < reap_deadline {
+                if child.try_wait()?.is_some() {
+                    return Ok(());
+                }
+                tokio::time::sleep(CHILD_REAP_POLL_INTERVAL).await;
+            }
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "unready daemon child (pid={}) did not exit within {:?} after kill",
+                    child.id(),
+                    CHILD_REAP_TIMEOUT
+                ),
+            ))
+        }
+        Err(kill_err) => {
+            if child.try_wait()?.is_some() {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    kill_err.kind(),
+                    format!(
+                        "failed to kill unready daemon child (pid={}): {kill_err}",
+                        child.id()
+                    ),
+                ))
+            }
+        }
+    }
+}
+
 async fn ensure_daemon_running_with_binary_for_brand(
     binary: &Path,
     data_dir: &Path,
@@ -199,8 +350,10 @@ async fn ensure_daemon_running_with_binary_for_brand(
     default_daemon_port: u16,
     timeout: Duration,
 ) -> io::Result<DaemonSession> {
+    let deadline = Instant::now() + timeout;
+
     match probe_existing_daemon_for_brand(data_dir, expected_version, expected_daemon_name).await {
-        ExistingDaemonProbe::Matching(bootstrap) => {
+        ExistingDaemonProbe::Matching { bootstrap, .. } => {
             return Ok(DaemonSession {
                 bootstrap,
                 daemon_spawned: false,
@@ -213,48 +366,121 @@ async fn ensure_daemon_running_with_binary_for_brand(
         } => {
             // 手動インストーラ更新やアップデート直後に旧版が残存していた場合も、
             // 稼働中ワーカーを中断させずに新版へ無停止バトンタッチするため preserve_workers=true を指定する。
-            stop_running_daemon_and_wait(data_dir, Some(&bootstrap), true, timeout)
-                .await
-                .map_err(|err| {
-                    io::Error::new(
-                        err.kind(),
-                        format!(
-                            "failed to stop outdated daemon (running_version={running_version}, expected_version={expected_version}, pid={pid}): {err}"
-                        ),
-                    )
-                })?;
+            // 判定時の pid を固定し、既に別プロセスが新版へ交代済みであれば新版を誤停止しない。
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            stop_running_daemon_and_wait_for_pid(
+                data_dir,
+                Some(&bootstrap),
+                Some(pid),
+                true,
+                remaining,
+            )
+            .await
+            .map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to stop outdated daemon (running_version={running_version}, expected_version={expected_version}, pid={pid}): {err}"
+                    ),
+                )
+            })?;
+            if let ExistingDaemonProbe::Matching { bootstrap, .. } =
+                probe_existing_daemon_for_brand(data_dir, expected_version, expected_daemon_name)
+                    .await
+            {
+                return Ok(DaemonSession {
+                    bootstrap,
+                    daemon_spawned: false,
+                });
+            }
         }
-        ExistingDaemonProbe::AbsentOrUnreachable => {}
+        ExistingDaemonProbe::AbsentOrUnreachable => {
+            // 同一 data_dir の daemon.lock が保持中であれば、初期化中または終了処理中の既存デーモンを待機する。
+            if probe_daemon_data_dir_lock(data_dir)?
+                && let Some(session) = wait_for_locked_daemon(
+                    data_dir,
+                    expected_version,
+                    expected_daemon_name,
+                    deadline,
+                    timeout,
+                )
+                .await?
+            {
+                return Ok(session);
+            }
+        }
     }
 
+    // ロック未保持を確認した後にのみ、他アプリによる既定ポート占有を検知して一時ポートへフォールバックする。
     let mut effective_port = port_override;
-    if effective_port.is_none() && is_loopback_port_in_use(default_daemon_port).await {
+    if effective_port.is_none()
+        && !probe_daemon_data_dir_lock(data_dir)?
+        && is_loopback_port_in_use(default_daemon_port).await
+    {
         effective_port = Some(0);
     }
 
     let mut child = spawn_daemon_process(binary, data_dir, effective_port)?;
     let mut ephemeral_fallback_tried = effective_port == Some(0);
 
-    let deadline = Instant::now() + timeout;
     let mut attempts = 0usize;
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
-            if !ephemeral_fallback_tried {
+            if status.code() == Some(i32::from(EXIT_CODE_LOCK_CONFLICT)) {
+                // 同時起動競合で別 nexumd が先に daemon.lock を獲得したため --port 0 リトライせず合流待機する。
+                if let Some(session) = wait_for_locked_daemon(
+                    data_dir,
+                    expected_version,
+                    expected_daemon_name,
+                    deadline,
+                    timeout,
+                )
+                .await?
+                {
+                    return Ok(session);
+                }
+                if let ExistingDaemonProbe::Matching { bootstrap, .. } =
+                    probe_existing_daemon_for_brand(
+                        data_dir,
+                        expected_version,
+                        expected_daemon_name,
+                    )
+                    .await
+                {
+                    return Ok(DaemonSession {
+                        bootstrap,
+                        daemon_spawned: false,
+                    });
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "daemon exited with lock conflict (code {EXIT_CODE_LOCK_CONFLICT}) and lock-holding daemon did not become ready in {}",
+                        data_dir.display()
+                    ),
+                ));
+            }
+
+            if status.code() == Some(i32::from(EXIT_CODE_PORT_IN_USE))
+                && !ephemeral_fallback_tried
+                && !probe_daemon_data_dir_lock(data_dir)?
+            {
                 ephemeral_fallback_tried = true;
                 child = spawn_daemon_process(binary, data_dir, Some(0))?;
                 attempts = 0;
                 continue;
             }
+
             return Err(io::Error::other(format!(
                 "daemon process exited prematurely with status {status}"
             )));
         }
-        if let ExistingDaemonProbe::Matching(bootstrap) =
+        if let ExistingDaemonProbe::Matching { bootstrap, pid } =
             probe_existing_daemon_for_brand(data_dir, expected_version, expected_daemon_name).await
         {
             return Ok(DaemonSession {
                 bootstrap,
-                daemon_spawned: true,
+                daemon_spawned: pid == child.id(),
             });
         }
         let interval = if attempts < STARTUP_FAST_POLL_ATTEMPTS {
@@ -263,7 +489,33 @@ async fn ensure_daemon_running_with_binary_for_brand(
             STARTUP_POLL_INTERVAL
         };
         attempts = attempts.saturating_add(1);
-        tokio::time::sleep(interval).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(interval.min(remaining)).await;
+    }
+
+    // タイムアウト直前に準備完了していた場合の最終確認を行う。
+    if let ExistingDaemonProbe::Matching { bootstrap, pid } =
+        probe_existing_daemon_for_brand(data_dir, expected_version, expected_daemon_name).await
+    {
+        return Ok(DaemonSession {
+            bootstrap,
+            daemon_spawned: pid == child.id(),
+        });
+    }
+
+    // 自身が起動した未準備 child が生存している場合は daemon.lock / ポートのリークを防ぐため有界待機で停止・回収する。
+    if let Err(reap_err) = reap_unready_child(&mut child).await {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "timed out after {:?} waiting for daemon health in {} (cleanup error: {reap_err})",
+                timeout,
+                data_dir.display()
+            ),
+        ));
     }
 
     Err(io::Error::new(
@@ -347,7 +599,7 @@ async fn probe_existing_daemon_for_brand(
     }
 
     if health.version == expected_version && info.version == expected_version {
-        ExistingDaemonProbe::Matching(bootstrap)
+        ExistingDaemonProbe::Matching { bootstrap, pid }
     } else {
         ExistingDaemonProbe::VersionMismatch {
             bootstrap,
@@ -363,43 +615,56 @@ pub async fn try_connect_existing(
     expected_version: &str,
 ) -> Option<NexumBootstrapConfig> {
     match probe_existing_daemon(data_dir, expected_version).await {
-        ExistingDaemonProbe::Matching(cfg) => Some(cfg),
+        ExistingDaemonProbe::Matching { bootstrap, .. } => Some(bootstrap),
         ExistingDaemonProbe::AbsentOrUnreachable | ExistingDaemonProbe::VersionMismatch { .. } => {
             None
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonJsonClearState {
+    StillOwned,
+    Cleared,
+    ReplacedByOtherPid,
+}
+
 /// `<data_dir>/daemon.json` が削除されたか、別 PID に置き換わったかを判定する。
-fn is_daemon_json_cleared_or_replaced(data_dir: &Path, expected_pid: Option<u32>) -> bool {
+fn daemon_json_clear_state(data_dir: &Path, expected_pid: Option<u32>) -> DaemonJsonClearState {
     let info_path = data_dir.join("daemon.json");
     match fs::symlink_metadata(&info_path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return DaemonJsonClearState::Cleared,
+        Err(_) => return DaemonJsonClearState::StillOwned,
         Ok(_) => {}
     }
 
     let Ok(data_dir_canon) = fs::canonicalize(data_dir) else {
-        return false;
+        return DaemonJsonClearState::StillOwned;
     };
     let Some(raw) = read_confined_regular_file(&data_dir_canon, &info_path, MAX_DAEMON_JSON_BYTES)
     else {
-        return matches!(
+        return if matches!(
             fs::symlink_metadata(&info_path),
             Err(err) if err.kind() == io::ErrorKind::NotFound
-        );
+        ) {
+            DaemonJsonClearState::Cleared
+        } else {
+            DaemonJsonClearState::StillOwned
+        };
     };
 
     match (
         expected_pid,
         serde_json::from_str::<DaemonRuntimeInfo>(&raw),
     ) {
-        (Some(old_pid), Ok(info)) => info.pid != old_pid,
-        _ => false,
+        (Some(old_pid), Ok(info)) if info.pid != old_pid => {
+            DaemonJsonClearState::ReplacedByOtherPid
+        }
+        _ => DaemonJsonClearState::StillOwned,
     }
 }
 
-/// 稼働中の `nexumd` へ `system.shutdown` を送信し、`/health` 不達かつ `daemon.json` 削除／別 PID 化まで待機する。
+/// 稼働中の `nexumd` へ `system.shutdown` を送信し、`/health` 不達かつ `daemon.json` 削除（＋`daemon.lock` 解放）／別 PID 化まで待機する。
 ///
 /// `preserve_workers` が `true` の場合は稼働中ワーカー（セッション・PTY）をデタッチ維持したまま `nexumd` 本体のみを終了させる。
 /// デーモンが未起動・既に不達の場合は `Ok(false)` を返す。停止完了を確認できた場合は `Ok(true)` を返す。
@@ -409,9 +674,34 @@ pub async fn stop_running_daemon_and_wait(
     preserve_workers: bool,
     timeout: Duration,
 ) -> io::Result<bool> {
-    let (bootstrap, expected_pid) = match read_existing_daemon_metadata(data_dir) {
-        Some((cfg, pid)) => (cfg, Some(pid)),
-        None => match fallback_bootstrap {
+    stop_running_daemon_and_wait_for_pid(
+        data_dir,
+        fallback_bootstrap,
+        None,
+        preserve_workers,
+        timeout,
+    )
+    .await
+}
+
+async fn stop_running_daemon_and_wait_for_pid(
+    data_dir: &Path,
+    fallback_bootstrap: Option<&NexumBootstrapConfig>,
+    target_pid: Option<u32>,
+    preserve_workers: bool,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let (bootstrap, expected_pid) = match (target_pid, read_existing_daemon_metadata(data_dir)) {
+        // 判定時に特定した旧版 PID と現在の daemon.json の PID が異なる場合は、
+        // 既に新版へ交代済みのため shutdown_daemon を送らず終了する。
+        (Some(expected), Some((_, disk_pid))) if disk_pid != expected => return Ok(false),
+        (Some(expected), Some((cfg, _))) => (cfg, Some(expected)),
+        (Some(expected), None) => match fallback_bootstrap {
+            Some(cfg) => (cfg.clone(), Some(expected)),
+            None => return Ok(false),
+        },
+        (None, Some((cfg, pid))) => (cfg, Some(pid)),
+        (None, None) => match fallback_bootstrap {
             Some(cfg) => (cfg.clone(), None),
             None => return Ok(false),
         },
@@ -439,8 +729,15 @@ pub async fn stop_running_daemon_and_wait(
         let health_down = fetch_health(&bootstrap.daemon_http_url, SHUTDOWN_HEALTH_PROBE_TIMEOUT)
             .await
             .is_err();
-        let metadata_cleared = is_daemon_json_cleared_or_replaced(data_dir, expected_pid);
-        if health_down && metadata_cleared {
+        let clear_state = daemon_json_clear_state(data_dir, expected_pid);
+        let ready = match clear_state {
+            DaemonJsonClearState::Cleared => {
+                health_down && !probe_daemon_data_dir_lock(data_dir).unwrap_or(false)
+            }
+            DaemonJsonClearState::ReplacedByOtherPid => health_down,
+            DaemonJsonClearState::StillOwned => false,
+        };
+        if ready {
             #[cfg(target_os = "windows")]
             tokio::time::sleep(WINDOWS_HANDLE_RELEASE_GRACE).await;
             return Ok(true);

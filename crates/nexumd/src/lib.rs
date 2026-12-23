@@ -42,6 +42,7 @@ use axum::http::{HeaderValue, Method, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use nexum_contracts::{DaemonEvent, DaemonRuntimeInfo, HealthResponse, ProviderPresetDescriptor};
+use nexum_core::daemon_lock::DaemonDataDirLock;
 use nexum_core::driver::AgentDriver;
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::lease::{
@@ -97,6 +98,29 @@ const STARTUP_SHADOW_GC_DELAY: Duration = Duration::from_secs(5);
 
 /// 明示ポート占有の事前検知プローブタイムアウト（Windows ワイルドカード／IPv6 共存防止）。
 const PORT_CONFLICT_PROBE_TIMEOUT: Duration = Duration::from_millis(180);
+
+/// `probe_daemon_data_dir_lock` の共有ロックとのマイクロ秒単位の瞬間競合を吸収するリトライ間隔。
+const LOCK_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// `daemon.lock` 獲得時の瞬間競合リトライ最大回数（5ms × 4 = 最大 20ms）。
+const LOCK_ACQUIRE_MAX_RETRIES: usize = 4;
+
+async fn acquire_daemon_data_dir_lock(data_dir: &Path) -> io::Result<DaemonDataDirLock> {
+    let mut retries = 0usize;
+    loop {
+        match DaemonDataDirLock::try_acquire(data_dir) {
+            Ok(lock) => return Ok(lock),
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists
+                    && retries < LOCK_ACQUIRE_MAX_RETRIES =>
+            {
+                retries += 1;
+                tokio::time::sleep(LOCK_ACQUIRE_RETRY_DELAY).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
 
 /// 明示ポート（`port != 0`）が IPv4 / IPv6 ループバック上で既に他プロセスに占有されていないかを
 /// 並列かつ短タイムアウトの TCP 接続プローブで事前検知する。
@@ -378,7 +402,7 @@ pub struct RunningDaemon {
     pub token_path: PathBuf,
     pub runtime_info_path: PathBuf,
     shutdown_tx: watch::Sender<Option<ShutdownMode>>,
-    task: JoinHandle<io::Result<()>>,
+    task: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl RunningDaemon {
@@ -398,10 +422,30 @@ impl RunningDaemon {
     }
 
     /// サーバータスクの完了を待つ。
-    pub async fn wait(self) -> io::Result<()> {
-        self.task
-            .await
+    pub async fn wait(mut self) -> io::Result<()> {
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        task.await
             .map_err(|err| io::Error::other(format!("server task join failed: {err}")))?
+    }
+}
+
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        if self.task.take().is_some() {
+            // 既存の終了モード（PreserveWorkers 等）を上書きせず、未要求時のみ通常終了を通知する。
+            // task.abort() を行うと SQLite クローズやワーカー停止を飛ばして daemon.lock が早期解放されるため、
+            // グレースフル終了および解放順序の保証はサーブタスクへ委ねる。
+            self.shutdown_tx.send_if_modified(|mode| {
+                if mode.is_none() {
+                    *mode = Some(ShutdownMode::TerminateWorkers);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
     }
 }
 
@@ -488,14 +532,15 @@ pub async fn start_daemon_with_options(
     })?;
     let bind_addr = SocketAddr::new(ip, config.port);
 
-    // 1. 二重起動や Windows のワイルドカード／IPv6 共存による他アプリ競合を防ぐため、
-    //    明示ポート占有を事前プローブしたうえで最優先でソケットを bind する。
+    // 0. 同一 data_dir での多重起動をポートバインド・SQLite 開封より前に OS ファイルロックで遮断する。
+    auth::ensure_private_dir(&config.data_dir)?;
+    let data_dir_lock = acquire_daemon_data_dir_lock(&config.data_dir).await?;
+
+    // 1. 他アプリによるポート占有や Windows のワイルドカード／IPv6 共存を防ぐため、
+    //    明示ポート占有を事前プローブしたうえでソケットを bind する。
     ensure_port_not_in_use(config.port).await?;
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-
-    // 2. データディレクトリを保護権限で確保する。
-    auth::ensure_private_dir(&config.data_dir)?;
 
     // 3. SQLite 永続化層を開き、seq_id 水位を復元する（起動時リカバリはワーカー再アタッチ後のフェーズ②で選択実行）。
     let db_path = config.data_dir.join("state.db");
@@ -942,17 +987,15 @@ pub async fn start_daemon_with_options(
         )));
     }
 
-    // 4.5 M5: VAPID Web Push・バックグラウンドディスパッチャ・リモート Passkey 認証基盤を初期化する。
+    // 4.5 M5: VAPID Web Push（オンデマンド鍵初期化）・バックグラウンドディスパッチャ・リモート Passkey 認証基盤を初期化する。
     let vapid_secret_key = web_push::vapid_secret_store_key_for_daemon(&owner_daemon_id);
-    let mut push_svc = match web_push::PushService::initialize_with_secret_key(
+    let mut push_svc = match web_push::PushService::new_lazy(
         storage.clone(),
         Arc::clone(&secret_store),
         config.data_dir.clone(),
         web_push::default_vapid_subject(),
-        &vapid_secret_key,
-    )
-    .await
-    {
+        vapid_secret_key,
+    ) {
         Ok(svc) => svc,
         Err(err) => {
             ledger.close_postgres_if_shared().await;
@@ -1231,7 +1274,9 @@ pub async fn start_daemon_with_options(
     };
 
     let task = tokio::spawn(async move {
-        let _guard = files_guard;
+        // 宣言逆順ドロップにより異常終了時も RuntimeFilesGuard -> DaemonDataDirLock の順で解放する。
+        let _lock_guard = data_dir_lock;
+        let _files_guard = files_guard;
         let mut serve_shutdown_rx = shutdown_rx.clone();
         let serve_result = axum::serve(
             listener,
@@ -1294,6 +1339,9 @@ pub async fn start_daemon_with_options(
         state_for_shutdown.ledger.close_postgres_if_shared().await;
         state_for_shutdown.storage.close().await;
 
+        drop(_files_guard);
+        drop(_lock_guard);
+
         serve_result
     });
 
@@ -1303,7 +1351,7 @@ pub async fn start_daemon_with_options(
         token_path,
         runtime_info_path,
         shutdown_tx,
-        task,
+        task: Some(task),
     })
 }
 
