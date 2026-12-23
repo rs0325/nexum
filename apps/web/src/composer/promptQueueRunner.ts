@@ -1,7 +1,54 @@
+import { useSyncExternalStore } from "react";
 import type { SessionSendTurnParams } from "@nexum/rpc-types";
 import { DaemonRpcError } from "../daemon-client/http";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import { selectAnySession, type CoreState, type CoreStore, type QueuedPromptItem } from "../core-store/coreStore";
+
+const activeQueueItemByStore = new WeakMap<CoreStore, Map<string, string>>();
+const activeQueueItemListeners = new Set<() => void>();
+
+function notifyActiveQueueItem(): void {
+  for (const listener of activeQueueItemListeners) {
+    listener();
+  }
+}
+
+function setActiveQueueItemId(store: CoreStore, sessionId: string, itemId: string | null): void {
+  let bySession = activeQueueItemByStore.get(store);
+  const current = bySession?.get(sessionId) ?? null;
+  if (current === itemId) return;
+  if (itemId === null) {
+    bySession?.delete(sessionId);
+  } else {
+    if (!bySession) {
+      bySession = new Map();
+      activeQueueItemByStore.set(store, bySession);
+    }
+    bySession.set(sessionId, itemId);
+  }
+  notifyActiveQueueItem();
+}
+
+function subscribeActiveQueueItem(listener: () => void): () => void {
+  activeQueueItemListeners.add(listener);
+  return () => {
+    activeQueueItemListeners.delete(listener);
+  };
+}
+
+/** 指定セッションで待機キューランナーが現在送出中のキュー項目 ID を返す。 */
+export function getActiveQueueItemId(store: CoreStore, sessionId: string): string | null {
+  return activeQueueItemByStore.get(store)?.get(sessionId) ?? null;
+}
+
+/** 指定セッションの現在送出中キュー項目 ID を購読する。 */
+export function useActiveQueueItemId(store: CoreStore, sessionId: string): string | null {
+  return useSyncExternalStore(
+    subscribeActiveQueueItem,
+    () => getActiveQueueItemId(store, sessionId),
+    () => null,
+  );
+}
 
 /** `conflict` 応答時の指数バックオフ再試行間隔（最大 3 回）。 */
 export const QUEUE_RETRY_DELAYS_MS = [250, 600, 1500] as const;
@@ -142,6 +189,7 @@ export function attachPromptQueueRunner(
             store.setQueuePaused(sessionId, false, null);
           }
           try {
+            setActiveQueueItemId(store, sessionId, nextHead.id);
             await store.steerTurn(sessionId, nextHead.prompt, buildSendOptions(nextHead));
             store.removeQueuedPrompt(sessionId, nextHead.id);
             drainedAny = true;
@@ -152,10 +200,13 @@ export function attachPromptQueueRunner(
             }
             store.setQueuePaused(sessionId, true, formatUserErrorMessage(err));
             break;
+          } finally {
+            setActiveQueueItemId(store, sessionId, null);
           }
         }
         return drainedAny;
       } finally {
+        setActiveQueueItemId(store, sessionId, null);
         drainingSessions.delete(sessionId);
       }
     }
@@ -168,6 +219,7 @@ export function attachPromptQueueRunner(
     if (state.queueErrors[sessionId] !== undefined) {
       store.setQueuePaused(sessionId, false, null);
     }
+    setActiveQueueItemId(store, sessionId, head.id);
     try {
       await store.sendTurn(sessionId, head.prompt, buildSendOptions(head));
       store.removeQueuedPrompt(sessionId, head.id);
@@ -205,6 +257,7 @@ export function attachPromptQueueRunner(
       store.setQueuePaused(sessionId, true, formatUserErrorMessage(err));
       return false;
     } finally {
+      setActiveQueueItemId(store, sessionId, null);
       drainingSessions.delete(sessionId);
     }
   };
@@ -223,6 +276,7 @@ export function attachPromptQueueRunner(
     if (disposed || drainingSessions.has(sessionId)) return false;
     clearRetryTimer(sessionId);
     drainingSessions.add(sessionId);
+    setActiveQueueItemId(store, sessionId, itemId);
     const wasPausedBeforeInterrupt = Boolean(store.getState().pausedQueueSessions[sessionId]);
     try {
       if (prepare && !(await prepare())) return false;
@@ -240,6 +294,7 @@ export function attachPromptQueueRunner(
       store.removeQueuedPrompt(sessionId, item.id);
       return true;
     } finally {
+      setActiveQueueItemId(store, sessionId, null);
       drainingSessions.delete(sessionId);
     }
   };
@@ -310,6 +365,11 @@ export function attachPromptQueueRunner(
       unsubscribeLive();
       unsubscribeState();
       for (const sid of [...retryTimers.keys()]) clearRetryTimer(sid);
+      const activeBySession = activeQueueItemByStore.get(store);
+      if (activeBySession && activeBySession.size > 0) {
+        activeBySession.clear();
+        notifyActiveQueueItem();
+      }
     },
   };
 }

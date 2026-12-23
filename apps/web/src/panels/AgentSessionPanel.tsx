@@ -35,6 +35,7 @@ import {
   addSessionAttachment,
   clearSessionComposerAttachments,
   describeAttachmentInput,
+  hasSessionAttachmentDraft,
   releaseSessionAttachments,
   removeSessionAttachment,
   replaceSessionAttachments,
@@ -54,6 +55,7 @@ import { ModelPickerPopover, type ModelPickerOption, type ReasoningLevel } from 
 import { PermissionModePicker } from "../composer/PermissionModePicker";
 import { PromptAutocompletePopover, type PromptAutocompleteHandle } from "../composer/PromptAutocompletePopover";
 import { PromptQueueBar } from "../composer/PromptQueueBar";
+import { useActiveQueueItemId } from "../composer/promptQueueRunner";
 import { setComposerInputMode, usePromptSettings } from "../composer/promptSettingsStore";
 import { useVoiceInput } from "../composer/useVoiceInput";
 import { Collapsible } from "../components/Collapsible";
@@ -522,7 +524,9 @@ function UserMessage({
     const timer = setTimeout(() => setCopied(null), 1500);
     return () => clearTimeout(timer);
   }, [copied]);
-  const preview = open ? "" : toOneLinePreview(text);
+  const hasText = text.trim().length > 0;
+  const attachmentNames = attachments?.map((file) => file.display_name).filter(Boolean).join(", ") ?? "";
+  const preview = open ? "" : toOneLinePreview(hasText ? text : attachmentNames);
   const previewId = `${bodyId}-preview`;
   return (
     <div className="message" data-role="user" data-collapsed={open ? undefined : "true"}>
@@ -544,35 +548,37 @@ function UserMessage({
             </span>
           )}
         </button>
-        <div className="message-actions">
-          {copied !== null && (
-            <span className="message-feedback" role="status">
-              {t(copied ? "agent.copied" : "agent.copyFailed")}
-            </span>
-          )}
-          <button
-            type="button"
-            className="icon-button ghost"
-            aria-label={t("composer.copyPrompt")}
-            title={t("composer.copyPrompt")}
-            onClick={() => void copyToClipboard(text).then(setCopied)}
-          >
-            <Icon name="copy" />
-          </button>
-          <button
-            type="button"
-            className="icon-button ghost"
-            aria-label={t("composer.editPrompt")}
-            title={t("composer.editPrompt")}
-            disabled={editDisabled}
-            onClick={() => onEdit(text)}
-          >
-            <Icon name="edit" />
-          </button>
-        </div>
+        {hasText && (
+          <div className="message-actions">
+            {copied !== null && (
+              <span className="message-feedback" role="status">
+                {t(copied ? "agent.copied" : "agent.copyFailed")}
+              </span>
+            )}
+            <button
+              type="button"
+              className="icon-button ghost"
+              aria-label={t("composer.copyPrompt")}
+              title={t("composer.copyPrompt")}
+              onClick={() => void copyToClipboard(text).then(setCopied)}
+            >
+              <Icon name="copy" />
+            </button>
+            <button
+              type="button"
+              className="icon-button ghost"
+              aria-label={t("composer.editPrompt")}
+              title={t("composer.editPrompt")}
+              disabled={editDisabled}
+              onClick={() => onEdit(text)}
+            >
+              <Icon name="edit" />
+            </button>
+          </div>
+        )}
       </div>
       <Collapsible open={open} id={bodyId} lazy>
-        <UserMessageBody text={text} />
+        {hasText && <UserMessageBody text={text} />}
         {attachments?.map((file) => {
           const path = file.staged_path;
           const media = file.kind === "image" || file.mime_type?.startsWith("video/") || VIDEO_PATH.test(path);
@@ -1312,6 +1318,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const recoveryAction = useAction();
   const worktreeAction = useAction();
   const attachmentDraft = useSessionAttachmentDraft(store, sessionId);
+  const activeQueueItemId = useActiveQueueItemId(store, sessionId);
   const attachments = attachmentDraft.items;
   const attachError = attachmentDraft.attachError;
   const [browsingFolder, setBrowsingFolder] = useState(false);
@@ -1934,6 +1941,9 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       ? formatSessionModelEffort(session.model_override, session.reasoning_effort)
       : "";
   const staging = attachments.some((item) => item.staging);
+  const sendableAttachments = attachments.filter((item) => !item.error);
+  const sendableInputs = toAttachmentInputs(sendableAttachments);
+  const canSubmitContent = Boolean(prompt.trim()) || sendableInputs.length > 0;
   const selectedModelOption = modelOptions.find(
     (option) =>
       option.id === harnessModel.modelId &&
@@ -2013,7 +2023,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
           await runSend(() => Promise.reject(err));
         }
       }
-      if (store.getState().sessionDrafts[targetSessionId]) {
+      if (store.getState().sessionDrafts[targetSessionId] || hasSessionAttachmentDraft(targetSessionId)) {
         enqueue();
         if (selectAnySession(store.getState(), targetSessionId)?.status !== "running") {
           store.setQueuePaused(targetSessionId, true);
@@ -2029,15 +2039,15 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
 
   const submit = async () => {
     const text = prompt.trim();
-    if (!text || sendBlocked || composerDisabled || staging) return;
+    if (!canSubmitContent || sendBlocked || composerDisabled || staging) return;
     const targetSessionId = sessionId;
     const savedAttachments = attachments;
-    const inputs = toAttachmentInputs(savedAttachments.filter((item) => !item.error));
+    const inputs = sendableInputs;
     voice.stop();
     // 途中送信に対応するドライバーの実行中ターンへは即時に送る。先に待機中のプロンプトがあれば追い越さない。
     if (running && !sendInFlight && supportsMidTurnSteer && queue.length === 0) {
       const item: PendingSteer = {
-        attachments: savedAttachments.filter((file) => !file.error).map(pendingAttachment),
+        attachments: sendableAttachments.map(pendingAttachment),
         id: newId(),
         sessionId: targetSessionId,
         prompt: text,
@@ -2088,7 +2098,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       if (await sendOrQueue(text, inputs, enqueue)) return;
       // 起動中に積まれた後続が、失敗した送信を飛ばして自動送信されないよう止める。
       if (store.getState().queuedPrompts[targetSessionId]) store.setQueuePaused(targetSessionId, true);
-      if (store.getState().sessionDrafts[targetSessionId]) return;
+      if (store.getState().sessionDrafts[targetSessionId] || hasSessionAttachmentDraft(targetSessionId)) return;
       store.setSessionDraft(targetSessionId, text);
       restoreSessionAttachments(targetSessionId, retainToken, savedAttachments);
     } finally {
@@ -2475,7 +2485,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
           items={queueItems}
           paused={queuePaused}
           waitingTurnCompletion={running && !supportsMidTurnSteer}
-          busyItemId={busyItemId ?? (pendingSend && queue[0]?.prompt === pendingSend.prompt ? queue[0].id : null)}
+          busyItemId={busyItemId ?? activeQueueItemId}
           onInterruptNow={(itemId) => void interruptNow(itemId)}
           onEdit={editQueued}
           onCancel={(itemId) => store.removeQueuedPrompt(sessionId, itemId)}
@@ -2600,7 +2610,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
             }
             aria-describedby={sendHintId}
             onClick={() => void submit()}
-            disabled={!prompt.trim() || sendBlocked || composerDisabled || staging}
+            disabled={!canSubmitContent || sendBlocked || composerDisabled || staging}
           >
             <Icon name="send" />
             {t("agent.send")}

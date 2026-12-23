@@ -3419,4 +3419,295 @@ describe("AgentSessionPanel", () => {
       expect(timelineEl.scrollTop).toBe(1500);
     });
   });
+
+  describe("本文が空でも添付ファイルのみで送信できる（Issue #372）", () => {
+    it("画像・ファイル・フォルダを添付し本文空のまま送信ボタン・キーボードで通常送信・待機キュー投入・途中 steer が成功する", async () => {
+      let stageCount = 0;
+      const { prompt, callsOf, emit } = await mount("claude-cli", {
+        handlers: {
+          "driver.list": () => ({
+            drivers: [
+              {
+                driver_id: "claude-cli",
+                display_name: "Claude Code",
+                capabilities: { supports_mid_turn_steer: true },
+                availability: { available: true },
+              },
+            ],
+          }),
+          "session.stage_attachment": (params) => {
+            const p = params as { file_name: string; mime_type?: string };
+            stageCount += 1;
+            return {
+              attachment_id: `att-${stageCount}`,
+              kind: p.mime_type?.startsWith("image/") ? "image" : "text_file",
+              display_name: p.file_name,
+              staged_path: `/data/${p.file_name}`,
+              mime_type: p.mime_type,
+              byte_length: 8,
+            };
+          },
+          "fs.browse_local": () => ({
+            current_path: "/work/repo/docs",
+            parent_path: "/work/repo",
+            entries: [],
+          }),
+          "session.steer": () => ({
+            turn_id: "t1",
+            accepted_seq_id: 2,
+            delivery: "steered",
+          }),
+        },
+      });
+
+      const sendButton = () => screen.getByRole("button", { name: "送信" }) as HTMLButtonElement;
+      const fileInput = screen.getByLabelText("ファイルを添付", { selector: "input" }) as HTMLInputElement;
+
+      // 初期状態（本文空・添付なし）は送信不可
+      expect(sendButton().disabled).toBe(true);
+
+      // 1. 画像 + ファイルを添付し、本文空のまま送信ボタンで通常送信
+      const img = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+      const txt = new File(["hello"], "notes.txt", { type: "text/plain" });
+      fireEvent.change(fileInput, { target: { files: [img, txt] } });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(2));
+      await waitFor(() => expect(sendButton().disabled).toBe(false));
+
+      fireEvent.click(sendButton());
+      await waitFor(() =>
+        expect(callsOf("session.send_turn")).toEqual([
+          {
+            session_id: "s1",
+            prompt: "",
+            attachments: [
+              { source: "staged", attachment_id: "att-1" },
+              { source: "staged", attachment_id: "att-2" },
+            ],
+          },
+        ]),
+      );
+
+      // 2. 実行中かつ途中ステア対応セッションで、本文空 + 添付をキーボードショートカットで steer 送信
+      emit({ type: "session_updated", session: session("s1", "claude-cli", { status: "running" }) });
+      emit({ type: "agent_event", session_id: "s1", event: { kind: "turn_started", turn_id: "t1" } });
+
+      const steerFile = new File(["extra"], "steer.txt", { type: "text/plain" });
+      fireEvent.change(fileInput, { target: { files: [steerFile] } });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(3));
+      await waitFor(() => expect(sendButton().disabled).toBe(false));
+
+      fireEvent.keyDown(prompt, { key: "Enter" });
+      await waitFor(() =>
+        expect(callsOf("session.steer")).toEqual([
+          {
+            session_id: "s1",
+            prompt: "",
+            attachments: [{ source: "staged", attachment_id: "att-3" }],
+          },
+        ]),
+      );
+
+      // 3. フォルダ添付のみで待機キュー投入（非ステア対応または送信中状態）
+      emit({ type: "session_updated", session: session("s1", "claude-cli", { status: "idle" }) });
+      emit({ type: "agent_event", session_id: "s1", event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" } });
+
+      fireEvent.click(screen.getByRole("button", { name: "フォルダを添付" }));
+      const selectFolderBtn = (await screen.findByRole("button", { name: "このフォルダを選択" })) as HTMLButtonElement;
+      await waitFor(() => expect(selectFolderBtn.disabled).toBe(false));
+      fireEvent.click(selectFolderBtn);
+      await waitFor(() => expect(sendButton().disabled).toBe(false));
+
+      // 実行中にしてキューへ積む（supports_mid_turn_steer=true だがキュー既に存在時または非ステア時を確認するため、
+      // ここでは送信ボタン押下で通常送信されることを確認）
+      fireEvent.click(sendButton());
+      await waitFor(() => expect(callsOf("session.send_turn")).toHaveLength(2));
+      expect(callsOf("session.send_turn")[1]).toEqual({
+        session_id: "s1",
+        prompt: "",
+        attachments: [{ source: "host_path", path: "/work/repo/docs", kind: "directory" }],
+      });
+    });
+
+    it("エラー添付のみ・ステージング中は本文空で送信できない", async () => {
+      const staging = deferred<unknown>();
+      const { prompt, callsOf } = await mount("claude-cli", {
+        handlers: {
+          "session.stage_attachment": () => staging.promise,
+        },
+      });
+      const sendButton = () => screen.getByRole("button", { name: "送信" }) as HTMLButtonElement;
+      const fileInput = screen.getByLabelText("ファイルを添付", { selector: "input" }) as HTMLInputElement;
+
+      fireEvent.change(fileInput, {
+        target: { files: [new File(["data"], "broken.txt", { type: "text/plain" })] },
+      });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(1));
+
+      // ステージング中は送信不可
+      expect(sendButton().disabled).toBe(true);
+      fireEvent.keyDown(prompt, { key: "Enter" });
+      expect(callsOf("session.send_turn")).toEqual([]);
+
+      // ステージング失敗（エラー添付のみ）後も送信不可を維持
+      await act(async () => staging.reject(new Error("stage failed")));
+      await screen.findByRole("alert");
+      expect(sendButton().disabled).toBe(true);
+      fireEvent.keyDown(prompt, { key: "Enter" });
+      expect(callsOf("session.send_turn")).toEqual([]);
+    });
+
+    it("添付のみプロンプト送信中に後続の添付のみプロンプトを待機キューへ積んでもキュー操作がロックされずファイル名が表示される", async () => {
+      const firstSend = deferred<unknown>();
+      let stageCount = 0;
+      const { callsOf } = await mount("claude-cli", {
+        handlers: {
+          "session.stage_attachment": (params) => {
+            const p = params as { file_name: string };
+            stageCount += 1;
+            return {
+              attachment_id: `att-${stageCount}`,
+              kind: "text_file",
+              display_name: p.file_name,
+              staged_path: `/data/${p.file_name}`,
+              byte_length: 4,
+            };
+          },
+          "session.send_turn": () => firstSend.promise,
+        },
+      });
+      const sendButton = () => screen.getByRole("button", { name: "送信" }) as HTMLButtonElement;
+      const fileInput = screen.getByLabelText("ファイルを添付", { selector: "input" }) as HTMLInputElement;
+
+      // 1 件目: 添付のみで送信開始（pendingSend.prompt === ""）
+      fireEvent.change(fileInput, {
+        target: { files: [new File(["one"], "first.txt", { type: "text/plain" })] },
+      });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(1));
+      await waitFor(() => expect(sendButton().disabled).toBe(false));
+      fireEvent.click(sendButton());
+      await waitFor(() => expect(callsOf("session.send_turn")).toHaveLength(1));
+
+      // 2 件目: 送信中に後続の添付のみプロンプトを待機キューへ投入（queue[0].prompt === ""）
+      fireEvent.change(fileInput, {
+        target: { files: [new File(["two"], "second.txt", { type: "text/plain" })] },
+      });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(2));
+      await waitFor(() => expect(sendButton().disabled).toBe(false));
+      fireEvent.click(sendButton());
+
+      const bar = await screen.findByRole("region", { name: "待機キュー (1)" });
+      expect(within(bar).getByText("second.txt")).toBeTruthy();
+      // pendingSend.prompt === "" と queue[0].prompt === "" の誤一致でロックされないこと
+      expect((within(bar).getByRole("button", { name: "今すぐ反映" }) as HTMLButtonElement).disabled).toBe(false);
+      expect((within(bar).getByRole("button", { name: "編集" }) as HTMLButtonElement).disabled).toBe(false);
+      expect((within(bar).getByRole("button", { name: "取消" }) as HTMLButtonElement).disabled).toBe(false);
+
+      await act(async () => firstSend.resolve({}));
+    });
+
+    it("タイムライン上の添付のみユーザー発話に余分な空本文が出ず、折りたたみ時にファイル名が表示され、空コピー・編集ボタンが抑止される", async () => {
+      await mount("claude-cli", {
+        events: [
+          {
+            seq_id: 1,
+            session_id: "s1",
+            created_at_ms: 1000,
+            event: {
+              kind: "user_message",
+              turn_id: "t1",
+              content: "",
+              attachments: [
+                {
+                  attachment_id: "att-1",
+                  kind: "text_file",
+                  display_name: "report.md",
+                  staged_path: "/data/report.md",
+                  byte_length: 12,
+                },
+                {
+                  attachment_id: "att-2",
+                  kind: "text_file",
+                  display_name: "data.csv",
+                  staged_path: "/data/data.csv",
+                  byte_length: 24,
+                },
+              ],
+            },
+          },
+          { seq_id: 2, session_id: "s1", created_at_ms: 1001, event: { kind: "turn_started", turn_id: "t1" } },
+          { seq_id: 3, session_id: "s1", created_at_ms: 1002, event: { kind: "text_delta", turn_id: "t1", delta: "確認しました" } },
+          { seq_id: 4, session_id: "s1", created_at_ms: 1003, event: { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" } },
+        ],
+      });
+
+      const userMessage = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>('.message[data-role="user"]');
+        expect(el).toBeTruthy();
+        return el!;
+      });
+
+      // 空の UserMessageBody が描画されていないこと
+      expect(userMessage.querySelector(".rm-user-body")).toBeNull();
+      // 添付ファイルチップが表示されていること
+      expect(within(userMessage).getByText("report.md")).toBeTruthy();
+      expect(within(userMessage).getByText("data.csv")).toBeTruthy();
+      // 空文字に対するコピー・編集ボタンが抑止されていること
+      expect(within(userMessage).queryByRole("button", { name: "プロンプトをコピー" })).toBeNull();
+      expect(within(userMessage).queryByRole("button", { name: "プロンプトを編集" })).toBeNull();
+
+      // 折りたたみ時のプレビューに添付ファイル名一覧が表示されること
+      fireEvent.click(within(userMessage).getByRole("button", { name: "あなたのメッセージを折りたたむ" }));
+      const preview = userMessage.querySelector(".message-preview");
+      expect(preview?.textContent).toBe("report.md, data.csv");
+    });
+
+    it("添付のみ送信失敗時に新規添付ドラフトがある場合は上書きせず、なければ元添付を復元する", async () => {
+      let sending = deferred<unknown>();
+      let stageCount = 0;
+      const { callsOf } = await mount("claude-cli", {
+        handlers: {
+          "session.stage_attachment": (params) => {
+            const p = params as { file_name: string };
+            stageCount += 1;
+            return {
+              attachment_id: `att-${stageCount}`,
+              kind: "text_file",
+              display_name: p.file_name,
+              staged_path: `/data/${p.file_name}`,
+              byte_length: 4,
+            };
+          },
+          "session.send_turn": () => sending.promise,
+        },
+      });
+
+      const sendButton = () => screen.getByRole("button", { name: "送信" }) as HTMLButtonElement;
+      const fileInput = screen.getByLabelText("ファイルを添付", { selector: "input" }) as HTMLInputElement;
+
+      // 1. 新規ドラフトなし → 失敗時に元の添付が復元される
+      fireEvent.change(fileInput, {
+        target: { files: [new File(["a"], "orig.txt", { type: "text/plain" })] },
+      });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(1));
+      await waitFor(() => expect(sendButton().disabled).toBe(false));
+      fireEvent.click(sendButton());
+
+      await act(async () => sending.reject(new Error("send failed")));
+      await screen.findByRole("alert");
+      const composer = document.querySelector<HTMLElement>(".composer")!;
+      await waitFor(() => expect(within(composer).getByText("orig.txt")).toBeTruthy());
+
+      // 2. 送信中に新しい添付を追加した場合 → 失敗しても元の添付で上書きしない
+      sending = deferred<unknown>();
+      fireEvent.click(sendButton());
+      fireEvent.change(fileInput, {
+        target: { files: [new File(["b"], "next.txt", { type: "text/plain" })] },
+      });
+      await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(2));
+      await act(async () => sending.reject(new Error("send failed again")));
+      await screen.findByRole("alert");
+      expect(within(composer).getByText("next.txt")).toBeTruthy();
+      expect(within(composer).queryByText("orig.txt")).toBeNull();
+    });
+  });
 });

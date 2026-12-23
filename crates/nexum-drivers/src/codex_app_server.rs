@@ -687,7 +687,13 @@ impl SharedTransport {
 
 fn build_codex_user_input_items(input: &DriverTurnInput) -> Value {
     let mut items = Vec::with_capacity(1 + input.attachments.len());
-    items.push(json!({ "type": "text", "text": input.prompt }));
+    let has_local_image = input
+        .attachments
+        .iter()
+        .any(|att| att.kind == PromptAttachmentKind::Image && !att.staged_path.is_empty());
+    if !input.prompt.is_empty() || !has_local_image {
+        items.push(json!({ "type": "text", "text": input.prompt }));
+    }
     for att in &input.attachments {
         if att.kind == PromptAttachmentKind::Image && !att.staged_path.is_empty() {
             items.push(json!({
@@ -5488,6 +5494,44 @@ mod tests {
                 { "type": "text", "text": "check image" },
                 { "type": "localImage", "path": "staged/shot.png" }
             ])
+        );
+
+        let image_only = DriverTurnInput {
+            reasoning_effort: None,
+            turn_id: "t-3".to_owned(),
+            prompt: String::new(),
+            permission_mode: PermissionMode::Auto,
+            attachments: vec![nexum_contracts::StagedAttachment {
+                attachment_id: "att-img".to_owned(),
+                kind: PromptAttachmentKind::Image,
+                display_name: "shot.png".to_owned(),
+                staged_path: "staged/shot.png".to_owned(),
+                mime_type: Some("image/png".to_owned()),
+                byte_length: 128,
+            }],
+        };
+        assert_eq!(
+            build_codex_user_input_items(&image_only),
+            json!([{ "type": "localImage", "path": "staged/shot.png" }])
+        );
+
+        let non_image_empty_prompt = DriverTurnInput {
+            reasoning_effort: None,
+            turn_id: "t-4".to_owned(),
+            prompt: String::new(),
+            permission_mode: PermissionMode::Auto,
+            attachments: vec![nexum_contracts::StagedAttachment {
+                attachment_id: "att-txt".to_owned(),
+                kind: PromptAttachmentKind::TextFile,
+                display_name: "notes.txt".to_owned(),
+                staged_path: "staged/notes.txt".to_owned(),
+                mime_type: Some("text/plain".to_owned()),
+                byte_length: 64,
+            }],
+        };
+        assert_eq!(
+            build_codex_user_input_items(&non_image_empty_prompt),
+            json!([{ "type": "text", "text": "" }])
         );
     }
 

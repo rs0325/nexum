@@ -87,12 +87,16 @@ export function PromptQueueBar({
       <ol className="nx-queue-list">
         {items.map((item, idx) => {
           const isBusy = busyItemId === item.id;
+          const displayText =
+            item.prompt.trim().length > 0
+              ? item.prompt
+              : (item.attachments?.map((att) => att.displayName).filter(Boolean).join(", ") ?? "");
           return (
             <li key={item.id} className="nx-queue-item" data-queue-item-id={item.id}>
               <span className="nx-queue-index mono">#{idx + 1}</span>
               <div className="nx-queue-content">
-                <span className="nx-queue-text" title={item.prompt}>
-                  {item.prompt}
+                <span className="nx-queue-text" title={displayText}>
+                  {displayText}
                 </span>
                 {item.attachments && item.attachments.length > 0 && (
                   <span className="nx-queue-attach-badge">

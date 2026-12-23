@@ -169,6 +169,11 @@ export function getSessionAttachmentDraft(sessionId: string): SessionAttachmentD
   return draftsBySession.get(sessionId) ?? EMPTY_DRAFT;
 }
 
+/** 指定セッションに未送信の添付ドラフトが存在するか返す。 */
+export function hasSessionAttachmentDraft(sessionId: string): boolean {
+  return (draftsBySession.get(sessionId)?.items.length ?? 0) > 0;
+}
+
 /** 指定セッションの添付ドラフトを `useSyncExternalStore` で購読する。 */
 export function useSessionAttachmentDraft(store: CoreStore, sessionId: string): SessionAttachmentDraft {
   useEffect(() => {

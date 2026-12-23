@@ -687,6 +687,31 @@ describe("PromptQueueBar", () => {
     );
     expect(screen.queryByRole("status")).toBeNull();
   });
+
+  it("本文が空で添付のみのキュー項目は添付ファイル名一覧を表示する", () => {
+    render(
+      <PromptQueueBar
+        items={[
+          {
+            id: "q-attach-only",
+            prompt: "",
+            attachments: [
+              { id: "a-1", displayName: "screen.png", kind: "image" },
+              { id: "a-2", displayName: "spec.md", kind: "text_file" },
+            ],
+            createdAtMs: 1000,
+          },
+        ]}
+        onInterruptNow={vi.fn()}
+        onEdit={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    const textEl = document.querySelector(".nx-queue-text");
+    expect(textEl?.textContent).toBe("screen.png, spec.md");
+    expect(textEl?.getAttribute("title")).toBe("screen.png, spec.md");
+  });
 });
 
 function EditorHost({
