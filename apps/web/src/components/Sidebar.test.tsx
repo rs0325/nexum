@@ -982,6 +982,7 @@ const peerStatus = (extra: Partial<PeerGroupStatusResult> = {}): PeerGroupStatus
     name: "Home Lab",
     role: "owner",
     coordinator_url: "http://192.0.2.10:48200",
+    candidate_urls: [],
     lan_enabled: true,
     created_at_ms: 1,
     updated_at_ms: 1,

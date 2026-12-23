@@ -239,7 +239,7 @@ describe("WorkspaceDockView", () => {
           event: {
             type: "peer_group_changed",
             local_peer: { peer_id: "pc_a", display_name: "PC_A", detected_lan_urls: [], lan_listener_active: false },
-            group: { group_id: "g1", name: "home", role: "owner", coordinator_url: "https://example.invalid", lan_enabled: false, created_at_ms: 1, updated_at_ms: 1 },
+            group: { group_id: "g1", name: "home", role: "owner", coordinator_url: "https://example.invalid", candidate_urls: [], lan_enabled: false, created_at_ms: 1, updated_at_ms: 1 },
             members: [
               { peer_id: "pc_b", display_name: "Desk PC", role: "member", is_self: false, status, workspace_count: 1, session_count: 1, drivers: [] },
             ],

@@ -108,6 +108,7 @@ function makePeerStatus(
       name: "Test Group",
       role: "owner",
       coordinator_url: "https://example.invalid",
+      candidate_urls: [],
       lan_enabled: false,
       created_at_ms: 1,
       updated_at_ms: 1,

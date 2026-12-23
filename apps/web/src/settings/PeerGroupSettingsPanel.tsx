@@ -154,8 +154,19 @@ function LocalPeerCard({ local }: { local: LocalPeerInfo }) {
           ) : (
             <ul className="nx-pg-urls">
               {local.detected_lan_urls.map((url) => (
-                <li key={url} className="mono">
-                  {url}
+                <li key={url} className="nx-pg-inline">
+                  <code className="mono nx-pg-truncate" title={url}>
+                    {url}
+                  </code>
+                  <button
+                    type="button"
+                    className="icon-button ghost"
+                    aria-label={t("remoteSettings.copy")}
+                    title={t("remoteSettings.copy")}
+                    onClick={() => void copy.run(() => copyText(url))}
+                  >
+                    <Icon name="copy" />
+                  </button>
                 </li>
               ))}
             </ul>
@@ -312,6 +323,7 @@ function GroupSettingsCard({
   const isOwner = group.role === "owner";
   const [displayName, setDisplayName] = useState(local.display_name);
   const [groupName, setGroupName] = useState(group.name);
+  const [coordinatorUrl, setCoordinatorUrl] = useState(group.coordinator_url);
   const [lan, setLan] = useState(group.lan_enabled);
   const [lanPort, setLanPort] = useState(group.lan_port?.toString() ?? "");
   const [publicUrl, setPublicUrl] = useState(group.public_url ?? "");
@@ -319,6 +331,7 @@ function GroupSettingsCard({
   const save = useAction();
   const reconnect = useAction();
   const leave = useAction();
+  const copy = useAction();
   const port = parsePort(lanPort);
 
   const params: PeerGroupUpdateSettingsParams = {};
@@ -331,6 +344,9 @@ function GroupSettingsCard({
     const url = publicUrl.trim();
     if (!url && group.public_url) params.clear_public_url = true;
     else if (url && url !== group.public_url) params.public_url = url;
+  } else {
+    const url = coordinatorUrl.trim();
+    if (url && url !== group.coordinator_url) params.coordinator_url = url;
   }
   const changed = Object.keys(params).length > 0;
 
@@ -365,11 +381,47 @@ function GroupSettingsCard({
         <dd className="mono nx-pg-truncate" title={group.coordinator_url}>
           {group.coordinator_url}
         </dd>
+        {group.candidate_urls.length > 0 && (
+          <>
+            <dt>{t("peerGroup.detectedLanUrlsLabel")}</dt>
+            <dd>
+              <ul className="nx-pg-urls">
+                {group.candidate_urls.map((url) => (
+                  <li key={url} className="nx-pg-inline">
+                    <code className="mono nx-pg-truncate" title={url}>
+                      {url}
+                    </code>
+                    <button
+                      type="button"
+                      className="icon-button ghost"
+                      aria-label={t("remoteSettings.copy")}
+                      title={t("remoteSettings.copy")}
+                      onClick={() => void copy.run(() => copyText(url))}
+                    >
+                      <Icon name="copy" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </dd>
+          </>
+        )}
       </dl>
       <label>
         <span>{t("peerGroup.localDisplayName")}</span>
         <input value={displayName} placeholder={t("peerGroup.localDisplayNamePlaceholder")} onChange={(e) => setDisplayName(e.target.value)} />
       </label>
+      {!isOwner && (
+        <label>
+          <span>{t("peerGroup.coordinatorUrlLabel")}</span>
+          <input
+            type="url"
+            value={coordinatorUrl}
+            placeholder={t("peerGroup.coordinatorUrlPlaceholder")}
+            onChange={(e) => setCoordinatorUrl(e.target.value)}
+          />
+        </label>
+      )}
       {isOwner && (
         <>
           <label>
@@ -433,7 +485,7 @@ function GroupSettingsCard({
           onCancel={() => setConfirmLeave(false)}
         />
       )}
-      <ErrorText error={save.error ?? reconnect.error ?? leave.error} />
+      <ErrorText error={save.error ?? reconnect.error ?? leave.error ?? copy.error} />
     </form>
   );
 }
@@ -671,7 +723,7 @@ export function PeerGroupSettingsPanel({ initialStatus, onStatusChange }: PeerGr
       {status && group && (
         <>
           <GroupSettingsCard
-            key={`${group.group_id}:${group.updated_at_ms}:${group.public_url ?? ""}:${status.local_peer.display_name}`}
+            key={`${group.group_id}:${group.updated_at_ms}:${group.coordinator_url}:${group.public_url ?? ""}:${status.local_peer.display_name}`}
             group={group}
             local={status.local_peer}
             callRpc={callRpc}

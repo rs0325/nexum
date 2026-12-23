@@ -1905,6 +1905,7 @@ describe("CoreStore v1.6: PC グループ", () => {
     name: "home",
     role: "owner" as const,
     coordinator_url: "https://example.invalid",
+    candidate_urls: [] as string[],
     lan_enabled: false,
     created_at_ms: 1,
     updated_at_ms: 1,
@@ -2155,7 +2156,7 @@ describe("CoreStore v1.6: PC グループ", () => {
     const { store, calls } = await peerStore({
       "peer_group.create": () => status({ peer_sessions: [] }),
       "peer_group.revoke_member": () => status({ members: [member("pc_a", { is_self: true }), member("pc_b")] }),
-      "peer_group.create_invite": () => ({ invite_code: "code", invite_uri: "uri", join_url: "url", expires_at_ms: 1, qr_svg: "" }),
+      "peer_group.create_invite": () => ({ invite_code: "code", invite_uri: "uri", join_url: "url", candidate_urls: [], expires_at_ms: 1, qr_svg: "" }),
       "peer_group.leave": () => ({ left: true }),
     });
     await store.createPeerGroup({ name: "home" });

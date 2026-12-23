@@ -115,6 +115,8 @@ pub struct PeerGroupRecord {
     pub name: String,
     pub role: PeerGroupRole,
     pub coordinator_url: String,
+    #[serde(default)]
+    pub candidate_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub public_url: Option<String>,
@@ -228,6 +230,12 @@ pub struct PeerGroupUpdateSettingsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub clear_lan_port: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub coordinator_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub candidate_urls: Option<Vec<String>>,
 }
 
 /// `peer_group.create_invite` RPC パラメータ型。
@@ -244,6 +252,8 @@ pub struct PeerGroupCreateInviteResult {
     pub invite_code: String,
     pub invite_uri: String,
     pub join_url: String,
+    #[serde(default)]
+    pub candidate_urls: Vec<String>,
     #[ts(type = "number")]
     pub expires_at_ms: u64,
     pub qr_svg: String,
@@ -255,6 +265,7 @@ impl fmt::Debug for PeerGroupCreateInviteResult {
             .field("invite_code", &"[redacted]")
             .field("invite_uri", &"[redacted]")
             .field("join_url", &self.join_url)
+            .field("candidate_urls", &self.candidate_urls)
             .field("expires_at_ms", &self.expires_at_ms)
             .field("qr_svg", &"[redacted]")
             .finish()
@@ -380,6 +391,7 @@ mod tests {
             invite_code: "secret-code-999".to_owned(),
             invite_uri: "nexum-group://secret-uri-888".to_owned(),
             join_url: "https://hub.example.ts.net".to_owned(),
+            candidate_urls: vec!["https://hub.example.ts.net".to_owned()],
             expires_at_ms: 1_700_000_000_000,
             qr_svg: "<svg>secret-qr-777</svg>".to_owned(),
         };
