@@ -8,6 +8,15 @@ Nexum は **SimVer（通常版 `MAJOR.MINOR`、緊急パッチ版 `MAJOR.MINOR.P
 
 ---
 
+## `1.13.2` — 2026-12-23
+
+- **多重起動（Split-Brain）防止・起動時 Keychain 非ブロック化・Peer グループ再接続整合性の修正（#380 / PR #381）**:
+  - `data_dir` 単位の排他ファイルロック（`daemon.lock`）および専用終了コード（`EXIT_CODE_LOCK_CONFLICT = 73`・`EXIT_CODE_PORT_IN_USE = 74`）を導入し、同一 `data_dir` に対する複数 `nexumd` 同時起動と `--port 0` フォールバック多重起動を防止。
+  - 起動時の Web Push（VAPID 鍵）および Peer グループ鍵の OS キーリング読込をオンデマンド／非同期バックグラウンド化し、macOS 署名変更に伴うキーチェーン許可待ちでも `/health`・`daemon.json` 応答がブロックされないよう改善。
+  - `peer_group.reconnect` 実行時に SQLite の最新グループ設定・メンバー候補 URL とインメモリ状態を再同期し、旧接続先への滞留やオフライン誤表示を解消。
+
+---
+
 ## `1.13.1` — 2026-12-23
 
 - **別 LAN・Tailnet・汎用 VPN 越えでの PC グループ接続強化（#377 / PR #378）**:
