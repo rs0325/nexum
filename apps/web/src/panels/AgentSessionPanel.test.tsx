@@ -25,6 +25,7 @@ import type { PaneActions, SessionShellActions } from "../views/dockTypes";
 import {
   AgentSessionPanel,
   groupTurnParts,
+  resetSessionScrollSnapshotsForTests,
   summarizeArguments,
   type SessionRecoveryShellActions,
   WorkProgressGroup,
@@ -200,6 +201,7 @@ describe("AgentSessionPanel", () => {
     cleanup();
     localStorage.clear();
     resetAttachmentDraftStoreForTests();
+    resetSessionScrollSnapshotsForTests();
     resetPromptSettingsForTests();
     reloadKeybindsForTests();
     vi.unstubAllGlobals();
@@ -3211,6 +3213,210 @@ describe("AgentSessionPanel", () => {
       );
       await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:queue-1"));
       expect(revokeObjectURL).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("セッション切替時のタイムラインスクロール位置保持", () => {
+    function makeTurnEvents(sessionId: string, count: number): PersistedSessionEvent[] {
+      const events: PersistedSessionEvent[] = [];
+      let seq = 1;
+      for (let i = 1; i <= count; i += 1) {
+        const turnId = `t${i}`;
+        events.push({ seq_id: seq++, session_id: sessionId, created_at_ms: seq, event: { kind: "user_message", turn_id: turnId, content: `${sessionId}:質問-${i}` } });
+        events.push({ seq_id: seq++, session_id: sessionId, created_at_ms: seq, event: { kind: "turn_started", turn_id: turnId } });
+        events.push({ seq_id: seq++, session_id: sessionId, created_at_ms: seq, event: { kind: "text_delta", turn_id: turnId, delta: `${sessionId}:回答-${i}` } });
+        events.push({ seq_id: seq++, session_id: sessionId, created_at_ms: seq, event: { kind: "turn_finished", turn_id: turnId, stop_reason: "completed" } });
+      }
+      return events;
+    }
+
+    function setScrollMetrics(el: HTMLElement, scrollHeight: number, clientHeight: number, scrollTop?: number) {
+      Object.defineProperty(el, "scrollHeight", { configurable: true, value: scrollHeight });
+      Object.defineProperty(el, "clientHeight", { configurable: true, value: clientHeight });
+      if (scrollTop !== undefined) el.scrollTop = scrollTop;
+    }
+
+    async function mountSessionSwitcher(
+      eventsBySession: Record<string, PersistedSessionEvent[]>,
+      remountOnSwitch: boolean,
+    ) {
+      let switchSession!: (id: string) => void;
+      function Switcher() {
+        const [id, setId] = useState("s1");
+        switchSession = setId;
+        return remountOnSwitch ? (
+          <AgentSessionPanel key={id} sessionId={id} onTitle={() => {}} />
+        ) : (
+          <AgentSessionPanel sessionId={id} onTitle={() => {}} />
+        );
+      }
+      const mounted = await mountPanel(
+        {
+          "driver.list": () => ({
+            drivers: [{ driver_id: "claude-cli", display_name: "Claude Code", capabilities: {}, availability: { available: true } }],
+          }),
+          "session.list": () => ({
+            sessions: Object.keys(eventsBySession).map((id) => session(id, "claude-cli")),
+          }),
+          "session.events": (params) => {
+            const id = (params as { session_id: string }).session_id;
+            const evs = eventsBySession[id] ?? [];
+            return { session_id: id, events: evs, has_more: false, next_after_seq_id: evs.at(-1)?.seq_id ?? 0 };
+          },
+          "harness.list": () => ({ harnesses: [], providers: PROVIDERS }),
+          "provider.connections.list": () => ({ providers: CONNECTIONS, checked_at_ms: 1 }),
+          "glossary.settings.get": () => ({ annotations_enabled: false }),
+          "glossary.list": () => ({ entries: [] }),
+        },
+        <Switcher />,
+      );
+      return { ...mounted, switchSession };
+    }
+
+    it.each([
+      { label: "同一インスタンスの sessionId prop 変更", remountOnSwitch: false },
+      { label: "コンポーネント再マウント", remountOnSwitch: true },
+    ])("$label で途中位置までスクロールしたセッションへ復帰すると元の scrollTop と表示範囲が復元される", async ({ remountOnSwitch }) => {
+      const { switchSession } = await mountSessionSwitcher(
+        {
+          s1: makeTurnEvents("s1", 30),
+          s2: makeTurnEvents("s2", 6),
+        },
+        remountOnSwitch,
+      );
+
+      await screen.findByRole("button", { name: "以前の 6 件を表示" });
+      expect(document.querySelectorAll("article.turn")).toHaveLength(24);
+      const timelineBefore = document.querySelector<HTMLElement>(".timeline")!;
+      setScrollMetrics(timelineBefore, 1600, 400, 260);
+      fireEvent.scroll(timelineBefore);
+
+      // 別セッションへ切り替えると末尾表示になる
+      act(() => switchSession("s2"));
+      await screen.findByText("s2:質問-6");
+      const timelineS2 = document.querySelector<HTMLElement>(".timeline")!;
+      setScrollMetrics(timelineS2, 900, 400, 900);
+      fireEvent.scroll(timelineS2);
+
+      // 元のセッションへ戻すと scrollTop と 24 件の表示範囲がそのまま復元される
+      act(() => switchSession("s1"));
+      await screen.findByText("s1:質問-7");
+      const timelineAfter = document.querySelector<HTMLElement>(".timeline")!;
+      expect(timelineAfter.scrollTop).toBe(260);
+      expect(document.querySelectorAll("article.turn")).toHaveLength(24);
+      expect(screen.queryByText("s1:質問-6")).toBeNull();
+      expect(screen.getByRole("button", { name: "以前の 6 件を表示" })).toBeTruthy();
+    });
+
+    it("loadOlderItems で過去アイテムを展開した状態の往復で展開済み範囲と位置が維持される", async () => {
+      const { switchSession } = await mountSessionSwitcher(
+        {
+          s1: makeTurnEvents("s1", 30),
+          s2: makeTurnEvents("s2", 4),
+        },
+        true,
+      );
+
+      const loadOlderBtn = await screen.findByRole("button", { name: "以前の 6 件を表示" });
+      const timelineEl = document.querySelector<HTMLElement>(".timeline")!;
+      setScrollMetrics(timelineEl, 1200, 400, 120);
+      fireEvent.scroll(timelineEl);
+
+      // 過去 6 件を展開し、展開後の途中位置に留める
+      fireEvent.click(loadOlderBtn);
+      await screen.findByText("s1:質問-1");
+      expect(document.querySelectorAll("article.turn")).toHaveLength(30);
+      setScrollMetrics(timelineEl, 1800, 400, 340);
+      fireEvent.scroll(timelineEl);
+
+      // 別セッションへ切り替えて戻る
+      act(() => switchSession("s2"));
+      await screen.findByText("s2:質問-4");
+      act(() => switchSession("s1"));
+      await screen.findByText("s1:質問-1");
+
+      const timelineAfter = document.querySelector<HTMLElement>(".timeline")!;
+      expect(document.querySelectorAll("article.turn")).toHaveLength(30);
+      expect(screen.queryByRole("button", { name: /以前の .* 件を表示/ })).toBeNull();
+      expect(timelineAfter.scrollTop).toBe(340);
+    });
+
+    it("非表示中に新規イベントが到着した場合、途中閲覧中セッションは位置を維持し末尾滞在セッションは最新末尾へ追従する", async () => {
+      const { switchSession, store } = await mountSessionSwitcher(
+        {
+          s1: makeTurnEvents("s1", 30),
+          s2: makeTurnEvents("s2", 6),
+        },
+        false,
+      );
+
+      // s1 は途中位置までスクロール（stickToBottom = false）
+      await screen.findByRole("button", { name: "以前の 6 件を表示" });
+      const timelineEl = document.querySelector<HTMLElement>(".timeline")!;
+      setScrollMetrics(timelineEl, 1600, 400, 220);
+      fireEvent.scroll(timelineEl);
+
+      // s2 は末尾に滞在（stickToBottom = true）
+      act(() => switchSession("s2"));
+      await screen.findByText("s2:質問-6");
+      setScrollMetrics(timelineEl, 800, 400, 800);
+      fireEvent.scroll(timelineEl);
+
+      // s1 が非表示の間に新規ターンが到着
+      act(() => {
+        store.onEnvelope({ seq_id: 201, timestamp_ms: 201, event: { type: "agent_event", session_id: "s1", event: { kind: "user_message", turn_id: "t31", content: "s1:質問-31" } } });
+        store.onEnvelope({ seq_id: 202, timestamp_ms: 202, event: { type: "agent_event", session_id: "s1", event: { kind: "turn_started", turn_id: "t31" } } });
+        store.onEnvelope({ seq_id: 203, timestamp_ms: 203, event: { type: "agent_event", session_id: "s1", event: { kind: "text_delta", turn_id: "t31", delta: "s1:回答-31" } } });
+        store.onEnvelope({ seq_id: 204, timestamp_ms: 204, event: { type: "agent_event", session_id: "s1", event: { kind: "turn_finished", turn_id: "t31", stop_reason: "completed" } } });
+      });
+
+      // s1 に復帰すると、元の scrollTop=220 と先頭表示ターン（s1:質問-7）を維持しつつ新着分を含めて 25 件表示される
+      act(() => switchSession("s1"));
+      await screen.findByText("s1:質問-31");
+      expect(timelineEl.scrollTop).toBe(220);
+      expect(screen.getByText("s1:質問-7")).toBeTruthy();
+      expect(document.querySelectorAll("article.turn")).toHaveLength(25);
+
+      // s2 が非表示の間に新規ターンが到着し、scrollHeight が増える
+      act(() => {
+        store.onEnvelope({ seq_id: 205, timestamp_ms: 205, event: { type: "agent_event", session_id: "s2", event: { kind: "user_message", turn_id: "t7", content: "s2:質問-7" } } });
+        store.onEnvelope({ seq_id: 206, timestamp_ms: 206, event: { type: "agent_event", session_id: "s2", event: { kind: "turn_started", turn_id: "t7" } } });
+        store.onEnvelope({ seq_id: 207, timestamp_ms: 207, event: { type: "agent_event", session_id: "s2", event: { kind: "text_delta", turn_id: "t7", delta: "s2:回答-7" } } });
+        store.onEnvelope({ seq_id: 208, timestamp_ms: 208, event: { type: "agent_event", session_id: "s2", event: { kind: "turn_finished", turn_id: "t7", stop_reason: "completed" } } });
+      });
+      setScrollMetrics(timelineEl, 1100, 400);
+
+      // s2 に復帰すると末尾滞在のまま最新末尾（1100）へ追従する
+      act(() => switchSession("s2"));
+      await screen.findByText("s2:質問-7");
+      expect(timelineEl.scrollTop).toBe(1100);
+    });
+
+    it("セッション削除時にスクロールスナップショットが掃除される", async () => {
+      const { switchSession, emit } = await mountSessionSwitcher(
+        {
+          s1: makeTurnEvents("s1", 30),
+          s2: makeTurnEvents("s2", 4),
+        },
+        false,
+      );
+
+      await screen.findByRole("button", { name: "以前の 6 件を表示" });
+      const timelineEl = document.querySelector<HTMLElement>(".timeline")!;
+      setScrollMetrics(timelineEl, 1600, 400, 280);
+      fireEvent.scroll(timelineEl);
+
+      // s2 へ切り替えた後に s1 を削除する
+      act(() => switchSession("s2"));
+      await screen.findByText("s2:質問-4");
+      emit({ type: "session_deleted", session_id: "s1", workspace_id: "w1" });
+
+      // 同 ID のセッションが再作成された場合は過去スナップショットを引き継がず末尾表示になる
+      emit({ type: "session_updated", session: session("s1", "claude-cli") });
+      setScrollMetrics(timelineEl, 1500, 400, 0);
+      act(() => switchSession("s1"));
+      await screen.findByRole("button", { name: "以前の 6 件を表示" });
+      expect(timelineEl.scrollTop).toBe(1500);
     });
   });
 });
