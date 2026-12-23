@@ -91,11 +91,7 @@ function Pairing({ status }: { status: RemoteAccessStatusResult }) {
   const [pairing, setPairing] = useState<RemotePairingStartResult | null>(null);
   const [expired, setExpired] = useState(false);
   const action = useAction();
-  useEffect(() => {
-    if (!status.detected_rp_origins.includes(origin)) {
-      setOrigin(status.detected_rp_origins[0] ?? "");
-    }
-  }, [status.detected_rp_origins, origin]);
+  const effectiveOrigin = status.detected_rp_origins.includes(origin) ? origin : (status.detected_rp_origins[0] ?? "");
   if (status.auth_mode !== "loopback_token") {
     return (
       <Section title={t("remoteSettings.pairingTitle")}>
@@ -105,7 +101,7 @@ function Pairing({ status }: { status: RemoteAccessStatusResult }) {
   }
   const generate = () =>
     action.run(async () => {
-      const result = await store.startPairing(origin);
+      const result = await store.startPairing(effectiveOrigin);
       setExpired(false);
       setPairing(result);
     });
@@ -115,7 +111,7 @@ function Pairing({ status }: { status: RemoteAccessStatusResult }) {
         <p className="muted">{t("remoteSettings.noOrigins")}</p>
       ) : (
         <div className="rpwa-row">
-          <select aria-label={t("remoteSettings.rpOrigin")} value={origin} onChange={(e) => setOrigin(e.target.value)}>
+          <select aria-label={t("remoteSettings.rpOrigin")} value={effectiveOrigin} onChange={(e) => setOrigin(e.target.value)}>
             {status.detected_rp_origins.map((o) => (
               <option key={o} value={o}>
                 {o}
@@ -125,7 +121,7 @@ function Pairing({ status }: { status: RemoteAccessStatusResult }) {
           <button
             type="button"
             className="button primary"
-            disabled={action.pending || !origin}
+            disabled={action.pending || !effectiveOrigin}
             onClick={() => void generate()}
           >
             {t("remoteSettings.generateQr")}
