@@ -115,8 +115,31 @@ const expandButton = () => document.querySelector<HTMLButtonElement>(".inbox-det
 
 describe("TriageInboxView", () => {
   it("受信箱の説明内の動画をプレビューする", async () => {
-    await setup([attention("media", { description: "![動画](./demo.webm)" })]);
-    await waitFor(() => expect(detail().querySelector("video[controls]")?.getAttribute("src")).toMatch(/^blob:/));
+    const { resolved } = await setup([attention("media", { description: "![動画](./demo.webm)" })]);
+    await waitFor(() => expect(detail().querySelector("video:not([controls])")?.getAttribute("src")).toMatch(/^blob:/));
+    const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    fireEvent.click(detail().querySelector(".rm-media-thumb")!);
+    expect(screen.getByRole("dialog").querySelector("video[controls]")).toBeTruthy();
+    await press("y");
+    await press("n");
+    expect(resolved).toEqual([]);
+    await press("Escape");
+    pause.mockRestore();
+    await press("y");
+    expect(resolved).toHaveLength(1);
+  });
+
+  it("選択肢内の画像の拡大・背景クリック・数字キーで回答しない", async () => {
+    const { resolved } = await setup([attention("choice", {
+      kind: "clarification_question",
+      options: [{ option_id: "a", label: "候補", description: "![図](https://example.org/a.png)", tone: "neutral" }],
+    })]);
+    const image = await within(detail()).findByAltText("図");
+    expect(image.closest("button.attention-button")).toBeTruthy();
+    fireEvent.click(image);
+    await press("1");
+    fireEvent.click(screen.getByRole("dialog"));
+    expect(resolved).toEqual([]);
   });
 
   it("詳細の段落、番号付きリスト、強調、コードと改行を保持する", async () => {

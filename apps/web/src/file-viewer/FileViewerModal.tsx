@@ -367,6 +367,7 @@ export function FileViewerModal({
       // IME 変換中の Escape / Enter 等は変換操作として入力欄へ任せる。
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
+        if (document.querySelector("[data-media-lightbox-root]")) return;
         // 子のコンテキストメニュー（ツリー・プレビュー内リンク）は自身の Escape 処理で閉じる。
         if (menu || document.querySelector(".nx-context-menu")) return;
         // ファイルビューアから開いた統合ブラウザーは自身の Escape 処理で閉じる。

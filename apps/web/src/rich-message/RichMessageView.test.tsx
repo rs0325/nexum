@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
+import FileViewerModal from "../file-viewer/FileViewerModal";
 import {
   resetPromptSettingsForTests,
   setDefaultMessageViewMode,
@@ -343,12 +344,28 @@ describe("RichMessageView", () => {
     const { container, unmount } = render(
       <RichMessageView text={"![動画](./a.mp4)\n\n[録画](./b.mp4)\n\n![外部](https://example.org/movie.mp4)"} previewImage={previewImage} />,
     );
-    await waitFor(() => expect(container.querySelectorAll("video[controls]")).toHaveLength(2));
+    const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    await waitFor(() => expect(container.querySelectorAll("video:not([controls])")).toHaveLength(2));
+    expect(container.querySelectorAll(".rm-media-play-overlay")).toHaveLength(2);
+    const thumb = container.querySelector("video")!;
+    fireEvent.loadedMetadata(thumb);
+    expect(thumb.currentTime).toBe(0.001);
+    fireEvent.click(thumb);
+    const player = screen.getByRole("dialog").querySelector("video[controls]");
+    expect(player?.getAttribute("src")).toBe(thumb.src);
+    fireEvent.click(player!);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.querySelector("video[controls]")).toBeNull();
+    expect(pause).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(thumb.parentElement);
+    fireEvent.click(thumb);
     expect(container.querySelector("a[href='https://example.org/movie.mp4']")).toBeTruthy();
     expect(container.querySelector("img")).toBeNull();
     expect(previewImage).toHaveBeenCalledTimes(2);
     const urls = Array.from(container.querySelectorAll("video"), (v) => v.src);
     unmount();
+    expect(pause).toHaveBeenCalledTimes(2);
+    expect(document.querySelector("[data-media-lightbox-root]")).toBeNull();
     for (const url of urls) expect(revoke).toHaveBeenCalledWith(url);
     revoke.mockRestore();
   });
@@ -412,9 +429,87 @@ describe("RichMessageView", () => {
     const extImg = container.querySelector("img[src='https://example.com/logo.png']");
     expect(extImg).toBeTruthy();
     expect(extImg?.getAttribute("referrerpolicy")).toBe("no-referrer");
+    expect(extImg?.getAttribute("loading")).toBe("lazy");
+    expect(container.querySelectorAll(".is-image .rm-media-thumb-img")).toHaveLength(2);
+    const trigger = container.querySelector(".rm-media-thumb")!;
+    const overflow = document.body.style.overflow;
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const dialog = screen.getByRole("dialog", { name: "ローカル図" });
+    expect(dialog.querySelector("img")?.getAttribute("src")).toBe("blob:nexum-test-1");
+    expect(document.body.style.overflow).toBe("hidden");
+    const [copy, close] = within(dialog).getAllByRole("button");
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: "Tab" });
+    expect(document.activeElement).toBe(copy);
+    fireEvent.keyDown(copy, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(window, { key: "Escape", keyCode: 229 });
+    expect(dialog.isConnected).toBe(true);
+    fireEvent.click(close);
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+    expect(document.body.style.overflow).toBe(overflow);
+    fireEvent.keyDown(extImg!.parentElement!, { key: " " });
+    const image = screen.getByRole("dialog").querySelector("img")!;
+    expect(image.getAttribute("referrerpolicy")).toBe("no-referrer");
+    expect(image.getAttribute("loading")).toBe("lazy");
+    fireEvent.click(image);
+    fireEvent.click(document.querySelector(".rm-lightbox-stage")!);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(previewImage).toHaveBeenCalledTimes(1);
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
 
     unmount();
     expect(revokeObjectUrlSpy).toHaveBeenCalledWith("blob:nexum-test-1");
+  });
+
+  it("画像と動画の各記法でローカルパスのコピー、ビューア起動、右クリックを提供する", async () => {
+    const onOpenFile = vi.fn();
+    const previewImage = vi.fn(async (path: string) => ({
+      mime_type: path.endsWith(".png") ? "image/png" : "video/mp4", data_base64: "AQ==", byte_length: 1,
+    }));
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const { container } = render(
+      <LinkActionContext.Provider value={{ onOpenFile }}>
+        <RichMessageView text={"![](./a.png)\n\n[動画](./b.mp4)\n\n./c.mp4"} previewImage={previewImage} />
+      </LinkActionContext.Provider>,
+    );
+    await waitFor(() => expect(container.querySelectorAll(".rm-media-thumb")).toHaveLength(3));
+    expect(container.querySelector(".rm-local-image-caption")?.textContent).toBe("a.png");
+    const thumbs = container.querySelectorAll(".rm-media-thumb");
+    for (const [i, path] of ["./a.png", "./b.mp4", "./c.mp4"].entries()) {
+      fireEvent.click(thumbs[i]);
+      const dialog = within(screen.getByRole("dialog"));
+      await act(async () => fireEvent.click(dialog.getByRole("button", { name: "フルパスをコピー" })));
+      expect(writeTextMock).toHaveBeenLastCalledWith(path);
+      fireEvent.click(dialog.getByRole("button", { name: "ファイルビューア" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(onOpenFile).toHaveBeenLastCalledWith({ path });
+    }
+    fireEvent.contextMenu(thumbs[0]);
+    expect(screen.getByRole("menu")).toBeTruthy();
+  });
+
+  it("Markdown の画像を開いたときは最初の Escape でファイルビューアを閉じない", async () => {
+    const onClose = vi.fn();
+    const rpc = (async (method: string) => method === "fs.list_dir"
+      ? { entries: [], root_path: "/repo", relative_path: "", current_path: "/repo" }
+      : {
+          resolved_path: "/repo/doc.md", relative_path: "doc.md", root_path: "/repo", file_name: "doc.md",
+          byte_length: 32, is_binary: false, truncated: false, content_kind: "utf8_text",
+          content: "![図](https://example.org/a.png)",
+        }) as RpcCaller;
+    render(<FileViewerModal rpc={rpc} workspaceId="w" sessionId="s" workspaceRoot="/repo"
+      initialTarget={{ path: "/repo/doc.md" }} onClose={onClose} />);
+    fireEvent.click(await screen.findByRole("button", { name: "プレビュー" }));
+    fireEvent.click(await screen.findByAltText("図"));
+    expect(document.querySelector("[data-media-lightbox-root]")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.querySelector("[data-media-lightbox-root]")).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
   });
 
   it("辞書 renderText を本文のみに適用し、インラインコード・コードブロック・CSV・HTML 内には一切適用しない", () => {

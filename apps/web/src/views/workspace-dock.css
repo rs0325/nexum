@@ -296,6 +296,19 @@
   background: color-mix(in srgb, var(--nx-surface) calc(var(--nx-assistant-card-opacity, 1) * 100%), transparent);
 }
 
+.message-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.message-attachments .rm-local-image-figure {
+  margin: 0;
+  max-width: 100%;
+}
+
 .message-role {
   display: flex;
   align-items: center;
