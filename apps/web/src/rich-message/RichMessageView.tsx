@@ -44,6 +44,7 @@ import {
   type FileLinkTarget,
 } from "../file-viewer/fileLinkParser";
 import {
+  classifyImageSource,
   copyToClipboard,
   extractTableData,
   markdownToPlainText,
@@ -525,6 +526,21 @@ export const RichMessageView = memo(function RichMessageView({
     };
   };
 
+  const renderMedia = (key: string, src: string, alt?: string) => {
+    const source = classifyImageSource(src);
+    const handlers = source.kind === "local" ? fileHandlers({ path: source.path }) : {};
+    return (
+      <LocalImagePreview
+        key={key}
+        src={src}
+        alt={alt}
+        previewImage={previewImage}
+        onOpenInFileViewer={handlers.onOpen}
+        onContextMenu={handlers.onContextMenu}
+      />
+    );
+  };
+
   const activeMode: MessageViewMode =
     modeOverride ?? defaultMode ?? promptSettings.defaultMessageViewMode;
 
@@ -555,7 +571,7 @@ export const RichMessageView = memo(function RichMessageView({
             const textToken = token as Tokens.Text;
             if (inlineTokens.length === 1 && VIDEO_PATH.test(textToken.text) && !/\s/.test(textToken.text)
               && parseLinkTarget(textToken.text).kind === "file") {
-              return <LocalImagePreview key={key} src={textToken.text} previewImage={previewImage} />;
+              return renderMedia(key, textToken.text);
             }
             if (textToken.tokens && textToken.tokens.length > 0) {
               return (
@@ -665,7 +681,7 @@ export const RichMessageView = memo(function RichMessageView({
             }
             if (classified.kind === "file") {
               if (inlineTokens.length === 1 && VIDEO_PATH.test(classified.target.path)) {
-                return <LocalImagePreview key={key} src={classified.target.path} alt={link.text} previewImage={previewImage} />;
+                return renderMedia(key, classified.target.path, link.text);
               }
               return (
                 <FileChipLink
@@ -684,14 +700,7 @@ export const RichMessageView = memo(function RichMessageView({
           }
           case "image": {
             const image = token as Tokens.Image;
-            return (
-              <LocalImagePreview
-                key={key}
-                src={image.href}
-                alt={image.text}
-                previewImage={previewImage}
-              />
-            );
+            return renderMedia(key, image.href, image.text);
           }
           case "html":
             // 生 HTML は必ずエスケープ済みテキストとして描画する。

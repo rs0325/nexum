@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
 import type { FsPreviewImageResult } from "@nexum/rpc-types";
 import { Icon } from "../components/icons";
 import { useNearViewport } from "../syntax/syntaxHighlighter";
@@ -7,6 +9,8 @@ import { classifyImageSource, copyToClipboard } from "./clipboardFormatters";
 export interface LocalImagePreviewProps {
   src: string;
   alt?: string;
+  onOpenInFileViewer?: () => void;
+  onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
   previewImage?: (path: string) => Promise<FsPreviewImageResult>;
 }
 
@@ -47,7 +51,14 @@ export function LocalImagePreview(props: LocalImagePreviewProps) {
   return <MediaPreview key={props.src} {...props} />;
 }
 
-function MediaPreview({ src, alt, previewImage }: LocalImagePreviewProps) {
+function fileNameFromPath(path: string) {
+  return path.split(/[\\/]/).pop() || path;
+}
+
+function MediaPreview({ src, alt, previewImage, onOpenInFileViewer, onContextMenu }: LocalImagePreviewProps) {
+  const { t, i18n } = useTranslation();
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const triggerRef = useRef<HTMLSpanElement>(null);
   const [observe, ready] = useNearViewport();
   const classified = useMemo(() => classifyImageSource(src), [src]);
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
@@ -109,36 +120,81 @@ function MediaPreview({ src, alt, previewImage }: LocalImagePreviewProps) {
     );
   }
 
-  if (classified.kind === "external") {
-    if (VIDEO_PATH.test(new URL(classified.src).pathname)) {
-      return <a className="rm-link" href={classified.src} rel="noreferrer">{alt || classified.src}</a>;
-    }
-    return (
-      <img
-        className="rm-image"
-        src={classified.src}
-        alt={alt ?? ""}
-        loading="lazy"
-        referrerPolicy="no-referrer"
-      />
-    );
+  const external = classified.kind === "external";
+  const path = external ? classified.src : classified.path;
+  if (external && VIDEO_PATH.test(new URL(path).pathname)) {
+    return <a className="rm-link" href={path} rel="noreferrer">{alt || path}</a>;
   }
 
-  if (objectUrl) {
+  const url = external ? path : objectUrl;
+  if (url) {
+    const label = alt?.trim() || fileNameFromPath(path);
+    const action = i18n.resolvedLanguage === "ja"
+      ? (video ? "動画を再生" : "画像を拡大")
+      : (video ? "Play video" : "Enlarge image");
+    const open = (event: React.SyntheticEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setLightboxOpen(true);
+    };
     return (
-      <span className="rm-local-image-figure" data-local-image="loaded">
-        {video ? (
-          <video className="rm-image" src={objectUrl} controls preload="metadata" aria-label={alt || classified.path} />
-        ) : (
-          <img className="rm-image" src={objectUrl} alt={alt ?? classified.path} />
+      <span className="rm-local-image-figure" data-local-image={external ? undefined : "loaded"}>
+        <span
+          ref={triggerRef}
+          role="button"
+          tabIndex={0}
+          className={video ? "rm-media-thumb is-video" : "rm-media-thumb is-image"}
+          aria-label={action + ": " + label}
+          onContextMenu={onContextMenu}
+          onClick={open}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") open(event);
+          }}
+        >
+          {video ? (
+            <>
+              <video
+                className="rm-image rm-media-thumb-video"
+                src={url}
+                muted playsInline preload="metadata" tabIndex={-1}
+                onLoadedMetadata={({ currentTarget: media }) => {
+                  if (media.currentTime === 0) {
+                    // WebKit で先頭フレームを表示する。シーク不可の場合はそのままにする。
+                    try { media.currentTime = 0.001; } catch {}
+                  }
+                }}
+              />
+              <span className="rm-media-play-overlay">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <polygon points="8,5 19,12 8,19" fill="currentColor" />
+                </svg>
+              </span>
+            </>
+          ) : (
+            <img className="rm-image rm-media-thumb-img" src={url} alt={alt ?? label}
+              loading={external ? "lazy" : undefined} referrerPolicy={external ? "no-referrer" : undefined} />
+          )}
+        </span>
+        {!external && <span className="rm-local-image-caption mono" title={path}>{label}</span>}
+        {lightboxOpen && createPortal(
+          <MediaLightbox
+            url={url} path={path} label={label} video={video} external={external}
+            onOpenInFileViewer={onOpenInFileViewer}
+            onClose={() => {
+              setLightboxOpen(false);
+              if (triggerRef.current?.isConnected) triggerRef.current.focus({ preventScroll: true });
+            }}
+          />,
+          document.body,
         )}
-        <span className="rm-local-image-caption mono">{classified.path}</span>
       </span>
     );
   }
 
-  const handleCopyPath = async () => {
-    const ok = await copyToClipboard(classified.path);
+  const handleCopyPath = async (event: React.SyntheticEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const ok = await copyToClipboard(path);
     if (ok) {
       setCopiedPath(true);
       window.setTimeout(() => setCopiedPath(false), 1500);
@@ -146,18 +202,111 @@ function MediaPreview({ src, alt, previewImage }: LocalImagePreviewProps) {
   };
 
   return (
-    <span ref={observe} className="rm-local-image-card" data-local-image={loading ? "loading" : failed ? "error" : "fallback"}>
+    <span ref={observe} className="rm-local-image-card" onContextMenu={onContextMenu}
+      data-local-image={loading ? "loading" : failed ? "error" : "fallback"}>
       <Icon name="image" />
-      <span className="rm-local-image-label">{alt || classified.path}</span>
-      <span className="rm-local-image-path mono">{classified.path}</span>
-      <button
-        type="button"
+      <span className="rm-local-image-label">{alt || path}</span>
+      <span className="rm-local-image-path mono">{path}</span>
+      <span
+        role="button"
+        tabIndex={0}
+        aria-label={t("linkMenu.copyFullPath")}
         className="rm-action-btn"
-        onClick={() => void handleCopyPath()}
-        title={classified.path}
+        onClick={handleCopyPath}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") void handleCopyPath(event);
+        }}
+        title={path}
       >
         <Icon name={copiedPath ? "check" : "copy"} />
-      </button>
+      </span>
     </span>
+  );
+}
+
+function MediaLightbox({ url, path, label, video, external, onClose, onOpenInFileViewer }: {
+  url: string;
+  path: string;
+  label: string;
+  video: boolean;
+  external: boolean;
+  onClose: () => void;
+  onOpenInFileViewer?: () => void;
+}) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  useEffect(() => {
+    const media = videoRef.current;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      media?.pause();
+      document.body.style.overflow = overflow;
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        onClose();
+      } else if (event.key === "Tab" && dialog.current) {
+        const items = dialog.current.querySelectorAll<HTMLElement>("button, video[controls]");
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (!dialog.current.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first).focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleKey, true);
+    return () => window.removeEventListener("keydown", handleKey, true);
+  }, [onClose]);
+
+  return (
+    <div className="rm-lightbox-backdrop" data-media-lightbox-root="true" onClick={(event) => {
+      event.stopPropagation();
+      onClose();
+    }}>
+      <div ref={dialog} className="rm-lightbox-dialog" role="dialog" aria-modal="true" aria-label={label}>
+        <div className="rm-lightbox-header" onClick={(event) => event.stopPropagation()}>
+          <div className="rm-lightbox-info">
+            <strong>{label}</strong>
+            <span className="rm-lightbox-path mono" title={path}>{path}</span>
+          </div>
+          <button type="button" aria-label={t(external ? "linkMenu.copyLink" : "linkMenu.copyFullPath")}
+            onClick={async () => setCopied(await copyToClipboard(path))}>
+            <Icon name={copied ? "check" : "copy"} />
+          </button>
+          {onOpenInFileViewer && (
+            <button type="button" aria-label={t("fileViewer.title")} onClick={() => {
+              onClose();
+              onOpenInFileViewer();
+            }}>
+              <Icon name="externalLink" />
+            </button>
+          )}
+          <button type="button" autoFocus aria-label={t("common.close")} onClick={onClose}>
+            <Icon name="x" />
+          </button>
+        </div>
+        <div className="rm-lightbox-stage">
+          {video ? (
+            <video ref={videoRef} className="rm-lightbox-media" src={url} controls autoPlay playsInline
+              aria-label={label} onClick={(event) => event.stopPropagation()} />
+          ) : (
+            <img className="rm-lightbox-media" src={url} alt={label} onClick={(event) => event.stopPropagation()}
+              loading={external ? "lazy" : undefined} referrerPolicy={external ? "no-referrer" : undefined} />
+          )}
+        </div>
+      </div>
+    </div>
   );
 }

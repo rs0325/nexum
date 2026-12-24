@@ -277,8 +277,13 @@ describe("AgentSessionPanel", () => {
     });
     await screen.findByAltText("a.png");
     expect(preview).toHaveBeenCalledWith(expect.objectContaining({ path: "C:\\docs\\a.png" }));
-    await waitFor(() => expect(document.querySelector('[data-role="user"] video[controls]')).toBeTruthy());
-    expect(screen.getByText("c.txt")).toBeTruthy();
+    const group = screen.getByText("c.txt").closest(".message-attachments")!;
+    await waitFor(() => expect(group.querySelector("video:not([controls])")).toBeTruthy());
+    expect(group.children).toHaveLength(2);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    fireEvent.click(group.querySelector(".rm-media-thumb")!);
+    expect(screen.getByRole("dialog", { name: "b.mp4" }).querySelector("video[controls]")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
   });
 
   it("送信済みプロンプトを個別に折りたたみ、1 行要約を出してもコピー・編集は開閉に影響しない", async () => {

@@ -14,6 +14,7 @@ import {
   startTransition,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -105,7 +106,7 @@ import {
 } from "../model-meta/modelMeta";
 import { RichMessageView } from "../rich-message";
 import { LocalImagePreview, VIDEO_PATH } from "../rich-message/LocalImagePreview";
-import { copyToClipboard } from "../rich-message/clipboardFormatters";
+import { classifyImageSource, copyToClipboard } from "../rich-message/clipboardFormatters";
 import { LinkActionContext, UserMessageBody, type LinkActionContextValue } from "../rich-message/RichMessageView";
 import { COMPACT, measure } from "../rich-message/messageWindow";
 import type { PaneActions, SessionShellActions } from "../views/dockTypes";
@@ -516,6 +517,7 @@ function UserMessage({
   initialOpen?: boolean;
 }) {
   const { t } = useTranslation();
+  const linkActions = useContext(LinkActionContext);
   const [open, setOpen] = useCollapseState(collapseCommand, initialOpen);
   const bodyId = useId();
   const [copied, setCopied] = useState<boolean | null>(null);
@@ -579,15 +581,28 @@ function UserMessage({
       </div>
       <Collapsible open={open} id={bodyId} lazy>
         {hasText && <UserMessageBody text={text} />}
-        {attachments?.map((file) => {
-          const path = file.staged_path;
-          const media = file.kind === "image" || file.mime_type?.startsWith("video/") || VIDEO_PATH.test(path);
-          return path && media && file.kind !== "directory" ? (
-            <LocalImagePreview key={file.attachment_id} src={path} alt={file.display_name} previewImage={previewImage} />
-          ) : (
-            <span key={file.attachment_id} className="rm-file-chip" title={path}>{file.display_name}</span>
-          );
-        })}
+        {!!attachments?.length && (
+          <div className="message-attachments">
+            {attachments.map((file) => {
+              const path = file.staged_path;
+              const media = file.kind === "image" || file.mime_type?.startsWith("video/") || VIDEO_PATH.test(path);
+              if (!path || !media || file.kind === "directory") {
+                return <span key={file.attachment_id} className="rm-file-chip" title={path}>{file.display_name}</span>;
+              }
+              const source = classifyImageSource(path);
+              const openFile = linkActions?.onOpenFile;
+              return (
+                <LocalImagePreview
+                  key={file.attachment_id}
+                  src={path}
+                  alt={file.display_name}
+                  previewImage={previewImage}
+                  onOpenInFileViewer={openFile && source.kind === "local" ? () => openFile({ path: source.path }) : undefined}
+                />
+              );
+            })}
+          </div>
+        )}
       </Collapsible>
     </div>
   );
