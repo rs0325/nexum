@@ -2496,3 +2496,256 @@ async fn member_keychain_blocking_does_not_block_startup_and_connects_after_rele
     member2.wait().await.expect("stop member2");
     pc1.shutdown().await;
 }
+
+// =============================================================================
+// Test: 異構成ピア間のプロバイダ・モデル同期、秘匿境界、3台 Hub リレー、リアルタイム伝播
+// =============================================================================
+
+#[tokio::test]
+async fn peer_provider_connections_sync_redacts_secrets_relays_three_peers_and_propagates_updates()
+{
+    let pc1 = TestDaemon::start().await;
+    let pc2 = TestDaemon::start().await;
+    let pc3 = TestDaemon::start().await;
+
+    // PC2 だけ OpenAI API キーを設定し、さらにローカルパス・endpoint_override を設定する（PC1/PC3 には未設定）
+    let _: Value = pc2
+        .rpc(
+            "secret.set_provider_key",
+            json!({
+                "provider_id": "openai",
+                "api_key": "sk-test-peer-only-key-0001"
+            }),
+        )
+        .await;
+    let _: Value = pc2
+        .rpc(
+            "provider.connections.update",
+            json!({
+                "provider_id": "openai",
+                "enabled": true,
+                "endpoint_override": "https://api.openai.com/v1"
+            }),
+        )
+        .await;
+
+    // PC1 がグループ作成、PC2 と PC3 が参加（3台 Hub リレー構成）
+    let pc1_status: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Model Sync Group",
+                "display_name": "PC1-Hub",
+                "public_url": pc1.base_url(),
+                "enable_lan_listener": false
+            }),
+        )
+        .await;
+    let pc1_id = pc1_status.local_peer.peer_id.clone();
+
+    let invite2: PeerGroupCreateInviteResult = pc1.rpc("peer_group.create_invite", json!({})).await;
+    let pc2_status: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "invite_uri": invite2.invite_uri,
+                "display_name": "PC2-OpenAI"
+            }),
+        )
+        .await;
+    let pc2_id = pc2_status.local_peer.peer_id.clone();
+
+    // PC3 の WS イベントストリームを参加前から購読し、MembersSync -> Snapshot 到着順を検証する
+    let (mut pc3_ws, _) = tokio_tungstenite::connect_async(pc3.ws_url())
+        .await
+        .expect("connect pc3 ws");
+
+    let invite3: PeerGroupCreateInviteResult = pc1.rpc("peer_group.create_invite", json!({})).await;
+    let _pc3_status: PeerGroupStatusResult = pc3
+        .rpc(
+            "peer_group.join",
+            json!({
+                "invite_uri": invite3.invite_uri,
+                "display_name": "PC3-Viewer"
+            }),
+        )
+        .await;
+
+    // PC3 側で、PC2 をメンバーとして含む PeerGroupChanged（MembersSync 由来）が
+    // PC2 の PeerSnapshotSynced より先に到着し、provider_connections 付き初回同期が欠落しないこと
+    let mut saw_pc2_member = false;
+    let mut saw_pc2_snapshot_with_providers = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(remaining, pc3_ws.next()).await else {
+            break;
+        };
+        let WsMessage::Text(text) = msg else {
+            continue;
+        };
+        let Ok(env) = serde_json::from_str::<WsServerEnvelope>(&text) else {
+            continue;
+        };
+        match env.event {
+            DaemonEvent::PeerGroupChanged { members, .. } => {
+                if members.iter().any(|m| m.peer_id == pc2_id) {
+                    saw_pc2_member = true;
+                }
+            }
+            DaemonEvent::PeerSnapshotSynced {
+                peer_id,
+                provider_connections,
+                ..
+            } if peer_id == pc2_id => {
+                assert!(
+                    saw_pc2_member,
+                    "PeerGroupChanged (MembersSync) containing pc2 must arrive before pc2 PeerSnapshotSynced"
+                );
+                if provider_connections
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|p| p.provider_id == "openai" && p.usable))
+                {
+                    saw_pc2_snapshot_with_providers = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_pc2_member && saw_pc2_snapshot_with_providers,
+        "PC3 must observe MembersSync before pc2 provider_connections Snapshot"
+    );
+
+    // 1. PC1（Hub）および PC3（Hub リレー先）の双方へ PC2 の provider_connections（openai usable=true）が同期されること
+    for (label, node) in [("PC1-Hub", &pc1), ("PC3-Relay", &pc3)] {
+        wait_until(Duration::from_secs(10), || async {
+            let st: PeerGroupStatusResult = node.rpc("peer_group.status", json!({})).await;
+            let Some(map) = st.peer_provider_connections else {
+                return false;
+            };
+            let Some(pc2_providers) = map.get(&pc2_id) else {
+                return false;
+            };
+            pc2_providers
+                .iter()
+                .any(|p| p.provider_id == "openai" && p.enabled && p.usable && p.has_api_key)
+        })
+        .await;
+
+        let st: PeerGroupStatusResult = node.rpc("peer_group.status", json!({})).await;
+        let map = st
+            .peer_provider_connections
+            .expect("peer_provider_connections must be present");
+        let pc2_providers = map.get(&pc2_id).expect("pc2 providers must be synced");
+        let openai = pc2_providers
+            .iter()
+            .find(|p| p.provider_id == "openai")
+            .expect("openai view");
+        assert!(
+            !openai.available_models.is_empty(),
+            "{label}: openai available_models must be synced"
+        );
+        // 秘匿境界: endpoint_override・ローカルパス・update_supported が漏洩しないこと
+        for view in pc2_providers {
+            assert_eq!(
+                view.endpoint_override, None,
+                "{label}: endpoint_override leaked"
+            );
+            assert_eq!(
+                view.resolved_binary_path, None,
+                "{label}: resolved_binary_path leaked"
+            );
+            assert_eq!(
+                view.binary_path_override, None,
+                "{label}: binary_path_override leaked"
+            );
+            assert_eq!(
+                view.home_dir_override, None,
+                "{label}: home_dir_override leaked"
+            );
+            assert_eq!(
+                view.default_home_dir, None,
+                "{label}: default_home_dir leaked"
+            );
+            assert!(
+                !view.update_supported,
+                "{label}: update_supported must be false"
+            );
+            assert_eq!(
+                view.update_command_label, None,
+                "{label}: update_command_label leaked"
+            );
+        }
+        // PC1 自身のローカル状態が自端末キーとして peer_provider_connections へ混入しないこと
+        assert!(
+            !map.contains_key(&st.local_peer.peer_id),
+            "{label}: self peer_id must not appear in peer_provider_connections"
+        );
+    }
+
+    // PC2 側からも PC1（Hub）の provider_connections が同期されていること
+    wait_until(Duration::from_secs(10), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.peer_provider_connections
+            .as_ref()
+            .and_then(|m| m.get(&pc1_id))
+            .is_some_and(|list| !list.is_empty())
+    })
+    .await;
+
+    // 2. PC2 で provider.connections.update(enabled=false) を実行すると PC1・PC3 へリアルタイム伝播すること
+    let _: Value = pc2
+        .rpc(
+            "provider.connections.update",
+            json!({
+                "provider_id": "openai",
+                "enabled": false
+            }),
+        )
+        .await;
+    for node in [&pc1, &pc3] {
+        wait_until(Duration::from_secs(10), || async {
+            let st: PeerGroupStatusResult = node.rpc("peer_group.status", json!({})).await;
+            st.peer_provider_connections
+                .as_ref()
+                .and_then(|m| m.get(&pc2_id))
+                .and_then(|list| list.iter().find(|p| p.provider_id == "openai"))
+                .is_some_and(|p| !p.enabled && !p.usable)
+        })
+        .await;
+    }
+
+    // 3. PC2 で再有効化 + API キー削除（secret.delete_provider_key）がリアルタイム伝播すること
+    let _: Value = pc2
+        .rpc(
+            "provider.connections.update",
+            json!({
+                "provider_id": "openai",
+                "enabled": true
+            }),
+        )
+        .await;
+    let _: Value = pc2
+        .rpc(
+            "secret.delete_provider_key",
+            json!({
+                "provider_id": "openai"
+            }),
+        )
+        .await;
+    wait_until(Duration::from_secs(10), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.peer_provider_connections
+            .as_ref()
+            .and_then(|m| m.get(&pc2_id))
+            .and_then(|list| list.iter().find(|p| p.provider_id == "openai"))
+            .is_some_and(|p| p.enabled && !p.has_api_key && !p.usable)
+    })
+    .await;
+
+    pc3.shutdown().await;
+    pc2.shutdown().await;
+    pc1.shutdown().await;
+}

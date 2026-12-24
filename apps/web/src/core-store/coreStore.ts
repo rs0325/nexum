@@ -215,6 +215,8 @@ export interface CoreState {
   peerSessions: Record<string, PeerSessionRecord>;
   /** `peer_id` ごとのピアで利用可能なドライバー。 */
   peerDriversByPeer: Record<string, DriverDescriptor[]>;
+  /** `peer_id` ごとのピアで同期されたプロバイダー接続一覧。 */
+  peerProvidersByPeer: Record<string, ProviderConnectionView[]>;
   /** スコープ付き `attention_id` ごとのピア要対応。 */
   peerAttentions: Record<string, PeerAttentionRecord>;
   /** 再接続時に `last_seq_id` として渡す、取りこぼしがないと確定した `seq_id`。 */
@@ -332,9 +334,16 @@ function emptyRemoteState(): Pick<
 
 function emptyPeerState(): Pick<
   CoreState,
-  "peerGroup" | "peerWorkspaces" | "peerSessions" | "peerDriversByPeer" | "peerAttentions"
+  "peerGroup" | "peerWorkspaces" | "peerSessions" | "peerDriversByPeer" | "peerProvidersByPeer" | "peerAttentions"
 > {
-  return { peerGroup: null, peerWorkspaces: {}, peerSessions: {}, peerDriversByPeer: {}, peerAttentions: {} };
+  return {
+    peerGroup: null,
+    peerWorkspaces: {},
+    peerSessions: {},
+    peerDriversByPeer: {},
+    peerProvidersByPeer: {},
+    peerAttentions: {},
+  };
 }
 
 export const PEER_ID_PREFIX = "peer::";
@@ -402,11 +411,21 @@ function keepPeers<T extends { peer_id: string }>(
 function applyPeerGroupStatus(state: CoreState, status: PeerGroupStatusResult): CoreState {
   const members = status.group ? status.members.filter((m) => !m.is_self && m.status !== "revoked") : [];
   const peers = new Set(members.map((m) => m.peer_id));
+  const providersByPeer = status.peer_provider_connections;
+  const peerProvidersByPeer: Record<string, ProviderConnectionView[]> = {};
+  if (providersByPeer) {
+    for (const m of members) {
+      if (m.status === "online" && providersByPeer[m.peer_id]) {
+        peerProvidersByPeer[m.peer_id] = providersByPeer[m.peer_id];
+      }
+    }
+  }
   return setPeerRecords(
     {
       ...state,
       peerGroup: status,
       peerDriversByPeer: Object.fromEntries(members.map((m) => [m.peer_id, m.drivers])),
+      peerProvidersByPeer,
     },
     {
       peerWorkspaces: keepPeers(status.peer_workspaces, (r) => r.workspace.workspace_id, peers),
@@ -428,26 +447,27 @@ function isActiveRemotePeer(state: CoreState, peerId: string): boolean {
   );
 }
 
+function resolvePeerTarget(
+  state: CoreState,
+  scopedId: string,
+  existingName?: string,
+  peerName?: string,
+): { peer_id: string; peer_name: string } | null {
+  const parsed = parsePeerScopedId(scopedId);
+  if (!parsed || !isActiveRemotePeer(state, parsed.peerId)) return null;
+  return { peer_id: parsed.peerId, peer_name: peerName ?? existingName ?? peerDisplayName(state, parsed.peerId) };
+}
+
 function upsertPeerSession(state: CoreState, session: SessionSummary, peerName?: string): CoreState {
-  const parsed = parsePeerScopedId(session.session_id);
-  if (!parsed || !isActiveRemotePeer(state, parsed.peerId)) return state;
-  const record: PeerSessionRecord = {
-    peer_id: parsed.peerId,
-    peer_name: peerName ?? state.peerSessions[session.session_id]?.peer_name ?? peerDisplayName(state, parsed.peerId),
-    session,
-  };
-  return setPeerRecords(state, { peerSessions: { ...state.peerSessions, [session.session_id]: record } });
+  const target = resolvePeerTarget(state, session.session_id, state.peerSessions[session.session_id]?.peer_name, peerName);
+  if (!target) return state;
+  return setPeerRecords(state, { peerSessions: { ...state.peerSessions, [session.session_id]: { ...target, session } } });
 }
 
 function upsertPeerAttention(state: CoreState, item: AttentionItem, peerName?: string): CoreState {
-  const parsed = parsePeerScopedId(item.attention_id);
-  if (!parsed || !isActiveRemotePeer(state, parsed.peerId)) return state;
-  const record: PeerAttentionRecord = {
-    peer_id: parsed.peerId,
-    peer_name: peerName ?? state.peerAttentions[item.attention_id]?.peer_name ?? peerDisplayName(state, parsed.peerId),
-    item,
-  };
-  return setPeerRecords(state, { peerAttentions: { ...state.peerAttentions, [item.attention_id]: record } });
+  const target = resolvePeerTarget(state, item.attention_id, state.peerAttentions[item.attention_id]?.peer_name, peerName);
+  if (!target) return state;
+  return setPeerRecords(state, { peerAttentions: { ...state.peerAttentions, [item.attention_id]: { ...target, item } } });
 }
 
 function omit<T>(record: Record<string, T>, key: string): Record<string, T> {
@@ -1324,29 +1344,34 @@ export class CoreStore implements SyncHandler {
             peer_workspaces: sameGroup ? Object.values(state.peerWorkspaces) : [],
             peer_sessions: sameGroup ? Object.values(state.peerSessions) : [],
             peer_attentions: sameGroup ? Object.values(state.peerAttentions) : [],
+            ...(sameGroup ? { peer_provider_connections: state.peerProvidersByPeer } : {}),
           }),
         );
       }
       case "peer_snapshot_synced": {
         if (!isActiveRemotePeer(state, event.peer_id)) return state;
-        const own = <T extends { peer_id: string }>(records: T[]) => records.filter((r) => r.peer_id === event.peer_id);
-        const others = <T extends { peer_id: string }>(records: Record<string, T>) =>
-          Object.entries(records).filter(([, r]) => r.peer_id !== event.peer_id);
+        const replacePeer = <T extends { peer_id: string }>(
+          prev: Record<string, T>,
+          incoming: T[],
+          key: (r: T) => string,
+        ) =>
+          Object.fromEntries([
+            ...Object.entries(prev).filter(([, r]) => r.peer_id !== event.peer_id),
+            ...incoming.filter((r) => r.peer_id === event.peer_id).map((r) => [key(r), r] as const),
+          ]);
         const next = setPeerRecords(
-          { ...state, peerDriversByPeer: { ...state.peerDriversByPeer, [event.peer_id]: event.drivers } },
           {
-            peerWorkspaces: Object.fromEntries([
-              ...others(state.peerWorkspaces),
-              ...own(event.workspaces).map((r) => [r.workspace.workspace_id, r] as const),
-            ]),
-            peerSessions: Object.fromEntries([
-              ...others(state.peerSessions),
-              ...own(event.sessions).map((r) => [r.session.session_id, r] as const),
-            ]),
-            peerAttentions: Object.fromEntries([
-              ...others(state.peerAttentions),
-              ...own(event.attentions).map((r) => [r.item.attention_id, r] as const),
-            ]),
+            ...state,
+            peerDriversByPeer: { ...state.peerDriversByPeer, [event.peer_id]: event.drivers },
+            peerProvidersByPeer:
+              event.provider_connections !== undefined
+                ? { ...state.peerProvidersByPeer, [event.peer_id]: event.provider_connections }
+                : omit(state.peerProvidersByPeer, event.peer_id),
+          },
+          {
+            peerWorkspaces: replacePeer(state.peerWorkspaces, event.workspaces, (r) => r.workspace.workspace_id),
+            peerSessions: replacePeer(state.peerSessions, event.sessions, (r) => r.session.session_id),
+            peerAttentions: replacePeer(state.peerAttentions, event.attentions, (r) => r.item.attention_id),
           },
         );
         return this.prunePeerSessions(state, next);

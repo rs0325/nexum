@@ -34,8 +34,9 @@ use nexum_contracts::{
     PeerGroupCreateInviteParams, PeerGroupCreateInviteResult, PeerGroupCreateParams,
     PeerGroupJoinParams, PeerGroupLeaveResult, PeerGroupRecord, PeerGroupRevokeMemberParams,
     PeerGroupRole, PeerGroupStatusResult, PeerGroupUpdateSettingsParams, PeerMemberStatus,
-    PeerMemberSummary, PeerSessionRecord, PeerWorkspaceRecord, SessionSummary, WorkspaceRecord,
-    format_peer_scoped_id, is_valid_peer_id, parse_peer_scoped_id, rpc_methods,
+    PeerMemberSummary, PeerSessionRecord, PeerWorkspaceRecord, ProviderConnectionView,
+    SessionSummary, WorkspaceRecord, format_peer_scoped_id, is_valid_peer_id, parse_peer_scoped_id,
+    rpc_methods,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::secrets::SecretString;
@@ -56,6 +57,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use url::{Host, Url};
 
+use crate::provider_connections::redact_view_for_peer;
 use crate::rpc::RpcError;
 use crate::{AppState, auth};
 
@@ -103,6 +105,8 @@ const MAX_JOIN_RESPONSE_MEMBERS: usize = 256;
 const MAX_CACHED_PEER_WORKSPACES: usize = 512;
 const MAX_CACHED_PEER_SESSIONS: usize = 2048;
 const MAX_CACHED_PEER_ATTENTIONS: usize = 2048;
+const MAX_CACHED_PEER_PROVIDERS: usize = 64;
+const MAX_CACHED_PEER_MODELS_PER_PROVIDER: usize = 256;
 /// `touch_peer_group_member_last_seen` の SQLite 書込スロットル間隔（20 秒）。
 const LAST_SEEN_TOUCH_INTERVAL_MS: u64 = 20_000;
 /// `POST /api/peer/join` の IP 別レート制限（60 秒あたり最大 10 回）。
@@ -145,6 +149,8 @@ pub(crate) enum PeerWireFrame {
         drivers: Vec<DriverDescriptor>,
         #[serde(default)]
         attentions: Vec<AttentionItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_connections: Option<Vec<ProviderConnectionView>>,
     },
     MembersSync {
         group: PeerGroupRecord,
@@ -202,6 +208,26 @@ struct CachedPeerSnapshot {
     sessions: Vec<SessionSummary>,
     drivers: Vec<DriverDescriptor>,
     attentions: Vec<AttentionItem>,
+    provider_connections: Option<Vec<ProviderConnectionView>>,
+}
+
+/// 受信したピアプロバイダー接続一覧へ秘匿と DoS 上限切り詰めを適用する。
+fn sanitize_peer_provider_connections(
+    providers: Option<Vec<ProviderConnectionView>>,
+) -> Option<Vec<ProviderConnectionView>> {
+    providers.map(|mut list| {
+        if list.len() > MAX_CACHED_PEER_PROVIDERS {
+            list.truncate(MAX_CACHED_PEER_PROVIDERS);
+        }
+        for view in &mut list {
+            redact_view_for_peer(view);
+            if view.available_models.len() > MAX_CACHED_PEER_MODELS_PER_PROVIDER {
+                view.available_models
+                    .truncate(MAX_CACHED_PEER_MODELS_PER_PROVIDER);
+            }
+        }
+        list
+    })
 }
 
 struct ActiveInvite {
@@ -328,6 +354,8 @@ pub struct PeerGroupManager {
     lan_listener: tokio::sync::Mutex<Option<LanListenerHandle>>,
     member_client: tokio::sync::Mutex<Option<MemberClientHandle>>,
     event_forwarder_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    provider_probe_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    provider_sync_notify: Arc<Notify>,
     shutdown_cancel: CancellationToken,
     connected_notify: Arc<Notify>,
 }
@@ -366,6 +394,8 @@ impl PeerGroupManager {
             lan_listener: tokio::sync::Mutex::new(None),
             member_client: tokio::sync::Mutex::new(None),
             event_forwarder_task: tokio::sync::Mutex::new(None),
+            provider_probe_task: tokio::sync::Mutex::new(None),
+            provider_sync_notify: Arc::new(Notify::new()),
             shutdown_cancel: CancellationToken::new(),
             connected_notify: Arc::new(Notify::new()),
         })
@@ -558,6 +588,51 @@ impl PeerGroupManager {
             }
         });
         *self.event_forwarder_task.lock().await = Some(handle);
+
+        // 3. プロバイダー接続キャッシュの単一フライト背景プローブ・ピア配信タスクを起動する。
+        let probe_state = Arc::clone(&state);
+        let probe_cancel = self.shutdown_cancel.clone();
+        let probe_notify = Arc::clone(&self.provider_sync_notify);
+        let probe_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = probe_cancel.cancelled() => break,
+                    _ = probe_notify.notified() => {
+                        if probe_cancel.is_cancelled() {
+                            break;
+                        }
+                        let Ok(Some(group)) = probe_state.storage.get_active_peer_group().await else {
+                            continue;
+                        };
+                        let _ = probe_state.provider_connections.list_connections().await;
+                        if probe_cancel.is_cancelled() {
+                            break;
+                        }
+                        probe_state
+                            .peer_group
+                            .broadcast_local_snapshot(&probe_state)
+                            .await;
+                        if group.role == PeerGroupRole::Owner {
+                            probe_state
+                                .peer_group
+                                .emit_peer_group_changed(&probe_state)
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
+        *self.provider_probe_task.lock().await = Some(probe_handle);
+
+        if matches!(state.storage.get_active_peer_group().await, Ok(Some(_)))
+            && state
+                .provider_connections
+                .peek_cached_for_peer()
+                .await
+                .is_none()
+        {
+            self.provider_sync_notify.notify_one();
+        }
     }
 
     /// デーモン終了時のグレースフル停止。
@@ -571,6 +646,10 @@ impl PeerGroupManager {
 
         let forwarder = self.event_forwarder_task.lock().await.take();
         if let Some(handle) = forwarder {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        }
+        let probe_task = self.provider_probe_task.lock().await.take();
+        if let Some(handle) = probe_task {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
     }
@@ -668,6 +747,7 @@ impl PeerGroupManager {
                 peer_workspaces: Vec::new(),
                 peer_sessions: Vec::new(),
                 peer_attentions: Vec::new(),
+                peer_provider_connections: None,
             });
         };
 
@@ -675,6 +755,24 @@ impl PeerGroupManager {
         let (peer_workspaces, peer_sessions, peer_attentions) = self
             .collect_scoped_remote_records(&local_peer.peer_id)
             .await;
+        let online_remote_ids: BTreeSet<&str> = members
+            .iter()
+            .filter(|m| !m.is_self && m.status == PeerMemberStatus::Online)
+            .map(|m| m.peer_id.as_str())
+            .collect();
+        let peer_provider_connections = {
+            let snapshots = self.remote_snapshots.read().await;
+            let mut map = BTreeMap::new();
+            for (peer_id, snap) in snapshots.iter() {
+                if peer_id == &local_peer.peer_id || !online_remote_ids.contains(peer_id.as_str()) {
+                    continue;
+                }
+                if let Some(providers) = &snap.provider_connections {
+                    map.insert(peer_id.clone(), providers.clone());
+                }
+            }
+            if map.is_empty() { None } else { Some(map) }
+        };
 
         let mut group_record = stored_group.to_contract_record();
         group_record.candidate_urls = match stored_group.role {
@@ -695,6 +793,7 @@ impl PeerGroupManager {
             peer_workspaces,
             peer_sessions,
             peer_attentions,
+            peer_provider_connections,
         })
     }
 
@@ -898,6 +997,10 @@ impl PeerGroupManager {
             .list_attention_items(None, None, None, 200)
             .await
             .unwrap_or_default();
+        let provider_connections = state.provider_connections.peek_cached_for_peer().await;
+        if provider_connections.is_none() {
+            self.provider_sync_notify.notify_one();
+        }
 
         PeerWireFrame::Snapshot {
             peer_id: local.peer_id,
@@ -906,6 +1009,7 @@ impl PeerGroupManager {
             sessions,
             drivers,
             attentions,
+            provider_connections,
         }
     }
 
@@ -916,8 +1020,8 @@ impl PeerGroupManager {
         let frame = self.build_local_snapshot_frame(state).await;
         match group.role {
             PeerGroupRole::Owner => {
-                self.broadcast_to_hub_peers(frame, None).await;
                 self.broadcast_members_sync(state).await;
+                self.broadcast_to_hub_peers(frame, None).await;
             }
             PeerGroupRole::Member => {
                 self.send_to_hub(frame).await;
@@ -1049,6 +1153,10 @@ impl PeerGroupManager {
             }
             DaemonEvent::WorkspaceUpdated { .. } | DaemonEvent::WorkspaceDeleted { .. } => {
                 self.broadcast_local_snapshot(state).await;
+            }
+            DaemonEvent::ProviderConnectionsChanged { .. } => {
+                // event_forwarder_task をブロックしないよう背景プローブへ通知のみ送る。
+                self.provider_sync_notify.notify_one();
             }
             _ => {}
         }
@@ -2354,7 +2462,9 @@ impl PeerGroupManager {
             mut sessions,
             drivers,
             mut attentions,
+            provider_connections,
         } = snapshot;
+        let provider_connections = sanitize_peer_provider_connections(provider_connections);
 
         if workspaces.len() > MAX_CACHED_PEER_WORKSPACES {
             warn!(
@@ -2418,6 +2528,7 @@ impl PeerGroupManager {
                 sessions,
                 drivers: drivers.clone(),
                 attentions,
+                provider_connections: provider_connections.clone(),
             },
         );
 
@@ -2432,6 +2543,7 @@ impl PeerGroupManager {
                     sessions: scoped_sessions,
                     drivers,
                     attentions: scoped_attentions,
+                    provider_connections,
                 },
             )
             .await;
@@ -2470,6 +2582,7 @@ impl PeerGroupManager {
                                 sessions: Vec::new(),
                                 drivers: Vec::new(),
                                 attentions: Vec::new(),
+                                provider_connections: None,
                             });
                     entry.peer_name = peer_name.to_owned();
                     if let Some(existing) = entry
@@ -2544,6 +2657,7 @@ impl PeerGroupManager {
                                 sessions: Vec::new(),
                                 drivers: Vec::new(),
                                 attentions: Vec::new(),
+                                provider_connections: None,
                             });
                     entry.peer_name = peer_name.to_owned();
                     if let Some(existing) = entry
@@ -3022,6 +3136,7 @@ impl PeerGroupManager {
                 sessions,
                 drivers,
                 attentions,
+                provider_connections,
             } => {
                 self.apply_remote_snapshot(
                     state,
@@ -3032,6 +3147,7 @@ impl PeerGroupManager {
                         sessions,
                         drivers,
                         attentions,
+                        provider_connections,
                     },
                 )
                 .await;
@@ -3555,7 +3671,10 @@ async fn handle_hub_peer_ws_connection(
         .touch_member_last_seen_throttled(&state, &group.group_id, &peer_id, true)
         .await;
 
-    // 接続直後: Hub 自身の Snapshot + 他のオンラインメンバーの Snapshot + MembersSync を非ブロッキングで配信する。
+    // 接続直後: 受信側が対象ピアをメンバーとして認識した後に Snapshot を受理できるよう、
+    // 必ず MembersSync を先に配信してから Hub 自身および他オンラインメンバーの Snapshot を送る。
+    state.peer_group.broadcast_members_sync(&state).await;
+
     let hub_snapshot = state.peer_group.build_local_snapshot_frame(&state).await;
     let _ = tx.try_send(hub_snapshot);
 
@@ -3571,6 +3690,7 @@ async fn handle_hub_peer_ws_connection(
                 sessions: s.sessions.clone(),
                 drivers: s.drivers.clone(),
                 attentions: s.attentions.clone(),
+                provider_connections: s.provider_connections.clone(),
             })
             .collect()
     };
@@ -3580,7 +3700,6 @@ async fn handle_hub_peer_ws_connection(
         }
     }
 
-    state.peer_group.broadcast_members_sync(&state).await;
     state.peer_group.emit_peer_group_changed(&state).await;
 
     let mut ping_interval = tokio::time::interval(PEER_WS_PING_INTERVAL);
@@ -3761,6 +3880,7 @@ async fn handle_hub_inbound_frame(
             sessions,
             drivers,
             attentions,
+            provider_connections,
             ..
         } => {
             if !validate_snapshot_ids(&workspaces, &sessions, &attentions) {
@@ -3778,6 +3898,7 @@ async fn handle_hub_inbound_frame(
             capped_sessions.truncate(MAX_CACHED_PEER_SESSIONS);
             let mut capped_attentions = attentions;
             capped_attentions.truncate(MAX_CACHED_PEER_ATTENTIONS);
+            let sanitized_providers = sanitize_peer_provider_connections(provider_connections);
             let fanout_frame = PeerWireFrame::Snapshot {
                 peer_id: auth_peer_id.to_owned(),
                 peer_name: effective_name.clone(),
@@ -3785,6 +3906,7 @@ async fn handle_hub_inbound_frame(
                 sessions: capped_sessions.clone(),
                 drivers: drivers.clone(),
                 attentions: capped_attentions.clone(),
+                provider_connections: sanitized_providers.clone(),
             };
             state
                 .peer_group
@@ -3797,15 +3919,17 @@ async fn handle_hub_inbound_frame(
                         sessions: capped_sessions,
                         drivers,
                         attentions: capped_attentions,
+                        provider_connections: sanitized_providers,
                     },
                 )
                 .await;
-            // 他メンバー（PC3 等）へファンアウトし、メンバー一覧も更新配信する。
+            // 他メンバー（PC3 等）が対象ピアをメンバーとして認識した後に Snapshot を受理できるよう、
+            // MembersSync を先に配信してから Snapshot をファンアウトする。
+            state.peer_group.broadcast_members_sync(state).await;
             state
                 .peer_group
                 .broadcast_to_hub_peers(fanout_frame, Some(auth_peer_id))
                 .await;
-            state.peer_group.broadcast_members_sync(state).await;
             state.peer_group.emit_peer_group_changed(state).await;
         }
         PeerWireFrame::LocalEvent {

@@ -1,4 +1,4 @@
-import type { DriverDescriptor, PermissionMode, SessionSummary } from "@nexum/rpc-types";
+import type { DriverDescriptor, PermissionMode, ProviderConnectionView, SessionSummary } from "@nexum/rpc-types";
 import { useEffect, useMemo, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { formatPeerScopedId, PEER_SCRATCH_WORKSPACE_SENTINEL, useCore, useCoreState } from "../core-store";
@@ -64,16 +64,48 @@ export default function SessionCreateModal({
   );
   const peerScratchId = targetPeerId ? formatPeerScopedId(targetPeerId, PEER_SCRATCH_WORKSPACE_SENTINEL) : undefined;
   const providerConnections = useCoreState((s) => s.providerConnections);
+  const peerProviders = useCoreState((s) => (targetPeerId ? s.peerProvidersByPeer[targetPeerId] : undefined));
   const connectionsLoaded = useCoreState((s) => s.providerConnectionsLoaded);
   const allDrivers = targetPeerId ? (peerDriversByPeer[targetPeerId] ?? NO_DRIVERS) : localDrivers;
-  // 接続状態は自端末のものなので、ピア宛てでは無効化による除外も状態表示も行わない。
-  const connections = useMemo(
-    () => new Map(targetPeerId ? [] : providerConnections.map((p) => [p.provider_id, p])),
-    [targetPeerId, providerConnections],
-  );
+  // ピア宛ては接続先 PC から同期されたプロバイダー状態を参照し、旧版・未同期ピアは空配列とする。
+  // 内蔵ハーネス（nexum-harness）のように複数プロバイダーが同一 driver_id を共有する場合は、
+  // driver_id 単位で全無効の除外判定と代表ステータス（enabled && usable 優先）を集約する。
+  const driverStates = useMemo(() => {
+    const list = targetPeerId ? (peerProviders ?? []) : providerConnections;
+    const byProviderId = new Map(list.map((p) => [p.provider_id, p]));
+    const byDriverId = new Map<string, ProviderConnectionView[]>();
+    for (const p of list) {
+      const group = byDriverId.get(p.driver_id);
+      if (group) group.push(p);
+      else byDriverId.set(p.driver_id, [p]);
+    }
+    const map = new Map<string, { hidden: boolean; connection?: ProviderConnectionView }>();
+    for (const driver of allDrivers) {
+      const direct = byProviderId.get(driver.driver_id);
+      if (direct) {
+        map.set(driver.driver_id, { hidden: !direct.enabled, connection: direct });
+        continue;
+      }
+      const group = byDriverId.get(driver.driver_id);
+      if (!group || group.length === 0) {
+        map.set(driver.driver_id, { hidden: false });
+        continue;
+      }
+      const enabled = group.filter((p) => p.enabled);
+      if (enabled.length === 0) {
+        map.set(driver.driver_id, { hidden: true });
+      } else {
+        map.set(driver.driver_id, {
+          hidden: false,
+          connection: enabled.find((p) => p.usable) ?? enabled[0],
+        });
+      }
+    }
+    return map;
+  }, [targetPeerId, peerProviders, providerConnections, allDrivers]);
   const drivers = useMemo(
-    () => allDrivers.filter((driver) => connections.get(driver.driver_id)?.enabled !== false),
-    [allDrivers, connections],
+    () => allDrivers.filter((driver) => !driverStates.get(driver.driver_id)?.hidden),
+    [allDrivers, driverStates],
   );
   // `null` は Scratch、`undefined`（空文字を含む）は未選択。既存の Scratch ワークスペース ID も `null` へ正規化する。
   // ピア宛てでは Scratch を `peerScratchId` で表す。
@@ -168,7 +200,7 @@ export default function SessionCreateModal({
       ];
     }
     return drivers.map((driver) => {
-      const connection = connections.get(driver.driver_id);
+      const connection = driverStates.get(driver.driver_id)?.connection;
       const status = connection && providerStatus(connection);
       return {
         id: driver.driver_id,
@@ -179,7 +211,7 @@ export default function SessionCreateModal({
         status: status && { tone: status.tone, label: t(`providerSettings.status.${status.key}`) },
       };
     });
-  }, [step, workspaceOrder, workspaces, projects, drivers, connections, targetPeerId, peerWorkspaces, peerScratchId, t]);
+  }, [step, workspaceOrder, workspaces, projects, drivers, driverStates, targetPeerId, peerWorkspaces, peerScratchId, t]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();

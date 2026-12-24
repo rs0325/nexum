@@ -1289,6 +1289,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   );
   const providerPresets = useCoreState((s) => s.providerPresets);
   const providerConnections = useCoreState((s) => s.providerConnections);
+  const peerProviders = useCoreState((s) => (peerRecord ? s.peerProvidersByPeer[peerRecord.peer_id] : undefined));
   const providerConnectionsLoaded = useCoreState((s) => s.providerConnectionsLoaded);
   const queue = useCoreState((s) => s.queuedPrompts[sessionId] ?? NO_QUEUE);
   const queuePaused = useCoreState((s) => Boolean(s.pausedQueueSessions[sessionId]));
@@ -1547,11 +1548,13 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const allCollapsed = activeCollapseCommand.version > 0 && !activeCollapseCommand.open;
 
   // モデル候補はプロバイダー接続のライブ検査結果から作る。未取得なら 1 度だけ読み込む。
+  // 同期済みピアセッションでは接続先のプロバイダー一覧を使うため自端末向けの自動読込を行わない。
+  const needsLocalProviderConnections = !isPeerSession || peerProviders === undefined;
   useEffect(() => {
-    if (!providerConnectionsLoaded && !store.getState().providerConnectionsLoading) {
+    if (needsLocalProviderConnections && !providerConnectionsLoaded && !store.getState().providerConnectionsLoading) {
       void store.loadProviderConnections().catch(() => {});
     }
-  }, [store, providerConnectionsLoaded]);
+  }, [store, needsLocalProviderConnections, providerConnectionsLoaded]);
 
   // コンテキスト上限はプロバイダプリセットから引く。未取得なら 1 度だけ読み込む。
   // ピアセッションのワークスペースは自端末に無いため、自端末のワークスペースで取得する。
@@ -1815,13 +1818,14 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   );
 
   // 自端末では全ドライバーの有効かつ利用可能なプロバイダーのモデルを出し、別ドライバーの候補を選ぶと
-  // 待機中セッションのドライバーごと切り替える。ピアセッションは相手 PC の導入・認証状態を持たないため、
-  // 相手 PC で利用可能なドライバー（不明なら現在のドライバー）のプロバイダーに絞る。
-  // 自端末で利用不可のプロバイダーはモデルを返さないため、ピアの内蔵ハーネスはプリセットのモデルで補う。
+  // 待機中セッションのドライバーごと切り替える。同期済みピアセッションでは接続先 PC から同期された
+  // プロバイダー接続（enabled && usable）のみを用い、未同期・旧版ピア時は従来のドライバー＋プリセットへフォールバックする。
   const modelOptions = useMemo<ModelPickerOption[]>(() => {
     const driverId = session?.driver_id;
     const peerDrivers = new Set(drivers.filter((d) => d.availability.available).map((d) => d.driver_id));
     if (driverId) peerDrivers.add(driverId);
+    const hasSyncedPeerProviders = isPeerSession && peerProviders !== undefined;
+    const sourceProviders = hasSyncedPeerProviders ? peerProviders : providerConnections;
     const options: ModelPickerOption[] = [];
     const seen = new Set<string>();
     const push = (option: ModelPickerOption) => {
@@ -1830,8 +1834,13 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       seen.add(key);
       options.push(option);
     };
-    for (const provider of providerConnections) {
-      if (isPeerSession ? !peerDrivers.has(provider.driver_id) : !(provider.enabled && provider.usable)) continue;
+    for (const provider of sourceProviders) {
+      if (hasSyncedPeerProviders) {
+        if (!(provider.enabled && provider.usable)) continue;
+        if (drivers.length > 0 && !peerDrivers.has(provider.driver_id)) continue;
+      } else if (isPeerSession ? !peerDrivers.has(provider.driver_id) : !(provider.enabled && provider.usable)) {
+        continue;
+      }
       for (const model of provider.available_models) {
         const rawName = model.display_name.trim();
         push({
@@ -1847,7 +1856,12 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
         });
       }
     }
-    if (isPeerSession && peerDrivers.has("nexum-harness") && !options.some((o) => o.driverId === "nexum-harness")) {
+    if (
+      isPeerSession &&
+      !hasSyncedPeerProviders &&
+      peerDrivers.has("nexum-harness") &&
+      !options.some((o) => o.driverId === "nexum-harness")
+    ) {
       for (const preset of providerPresets) {
         for (const model of preset.models) {
           push({
@@ -1862,7 +1876,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       }
     }
     return options;
-  }, [providerConnections, providerPresets, isPeerSession, drivers, session?.driver_id]);
+  }, [providerConnections, peerProviders, providerPresets, isPeerSession, drivers, session?.driver_id]);
 
   const workspaceRoot = session?.worktree_path ?? session?.target.working_dir;
   const linkActions = useMemo<LinkActionContextValue | null>(() => {
@@ -1920,12 +1934,12 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const driverName = activeDriver?.display_name ?? formatDriverFallbackName(session.driver_id);
   const supportsMidTurnSteer = activeDriver?.capabilities.supports_mid_turn_steer === true;
   const trimmedModelOverride = session.model_override?.trim();
-  // ピアのセッションはピア側 CLI の設定で動くため、ローカルの既定値を当てはめない。
+  // ピアのセッションは接続先 PC から同期されたプロバイダー設定で既定値・コンテキスト上限を解決する（未同期・旧版ピアは空配列）。
   const effective = resolveEffectiveSessionModelEffort({
     driverId: session.driver_id,
     modelOverride: session.model_override,
     reasoningEffort: session.reasoning_effort,
-    providerConnections: isPeerSession ? [] : providerConnections,
+    providerConnections: isPeerSession ? (peerProviders ?? []) : providerConnections,
     driverDefaultFallbackLabel: t("agent.driverDefaultModel", { driver: driverName }),
   });
   const presetWindow = providerPresets
@@ -1933,7 +1947,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     .flatMap((preset) => preset.models)
     .find((model) => model.model_id === harnessModel.modelId)?.context_window_tokens;
   const contextLimit = trimmedModelOverride
-    ? resolveContextWindowTokens(session.model_override, session.driver_id, presetWindow)
+    ? resolveContextWindowTokens(session.model_override, session.driver_id, effective.contextWindowTokens ?? presetWindow)
     : resolveContextWindowTokens(effective.effectiveModelId, session.driver_id, effective.contextWindowTokens);
   const contextIndicator = <ContextUsageIndicator usage={contextUsage} limit={contextLimit} total={usage} />;
   const modelEffort =

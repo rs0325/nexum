@@ -2870,4 +2870,153 @@ describe("CoreStore v1.6: ワークスペース消失回復・ワークツリー
     await flush();
     expect(store.getState().unreadReplySessions).toEqual({});
   });
+
+  it("peerProvidersByPeer のハイドレーション・スナップショット同期・オフライン/退出クリア・旧版互換が動く", async () => {
+    const remoteProvider = {
+      provider_id: "acp:codex",
+      driver_id: "acp:codex",
+      kind: "plan_cli" as const,
+      auth_layer: "plan_cli" as const,
+      default_display_name: "Codex",
+      display_name: "Codex",
+      enabled: true,
+      usable: true,
+      installed: true,
+      update_supported: false,
+      usage_access_enabled: true,
+      has_api_key: false,
+      auth_status: { status: "authenticated" as const },
+      available_models: [
+        {
+          model_id: "gpt-5.4",
+          display_name: "GPT-5.4",
+          provider_id: "acp:codex",
+          driver_id: "acp:codex",
+          supports_reasoning: true,
+          context_window_tokens: 400_000,
+          is_default: true,
+          source: "live_probe",
+        },
+      ],
+      default_model_id: "gpt-5.4",
+      default_reasoning_effort: "high",
+      checked_at_ms: 100,
+    };
+    const group = {
+      group_id: "g1",
+      name: "Team",
+      role: "owner" as const,
+      coordinator_url: "http://127.0.0.1:9000",
+      candidate_urls: [],
+      lan_enabled: false,
+      created_at_ms: 1,
+      updated_at_ms: 1,
+    };
+    const localPeer = {
+      peer_id: "pc_local",
+      display_name: "Local",
+      detected_lan_urls: [],
+      lan_listener_active: false,
+    };
+    const { store } = await liveStore(1, {
+      "peer_group.status": () => ({
+        local_peer: localPeer,
+        group,
+        members: [
+          { peer_id: "pc_local", display_name: "Local", role: "owner", is_self: true, status: "online", workspace_count: 0, session_count: 0, drivers: [] },
+          { peer_id: "p_online", display_name: "Online PC", role: "member", is_self: false, status: "online", workspace_count: 0, session_count: 0, drivers: [] },
+          { peer_id: "p_offline", display_name: "Offline PC", role: "member", is_self: false, status: "offline", workspace_count: 0, session_count: 0, drivers: [] },
+        ],
+        peer_workspaces: [],
+        peer_sessions: [],
+        peer_attentions: [],
+        peer_provider_connections: {
+          pc_local: [remoteProvider],
+          p_online: [remoteProvider],
+          p_offline: [remoteProvider],
+        },
+      }),
+    });
+
+    // ハイドレーション時: online な非 self ピアのみ保持される
+    expect(store.getState().peerProvidersByPeer).toEqual({ p_online: [remoteProvider] });
+
+    // peer_snapshot_synced で provider_connections を更新できる
+    const updatedProvider = { ...remoteProvider, default_model_id: "gpt-5.3-codex" };
+    store.onEnvelope(
+      envelope(2, {
+        type: "peer_snapshot_synced",
+        peer_id: "p_online",
+        peer_name: "Online PC",
+        workspaces: [],
+        sessions: [],
+        drivers: [],
+        attentions: [],
+        provider_connections: [updatedProvider],
+      }),
+    );
+    expect(store.getState().peerProvidersByPeer.p_online).toEqual([updatedProvider]);
+
+    // 旧版ピア相当（provider_connections 欠落）の peer_snapshot_synced は当該キーを削除してフォールバックへ戻す
+    store.onEnvelope(
+      envelope(3, {
+        type: "peer_snapshot_synced",
+        peer_id: "p_online",
+        peer_name: "Online PC",
+        workspaces: [],
+        sessions: [],
+        drivers: [],
+        attentions: [],
+      }),
+    );
+    expect(store.getState().peerProvidersByPeer.p_online).toBeUndefined();
+
+    // 再度セットしたあと、peer_group_changed で同一グループ・online 維持なら保持、offline 化でクリア、退出で全クリア
+    store.onEnvelope(
+      envelope(4, {
+        type: "peer_snapshot_synced",
+        peer_id: "p_online",
+        peer_name: "Online PC",
+        workspaces: [],
+        sessions: [],
+        drivers: [],
+        attentions: [],
+        provider_connections: [updatedProvider],
+      }),
+    );
+    store.onEnvelope(
+      envelope(5, {
+        type: "peer_group_changed",
+        local_peer: localPeer,
+        group,
+        members: [
+          { peer_id: "pc_local", display_name: "Local", role: "owner", is_self: true, status: "online", workspace_count: 0, session_count: 0, drivers: [] },
+          { peer_id: "p_online", display_name: "Online PC", role: "member", is_self: false, status: "online", workspace_count: 0, session_count: 0, drivers: [] },
+        ],
+      }),
+    );
+    expect(store.getState().peerProvidersByPeer.p_online).toEqual([updatedProvider]);
+
+    store.onEnvelope(
+      envelope(6, {
+        type: "peer_group_changed",
+        local_peer: localPeer,
+        group,
+        members: [
+          { peer_id: "pc_local", display_name: "Local", role: "owner", is_self: true, status: "online", workspace_count: 0, session_count: 0, drivers: [] },
+          { peer_id: "p_online", display_name: "Online PC", role: "member", is_self: false, status: "offline", workspace_count: 0, session_count: 0, drivers: [] },
+        ],
+      }),
+    );
+    expect(store.getState().peerProvidersByPeer).toEqual({});
+
+    store.onEnvelope(
+      envelope(7, {
+        type: "peer_group_changed",
+        local_peer: localPeer,
+        members: [],
+      }),
+    );
+    expect(store.getState().peerProvidersByPeer).toEqual({});
+  });
 });
