@@ -1,0 +1,90 @@
+/* モバイル下部ナビゲーション（遅延ロード） */
+
+.mobile-nav {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .mobile-nav {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 9;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    border-top: 1px solid var(--nx-border);
+    background: var(--nx-surface);
+  }
+
+  .mobile-nav > button,
+  .mobile-nav-menu > button {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-height: 56px;
+    border: 0;
+    background: none;
+    color: var(--nx-text-muted);
+    font-size: 11px;
+  }
+
+  .mobile-nav > button {
+    flex-direction: column;
+  }
+
+  .mobile-nav > button[aria-pressed="true"],
+  .mobile-nav > button[aria-expanded="true"] {
+    color: var(--nx-accent);
+  }
+
+  .mobile-nav svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .mobile-nav .count-badge {
+    position: absolute;
+    top: 6px;
+    left: calc(50% + 6px);
+  }
+
+  .mobile-nav .update-dot {
+    position: absolute;
+    top: 8px;
+    left: calc(50% + 8px);
+    width: 8px;
+    height: 8px;
+    border-radius: var(--nx-radius-full);
+    background: var(--nx-accent);
+  }
+
+  .mobile-nav-menu {
+    position: absolute;
+    right: var(--nx-space-2);
+    bottom: calc(100% + var(--nx-space-2));
+    display: flex;
+    flex-direction: column;
+    min-width: 200px;
+    border: 1px solid var(--nx-border);
+    border-radius: var(--nx-radius-md);
+    background: var(--nx-surface-elevated);
+  }
+
+  .mobile-nav-menu > button {
+    justify-content: flex-start;
+    gap: var(--nx-space-2);
+    min-height: 44px;
+    padding: 0 var(--nx-space-3);
+    color: var(--nx-text);
+    font-size: 13px;
+  }
+
+  .mobile-nav-menu > .mobile-nav-update {
+    color: var(--nx-accent);
+    font-weight: 600;
+  }
+}

@@ -4,6 +4,12 @@
   margin: 0;
 }
 
+.update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--nx-space-2);
+}
+
 .update-versions {
   font-size: 14px;
   font-weight: 600;

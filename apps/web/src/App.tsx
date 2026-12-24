@@ -13,7 +13,6 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { ViewBackgroundLayer } from "./appearance/ViewBackgroundLayer";
 import {
   activeBackgroundSlot,
   applyCardOpacityVars,
@@ -84,25 +83,19 @@ const WorkspaceDockView = lazy(() => import("./views/WorkspaceDockView"));
 const WorkflowCanvasView = lazy(() => import("./views/WorkflowCanvasView"));
 const TriageInboxView = lazy(() => import("./views/TriageInboxView"));
 const RemoteAuthGate = lazy(() => import("./views/RemoteAuthGate"));
-const RemoteSettingsModal = lazy(() => import("./views/RemoteSettingsModal"));
-const SessionImportModal = lazy(() => import("./views/SessionImportModal"));
-const AboutNoticesModal = lazy(() => import("./components/AboutNoticesModal"));
 const UpdateModal = lazy(() => import("./components/UpdateModal"));
 const ResourceMonitorModal = lazy(() => import("./components/ResourceMonitorModal"));
-const GlossaryModal = lazy(() => import("./glossary/GlossaryModal"));
 const RightInspectorPane = lazy(() => import("./right-pane/RightInspectorPane"));
-const SettingsModal = lazy(() => import("./settings/SettingsModal"));
-const KeybindingsSettingsPanel = lazy(() => import("./keybindings/KeybindingsSettingsPanel"));
 const CloseConfirmModal = lazy(() => import("./desktop-close/CloseConfirmModal"));
 const SessionCreateModal = lazy(() => import("./components/SessionCreateModal"));
-const HarnessSettingsModal = lazy(() => import("./modals/HarnessSettingsModal"));
-const UsageModal = lazy(() => import("./modals/UsageModal"));
-const GithubModal = lazy(() => import("./modals/GithubModal"));
-const RemoteToolsModal = lazy(() => import("./modals/RemoteToolsModal"));
 const FileViewerModal = lazy(() => import("./file-viewer/FileViewerModal"));
 const IntegratedBrowserModal = lazy(() => import("./browser/IntegratedBrowserModal"));
 const SelectionContextMenu = lazy(() => import("./components/SelectionContextMenu"));
 const WorkspaceRebindModal = lazy(() => import("./components/WorkspaceRebindModal"));
+const AppModals = lazy(() => import("./components/AppModals"));
+const ViewBackgroundLayer = lazy(() =>
+  import("./appearance/ViewBackgroundLayer").then((m) => ({ default: m.ViewBackgroundLayer })),
+);
 
 /**
  * トップバー・サイドバー・モバイルナビ・キーバインドから開く遅延ロードのモーダル。
@@ -120,9 +113,6 @@ function isMobileViewport(): boolean {
 }
 
 const VIEWS: ActiveView[] = ["dock", "canvas", "inbox"];
-
-/** 設定モーダルの辞書タブを要求なしで開いたときの表示要求。再レンダーで辞書画面を作り直さないよう参照を固定する。 */
-const DEFAULT_GLOSSARY_TAB: GlossaryModalRequest = { tab: "settings" };
 
 /** OS / WebView 標準の右クリックメニュー（コピー・貼り付け等）を残す入力要素。 */
 const NATIVE_CONTEXT_MENU = 'input, textarea, [contenteditable="true"]';
@@ -261,7 +251,11 @@ function BackgroundViewLayer({ view, hidden, children }: { view: BackgroundView;
   const hasBackground = activeBackgroundSlot(useAppearanceSettings(), view) !== null;
   return (
     <div className="workbench-layer" data-view={view} data-has-custom-bg={hasBackground ? "true" : undefined} hidden={hidden}>
-      <ViewBackgroundLayer view={view} />
+      {hasBackground && (
+        <Suspense fallback={null}>
+          <ViewBackgroundLayer view={view} />
+        </Suspense>
+      )}
       {children}
     </div>
   );
@@ -633,17 +627,6 @@ function InspectorPane({ workspaceId, activeSessionId, onOpen, onNewSession }: I
   );
 }
 
-/** 設定モーダルの埋め込みタブ。背景・見出し・枠は設定モーダルのスコープ CSS で打ち消す。 */
-function EmbeddedTab({ children }: { children: ReactNode }) {
-  return (
-    <div className="nx-settings-embedded-host">
-      <Suspense fallback={null}>{children}</Suspense>
-    </div>
-  );
-}
-
-const noop = () => {};
-
 interface WorkbenchProps {
   snapshot: ConnectionSnapshot;
   sidebarOpen: boolean;
@@ -909,108 +892,7 @@ function Workbench({
     [onModal, openSession],
   );
   const workspaceList = useMemo(() => workspaceOrder.map((id) => workspaces[id]).filter(Boolean), [workspaceOrder, workspaces]);
-
-  const settingsModal = modal?.kind === "settings" ? modal : null;
-  const glossaryTab = useMemo<GlossaryModalRequest>(() => {
-    const request = settingsModal?.glossaryRequest;
-    if (settingsModal?.glossary) return settingsModal.glossary;
-    return request ? { tab: "custom", term: request.term, contextExcerpt: request.contextExcerpt } : DEFAULT_GLOSSARY_TAB;
-  }, [settingsModal]);
-
-  const renderModal = () => {
-    switch (modal?.kind) {
-      case "settings": {
-        const glossaryRequest = modal.glossaryRequest;
-        const settingsKey = `${modal.tab ?? ""}:${glossaryTab.tab}:${glossaryTab.term ?? ""}`;
-        return (
-          <ErrorBoundary scope="panel" resetKey={settingsKey} dialogLabel={t("settings.title")} onClosePanel={closeModal}>
-            <SettingsModal
-              key={settingsKey}
-              onClose={closeModal}
-              initialTab={modal.tab}
-              initialGlossaryRequest={glossaryRequest}
-              theme={theme}
-              onThemeChange={onThemeChange}
-              composerInputMode={composerInputMode}
-              onComposerInputModeChange={setComposerInputMode}
-              renderKeybindingsTab={() => (
-                <Suspense fallback={null}>
-                  <KeybindingsSettingsPanel />
-                </Suspense>
-              )}
-              renderGlossaryTab={() => (
-                <EmbeddedTab>
-                  <GlossaryModal request={glossaryTab} onClose={noop} />
-                </EmbeddedTab>
-              )}
-              renderRemoteAccessTab={() => (
-                <EmbeddedTab>
-                  <RemoteSettingsModal onClose={noop} />
-                </EmbeddedTab>
-              )}
-              renderImportTab={() => (
-                <EmbeddedTab>
-                  <SessionImportModal onClose={noop} onOpenSession={openImported} />
-                </EmbeddedTab>
-              )}
-              renderAboutTab={() => (
-                <EmbeddedTab>
-                  <AboutNoticesModal
-                    onClose={noop}
-                    onOpenUpdater={() => {
-                      onModal(null);
-                      onOpenUpdater();
-                    }}
-                  />
-                </EmbeddedTab>
-              )}
-              onOpenImportedSession={openImported}
-              onOpenUpdater={onOpenUpdater}
-            />
-          </ErrorBoundary>
-        );
-      }
-      case "harness":
-        return <HarnessSettingsModal workspaceId={activeId} onClose={closeModal} />;
-      case "usage":
-        return (
-          <UsageModal
-            workspace={activeId ? (workspaces[activeId] ?? null) : null}
-            activeSessionId={localSession?.session_id ?? null}
-            rpc={connection.callRpc}
-            onClose={closeModal}
-          />
-        );
-      case "github":
-        return (
-          <GithubModal
-            workspaces={workspaceList}
-            initialWorkspaceId={activeId}
-            rpc={connection.callRpc}
-            onRequestNewSession={requestSessionCreate}
-            onOpenUrl={(url) => {
-              closeModal();
-              openBrowserView({ kind: "url", url });
-            }}
-            onClose={closeModal}
-          />
-        );
-      case "remoteTools":
-        return activeId ? (
-          <RemoteToolsModal
-            workspaceId={activeId}
-            initialTab={modal.tab}
-            onClose={closeModal}
-            onOpenInbox={(attentionId) => {
-              onModal(null);
-              openInbox(attentionId);
-            }}
-          />
-        ) : null;
-      default:
-        return null;
-    }
-  };
+  const workbenchModal = modal && modal.kind !== "resources" ? modal : null;
 
   return (
     <div className="workbench">
@@ -1129,7 +1011,27 @@ function Workbench({
           />
         </Suspense>
       )}
-      <Suspense fallback={null}>{renderModal()}</Suspense>
+      {workbenchModal && (
+        <Suspense fallback={null}>
+          <AppModals
+            modal={workbenchModal}
+            activeWorkspaceId={activeId}
+            activeWorkspace={activeId ? (workspaces[activeId] ?? null) : null}
+            workspaceList={workspaceList}
+            localSessionId={localSession?.session_id ?? null}
+            rpc={connection.callRpc}
+            theme={theme}
+            onThemeChange={onThemeChange}
+            composerInputMode={composerInputMode}
+            onComposerInputModeChange={setComposerInputMode}
+            onClose={closeModal}
+            onOpenImported={openImported}
+            onOpenUpdater={onOpenUpdater}
+            onRequestNewSession={requestSessionCreate}
+            onOpenInbox={openInbox}
+          />
+        </Suspense>
+      )}
       {rebindWorkspace && (
         <Suspense fallback={null}>
           <WorkspaceRebindModal workspace={rebindWorkspace} onClose={() => setRebindWorkspaceId(null)} />

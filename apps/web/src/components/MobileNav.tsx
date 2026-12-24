@@ -1,3 +1,4 @@
+import "./mobile-nav.css";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { AppModal } from "../App";
