@@ -8,6 +8,17 @@ Nexum は **SimVer（通常版 `MAJOR.MINOR`、緊急パッチ版 `MAJOR.MINOR.P
 
 ---
 
+## `1.14` — 2026-12-25
+
+- **会話内画像・動画のチャット風縮小サムネイル表示 & タップ拡大・再生ライトボックス（#385 / PR #386）**:
+  - 会話タイムライン内のユーザー添付およびアシスタント応答の画像・動画を角丸の縮小サムネイル（複数添付は横並び折り返し）で表示し、動画は先頭フレーム＋再生オーバーレイ表示へ刷新。
+  - タップ／キーボード操作で拡大表示・動画再生できる Portal ライトボックスを追加し、Triage Inbox 選択肢内での誤承認・ワンキー誤発火防止および `FileViewerModal` との `Escape` 分離に対応。
+- **PC グループのリモート接続における接続先 PC のモデル・プロバイダ状態同期（#383 / PR #384）**:
+  - `PeerGroupStatusResult`・`PeerWireFrame::Snapshot`・`DaemonEvent::PeerSnapshotSynced` へ秘匿済みプロバイダ接続一覧（`provider_connections`）を追加し、非ブロッキング背景プローブおよび 3 台以上 Hub リレー（`MembersSync` 先行順序保証・DoS 上限付き）でリアルタイム同期。
+  - `AgentSessionPanel`・`SessionCreateModal`（内蔵ハーネス `driver_id` 単位集約含む）・`Sidebar` で接続元ではなく接続先ピアのモデル一覧・既定モデル／推論レベル・コンテキスト上限・認証状態を反映（旧版ピア互換フォールバック維持）。
+
+---
+
 ## `1.13.2` — 2026-12-23
 
 - **多重起動（Split-Brain）防止・起動時 Keychain 非ブロック化・Peer グループ再接続整合性の修正（#380 / PR #381）**:

@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.13.2"
+version = "1.14.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/rs0325/nexum"
@@ -40,16 +40,16 @@ hex = "0.4"
 hkdf = "0.13.0"
 hmac = "0.13.0"
 keyring = "4.2.0"
-nexum-contracts = { path = "crates/nexum-contracts", version = "1.13.2" }
-nexum-core = { path = "crates/nexum-core", version = "1.13.2" }
-nexum-db-inspector = { path = "crates/nexum-db-inspector", version = "1.13.2" }
-nexum-extensions = { path = "crates/nexum-extensions", version = "1.13.2" }
-nexum-harness = { path = "crates/nexum-harness", version = "1.13.2" }
-nexum-importer = { path = "crates/nexum-importer", version = "1.13.2" }
-nexum-lease = { path = "crates/nexum-lease", version = "1.13.2" }
-nexum-remote = { path = "crates/nexum-remote", version = "1.13.2" }
-nexum-storage = { path = "crates/nexum-storage", version = "1.13.2" }
-nexum-worker = { path = "crates/nexum-worker", version = "1.13.2" }
+nexum-contracts = { path = "crates/nexum-contracts", version = "1.14.0" }
+nexum-core = { path = "crates/nexum-core", version = "1.14.0" }
+nexum-db-inspector = { path = "crates/nexum-db-inspector", version = "1.14.0" }
+nexum-extensions = { path = "crates/nexum-extensions", version = "1.14.0" }
+nexum-harness = { path = "crates/nexum-harness", version = "1.14.0" }
+nexum-importer = { path = "crates/nexum-importer", version = "1.14.0" }
+nexum-lease = { path = "crates/nexum-lease", version = "1.14.0" }
+nexum-remote = { path = "crates/nexum-remote", version = "1.14.0" }
+nexum-storage = { path = "crates/nexum-storage", version = "1.14.0" }
+nexum-worker = { path = "crates/nexum-worker", version = "1.14.0" }
 p256 = { version = "0.14.0", default-features = false, features = ["std", "arithmetic", "ecdsa", "ecdh"] }
 portable-pty = "0.9.0"
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
