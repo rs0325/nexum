@@ -746,6 +746,56 @@ describe("Sidebar v1.5", () => {
     expect(peerCard.querySelector<HTMLElement>(".nx-sb-model")?.title).toBe("Codex (ACP) · Codex (ACP)（既定） · Default");
   });
 
+  it("同期済みピアセッションでは接続先プロバイダーの既定モデル・推論レベル・アイコンを解決して表示する", async () => {
+    const remoteCodex: ProviderConnectionView = {
+      provider_id: "acp:codex",
+      driver_id: "acp:codex",
+      kind: "plan_cli",
+      auth_layer: "plan_cli",
+      default_display_name: "Codex",
+      display_name: "Codex",
+      enabled: true,
+      usable: true,
+      installed: true,
+      update_supported: false,
+      usage_access_enabled: true,
+      has_api_key: false,
+      auth_status: { status: "authenticated" },
+      available_models: [
+        {
+          model_id: "gpt-5.4",
+          display_name: "GPT-5.4",
+          provider_id: "acp:codex",
+          driver_id: "acp:codex",
+          supports_reasoning: true,
+          context_window_tokens: 400_000,
+          is_default: true,
+          source: "live_probe",
+        },
+      ],
+      default_model_id: "gpt-5.4",
+      default_reasoning_effort: "high",
+      checked_at_ms: 1,
+    };
+    const peer = peerStatus({
+      peer_sessions: [
+        {
+          peer_id: "peer-a",
+          peer_name: "Desk PC",
+          session: session("peer::peer-a::s9", "peer::peer-a::rw1", "Remote Codex", { driver_id: "acp:codex" }),
+        },
+      ],
+      peer_provider_connections: { "peer-a": [remoteCodex] },
+    });
+    await renderSidebar({ "peer_group.status": () => peer }, { peerGroup: peer });
+    const peerCard = document.querySelector(".nx-sb-peer-session")!;
+    const model = peerCard.querySelector<HTMLElement>(".nx-sb-model")!;
+    expect(model.textContent).toBe("GPT-5.4 · High");
+    expect(model.title).toContain("GPT-5.4（既定）");
+    expect(model.title).toContain("High（既定）");
+    expect(peerCard.querySelector("[data-model-brand]")?.getAttribute("data-model-brand")).toBe("openai");
+  });
+
   it("行内のボタンやグリップからドラッグでき、他所の文字選択があっても並べ替える", async () => {
     const { sent } = await renderSidebar();
     vi.spyOn(window, "getSelection").mockReturnValue({ toString: () => "selected text" } as Selection);

@@ -290,5 +290,143 @@ describe("SessionCreateModal（PC グループ）", () => {
       expect(await within(dialog).findByText("有効なドライバーがありません。プロバイダー設定で有効化してください。")).toBeTruthy();
       expect(within(dialog).queryByRole("button", { name: "プロバイダー設定" })).toBeNull();
     });
+
+    it("ピア宛て作成時は接続先プロバイダー状態で無効ドライバー除外と認証バッジを表示し、自端末設定ボタンは出さない", async () => {
+      const openProviderSettings = vi.fn();
+      const { dialog, options } = await renderModal(
+        {
+          targetPeerId: "pc_b",
+          initialWorkspaceId: "peer::pc_b::w5",
+          onOpenProviderSettings: openProviderSettings,
+        },
+        {
+          "peer_group.status": () => ({
+            ...peerStatus(),
+            members: [
+              {
+                peer_id: "pc_b",
+                display_name: "Workstation B",
+                role: "member",
+                is_self: false,
+                status: "online",
+                workspace_count: 1,
+                session_count: 0,
+                drivers: [driver("claude-cli", "Claude Code"), driver("acp:codex", "Codex")],
+              },
+            ],
+            peer_provider_connections: {
+              pc_b: [
+                conn("claude-cli", { auth_status: { status: "unauthenticated", hint: "ログインが必要" } }),
+                conn("acp:codex", { enabled: false }),
+              ],
+            },
+          }),
+          "session.create": peerCreated,
+        },
+      );
+      await vi.waitFor(() => expect(options()).toHaveLength(1));
+      expect(options()[0].textContent).toContain("Claude Code");
+      expect(within(options()[0]).getByText("未認証")).toBeTruthy();
+      expect(within(dialog).queryByText("Codex")).toBeNull();
+      expect(within(dialog).queryByRole("button", { name: "プロバイダー設定" })).toBeNull();
+    });
+
+    it("ピア側内蔵ハーネスは同一 driver_id のプロバイダ群から利用可能状態・未認証バッジ・全無効除外を集約する", async () => {
+      const harnessDriver = driver("nexum-harness", "Nexum Harness");
+      const peerMember = (driversList: DriverDescriptor[]) => [
+        {
+          peer_id: "pc_b",
+          display_name: "Workstation B",
+          role: "member" as const,
+          is_self: false,
+          status: "online" as const,
+          workspace_count: 1,
+          session_count: 0,
+          drivers: driversList,
+        },
+      ];
+
+      // 1. 内蔵ハーネス配下で未認証 API と利用可能 Ollama が混在する場合は利用可能ステータスを優先表示する
+      const first = await renderModal(
+        { targetPeerId: "pc_b", initialWorkspaceId: "peer::pc_b::w5" },
+        {
+          "peer_group.status": () => ({
+            ...peerStatus(),
+            members: peerMember([harnessDriver]),
+            peer_provider_connections: {
+              pc_b: [
+                conn("openai", {
+                  driver_id: "nexum-harness",
+                  kind: "api_key",
+                  auth_layer: "api_key_or_iam",
+                  usable: false,
+                  auth_status: { status: "unauthenticated", hint: "API キー未設定" },
+                }),
+                conn("ollama", {
+                  driver_id: "nexum-harness",
+                  kind: "local",
+                  auth_layer: "api_key_or_iam",
+                  usable: true,
+                  auth_status: { status: "authenticated" },
+                }),
+              ],
+            },
+          }),
+          "session.create": peerCreated,
+        },
+      );
+      await vi.waitFor(() => expect(first.options()).toHaveLength(1));
+      expect(within(first.options()[0]).getByText("認証済み")).toBeTruthy();
+      cleanup();
+
+      // 2. 内蔵ハーネス配下の全プロバイダが無効ならドライバー候補から除外する
+      const second = await renderModal(
+        { targetPeerId: "pc_b", initialWorkspaceId: "peer::pc_b::w5" },
+        {
+          "peer_group.status": () => ({
+            ...peerStatus(),
+            members: peerMember([harnessDriver, driver("acp:codex", "Codex")]),
+            peer_provider_connections: {
+              pc_b: [
+                conn("openai", { driver_id: "nexum-harness", kind: "api_key", enabled: false, usable: false }),
+                conn("ollama", { driver_id: "nexum-harness", kind: "local", enabled: false, usable: false }),
+                conn("acp:codex", { enabled: true, usable: true }),
+              ],
+            },
+          }),
+          "session.create": peerCreated,
+        },
+      );
+      await vi.waitFor(() => expect(second.options()).toHaveLength(1));
+      expect(second.options()[0].textContent).toContain("Codex");
+      expect(within(second.dialog).queryByText("Nexum Harness")).toBeNull();
+      cleanup();
+
+      // 3. 内蔵ハーネス配下に有効だが未認証の API プロバイダのみある場合は未認証バッジを表示する
+      const third = await renderModal(
+        { targetPeerId: "pc_b", initialWorkspaceId: "peer::pc_b::w5" },
+        {
+          "peer_group.status": () => ({
+            ...peerStatus(),
+            members: peerMember([harnessDriver]),
+            peer_provider_connections: {
+              pc_b: [
+                conn("openai", {
+                  driver_id: "nexum-harness",
+                  kind: "api_key",
+                  enabled: true,
+                  usable: false,
+                  auth_status: { status: "unauthenticated", hint: "API キー未設定" },
+                }),
+                conn("ollama", { driver_id: "nexum-harness", kind: "local", enabled: false, usable: false }),
+              ],
+            },
+          }),
+          "session.create": peerCreated,
+        },
+      );
+      await vi.waitFor(() => expect(third.options()).toHaveLength(1));
+      expect(within(third.options()[0]).getByText("未認証")).toBeTruthy();
+    });
   });
 });

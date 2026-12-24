@@ -1301,6 +1301,180 @@ describe("AgentSessionPanel", () => {
     expect(screen.queryByRole("button", { name: "プロバイダー設定を開く" })).toBeNull();
   });
 
+  it("同期済みピアセッションでは自端末未導入プロバイダのモデルが選択でき、自端末向け loadProviderConnections を呼ばない", async () => {
+    const id = "peer::pc_b::s9";
+    const remote = session(id, "acp:gemini", { workspace_id: "peer::pc_b::w9" });
+    const base = peerHandlers(remote);
+    const { callsOf } = await mountPanel(
+      {
+        ...base,
+        "peer_group.status": () => ({
+          ...base["peer_group.status"](),
+          members: [
+            {
+              peer_id: "pc_b",
+              display_name: "Workstation B",
+              role: "member",
+              is_self: false,
+              status: "online",
+              workspace_count: 1,
+              session_count: 1,
+              drivers: [
+                {
+                  driver_id: "acp:gemini",
+                  display_name: "Gemini CLI",
+                  capabilities: {
+                    supports_streaming: true,
+                    supports_native_resume: false,
+                    supports_fork_session: false,
+                    supports_cancel: true,
+                    supports_remote_target: false,
+                    supports_mid_turn_steer: false,
+                    auth_layer: "plan_cli",
+                  },
+                  availability: { available: true },
+                },
+              ],
+            },
+          ],
+          peer_provider_connections: {
+            pc_b: [
+              connection("acp:gemini", "acp:gemini", ["Gemini 2.5 Pro"], {
+                default_model_id: "Gemini 2.5 Pro",
+                default_reasoning_effort: "medium",
+              }),
+            ],
+          },
+        }),
+        "provider.connections.list": () => ({
+          providers: [connection("acp:gemini", "acp:gemini", [], { installed: false, usable: false })],
+          checked_at_ms: 1,
+        }),
+      },
+      <AgentSessionPanel sessionId={id} onTitle={() => {}} />,
+    );
+    fireEvent.click(modelTrigger());
+    await waitFor(() => expect(modelNames()).toEqual(["Gemini 2.5 Pro"]));
+    expect(callsOf("provider.connections.list")).toHaveLength(0);
+  });
+
+  it("同期済みピアセッションでは同一ドライバーでも接続先のモデル・既定値・推論レベル・コンテキスト上限を優先反映する", async () => {
+    const id = "peer::pc_b::s9";
+    const remote = session(id, "acp:codex", { workspace_id: "peer::pc_b::w9" });
+    const base = peerHandlers(remote);
+    await mountPanel(
+      {
+        ...base,
+        "session.events": () => ({
+          events: [
+            persisted(1, { kind: "turn_started", turn_id: "t1" }),
+            persisted(2, {
+              kind: "usage_reported",
+              turn_id: "t1",
+              input_tokens: 50_000,
+              output_tokens: 1_000,
+            }),
+            persisted(3, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+          ],
+          has_more: false,
+        }),
+        "peer_group.status": () => ({
+          ...base["peer_group.status"](),
+          members: [
+            {
+              peer_id: "pc_b",
+              display_name: "Workstation B",
+              role: "member",
+              is_self: false,
+              status: "online",
+              workspace_count: 1,
+              session_count: 1,
+              drivers: [
+                {
+                  driver_id: "acp:codex",
+                  display_name: "Codex",
+                  capabilities: {
+                    supports_streaming: true,
+                    supports_native_resume: false,
+                    supports_fork_session: false,
+                    supports_cancel: true,
+                    supports_remote_target: false,
+                    supports_mid_turn_steer: false,
+                    auth_layer: "plan_cli",
+                  },
+                  availability: { available: true },
+                },
+              ],
+            },
+          ],
+          peer_provider_connections: {
+            pc_b: [
+              {
+                ...connection("acp:codex", "acp:codex", []),
+                available_models: [
+                  {
+                    model_id: "remote-custom-model",
+                    display_name: "Remote Custom",
+                    provider_id: "acp:codex",
+                    driver_id: "acp:codex",
+                    supports_reasoning: true,
+                    context_window_tokens: 500_000,
+                    is_default: true,
+                    source: "live_probe",
+                  },
+                ],
+                default_model_id: "remote-custom-model",
+                default_reasoning_effort: "high",
+              },
+            ],
+          },
+        }),
+        "provider.connections.list": () => ({
+          providers: [
+            connection("acp:codex", "acp:codex", ["local-only-model"], {
+              default_model_id: "local-only-model",
+              default_reasoning_effort: "low",
+            }),
+          ],
+          checked_at_ms: 1,
+        }),
+      },
+      <AgentSessionPanel sessionId={id} onTitle={() => {}} />,
+    );
+    expect(modelTrigger().textContent).toContain("Remote Custom");
+    expect(modelTrigger().textContent?.toLowerCase()).toContain("high");
+    expect(modelTrigger().textContent).not.toContain("local-only-model");
+    await waitFor(() => expect(document.querySelector(".context-usage")?.textContent).toContain("10%"));
+    fireEvent.click(modelTrigger());
+    await waitFor(() => expect(modelNames()).toEqual(["Remote Custom"]));
+  });
+
+  it("同期済みピアで全プロバイダ無効時は自端末モデルやプリセットを誤表示しない", async () => {
+    const id = "peer::pc_b::s9";
+    const remote = session(id, "nexum-harness", { workspace_id: "peer::pc_b::w9" });
+    const base = peerHandlers(remote);
+    await mountPanel(
+      {
+        ...base,
+        "peer_group.status": () => ({
+          ...base["peer_group.status"](),
+          peer_provider_connections: {
+            pc_b: [connection("anthropic", "nexum-harness", ["Remote Claude"], { enabled: false, usable: false })],
+          },
+        }),
+        "provider.connections.list": () => ({
+          providers: [connection("anthropic", "nexum-harness", ["Local Claude"], { enabled: true, usable: true })],
+          checked_at_ms: 1,
+        }),
+      },
+      <AgentSessionPanel sessionId={id} onTitle={() => {}} />,
+    );
+    fireEvent.click(modelTrigger());
+    expect(await screen.findByText("利用可能なモデルがありません。プロバイダーを有効化・認証してください。")).toBeTruthy();
+    expect(screen.queryByText("Local Claude")).toBeNull();
+    expect(screen.queryByText("Opus 5.5")).toBeNull();
+  });
+
   it("ピアセッションでも peer_agent_event の正常完了で待機キューを自動送信し、エラーで一時停止する", async () => {
     const id = "peer::pc_b::s9";
     const remote = session(id, "codex", { workspace_id: "peer::pc_b::w9", status: "running" });

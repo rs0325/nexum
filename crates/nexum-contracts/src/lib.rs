@@ -1597,6 +1597,9 @@ pub enum DaemonEvent {
         drivers: Vec<DriverDescriptor>,
         #[serde(default)]
         attentions: Vec<PeerAttentionRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_connections: Option<Vec<ProviderConnectionView>>,
     },
     PeerSessionUpdated {
         peer_id: String,

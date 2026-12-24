@@ -1,11 +1,14 @@
 //! `v1.6` 共有契約: デスクトップ PC グループ接続（Peer Group）。
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{AttentionItem, DriverDescriptor, SessionSummary, WorkspaceRecord};
+use crate::{
+    AttentionItem, DriverDescriptor, ProviderConnectionView, SessionSummary, WorkspaceRecord,
+};
 
 /// ピアスコープ識別子の接頭辞（`peer::<peer_id>::<raw_id>`）。
 pub const PEER_ID_PREFIX: &str = "peer::";
@@ -186,6 +189,9 @@ pub struct PeerGroupStatusResult {
     pub peer_sessions: Vec<PeerSessionRecord>,
     #[serde(default)]
     pub peer_attentions: Vec<PeerAttentionRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "Record<string, ProviderConnectionView[]>")]
+    pub peer_provider_connections: Option<BTreeMap<String, Vec<ProviderConnectionView>>>,
 }
 
 /// `peer_group.create` RPC パラメータ型。
@@ -492,5 +498,119 @@ mod tests {
         assert_eq!(PeerGroupRole::parse("owner"), Some(PeerGroupRole::Owner));
         assert_eq!(PeerGroupRole::parse("member"), Some(PeerGroupRole::Member));
         assert_eq!(PeerGroupRole::parse("admin"), None);
+    }
+
+    #[test]
+    fn ピアプロバイダ接続フィールドの有無でjsonラウンドトリップと旧版互換が成立する() {
+        use crate::{
+            AuthLayer, DaemonEvent, ProviderAuthStatus, ProviderConnectionKind,
+            ProviderModelDescriptor, ProviderModelsSource,
+        };
+
+        let sample_provider = ProviderConnectionView {
+            provider_id: "codex-acp".to_owned(),
+            driver_id: "codex-acp".to_owned(),
+            kind: ProviderConnectionKind::PlanCli,
+            auth_layer: AuthLayer::PlanCli,
+            default_display_name: "Codex".to_owned(),
+            display_name: "Codex".to_owned(),
+            enabled: true,
+            usable: true,
+            installed: true,
+            detected_version: Some("1.0.0".to_owned()),
+            latest_version: None,
+            update_available: None,
+            update_supported: false,
+            update_command_label: None,
+            models_source: Some(ProviderModelsSource::Live),
+            resolved_binary_path: None,
+            default_command: Some("codex-acp".to_owned()),
+            binary_path_override: None,
+            home_dir_env_name: None,
+            home_dir_override: None,
+            default_home_dir: None,
+            usage_access_enabled: true,
+            has_api_key: false,
+            default_endpoint: None,
+            endpoint_override: None,
+            auth_status: ProviderAuthStatus::Authenticated {
+                plan_label: Some("Pro".to_owned()),
+                detail: None,
+            },
+            login_command_hint: None,
+            available_models: vec![ProviderModelDescriptor {
+                model_id: "gpt-5.4".to_owned(),
+                display_name: "GPT-5.4".to_owned(),
+                provider_id: "codex-acp".to_owned(),
+                driver_id: "codex-acp".to_owned(),
+                supports_reasoning: true,
+                context_window_tokens: Some(256_000),
+                is_default: true,
+                source: "live_probe".to_owned(),
+            }],
+            default_model_id: Some("gpt-5.4".to_owned()),
+            default_reasoning_effort: Some("high".to_owned()),
+            checked_at_ms: 1_700_000_000_000,
+        };
+
+        let mut map = BTreeMap::new();
+        map.insert("pc_remote".to_owned(), vec![sample_provider.clone()]);
+
+        let status = PeerGroupStatusResult {
+            local_peer: LocalPeerInfo {
+                peer_id: "pc_local".to_owned(),
+                display_name: "Local".to_owned(),
+                detected_lan_urls: vec![],
+                lan_listener_active: false,
+                lan_listen_port: None,
+            },
+            group: None,
+            members: vec![],
+            peer_workspaces: vec![],
+            peer_sessions: vec![],
+            peer_attentions: vec![],
+            peer_provider_connections: Some(map),
+        };
+        let status_json = serde_json::to_string(&status).expect("serialize PeerGroupStatusResult");
+        assert!(status_json.contains("\"peer_provider_connections\""));
+        let decoded_status: PeerGroupStatusResult =
+            serde_json::from_str(&status_json).expect("deserialize PeerGroupStatusResult");
+        assert_eq!(decoded_status, status);
+
+        // 旧版 JSON（peer_provider_connections 欠落）をデシリアライズできること
+        let legacy_status_json = r#"{"local_peer":{"peer_id":"pc_local","display_name":"Local","lan_listener_active":false}}"#;
+        let legacy_status: PeerGroupStatusResult = serde_json::from_str(legacy_status_json)
+            .expect("deserialize legacy PeerGroupStatusResult");
+        assert_eq!(legacy_status.peer_provider_connections, None);
+        let reencoded = serde_json::to_string(&legacy_status).expect("re-serialize legacy status");
+        assert!(!reencoded.contains("peer_provider_connections"));
+
+        // PeerSnapshotSynced（provider_connections あり / なし）
+        let synced = DaemonEvent::PeerSnapshotSynced {
+            peer_id: "pc_remote".to_owned(),
+            peer_name: "Remote".to_owned(),
+            workspaces: vec![],
+            sessions: vec![],
+            drivers: vec![],
+            attentions: vec![],
+            provider_connections: Some(vec![sample_provider]),
+        };
+        let synced_json = serde_json::to_string(&synced).expect("serialize PeerSnapshotSynced");
+        assert!(synced_json.contains("\"provider_connections\""));
+        let decoded_synced: DaemonEvent =
+            serde_json::from_str(&synced_json).expect("deserialize PeerSnapshotSynced");
+        assert_eq!(decoded_synced, synced);
+
+        let legacy_synced_json =
+            r#"{"type":"peer_snapshot_synced","peer_id":"pc_remote","peer_name":"Remote"}"#;
+        let legacy_synced: DaemonEvent = serde_json::from_str(legacy_synced_json)
+            .expect("deserialize legacy PeerSnapshotSynced");
+        match legacy_synced {
+            DaemonEvent::PeerSnapshotSynced {
+                provider_connections,
+                ..
+            } => assert_eq!(provider_connections, None),
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 }

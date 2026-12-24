@@ -254,6 +254,23 @@ impl ProviderConnectionService {
         self.refresh_connections(None).await
     }
 
+    /// キャッシュ済みプロバイダー接続一覧をピア共有向けに秘匿して O(1) で参照する（I/O・再プローブなし）。
+    pub async fn peek_cached_for_peer(&self) -> Option<Vec<ProviderConnectionView>> {
+        let guard = self.cache.read().await;
+        let cached = guard.as_ref()?;
+        Some(
+            cached
+                .providers
+                .iter()
+                .map(|view| {
+                    let mut redacted = view.clone();
+                    redact_view_for_peer(&mut redacted);
+                    redacted
+                })
+                .collect(),
+        )
+    }
+
     /// 指定（または全件）プロバイダーを再プローブし、最新の一覧を返す。
     pub async fn refresh_connections(
         &self,
@@ -681,6 +698,26 @@ pub fn redact_list_result_for_remote(result: &mut ProviderConnectionsListResult)
     }
 }
 
+/// PC グループ（ピア共有）向けにローカルパス・エンドポイント上書き・ローカルパス形式のモデル ID を秘匿する。
+pub fn redact_view_for_peer(view: &mut ProviderConnectionView) {
+    redact_view_for_remote(view);
+    view.default_home_dir = None;
+    view.endpoint_override = None;
+    if looks_like_local_path(&view.display_name) {
+        view.display_name = view.default_display_name.clone();
+    }
+    if let ProviderAuthStatus::Error { message } = &mut view.auth_status {
+        *message = "プロバイダー接続エラーが発生しました".to_owned();
+    }
+    view.available_models
+        .retain(|m| !looks_like_local_path(&m.model_id));
+    for model in &mut view.available_models {
+        if looks_like_local_path(&model.display_name) {
+            model.display_name = model.model_id.clone();
+        }
+    }
+}
+
 fn has_windows_drive_prefix(value: &str) -> bool {
     let b = value.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
@@ -704,6 +741,8 @@ fn contains_local_path_hint(message: &str) -> bool {
         || lower.contains("/opt/")
         || lower.contains("/var/")
         || lower.contains("/etc/")
+        || lower.contains("/tmp/")
+        || lower.contains("/mnt/")
         || lower.contains("\\\\")
 }
 
@@ -6243,5 +6282,204 @@ mod tests {
         assert_eq!(plan.args, vec!["install", "-g", "@openai/codex@latest"]);
         assert_eq!(plan.command_display, "npm install -g @openai/codex@latest");
         assert!(resolve_cli_update_plan(&preset, None, false, Some(&fake_npm)).is_none());
+    }
+
+    #[test]
+    fn redact_view_for_peer_masks_all_local_paths_endpoint_override_and_path_models() {
+        let mut view = ProviderConnectionView {
+            provider_id: "openai".to_owned(),
+            driver_id: "nexum-harness".to_owned(),
+            kind: ProviderConnectionKind::ApiKey,
+            auth_layer: AuthLayer::ApiKeyOrIam,
+            default_display_name: "OpenAI".to_owned(),
+            display_name: "Custom (/mnt/usb/openai)".to_owned(),
+            enabled: true,
+            usable: true,
+            installed: true,
+            detected_version: Some("1.2.3".to_owned()),
+            latest_version: None,
+            update_available: None,
+            update_supported: true,
+            update_command_label: Some("npm install -g pkg".to_owned()),
+            models_source: Some(ProviderModelsSource::Live),
+            resolved_binary_path: Some("/usr/local/bin/tool".to_owned()),
+            default_command: Some("tool".to_owned()),
+            binary_path_override: Some("C:\\tools\\tool.exe".to_owned()),
+            home_dir_env_name: Some("TOOL_HOME".to_owned()),
+            home_dir_override: Some("/home/tester/.tool".to_owned()),
+            default_home_dir: Some("~/.tool".to_owned()),
+            usage_access_enabled: true,
+            has_api_key: true,
+            default_endpoint: Some("https://api.openai.com/v1".to_owned()),
+            endpoint_override: Some("http://10.0.0.5:8080/v1".to_owned()),
+            auth_status: ProviderAuthStatus::Error {
+                message: "failed to read /tmp/secret.sock and /mnt/private/key".to_owned(),
+            },
+            login_command_hint: None,
+            available_models: vec![
+                ProviderModelDescriptor {
+                    model_id: "gpt-5.4".to_owned(),
+                    display_name: "/tmp/local-alias/gpt-5.4".to_owned(),
+                    provider_id: "openai".to_owned(),
+                    driver_id: "nexum-harness".to_owned(),
+                    supports_reasoning: true,
+                    context_window_tokens: Some(400_000),
+                    is_default: true,
+                    source: "live_probe".to_owned(),
+                },
+                ProviderModelDescriptor {
+                    model_id: "/var/models/local-gguf".to_owned(),
+                    display_name: "Local GGUF".to_owned(),
+                    provider_id: "openai".to_owned(),
+                    driver_id: "nexum-harness".to_owned(),
+                    supports_reasoning: false,
+                    context_window_tokens: None,
+                    is_default: false,
+                    source: "live_probe".to_owned(),
+                },
+                ProviderModelDescriptor {
+                    model_id: "C:\\models\\private.bin".to_owned(),
+                    display_name: "Private Bin".to_owned(),
+                    provider_id: "openai".to_owned(),
+                    driver_id: "nexum-harness".to_owned(),
+                    supports_reasoning: false,
+                    context_window_tokens: None,
+                    is_default: false,
+                    source: "live_probe".to_owned(),
+                },
+            ],
+            default_model_id: Some("/opt/models/secret".to_owned()),
+            default_reasoning_effort: Some("high".to_owned()),
+            checked_at_ms: 1_700_000_000_000,
+        };
+
+        redact_view_for_peer(&mut view);
+
+        assert_eq!(view.display_name, "OpenAI");
+        assert_eq!(view.resolved_binary_path, None);
+        assert_eq!(view.binary_path_override, None);
+        assert_eq!(view.home_dir_override, None);
+        assert_eq!(view.default_home_dir, None);
+        assert!(!view.update_supported);
+        assert_eq!(view.update_command_label, None);
+        assert_eq!(view.endpoint_override, None);
+        assert_eq!(view.default_model_id, None);
+        assert_eq!(view.default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(view.available_models.len(), 1);
+        assert_eq!(view.available_models[0].model_id, "gpt-5.4");
+        assert_eq!(view.available_models[0].display_name, "gpt-5.4");
+        assert_eq!(
+            view.auth_status,
+            ProviderAuthStatus::Error {
+                message: "プロバイダー接続エラーが発生しました".to_owned(),
+            }
+        );
+
+        // パス断片を含まない任意エラー文面でもピア向けには固定汎用文面へ置換される
+        let mut generic_err = view.clone();
+        generic_err.auth_status = ProviderAuthStatus::Error {
+            message: "internal upstream error on host-a".to_owned(),
+        };
+        redact_view_for_peer(&mut generic_err);
+        assert_eq!(
+            generic_err.auth_status,
+            ProviderAuthStatus::Error {
+                message: "プロバイダー接続エラーが発生しました".to_owned(),
+            }
+        );
+
+        // NotInstalled の expected_command もデフォルトコマンドへ秘匿される
+        let mut not_installed = view.clone();
+        not_installed.auth_status = ProviderAuthStatus::NotInstalled {
+            expected_command: "/home/tester/bin/custom-tool".to_owned(),
+        };
+        redact_view_for_peer(&mut not_installed);
+        assert_eq!(
+            not_installed.auth_status,
+            ProviderAuthStatus::NotInstalled {
+                expected_command: "tool".to_owned(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn peek_cached_for_peer_is_non_blocking_when_cold_and_redacts_when_warm() {
+        let storage = SqliteStorage::open_in_memory()
+            .await
+            .expect("connect sqlite");
+        let secrets = Arc::new(nexum_core::secrets::InMemorySecretStore::new());
+        let service = ProviderConnectionService::new(storage, secrets, Vec::new(), HashMap::new())
+            .with_remote_registry_probes(false);
+
+        // キャッシュ未構築時はプローブせず即座に None を返す
+        assert!(service.peek_cached_for_peer().await.is_none());
+
+        // キャッシュ書き込み後は redact_view_for_peer 済み一覧を返す
+        let sample = ProviderConnectionView {
+            provider_id: "codex".to_owned(),
+            driver_id: "acp:codex".to_owned(),
+            kind: ProviderConnectionKind::PlanCli,
+            auth_layer: AuthLayer::PlanCli,
+            default_display_name: "Codex".to_owned(),
+            display_name: "Codex".to_owned(),
+            enabled: true,
+            usable: true,
+            installed: true,
+            detected_version: Some("1.0.0".to_owned()),
+            latest_version: None,
+            update_available: None,
+            update_supported: true,
+            update_command_label: Some("npm i -g @openai/codex".to_owned()),
+            models_source: Some(ProviderModelsSource::Live),
+            resolved_binary_path: Some("/usr/local/bin/codex".to_owned()),
+            default_command: Some("codex".to_owned()),
+            binary_path_override: Some("/opt/bin/codex".to_owned()),
+            home_dir_env_name: None,
+            home_dir_override: Some("/home/tester/.codex".to_owned()),
+            default_home_dir: None,
+            usage_access_enabled: true,
+            has_api_key: false,
+            default_endpoint: None,
+            endpoint_override: Some("http://192.168.1.50:11434".to_owned()),
+            auth_status: ProviderAuthStatus::Authenticated {
+                plan_label: Some("Pro".to_owned()),
+                detail: None,
+            },
+            login_command_hint: None,
+            available_models: vec![ProviderModelDescriptor {
+                model_id: "gpt-5.4".to_owned(),
+                display_name: "GPT-5.4".to_owned(),
+                provider_id: "codex".to_owned(),
+                driver_id: "acp:codex".to_owned(),
+                supports_reasoning: true,
+                context_window_tokens: Some(400_000),
+                is_default: true,
+                source: "live_probe".to_owned(),
+            }],
+            default_model_id: Some("gpt-5.4".to_owned()),
+            default_reasoning_effort: Some("medium".to_owned()),
+            checked_at_ms: 1_700_000_000_000,
+        };
+        let list = ProviderConnectionsListResult {
+            providers: vec![sample],
+            checked_at_ms: 1_700_000_000_000,
+        };
+        assert!(
+            service
+                .store_cache_if_generation_matches(service.current_cache_generation(), list)
+                .await
+        );
+
+        let peeked = service
+            .peek_cached_for_peer()
+            .await
+            .expect("warm cache must return redacted providers");
+        assert_eq!(peeked.len(), 1);
+        assert_eq!(peeked[0].resolved_binary_path, None);
+        assert_eq!(peeked[0].binary_path_override, None);
+        assert_eq!(peeked[0].home_dir_override, None);
+        assert_eq!(peeked[0].endpoint_override, None);
+        assert!(!peeked[0].update_supported);
+        assert_eq!(peeked[0].default_model_id.as_deref(), Some("gpt-5.4"));
     }
 }

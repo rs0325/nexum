@@ -401,6 +401,7 @@ export function Sidebar({
   const attentionItems = useCoreState((s) => s.attentionItems);
   const drivers = useCoreState((s) => s.drivers);
   const peerDriversByPeer = useCoreState((s) => s.peerDriversByPeer);
+  const peerProvidersByPeer = useCoreState((s) => s.peerProvidersByPeer);
   const worktreesByWorkspace = useCoreState((s) => s.worktreesByWorkspace);
   const groupMode = useCoreState((s) => s.sidebarGroupMode);
   const providerConnections = useCoreState((s) => s.providerConnections);
@@ -460,12 +461,12 @@ export function Sidebar({
     peerId?: string,
   ) => {
     const driver = resolveDriverName(session.driver_id, peerId);
-    // ピアのセッションはピア側 CLI の設定で動くため、ローカルの既定値を当てはめない。
+    // ピアのセッションは接続先 PC から同期されたプロバイダー設定で既定値を解決する（未同期・旧版ピアは空配列）。
     const effective = resolveEffectiveSessionModelEffort({
       driverId: session.driver_id,
       modelOverride: session.model_override,
       reasoningEffort: session.reasoning_effort,
-      providerConnections: peerId ? [] : providerConnections,
+      providerConnections: peerId ? (peerProvidersByPeer[peerId] ?? []) : providerConnections,
       driverDefaultFallbackLabel: driver,
     });
     const effortText = effective.isDefaultEffort ? effective.defaultEffortLabel : effective.effortLabel;
