@@ -61,7 +61,7 @@ use url::{Host, Url};
 
 use crate::provider_connections::redact_view_for_peer;
 use crate::rpc::RpcError;
-use crate::{AppState, auth};
+use crate::{AppState, auth, events::EventBus};
 
 /// ピア WS トンネルの最大メッセージ/フレームサイズ（4 MiB）。
 const MAX_PEER_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -774,8 +774,13 @@ impl PeerGroupManager {
         };
 
         let members = self.build_members_list(state, &stored_group).await?;
+        let revoked_peer_ids: BTreeSet<&str> = members
+            .iter()
+            .filter(|m| !m.is_self && m.status == PeerMemberStatus::Revoked)
+            .map(|m| m.peer_id.as_str())
+            .collect();
         let (peer_workspaces, peer_sessions, peer_attentions) = self
-            .collect_scoped_remote_records(&local_peer.peer_id)
+            .collect_scoped_remote_records(&local_peer.peer_id, &revoked_peer_ids)
             .await;
         let online_remote_ids: BTreeSet<&str> = members
             .iter()
@@ -955,6 +960,7 @@ impl PeerGroupManager {
     async fn collect_scoped_remote_records(
         &self,
         local_peer_id: &str,
+        revoked_peer_ids: &BTreeSet<&str>,
     ) -> (
         Vec<PeerWorkspaceRecord>,
         Vec<PeerSessionRecord>,
@@ -966,7 +972,7 @@ impl PeerGroupManager {
         let mut attentions = Vec::new();
 
         for (peer_id, snap) in snapshots.iter() {
-            if peer_id == local_peer_id {
+            if peer_id == local_peer_id || revoked_peer_ids.contains(peer_id.as_str()) {
                 continue;
             }
             for ws in &snap.workspaces {
@@ -2037,12 +2043,16 @@ impl PeerGroupManager {
             ));
         }
 
-        // 接続中の WS へ 4401 (peer_revoked) を即時送信して切断する。
-        if let Some(conn) = self.hub_connections.write().await.remove(&params.peer_id) {
-            let _ = conn.revoke_tx.send(true);
+        // 接続中の WS へ 4401 (peer_revoked) を即時送信して切断し、
+        // ロック順序 (hub_connections -> remote_snapshots) を保ったままキャッシュも原子的に除去する。
+        {
+            let mut conns = self.hub_connections.write().await;
+            let mut snapshots = self.remote_snapshots.write().await;
+            if let Some(conn) = conns.remove(&params.peer_id) {
+                let _ = conn.revoke_tx.send(true);
+            }
+            snapshots.remove(&params.peer_id);
         }
-
-        self.remote_snapshots.write().await.remove(&params.peer_id);
         self.fail_pending_rpcs_for_peer(&params.peer_id, "peer revoked")
             .await;
         self.broadcast_members_sync(state).await;
@@ -2564,14 +2574,19 @@ impl PeerGroupManager {
         }
     }
 
-    async fn apply_remote_snapshot(&self, state: &AppState, snapshot: CachedPeerSnapshot) {
+    async fn apply_remote_snapshot(
+        &self,
+        events: &EventBus,
+        snapshot: CachedPeerSnapshot,
+        expected_hub_conn_id: Option<u64>,
+    ) -> bool {
         let local_id = self.local_peer_id().await;
         if snapshot.peer_id == local_id {
-            return;
+            return false;
         }
         if !is_valid_peer_id(&snapshot.peer_id) {
             warn!("dropping remote snapshot with invalid peer_id");
-            return;
+            return false;
         }
         if !validate_snapshot_ids(
             &snapshot.workspaces,
@@ -2582,7 +2597,7 @@ impl PeerGroupManager {
                 peer_id = %snapshot.peer_id,
                 "dropping remote snapshot containing invalid or pre-scoped identifiers"
             );
-            return;
+            return false;
         }
         let CachedPeerSnapshot {
             peer_id,
@@ -2648,21 +2663,35 @@ impl PeerGroupManager {
             })
             .collect();
 
-        self.remote_snapshots.write().await.insert(
-            peer_id.clone(),
-            CachedPeerSnapshot {
-                peer_id: peer_id.clone(),
-                peer_name: peer_name.clone(),
-                workspaces,
-                sessions,
-                drivers: drivers.clone(),
-                attentions,
-                provider_connections: provider_connections.clone(),
-            },
-        );
+        let cached = CachedPeerSnapshot {
+            peer_id: peer_id.clone(),
+            peer_name: peer_name.clone(),
+            workspaces,
+            sessions,
+            drivers: drivers.clone(),
+            attentions,
+            provider_connections: provider_connections.clone(),
+        };
+        if let Some(expected_conn_id) = expected_hub_conn_id {
+            let conns = self.hub_connections.read().await;
+            if !conns
+                .get(&peer_id)
+                .is_some_and(|c| c.conn_id == expected_conn_id)
+            {
+                return false;
+            }
+            self.remote_snapshots
+                .write()
+                .await
+                .insert(peer_id.clone(), cached);
+        } else {
+            self.remote_snapshots
+                .write()
+                .await
+                .insert(peer_id.clone(), cached);
+        }
 
-        let _ = state
-            .events
+        let _ = events
             .publish_daemon_event(
                 None,
                 DaemonEvent::PeerSnapshotSynced {
@@ -2676,30 +2705,44 @@ impl PeerGroupManager {
                 },
             )
             .await;
+        true
     }
 
     async fn apply_remote_local_event(
         &self,
-        state: &AppState,
+        events: &EventBus,
         peer_id: &str,
         peer_name: &str,
         event: PeerForwardEvent,
-    ) {
+        expected_hub_conn_id: Option<u64>,
+    ) -> bool {
         let local_id = self.local_peer_id().await;
         if peer_id == local_id || !is_valid_peer_id(peer_id) {
-            return;
+            return false;
         }
         if !validate_forward_event_ids(&event) {
             warn!(
                 peer_id = %peer_id,
                 "dropping remote local event containing invalid or pre-scoped identifiers"
             );
-            return;
+            return false;
         }
 
         match event {
             PeerForwardEvent::SessionUpdated { session } => {
                 {
+                    let _conns_guard = if let Some(expected_conn_id) = expected_hub_conn_id {
+                        let conns = self.hub_connections.read().await;
+                        if !conns
+                            .get(peer_id)
+                            .is_some_and(|c| c.conn_id == expected_conn_id)
+                        {
+                            return false;
+                        }
+                        Some(conns)
+                    } else {
+                        None
+                    };
                     let mut snaps = self.remote_snapshots.write().await;
                     let entry =
                         snaps
@@ -2728,8 +2771,7 @@ impl PeerGroupManager {
                     }
                 }
                 let scoped = scope_session_summary(peer_id, &session);
-                let _ = state
-                    .events
+                let _ = events
                     .publish_daemon_event(
                         None,
                         DaemonEvent::PeerSessionUpdated {
@@ -2739,17 +2781,29 @@ impl PeerGroupManager {
                         },
                     )
                     .await;
+                true
             }
             PeerForwardEvent::SessionDeleted { session_id } => {
                 {
+                    let _conns_guard = if let Some(expected_conn_id) = expected_hub_conn_id {
+                        let conns = self.hub_connections.read().await;
+                        if !conns
+                            .get(peer_id)
+                            .is_some_and(|c| c.conn_id == expected_conn_id)
+                        {
+                            return false;
+                        }
+                        Some(conns)
+                    } else {
+                        None
+                    };
                     let mut snaps = self.remote_snapshots.write().await;
                     if let Some(entry) = snaps.get_mut(peer_id) {
                         entry.sessions.retain(|s| s.session_id != session_id);
                     }
                 }
                 let scoped_session_id = format_peer_scoped_id(peer_id, &session_id);
-                let _ = state
-                    .events
+                let _ = events
                     .publish_daemon_event(
                         None,
                         DaemonEvent::PeerSessionDeleted {
@@ -2758,13 +2812,22 @@ impl PeerGroupManager {
                         },
                     )
                     .await;
+                true
             }
             PeerForwardEvent::AgentEvent {
                 session_id, event, ..
             } => {
+                if let Some(expected_conn_id) = expected_hub_conn_id {
+                    let conns = self.hub_connections.read().await;
+                    if !conns
+                        .get(peer_id)
+                        .is_some_and(|c| c.conn_id == expected_conn_id)
+                    {
+                        return false;
+                    }
+                }
                 let scoped_session_id = format_peer_scoped_id(peer_id, &session_id);
-                let _ = state
-                    .events
+                let _ = events
                     .publish_daemon_event(
                         None,
                         DaemonEvent::PeerAgentEvent {
@@ -2774,9 +2837,22 @@ impl PeerGroupManager {
                         },
                     )
                     .await;
+                true
             }
             PeerForwardEvent::AttentionUpdated { item } => {
                 {
+                    let _conns_guard = if let Some(expected_conn_id) = expected_hub_conn_id {
+                        let conns = self.hub_connections.read().await;
+                        if !conns
+                            .get(peer_id)
+                            .is_some_and(|c| c.conn_id == expected_conn_id)
+                        {
+                            return false;
+                        }
+                        Some(conns)
+                    } else {
+                        None
+                    };
                     let mut snaps = self.remote_snapshots.write().await;
                     let entry =
                         snaps
@@ -2805,8 +2881,7 @@ impl PeerGroupManager {
                     }
                 }
                 let scoped = scope_attention_item(peer_id, &item);
-                let _ = state
-                    .events
+                let _ = events
                     .publish_daemon_event(
                         None,
                         DaemonEvent::PeerAttentionUpdated {
@@ -2816,8 +2891,20 @@ impl PeerGroupManager {
                         },
                     )
                     .await;
+                true
             }
-            PeerForwardEvent::WorkspacesChanged => {}
+            PeerForwardEvent::WorkspacesChanged => {
+                if let Some(expected_conn_id) = expected_hub_conn_id {
+                    let conns = self.hub_connections.read().await;
+                    if !conns
+                        .get(peer_id)
+                        .is_some_and(|c| c.conn_id == expected_conn_id)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
         }
     }
 
@@ -3315,7 +3402,7 @@ impl PeerGroupManager {
                 provider_connections,
             } => {
                 self.apply_remote_snapshot(
-                    state,
+                    &state.events,
                     CachedPeerSnapshot {
                         peer_id,
                         peer_name,
@@ -3325,6 +3412,7 @@ impl PeerGroupManager {
                         attentions,
                         provider_connections,
                     },
+                    None,
                 )
                 .await;
                 self.connected_notify.notify_waiters();
@@ -3334,7 +3422,7 @@ impl PeerGroupManager {
                 peer_name,
                 event,
             } => {
-                self.apply_remote_local_event(state, &peer_id, &peer_name, event)
+                self.apply_remote_local_event(&state.events, &peer_id, &peer_name, event, None)
                     .await;
             }
             PeerWireFrame::RpcRequest {
@@ -3895,11 +3983,14 @@ async fn handle_hub_peer_ws_connection(
         _ => false,
     };
     if !still_valid {
-        let mut conns = state.peer_group.hub_connections.write().await;
-        if conns.get(&peer_id).is_some_and(|c| c.conn_id == conn_id) {
-            conns.remove(&peer_id);
+        {
+            let mut conns = state.peer_group.hub_connections.write().await;
+            let mut snapshots = state.peer_group.remote_snapshots.write().await;
+            if conns.get(&peer_id).is_some_and(|c| c.conn_id == conn_id) {
+                conns.remove(&peer_id);
+                snapshots.remove(&peer_id);
+            }
         }
-        drop(conns);
         let _ = tokio::time::timeout(
             PEER_WS_SEND_TIMEOUT,
             socket.send(AxumWsMessage::Close(Some(AxumCloseFrame {
@@ -4032,6 +4123,7 @@ async fn handle_hub_peer_ws_connection(
                                 &peer_id,
                                 &peer_name,
                                 peer_role,
+                                conn_id,
                                 &tx,
                                 frame,
                             )
@@ -4078,8 +4170,10 @@ async fn handle_hub_peer_ws_connection(
     // 同一 conn_id がまだ登録されている場合のみクリーンアップする（置換レース防止）。
     let removed = {
         let mut conns = state.peer_group.hub_connections.write().await;
+        let mut snapshots = state.peer_group.remote_snapshots.write().await;
         if conns.get(&peer_id).is_some_and(|c| c.conn_id == conn_id) {
             conns.remove(&peer_id);
+            snapshots.remove(&peer_id);
             true
         } else {
             false
@@ -4088,12 +4182,6 @@ async fn handle_hub_peer_ws_connection(
 
     if removed {
         state.peer_group.clear_member_last_seen_throttle(&peer_id);
-        state
-            .peer_group
-            .remote_snapshots
-            .write()
-            .await
-            .remove(&peer_id);
         state
             .peer_group
             .fail_pending_rpcs_for_peer(&peer_id, "peer disconnected")
@@ -4159,12 +4247,14 @@ async fn send_hub_frames(socket: &mut WebSocket, frames: Vec<PeerWireFrame>) -> 
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_hub_inbound_frame(
     state: &Arc<AppState>,
     group_id: &str,
     auth_peer_id: &str,
     auth_peer_name: &str,
     auth_role: PeerGroupRole,
+    conn_id: u64,
     reply_tx: &mpsc::Sender<PeerWireFrame>,
     frame: PeerWireFrame,
 ) {
@@ -4215,10 +4305,10 @@ async fn handle_hub_inbound_frame(
                 attentions: capped_attentions.clone(),
                 provider_connections: sanitized_providers.clone(),
             };
-            state
+            let applied = state
                 .peer_group
                 .apply_remote_snapshot(
-                    state,
+                    &state.events,
                     CachedPeerSnapshot {
                         peer_id: auth_peer_id.to_owned(),
                         peer_name: effective_name,
@@ -4228,8 +4318,12 @@ async fn handle_hub_inbound_frame(
                         attentions: capped_attentions,
                         provider_connections: sanitized_providers,
                     },
+                    Some(conn_id),
                 )
                 .await;
+            if !applied {
+                return;
+            }
             // 他メンバー（PC3 等）が対象ピアをメンバーとして認識した後に Snapshot を受理できるよう、
             // MembersSync を先に配信してから Snapshot をファンアウトする。
             state.peer_group.broadcast_members_sync(state).await;
@@ -4263,10 +4357,19 @@ async fn handle_hub_inbound_frame(
                 peer_name: effective_name.clone(),
                 event: event.clone(),
             };
-            state
+            let applied = state
                 .peer_group
-                .apply_remote_local_event(state, auth_peer_id, &effective_name, event)
+                .apply_remote_local_event(
+                    &state.events,
+                    auth_peer_id,
+                    &effective_name,
+                    event,
+                    Some(conn_id),
+                )
                 .await;
+            if !applied {
+                return;
+            }
             state
                 .peer_group
                 .broadcast_to_hub_peers(fanout_frame, Some(auth_peer_id))
@@ -7671,5 +7774,297 @@ mod tests {
             .await;
         assert!(!sent);
         assert!(out_resync.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn 失効済みまたは旧conn_idのsnapshotとlocal_eventはremote_snapshotsを再汚染しない() {
+        let storage = nexum_storage::SqliteStorage::open_in_memory()
+            .await
+            .expect("in-memory sqlite");
+        let events = EventBus::new(storage.clone(), 0);
+        let manager = PeerGroupManager::initialize(&storage)
+            .await
+            .expect("init manager");
+
+        let peer_id = "peer-remote-001".to_owned();
+        let (tx, _rx) = mpsc::channel::<PeerWireFrame>(4);
+        let (revoke_tx, _revoke_rx) = watch::channel(false);
+        {
+            let mut conns = manager.hub_connections.write().await;
+            conns.insert(
+                peer_id.clone(),
+                HubPeerConnection {
+                    conn_id: 10,
+                    role: PeerGroupRole::Member,
+                    tx,
+                    resync_pending: Arc::new(AtomicBool::new(false)),
+                    resync_notify: Arc::new(Notify::new()),
+                    revoke_tx,
+                    cancel: CancellationToken::new(),
+                },
+            );
+        }
+
+        let make_ws = |ws_id: &str| WorkspaceRecord {
+            workspace_id: ws_id.to_owned(),
+            name: ws_id.to_owned(),
+            root_path: "/tmp/ws".to_owned(),
+            is_git_repo: true,
+            dock_layout_json: None,
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let make_session = |sess_id: &str| SessionSummary {
+            session_id: sess_id.to_owned(),
+            workspace_id: "ws-active".to_owned(),
+            driver_id: "mock".to_owned(),
+            external_session_id: None,
+            parent_session_id: None,
+            title: sess_id.to_owned(),
+            status: nexum_contracts::SessionStatus::Idle,
+            target: ExecutionTarget::Local {
+                working_dir: "/tmp/ws".to_owned(),
+            },
+            worktree_path: None,
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        };
+
+        // 有効な conn_id=10 の Snapshot は受理されること
+        assert!(
+            manager
+                .apply_remote_snapshot(
+                    &events,
+                    CachedPeerSnapshot {
+                        peer_id: peer_id.clone(),
+                        peer_name: "PC2".to_owned(),
+                        workspaces: vec![make_ws("ws-active")],
+                        sessions: Vec::new(),
+                        drivers: Vec::new(),
+                        attentions: Vec::new(),
+                        provider_connections: None,
+                    },
+                    Some(10),
+                )
+                .await
+        );
+        assert_eq!(
+            manager
+                .remote_snapshots
+                .read()
+                .await
+                .get(&peer_id)
+                .expect("active snapshot stored")
+                .workspaces[0]
+                .workspace_id,
+            "ws-active"
+        );
+
+        // 旧世代 conn_id=9 の Snapshot / LocalEvent は破棄されキャッシュを上書きしないこと
+        assert!(
+            !manager
+                .apply_remote_snapshot(
+                    &events,
+                    CachedPeerSnapshot {
+                        peer_id: peer_id.clone(),
+                        peer_name: "PC2-stale".to_owned(),
+                        workspaces: vec![make_ws("ws-stale")],
+                        sessions: Vec::new(),
+                        drivers: Vec::new(),
+                        attentions: Vec::new(),
+                        provider_connections: None,
+                    },
+                    Some(9),
+                )
+                .await
+        );
+        assert!(
+            !manager
+                .apply_remote_local_event(
+                    &events,
+                    &peer_id,
+                    "PC2-stale",
+                    PeerForwardEvent::SessionUpdated {
+                        session: Box::new(make_session("sess-stale")),
+                    },
+                    Some(9),
+                )
+                .await
+        );
+        {
+            let snaps = manager.remote_snapshots.read().await;
+            let snap = snaps.get(&peer_id).expect("snapshot remains intact");
+            assert_eq!(snap.workspaces[0].workspace_id, "ws-active");
+            assert!(snap.sessions.is_empty());
+        }
+
+        // 失効相当の原子的削除（hub_connections -> remote_snapshots）
+        {
+            let mut conns = manager.hub_connections.write().await;
+            let mut snapshots = manager.remote_snapshots.write().await;
+            conns.remove(&peer_id);
+            snapshots.remove(&peer_id);
+        }
+
+        // 失効直後に遅延到着した conn_id=10 の Snapshot / LocalEvent は破棄され再汚染しないこと
+        assert!(
+            !manager
+                .apply_remote_snapshot(
+                    &events,
+                    CachedPeerSnapshot {
+                        peer_id: peer_id.clone(),
+                        peer_name: "PC2".to_owned(),
+                        workspaces: vec![make_ws("ws-revoked-ghost")],
+                        sessions: Vec::new(),
+                        drivers: Vec::new(),
+                        attentions: Vec::new(),
+                        provider_connections: None,
+                    },
+                    Some(10),
+                )
+                .await
+        );
+        assert!(
+            !manager
+                .apply_remote_local_event(
+                    &events,
+                    &peer_id,
+                    "PC2",
+                    PeerForwardEvent::SessionUpdated {
+                        session: Box::new(make_session("sess-revoked-ghost")),
+                    },
+                    Some(10),
+                )
+                .await
+        );
+        assert!(
+            !manager.remote_snapshots.read().await.contains_key(&peer_id),
+            "revoked peer snapshot must not be reinserted"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_scoped_remote_recordsはrevokedピアを除外しonlineとofflineは維持する() {
+        let storage = nexum_storage::SqliteStorage::open_in_memory()
+            .await
+            .expect("in-memory sqlite");
+        let manager = PeerGroupManager::initialize(&storage)
+            .await
+            .expect("init manager");
+
+        let make_snap = |peer_id: &str, name: &str| CachedPeerSnapshot {
+            peer_id: peer_id.to_owned(),
+            peer_name: name.to_owned(),
+            workspaces: vec![WorkspaceRecord {
+                workspace_id: format!("ws-{peer_id}"),
+                name: name.to_owned(),
+                root_path: "/tmp/ws".to_owned(),
+                is_git_repo: true,
+                dock_layout_json: None,
+                sort_order: 0,
+                is_collapsed: false,
+                is_scratch: None,
+                root_missing: None,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+            }],
+            sessions: vec![SessionSummary {
+                session_id: format!("sess-{peer_id}"),
+                workspace_id: format!("ws-{peer_id}"),
+                driver_id: "mock".to_owned(),
+                external_session_id: None,
+                parent_session_id: None,
+                title: name.to_owned(),
+                status: nexum_contracts::SessionStatus::Idle,
+                target: ExecutionTarget::Local {
+                    working_dir: "/tmp/ws".to_owned(),
+                },
+                worktree_path: None,
+                model_override: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                project_id: None,
+                sort_order: 0,
+                project_sort_order: 0,
+                completed_at_ms: None,
+                last_turn_started_at_ms: None,
+                last_output_at_ms: None,
+                harness_name: None,
+                harness_role: None,
+                workflow_run_id: None,
+                workflow_stage_id: None,
+                last_error: None,
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_000_000,
+            }],
+            drivers: Vec::new(),
+            attentions: vec![AttentionItem {
+                attention_id: format!("att-{peer_id}"),
+                session_id: format!("sess-{peer_id}"),
+                workspace_id: format!("ws-{peer_id}"),
+                turn_id: None,
+                kind: nexum_contracts::AttentionKind::ToolApproval,
+                status: nexum_contracts::AttentionStatus::Pending,
+                title: "check".to_owned(),
+                description: None,
+                payload_json: None,
+                options: Vec::new(),
+                blocked_downstream_count: 0,
+                resolution_summary: None,
+                created_at_ms: 1_700_000_000_000,
+                resolved_at_ms: None,
+            }],
+            provider_connections: None,
+        };
+
+        {
+            let mut snaps = manager.remote_snapshots.write().await;
+            snaps.insert(
+                "peer-online".to_owned(),
+                make_snap("peer-online", "OnlinePeer"),
+            );
+            snaps.insert(
+                "peer-offline".to_owned(),
+                make_snap("peer-offline", "OfflinePeer"),
+            );
+            snaps.insert(
+                "peer-revoked".to_owned(),
+                make_snap("peer-revoked", "RevokedPeer"),
+            );
+        }
+
+        let revoked = BTreeSet::from(["peer-revoked"]);
+        let (workspaces, sessions, attentions) = manager
+            .collect_scoped_remote_records("peer-owner", &revoked)
+            .await;
+
+        assert!(workspaces.iter().all(|w| w.peer_id != "peer-revoked"));
+        assert!(sessions.iter().all(|s| s.peer_id != "peer-revoked"));
+        assert!(attentions.iter().all(|a| a.peer_id != "peer-revoked"));
+
+        assert!(workspaces.iter().any(|w| w.peer_id == "peer-online"));
+        assert!(workspaces.iter().any(|w| w.peer_id == "peer-offline"));
+        assert!(sessions.iter().any(|s| s.peer_id == "peer-online"));
+        assert!(sessions.iter().any(|s| s.peer_id == "peer-offline"));
+        assert!(attentions.iter().any(|a| a.peer_id == "peer-online"));
+        assert!(attentions.iter().any(|a| a.peer_id == "peer-offline"));
     }
 }
