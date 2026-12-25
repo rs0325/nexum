@@ -28,6 +28,42 @@ final class SessionTimelineStoreTests: XCTestCase {
         .object(["kind": .string("text_delta"), "turn_id": .string("turn-001"), "delta": .string(text)])
     }
 
+    func testSubmissionAndSnapshotDoNotDuplicateLiveMessage() async throws {
+        let event = PeerJSON.object(["kind": .string("user_message"), "content": .string("入力")])
+        let row = ViewerAgentEvent(seqID: 42, sessionID: "sess-001", turnID: "t", event: event, createdAtMs: 0)
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, _ in
+            ViewerSessionEventsResult(events: [row], hasMore: false)
+        }
+        try await store.submit("入力") {
+            XCTAssertEqual(store.pendingPrompt, "入力")
+            store.receive(frame(event, seqID: 42))
+            XCTAssertNil(store.pendingPrompt)
+            return 42
+        }
+        await store.refresh()
+        store.receive(frame(event, seqID: 42))
+        XCTAssertEqual(store.items.map(\.text), ["入力"])
+        XCTAssertEqual(store.items.first?.id, "s42")
+    }
+
+    func testSubmissionWithoutLiveDeliveryAndFailedRetry() async throws {
+        let event = PeerJSON.object(["kind": .string("user_message"), "content": .string(""),
+                                     "attachments": .array([.object(["display_name": .string("例.txt")])])])
+        let row = ViewerAgentEvent(seqID: 8, sessionID: "sess-001", turnID: "t", event: event, createdAtMs: 0)
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, _ in
+            ViewerSessionEventsResult(events: [row], hasMore: false)
+        }
+        try await store.submit("") { 8 }
+        store.receive(frame(event, seqID: 8))
+        XCTAssertEqual(store.items.map(\.text), ["📎 例.txt"])
+        do {
+            try await store.submit("再送") { throw PeerClientError.disconnected }
+            XCTFail("切断時は送信失敗を返す")
+        } catch PeerClientError.disconnected {}
+        XCTAssertNil(store.pendingPrompt)
+        XCTAssertEqual(store.items.count, 1)
+    }
+
     func testGoldenHistory() async throws {
         let page = try fixture()
         let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { before, after in

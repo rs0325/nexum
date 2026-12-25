@@ -402,6 +402,10 @@ public actor PeerClient {
         }
     }
 
+    static func checkFrameSize(_ count: Int) throws {
+        guard count <= maxPeerMessageBytes else { throw PeerClientError.frameTooLarge }
+    }
+
     private func rpc(_ method: String, peerID: String? = nil, params: PeerJSON) async throws -> PeerJSON {
         guard state == .connected, let socket, let group = connection else { throw PeerClientError.disconnected }
         let id = UUID().uuidString
@@ -409,8 +413,10 @@ public actor PeerClient {
         let frame = PeerWireFrame(fields: ["kind": .string("rpc_request"), "request_id": .string(id),
                                            "from_peer_id": .string(group.peerID), "target_peer_id": .string(target),
                                            "method": .string(method), "params": params])
-        let data = try JSONEncoder().encode(frame)
-        guard data.count <= maxPeerMessageBytes else { throw PeerClientError.frameTooLarge }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let data = try encoder.encode(frame)
+        try Self.checkFrameSize(data.count)
         let timeout = Task {
             try await Task.sleep(for: .seconds(30))
             failRPC(id, error: PeerClientError.rpcTimeout)

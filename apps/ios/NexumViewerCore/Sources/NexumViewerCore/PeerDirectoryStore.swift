@@ -28,6 +28,40 @@ public final class PeerDirectoryStore {
     private let client: PeerClient
     private let timelines = NSHashTable<SessionTimelineStore>.weakObjects()
 
+    public var canEdit: Bool { role == .member }
+
+    /// 操作の直前に参加権限と接続状態を確認する。
+    public func memberClient() throws -> PeerClient {
+        guard canEdit else { throw PeerClientError.wrongRole }
+        guard connected else { throw PeerClientError.disconnected }
+        return client
+    }
+
+    public func catalog(_ peerID: String) -> SessionCatalog {
+        SessionCatalog(drivers: drivers[peerID] ?? [], connections: providerConnections[peerID] ?? [])
+    }
+
+    /// 作成イベントが遅れても応答直後に詳細画面を開けるようにする。
+    public func create(_ params: SessionCreateParams, peerID: String) async throws -> ViewerSessionSummary {
+        let item = try await memberClient().createSession(params, peerID: peerID)
+        if canEdit, sessions[peerID]?.contains(where: { $0.sessionID == item.sessionID }) != true {
+            sessions[peerID, default: []].append(item)
+            sessionChanges[peerID, default: 0] += 1
+        }
+        return item
+    }
+
+    public func toggleCompleted(_ item: ViewerSessionSummary, peerID: String) async throws {
+        _ = try await memberClient().setSessionCompleted(sessionID: item.sessionID,
+                                                        completed: item.completedAtMs == nil, peerID: peerID)
+        await refresh(peerID: peerID)
+    }
+
+    public func delete(_ item: ViewerSessionSummary, peerID: String) async throws {
+        _ = try await memberClient().deleteSession(sessionID: item.sessionID, peerID: peerID)
+        await refresh(peerID: peerID)
+    }
+
     /// 画面がストアを保持している間、その PC とセッションの配信を中継する。
     public func openTimeline(peerID: String, sessionID: String) -> SessionTimelineStore {
         let store = SessionTimelineStore(peerID: peerID, sessionID: sessionID) { [client] before, after in
@@ -270,7 +304,7 @@ public final class PeerDirectoryStore {
         }
     }
 
-    private func refresh(peerID: String) async {
+    public func refresh(peerID: String) async {
         guard connected, members.contains(where: { $0.peerID == peerID && $0.status == "online" }) else { return }
         let request = UUID()
         requests[peerID] = request
@@ -280,7 +314,7 @@ public final class PeerDirectoryStore {
             guard requests[peerID] == request else { return }
             workspaces[peerID] = list
             let version = sessionChanges[peerID]
-            let items = try await client.sessions(peerID: peerID)
+            let items = try await client.sessions(includeCompleted: true, peerID: peerID)
             // 問い合わせ中に届いた Snapshot や差分を古い応答で上書きしない。
             if requests[peerID] == request && version == sessionChanges[peerID] {
                 sessions[peerID] = items
