@@ -4637,17 +4637,8 @@ async fn handle_hub_inbound_frame(
                 };
                 state.peer_group.notify_expired_relayed_rpcs(expired).await;
                 if let Some(entry) = matched_entry {
-                    let (final_result, final_error) = if entry.origin_role == PeerGroupRole::Viewer
-                        && error.is_none()
-                        && let Some(raw_val) = result
-                    {
-                        match sanitize_viewer_rpc_result(&entry.method, raw_val) {
-                            Ok(sanitized) => (Some(sanitized), None),
-                            Err(err) => (None, Some(err)),
-                        }
-                    } else {
-                        (result, error)
-                    };
+                    let (final_result, final_error) =
+                        relay_rpc_response(entry.origin_role, &entry.method, result, error);
                     let origin_tx = state
                         .peer_group
                         .hub_connections
@@ -4816,6 +4807,22 @@ fn sanitize_agent_event_for_viewer(event: NormalizedAgentEvent) -> Option<Normal
         | NormalizedAgentEvent::LeaseRequired { .. }
         | NormalizedAgentEvent::ExternalSessionBound { .. }
         | NormalizedAgentEvent::UsageReported { .. } => None,
+    }
+}
+
+fn relay_rpc_response(
+    role: PeerGroupRole,
+    method: &str,
+    result: Option<Value>,
+    error: Option<JsonRpcError>,
+) -> (Option<Value>, Option<JsonRpcError>) {
+    match (role, result, error) {
+        (PeerGroupRole::Viewer, _, Some(err)) => (None, Some(err)),
+        (PeerGroupRole::Viewer, Some(raw), None) => match sanitize_viewer_rpc_result(method, raw) {
+            Ok(sanitized) => (Some(sanitized), None),
+            Err(err) => (None, Some(err)),
+        },
+        (_, result, error) => (result, error),
     }
 }
 
@@ -6950,6 +6957,23 @@ mod tests {
             owner_p,
             compute_owner_proof("pgrp_1", "00000000000000000000000000000000")
         );
+    }
+
+    #[test]
+    fn viewer宛てのリレーエラーに同梱された結果は破棄する() {
+        let error = JsonRpcError {
+            code: ErrorCode::PermissionDenied,
+            message: "拒否".to_owned(),
+            data: None,
+        };
+        let (result, error) = relay_rpc_response(
+            PeerGroupRole::Viewer,
+            "workspace.list",
+            Some(serde_json::json!({"workspaces": [], "extra": "非公開"})),
+            Some(error),
+        );
+        assert!(result.is_none());
+        assert_eq!(error.unwrap().code, ErrorCode::PermissionDenied);
     }
 
     #[test]

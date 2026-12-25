@@ -4,13 +4,14 @@ import NexumViewerCore
 struct SessionSearchView: View {
     let store: PeerDirectoryStore
     @State private var peerID: String?
-    @State private var workspaceID: String?
+    @State private var workspaceID: PeerWorkspaceID?
     @State private var query = ""
     @State private var hits: [PeerSearchHit] = []
     @State private var message: String?
     @State private var searching = false
 
     var body: some View {
+        let workspaces = store.searchWorkspaces(peerID: peerID)
         NavigationStack {
             List {
                 Section {
@@ -21,8 +22,8 @@ struct SessionSearchView: View {
                         }
                     }
                     Picker("ワークスペース", selection: $workspaceID) {
-                        Text("すべて").tag(String?.none)
-                        ForEach(workspaces.sorted(by: { $0.key < $1.key }), id: \.key) { id, label in
+                        Text("すべて").tag(PeerWorkspaceID?.none)
+                        ForEach(workspaces.sorted(by: { $0.value < $1.value }), id: \.key) { id, label in
                             Text(label).tag(Optional(id))
                         }
                     }
@@ -56,16 +57,6 @@ struct SessionSearchView: View {
                 if let workspaceID, workspaces[workspaceID] == nil { self.workspaceID = nil }
             }
         }
-    }
-
-    private var workspaces: [String: String] {
-        var labels: [String: String] = [:]
-        for pc in store.onlinePCs where peerID == nil || peerID == pc.peerID {
-            for workspace in store.workspaces[pc.peerID] ?? [] {
-                labels[workspace.workspaceID] = peerID == nil ? pc.displayName + " ・ " + workspace.name : workspace.name
-            }
-        }
-        return labels
     }
 
     private var ready: Bool {

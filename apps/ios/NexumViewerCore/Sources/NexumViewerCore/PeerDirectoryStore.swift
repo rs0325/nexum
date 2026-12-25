@@ -11,6 +11,11 @@ public struct PeerSessionID: Hashable, Sendable {
     }
 }
 
+public struct PeerWorkspaceID: Hashable, Sendable {
+    public let peerID: String
+    public let workspaceID: String
+}
+
 public struct PendingAttention: Identifiable {
     public struct ID: Hashable {
         let peerID: String
@@ -81,15 +86,27 @@ public final class PeerDirectoryStore {
         canEdit && status == .connected(https: true) && peerID == group?.ownerPeerID
     }
 
-    /// 一部の PC が応答しなくても、他の PC の結果を返す。
-    public func search(query: String, peerID: String?, workspaceID: String?) async throws
+    public func searchWorkspaces(peerID: String?) -> [PeerWorkspaceID: String] {
+        var labels: [PeerWorkspaceID: String] = [:]
+        for pc in onlinePCs where peerID == nil || peerID == pc.peerID {
+            for workspace in workspaces[pc.peerID] ?? [] {
+                let key = PeerWorkspaceID(peerID: pc.peerID, workspaceID: workspace.workspaceID)
+                labels[key] = peerID == nil ? pc.displayName + " ・ " + workspace.name : workspace.name
+            }
+        }
+        return labels
+    }
+
+    /// ワークスペース指定時は所属 PC だけを検索する。複数 PC のうち一部が応答しなくても他の結果を返す。
+    public func search(query: String, peerID: String?, workspaceID: PeerWorkspaceID?) async throws
         -> (hits: [PeerSearchHit], failures: [String]) {
         let client = try memberClient()
+        let target = workspaceID?.peerID ?? peerID
         return await withTaskGroup(of: (String, [PeerSearchHit]?).self) { group in
-            for pc in onlinePCs where peerID == nil || peerID == pc.peerID {
+            for pc in onlinePCs where target == nil || target == pc.peerID {
                 let id = pc.peerID
                 group.addTask {
-                    let result = try? await client.searchSessions(workspaceID: workspaceID, query: query, peerID: id)
+                    let result = try? await client.searchSessions(workspaceID: workspaceID?.workspaceID, query: query, peerID: id)
                     return (pc.displayName, result?.hits.map {
                         PeerSearchHit(session: PeerSessionID(peerID: id, sessionID: $0.sessionID), hit: $0)
                     })
