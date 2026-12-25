@@ -117,7 +117,7 @@ export function useOpenViewsStore(): OpenViewsState {
  */
 export function openFileView(target: FileLinkTarget, scope: SessionLinkScope): string {
   const normalizedPath = normalizePathKey(target.path);
-  const id = makeFileViewId(scope.sessionId, normalizedPath);
+  const id = makeFileViewId(scope.sessionId ?? scope.workspaceId, normalizedPath);
   const now = Date.now();
   const title = fileBaseName(normalizedPath);
   const subtitle = normalizedPath;

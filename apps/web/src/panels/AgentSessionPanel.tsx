@@ -1,11 +1,13 @@
 import type {
   DriverDescriptor,
   ErrorCode,
+  PeerWorkspaceRecord,
   PermissionMode,
   PromptAttachmentInput,
   StagedAttachment,
   SessionSendTurnParams,
   WorkspaceRecord,
+  WorktreeInfo,
 } from "@nexum/rpc-types";
 import {
   Fragment,
@@ -67,9 +69,10 @@ import { formatDuration, useNow } from "../components/Sidebar";
 import { useAction } from "../components/useAction";
 import { DaemonRpcError, DaemonUnauthorizedError } from "../daemon-client/http";
 import { formatUserErrorMessage } from "../errors/formatUserError";
-import { samePath } from "../file-viewer/fileLinkParser";
+import { comparable, isAbsolutePath, samePath } from "../file-viewer/fileLinkParser";
 import {
   latestContextUsage,
+  parsePeerScopedId,
   selectAnySession,
   selectAnyWorkspace,
   totalUsage,
@@ -109,7 +112,7 @@ import { LocalImagePreview, VIDEO_PATH } from "../rich-message/LocalImagePreview
 import { classifyImageSource, copyToClipboard } from "../rich-message/clipboardFormatters";
 import { LinkActionContext, UserMessageBody, type LinkActionContextValue } from "../rich-message/RichMessageView";
 import { COMPACT, measure } from "../rich-message/messageWindow";
-import type { PaneActions, SessionShellActions } from "../views/dockTypes";
+import type { PaneActions, SessionLinkScope, SessionShellActions } from "../views/dockTypes";
 
 const GlossaryPopover = lazy(() => import("../glossary/GlossaryPopover"));
 const LocalPathBrowserModal = lazy(() => import("../components/LocalPathBrowserModal"));
@@ -175,6 +178,112 @@ export function resetSessionScrollSnapshotsForTests(): void {
 }
 
 type PreviewImage = NonNullable<Parameters<typeof RichMessageView>[0]["previewImage"]>;
+
+function isPathWithinRoot(path: string, root: string): boolean {
+  const base = comparable(root);
+  if (!base) return false;
+  const target = comparable(path);
+  return target === base || target.startsWith(`${base}/`);
+}
+
+/**
+ * クリック・右クリックされたファイルパスに対し、現在セッション外かつ同一実行先の
+ * 別登録済みワークスペース / Worktree に一致する場合は最長一致するスコープへ解決する。
+ */
+export function resolveLinkScopeForPath(
+  rawPath: string,
+  current: {
+    workspaceId: string;
+    sessionId?: string;
+    workspaceRoot?: string;
+    fallbackWorkspaceRoot?: string;
+  },
+  workspaces: Record<string, WorkspaceRecord>,
+  peerWorkspaces: Record<string, PeerWorkspaceRecord>,
+  worktreesByWorkspace: Record<string, WorktreeInfo[]>,
+): SessionLinkScope {
+  const defaultScope: SessionLinkScope = {
+    workspaceId: current.workspaceId,
+    ...(current.sessionId ? { sessionId: current.sessionId } : {}),
+    ...(current.workspaceRoot ? { workspaceRoot: current.workspaceRoot } : {}),
+  };
+  if (!isAbsolutePath(rawPath)) return defaultScope;
+
+  const currentRoots = [
+    current.workspaceRoot,
+    current.fallbackWorkspaceRoot,
+    ...(worktreesByWorkspace[current.workspaceId]?.map((w) => w.path) ?? []),
+  ].filter((root): root is string => Boolean(root));
+
+  let bestCurrentRoot: string | null = null;
+  let bestCurrentLen = -1;
+  for (const root of currentRoots) {
+    if (isPathWithinRoot(rawPath, root)) {
+      const len = comparable(root).length;
+      if (len > bestCurrentLen) {
+        bestCurrentLen = len;
+        bestCurrentRoot = root;
+      }
+    }
+  }
+  if (bestCurrentRoot !== null) {
+    return {
+      workspaceId: current.workspaceId,
+      ...(current.sessionId ? { sessionId: current.sessionId } : {}),
+      workspaceRoot: bestCurrentRoot,
+    };
+  }
+
+  const currentPeer = parsePeerScopedId(current.workspaceId);
+  let bestWorkspaceId: string | null = null;
+  let bestRoot: string | null = null;
+  let bestLen = -1;
+
+  const consider = (wsId: string, candidateRoots: string[]) => {
+    for (const root of candidateRoots) {
+      if (!root || !isPathWithinRoot(rawPath, root)) continue;
+      const len = comparable(root).length;
+      if (len > bestLen) {
+        bestLen = len;
+        bestWorkspaceId = wsId;
+        bestRoot = root;
+      }
+    }
+  };
+
+  if (currentPeer) {
+    for (const [scopedId, pw] of Object.entries(peerWorkspaces)) {
+      if (pw.peer_id !== currentPeer.peerId) continue;
+      consider(scopedId, [
+        pw.workspace.root_path,
+        ...(worktreesByWorkspace[scopedId]?.map((w) => w.path) ?? []),
+      ]);
+    }
+  } else {
+    for (const ws of Object.values(workspaces)) {
+      consider(ws.workspace_id, [
+        ws.root_path,
+        ...(worktreesByWorkspace[ws.workspace_id]?.map((w) => w.path) ?? []),
+      ]);
+    }
+  }
+
+  if (bestWorkspaceId && bestRoot) {
+    if (bestWorkspaceId === current.workspaceId) {
+      return {
+        workspaceId: current.workspaceId,
+        ...(current.sessionId ? { sessionId: current.sessionId } : {}),
+        workspaceRoot: bestRoot,
+      };
+    }
+    return {
+      workspaceId: bestWorkspaceId,
+      workspaceRoot: bestRoot,
+    };
+  }
+
+  return defaultScope;
+}
 
 const HARNESS_DRIVER_ID = "nexum-harness";
 
@@ -1894,17 +2003,30 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   }, [providerConnections, peerProviders, providerPresets, isPeerSession, drivers, session?.driver_id]);
 
   const workspaceRoot = session?.worktree_path ?? session?.target.working_dir;
+  const fallbackWorkspaceRoot = workspace?.root_path;
   const linkActions = useMemo<LinkActionContextValue | null>(() => {
     if (!shellActions || !workspaceId) return null;
-    const scope = { workspaceId, sessionId, workspaceRoot };
+    const resolveFileScope = (path: string): SessionLinkScope => {
+      const s = store.getState();
+      return resolveLinkScopeForPath(
+        path,
+        { workspaceId, sessionId, workspaceRoot, fallbackWorkspaceRoot },
+        s.workspaces,
+        s.peerWorkspaces,
+        s.worktreesByWorkspace,
+      );
+    };
     return {
       rpc: connection.callRpc,
-      ...scope,
-      onOpenFile: (target) => shellActions.openFile(target, scope),
+      workspaceId,
+      sessionId,
+      workspaceRoot,
+      resolveFileScope,
+      onOpenFile: (target) => shellActions.openFile(target, resolveFileScope(target.path)),
       onOpenUrl: shellActions.openUrl,
-      onOpenHtmlInBrowser: (target) => shellActions.openLocalHtml(target, scope),
+      onOpenHtmlInBrowser: (target) => shellActions.openLocalHtml(target, resolveFileScope(target.path)),
     };
-  }, [shellActions, connection, workspaceId, sessionId, workspaceRoot]);
+  }, [shellActions, connection, store, workspaceId, sessionId, workspaceRoot, fallbackWorkspaceRoot]);
   const registerGlossaryTerm = useCallback(
     (term: string, contextExcerpt: string) =>
       shellActions?.registerGlossaryTerm({

@@ -55,6 +55,9 @@ const KNOWN_ERROR_CODE_SET = new Set<string>(KNOWN_ERROR_CODES);
 const GENERIC_RPC_CODES = new Set<ErrorCode>(["invalid_params", "internal_error"]);
 
 const SNAKE_PREFIX_RE = /^[a-z][a-z0-9_]{2,}:\s/i;
+const DESKTOP_ERROR_PREFIX_RE = /^(permission_denied|path_denied|not_found):\s/i;
+const BOUNDARY_DENIED_RE =
+  /outside (?:registered|allowed) workspace boundary|inside nexum data directory is denied|access to daemon data directory is denied/i;
 const INTERNAL_DIAGNOSTIC_RE =
   /unknown variant|missing field|expected one of|invalid type:|at line \d+ column \d+|SQLITE_|sqlx::|panicked at|stack backtrace|HRESULT|0x[0-9a-fA-F]{6,}|os error \d+|\bat\s+\S+:\d+:\d+/i;
 const ABSOLUTE_PATH_RE = /[A-Za-z]:\\|\/Users\/|\/home\/|\/var\/|\/tmp\/|\/etc\/|\/opt\/|\/proc\/|\\\\\?\\/;
@@ -152,6 +155,15 @@ export function formatUserError(error: unknown, options?: FormatUserErrorOptions
       return { message: translateKey("error.unauthorized") };
     }
     return { message: resolveFallback(options) };
+  }
+
+  const desktopPrefixMatch = DESKTOP_ERROR_PREFIX_RE.exec(rawMessage);
+  if (desktopPrefixMatch) {
+    return { message: translateKey(`error.${desktopPrefixMatch[1].toLowerCase()}`) };
+  }
+
+  if (BOUNDARY_DENIED_RE.test(rawMessage)) {
+    return { message: translateKey("error.path_denied") };
   }
 
   if (isUnsafeInternalMessage(rawMessage)) {

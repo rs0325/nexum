@@ -214,9 +214,31 @@
 }
 
 .rm-link-action-error {
-  margin: 0;
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 1200;
+  max-width: min(420px, calc(100vw - 32px));
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--nx-status-error);
+  border-radius: var(--nx-radius-md, 6px);
+  background: var(--nx-surface);
   color: var(--nx-status-error);
   font-size: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+.rm-link-action-error-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 14px;
+  line-height: 1;
 }
 
 .rm-block {

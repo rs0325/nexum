@@ -123,6 +123,8 @@ export interface LinkActionContextValue {
   /** 相対パス解決・相対パスコピーの基準となるワークスペース / Worktree ルート。 */
   workspaceRoot?: string;
   sessionId?: string;
+  /** ファイルパスに応じて同一実行先の別登録済みワークスペースへスコープを自動解決する。 */
+  resolveFileScope?: (path: string) => { workspaceId: string; sessionId?: string; workspaceRoot?: string };
   /** ファイル参照の左クリック（インアプリファイルビューア起動）。 */
   onOpenFile?: (target: FileLinkTarget) => void;
   /** URL の左クリック（統合ブラウザー起動）。未指定時は従来どおり新規タブで開く。 */
@@ -173,6 +175,14 @@ export function buildUrlMenuItems(
   ];
 }
 
+/** `scratch/<session_id>/...` 形式の相対 Scratch パスか判定する（Rust 側で解決するため workspaceRoot を前置しない）。 */
+function isSessionScratchRelativePath(rawPath: string, sessionId?: string): boolean {
+  if (!sessionId) return false;
+  const normalized = rawPath.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  const safeSession = sessionId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+  return normalized.startsWith(`scratch/${sessionId}/`) || normalized.startsWith(`scratch/${safeSession}/`);
+}
+
 /** ファイル右クリックメニュー（外部エディタ / 表示 / DL / パスコピー、HTML のみブラウザー表示を追加）。 */
 export function buildFileMenuItems(
   target: FileLinkTarget,
@@ -180,11 +190,17 @@ export function buildFileMenuItems(
   t: TFunction,
   report: ReportError,
 ): ContextMenuItem[] {
-  const fullPath = resolveWorkspacePath(target.path, ctx.workspaceRoot);
-  const workspaceId = ctx.workspaceId;
+  const resolved = ctx.resolveFileScope?.(target.path);
+  const workspaceId = resolved?.workspaceId ?? ctx.workspaceId;
+  const workspaceRoot = resolved ? resolved.workspaceRoot : ctx.workspaceRoot;
+  const sessionId = resolved ? resolved.sessionId : ctx.sessionId;
+  const normalizedScratch = isSessionScratchRelativePath(target.path, sessionId)
+    ? target.path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
+    : null;
+  const fullPath = normalizedScratch ?? resolveWorkspacePath(target.path, workspaceRoot);
   // ピアのファイルは自端末に無いため、外部エディタ・エクスプローラー・既定ブラウザーでは開かせない。
   const desktopReady = isDesktopShellAvailable() && Boolean(workspaceId) && !isPeerScopedId(workspaceId);
-  const scope = workspaceId ? { workspaceId, ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}), path: fullPath } : null;
+  const scope = workspaceId ? { workspaceId, ...(sessionId ? { sessionId } : {}), path: fullPath } : null;
   const items: ContextMenuItem[] = [
     {
       id: "open-vscode",
@@ -219,7 +235,7 @@ export function buildFileMenuItems(
         if (!ctx.rpc || !workspaceId) return;
         void downloadWorkspaceFile(ctx.rpc, {
           workspace_id: workspaceId,
-          ...(ctx.sessionId ? { session_id: ctx.sessionId } : {}),
+          ...(sessionId ? { session_id: sessionId } : {}),
           path: fullPath,
         }).catch(report);
       },
@@ -228,7 +244,7 @@ export function buildFileMenuItems(
       id: "copy-relative",
       label: t("linkMenu.copyRelativePath"),
       icon: "copy",
-      onSelect: () => void copyToClipboard(toRelativePath(target.path, ctx.workspaceRoot)),
+      onSelect: () => void copyToClipboard(toRelativePath(target.path, workspaceRoot)),
     },
     {
       id: "copy-full",
@@ -909,9 +925,17 @@ export const RichMessageView = memo(function RichMessageView({
       {!running && view.controls}
 
       {actionError && (
-        <p className="rm-link-action-error" role="alert">
-          {actionError}
-        </p>
+        <div className="rm-link-action-error">
+          <span role="alert">{actionError}</span>
+          <button
+            type="button"
+            className="rm-link-action-error-close"
+            aria-label={t("common.close")}
+            onClick={() => setActionError(null)}
+          >
+            ×
+          </button>
+        </div>
       )}
       {menu && (
         <ContextMenu open x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />

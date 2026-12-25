@@ -189,6 +189,255 @@ fn strip_windows_verbatim_prefix_str(raw: &str) -> String {
     raw.to_owned()
 }
 
+/// `candidate` が `base` と一致するか、またはその配下にあるかをコンポーネント単位で判定する。
+///
+/// Windows では `\\?\` verbatim プレフィックス差異および大小文字差異を正規化して比較し、
+/// 兄弟プレフィックス衝突（例: `C:\repo` と `C:\repo-secret`）を拒否する。
+pub fn path_is_within(candidate: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let base_comps = normalized_windows_components(base);
+        if base_comps.is_empty() {
+            return false;
+        }
+        let cand_comps = normalized_windows_components(candidate);
+        cand_comps.len() >= base_comps.len()
+            && base_comps
+                .iter()
+                .zip(cand_comps.iter())
+                .all(|(b, c)| b == c)
+    }
+
+    #[cfg(not(windows))]
+    {
+        if base.as_os_str().is_empty() {
+            return false;
+        }
+        candidate.starts_with(base)
+    }
+}
+
+/// 2 つのパスが同一位置を指すかをコンポーネント単位で判定する（Windows 大小文字・`\\?\` 正規化対応）。
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let a_comps = normalized_windows_components(a);
+        let b_comps = normalized_windows_components(b);
+        !a_comps.is_empty() && a_comps == b_comps
+    }
+
+    #[cfg(not(windows))]
+    {
+        !a.as_os_str().is_empty() && a == b
+    }
+}
+
+fn is_symlink_or_reparse_point_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn read_gitdir_pointer(dot_git_file: &Path, base_dir: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(dot_git_file).ok()?;
+    if is_symlink_or_reparse_point_meta(&meta) || !meta.is_file() || meta.len() > 8192 {
+        return None;
+    }
+    let content = fs::read_to_string(dot_git_file).ok()?;
+    let line = content.lines().next()?.trim();
+    let raw = line
+        .strip_prefix("gitdir:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let p = Path::new(raw);
+    let resolved = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    };
+    fs::canonicalize(resolved).ok()
+}
+
+fn resolve_git_common_dir(workspace_root: &Path) -> Option<PathBuf> {
+    let canon_ws = fs::canonicalize(workspace_root).ok()?;
+    let dot_git = canon_ws.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if is_symlink_or_reparse_point_meta(&meta) {
+        return None;
+    }
+    if meta.is_dir() {
+        return fs::canonicalize(&dot_git).ok();
+    }
+    if meta.is_file() {
+        let gitdir = read_gitdir_pointer(&dot_git, &canon_ws)?;
+        let commondir_file = gitdir.join("commondir");
+        if let Ok(cm_meta) = fs::symlink_metadata(&commondir_file)
+            && !is_symlink_or_reparse_point_meta(&cm_meta)
+            && cm_meta.is_file()
+            && cm_meta.len() <= 4096
+            && let Ok(rel) = fs::read_to_string(&commondir_file)
+        {
+            let trimmed = rel.trim();
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                let resolved = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    gitdir.join(p)
+                };
+                return fs::canonicalize(resolved).ok();
+            }
+        }
+        if gitdir.parent().and_then(|p| p.file_name()) == Some(OsStr::new("worktrees")) {
+            return gitdir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|p| fs::canonicalize(p).ok());
+        }
+    }
+    None
+}
+
+/// 候補ディレクトリ `candidate_wt` が `workspace_root` と同一リポジトリに属する
+/// 実在・非 symlink の Git Worktree であるかを双方向の `.git` ポインタで検証する。
+pub fn is_verified_git_worktree(candidate_wt: &Path, workspace_root: &Path) -> bool {
+    let Some(common_git_dir) = resolve_git_common_dir(workspace_root) else {
+        return false;
+    };
+    let Ok(wt_meta) = fs::symlink_metadata(candidate_wt) else {
+        return false;
+    };
+    if is_symlink_or_reparse_point_meta(&wt_meta) || !wt_meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_wt) = fs::canonicalize(candidate_wt) else {
+        return false;
+    };
+
+    let wt_dot_git = canon_wt.join(".git");
+    let Ok(dot_git_meta) = fs::symlink_metadata(&wt_dot_git) else {
+        return false;
+    };
+    if is_symlink_or_reparse_point_meta(&dot_git_meta) {
+        return false;
+    }
+
+    // ワークスペース自体がリンクド Worktree で候補がメインリポジトリの場合
+    if dot_git_meta.is_dir() {
+        return fs::canonicalize(&wt_dot_git)
+            .ok()
+            .is_some_and(|canon_dot_git| paths_equal(&canon_dot_git, &common_git_dir));
+    }
+
+    if !dot_git_meta.is_file() {
+        return false;
+    }
+
+    // 候補 Worktree の `.git` ファイルが `<common_git_dir>/worktrees/<entry>` を指していることを検証
+    let Some(canon_gitdir) = read_gitdir_pointer(&wt_dot_git, &canon_wt) else {
+        return false;
+    };
+    let Ok(expected_worktrees_meta_dir) = fs::canonicalize(common_git_dir.join("worktrees")) else {
+        return false;
+    };
+    if !canon_gitdir
+        .parent()
+        .is_some_and(|p| paths_equal(p, &expected_worktrees_meta_dir))
+    {
+        return false;
+    }
+
+    // 逆方向: `<common_git_dir>/worktrees/<entry>/gitdir` が候補 Worktree の `.git` を指すことを検証
+    let back_ptr_file = canon_gitdir.join("gitdir");
+    let Ok(back_meta) = fs::symlink_metadata(&back_ptr_file) else {
+        return false;
+    };
+    if is_symlink_or_reparse_point_meta(&back_meta)
+        || !back_meta.is_file()
+        || back_meta.len() > 8192
+    {
+        return false;
+    }
+    let Ok(back_content) = fs::read_to_string(&back_ptr_file) else {
+        return false;
+    };
+    let Some(raw_back) = back_content
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let back_path = Path::new(raw_back);
+    let resolved_back = if back_path.is_absolute() {
+        back_path.to_path_buf()
+    } else {
+        canon_gitdir.join(back_path)
+    };
+    let Ok(canon_back) = fs::canonicalize(resolved_back) else {
+        return false;
+    };
+    let Ok(canon_wt_dot_git) = fs::canonicalize(&wt_dot_git) else {
+        return false;
+    };
+    paths_equal(&canon_back, &canon_wt_dot_git)
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum NormalizedWinComponent {
+    Disk(u8),
+    Unc(String, String),
+    OtherPrefix(String),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(String),
+}
+
+#[cfg(windows)]
+fn normalized_windows_components(path: &Path) -> Vec<NormalizedWinComponent> {
+    use std::path::{Component, Prefix};
+
+    path.components()
+        .map(|comp| match comp {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    NormalizedWinComponent::Disk(drive.to_ascii_lowercase())
+                }
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    NormalizedWinComponent::Unc(
+                        server.to_string_lossy().to_lowercase(),
+                        share.to_string_lossy().to_lowercase(),
+                    )
+                }
+                Prefix::DeviceNS(dev) => {
+                    NormalizedWinComponent::OtherPrefix(dev.to_string_lossy().to_lowercase())
+                }
+                Prefix::Verbatim(raw) => {
+                    NormalizedWinComponent::OtherPrefix(raw.to_string_lossy().to_lowercase())
+                }
+            },
+            Component::RootDir => NormalizedWinComponent::RootDir,
+            Component::CurDir => NormalizedWinComponent::CurDir,
+            Component::ParentDir => NormalizedWinComponent::ParentDir,
+            Component::Normal(seg) => {
+                NormalizedWinComponent::Normal(seg.to_string_lossy().to_lowercase())
+            }
+        })
+        .collect()
+}
+
 fn canonicalize_workspace_dir(path: &Path) -> Result<PathBuf, SecurityError> {
     if path.as_os_str().is_empty() {
         return Err(SecurityError::EmptyPath);
@@ -1592,5 +1841,50 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_is_within_rejects_sibling_prefix_and_normalizes_windows_case_and_verbatim() {
+        #[cfg(windows)]
+        {
+            assert!(path_is_within(
+                Path::new(r"c:\Repos\App\src\main.rs"),
+                Path::new(r"C:\repos\app")
+            ));
+            assert!(path_is_within(
+                Path::new(r"\\?\C:\Repos\App\src\main.rs"),
+                Path::new(r"C:\repos\app")
+            ));
+            assert!(path_is_within(
+                Path::new(r"C:\Repos\App\src\main.rs"),
+                Path::new(r"\\?\c:\repos\app")
+            ));
+            assert!(paths_equal(
+                Path::new(r"\\?\C:\Repos\App"),
+                Path::new(r"c:\repos\app\")
+            ));
+            assert!(!path_is_within(
+                Path::new(r"C:\Repos\App-secret\leak.txt"),
+                Path::new(r"C:\Repos\App")
+            ));
+            assert!(!path_is_within(Path::new(r"C:\Repos\App"), Path::new("")));
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert!(path_is_within(
+                Path::new("/repos/app/src/main.rs"),
+                Path::new("/repos/app")
+            ));
+            assert!(paths_equal(
+                Path::new("/repos/app"),
+                Path::new("/repos/app/")
+            ));
+            assert!(!path_is_within(
+                Path::new("/repos/app-secret/leak.txt"),
+                Path::new("/repos/app")
+            ));
+            assert!(!path_is_within(Path::new("/repos/app"), Path::new("")));
+        }
     }
 }

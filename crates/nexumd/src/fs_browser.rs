@@ -19,12 +19,14 @@ use nexum_contracts::{
     FsPreviewImageParams, FsPreviewImageResult, FsQuickRoot, FsQuickRootKind, FsReadFileParams,
     FsReadFileResult, rpc_methods,
 };
-use nexum_core::security::strip_windows_verbatim_prefix;
+use nexum_core::security::{
+    is_verified_git_worktree, path_is_within, paths_equal, strip_windows_verbatim_prefix,
+};
+use nexum_harness::context::ScratchOffloader;
 use serde_json::Value;
 
 use crate::AppState;
 use crate::auth::AuthContext;
-use crate::orchestrator::path_is_within;
 use crate::rpc::RpcError;
 
 const DEFAULT_BROWSE_LIMIT: u32 = 500;
@@ -607,16 +609,22 @@ fn browse_local_blocking(
 struct WorkspaceBoundaryInput {
     workspace_root: PathBuf,
     managed_worktrees_root: PathBuf,
+    registered_worktrees: Vec<PathBuf>,
+    is_scratch_workspace: bool,
     session_working_dir: Option<PathBuf>,
     session_attachments_dir: Option<PathBuf>,
+    session_scratch_dir: Option<PathBuf>,
     data_dir: PathBuf,
 }
 
 struct ResolvedBoundaryRoots {
     canonical_ws_root: PathBuf,
     canonical_wt_root: Option<PathBuf>,
+    canonical_registered_worktrees: Vec<PathBuf>,
+    canonical_scratch_ws_root: Option<PathBuf>,
     canonical_session_wd: Option<PathBuf>,
     canonical_att_root: Option<PathBuf>,
+    canonical_scratch_root: Option<PathBuf>,
     canonical_data_dir: PathBuf,
 }
 
@@ -663,6 +671,7 @@ async fn resolve_workspace_boundary_input(
 
     let mut session_working_dir: Option<PathBuf> = None;
     let mut session_attachments_dir: Option<PathBuf> = None;
+    let mut session_scratch_dir: Option<PathBuf> = None;
 
     if let Some(sid) = session_id.as_deref() {
         let (session, target, _) =
@@ -683,15 +692,64 @@ async fn resolve_workspace_boundary_input(
             session_working_dir = Some(PathBuf::from(working_dir));
         }
         session_attachments_dir = Some(state.data_dir.join("attachments").join(sid));
+        session_scratch_dir = Some(ScratchOffloader::session_scratch_dir(&state.data_dir, sid));
     }
+
+    let registered_worktrees = if workspace.is_git_repo {
+        state
+            .worktrees
+            .list_worktrees(Path::new(&workspace.root_path))
+            .await
+            .map(|list| list.into_iter().map(|wt| PathBuf::from(wt.path)).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let is_scratch_workspace = workspace.is_scratch_workspace();
 
     Ok(WorkspaceBoundaryInput {
         workspace_root: PathBuf::from(workspace.root_path),
         managed_worktrees_root: state.worktrees_root().join(&workspace.workspace_id),
+        registered_worktrees,
+        is_scratch_workspace,
         session_working_dir,
         session_attachments_dir,
+        session_scratch_dir,
         data_dir: state.data_dir.clone(),
     })
+}
+
+fn resolve_verified_data_subdir(
+    canonical_data_dir: &Path,
+    subdir_name: &str,
+    child_path: &Path,
+) -> Option<PathBuf> {
+    let child_name = child_path.file_name()?;
+    let parent = canonical_data_dir.join(subdir_name);
+    let parent_meta = fs::symlink_metadata(&parent).ok()?;
+    if is_symlink_or_reparse_point(&parent_meta) || !parent_meta.is_dir() {
+        return None;
+    }
+    let canon_parent = fs::canonicalize(&parent).ok()?;
+    if !paths_equal(&canon_parent, &parent) {
+        return None;
+    }
+
+    let expected_child = canon_parent.join(child_name);
+    let child_meta = fs::symlink_metadata(&expected_child).ok()?;
+    if is_symlink_or_reparse_point(&child_meta) || !child_meta.is_dir() {
+        return None;
+    }
+    let canon_child = fs::canonicalize(&expected_child).ok()?;
+    if !paths_equal(&canon_child, &expected_child) {
+        return None;
+    }
+    let raw_canon = fs::canonicalize(child_path).ok()?;
+    if !paths_equal(&raw_canon, &canon_child) {
+        return None;
+    }
+    Some(canon_child)
 }
 
 impl WorkspaceBoundaryInput {
@@ -709,11 +767,56 @@ impl WorkspaceBoundaryInput {
                 format!("daemon data directory could not be resolved: {err}"),
             )
         })?;
-        let canonical_wt_root = fs::canonicalize(&self.managed_worktrees_root).ok();
+        let canonical_wt_root = resolve_verified_data_subdir(
+            &canonical_data_dir,
+            "worktrees",
+            &self.managed_worktrees_root,
+        );
         let canonical_att_root = self
             .session_attachments_dir
             .as_deref()
-            .and_then(|p| fs::canonicalize(p).ok());
+            .and_then(|p| resolve_verified_data_subdir(&canonical_data_dir, "attachments", p));
+        let canonical_scratch_root = self
+            .session_scratch_dir
+            .as_deref()
+            .and_then(|p| resolve_verified_data_subdir(&canonical_data_dir, "scratch", p));
+
+        // Scratch ワークスペースは <data_dir>/scratch-workspace の非 symlink 実体ディレクトリ一致時のみ許可
+        let canonical_scratch_ws_root = if self.is_scratch_workspace {
+            let expected_scratch_ws = canonical_data_dir.join("scratch-workspace");
+            fs::symlink_metadata(&expected_scratch_ws)
+                .ok()
+                .filter(|meta| !is_symlink_or_reparse_point(meta) && meta.is_dir())
+                .and_then(|_| fs::canonicalize(&expected_scratch_ws).ok())
+                .filter(|canon| paths_equal(&canonical_ws_root, canon))
+        } else {
+            None
+        };
+
+        // 登録済み外部 Git Worktree を双方向 .git 所属検証付きで正規化。
+        // 無関係な外部ディレクトリや <data_dir> 配下（自 WS 管理 Worktree を除く）を指す細工は除外
+        let canonical_registered_worktrees: Vec<PathBuf> = self
+            .registered_worktrees
+            .iter()
+            .filter_map(|wt_path| {
+                if !is_verified_git_worktree(wt_path, &canonical_ws_root) {
+                    return None;
+                }
+                let canon = fs::canonicalize(wt_path).ok()?;
+                if !canon.is_dir() {
+                    return None;
+                }
+                let in_data_dir = path_is_within(&canon, &canonical_data_dir);
+                let in_own_managed_wt = canonical_wt_root
+                    .as_deref()
+                    .is_some_and(|own| path_is_within(&canon, own));
+                if in_data_dir && !in_own_managed_wt {
+                    return None;
+                }
+                Some(canon)
+            })
+            .collect();
+
         let canonical_session_wd = self
             .session_working_dir
             .as_deref()
@@ -722,22 +825,54 @@ impl WorkspaceBoundaryInput {
                 let in_wt = canonical_wt_root
                     .as_deref()
                     .is_some_and(|root| path_is_within(swd, root));
+                let in_registered_wt = canonical_registered_worktrees
+                    .iter()
+                    .any(|root| path_is_within(swd, root));
+                let in_scratch_ws = canonical_scratch_ws_root
+                    .as_deref()
+                    .is_some_and(|root| path_is_within(swd, root));
                 let in_ws = path_is_within(swd, &canonical_ws_root)
-                    && !path_is_within(swd, &canonical_data_dir);
-                in_wt || in_ws
+                    && (!path_is_within(swd, &canonical_data_dir) || in_scratch_ws);
+                in_wt || in_registered_wt || in_ws
             });
 
         Ok(ResolvedBoundaryRoots {
             canonical_ws_root,
             canonical_wt_root,
+            canonical_registered_worktrees,
+            canonical_scratch_ws_root,
             canonical_session_wd,
             canonical_att_root,
+            canonical_scratch_root,
             canonical_data_dir,
         })
     }
 }
 
 impl ResolvedBoundaryRoots {
+    fn resolve_relative_scratch_candidate(&self, input_path: &Path) -> Option<PathBuf> {
+        let scratch_root = self.canonical_scratch_root.as_deref()?;
+        let own_dir_name = scratch_root.file_name()?;
+        let mut comps = input_path.components();
+        match comps.next()? {
+            Component::Normal(first) if first == "scratch" => {}
+            _ => return None,
+        }
+        match comps.next()? {
+            Component::Normal(second) if second == own_dir_name => {}
+            _ => return None,
+        }
+        let mut candidate = scratch_root.to_path_buf();
+        for comp in comps {
+            match comp {
+                Component::Normal(seg) => candidate.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        Some(candidate)
+    }
+
     fn resolve_candidate(&self, input_path: &Path) -> PathBuf {
         if input_path.is_relative() {
             if let Some(swd) = self.canonical_session_wd.as_deref() {
@@ -745,6 +880,11 @@ impl ResolvedBoundaryRoots {
                 if fs::symlink_metadata(&via_session).is_ok() {
                     return via_session;
                 }
+            }
+            if let Some(via_scratch) = self.resolve_relative_scratch_candidate(input_path)
+                && fs::symlink_metadata(&via_scratch).is_ok()
+            {
+                return via_scratch;
             }
             self.canonical_ws_root.join(input_path)
         } else {
@@ -768,11 +908,21 @@ impl ResolvedBoundaryRoots {
             .canonical_att_root
             .as_deref()
             .is_some_and(|root| path_is_within(canonical_target, root));
+        let in_session_scratch = self
+            .canonical_scratch_root
+            .as_deref()
+            .is_some_and(|root| path_is_within(canonical_target, root));
+        let in_scratch_workspace = self
+            .canonical_scratch_ws_root
+            .as_deref()
+            .is_some_and(|root| path_is_within(canonical_target, root));
 
-        // <data_dir> 配下は管理 Worktree と当該セッション添付領域以外を無条件拒否
+        // <data_dir> 配下は管理 Worktree・当該セッション添付/スクラッチ・検証済み Scratch WS 以外を無条件拒否
         if path_is_within(canonical_target, &self.canonical_data_dir)
             && !in_managed_worktree
             && !in_session_attachments
+            && !in_session_scratch
+            && !in_scratch_workspace
         {
             return Err(RpcError::new(
                 ErrorCode::PermissionDenied,
@@ -782,6 +932,14 @@ impl ResolvedBoundaryRoots {
 
         if path_is_within(canonical_target, &self.canonical_ws_root) {
             return Ok(&self.canonical_ws_root);
+        }
+        if let Some(matched_wt) = self
+            .canonical_registered_worktrees
+            .iter()
+            .filter(|root| path_is_within(canonical_target, root))
+            .max_by_key(|root| root.as_os_str().len())
+        {
+            return Ok(matched_wt.as_path());
         }
         if let Some(swd) = self.canonical_session_wd.as_deref()
             && path_is_within(canonical_target, swd)
@@ -797,6 +955,11 @@ impl ResolvedBoundaryRoots {
             && in_session_attachments
         {
             return Ok(att_root);
+        }
+        if let Some(scratch_root) = self.canonical_scratch_root.as_deref()
+            && in_session_scratch
+        {
+            return Ok(scratch_root);
         }
 
         Err(RpcError::new(
@@ -871,11 +1034,26 @@ fn validate_bounded_raw_path(raw: &str) -> Result<(), RpcError> {
         }
     })?;
 
-    // Windows NTFS ADS（非ドライブセグメントの `:` 含有）を第 1 層で明示拒否
+    // 親ディレクトリトラバーサル (`..`) および Windows NTFS ADS（非ドライブセグメントの `:` 含有）を第 1 層で明示拒否
     let trimmed = raw.trim();
+    if Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            "parent directory traversal ('..') is not allowed",
+        ));
+    }
     for (idx, segment) in trimmed.split(['/', '\\']).enumerate() {
         if segment.is_empty() {
             continue;
+        }
+        if segment == ".." {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                "parent directory traversal ('..') is not allowed",
+            ));
         }
         let bytes = segment.as_bytes();
         let is_leading_drive =
@@ -1707,8 +1885,11 @@ mod media_tests {
         let input = WorkspaceBoundaryInput {
             workspace_root: root.path().to_owned(),
             managed_worktrees_root: root.path().join("worktrees"),
+            registered_worktrees: Vec::new(),
+            is_scratch_workspace: false,
             session_working_dir: None,
             session_attachments_dir: Some(data_dir.join("attachments/ses_1")),
+            session_scratch_dir: None,
             data_dir: data_dir.clone(),
         };
         assert_eq!(

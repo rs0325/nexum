@@ -12,9 +12,11 @@ use nexum_desktop::drag_drop::{
     inspect_drag_enter_entries, physical_to_logical, read_dropped_file_at,
 };
 use nexum_desktop::external_open::{
-    DetectedEditorInfo, EditorKind, build_editor_args, detect_editors,
-    resolve_and_validate_workspace_path, resolve_linux_reveal_dir, validate_external_url,
-    validate_local_html_path, validate_raw_path, validate_resolved_path, validate_scope_id,
+    DetectedEditorInfo, EditorKind, WorkspacePathScope, build_editor_args, detect_editors,
+    resolve_and_validate_workspace_path, resolve_and_validate_workspace_path_with_scope,
+    resolve_linux_reveal_dir, validate_external_url, validate_local_html_path,
+    validate_local_html_path_with_scope, validate_raw_path, validate_resolved_path,
+    validate_scope_id,
 };
 use nexum_desktop::window::{build_file_drop_push_script, build_initialization_script};
 
@@ -904,4 +906,288 @@ async fn dropped_file_read_semaphore_caps_concurrency_at_four() {
             .expect("reacquire permit");
     drop(reacquired);
     drop(permits);
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: stdout={}, stderr={}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn create_dir_link_for_test(link: &Path, target: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (link, target);
+        false
+    }
+}
+
+#[test]
+fn resolve_workspace_path_with_scope_allows_external_worktree_scratch_and_session_dirs_with_error_prefixes()
+ {
+    let workspace = TempDirGuard::new("scope-ws");
+    let wt_parent = TempDirGuard::new("scope-ext-wt-parent");
+    let external_wt_path = wt_parent.path.join("linked-wt");
+    let unrelated_dir = TempDirGuard::new("scope-unrelated");
+    let data_dir = TempDirGuard::new("scope-data");
+    let outside = TempDirGuard::new("scope-outside");
+
+    run_git(&workspace.path, &["init", "-b", "main"]);
+    run_git(
+        &workspace.path,
+        &["config", "user.email", "test@example.com"],
+    );
+    run_git(&workspace.path, &["config", "user.name", "Test User"]);
+    fs::write(workspace.path.join("README.md"), "# ws\n").expect("write README");
+    run_git(&workspace.path, &["add", "."]);
+    run_git(&workspace.path, &["commit", "-m", "init"]);
+    run_git(
+        &workspace.path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/ext",
+            external_wt_path.to_str().unwrap(),
+        ],
+    );
+
+    let wt_file = external_wt_path.join("src").join("app.rs");
+    let wt_html = external_wt_path.join("index.html");
+    let jp_file = workspace.path.join("日本語メモ.md");
+    fs::create_dir_all(wt_file.parent().unwrap()).expect("create wt src");
+    fs::write(&wt_file, "fn main() {}").expect("write wt file");
+    fs::write(&wt_html, "<h1>wt</h1>").expect("write wt html");
+    fs::write(&jp_file, "# 日本語").expect("write jp file");
+
+    let unrelated_file = unrelated_dir.path.join("secret.txt");
+    fs::write(&unrelated_file, "unrelated").expect("write unrelated");
+
+    let scratch_ws = data_dir.path.join("scratch-workspace");
+    let scratch_ws_file = scratch_ws.join("note.md");
+    fs::create_dir_all(&scratch_ws).expect("create scratch-workspace");
+    fs::write(&scratch_ws_file, "# note").expect("write scratch ws file");
+
+    let ses_att_dir = data_dir.path.join("attachments").join("ses-1");
+    let ses_scratch_dir = data_dir.path.join("scratch").join("ses-1");
+    let other_scratch_dir = data_dir.path.join("scratch").join("ses-2");
+    let crafted_wt_in_data = data_dir.path.join("crafted-wt");
+    fs::create_dir_all(&ses_att_dir).expect("create ses att");
+    fs::create_dir_all(&ses_scratch_dir).expect("create ses scratch");
+    fs::create_dir_all(&other_scratch_dir).expect("create other scratch");
+    fs::create_dir_all(&crafted_wt_in_data).expect("create crafted wt");
+
+    let att_file = ses_att_dir.join("img.png");
+    let scratch_file = ses_scratch_dir.join("out.txt");
+    let other_scratch_file = other_scratch_dir.join("other.txt");
+    let crafted_wt_file = crafted_wt_in_data.join("secret.txt");
+    let token_file = data_dir.path.join("daemon.token");
+    let outside_file = outside.path.join("outside.txt");
+    fs::write(&att_file, b"PNG").expect("write att");
+    fs::write(&scratch_file, "out").expect("write scratch");
+    fs::write(&other_scratch_file, "other").expect("write other scratch");
+    fs::write(&crafted_wt_file, "crafted").expect("write crafted");
+    fs::write(&token_file, "secret-token").expect("write token");
+    fs::write(&outside_file, "outside").expect("write outside");
+
+    // 非 ASCII（日本語ファイル名等）で UTF-8 境界パニックしないこと
+    assert!(validate_raw_path("日本語.txt").is_ok());
+    assert!(validate_raw_path("日本語メモ.md").is_ok());
+    // `..` 成分は入力段階で明示拒否されること
+    assert!(
+        validate_raw_path("src/../README.md")
+            .expect_err(".. must be denied")
+            .starts_with("path_denied:")
+    );
+
+    let registered = vec![
+        external_wt_path.clone(),
+        crafted_wt_in_data.clone(),
+        unrelated_dir.path.clone(),
+    ];
+    let scope = WorkspacePathScope {
+        workspace_id: "ws-ext",
+        workspace_root: &workspace.path,
+        is_scratch_workspace: false,
+        session_id: Some("ses-1"),
+        session_working_dir: Some(&external_wt_path),
+        registered_worktrees: &registered,
+        data_dir: &data_dir.path,
+    };
+
+    // 1. 正規の外部 Git Worktree（絶対・相対・HTML）・日本語ファイル名・セッション所属 attachments / scratch は許可
+    assert!(
+        resolve_and_validate_workspace_path_with_scope(wt_file.to_str().unwrap(), &scope).is_ok()
+    );
+    assert!(resolve_and_validate_workspace_path_with_scope("src/app.rs", &scope).is_ok());
+    assert!(validate_local_html_path_with_scope(wt_html.to_str().unwrap(), &scope).is_ok());
+    assert!(resolve_and_validate_workspace_path_with_scope("日本語メモ.md", &scope).is_ok());
+    assert!(
+        resolve_and_validate_workspace_path_with_scope(att_file.to_str().unwrap(), &scope).is_ok()
+    );
+    assert!(
+        resolve_and_validate_workspace_path_with_scope(scratch_file.to_str().unwrap(), &scope)
+            .is_ok()
+    );
+    assert!(
+        resolve_and_validate_workspace_path_with_scope("scratch/ses-1/out.txt", &scope).is_ok()
+    );
+
+    // 2. 細工された <data_dir> 内 Worktree・無関係な外部ディレクトリ・他セッション scratch・daemon.token・境界外は path_denied: で拒否
+    for denied in [
+        crafted_wt_file.to_str().unwrap(),
+        unrelated_file.to_str().unwrap(),
+        other_scratch_file.to_str().unwrap(),
+        token_file.to_str().unwrap(),
+        outside_file.to_str().unwrap(),
+        "src/../README.md",
+    ] {
+        let err = resolve_and_validate_workspace_path_with_scope(denied, &scope)
+            .expect_err("must deny unauthorized path");
+        assert!(
+            err.starts_with("path_denied:"),
+            "expected path_denied: prefix for {denied}, got: {err}"
+        );
+    }
+
+    // 2.5 symlink / junction で差し替えられた管理 Worktree・セッション添付ルートは拒否
+    let escaped_root = TempDirGuard::new("scope-escaped-link");
+    let escaped_file = escaped_root.path.join("leak.txt");
+    fs::write(&escaped_file, "leak").expect("write escaped leak");
+    let wt_dir = data_dir.path.join("worktrees");
+    fs::create_dir_all(&wt_dir).expect("create worktrees dir");
+    let linked_wt = wt_dir.join("ws-ext");
+    if create_dir_link_for_test(&linked_wt, &escaped_root.path) {
+        let err = resolve_and_validate_workspace_path_with_scope(
+            linked_wt.join("leak.txt").to_str().unwrap(),
+            &scope,
+        )
+        .expect_err("symlinked managed worktree must be rejected");
+        assert!(err.starts_with("path_denied:"));
+    }
+    let linked_att = data_dir.path.join("attachments").join("ses-linked");
+    if create_dir_link_for_test(&linked_att, &escaped_root.path) {
+        let linked_scope = WorkspacePathScope {
+            session_id: Some("ses-linked"),
+            ..scope
+        };
+        let err = resolve_and_validate_workspace_path_with_scope(
+            linked_att.join("leak.txt").to_str().unwrap(),
+            &linked_scope,
+        )
+        .expect_err("symlinked attachments dir must be rejected");
+        assert!(err.starts_with("path_denied:"));
+    }
+
+    // 3. 存在しないファイルは not_found: 接頭辞を返す
+    let missing_err = resolve_and_validate_workspace_path_with_scope("does-not-exist.txt", &scope)
+        .expect_err("missing file must fail");
+    assert!(
+        missing_err.starts_with("not_found:"),
+        "expected not_found: prefix, got: {missing_err}"
+    );
+
+    // 4. Scratch ワークスペースは <data_dir>/scratch-workspace のみ許可し、daemon.token や data_dir 直下レコードは拒否
+    let scratch_scope = WorkspacePathScope {
+        workspace_id: "ws_scratch",
+        workspace_root: &scratch_ws,
+        is_scratch_workspace: true,
+        session_id: None,
+        session_working_dir: None,
+        registered_worktrees: &[],
+        data_dir: &data_dir.path,
+    };
+    assert!(
+        resolve_and_validate_workspace_path_with_scope(
+            scratch_ws_file.to_str().unwrap(),
+            &scratch_scope
+        )
+        .is_ok()
+    );
+    let scratch_token_err = resolve_and_validate_workspace_path_with_scope(
+        token_file.to_str().unwrap(),
+        &scratch_scope,
+    )
+    .expect_err("scratch workspace must deny daemon.token");
+    assert!(scratch_token_err.starts_with("path_denied:"));
+
+    let abnormal_scratch_scope = WorkspacePathScope {
+        workspace_id: "ws_scratch",
+        workspace_root: &data_dir.path,
+        is_scratch_workspace: true,
+        session_id: None,
+        session_working_dir: None,
+        registered_worktrees: &[],
+        data_dir: &data_dir.path,
+    };
+    assert!(
+        resolve_and_validate_workspace_path_with_scope(
+            token_file.to_str().unwrap(),
+            &abnormal_scratch_scope
+        )
+        .is_err()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn validate_resolved_path_allows_long_verbatim_disk_path_and_rejects_unc_ads_reserved() {
+    let long_segment = "a".repeat(260);
+    let long_disk = PathBuf::from(format!(r"\\?\C:\repos\{long_segment}\file.rs"));
+    let validated = validate_resolved_path(&long_disk).expect("long verbatim disk must be allowed");
+    assert_eq!(validated, long_disk);
+
+    // 長パスでも ADS / 予約デバイス名 / VerbatimUNC は拒否維持
+    let long_ads = PathBuf::from(format!(r"\\?\C:\repos\{long_segment}\file.rs:secret"));
+    assert!(validate_resolved_path(&long_ads).is_err());
+
+    let long_reserved = PathBuf::from(format!(r"\\?\C:\repos\{long_segment}\CON"));
+    assert!(validate_resolved_path(&long_reserved).is_err());
+
+    let verbatim_unc = PathBuf::from(r"\\?\UNC\server\share\file.rs");
+    assert!(validate_resolved_path(&verbatim_unc).is_err());
+
+    // Windows 大小文字揺れのワークスペースパスでも境界判定が通る
+    let ws = TempDirGuard::new("win-case-ws");
+    let data_dir = TempDirGuard::new("win-case-data");
+    let file = ws.path.join("Hello.txt");
+    fs::write(&file, "hi").expect("write Hello.txt");
+    let upper_ws = PathBuf::from(ws.path.to_string_lossy().to_uppercase());
+    let lower_file = file.to_string_lossy().to_lowercase();
+    assert!(
+        resolve_and_validate_workspace_path(
+            &lower_file,
+            "ws-case",
+            &upper_ws,
+            None,
+            &data_dir.path
+        )
+        .is_ok()
+    );
 }

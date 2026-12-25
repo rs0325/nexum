@@ -815,7 +815,12 @@ function Workbench({
       openFile: (target, scope) => openFileView(target, scope),
       openUrl: (url) => openBrowserView({ kind: "url", url }),
       openLocalHtml: (target, scope) =>
-        openBrowserView({ kind: "local_html", workspaceId: scope.workspaceId, sessionId: scope.sessionId, path: target.path }),
+        openBrowserView({
+          kind: "local_html",
+          workspaceId: scope.workspaceId,
+          ...(scope.sessionId ? { sessionId: scope.sessionId } : {}),
+          path: target.path,
+        }),
       registerGlossaryTerm: onRegisterGlossaryTerm,
       openProviderSettings,
       openPeerGroupSettings,
