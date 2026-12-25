@@ -63,6 +63,7 @@ public final class URLSessionPeerTransport: PeerTransport, @unchecked Sendable {
 
 public enum PeerClientError: Error, Sendable {
     case invalidResponse, noVerifiedCandidate, wrongRole, revoked, disconnected, rpcFailure
+    case unsupportedHub, expiredInvite, httpsRequired
 }
 
 public struct PeerConnection: Codable, Sendable {
@@ -71,8 +72,13 @@ public struct PeerConnection: Codable, Sendable {
     public let peerID: String
     public let candidateURLs: [String]
     public let httpsRequired: Bool
+    public let groupName: String?
+    public let ownerDisplayName: String?
 
-    public init(groupID: String, ownerPeerID: String, peerID: String, candidateURLs: [String], httpsRequired: Bool) {
+    public init(groupID: String, ownerPeerID: String, peerID: String, candidateURLs: [String], httpsRequired: Bool,
+                groupName: String? = nil, ownerDisplayName: String? = nil) {
+        self.groupName = groupName
+        self.ownerDisplayName = ownerDisplayName
         self.groupID = groupID
         self.ownerPeerID = ownerPeerID
         self.peerID = peerID
@@ -90,7 +96,15 @@ public actor PeerClient {
     private let connections: any PeerConnectionStore
     private var socket: (any PeerSocket)?
     private var runner: Task<Void, Never>?
-    private var pending: [String: CheckedContinuation<PeerJSON, any Error>] = [:]
+    private var pending: [String: (peer: String, reply: CheckedContinuation<PeerJSON, any Error>)] = [:]
+    enum Update: Sendable {
+        case members([PeerMemberSummary]), connected(https: Bool), retry(Int), frame(PeerWireFrame), ended(State)
+    }
+    private var notify: (@MainActor @Sendable (Update) -> Void)?
+
+    func observe(_ handler: @escaping @MainActor @Sendable (Update) -> Void) {
+        notify = handler
+    }
 
     public init(store: any PeerTokenStore, connections: any PeerConnectionStore = UserDefaultsPeerConnectionStore(),
                 transport: any PeerTransport = URLSessionPeerTransport()) {
@@ -106,50 +120,91 @@ public actor PeerClient {
         let (data, status) = try await transport.request(request)
         guard status == 200 else { return false }
         let response = try JSONDecoder().decode(PeerHealthResponse.self, from: data)
-        return response.ok && response.groupActive && response.supportsViewerRole == true && proof(nonce) == (invite ? response.inviteProof : response.ownerProof)
+        guard response.ok, response.groupActive else { return false }
+        guard response.supportsViewerRole == true else { throw PeerClientError.unsupportedHub }
+        if invite && response.inviteProof == nil { throw PeerClientError.expiredInvite }
+        return proof(nonce) == (invite ? response.inviteProof : response.ownerProof)
     }
 
     public func join(invite: PeerInvite, peerID: String, displayName: String) async throws -> PeerConnection {
         let httpsRequired = try await connections.hasHTTPSConnection() || connection?.httpsRequired == true
         let urls = PeerTransportPolicy.candidates([invite.joinURL] + invite.candidateURLs, httpsRequired: httpsRequired)
+        if urls.isEmpty && httpsRequired { throw PeerClientError.httpsRequired }
+        var failure = PeerClientError.noVerifiedCandidate
         for url in urls {
             do {
                 guard try await health(url, invite: true, proof: { PeerTransportPolicy.inviteProof(code: invite.inviteCode, nonce: $0) }) else { continue }
+            } catch let error as PeerClientError {
+                failure = error
+                continue
             } catch { continue }
             var request = URLRequest(url: url.appendingPathComponent("api/peer/join"))
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(PeerJoinRequest(inviteCode: invite.inviteCode, peerID: peerID, displayName: displayName))
             let (data, status) = try await transport.request(request)
+            if status == 403 { throw PeerClientError.wrongRole }
+            if status == 401 { throw PeerClientError.expiredInvite }
             guard status == 200 else { throw PeerClientError.invalidResponse }
             let response = try JSONDecoder().decode(PeerJoinResponse.self, from: data)
             guard response.role == .viewer else { throw PeerClientError.wrongRole }
             let existing = try await connections.load(groupID: response.groupID)
             guard existing?.httpsRequired != true || url.scheme?.lowercased() == "https" else {
-                throw PeerClientError.noVerifiedCandidate
+                throw PeerClientError.httpsRequired
             }
             try await store.save(response.peerToken, for: response.groupID)
             let group = PeerConnection(groupID: response.groupID, ownerPeerID: response.ownerPeerID, peerID: peerID,
                                        candidateURLs: [url.absoluteString] + response.candidateURLs,
-                                       httpsRequired: existing?.httpsRequired == true || url.scheme?.lowercased() == "https")
+                                       httpsRequired: existing?.httpsRequired == true || url.scheme?.lowercased() == "https",
+                                       groupName: response.groupName, ownerDisplayName: response.ownerDisplayName)
             do { try await connections.save(group) }
             catch { try? await store.delete(for: response.groupID); throw error }
             connection = group
+            await notify?(.members(response.members))
             return group
         }
-        throw PeerClientError.noVerifiedCandidate
+        throw failure
     }
 
     public func restore(groupID: String) async throws -> PeerConnection? {
         try await connections.load(groupID: groupID)
     }
 
+    func restoreCurrent() async throws -> PeerConnection? {
+        guard let group = try await connections.current(),
+              try await store.token(for: group.groupID) != nil else { return nil }
+        return group
+    }
+
+    func leave(_ groupID: String) async throws {
+        await disconnect()
+        try await clear(groupID)
+    }
+
+    private func clear(_ groupID: String) async throws {
+        try await store.delete(for: groupID)
+        try await connections.delete(groupID: groupID)
+        connection = nil
+    }
+
     public func connect(_ group: PeerConnection) async throws {
         await disconnect()
+        try await beginConnection(group)
+    }
+
+    func reconnect() async throws {
+        await disconnect()
+        // 切断待ちの間に失効した接続を再開しない。
+        guard let connection else { return }
+        try await beginConnection(connection)
+    }
+
+    private func beginConnection(_ group: PeerConnection) async throws {
         let saved = try await connections.load(groupID: group.groupID)
         connection = PeerConnection(groupID: group.groupID, ownerPeerID: group.ownerPeerID, peerID: group.peerID,
                                     candidateURLs: group.candidateURLs,
-                                    httpsRequired: group.httpsRequired || saved?.httpsRequired == true)
+                                    httpsRequired: group.httpsRequired || saved?.httpsRequired == true,
+                                    groupName: group.groupName, ownerDisplayName: group.ownerDisplayName)
         state = .connecting
         runner = Task { await run() }
     }
@@ -167,18 +222,19 @@ public actor PeerClient {
 
     private func revoke(_ groupID: String) async {
         let deleted: Bool
-        do { try await store.delete(for: groupID); deleted = true }
+        do { try await clear(groupID); deleted = true }
         catch { deleted = false }
         await socket?.close()
         socket = nil
         failPending()
         state = deleted ? .revoked : .revocationFailed
+        await notify?(.ended(state))
     }
 
     private func failPending() {
         let waiting = pending
         pending.removeAll()
-        for continuation in waiting.values { continuation.resume(throwing: PeerClientError.disconnected) }
+        for item in waiting.values { item.reply.resume(throwing: PeerClientError.disconnected) }
     }
 
     private func verifiedRevocation(_ socket: any PeerSocket, groupID: String, nonce: String) async -> Bool {
@@ -193,7 +249,11 @@ public actor PeerClient {
         var attempt = 0
         while !Task.isCancelled, let group = connection {
             do {
-                guard let token = try await store.token(for: group.groupID) else { state = .disconnected; return }
+                guard let token = try await store.token(for: group.groupID) else {
+                    state = .disconnected
+                    await notify?(.ended(state))
+                    return
+                }
                 let urls = PeerTransportPolicy.candidates(group.candidateURLs, httpsRequired: group.httpsRequired)
                 var verified: URL?
                 for url in urls {
@@ -207,7 +267,8 @@ public actor PeerClient {
                 guard let url = verified else { throw PeerClientError.noVerifiedCandidate }
                 if url.scheme?.lowercased() == "https" && !group.httpsRequired {
                     let upgraded = PeerConnection(groupID: group.groupID, ownerPeerID: group.ownerPeerID, peerID: group.peerID,
-                                                  candidateURLs: group.candidateURLs, httpsRequired: true)
+                                                  candidateURLs: group.candidateURLs, httpsRequired: true,
+                                                  groupName: group.groupName, ownerDisplayName: group.ownerDisplayName)
                     try await connections.save(upgraded)
                     connection = upgraded
                 }
@@ -226,6 +287,8 @@ public actor PeerClient {
                     throw error
                 }
                 state = .connected
+                attempt = 0
+                await notify?(.connected(https: url.scheme?.lowercased() == "https"))
                 let ping = Task {
                     while !Task.isCancelled {
                         try await Task.sleep(for: .seconds(20))
@@ -238,12 +301,18 @@ public actor PeerClient {
                     while !Task.isCancelled {
                         let data = try await active.receive()
                         let frame = try JSONDecoder().decode(PeerWireFrame.self, from: data)
-                        if frame.kind == "rpc_response", frame.fields["from_peer_id"]?.string == group.ownerPeerID,
-                           frame.fields["target_peer_id"]?.string == group.peerID, let id = frame.fields["request_id"]?.string,
-                           let continuation = pending.removeValue(forKey: id) {
-                            if frame.fields["error"] != nil { continuation.resume(throwing: PeerClientError.rpcFailure) }
-                            else { continuation.resume(returning: frame.fields["result"] ?? .null) }
+                        if frame.kind != "rpc_response" {
+                            await notify?(.frame(frame))
+                            continue
                         }
+                        guard frame.fields["target_peer_id"]?.string == group.peerID,
+                              let id = frame.fields["request_id"]?.string, let item = pending[id],
+                              let sender = frame.fields["from_peer_id"]?.string,
+                              sender == item.peer || (sender == group.ownerPeerID && frame.fields["error"] != nil)
+                        else { continue }
+                        pending[id] = nil
+                        if frame.fields["error"] != nil { item.reply.resume(throwing: PeerClientError.rpcFailure) }
+                        else { item.reply.resume(returning: frame.fields["result"] ?? .null) }
                     }
                 } catch {
                     let code = await active.closeCode()
@@ -262,20 +331,27 @@ public actor PeerClient {
                 state = .reconnecting
                 let delay = min(30, 1 << min(attempt, 5))
                 attempt += 1
+                await notify?(.retry(attempt))
                 try? await Task.sleep(for: .seconds(delay))
             }
         }
     }
 
-    private func rpc(_ method: String, params: PeerJSON) async throws -> PeerJSON {
+    private func rpc(_ method: String, peerID: String? = nil, params: PeerJSON) async throws -> PeerJSON {
         guard state == .connected, let socket, let group = connection else { throw PeerClientError.disconnected }
         let id = UUID().uuidString
+        let target = peerID ?? group.ownerPeerID
         let frame = PeerWireFrame(fields: ["kind": .string("rpc_request"), "request_id": .string(id),
-                                           "from_peer_id": .string(group.peerID), "target_peer_id": .string(group.ownerPeerID),
+                                           "from_peer_id": .string(group.peerID), "target_peer_id": .string(target),
                                            "method": .string(method), "params": params])
         let data = try JSONEncoder().encode(frame)
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(30))
+            failRPC(id, error: PeerClientError.rpcFailure)
+        }
+        defer { timeout.cancel() }
         return try await withCheckedThrowingContinuation { continuation in
-            pending[id] = continuation
+            pending[id] = (target, continuation)
             Task {
                 do { try await socket.send(data) }
                 catch { self.failRPC(id, error: error) }
@@ -283,19 +359,19 @@ public actor PeerClient {
         }
     }
 
-    private func failRPC(_ id: String, error: any Error) { pending.removeValue(forKey: id)?.resume(throwing: error) }
+    private func failRPC(_ id: String, error: any Error) { pending.removeValue(forKey: id)?.reply.resume(throwing: error) }
     private struct WorkspaceResult: Decodable { let workspaces: [ViewerWorkspaceSummary] }
     private struct SessionResult: Decodable { let sessions: [ViewerSessionSummary] }
     private func decode<T: Decodable>(_ type: T.Type, value: PeerJSON) throws -> T {
         try JSONDecoder().decode(type, from: JSONEncoder().encode(value))
     }
-    public func workspaces() async throws -> [ViewerWorkspaceSummary] {
-        try decode(WorkspaceResult.self, value: await rpc("workspace.list", params: .object([:]))).workspaces
+    public func workspaces(peerID: String? = nil) async throws -> [ViewerWorkspaceSummary] {
+        try decode(WorkspaceResult.self, value: await rpc("workspace.list", peerID: peerID, params: .object([:]))).workspaces
     }
-    public func sessions(workspaceID: String? = nil) async throws -> [ViewerSessionSummary] {
+    public func sessions(workspaceID: String? = nil, peerID: String? = nil) async throws -> [ViewerSessionSummary] {
         var params: [String: PeerJSON] = [:]
         if let workspaceID { params["workspace_id"] = .string(workspaceID) }
-        return try decode(SessionResult.self, value: await rpc("session.list", params: .object(params))).sessions
+        return try decode(SessionResult.self, value: await rpc("session.list", peerID: peerID, params: .object(params))).sessions
     }
     public func events(sessionID: String, limit: Int) async throws -> ViewerSessionEventsResult {
         try decode(ViewerSessionEventsResult.self, value: await rpc("session.events", params: .object(["session_id": .string(sessionID), "limit": .number(Double(limit))])))

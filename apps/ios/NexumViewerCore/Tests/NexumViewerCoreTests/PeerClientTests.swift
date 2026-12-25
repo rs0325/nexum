@@ -2,7 +2,8 @@ import Foundation
 import XCTest
 @testable import NexumViewerCore
 
-private actor TestConnectionStore: PeerConnectionStore {
+actor TestConnectionStore: PeerConnectionStore {
+    func current() -> PeerConnection? { values.values.first }
     var values: [String: PeerConnection] = [:]
     func load(groupID: String) -> PeerConnection? { values[groupID] }
     func save(_ connection: PeerConnection) { values[connection.groupID] = connection }
@@ -30,7 +31,9 @@ private actor TestSocket: PeerSocket {
     func revocationProof() async -> String? { proof }
 }
 
-private actor TestTransport: PeerTransport {
+actor TestTransport: PeerTransport {
+    let activeSocket: (any PeerSocket)?
+    let joinStatus: Int
     let role: String
     let supported: Bool
     let proofValid: Bool
@@ -42,7 +45,10 @@ private actor TestTransport: PeerTransport {
     var requests: [URLRequest] = []
     var sockets: [URLRequest] = []
     init(role: String = "viewer", supported: Bool = true, proofValid: Bool = true, closeCode: Int = 4401,
-         healthStatus: Int = 200, socketStatus: Int? = nil, proofMode: String = "none", pingFails: Bool = false) {
+         healthStatus: Int = 200, socketStatus: Int? = nil, proofMode: String = "none", pingFails: Bool = false,
+         activeSocket: (any PeerSocket)? = nil, joinStatus: Int = 200) {
+        self.joinStatus = joinStatus
+        self.activeSocket = activeSocket
         self.role = role
         self.supported = supported
         self.proofValid = proofValid
@@ -65,10 +71,11 @@ private actor TestTransport: PeerTransport {
         let payload: [String: Any] = ["group_id": "group", "group_name": "Group", "owner_peer_id": "owner",
                                       "owner_display_name": "Owner", "peer_token": "token", "role": role,
                                       "members": [], "candidate_urls": []]
-        return (try JSONSerialization.data(withJSONObject: payload), 200)
+        return (try JSONSerialization.data(withJSONObject: payload), joinStatus)
     }
     func socket(_ request: URLRequest) async throws -> any PeerSocket {
         sockets.append(request)
+        if let activeSocket { return activeSocket }
         let nonce = request.value(forHTTPHeaderField: "x-nexum-peer-challenge") ?? ""
         let proof = proofMode == "valid" ? PeerTransportPolicy.revokedProof(groupID: "group", nonce: nonce)
             : (proofMode == "invalid" ? "invalid" : nil)
@@ -265,7 +272,7 @@ final class PeerClientTests: XCTestCase, @unchecked Sendable {
         do {
             _ = try await client.join(invite: invite(url: "http://192.168.1.4"), peerID: "peer", displayName: "Viewer")
             XCTFail("HTTP への降格は拒否する必要があります")
-        } catch PeerClientError.noVerifiedCandidate {} catch { XCTFail("予期しないエラー: \(error)") }
+        } catch PeerClientError.httpsRequired {} catch { XCTFail("予期しないエラー: \(error)") }
         let requests = await transport.requests
         XCTAssertTrue(requests.isEmpty)
     }
