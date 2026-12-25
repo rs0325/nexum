@@ -18,6 +18,30 @@ public final class SessionTimelineStore {
     public private(set) var isResyncing = false
     public private(set) var error: String?
     public private(set) var revision = 0
+    public private(set) var pendingPrompt: String?
+    private var pendingSequence: UInt64?
+    private var sending = false
+
+    /// 仮表示は履歴の外に置き、応答より先に配信されたメッセージも照合する。
+    /// send は送信または途中介入で受理されたユーザーメッセージの accepted_seq_id を返す。
+    public func submit(_ preview: String, send: () async throws -> UInt64) async throws {
+        guard !sending else { throw PeerClientError.invalidResponse }
+        sending = true
+        pendingPrompt = preview
+        defer {
+            sending = false
+            pendingPrompt = nil
+            pendingSequence = nil
+        }
+        pendingSequence = try await send()
+        if !receivedPending { await refresh() }
+    }
+
+    private var receivedPending: Bool {
+        guard let pendingSequence else { return false }
+        return pendingSequence <= (syncedSeqID ?? 0) || live.contains { $0.seqID == pendingSequence }
+    }
+
     public var hasMore: Bool { before != nil }
     public var isEmpty: Bool { items.isEmpty && !isLoading && error == nil }
 
@@ -133,6 +157,7 @@ public final class SessionTimelineStore {
             if older {
                 history.insert(contentsOf: added, at: 0)
             } else {
+                for row in added { confirm(row.event, sequence: row.seqID) }
                 history += added
                 if let maxAdded = added.last?.seqID {
                     latestCursor = max(latestCursor ?? 0, maxAdded)
@@ -213,9 +238,20 @@ public final class SessionTimelineStore {
             if let lastLiveSeqID, seqID <= lastLiveSeqID { return }
             lastLiveSeqID = seqID
         }
+        confirm(event, sequence: seqID)
         append(event, id: "l\(live.count)")
         live.append(LiveEvent(seqID: seqID, event: event))
         revision += 1
+    }
+
+    private func confirm(_ event: PeerJSON, sequence: UInt64?) {
+        guard let pendingPrompt, case .object(let fields) = event,
+              fields["kind"]?.string == "user_message" else { return }
+        if let pendingSequence {
+            if pendingSequence == sequence { self.pendingPrompt = nil }
+        } else if fields["content"]?.string == pendingPrompt {
+            self.pendingPrompt = nil
+        }
     }
 
     private func append(_ event: PeerJSON, id: String) {
@@ -227,7 +263,15 @@ public final class SessionTimelineStore {
         }
         switch kind {
         case "user_message":
-            if let content = fields["content"]?.string { add(.user, content) }
+            guard var content = fields["content"]?.string else { return }
+            if case .array(let attachments) = fields["attachments"] {
+                for case .object(let file) in attachments {
+                    if let name = file["display_name"]?.string {
+                        content += (content.isEmpty ? "" : "\n") + "📎 " + name
+                    }
+                }
+            }
+            add(.user, content)
         case "turn_started":
             add(.notice, "ターン開始")
         case "text_delta", "thought_delta":

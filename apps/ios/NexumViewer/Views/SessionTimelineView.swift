@@ -7,6 +7,7 @@ struct SessionTimelineView: View {
     let pcName: String
     let session: ViewerSessionSummary
     @State private var timeline: SessionTimelineStore?
+    @State private var settings = false
     @State private var following = true
 
     var body: some View {
@@ -45,11 +46,27 @@ struct SessionTimelineView: View {
                     }
                     messages(timeline)
                 }
+                if directory.canEdit {
+                    if let pending = timeline.pendingPrompt {
+                        Text(pending.isEmpty ? "添付を送信中…" : "送信中… " + pending).lineLimit(2).font(.caption).foregroundStyle(.secondary)
+                    }
+                    let driver = directory.catalog(peerID).drivers.first { $0.driverID == session.driverID }
+                    SessionComposerView(store: directory, timeline: timeline, peerID: peerID, session: session,
+                                        supportsSteer: driver?.capabilities.supportsMidTurnSteer == true)
+                }
             }
         }
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $settings) {
+            if directory.canEdit {
+                SessionSettingsSheet(store: directory, peerID: peerID, session: session, options: SessionOptions(session))
+            }
+        }
         .toolbar {
+            if directory.canEdit {
+                Button("セッション設定", systemImage: "slider.horizontal.3") { settings = true }
+            }
             if let timeline {
                 if timeline.isResyncing {
                     ProgressView("再同期中")

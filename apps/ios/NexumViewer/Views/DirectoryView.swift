@@ -58,7 +58,7 @@ struct DirectoryView: View {
         let list = store.workspaces[id] ?? []
         return List(list, id: \.workspaceID) { workspace in
             NavigationLink {
-                sessions(id, workspace.workspaceID)
+                SessionList(store: store, peerID: id, space: workspace)
             } label: {
                 Label(workspace.name, systemImage: "folder")
             }
@@ -70,24 +70,97 @@ struct DirectoryView: View {
         }
         .navigationTitle(store.members.first { $0.peerID == id }?.displayName ?? "ワークスペース")
         .directoryRefresh(store)
+        .modifier(CreateSessionLink(store: store, peerID: id, workspace: "__scratch__"))
     }
+}
 
-    private func sessions(_ id: String, _ workspaceID: String) -> some View {
-        let items = store.sessions[id]?.filter { $0.workspaceID == workspaceID } ?? []
-        return List(items, id: \.sessionID) { item in
-            NavigationLink {
-                SessionDetail(store: store, peerID: id, sessionID: item.sessionID)
-            } label: {
-                SessionSummary(item: item)
+private struct CreateSessionLink: ViewModifier {
+    let store: PeerDirectoryStore
+    let peerID: String
+    let workspace: String
+    @State private var creating = false
+    @State private var created: String?
+
+    func body(content: Content) -> some View {
+        content
+            .toolbar {
+                if store.canEdit {
+                    Button("新規セッション", systemImage: "plus") { creating = true }
+                        .disabled(!store.connected)
+                }
             }
+            .sheet(isPresented: $creating) {
+                if store.canEdit {
+                    SessionCreateSheet(store: store, peerID: peerID, created: { created = $0 }, workspace: workspace)
+                }
+            }
+            .navigationDestination(item: $created) { id in
+                SessionDetail(store: store, peerID: peerID, sessionID: id)
+            }
+    }
+}
+
+private struct SessionList: View {
+    let store: PeerDirectoryStore
+    let peerID: String
+    let space: ViewerWorkspaceSummary
+    @State private var completed = false
+    @State private var deleting: ViewerSessionSummary?
+    @State private var failure: String?
+
+    var body: some View {
+        let items = (store.sessions[peerID] ?? []).filter {
+            $0.workspaceID == space.workspaceID && (!store.canEdit || ($0.completedAtMs != nil) == completed)
         }
-        .overlay {
+        List {
+            if store.canEdit {
+                Picker("状態", selection: $completed) {
+                    Text("進行中").tag(false)
+                    Text("完了").tag(true)
+                }
+                .pickerStyle(.segmented)
+            }
+            if let failure { Text(failure).foregroundStyle(.red) }
             if items.isEmpty {
                 ContentUnavailableView("セッションがありません", systemImage: "bubble.left.and.bubble.right")
             }
+            ForEach(items, id: \.sessionID) { item in
+                NavigationLink {
+                    SessionDetail(store: store, peerID: peerID, sessionID: item.sessionID)
+                } label: {
+                    SessionSummary(item: item)
+                }
+                .swipeActions(allowsFullSwipe: false) {
+                    if store.canEdit {
+                        Button("削除", role: .destructive) { deleting = item }
+                        Button(completed ? "進行中に戻す" : "完了") {
+                            Task {
+                                failure = nil
+                                do { try await store.toggleCompleted(item, peerID: peerID) }
+                                catch { failure = sessionErrorMessage(error) }
+                            }
+                        }
+                        .tint(.blue)
+                    }
+                }
+            }
         }
-        .navigationTitle(store.workspaces[id]?.first { $0.workspaceID == workspaceID }?.name ?? "セッション")
+        .confirmationDialog("「\(deleting?.title ?? "")」を削除しますか？",
+                            isPresented: Binding(get: { deleting != nil && store.canEdit },
+                                                 set: { if !$0 { deleting = nil } }),
+                            titleVisibility: .visible, presenting: deleting) { item in
+            Button("削除", role: .destructive) {
+                Task {
+                    failure = nil
+                    do { try await store.delete(item, peerID: peerID) }
+                    catch { failure = sessionErrorMessage(error) }
+                }
+            }
+        }
+        .navigationTitle(space.name)
         .directoryRefresh(store)
+        .modifier(CreateSessionLink(store: store, peerID: peerID,
+                                    workspace: space.isScratch == true ? "__scratch__" : space.workspaceID))
     }
 }
 

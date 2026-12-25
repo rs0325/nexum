@@ -103,6 +103,9 @@ final class PeerDirectoryStoreTests: XCTestCase {
         let store = PeerDirectoryStore(client: client)
         await store.join(inviteURI: invite(), displayName: "iOS")
         try await waitUntil { store.connected }
+        XCTAssertEqual(store.role, .viewer)
+        XCTAssertFalse(store.canEdit)
+        XCTAssertThrowsError(try store.memberClient())
         let connection = await client.connection
         let peer = try XCTUnwrap(connection?.peerID)
         await socket.push("""
@@ -300,6 +303,27 @@ final class PeerDirectoryStoreTests: XCTestCase {
         }
         """
         XCTAssertEqual(params, try JSONDecoder().decode([String: PeerJSON].self, from: Data(expectedJSON.utf8)))
+        await store.leave()
+    }
+
+    func testMemberStagesThreeMBWithSlashHeavyBase64() async throws {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(role: "member", activeSocket: socket, clientOnlyMember: true))
+        let store = PeerDirectoryStore(client: client)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.connected }
+        XCTAssertTrue(store.canEdit)
+        await socket.setResults(["session.stage_attachment": .object([
+            "attachment_id": .string("a"), "kind": .string("binary_file"), "display_name": .string("test.bin"),
+            "staged_path": .string("test.bin"), "byte_length": .unsigned(3_000_000)
+        ])])
+        let data = Data(repeating: 255, count: AttachmentLimit.bytes)
+        let item = try await store.memberClient().stageAttachment(sessionID: "s", fileName: "test.bin",
+                                                                 dataBase64: data.base64EncodedString(), peerID: "pc")
+        XCTAssertEqual(item.byteLength, 3_000_000)
+        let sent = await socket.requests
+        XCTAssertTrue(sent.contains("pc/session.stage_attachment"))
         await store.leave()
     }
 
