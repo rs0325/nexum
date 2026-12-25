@@ -1,0 +1,11 @@
+{
+  "kind": "rpc_request",
+  "request_id": "prpc-viewer-001",
+  "from_peer_id": "viewer-ios-001",
+  "target_peer_id": "peer-owner-001",
+  "method": "session.events",
+  "params": {
+    "session_id": "sess-001",
+    "limit": 100
+  }
+}

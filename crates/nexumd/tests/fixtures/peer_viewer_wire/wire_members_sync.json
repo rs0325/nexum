@@ -1,0 +1,31 @@
+{
+  "kind": "members_sync",
+  "group": {
+    "group_id": "pgrp_demo_001",
+    "name": "Studio Group",
+    "role": "owner",
+    "coordinator_url": "https://hub.example.test",
+    "candidate_urls": [
+      "https://hub.example.test",
+      "http://192.0.2.10:48200"
+    ],
+    "public_url": "https://hub.example.test",
+    "lan_enabled": true,
+    "lan_port": 48200,
+    "created_at_ms": 1700000000000,
+    "updated_at_ms": 1700000001000
+  },
+  "members": [
+    {
+      "peer_id": "peer-owner-001",
+      "display_name": "Desktop Hub",
+      "role": "owner",
+      "is_self": true,
+      "status": "online",
+      "last_seen_at_ms": 1700000001000,
+      "workspace_count": 1,
+      "session_count": 1,
+      "drivers": []
+    }
+  ]
+}

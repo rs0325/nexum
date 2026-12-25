@@ -997,7 +997,7 @@ export type UsageQuotaWindow = { provider_id: string, provider_display_name: str
 
 export type UsageSummaryResult = { captured_at_ms: number, global: UsagePeriodSummary, workspace?: UsagePeriodSummary, active_session?: SessionUsageBreakdown, top_sessions: Array<SessionUsageBreakdown>, quota_notes: Array<ProviderQuotaNote>, selected_period: UsagePeriod, window_totals: UsageWindowTotals, cache_savings_microdollars: number, by_provider: Array<UsageProviderBreakdown>, by_model: Array<UsageModelBreakdown>, daily_series: Array<UsageDailyPoint>, quota_windows: Array<UsageQuotaWindow>, };
 
-export type PeerGroupRole = "owner" | "member";
+export type PeerGroupRole = "owner" | "member" | "viewer";
 
 export type PeerMemberStatus = "online" | "connecting" | "offline" | "revoked";
 
@@ -1019,9 +1019,9 @@ export type PeerGroupCreateParams = { name: string, display_name?: string, publi
 
 export type PeerGroupUpdateSettingsParams = { name?: string, display_name?: string, public_url?: string, clear_public_url?: boolean, enable_lan_listener?: boolean, lan_port?: number, clear_lan_port?: boolean, coordinator_url?: string, candidate_urls?: Array<string>, };
 
-export type PeerGroupCreateInviteParams = { ttl_secs?: number, };
+export type PeerGroupCreateInviteParams = { ttl_secs?: number, role?: PeerGroupRole, };
 
-export type PeerGroupCreateInviteResult = { invite_code: string, invite_uri: string, join_url: string, candidate_urls: Array<string>, expires_at_ms: number, qr_svg: string, };
+export type PeerGroupCreateInviteResult = { invite_code: string, invite_uri: string, join_url: string, candidate_urls: Array<string>, expires_at_ms: number, qr_svg: string, granted_role: PeerGroupRole, };
 
 export type PeerGroupJoinParams = { invite_uri?: string, coordinator_url?: string, invite_code?: string, display_name?: string, };
 

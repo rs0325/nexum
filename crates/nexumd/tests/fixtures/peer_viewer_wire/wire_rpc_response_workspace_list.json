@@ -1,0 +1,20 @@
+{
+  "kind": "rpc_response",
+  "request_id": "prpc-viewer-ws-001",
+  "from_peer_id": "peer-owner-001",
+  "target_peer_id": "viewer-ios-001",
+  "result": {
+    "workspaces": [
+      {
+        "workspace_id": "ws-001",
+        "name": "sample-repo",
+        "root_path": "",
+        "is_git_repo": true,
+        "sort_order": 0,
+        "is_collapsed": false,
+        "created_at_ms": 1700000000000,
+        "updated_at_ms": 1700000000500
+      }
+    ]
+  }
+}

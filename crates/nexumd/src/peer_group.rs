@@ -29,14 +29,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_NO_PAD;
 use futures_util::{SinkExt, StreamExt};
 use nexum_contracts::{
-    AttentionItem, DaemonEvent, DriverDescriptor, ErrorCode, JsonRpcError, LocalPeerInfo,
-    NormalizedAgentEvent, PEER_ID_PREFIX, PEER_SCRATCH_WORKSPACE_SENTINEL, PeerAttentionRecord,
-    PeerGroupCreateInviteParams, PeerGroupCreateInviteResult, PeerGroupCreateParams,
-    PeerGroupJoinParams, PeerGroupLeaveResult, PeerGroupRecord, PeerGroupRevokeMemberParams,
-    PeerGroupRole, PeerGroupStatusResult, PeerGroupUpdateSettingsParams, PeerMemberStatus,
-    PeerMemberSummary, PeerSessionRecord, PeerWorkspaceRecord, ProviderConnectionView,
-    SessionSummary, WorkspaceRecord, format_peer_scoped_id, is_valid_peer_id, parse_peer_scoped_id,
-    rpc_methods,
+    AttentionItem, DaemonEvent, DriverDescriptor, ErrorCode, ExecutionTarget, JsonRpcError,
+    LocalPeerInfo, NormalizedAgentEvent, PEER_ID_PREFIX, PEER_SCRATCH_WORKSPACE_SENTINEL,
+    PeerAttentionRecord, PeerGroupCreateInviteParams, PeerGroupCreateInviteResult,
+    PeerGroupCreateParams, PeerGroupJoinParams, PeerGroupLeaveResult, PeerGroupRecord,
+    PeerGroupRevokeMemberParams, PeerGroupRole, PeerGroupStatusResult,
+    PeerGroupUpdateSettingsParams, PeerMemberStatus, PeerMemberSummary, PeerSessionRecord,
+    PeerWorkspaceRecord, ProviderConnectionView, SessionEventsResult, SessionListResult,
+    SessionSummary, WorkspaceListResult, WorkspaceRecord, format_peer_scoped_id, is_valid_peer_id,
+    parse_peer_scoped_id, rpc_methods,
 };
 use nexum_core::id::{new_id, unix_time_ms};
 use nexum_core::secrets::SecretString;
@@ -233,11 +234,13 @@ fn sanitize_peer_provider_connections(
 struct ActiveInvite {
     group_id: String,
     code_sha256: String,
+    granted_role: PeerGroupRole,
     expires_at_ms: u64,
 }
 
 struct HubPeerConnection {
     conn_id: u64,
+    role: PeerGroupRole,
     tx: mpsc::Sender<PeerWireFrame>,
     revoke_tx: watch::Sender<bool>,
     cancel: CancellationToken,
@@ -250,8 +253,10 @@ struct PendingRpcEntry {
 
 struct RelayedRpcEntry {
     origin_peer_id: String,
+    origin_role: PeerGroupRole,
     origin_request_id: String,
     target_peer_id: String,
+    method: String,
     created_at_ms: u64,
 }
 
@@ -518,6 +523,7 @@ impl PeerGroupManager {
                             .await;
                     });
                 }
+                PeerGroupRole::Viewer => {}
             },
             Ok(None) => {}
             Err(err) => {
@@ -784,6 +790,7 @@ impl PeerGroupManager {
                 &stored_group.candidate_urls,
                 MAX_CANDIDATE_URLS,
             ),
+            PeerGroupRole::Viewer => Vec::new(),
         };
 
         Ok(PeerGroupStatusResult {
@@ -925,6 +932,7 @@ impl PeerGroupManager {
                 }
                 Ok(list)
             }
+            PeerGroupRole::Viewer => Ok(Vec::new()),
         }
     }
 
@@ -1026,6 +1034,7 @@ impl PeerGroupManager {
             PeerGroupRole::Member => {
                 self.send_to_hub(frame).await;
             }
+            PeerGroupRole::Viewer => {}
         }
     }
 
@@ -1048,6 +1057,9 @@ impl PeerGroupManager {
         let Ok(members) = self.build_members_list(state, &group).await else {
             return;
         };
+        // 旧バージョン Member PC の PeerGroupRole デシリアライズ失敗を防ぎ、
+        // 非 PC の閲覧専用端末を他ピアへ不要露出させないため Viewer エントリを除外する。
+        let synced_members = filter_members_for_wire(members);
         let mut group_record = group.to_contract_record();
         group_record.candidate_urls = match precomputed_candidates {
             Some(urls) => urls.to_vec(),
@@ -1055,22 +1067,31 @@ impl PeerGroupManager {
         };
         let frame = PeerWireFrame::MembersSync {
             group: group_record,
-            members,
+            members: synced_members,
         };
         self.broadcast_to_hub_peers(frame, None).await;
     }
 
     async fn broadcast_to_hub_peers(&self, frame: PeerWireFrame, exclude_peer_id: Option<&str>) {
-        let senders: Vec<mpsc::Sender<PeerWireFrame>> = {
+        let targets: Vec<(PeerGroupRole, mpsc::Sender<PeerWireFrame>)> = {
             let guard = self.hub_connections.read().await;
             guard
                 .iter()
                 .filter(|(pid, _)| exclude_peer_id != Some(pid.as_str()))
-                .map(|(_, conn)| conn.tx.clone())
+                .map(|(_, conn)| (conn.role, conn.tx.clone()))
                 .collect()
         };
-        for tx in senders {
-            let _ = tx.try_send(frame.clone());
+        let mut viewer_frame: Option<Option<PeerWireFrame>> = None;
+        for (role, tx) in targets {
+            if role == PeerGroupRole::Viewer {
+                let redacted =
+                    viewer_frame.get_or_insert_with(|| redact_frame_for_viewer(frame.clone()));
+                if let Some(f) = redacted {
+                    let _ = tx.try_send(f.clone());
+                }
+            } else {
+                let _ = tx.try_send(frame.clone());
+            }
         }
     }
 
@@ -1107,6 +1128,7 @@ impl PeerGroupManager {
                     PeerGroupRole::Member => {
                         self.send_to_hub(frame).await;
                     }
+                    PeerGroupRole::Viewer => {}
                 }
             }
             DaemonEvent::SessionDeleted { session_id, .. } => {
@@ -1121,6 +1143,7 @@ impl PeerGroupManager {
                     PeerGroupRole::Member => {
                         self.send_to_hub(frame).await;
                     }
+                    PeerGroupRole::Viewer => {}
                 }
             }
             DaemonEvent::AgentEvent { session_id, event } => {
@@ -1135,6 +1158,7 @@ impl PeerGroupManager {
                     PeerGroupRole::Member => {
                         self.send_to_hub(frame).await;
                     }
+                    PeerGroupRole::Viewer => {}
                 }
             }
             DaemonEvent::AttentionCreated { item } | DaemonEvent::AttentionUpdated { item } => {
@@ -1149,6 +1173,7 @@ impl PeerGroupManager {
                     PeerGroupRole::Member => {
                         self.send_to_hub(frame).await;
                     }
+                    PeerGroupRole::Viewer => {}
                 }
             }
             DaemonEvent::WorkspaceUpdated { .. } | DaemonEvent::WorkspaceDeleted { .. } => {
@@ -1410,6 +1435,7 @@ impl PeerGroupManager {
                         member_endpoints_changed = true;
                     }
                 }
+                PeerGroupRole::Viewer => {}
             }
         }
 
@@ -1523,6 +1549,14 @@ impl PeerGroupManager {
             ));
         }
 
+        let granted_role = params.role.unwrap_or(PeerGroupRole::Member);
+        if granted_role == PeerGroupRole::Owner {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "cannot create invite for owner role",
+            ));
+        }
+
         let ttl_secs = params
             .ttl_secs
             .unwrap_or(DEFAULT_INVITE_TTL_SECS)
@@ -1542,6 +1576,7 @@ impl PeerGroupManager {
             *guard = Some(ActiveInvite {
                 group_id: group.group_id.clone(),
                 code_sha256,
+                granted_role,
                 expires_at_ms,
             });
         }
@@ -1581,6 +1616,7 @@ impl PeerGroupManager {
             candidate_urls,
             expires_at_ms,
             qr_svg,
+            granted_role,
         })
     }
 
@@ -1678,6 +1714,14 @@ impl PeerGroupManager {
         }
 
         let local = self.local_identity.read().await.clone();
+        // 失効済み（Revoked）状態から新しい招待で再参加する場合は、Hub 側の既存行上書き禁止と
+        // 競合しないよう新しい peer_id を採番して参加し、成功時にのみローカル識別子へ確定する。
+        let was_revoked = *self.member_connection_status.read().await == PeerMemberStatus::Revoked;
+        let join_peer_id = if was_revoked {
+            new_id("peer")
+        } else {
+            local.peer_id.clone()
+        };
         let mut joined: Option<(String, PeerJoinResponse)> = None;
         let mut last_err: Option<RpcError> = None;
 
@@ -1698,8 +1742,9 @@ impl PeerGroupManager {
                 .post(&join_endpoint)
                 .json(&PeerJoinRequest {
                     invite_code: invite_code.clone(),
-                    peer_id: local.peer_id.clone(),
+                    peer_id: join_peer_id.clone(),
                     display_name: local.display_name.clone(),
+                    expected_role: Some(PeerGroupRole::Member),
                 })
                 .send()
                 .await
@@ -1755,7 +1800,13 @@ impl PeerGroupManager {
                 }
             };
             // 既存グループを停止・上書きする前に応答全体を検証する。
-            validate_peer_join_response(&join_resp, &local.peer_id)?;
+            validate_peer_join_response(&join_resp, &join_peer_id)?;
+            if join_resp.role != PeerGroupRole::Member {
+                return Err(RpcError::new(
+                    ErrorCode::PeerInviteInvalid,
+                    "viewer invite cannot be used to join as a desktop peer member",
+                ));
+            }
             joined = Some((candidate_url.clone(), join_resp));
             break;
         }
@@ -1797,6 +1848,15 @@ impl PeerGroupManager {
         self.remote_snapshots.write().await.clear();
         if let Ok(mut guard) = self.active_invite.lock() {
             *guard = None;
+        }
+
+        // 失効後再参加で新しい peer_id を採番した場合は、参加成功後にローカル識別子を確定更新する。
+        if join_peer_id != local.peer_id {
+            let rotated = state
+                .storage
+                .rotate_local_peer_id(&join_peer_id, now)
+                .await?;
+            *self.local_identity.write().await = rotated;
         }
 
         // ピアトークンは OS キーリング（SecretStore）にのみ保存し、SQLite には絶対に保存しない。
@@ -1865,6 +1925,14 @@ impl PeerGroupManager {
             let key = peer_token_secret_key(&group.group_id);
             let _ = state.secret_store.delete_provider_key(&key);
             left = state.storage.delete_peer_group(&group.group_id).await?;
+            // 正規の退出後に同一グループへ新規招待で再参加できるよう、ローカル peer_id をローテーションする。
+            if let Ok(rotated) = state
+                .storage
+                .rotate_local_peer_id(&new_id("peer"), unix_time_ms())
+                .await
+            {
+                *self.local_identity.write().await = rotated;
+            }
         }
 
         self.emit_peer_group_changed(state).await;
@@ -2030,6 +2098,7 @@ impl PeerGroupManager {
                     }
                 }
             }
+            PeerGroupRole::Viewer => {}
         }
 
         drop(lifecycle);
@@ -2104,14 +2173,23 @@ impl PeerGroupManager {
 
         let sent = match group.role {
             PeerGroupRole::Owner => {
-                let conn_tx = self
+                let target = self
                     .hub_connections
                     .read()
                     .await
                     .get(target_peer_id)
-                    .map(|c| c.tx.clone());
-                match conn_tx {
-                    Some(c_tx) => c_tx.send(frame).await.is_ok(),
+                    .map(|c| (c.role, c.tx.clone()));
+                match target {
+                    Some((PeerGroupRole::Viewer, _)) => {
+                        self.pending_rpcs.lock().await.remove(&request_id);
+                        return Err(RpcError::new(
+                            ErrorCode::PermissionDenied,
+                            format!(
+                                "cannot forward peer RPC to read-only viewer peer '{target_peer_id}'"
+                            ),
+                        ));
+                    }
+                    Some((_, c_tx)) => c_tx.send(frame).await.is_ok(),
                     None => false,
                 }
             }
@@ -2127,6 +2205,7 @@ impl PeerGroupManager {
                     None => false,
                 }
             }
+            PeerGroupRole::Viewer => false,
         };
 
         if !sent {
@@ -3245,14 +3324,20 @@ pub(crate) fn build_peer_only_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct PeerHealthResponse {
     ok: bool,
     group_active: bool,
+    #[serde(default)]
+    supports_viewer_role: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner_proof: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     invite_proof: Option<String>,
+}
+
+fn default_join_response_role() -> PeerGroupRole {
+    PeerGroupRole::Member
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3260,6 +3345,10 @@ pub(crate) struct PeerJoinRequest {
     invite_code: String,
     peer_id: String,
     display_name: String,
+    /// クライアント側が期待するロール（省略可）。Hub 側付与ロールと不一致の場合は
+    /// 登録・消費を行わずに事前拒否するための安全ガード（権限昇格には一切使用しない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_role: Option<PeerGroupRole>,
 }
 
 impl fmt::Debug for PeerJoinRequest {
@@ -3268,6 +3357,7 @@ impl fmt::Debug for PeerJoinRequest {
             .field("invite_code", &"[redacted]")
             .field("peer_id", &self.peer_id)
             .field("display_name", &self.display_name)
+            .field("expected_role", &self.expected_role)
             .finish()
     }
 }
@@ -3279,6 +3369,8 @@ struct PeerJoinResponse {
     owner_peer_id: String,
     owner_display_name: String,
     peer_token: String,
+    #[serde(default = "default_join_response_role")]
+    role: PeerGroupRole,
     members: Vec<PeerMemberSummary>,
     #[serde(default)]
     candidate_urls: Vec<String>,
@@ -3292,6 +3384,7 @@ impl fmt::Debug for PeerJoinResponse {
             .field("owner_peer_id", &self.owner_peer_id)
             .field("owner_display_name", &self.owner_display_name)
             .field("peer_token", &"[redacted]")
+            .field("role", &self.role)
             .field("members", &self.members)
             .field("candidate_urls", &self.candidate_urls)
             .finish()
@@ -3349,6 +3442,7 @@ pub(crate) async fn handle_peer_health(
     Json(PeerHealthResponse {
         ok: true,
         group_active,
+        supports_viewer_role: true,
         owner_proof,
         invite_proof,
     })
@@ -3428,8 +3522,17 @@ pub(crate) async fn handle_peer_join(
     }
     let incoming_hash = sha256_hex(trimmed_code.as_bytes());
 
-    // 単回使用の招待コードを原子的に検証＆消費する。
-    let invite_valid = {
+    // 単回使用の招待コードを原子的に検証＆消費し、Hub 側で固定された付与ロールを確定する。
+    // クライアント側の expected_role と不一致の場合は登録・消費せず事前拒否する。
+    enum InviteConsumeOutcome {
+        Granted(PeerGroupRole),
+        RoleMismatch {
+            expected: PeerGroupRole,
+            granted: PeerGroupRole,
+        },
+        Invalid,
+    }
+    let consume_outcome = {
         let mut guard = match state.peer_group.active_invite.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -3438,26 +3541,59 @@ pub(crate) async fn handle_peer_join(
             Some(inv) if inv.group_id == group.group_id => {
                 if now > inv.expires_at_ms {
                     *guard = None;
-                    false
+                    InviteConsumeOutcome::Invalid
                 } else if auth::constant_time_eq(
                     inv.code_sha256.as_bytes(),
                     incoming_hash.as_bytes(),
                 ) {
-                    *guard = None;
-                    true
+                    if let Some(expected) = req.expected_role
+                        && expected != inv.granted_role
+                    {
+                        InviteConsumeOutcome::RoleMismatch {
+                            expected,
+                            granted: inv.granted_role,
+                        }
+                    } else {
+                        let role = inv.granted_role;
+                        *guard = None;
+                        InviteConsumeOutcome::Granted(role)
+                    }
                 } else {
-                    false
+                    InviteConsumeOutcome::Invalid
                 }
             }
-            _ => false,
+            _ => InviteConsumeOutcome::Invalid,
         }
     };
 
-    if !invite_valid {
+    let granted_role = match consume_outcome {
+        InviteConsumeOutcome::Granted(role) => role,
+        InviteConsumeOutcome::RoleMismatch { expected, granted } => {
+            return peer_http_error(
+                StatusCode::FORBIDDEN,
+                ErrorCode::PeerInviteInvalid,
+                format!(
+                    "invite role mismatch: expected {}, invite grants {}",
+                    expected.as_str(),
+                    granted.as_str()
+                ),
+            );
+        }
+        InviteConsumeOutcome::Invalid => {
+            return peer_http_error(
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::PeerInviteInvalid,
+                "invite code is invalid, expired, or already used",
+            );
+        }
+    };
+
+    // 防御的チェック: Owner ロールは招待経由で絶対に付与しない。
+    if granted_role == PeerGroupRole::Owner {
         return peer_http_error(
-            StatusCode::UNAUTHORIZED,
-            ErrorCode::PeerInviteInvalid,
-            "invite code is invalid, expired, or already used",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::InternalError,
+            "invalid granted role on active invite",
         );
     }
 
@@ -3477,37 +3613,42 @@ pub(crate) async fn handle_peer_join(
         group_id: group.group_id.clone(),
         peer_id: req.peer_id.clone(),
         display_name,
-        role: PeerGroupRole::Member,
+        role: granted_role,
         token_hash: Some(token_hash),
         revoked_at_ms: None,
         last_seen_at_ms: Some(now),
         created_at_ms: now,
     };
 
-    if let Err(err) = state.storage.upsert_peer_group_member(&member).await {
-        return peer_http_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            ErrorCode::InternalError,
-            format!("failed to persist peer member: {err}"),
-        );
+    // 既存 peer_id の上書き乗っ取り・切断を防ぐため、新規登録専用 INSERT（競合拒否）のみを許可する。
+    if let Err(err) = state.storage.insert_new_peer_group_member(&member).await {
+        return match err {
+            nexum_storage::StorageError::Conflict(_) => peer_http_error(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                "peer_id is already registered in this peer group",
+            ),
+            other => peer_http_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::InternalError,
+                format!("failed to persist peer member: {other}"),
+            ),
+        };
     }
 
-    // 同一 peer_id の再参加でトークンがローテーションされた場合、旧トークン接続を即時切断する。
-    if let Some(old_conn) = state
-        .peer_group
-        .hub_connections
-        .write()
-        .await
-        .remove(&req.peer_id)
-    {
-        old_conn.cancel.cancel();
+    let mut members = filter_members_for_wire(
+        state
+            .peer_group
+            .build_members_list(&state, &group)
+            .await
+            .unwrap_or_default(),
+    );
+    if granted_role == PeerGroupRole::Viewer {
+        members = members
+            .into_iter()
+            .map(sanitize_member_summary_for_viewer)
+            .collect();
     }
-
-    let members = state
-        .peer_group
-        .build_members_list(&state, &group)
-        .await
-        .unwrap_or_default();
     let candidate_urls = state
         .peer_group
         .owner_advertised_candidate_urls(&group)
@@ -3526,6 +3667,7 @@ pub(crate) async fn handle_peer_join(
             owner_peer_id: local_identity.peer_id,
             owner_display_name: local_identity.display_name,
             peer_token,
+            role: granted_role,
             members,
             candidate_urls,
         }),
@@ -3605,6 +3747,7 @@ async fn handle_hub_peer_ws_connection(
 ) {
     let peer_id = member.peer_id.clone();
     let peer_name = member.display_name.clone();
+    let peer_role = member.role;
     let conn_id = state.peer_group.allocate_conn_id();
     let (tx, mut rx) = mpsc::channel::<PeerWireFrame>(PEER_WS_TX_CAPACITY);
     let (revoke_tx, mut revoke_rx) = watch::channel(false);
@@ -3617,6 +3760,7 @@ async fn handle_hub_peer_ws_connection(
             peer_id.clone(),
             HubPeerConnection {
                 conn_id,
+                role: peer_role,
                 tx: tx.clone(),
                 revoke_tx,
                 cancel: conn_cancel.clone(),
@@ -3676,21 +3820,34 @@ async fn handle_hub_peer_ws_connection(
     state.peer_group.broadcast_members_sync(&state).await;
 
     let hub_snapshot = state.peer_group.build_local_snapshot_frame(&state).await;
-    let _ = tx.try_send(hub_snapshot);
+    if peer_role == PeerGroupRole::Viewer {
+        if let Some(redacted) = redact_frame_for_viewer(hub_snapshot) {
+            let _ = tx.try_send(redacted);
+        }
+    } else {
+        let _ = tx.try_send(hub_snapshot);
+    }
 
     let other_snapshots: Vec<PeerWireFrame> = {
         let snaps = state.peer_group.remote_snapshots.read().await;
         snaps
             .values()
             .filter(|s| s.peer_id != peer_id)
-            .map(|s| PeerWireFrame::Snapshot {
-                peer_id: s.peer_id.clone(),
-                peer_name: s.peer_name.clone(),
-                workspaces: s.workspaces.clone(),
-                sessions: s.sessions.clone(),
-                drivers: s.drivers.clone(),
-                attentions: s.attentions.clone(),
-                provider_connections: s.provider_connections.clone(),
+            .filter_map(|s| {
+                let frame = PeerWireFrame::Snapshot {
+                    peer_id: s.peer_id.clone(),
+                    peer_name: s.peer_name.clone(),
+                    workspaces: s.workspaces.clone(),
+                    sessions: s.sessions.clone(),
+                    drivers: s.drivers.clone(),
+                    attentions: s.attentions.clone(),
+                    provider_connections: s.provider_connections.clone(),
+                };
+                if peer_role == PeerGroupRole::Viewer {
+                    redact_frame_for_viewer(frame)
+                } else {
+                    Some(frame)
+                }
             })
             .collect()
     };
@@ -3789,6 +3946,7 @@ async fn handle_hub_peer_ws_connection(
                                 &group.group_id,
                                 &peer_id,
                                 &peer_name,
+                                peer_role,
                                 &tx,
                                 frame,
                             )
@@ -3865,6 +4023,7 @@ async fn handle_hub_inbound_frame(
     group_id: &str,
     auth_peer_id: &str,
     auth_peer_name: &str,
+    auth_role: PeerGroupRole,
     reply_tx: &mpsc::Sender<PeerWireFrame>,
     frame: PeerWireFrame,
 ) {
@@ -3883,6 +4042,13 @@ async fn handle_hub_inbound_frame(
             provider_connections,
             ..
         } => {
+            if auth_role == PeerGroupRole::Viewer {
+                warn!(
+                    peer_id = %auth_peer_id,
+                    "hub blocked Snapshot frame from read-only viewer peer"
+                );
+                return;
+            }
             if !validate_snapshot_ids(&workspaces, &sessions, &attentions) {
                 warn!(
                     peer_id = %auth_peer_id,
@@ -3935,6 +4101,13 @@ async fn handle_hub_inbound_frame(
         PeerWireFrame::LocalEvent {
             peer_name, event, ..
         } => {
+            if auth_role == PeerGroupRole::Viewer {
+                warn!(
+                    peer_id = %auth_peer_id,
+                    "hub blocked LocalEvent frame from read-only viewer peer"
+                );
+                return;
+            }
             if !validate_forward_event_ids(&event) {
                 warn!(
                     peer_id = %auth_peer_id,
@@ -3966,6 +4139,20 @@ async fn handle_hub_inbound_frame(
             ..
         } => {
             let hub_peer_id = state.peer_group.local_peer_id().await;
+            if auth_role == PeerGroupRole::Viewer && !is_viewer_allowed_peer_rpc_method(&method) {
+                let _ = reply_tx.try_send(PeerWireFrame::RpcResponse {
+                    request_id,
+                    from_peer_id: hub_peer_id,
+                    target_peer_id: auth_peer_id.to_owned(),
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: ErrorCode::PermissionDenied,
+                        message: format!("method '{method}' is not allowed for viewer role"),
+                        data: None,
+                    }),
+                });
+                return;
+            }
             if target_peer_id == hub_peer_id {
                 let Ok(permit) = state
                     .peer_group
@@ -3991,8 +4178,17 @@ async fn handle_hub_inbound_frame(
                 let origin = auth_peer_id.to_owned();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let (result, error) =
+                    let (mut result, mut error) =
                         execute_incoming_peer_rpc(&state_clone, &method, params).await;
+                    if auth_role == PeerGroupRole::Viewer
+                        && error.is_none()
+                        && let Some(raw_val) = result.take()
+                    {
+                        match sanitize_viewer_rpc_result(&method, raw_val) {
+                            Ok(sanitized) => result = Some(sanitized),
+                            Err(err) => error = Some(err),
+                        }
+                    }
                     let _ = tokio::time::timeout(
                         PEER_WS_SEND_TIMEOUT,
                         tx_clone.send(PeerWireFrame::RpcResponse {
@@ -4022,26 +4218,45 @@ async fn handle_hub_inbound_frame(
                     return;
                 }
 
-                let target_tx = state
+                let target = state
                     .peer_group
                     .hub_connections
                     .read()
                     .await
                     .get(&target_peer_id)
-                    .map(|c| c.tx.clone());
-                let Some(target_tx) = target_tx else {
-                    let _ = reply_tx.try_send(PeerWireFrame::RpcResponse {
-                        request_id,
-                        from_peer_id: hub_peer_id,
-                        target_peer_id: auth_peer_id.to_owned(),
-                        result: None,
-                        error: Some(JsonRpcError {
-                            code: ErrorCode::PeerUnavailable,
-                            message: format!("peer '{target_peer_id}' is offline"),
-                            data: None,
-                        }),
-                    });
-                    return;
+                    .map(|c| (c.role, c.tx.clone()));
+                let target_tx = match target {
+                    Some((PeerGroupRole::Viewer, _)) => {
+                        let _ = reply_tx.try_send(PeerWireFrame::RpcResponse {
+                            request_id,
+                            from_peer_id: hub_peer_id,
+                            target_peer_id: auth_peer_id.to_owned(),
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: ErrorCode::PermissionDenied,
+                                message: format!(
+                                    "cannot relay peer RPC to read-only viewer peer '{target_peer_id}'"
+                                ),
+                                data: None,
+                            }),
+                        });
+                        return;
+                    }
+                    Some((_, tx)) => tx,
+                    None => {
+                        let _ = reply_tx.try_send(PeerWireFrame::RpcResponse {
+                            request_id,
+                            from_peer_id: hub_peer_id,
+                            target_peer_id: auth_peer_id.to_owned(),
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: ErrorCode::PeerUnavailable,
+                                message: format!("peer '{target_peer_id}' is offline"),
+                                data: None,
+                            }),
+                        });
+                        return;
+                    }
                 };
 
                 let now_ms = unix_time_ms();
@@ -4056,8 +4271,10 @@ async fn handle_hub_inbound_frame(
                             relay_request_id.clone(),
                             RelayedRpcEntry {
                                 origin_peer_id: auth_peer_id.to_owned(),
+                                origin_role: auth_role,
                                 origin_request_id: request_id.clone(),
                                 target_peer_id: target_peer_id.clone(),
+                                method: method.clone(),
                                 created_at_ms: now_ms,
                             },
                         );
@@ -4115,6 +4332,14 @@ async fn handle_hub_inbound_frame(
             error,
             ..
         } => {
+            if auth_role == PeerGroupRole::Viewer {
+                warn!(
+                    peer_id = %auth_peer_id,
+                    request_id = %request_id,
+                    "hub blocked RpcResponse frame from read-only viewer peer"
+                );
+                return;
+            }
             let hub_peer_id = state.peer_group.local_peer_id().await;
             if target_peer_id == hub_peer_id {
                 state
@@ -4146,6 +4371,17 @@ async fn handle_hub_inbound_frame(
                 };
                 state.peer_group.notify_expired_relayed_rpcs(expired).await;
                 if let Some(entry) = matched_entry {
+                    let (final_result, final_error) = if entry.origin_role == PeerGroupRole::Viewer
+                        && error.is_none()
+                        && let Some(raw_val) = result
+                    {
+                        match sanitize_viewer_rpc_result(&entry.method, raw_val) {
+                            Ok(sanitized) => (Some(sanitized), None),
+                            Err(err) => (None, Some(err)),
+                        }
+                    } else {
+                        (result, error)
+                    };
                     let origin_tx = state
                         .peer_group
                         .hub_connections
@@ -4158,8 +4394,8 @@ async fn handle_hub_inbound_frame(
                             request_id: entry.origin_request_id,
                             from_peer_id: auth_peer_id.to_owned(),
                             target_peer_id: entry.origin_peer_id,
-                            result,
-                            error,
+                            result: final_result,
+                            error: final_error,
                         });
                     }
                 }
@@ -4205,6 +4441,255 @@ async fn execute_incoming_peer_rpc(
 // =============================================================================
 // 6. 透過ピア RPC ルーティング用ヘルパー（`rpc.rs` から利用）
 // =============================================================================
+
+/// ワイヤ配信用（`MembersSync` / `POST /api/peer/join` 応答）のメンバー一覧から Viewer を除外する。
+///
+/// 旧バージョンの `Member` PC における `PeerGroupRole` デシリアライズ失敗を防ぎ、
+/// 非 PC の閲覧専用端末を他ピアへ不要露出させないための互換フィルタ。
+fn filter_members_for_wire(members: Vec<PeerMemberSummary>) -> Vec<PeerMemberSummary> {
+    members
+        .into_iter()
+        .filter(|m| m.role != PeerGroupRole::Viewer)
+        .collect()
+}
+
+/// Viewer 向けに `PeerMemberSummary` からドライバー構成メタデータを除外する。
+fn sanitize_member_summary_for_viewer(mut member: PeerMemberSummary) -> PeerMemberSummary {
+    member.drivers.clear();
+    member
+}
+
+/// Viewer 向けに `WorkspaceRecord` からローカル絶対パス・Dock 内部レイアウトを除外する。
+fn sanitize_workspace_for_viewer(mut ws: WorkspaceRecord) -> WorkspaceRecord {
+    ws.root_path.clear();
+    ws.dock_layout_json = None;
+    ws
+}
+
+/// Viewer 向けに `SessionSummary` からローカル作業パス・外部セッション ID・生エラー文言を除外する。
+fn sanitize_session_for_viewer(mut session: SessionSummary) -> SessionSummary {
+    session.external_session_id = None;
+    session.target = ExecutionTarget::Local {
+        working_dir: String::new(),
+    };
+    session.worktree_path = None;
+    session.last_error = session.last_error.map(|_| "session error".to_owned());
+    session
+}
+
+/// Viewer 向けに `NormalizedAgentEvent` を許可リストでフィルタし、機密・内部詳細を除去する。
+///
+/// リアルタイム配信（`PeerForwardEvent::AgentEvent`）と履歴取得（`session.events` 応答）の
+/// 双方で同一関数を適用し、機密露出の不整合を防ぐ。
+fn sanitize_agent_event_for_viewer(event: NormalizedAgentEvent) -> Option<NormalizedAgentEvent> {
+    match event {
+        NormalizedAgentEvent::UserMessage {
+            turn_id, content, ..
+        } => Some(NormalizedAgentEvent::UserMessage {
+            turn_id,
+            content,
+            attachments: None,
+        }),
+        NormalizedAgentEvent::TurnStarted { turn_id } => {
+            Some(NormalizedAgentEvent::TurnStarted { turn_id })
+        }
+        NormalizedAgentEvent::TextDelta { turn_id, delta } => {
+            Some(NormalizedAgentEvent::TextDelta { turn_id, delta })
+        }
+        NormalizedAgentEvent::ThoughtDelta { turn_id, delta } => {
+            Some(NormalizedAgentEvent::ThoughtDelta { turn_id, delta })
+        }
+        NormalizedAgentEvent::ToolCallRequested {
+            turn_id,
+            call_id,
+            tool_name,
+            ..
+        } => Some(NormalizedAgentEvent::ToolCallRequested {
+            turn_id,
+            call_id,
+            tool_name,
+            arguments_json: "{}".to_owned(),
+        }),
+        NormalizedAgentEvent::ToolCallCompleted {
+            turn_id,
+            call_id,
+            is_error,
+            summary,
+        } => Some(NormalizedAgentEvent::ToolCallCompleted {
+            turn_id,
+            call_id,
+            is_error,
+            summary,
+        }),
+        NormalizedAgentEvent::TurnFinished {
+            turn_id,
+            stop_reason,
+        } => Some(NormalizedAgentEvent::TurnFinished {
+            turn_id,
+            stop_reason,
+        }),
+        NormalizedAgentEvent::ContextCompacted { summary } => {
+            Some(NormalizedAgentEvent::ContextCompacted { summary })
+        }
+        NormalizedAgentEvent::SubagentLinked {
+            child_session_id,
+            role,
+        } => Some(NormalizedAgentEvent::SubagentLinked {
+            child_session_id,
+            role,
+        }),
+        NormalizedAgentEvent::SessionError { code, .. } => {
+            Some(NormalizedAgentEvent::SessionError {
+                code,
+                message: "session error".to_owned(),
+            })
+        }
+        // 生のツール出力・Attention 詳細（payload_json）・リース情報（os_user）・内部/課金メタは除外
+        NormalizedAgentEvent::ToolCallOutputDelta { .. }
+        | NormalizedAgentEvent::AttentionRequired { .. }
+        | NormalizedAgentEvent::LeaseRequired { .. }
+        | NormalizedAgentEvent::ExternalSessionBound { .. }
+        | NormalizedAgentEvent::UsageReported { .. } => None,
+    }
+}
+
+/// Viewer 向けに許可された読み取り RPC 応答（Hub 直接・3-PC リレー共通）を Fail-Closed でサニタイズする。
+fn sanitize_viewer_rpc_result(method: &str, result: Value) -> Result<Value, JsonRpcError> {
+    match method {
+        "workspace.list" => {
+            let mut parsed: WorkspaceListResult =
+                serde_json::from_value(result).map_err(|_| JsonRpcError {
+                    code: ErrorCode::InternalError,
+                    message: "failed to sanitize viewer workspace.list response".to_owned(),
+                    data: None,
+                })?;
+            parsed.workspaces = parsed
+                .workspaces
+                .into_iter()
+                .map(sanitize_workspace_for_viewer)
+                .collect();
+            serde_json::to_value(parsed).map_err(|_| JsonRpcError {
+                code: ErrorCode::InternalError,
+                message: "failed to serialize sanitized workspace.list response".to_owned(),
+                data: None,
+            })
+        }
+        "session.list" => {
+            let mut parsed: SessionListResult =
+                serde_json::from_value(result).map_err(|_| JsonRpcError {
+                    code: ErrorCode::InternalError,
+                    message: "failed to sanitize viewer session.list response".to_owned(),
+                    data: None,
+                })?;
+            parsed.sessions = parsed
+                .sessions
+                .into_iter()
+                .map(sanitize_session_for_viewer)
+                .collect();
+            serde_json::to_value(parsed).map_err(|_| JsonRpcError {
+                code: ErrorCode::InternalError,
+                message: "failed to serialize sanitized session.list response".to_owned(),
+                data: None,
+            })
+        }
+        "session.events" => {
+            let mut parsed: SessionEventsResult =
+                serde_json::from_value(result).map_err(|_| JsonRpcError {
+                    code: ErrorCode::InternalError,
+                    message: "failed to sanitize viewer session.events response".to_owned(),
+                    data: None,
+                })?;
+            parsed.events = parsed
+                .events
+                .into_iter()
+                .filter_map(|mut ev| {
+                    ev.event = sanitize_agent_event_for_viewer(ev.event)?;
+                    Some(ev)
+                })
+                .collect();
+            serde_json::to_value(parsed).map_err(|_| JsonRpcError {
+                code: ErrorCode::InternalError,
+                message: "failed to serialize sanitized session.events response".to_owned(),
+                data: None,
+            })
+        }
+        _ => Err(JsonRpcError {
+            code: ErrorCode::PermissionDenied,
+            message: format!("method '{method}' is not allowed for viewer role"),
+            data: None,
+        }),
+    }
+}
+
+/// Viewer へ配信するフレームから不要な内部情報（ドライバー構成・ローカルパス・Attention 詳細・
+/// 認証系プロバイダーメタデータ・機密エージェントイベント等）を除外・サニタイズする。
+fn redact_frame_for_viewer(frame: PeerWireFrame) -> Option<PeerWireFrame> {
+    match frame {
+        PeerWireFrame::Snapshot {
+            peer_id,
+            peer_name,
+            workspaces,
+            sessions,
+            ..
+        } => Some(PeerWireFrame::Snapshot {
+            peer_id,
+            peer_name,
+            workspaces: workspaces
+                .into_iter()
+                .map(sanitize_workspace_for_viewer)
+                .collect(),
+            sessions: sessions
+                .into_iter()
+                .map(sanitize_session_for_viewer)
+                .collect(),
+            drivers: Vec::new(),
+            attentions: Vec::new(),
+            provider_connections: None,
+        }),
+        PeerWireFrame::MembersSync { group, members } => Some(PeerWireFrame::MembersSync {
+            group,
+            members: members
+                .into_iter()
+                .map(sanitize_member_summary_for_viewer)
+                .collect(),
+        }),
+        PeerWireFrame::LocalEvent {
+            peer_id,
+            peer_name,
+            event,
+        } => {
+            let sanitized_event = match event {
+                PeerForwardEvent::SessionUpdated { session } => PeerForwardEvent::SessionUpdated {
+                    session: Box::new(sanitize_session_for_viewer(*session)),
+                },
+                PeerForwardEvent::SessionDeleted { session_id } => {
+                    PeerForwardEvent::SessionDeleted { session_id }
+                }
+                PeerForwardEvent::AgentEvent { session_id, event } => {
+                    let safe_event = sanitize_agent_event_for_viewer(event)?;
+                    PeerForwardEvent::AgentEvent {
+                        session_id,
+                        event: safe_event,
+                    }
+                }
+                PeerForwardEvent::WorkspacesChanged => PeerForwardEvent::WorkspacesChanged,
+                PeerForwardEvent::AttentionUpdated { .. } => return None,
+            };
+            Some(PeerWireFrame::LocalEvent {
+                peer_id,
+                peer_name,
+                event: sanitized_event,
+            })
+        }
+        PeerWireFrame::RpcResponse { .. } => Some(frame),
+        PeerWireFrame::RpcRequest { .. } => None,
+    }
+}
+
+/// Viewer（読み取り専用クライアント）に許可する最小限の読み取り RPC アローリスト（初版 3 種のみ）。
+pub(crate) fn is_viewer_allowed_peer_rpc_method(method: &str) -> bool {
+    matches!(method, "workspace.list" | "session.list" | "session.events")
+}
 
 /// ピアトンネル経由で実行を許可する RPC メソッドの厳格アローリスト。
 pub(crate) fn is_allowed_peer_rpc_method(method: &str) -> bool {
@@ -5872,6 +6357,7 @@ mod tests {
             invite_code: "secret-invite-code-xyz".to_owned(),
             peer_id: "peer-1".to_owned(),
             display_name: "PC".to_owned(),
+            expected_role: Some(PeerGroupRole::Member),
         };
         let req_dbg = format!("{req:?}");
         assert!(!req_dbg.contains("secret-invite-code-xyz"));
@@ -5883,6 +6369,7 @@ mod tests {
             owner_peer_id: "peer-owner".to_owned(),
             owner_display_name: "Owner".to_owned(),
             peer_token: "super-secret-peer-token-123".to_owned(),
+            role: PeerGroupRole::Viewer,
             members: Vec::new(),
             candidate_urls: vec!["http://100.64.1.2:39200".to_owned()],
         };
@@ -6144,6 +6631,688 @@ mod tests {
         assert_ne!(
             owner_p,
             compute_owner_proof("pgrp_1", "00000000000000000000000000000000")
+        );
+    }
+
+    #[test]
+    fn viewer用アローリストとフレーム秘匿およびメンバーフィルタが厳格に機能する() {
+        // 許可される最小読み取り RPC（初版 3 種のみ）
+        for allowed in ["workspace.list", "session.list", "session.events"] {
+            assert!(
+                is_viewer_allowed_peer_rpc_method(allowed),
+                "viewer should allow {allowed}"
+            );
+            assert!(
+                is_allowed_peer_rpc_method(allowed),
+                "viewer-allowed method {allowed} must be subset of peer allowlist"
+            );
+        }
+
+        // 拒否される変更系 14 種 + worktree.list 含むファイル/未使用読み取り系
+        for denied in [
+            "worktree.list",
+            "session.create",
+            "session.send_turn",
+            rpc_methods::SESSION_STEER,
+            "session.cancel_turn",
+            "session.stop",
+            rpc_methods::SESSION_RESTART,
+            "session.update",
+            "session.delete",
+            "session.set_completed",
+            "session.stage_attachment",
+            "attention.resolve",
+            "attention.dismiss",
+            "worktree.create",
+            "worktree.remove",
+            "fs.read_file",
+            "fs.list_dir",
+            "fs.preview_image",
+            "worktree.diff",
+            "attention.list",
+            "driver.list",
+            "workspace.search_files",
+            "workspace.list_skills",
+            "peer_group.create_invite",
+            "unknown.method",
+        ] {
+            assert!(
+                !is_viewer_allowed_peer_rpc_method(denied),
+                "viewer must deny {denied}"
+            );
+        }
+
+        // sanitize_agent_event_for_viewer: 機密・内部イベントを確実に除去/マスクする
+        assert!(
+            sanitize_agent_event_for_viewer(NormalizedAgentEvent::AttentionRequired {
+                turn_id: "t1".to_owned(),
+                attention_id: "att-1".to_owned(),
+                reason: "secret".to_owned(),
+                kind: Some(nexum_contracts::AttentionKind::SecretInput),
+                title: Some("API Key".to_owned()),
+                description: Some("Secret".to_owned()),
+                payload_json: Some("{\"secret\":\"top-secret\"}".to_owned()),
+                options: Vec::new(),
+            })
+            .is_none()
+        );
+        assert!(
+            sanitize_agent_event_for_viewer(NormalizedAgentEvent::LeaseRequired {
+                turn_id: "t1".to_owned(),
+                target_id: "ssh-1".to_owned(),
+                os_user: "private-user".to_owned(),
+                scope: "repo".to_owned(),
+            })
+            .is_none()
+        );
+        assert!(
+            sanitize_agent_event_for_viewer(NormalizedAgentEvent::ToolCallOutputDelta {
+                turn_id: "t1".to_owned(),
+                call_id: "c1".to_owned(),
+                delta: "SECRET_ENV=12345".to_owned(),
+            })
+            .is_none()
+        );
+        assert!(
+            sanitize_agent_event_for_viewer(NormalizedAgentEvent::ExternalSessionBound {
+                external_session_id: "ext-1".to_owned(),
+            })
+            .is_none()
+        );
+        assert!(
+            sanitize_agent_event_for_viewer(NormalizedAgentEvent::UsageReported {
+                turn_id: Some("t1".to_owned()),
+                input_tokens: 10,
+                output_tokens: 20,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+                cost_microdollars: Some(100),
+            })
+            .is_none()
+        );
+        assert_eq!(
+            sanitize_agent_event_for_viewer(NormalizedAgentEvent::ToolCallRequested {
+                turn_id: "t1".to_owned(),
+                call_id: "c1".to_owned(),
+                tool_name: "read_file".to_owned(),
+                arguments_json: "{\"path\":\"/secret/.env\"}".to_owned(),
+            }),
+            Some(NormalizedAgentEvent::ToolCallRequested {
+                turn_id: "t1".to_owned(),
+                call_id: "c1".to_owned(),
+                tool_name: "read_file".to_owned(),
+                arguments_json: "{}".to_owned(),
+            })
+        );
+        assert_eq!(
+            sanitize_agent_event_for_viewer(NormalizedAgentEvent::SessionError {
+                code: "internal_error".to_owned(),
+                message: "/private/path/secret.key failed".to_owned(),
+            }),
+            Some(NormalizedAgentEvent::SessionError {
+                code: "internal_error".to_owned(),
+                message: "session error".to_owned(),
+            })
+        );
+
+        // filter_members_for_wire は Viewer を除外し Owner/Member を維持する
+        let filtered = filter_members_for_wire(vec![
+            PeerMemberSummary {
+                peer_id: "pc-owner".to_owned(),
+                display_name: "Owner".to_owned(),
+                role: PeerGroupRole::Owner,
+                is_self: true,
+                status: PeerMemberStatus::Online,
+                last_seen_at_ms: Some(1),
+                workspace_count: 1,
+                session_count: 1,
+                drivers: Vec::new(),
+            },
+            PeerMemberSummary {
+                peer_id: "pc-member".to_owned(),
+                display_name: "Member".to_owned(),
+                role: PeerGroupRole::Member,
+                is_self: false,
+                status: PeerMemberStatus::Online,
+                last_seen_at_ms: Some(2),
+                workspace_count: 0,
+                session_count: 0,
+                drivers: Vec::new(),
+            },
+            PeerMemberSummary {
+                peer_id: "ios-viewer".to_owned(),
+                display_name: "Viewer".to_owned(),
+                role: PeerGroupRole::Viewer,
+                is_self: false,
+                status: PeerMemberStatus::Online,
+                last_seen_at_ms: Some(3),
+                workspace_count: 0,
+                session_count: 0,
+                drivers: Vec::new(),
+            },
+        ]);
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered.iter().all(|m| m.role != PeerGroupRole::Viewer));
+
+        // redact_frame_for_viewer は Snapshot の attentions / provider_connections と AttentionUpdated / RpcRequest を落とす
+        let sample_attention = AttentionItem {
+            attention_id: "att-1".to_owned(),
+            workspace_id: "ws-1".to_owned(),
+            session_id: "sess-1".to_owned(),
+            turn_id: None,
+            kind: nexum_contracts::AttentionKind::ToolApproval,
+            status: nexum_contracts::AttentionStatus::Pending,
+            title: "Approve".to_owned(),
+            description: Some("Secret details".to_owned()),
+            payload_json: None,
+            options: Vec::new(),
+            blocked_downstream_count: 0,
+            resolution_summary: None,
+            created_at_ms: 1,
+            resolved_at_ms: None,
+        };
+        let snap = redact_frame_for_viewer(PeerWireFrame::Snapshot {
+            peer_id: "pc-owner".to_owned(),
+            peer_name: "Owner".to_owned(),
+            workspaces: Vec::new(),
+            sessions: Vec::new(),
+            drivers: Vec::new(),
+            attentions: vec![sample_attention.clone()],
+            provider_connections: Some(Vec::new()),
+        })
+        .expect("snapshot should remain");
+        match snap {
+            PeerWireFrame::Snapshot {
+                attentions,
+                provider_connections,
+                ..
+            } => {
+                assert!(attentions.is_empty());
+                assert!(provider_connections.is_none());
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        assert!(
+            redact_frame_for_viewer(PeerWireFrame::LocalEvent {
+                peer_id: "pc-owner".to_owned(),
+                peer_name: "Owner".to_owned(),
+                event: PeerForwardEvent::AttentionUpdated {
+                    item: Box::new(sample_attention),
+                },
+            })
+            .is_none()
+        );
+
+        assert!(
+            redact_frame_for_viewer(PeerWireFrame::RpcRequest {
+                request_id: "req-1".to_owned(),
+                from_peer_id: "pc-owner".to_owned(),
+                target_peer_id: "ios-viewer".to_owned(),
+                method: "session.list".to_owned(),
+                params: json!({}),
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn 契約互換ゴールデンjsonフィクスチャがワイヤ型のシリアライズと完全一致する() {
+        fn assert_golden<T>(fixture_name: &str, raw_json: &str, expected: &T)
+        where
+            T: Serialize + for<'de> Deserialize<'de>,
+        {
+            let fixture_value: Value = serde_json::from_str(raw_json)
+                .unwrap_or_else(|err| panic!("failed to parse fixture {fixture_name}: {err}"));
+            let serialized_value = serde_json::to_value(expected)
+                .unwrap_or_else(|err| panic!("failed to serialize expected {fixture_name}: {err}"));
+            assert_eq!(
+                serialized_value, fixture_value,
+                "serialized value diverged from golden fixture {fixture_name}"
+            );
+            let decoded: T = serde_json::from_value(fixture_value.clone())
+                .unwrap_or_else(|err| panic!("failed to decode fixture {fixture_name}: {err}"));
+            let reencoded = serde_json::to_value(&decoded)
+                .unwrap_or_else(|err| panic!("failed to re-encode fixture {fixture_name}: {err}"));
+            assert_eq!(
+                reencoded, fixture_value,
+                "round-trip diverged for golden fixture {fixture_name}"
+            );
+        }
+
+        assert_golden(
+            "peer_health_response.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/peer_health_response.json"),
+            &PeerHealthResponse {
+                ok: true,
+                group_active: true,
+                supports_viewer_role: true,
+                owner_proof: Some(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+                ),
+                invite_proof: Some(
+                    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned(),
+                ),
+            },
+        );
+
+        assert_golden(
+            "peer_join_request.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/peer_join_request.json"),
+            &PeerJoinRequest {
+                invite_code: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+                    .to_owned(),
+                peer_id: "viewer-ios-001".to_owned(),
+                display_name: "Pocket Viewer".to_owned(),
+                expected_role: None,
+            },
+        );
+
+        assert_golden(
+            "peer_join_response.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/peer_join_response.json"),
+            &PeerJoinResponse {
+                group_id: "pgrp_demo_001".to_owned(),
+                group_name: "Studio Group".to_owned(),
+                owner_peer_id: "peer-owner-001".to_owned(),
+                owner_display_name: "Desktop Hub".to_owned(),
+                peer_token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_owned(),
+                role: PeerGroupRole::Viewer,
+                members: vec![
+                    PeerMemberSummary {
+                        peer_id: "peer-owner-001".to_owned(),
+                        display_name: "Desktop Hub".to_owned(),
+                        role: PeerGroupRole::Owner,
+                        is_self: true,
+                        status: PeerMemberStatus::Online,
+                        last_seen_at_ms: Some(1_700_000_000_000),
+                        workspace_count: 1,
+                        session_count: 1,
+                        drivers: Vec::new(),
+                    },
+                    PeerMemberSummary {
+                        peer_id: "peer-member-002".to_owned(),
+                        display_name: "Workstation B".to_owned(),
+                        role: PeerGroupRole::Member,
+                        is_self: false,
+                        status: PeerMemberStatus::Online,
+                        last_seen_at_ms: Some(1_700_000_000_500),
+                        workspace_count: 0,
+                        session_count: 0,
+                        drivers: Vec::new(),
+                    },
+                ],
+                candidate_urls: vec![
+                    "https://hub.example.test".to_owned(),
+                    "http://192.0.2.10:48200".to_owned(),
+                ],
+            },
+        );
+
+        assert_golden(
+            "wire_members_sync.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/wire_members_sync.json"),
+            &PeerWireFrame::MembersSync {
+                group: PeerGroupRecord {
+                    group_id: "pgrp_demo_001".to_owned(),
+                    name: "Studio Group".to_owned(),
+                    role: PeerGroupRole::Owner,
+                    coordinator_url: "https://hub.example.test".to_owned(),
+                    candidate_urls: vec![
+                        "https://hub.example.test".to_owned(),
+                        "http://192.0.2.10:48200".to_owned(),
+                    ],
+                    public_url: Some("https://hub.example.test".to_owned()),
+                    lan_enabled: true,
+                    lan_port: Some(48200),
+                    created_at_ms: 1_700_000_000_000,
+                    updated_at_ms: 1_700_000_001_000,
+                },
+                members: vec![PeerMemberSummary {
+                    peer_id: "peer-owner-001".to_owned(),
+                    display_name: "Desktop Hub".to_owned(),
+                    role: PeerGroupRole::Owner,
+                    is_self: true,
+                    status: PeerMemberStatus::Online,
+                    last_seen_at_ms: Some(1_700_000_001_000),
+                    workspace_count: 1,
+                    session_count: 1,
+                    drivers: Vec::new(),
+                }],
+            },
+        );
+
+        let raw_workspace = WorkspaceRecord {
+            workspace_id: "ws-001".to_owned(),
+            name: "sample-repo".to_owned(),
+            root_path: "/srv/repos/sample-repo".to_owned(),
+            is_git_repo: true,
+            dock_layout_json: Some("{\"layout\":\"internal\"}".to_owned()),
+            sort_order: 0,
+            is_collapsed: false,
+            is_scratch: None,
+            root_missing: None,
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_500,
+        };
+        let raw_session = SessionSummary {
+            session_id: "sess-001".to_owned(),
+            workspace_id: "ws-001".to_owned(),
+            driver_id: "mock-driver".to_owned(),
+            external_session_id: Some("ext-internal-01".to_owned()),
+            parent_session_id: None,
+            title: "Build status check".to_owned(),
+            status: nexum_contracts::SessionStatus::Idle,
+            target: ExecutionTarget::Local {
+                working_dir: "/srv/repos/sample-repo".to_owned(),
+            },
+            worktree_path: Some("/srv/repos/sample-repo/.wt".to_owned()),
+            model_override: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            project_id: None,
+            sort_order: 0,
+            project_sort_order: 0,
+            completed_at_ms: None,
+            last_turn_started_at_ms: None,
+            last_output_at_ms: None,
+            harness_name: None,
+            harness_role: None,
+            workflow_run_id: None,
+            workflow_stage_id: None,
+            last_error: None,
+            created_at_ms: 1_700_000_000_100,
+            updated_at_ms: 1_700_000_000_600,
+        };
+
+        let viewer_snapshot = redact_frame_for_viewer(PeerWireFrame::Snapshot {
+            peer_id: "peer-owner-001".to_owned(),
+            peer_name: "Desktop Hub".to_owned(),
+            workspaces: vec![raw_workspace.clone()],
+            sessions: vec![raw_session.clone()],
+            drivers: Vec::new(),
+            attentions: Vec::new(),
+            provider_connections: Some(Vec::new()),
+        })
+        .expect("redacted snapshot");
+        assert_golden(
+            "wire_snapshot.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/wire_snapshot.json"),
+            &viewer_snapshot,
+        );
+
+        let mut running_session = raw_session.clone();
+        running_session.status = nexum_contracts::SessionStatus::Running;
+        running_session.updated_at_ms = 1_700_000_002_000;
+        let viewer_session_updated = redact_frame_for_viewer(PeerWireFrame::LocalEvent {
+            peer_id: "peer-owner-001".to_owned(),
+            peer_name: "Desktop Hub".to_owned(),
+            event: PeerForwardEvent::SessionUpdated {
+                session: Box::new(running_session),
+            },
+        })
+        .expect("redacted session updated");
+        assert_golden(
+            "wire_local_event_session_updated.json",
+            include_str!(
+                "../tests/fixtures/peer_viewer_wire/wire_local_event_session_updated.json"
+            ),
+            &viewer_session_updated,
+        );
+
+        assert_golden(
+            "wire_local_event_session_deleted.json",
+            include_str!(
+                "../tests/fixtures/peer_viewer_wire/wire_local_event_session_deleted.json"
+            ),
+            &PeerWireFrame::LocalEvent {
+                peer_id: "peer-owner-001".to_owned(),
+                peer_name: "Desktop Hub".to_owned(),
+                event: PeerForwardEvent::SessionDeleted {
+                    session_id: "sess-001".to_owned(),
+                },
+            },
+        );
+
+        assert_golden(
+            "wire_local_event_agent_event.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/wire_local_event_agent_event.json"),
+            &PeerWireFrame::LocalEvent {
+                peer_id: "peer-owner-001".to_owned(),
+                peer_name: "Desktop Hub".to_owned(),
+                event: PeerForwardEvent::AgentEvent {
+                    session_id: "sess-001".to_owned(),
+                    event: NormalizedAgentEvent::TextDelta {
+                        turn_id: "turn-001".to_owned(),
+                        delta: "Hello from Hub".to_owned(),
+                    },
+                },
+            },
+        );
+
+        assert_golden(
+            "wire_local_event_workspaces_changed.json",
+            include_str!(
+                "../tests/fixtures/peer_viewer_wire/wire_local_event_workspaces_changed.json"
+            ),
+            &PeerWireFrame::LocalEvent {
+                peer_id: "peer-owner-001".to_owned(),
+                peer_name: "Desktop Hub".to_owned(),
+                event: PeerForwardEvent::WorkspacesChanged,
+            },
+        );
+
+        assert_golden(
+            "wire_rpc_request.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/wire_rpc_request.json"),
+            &PeerWireFrame::RpcRequest {
+                request_id: "prpc-viewer-001".to_owned(),
+                from_peer_id: "viewer-ios-001".to_owned(),
+                target_peer_id: "peer-owner-001".to_owned(),
+                method: "session.events".to_owned(),
+                params: json!({
+                    "session_id": "sess-001",
+                    "limit": 100
+                }),
+            },
+        );
+
+        // 実応答型 + Viewer サニタイズ経路を通して非空 session.events / workspace.list / session.list を検証する
+        let raw_events_result = SessionEventsResult {
+            events: vec![
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 1,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::UserMessage {
+                        turn_id: "turn-001".to_owned(),
+                        content: "Summarize the build status".to_owned(),
+                        attachments: None,
+                    },
+                    created_at_ms: 1_700_000_001_000,
+                },
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 2,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::TurnStarted {
+                        turn_id: "turn-001".to_owned(),
+                    },
+                    created_at_ms: 1_700_000_001_100,
+                },
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 3,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::ThoughtDelta {
+                        turn_id: "turn-001".to_owned(),
+                        delta: "Checking latest status".to_owned(),
+                    },
+                    created_at_ms: 1_700_000_001_200,
+                },
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 4,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::ToolCallRequested {
+                        turn_id: "turn-001".to_owned(),
+                        call_id: "call-001".to_owned(),
+                        tool_name: "run_tests".to_owned(),
+                        arguments_json: "{\"secret\":\"must-be-stripped\"}".to_owned(),
+                    },
+                    created_at_ms: 1_700_000_001_300,
+                },
+                // 機密イベント（ToolCallOutputDelta / AttentionRequired / LeaseRequired）はサニタイズで除去される
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 90,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::ToolCallOutputDelta {
+                        turn_id: "turn-001".to_owned(),
+                        call_id: "call-001".to_owned(),
+                        delta: "SECRET_TOKEN=raw".to_owned(),
+                    },
+                    created_at_ms: 1_700_000_001_350,
+                },
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 91,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::AttentionRequired {
+                        turn_id: "turn-001".to_owned(),
+                        attention_id: "att-secret".to_owned(),
+                        reason: "approval".to_owned(),
+                        kind: Some(nexum_contracts::AttentionKind::ToolApproval),
+                        title: Some("Secret".to_owned()),
+                        description: Some("Secret".to_owned()),
+                        payload_json: Some("{\"secret\":\"hidden\"}".to_owned()),
+                        options: Vec::new(),
+                    },
+                    created_at_ms: 1_700_000_001_360,
+                },
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 92,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::LeaseRequired {
+                        turn_id: "turn-001".to_owned(),
+                        target_id: "ssh-host".to_owned(),
+                        os_user: "private-user".to_owned(),
+                        scope: "repo".to_owned(),
+                    },
+                    created_at_ms: 1_700_000_001_370,
+                },
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 5,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::ToolCallCompleted {
+                        turn_id: "turn-001".to_owned(),
+                        call_id: "call-001".to_owned(),
+                        is_error: false,
+                        summary: Some("All tests passed".to_owned()),
+                    },
+                    created_at_ms: 1_700_000_001_400,
+                },
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 6,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::TextDelta {
+                        turn_id: "turn-001".to_owned(),
+                        delta: "Build is green.".to_owned(),
+                    },
+                    created_at_ms: 1_700_000_001_500,
+                },
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 7,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::TurnFinished {
+                        turn_id: "turn-001".to_owned(),
+                        stop_reason: nexum_contracts::TurnStopReason::Completed,
+                    },
+                    created_at_ms: 1_700_000_001_600,
+                },
+            ],
+            has_more: false,
+            older_item_count: None,
+            oldest_seq_id: Some(1),
+        };
+        let sanitized_events = sanitize_viewer_rpc_result(
+            "session.events",
+            serde_json::to_value(&raw_events_result).expect("serialize raw events"),
+        )
+        .expect("sanitize session.events");
+        assert_golden(
+            "wire_rpc_response_ok.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/wire_rpc_response_ok.json"),
+            &PeerWireFrame::RpcResponse {
+                request_id: "prpc-viewer-001".to_owned(),
+                from_peer_id: "peer-owner-001".to_owned(),
+                target_peer_id: "viewer-ios-001".to_owned(),
+                result: Some(sanitized_events),
+                error: None,
+            },
+        );
+
+        let sanitized_ws_list = sanitize_viewer_rpc_result(
+            "workspace.list",
+            serde_json::to_value(&WorkspaceListResult {
+                workspaces: vec![raw_workspace],
+            })
+            .expect("serialize workspace.list"),
+        )
+        .expect("sanitize workspace.list");
+        assert_golden(
+            "wire_rpc_response_workspace_list.json",
+            include_str!(
+                "../tests/fixtures/peer_viewer_wire/wire_rpc_response_workspace_list.json"
+            ),
+            &PeerWireFrame::RpcResponse {
+                request_id: "prpc-viewer-ws-001".to_owned(),
+                from_peer_id: "peer-owner-001".to_owned(),
+                target_peer_id: "viewer-ios-001".to_owned(),
+                result: Some(sanitized_ws_list),
+                error: None,
+            },
+        );
+
+        let sanitized_sess_list = sanitize_viewer_rpc_result(
+            "session.list",
+            serde_json::to_value(&SessionListResult {
+                sessions: vec![raw_session],
+            })
+            .expect("serialize session.list"),
+        )
+        .expect("sanitize session.list");
+        assert_golden(
+            "wire_rpc_response_session_list.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/wire_rpc_response_session_list.json"),
+            &PeerWireFrame::RpcResponse {
+                request_id: "prpc-viewer-sess-001".to_owned(),
+                from_peer_id: "peer-owner-001".to_owned(),
+                target_peer_id: "viewer-ios-001".to_owned(),
+                result: Some(sanitized_sess_list),
+                error: None,
+            },
+        );
+
+        assert_golden(
+            "wire_rpc_response_err.json",
+            include_str!("../tests/fixtures/peer_viewer_wire/wire_rpc_response_err.json"),
+            &PeerWireFrame::RpcResponse {
+                request_id: "prpc-viewer-002".to_owned(),
+                from_peer_id: "peer-owner-001".to_owned(),
+                target_peer_id: "viewer-ios-001".to_owned(),
+                result: None,
+                error: Some(JsonRpcError {
+                    code: ErrorCode::PermissionDenied,
+                    message: "method 'session.send_turn' is not allowed for viewer role".to_owned(),
+                    data: None,
+                }),
+            },
         );
     }
 }

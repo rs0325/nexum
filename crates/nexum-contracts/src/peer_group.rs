@@ -67,6 +67,7 @@ pub mod rpc_methods {
 pub enum PeerGroupRole {
     Owner,
     Member,
+    Viewer,
 }
 
 impl PeerGroupRole {
@@ -75,6 +76,7 @@ impl PeerGroupRole {
         match self {
             Self::Owner => "owner",
             Self::Member => "member",
+            Self::Viewer => "viewer",
         }
     }
 
@@ -83,6 +85,7 @@ impl PeerGroupRole {
         match raw {
             "owner" => Some(Self::Owner),
             "member" => Some(Self::Member),
+            "viewer" => Some(Self::Viewer),
             _ => None,
         }
     }
@@ -244,12 +247,19 @@ pub struct PeerGroupUpdateSettingsParams {
     pub candidate_urls: Option<Vec<String>>,
 }
 
+fn default_invite_granted_role() -> PeerGroupRole {
+    PeerGroupRole::Member
+}
+
 /// `peer_group.create_invite` RPC パラメータ型。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct PeerGroupCreateInviteParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub ttl_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub role: Option<PeerGroupRole>,
 }
 
 /// `peer_group.create_invite` RPC 結果型（秘密情報保護のため `Debug` はワンタイム資格情報をマスク）。
@@ -263,6 +273,8 @@ pub struct PeerGroupCreateInviteResult {
     #[ts(type = "number")]
     pub expires_at_ms: u64,
     pub qr_svg: String,
+    #[serde(default = "default_invite_granted_role")]
+    pub granted_role: PeerGroupRole,
 }
 
 impl fmt::Debug for PeerGroupCreateInviteResult {
@@ -274,6 +286,7 @@ impl fmt::Debug for PeerGroupCreateInviteResult {
             .field("candidate_urls", &self.candidate_urls)
             .field("expires_at_ms", &self.expires_at_ms)
             .field("qr_svg", &"[redacted]")
+            .field("granted_role", &self.granted_role)
             .finish()
     }
 }
@@ -400,6 +413,7 @@ mod tests {
             candidate_urls: vec!["https://hub.example.ts.net".to_owned()],
             expires_at_ms: 1_700_000_000_000,
             qr_svg: "<svg>secret-qr-777</svg>".to_owned(),
+            granted_role: PeerGroupRole::Viewer,
         };
         let invite_dbg = format!("{invite:?}");
         assert!(!invite_dbg.contains("secret-code-999"));
@@ -492,11 +506,16 @@ mod tests {
             "\"owner\""
         );
         assert_eq!(
+            serde_json::to_string(&PeerGroupRole::Viewer).expect("serialize"),
+            "\"viewer\""
+        );
+        assert_eq!(
             serde_json::to_string(&PeerMemberStatus::Connecting).expect("serialize"),
             "\"connecting\""
         );
         assert_eq!(PeerGroupRole::parse("owner"), Some(PeerGroupRole::Owner));
         assert_eq!(PeerGroupRole::parse("member"), Some(PeerGroupRole::Member));
+        assert_eq!(PeerGroupRole::parse("viewer"), Some(PeerGroupRole::Viewer));
         assert_eq!(PeerGroupRole::parse("admin"), None);
     }
 

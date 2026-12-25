@@ -232,6 +232,62 @@ fn validate_peer_id(peer_id: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
+struct ValidatedMemberWrite<'a> {
+    group_id: String,
+    peer_id: &'a str,
+    display_name: String,
+    role: &'static str,
+    token_hash: &'a Option<String>,
+    revoked_ts: Option<i64>,
+    last_seen_ts: Option<i64>,
+    created_ts: i64,
+}
+
+fn validate_member_for_write(
+    member: &StoredPeerGroupMember,
+) -> Result<ValidatedMemberWrite<'_>, StorageError> {
+    let group_id = validate_label(&member.group_id, "peer group_id", MAX_GROUP_ID_CHARS)?;
+    validate_peer_id(&member.peer_id)?;
+    let display_name = validate_label(
+        &member.display_name,
+        "peer member display_name",
+        MAX_DISPLAY_NAME_CHARS,
+    )?;
+    if let Some(hash) = member.token_hash.as_deref()
+        && (hash.trim().is_empty() || hash.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+        return Err(StorageError::InvalidData(
+            "peer member token_hash must not be empty or contain whitespace/control characters"
+                .to_owned(),
+        ));
+    }
+    if member.revoked_at_ms.is_some() && member.token_hash.is_some() {
+        return Err(StorageError::InvalidData(
+            "revoked peer group member must not retain token_hash".to_owned(),
+        ));
+    }
+    let revoked_ts = member
+        .revoked_at_ms
+        .map(|ts| to_db_ts(ts, "peer_group_members.revoked_at_ms"))
+        .transpose()?;
+    let last_seen_ts = member
+        .last_seen_at_ms
+        .map(|ts| to_db_ts(ts, "peer_group_members.last_seen_at_ms"))
+        .transpose()?;
+    let created_ts = to_db_ts(member.created_at_ms, "peer_group_members.created_at_ms")?;
+
+    Ok(ValidatedMemberWrite {
+        group_id,
+        peer_id: &member.peer_id,
+        display_name,
+        role: member.role.as_str(),
+        token_hash: &member.token_hash,
+        revoked_ts,
+        last_seen_ts,
+        created_ts,
+    })
+}
+
 impl SqliteStorage {
     /// ローカルピア識別子を取得し、未作成であれば原子的に初期化する。
     pub async fn get_or_init_local_peer_identity(
@@ -296,6 +352,46 @@ impl SqliteStorage {
             "#,
         )
         .bind(&display_name)
+        .bind(now_ts)
+        .execute(&self.pool)
+        .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(StorageError::NotFound(
+                "local peer identity is not initialized".to_owned(),
+            ));
+        }
+
+        let row: LocalPeerIdentityRow = sqlx::query_as(
+            r#"
+            SELECT peer_id, display_name, created_at_ms, updated_at_ms
+            FROM peer_local_identity
+            WHERE id = 1
+            "#,
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
+        StoredLocalPeerIdentity::try_from(row)
+    }
+
+    /// ローカルピアの `peer_id` を新しい値へローテーションする（正規のグループ退出・失効後再参加用）。
+    pub async fn rotate_local_peer_id(
+        &self,
+        new_peer_id: &str,
+        now_ms: u64,
+    ) -> Result<StoredLocalPeerIdentity, StorageError> {
+        validate_peer_id(new_peer_id)?;
+        let now_ts = to_db_ts(now_ms, "now_ms")?;
+
+        let result = sqlx::query(
+            r#"
+            UPDATE peer_local_identity
+            SET peer_id = ?, updated_at_ms = ?
+            WHERE id = 1
+            "#,
+        )
+        .bind(new_peer_id)
         .bind(now_ts)
         .execute(&self.pool)
         .await?;
@@ -463,35 +559,7 @@ impl SqliteStorage {
         &self,
         member: &StoredPeerGroupMember,
     ) -> Result<(), StorageError> {
-        let group_id = validate_label(&member.group_id, "peer group_id", MAX_GROUP_ID_CHARS)?;
-        validate_peer_id(&member.peer_id)?;
-        let display_name = validate_label(
-            &member.display_name,
-            "peer member display_name",
-            MAX_DISPLAY_NAME_CHARS,
-        )?;
-        if let Some(hash) = member.token_hash.as_deref()
-            && (hash.trim().is_empty() || hash.chars().any(|c| c.is_control() || c.is_whitespace()))
-        {
-            return Err(StorageError::InvalidData(
-                "peer member token_hash must not be empty or contain whitespace/control characters"
-                    .to_owned(),
-            ));
-        }
-        if member.revoked_at_ms.is_some() && member.token_hash.is_some() {
-            return Err(StorageError::InvalidData(
-                "revoked peer group member must not retain token_hash".to_owned(),
-            ));
-        }
-        let revoked_ts = member
-            .revoked_at_ms
-            .map(|ts| to_db_ts(ts, "peer_group_members.revoked_at_ms"))
-            .transpose()?;
-        let last_seen_ts = member
-            .last_seen_at_ms
-            .map(|ts| to_db_ts(ts, "peer_group_members.last_seen_at_ms"))
-            .transpose()?;
-        let created_ts = to_db_ts(member.created_at_ms, "peer_group_members.created_at_ms")?;
+        let v = validate_member_for_write(member)?;
 
         sqlx::query(
             r#"
@@ -507,14 +575,43 @@ impl SqliteStorage {
                 last_seen_at_ms = excluded.last_seen_at_ms
             "#,
         )
-        .bind(&group_id)
-        .bind(&member.peer_id)
-        .bind(&display_name)
-        .bind(member.role.as_str())
-        .bind(&member.token_hash)
-        .bind(revoked_ts)
-        .bind(last_seen_ts)
-        .bind(created_ts)
+        .bind(&v.group_id)
+        .bind(v.peer_id)
+        .bind(&v.display_name)
+        .bind(v.role)
+        .bind(v.token_hash)
+        .bind(v.revoked_ts)
+        .bind(v.last_seen_ts)
+        .bind(v.created_ts)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// 招待参加用の新規メンバー登録（既存 `(group_id, peer_id)` の上書きを禁止し `StorageError::Conflict` を返す）。
+    pub async fn insert_new_peer_group_member(
+        &self,
+        member: &StoredPeerGroupMember,
+    ) -> Result<(), StorageError> {
+        let v = validate_member_for_write(member)?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO peer_group_members (
+                group_id, peer_id, display_name, role, token_hash,
+                revoked_at_ms, last_seen_at_ms, created_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(&v.group_id)
+        .bind(v.peer_id)
+        .bind(&v.display_name)
+        .bind(v.role)
+        .bind(v.token_hash)
+        .bind(v.revoked_ts)
+        .bind(v.last_seen_ts)
+        .bind(v.created_ts)
         .execute(&self.pool)
         .await?;
 
@@ -637,6 +734,16 @@ mod tests {
         assert_eq!(updated.display_name, "Workstation A");
         assert_eq!(updated.created_at_ms, 1_000);
         assert_eq!(updated.updated_at_ms, 3_000);
+
+        // peer_id ローテーションは表示名・作成時刻を保持したまま peer_id のみ更新する
+        let rotated = storage
+            .rotate_local_peer_id("pc-main-02", 4_000)
+            .await
+            .expect("rotate peer_id");
+        assert_eq!(rotated.peer_id, "pc-main-02");
+        assert_eq!(rotated.display_name, "Workstation A");
+        assert_eq!(rotated.created_at_ms, 1_000);
+        assert_eq!(rotated.updated_at_ms, 4_000);
     }
 
     #[tokio::test]
@@ -1064,5 +1171,221 @@ mod tests {
             .expect("fetch after update")
             .expect("exists");
         assert_eq!(after.candidate_urls, vec!["http://[fd00::1]:48200"]);
+    }
+
+    #[tokio::test]
+    async fn viewerロールの永続化とpeer_groups制約維持および重複peer_id拒否が機能する() {
+        let storage = open_memory_storage().await;
+
+        let group = StoredPeerGroup {
+            group_id: "grp-viewer".to_owned(),
+            name: "Viewer Test".to_owned(),
+            role: PeerGroupRole::Owner,
+            coordinator_url: "http://127.0.0.1:48200".to_owned(),
+            candidate_urls: Vec::new(),
+            public_url: None,
+            lan_enabled: false,
+            lan_port: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        storage.save_peer_group(&group).await.expect("save group");
+
+        // peer_groups.role には 'viewer' を保存できない（CHECK 制約維持）
+        let viewer_group_err = storage
+            .save_peer_group(&StoredPeerGroup {
+                group_id: "grp-viewer-bad".to_owned(),
+                role: PeerGroupRole::Viewer,
+                ..group.clone()
+            })
+            .await;
+        assert!(viewer_group_err.is_err());
+
+        // 既存 member を新規登録
+        let member = StoredPeerGroupMember {
+            group_id: "grp-viewer".to_owned(),
+            peer_id: "pc-existing".to_owned(),
+            display_name: "Desktop PC".to_owned(),
+            role: PeerGroupRole::Member,
+            token_hash: Some("hash_member_original".to_owned()),
+            revoked_at_ms: None,
+            last_seen_at_ms: Some(1_100),
+            created_at_ms: 1_050,
+        };
+        storage
+            .insert_new_peer_group_member(&member)
+            .await
+            .expect("insert member");
+
+        // 同一 peer_id への重複新規登録は Conflict で拒否され、既存行が改ざんされない
+        let hijack_attempt = StoredPeerGroupMember {
+            group_id: "grp-viewer".to_owned(),
+            peer_id: "pc-existing".to_owned(),
+            display_name: "Hijacked".to_owned(),
+            role: PeerGroupRole::Viewer,
+            token_hash: Some("hash_hijack".to_owned()),
+            revoked_at_ms: None,
+            last_seen_at_ms: Some(2_000),
+            created_at_ms: 2_000,
+        };
+        assert!(matches!(
+            storage.insert_new_peer_group_member(&hijack_attempt).await,
+            Err(StorageError::Conflict(_))
+        ));
+
+        let still_original = storage
+            .find_active_peer_member_by_token_hash("grp-viewer", "hash_member_original")
+            .await
+            .expect("find original")
+            .expect("original member intact");
+        assert_eq!(still_original.display_name, "Desktop PC");
+        assert_eq!(still_original.role, PeerGroupRole::Member);
+
+        // viewer ロールの新規登録・トークン検索・一覧・失効が動作する
+        let viewer = StoredPeerGroupMember {
+            group_id: "grp-viewer".to_owned(),
+            peer_id: "ios-viewer-01".to_owned(),
+            display_name: "Pocket Viewer".to_owned(),
+            role: PeerGroupRole::Viewer,
+            token_hash: Some("hash_viewer_01".to_owned()),
+            revoked_at_ms: None,
+            last_seen_at_ms: Some(1_200),
+            created_at_ms: 1_200,
+        };
+        storage
+            .insert_new_peer_group_member(&viewer)
+            .await
+            .expect("insert viewer");
+
+        let found_viewer = storage
+            .find_active_peer_member_by_token_hash("grp-viewer", "hash_viewer_01")
+            .await
+            .expect("find viewer")
+            .expect("viewer exists");
+        assert_eq!(found_viewer.role, PeerGroupRole::Viewer);
+        assert_eq!(found_viewer.display_name, "Pocket Viewer");
+
+        // 失効後も同一 peer_id の再登録は Conflict で拒否される
+        assert!(
+            storage
+                .revoke_peer_group_member("grp-viewer", "ios-viewer-01", 3_000)
+                .await
+                .expect("revoke viewer")
+        );
+        assert!(matches!(
+            storage
+                .insert_new_peer_group_member(&StoredPeerGroupMember {
+                    token_hash: Some("hash_viewer_02".to_owned()),
+                    ..viewer
+                })
+                .await,
+            Err(StorageError::Conflict(_))
+        ));
+
+        // インデックス idx_peer_group_members_token_hash が再作成されていること
+        let idx_name: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_peer_group_members_token_hash'",
+        )
+        .fetch_optional(&storage.pool)
+        .await
+        .expect("query index");
+        assert_eq!(
+            idx_name.as_deref(),
+            Some("idx_peer_group_members_token_hash")
+        );
+
+        // グループ削除時の ON DELETE CASCADE が維持されていること
+        assert!(
+            storage
+                .delete_peer_group("grp-viewer")
+                .await
+                .expect("delete")
+        );
+        assert!(
+            storage
+                .list_peer_group_members("grp-viewer", true)
+                .await
+                .expect("list after delete")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn マイグレーション0015適用時に既存メンバーデータが保持される() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("migrate-0015.db");
+
+        // 0011 + 0014 相当の旧スキーマと既存データを先に投入してから 0015 を実行して確認する
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true)
+                    .foreign_keys(true),
+            )
+            .await
+            .expect("open raw sqlite");
+
+        sqlx::raw_sql(include_str!("../migrations/0011_v1_6_peer_groups.sql"))
+            .execute(&pool)
+            .await
+            .expect("apply 0011");
+        sqlx::raw_sql(include_str!("../migrations/0014_peer_group_endpoints.sql"))
+            .execute(&pool)
+            .await
+            .expect("apply 0014");
+
+        sqlx::query(
+            r#"
+            INSERT INTO peer_groups (
+                group_id, name, role, coordinator_url, candidate_urls_json,
+                public_url, lan_enabled, lan_port, created_at_ms, updated_at_ms
+            ) VALUES ('grp-mig', 'Legacy Lab', 'owner', 'http://127.0.0.1:48200', '[]', NULL, 0, NULL, 100, 100)
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("seed group");
+
+        sqlx::query(
+            r#"
+            INSERT INTO peer_group_members (
+                group_id, peer_id, display_name, role, token_hash,
+                revoked_at_ms, last_seen_at_ms, created_at_ms
+            ) VALUES ('grp-mig', 'pc-legacy', 'Legacy PC', 'member', 'hash_legacy', NULL, 150, 120)
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("seed member");
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/0015_peer_group_viewer_role.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("apply 0015");
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM peer_group_members WHERE group_id = 'grp-mig' AND peer_id = 'pc-legacy' AND role = 'member' AND token_hash = 'hash_legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count preserved");
+        assert_eq!(count, 1);
+
+        // 0015 適用後は 'viewer' を挿入できる
+        sqlx::query(
+            r#"
+            INSERT INTO peer_group_members (
+                group_id, peer_id, display_name, role, token_hash,
+                revoked_at_ms, last_seen_at_ms, created_at_ms
+            ) VALUES ('grp-mig', 'viewer-new', 'Viewer Device', 'viewer', 'hash_v', NULL, 200, 200)
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .expect("insert viewer after 0015");
     }
 }

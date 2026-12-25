@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "group_active": true,
+  "supports_viewer_role": true,
+  "owner_proof": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "invite_proof": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+}

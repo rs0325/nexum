@@ -1,0 +1,14 @@
+{
+  "kind": "local_event",
+  "peer_id": "peer-owner-001",
+  "peer_name": "Desktop Hub",
+  "event": {
+    "event_kind": "agent_event",
+    "session_id": "sess-001",
+    "event": {
+      "kind": "text_delta",
+      "turn_id": "turn-001",
+      "delta": "Hello from Hub"
+    }
+  }
+}

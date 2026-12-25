@@ -1,0 +1,92 @@
+{
+  "kind": "rpc_response",
+  "request_id": "prpc-viewer-001",
+  "from_peer_id": "peer-owner-001",
+  "target_peer_id": "viewer-ios-001",
+  "result": {
+    "events": [
+      {
+        "seq_id": 1,
+        "session_id": "sess-001",
+        "turn_id": "turn-001",
+        "event": {
+          "kind": "user_message",
+          "turn_id": "turn-001",
+          "content": "Summarize the build status"
+        },
+        "created_at_ms": 1700000001000
+      },
+      {
+        "seq_id": 2,
+        "session_id": "sess-001",
+        "turn_id": "turn-001",
+        "event": {
+          "kind": "turn_started",
+          "turn_id": "turn-001"
+        },
+        "created_at_ms": 1700000001100
+      },
+      {
+        "seq_id": 3,
+        "session_id": "sess-001",
+        "turn_id": "turn-001",
+        "event": {
+          "kind": "thought_delta",
+          "turn_id": "turn-001",
+          "delta": "Checking latest status"
+        },
+        "created_at_ms": 1700000001200
+      },
+      {
+        "seq_id": 4,
+        "session_id": "sess-001",
+        "turn_id": "turn-001",
+        "event": {
+          "kind": "tool_call_requested",
+          "turn_id": "turn-001",
+          "call_id": "call-001",
+          "tool_name": "run_tests",
+          "arguments_json": "{}"
+        },
+        "created_at_ms": 1700000001300
+      },
+      {
+        "seq_id": 5,
+        "session_id": "sess-001",
+        "turn_id": "turn-001",
+        "event": {
+          "kind": "tool_call_completed",
+          "turn_id": "turn-001",
+          "call_id": "call-001",
+          "is_error": false,
+          "summary": "All tests passed"
+        },
+        "created_at_ms": 1700000001400
+      },
+      {
+        "seq_id": 6,
+        "session_id": "sess-001",
+        "turn_id": "turn-001",
+        "event": {
+          "kind": "text_delta",
+          "turn_id": "turn-001",
+          "delta": "Build is green."
+        },
+        "created_at_ms": 1700000001500
+      },
+      {
+        "seq_id": 7,
+        "session_id": "sess-001",
+        "turn_id": "turn-001",
+        "event": {
+          "kind": "turn_finished",
+          "turn_id": "turn-001",
+          "stop_reason": "completed"
+        },
+        "created_at_ms": 1700000001600
+      }
+    ],
+    "has_more": false,
+    "oldest_seq_id": 1
+  }
+}

@@ -1,9 +1,11 @@
 import type {
   LocalPeerInfo,
+  PeerGroupCreateInviteParams,
   PeerGroupCreateInviteResult,
   PeerGroupCreateParams,
   PeerGroupJoinParams,
   PeerGroupRecord,
+  PeerGroupRole,
   PeerGroupStatusResult,
   PeerGroupUpdateSettingsParams,
   PeerMemberStatus,
@@ -69,9 +71,19 @@ function ErrorText({ error }: { error: string | null }) {
   ) : null;
 }
 
-function RoleBadge({ role }: { role: PeerGroupRecord["role"] }) {
+const ROLE_LABELS: Record<PeerGroupRole, string> = {
+  owner: "peerGroup.roleOwner",
+  member: "peerGroup.roleMember",
+  viewer: "peerGroup.roleViewer",
+};
+
+function RoleBadge({ role }: { role: PeerGroupRole }) {
   const { t } = useTranslation();
-  return <span className="nx-pg-badge">{t(role === "owner" ? "peerGroup.roleOwner" : "peerGroup.roleMember")}</span>;
+  return (
+    <span className="nx-pg-badge" data-role={role}>
+      {t(ROLE_LABELS[role])}
+    </span>
+  );
 }
 
 function InlineConfirm({
@@ -492,7 +504,9 @@ function GroupSettingsCard({
 
 function InviteCard({ callRpc }: { callRpc: RpcCaller }) {
   const { t } = useTranslation();
+  const [inviteRole, setInviteRole] = useState<"member" | "viewer">("member");
   const [invite, setInvite] = useState<PeerGroupCreateInviteResult | null>(null);
+  const [unsupportedError, setUnsupportedError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [copied, setCopied] = useState(false);
   const generate = useAction();
@@ -517,8 +531,18 @@ function InviteCard({ callRpc }: { callRpc: RpcCaller }) {
 
   const issue = () =>
     void generate.run(async () => {
-      const result = await callRpc("peer_group.create_invite", { ttl_secs: INVITE_TTL_SECS });
+      setUnsupportedError(null);
+      const params: PeerGroupCreateInviteParams =
+        inviteRole === "viewer" ? { ttl_secs: INVITE_TTL_SECS, role: "viewer" } : { ttl_secs: INVITE_TTL_SECS };
+      const result = await callRpc("peer_group.create_invite", params);
       if (!mountedRef.current) return;
+      // 旧 Hub は role パラメータを無視して Member 招待を発行し granted_role を返さないため、
+      // Viewer 招待要求時は granted_role === "viewer" を厳格に要求し誤表示・誤配布を遮断する。
+      if (inviteRole === "viewer" && result.granted_role !== "viewer") {
+        setInvite(null);
+        setUnsupportedError(t("peerGroup.inviteViewerUnsupported"));
+        return;
+      }
       setCopied(false);
       setNow(Date.now());
       setInvite(result);
@@ -533,6 +557,35 @@ function InviteCard({ callRpc }: { callRpc: RpcCaller }) {
   return (
     <section className="nx-pg-card">
       <h3>{t("peerGroup.inviteSectionTitle")}</h3>
+      <fieldset className="nx-pg-role-picker">
+        <legend>{t("peerGroup.inviteRoleLabel")}</legend>
+        <label className="nx-pg-radio">
+          <input
+            type="radio"
+            name="nx-pg-invite-role"
+            value="member"
+            checked={inviteRole === "member"}
+            onChange={() => {
+              setInviteRole("member");
+              setUnsupportedError(null);
+            }}
+          />
+          <span>{t("peerGroup.inviteRoleMember")}</span>
+        </label>
+        <label className="nx-pg-radio">
+          <input
+            type="radio"
+            name="nx-pg-invite-role"
+            value="viewer"
+            checked={inviteRole === "viewer"}
+            onChange={() => {
+              setInviteRole("viewer");
+              setUnsupportedError(null);
+            }}
+          />
+          <span>{t("peerGroup.inviteRoleViewer")}</span>
+        </label>
+      </fieldset>
       {invite && !expired && (
         <div className="nx-pg-invite">
           {/* SVG は data URI の `<img>` として描画し、スクリプトを実行させない。 */}
@@ -544,9 +597,12 @@ function InviteCard({ callRpc }: { callRpc: RpcCaller }) {
             />
           )}
           <div className="nx-pg-invite-body">
-            <p role="timer" className="nx-pg-timer">
-              {t("peerGroup.inviteExpiresIn", { seconds: remaining })}
-            </p>
+            <div className="nx-pg-inline">
+              <RoleBadge role={invite.granted_role ?? "member"} />
+              <p role="timer" className="nx-pg-timer">
+                {t("peerGroup.inviteExpiresIn", { seconds: remaining })}
+              </p>
+            </div>
             <code className="mono nx-pg-code">{invite.invite_code}</code>
             <code className="mono nx-pg-truncate" title={invite.invite_uri}>
               {invite.invite_uri}
@@ -578,7 +634,7 @@ function InviteCard({ callRpc }: { callRpc: RpcCaller }) {
               : t("peerGroup.inviteGenerateAction")}
         </button>
       </div>
-      <ErrorText error={generate.error ?? copy.error} />
+      <ErrorText error={unsupportedError ?? generate.error ?? copy.error} />
     </section>
   );
 }
@@ -616,7 +672,7 @@ function MembersCard({
               <div className="nx-pg-member-main">
                 <span className="nx-pg-member-name">{member.display_name}</span>
                 {member.is_self && <span className="nx-pg-badge">{t("peerGroup.thisPcBadge")}</span>}
-                <span className="nx-pg-badge">{t(member.role === "owner" ? "peerGroup.roleOwner" : "peerGroup.roleMember")}</span>
+                <RoleBadge role={member.role} />
                 <span className="nx-pg-pill" data-status={member.status}>
                   {t(STATUS_LABELS[member.status])}
                 </span>
