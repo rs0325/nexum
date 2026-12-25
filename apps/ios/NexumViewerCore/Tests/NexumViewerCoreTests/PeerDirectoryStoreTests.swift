@@ -256,10 +256,24 @@ final class PeerDirectoryStoreTests: XCTestCase {
         XCTAssertFalse(store.canEdit)
         XCTAssertFalse(store.allowsSecret("owner"))
         XCTAssertTrue(store.pendingAttentions.isEmpty)
+        do { _ = try await client.createSession(SessionCreateParams(driverID: "d")); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.sendTurn(sessionID: "s", prompt: "p"); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.deleteSession(sessionID: "s"); XCTFail() } catch PeerClientError.wrongRole {}
+        do {
+            _ = try await client.stageAttachment(sessionID: "s", fileName: "f", dataBase64: "AA==")
+            XCTFail("Viewer は添付できません")
+        } catch PeerClientError.wrongRole {}
         do { _ = try await client.listAttentions(); XCTFail() } catch PeerClientError.wrongRole {}
         do { _ = try await client.searchSessions(query: "q"); XCTFail() } catch PeerClientError.wrongRole {}
         do { _ = try await client.resolveAttention(attentionID: "a", decision: .approve); XCTFail() } catch PeerClientError.wrongRole {}
         do { _ = try await client.dismissAttention(attentionID: "a"); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.listDirectory(workspaceID: "w"); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.readFile(workspaceID: "w", path: "a"); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.previewImage(workspaceID: "w", path: "a.png"); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.listWorktrees(workspaceID: "w"); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.worktreeDiff(workspaceID: "w"); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.createWorktree(workspaceID: "w", branch: "b"); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.removeWorktree(workspaceID: "w", path: "b"); XCTFail() } catch PeerClientError.wrongRole {}
         let requests = await socket.requests
         XCTAssertTrue(requests.isEmpty)
         await client.disconnect()
@@ -283,6 +297,22 @@ final class PeerDirectoryStoreTests: XCTestCase {
         XCTAssertEqual(Set(result.hits.map(\.id)).count, 2)
         let keys = Set(["owner", "pc"].map { PeerSessionID(peerID: $0, sessionID: "s") })
         XCTAssertEqual(Set(result.hits.map(\.session)), keys)
+        let other = snapshot.replacingOccurrences(of: #""pc""#, with: #""owner""#)
+            .replacingOccurrences(of: "開発", with: "設計")
+        for frame in [snapshot, other] {
+            try store.apply(JSONDecoder().decode(PeerWireFrame.self, from: Data(frame.utf8)))
+        }
+        let owner = PeerWorkspaceID(peerID: "owner", workspaceID: "w")
+        let child = PeerWorkspaceID(peerID: "pc", workspaceID: "w")
+        XCTAssertEqual(store.searchWorkspaces(peerID: nil), [owner: "親 ・ 設計", child: "子 ・ 開発"])
+        XCTAssertEqual(store.searchWorkspaces(peerID: "pc"), [child: "開発"])
+        for key in [owner, child] {
+            let before = await socket.requests.count
+            let selected = try await store.search(query: "q", peerID: nil, workspaceID: key)
+            XCTAssertEqual(selected.hits.map(\.session.peerID), [key.peerID])
+            let sent = await socket.requests.dropFirst(before).filter { $0.hasSuffix("/session.search") }
+            XCTAssertEqual(sent, [key.peerID + "/session.search"])
+        }
         await store.refreshAttentions()
         XCTAssertEqual(Set(store.pendingAttentions.map(\.session)), keys)
         let resolved = item.replacingOccurrences(of: "pending", with: "resolved")
@@ -378,6 +408,19 @@ final class PeerDirectoryStoreTests: XCTestCase {
         }
         """
         XCTAssertEqual(params, try JSONDecoder().decode([String: PeerJSON].self, from: Data(expectedJSON.utf8)))
+        let text = try await client.filePreview(workspaceID: "w", path: "a.txt", peerID: "pc")
+        XCTAssertEqual(text, .text("a", truncated: false))
+        let textParams = await socket.rpcParams["fs.read_file"]
+        XCTAssertEqual(textParams, .object(["workspace_id": .string("w"), "path": .string("a.txt"),
+                                            "include_binary_base64": .bool(false), "max_bytes": .integer(2_097_152)]))
+        _ = try await client.filePreview(workspaceID: "w", sessionID: "s", path: "clip.mov", peerID: "pc")
+        _ = try await client.filePreview(workspaceID: "w", sessionID: "s", path: "photo.png", peerID: "pc")
+        let media = await socket.rpcParams
+        XCTAssertEqual(media["fs.read_file"], .object(["workspace_id": .string("w"), "session_id": .string("s"),
+                                                       "path": .string("clip.mov"), "include_binary_base64": .bool(true),
+                                                       "max_bytes": .integer(3_000_000)]))
+        XCTAssertEqual(media["fs.preview_image"], .object(["workspace_id": .string("w"), "session_id": .string("s"),
+                                                           "path": .string("photo.png")]))
         await store.leave()
     }
 
@@ -393,6 +436,14 @@ final class PeerDirectoryStoreTests: XCTestCase {
             "attachment_id": .string("a"), "kind": .string("binary_file"), "display_name": .string("test.bin"),
             "staged_path": .string("test.bin"), "byte_length": .unsigned(3_000_000)
         ])])
+        let oversized = Data(repeating: 255, count: 3_000_001)
+        do {
+            _ = try await client.stageAttachment(sessionID: "s", fileName: "test.bin",
+                                                 dataBase64: oversized.base64EncodedString(), peerID: "pc")
+            XCTFail("3,000,001 バイトの添付は送信前に拒否する必要があります")
+        } catch AttachmentLimit.AttachmentError.tooLarge {}
+        let requests = await socket.requests
+        XCTAssertTrue(requests.isEmpty)
         let data = Data(repeating: 255, count: AttachmentLimit.bytes)
         let item = try await store.memberClient().stageAttachment(sessionID: "s", fileName: "test.bin",
                                                                  dataBase64: data.base64EncodedString(), peerID: "pc")
@@ -405,13 +456,12 @@ final class PeerDirectoryStoreTests: XCTestCase {
     func testOversizedRPCDoesNotSendOrDisconnect() async throws {
         let socket = DirectorySocket()
         let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
-                                transport: TestTransport(activeSocket: socket))
+                                transport: TestTransport(role: "member", activeSocket: socket, clientOnlyMember: true))
         let store = PeerDirectoryStore(client: client)
         await store.join(inviteURI: invite(), displayName: "iOS")
         try await waitUntil { store.connected }
         do {
-            _ = try await client.stageAttachment(sessionID: "s", fileName: "f",
-                                                 dataBase64: String(repeating: "A", count: 4 * 1024 * 1024), peerID: "pc")
+            _ = try await client.sendTurn(sessionID: "s", prompt: String(repeating: "A", count: 4 * 1024 * 1024), peerID: "pc")
             XCTFail("上限を超えるフレームは拒否する必要があります")
         } catch PeerClientError.frameTooLarge {}
         let sent = await socket.requests

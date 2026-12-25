@@ -127,6 +127,18 @@ struct SessionTimelineView: View {
                     }
                     ForEach(store.items) { item in
                         TimelineMessageView(item: item)
+                        if directory.canEdit, item.kind == .user || item.kind == .assistant {
+                            let links = item.attachmentPaths + FilePreview.mediaPaths(in: item.text)
+                            ForEach(Array(links.enumerated()), id: \.offset) { _, path in
+                                NavigationLink {
+                                    FileContentView(store: directory, peerID: peerID, workspaceID: session.workspaceID,
+                                                    path: path, sessionID: session.sessionID)
+                                } label: {
+                                    Label((path.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent,
+                                          systemImage: "doc.viewfinder")
+                                }
+                            }
+                        }
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }

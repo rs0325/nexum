@@ -114,6 +114,16 @@ private struct SessionList: View {
         }
         List {
             if store.canEdit {
+                if space.isScratch != true {
+                    NavigationLink {
+                        WorkspaceFilesView(store: store, peerID: peerID, workspaceID: space.workspaceID)
+                    } label: { Label("ファイル", systemImage: "folder") }
+                    if space.isGitRepo {
+                        NavigationLink {
+                            WorktreeDiffView(store: store, peerID: peerID, workspaceID: space.workspaceID)
+                        } label: { Label("Worktree と差分", systemImage: "arrow.triangle.branch") }
+                    }
+                }
                 Picker("状態", selection: $completed) {
                     Text("進行中").tag(false)
                     Text("完了").tag(true)

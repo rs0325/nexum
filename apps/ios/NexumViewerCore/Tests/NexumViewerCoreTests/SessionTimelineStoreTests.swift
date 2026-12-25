@@ -48,7 +48,8 @@ final class SessionTimelineStoreTests: XCTestCase {
 
     func testSubmissionWithoutLiveDeliveryAndFailedRetry() async throws {
         let event = PeerJSON.object(["kind": .string("user_message"), "content": .string(""),
-                                     "attachments": .array([.object(["display_name": .string("例.txt")])])])
+                                     "attachments": .array([.object(["display_name": .string("例.txt"),
+                                                                      "staged_path": .string("att_例.txt")])])])
         let row = ViewerAgentEvent(seqID: 8, sessionID: "sess-001", turnID: "t", event: event, createdAtMs: 0)
         let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, _ in
             ViewerSessionEventsResult(events: [row], hasMore: false)
@@ -56,6 +57,7 @@ final class SessionTimelineStoreTests: XCTestCase {
         try await store.submit("") { 8 }
         store.receive(frame(event, seqID: 8))
         XCTAssertEqual(store.items.map(\.text), ["📎 例.txt"])
+        XCTAssertEqual(store.items.first?.attachmentPaths, ["att_例.txt"])
         do {
             try await store.submit("再送") { throw PeerClientError.disconnected }
             XCTFail("切断時は送信失敗を返す")

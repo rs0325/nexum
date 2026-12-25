@@ -415,8 +415,8 @@ public actor PeerClient {
         guard state == .connected, let socket, let group = connection else { throw PeerClientError.disconnected }
         let id = UUID().uuidString
         let target = peerID ?? group.ownerPeerID
-        if method == "session.search" || method.hasPrefix("attention.") {
-            guard group.role == .member else { throw PeerClientError.wrongRole }
+        guard group.role == .member || ["workspace.list", "session.list", "session.events"].contains(method) else {
+            throw PeerClientError.wrongRole
         }
         let frame = PeerWireFrame(fields: ["kind": .string("rpc_request"), "request_id": .string(id),
                                            "from_peer_id": .string(group.peerID), "target_peer_id": .string(target),
@@ -584,6 +584,10 @@ public actor PeerClient {
 
     public func stageAttachment(sessionID: String, fileName: String, mimeType: String? = nil, dataBase64: String,
                                 peerID: String? = nil) async throws -> StagedAttachment {
+        // 3,000,000 バイトは Base64 の 3 バイト単位で割り切れる。
+        guard dataBase64.utf8.count <= AttachmentLimit.bytes / 3 * 4 else {
+            throw AttachmentLimit.AttachmentError.tooLarge
+        }
         var params: [String: PeerJSON] = ["session_id": .string(sessionID), "file_name": .string(fileName), "data_base64": .string(dataBase64)]
         if let mimeType { params["mime_type"] = .string(mimeType) }
         return try decode(StagedAttachment.self, value: await rpc("session.stage_attachment", peerID: peerID, params: .object(params)))

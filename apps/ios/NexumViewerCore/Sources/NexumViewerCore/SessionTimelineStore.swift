@@ -8,6 +8,7 @@ public struct TimelineItem: Identifiable, Equatable {
     public let turnID: String?
     public fileprivate(set) var text: String
     public fileprivate(set) var streaming = false
+    public fileprivate(set) var attachmentPaths: [String] = []
 }
 
 @MainActor @Observable
@@ -264,14 +265,19 @@ public final class SessionTimelineStore {
         switch kind {
         case "user_message":
             guard var content = fields["content"]?.string else { return }
+            var paths: [String] = []
             if case .array(let attachments) = fields["attachments"] {
                 for case .object(let file) in attachments {
+                    if let path = file["staged_path"]?.string, file["kind"]?.string != "directory" {
+                        paths.append(path)
+                    }
                     if let name = file["display_name"]?.string {
                         content += (content.isEmpty ? "" : "\n") + "📎 " + name
                     }
                 }
             }
             add(.user, content)
+            items[items.count - 1].attachmentPaths = paths
         case "turn_started":
             add(.notice, "ターン開始")
         case "text_delta", "thought_delta":
