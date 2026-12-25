@@ -1,0 +1,282 @@
+import Foundation
+import XCTest
+@testable import NexumViewerCore
+
+private actor TestConnectionStore: PeerConnectionStore {
+    var values: [String: PeerConnection] = [:]
+    func load(groupID: String) -> PeerConnection? { values[groupID] }
+    func save(_ connection: PeerConnection) { values[connection.groupID] = connection }
+    func delete(groupID: String) { values.removeValue(forKey: groupID) }
+    func hasHTTPSConnection() -> Bool { values.values.contains { $0.httpsRequired } }
+}
+
+private actor TestSocket: PeerSocket {
+    let code: Int
+    let status: Int?
+    let proof: String?
+    let pingFails: Bool
+    init(code: Int, status: Int? = nil, proof: String? = nil, pingFails: Bool = false) {
+        self.code = code
+        self.status = status
+        self.proof = proof
+        self.pingFails = pingFails
+    }
+    func send(_ data: Data) async throws {}
+    func receive() async throws -> Data { throw PeerClientError.disconnected }
+    func ping() async throws { if pingFails { throw PeerClientError.disconnected } }
+    func close() async {}
+    func closeCode() async -> Int { code }
+    func httpStatus() async -> Int? { status }
+    func revocationProof() async -> String? { proof }
+}
+
+private actor TestTransport: PeerTransport {
+    let role: String
+    let supported: Bool
+    let proofValid: Bool
+    let closeCode: Int
+    let healthStatus: Int
+    let socketStatus: Int?
+    let proofMode: String
+    let pingFails: Bool
+    var requests: [URLRequest] = []
+    var sockets: [URLRequest] = []
+    init(role: String = "viewer", supported: Bool = true, proofValid: Bool = true, closeCode: Int = 4401,
+         healthStatus: Int = 200, socketStatus: Int? = nil, proofMode: String = "none", pingFails: Bool = false) {
+        self.role = role
+        self.supported = supported
+        self.proofValid = proofValid
+        self.closeCode = closeCode
+        self.healthStatus = healthStatus
+        self.socketStatus = socketStatus
+        self.proofMode = proofMode
+        self.pingFails = pingFails
+    }
+    func request(_ request: URLRequest) async throws -> (Data, Int) {
+        requests.append(request)
+        if request.url?.path == "/api/peer/health" {
+            if healthStatus != 200 { return (Data(), healthStatus) }
+            let nonce = request.value(forHTTPHeaderField: "x-nexum-peer-challenge") ?? ""
+            let payload: [String: Any] = ["ok": true, "group_active": true, "supports_viewer_role": supported,
+                                          "invite_proof": proofValid ? PeerTransportPolicy.inviteProof(code: "code", nonce: nonce) : "bad",
+                                          "owner_proof": proofValid ? PeerTransportPolicy.ownerProof(groupID: "group", nonce: nonce) : "bad"]
+            return (try JSONSerialization.data(withJSONObject: payload), 200)
+        }
+        let payload: [String: Any] = ["group_id": "group", "group_name": "Group", "owner_peer_id": "owner",
+                                      "owner_display_name": "Owner", "peer_token": "token", "role": role,
+                                      "members": [], "candidate_urls": []]
+        return (try JSONSerialization.data(withJSONObject: payload), 200)
+    }
+    func socket(_ request: URLRequest) async throws -> any PeerSocket {
+        sockets.append(request)
+        let nonce = request.value(forHTTPHeaderField: "x-nexum-peer-challenge") ?? ""
+        let proof = proofMode == "valid" ? PeerTransportPolicy.revokedProof(groupID: "group", nonce: nonce)
+            : (proofMode == "invalid" ? "invalid" : nil)
+        return TestSocket(code: closeCode, status: socketStatus, proof: proof, pingFails: pingFails)
+    }
+}
+
+final class PeerClientTests: XCTestCase, @unchecked Sendable {
+    private func invite(url: String = "https://example.test") throws -> PeerInvite {
+        let json = #"{"v":1,"u":"\#(url)","c":"code","g":"Group"}"#
+        let payload = Data(json.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        return try PeerInvite(uri: "nexum-group://" + payload)
+    }
+
+    func testMemberRoleIsNotSaved() async throws {
+        let store = InMemoryPeerTokenStore()
+        let transport = TestTransport(role: "member")
+        let client = PeerClient(store: store, connections: TestConnectionStore(), transport: transport)
+        do {
+            _ = try await client.join(invite: invite(), peerID: "peer", displayName: "Viewer")
+            XCTFail("member を拒否する必要があります")
+        } catch PeerClientError.wrongRole {} catch { XCTFail("予期しないエラー: \(error)") }
+        let token = await store.token(for: "group")
+        XCTAssertNil(token)
+        let requests = await transport.requests
+        XCTAssertTrue(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+        let body = try XCTUnwrap(requests.last?.httpBody)
+        let sent = try JSONDecoder().decode(PeerJoinRequest.self, from: body)
+        XCTAssertEqual(sent.expectedRole, .viewer)
+    }
+
+    func testOldHubAndInvalidProofNeverReceiveCredentials() async throws {
+        for transport in [TestTransport(supported: false), TestTransport(proofValid: false)] {
+            let store = InMemoryPeerTokenStore()
+            let client = PeerClient(store: store, connections: TestConnectionStore(), transport: transport)
+            do {
+                _ = try await client.join(invite: invite(), peerID: "peer", displayName: "Viewer")
+                XCTFail("未検証の Hub は拒否する必要があります")
+            } catch {}
+            let requests = await transport.requests
+            XCTAssertEqual(requests.count, 1)
+            XCTAssertNil(requests.first?.value(forHTTPHeaderField: "Authorization"))
+            let sockets = await transport.sockets
+            XCTAssertTrue(sockets.isEmpty)
+        }
+    }
+
+    func testRevokedCloseDeletesToken() async throws {
+        let store = InMemoryPeerTokenStore()
+        let transport = TestTransport()
+        let client = PeerClient(store: store, connections: TestConnectionStore(), transport: transport)
+        let group = try await client.join(invite: invite(), peerID: "peer", displayName: "Viewer")
+        try await client.connect(group)
+        for _ in 0..<100 {
+            if await client.state == .revoked { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let state = await client.state
+        let token = await store.token(for: "group")
+        let sockets = await transport.sockets
+        XCTAssertEqual(state, .revoked)
+        XCTAssertNil(token)
+        XCTAssertEqual(sockets.first?.value(forHTTPHeaderField: "Authorization"), "Bearer token")
+        await client.disconnect()
+    }
+
+    func testUnverifiedReconnectNeverSendsBearer() async throws {
+        let store = InMemoryPeerTokenStore()
+        await store.save("token", for: "group")
+        let transport = TestTransport(proofValid: false)
+        let client = PeerClient(store: store, connections: TestConnectionStore(), transport: transport)
+        let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["https://example.test", "http://192.168.1.4"], httpsRequired: true)
+        try await client.connect(group)
+        for _ in 0..<100 {
+            if await client.state == .reconnecting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let state = await client.state
+        let requests = await transport.requests
+        let sockets = await transport.sockets
+        XCTAssertEqual(state, .reconnecting)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertTrue(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+        XCTAssertTrue(sockets.isEmpty)
+        await client.disconnect()
+    }
+
+    func testDisconnectTransitionsToReconnect() async throws {
+        let store = InMemoryPeerTokenStore()
+        await store.save("token", for: "group")
+        let client = PeerClient(store: store, connections: TestConnectionStore(), transport: TestTransport(closeCode: 1006))
+        let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["https://example.test"], httpsRequired: true)
+        try await client.connect(group)
+        for _ in 0..<100 {
+            if await client.state == .reconnecting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let state = await client.state
+        XCTAssertEqual(state, .reconnecting)
+        await client.disconnect()
+    }
+
+    func testStoredHTTPSRequirementCannotBeCleared() async throws {
+        let store = InMemoryPeerTokenStore()
+        let connections = TestConnectionStore()
+        await store.save("token", for: "group")
+        await connections.save(PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                              candidateURLs: ["https://example.test"], httpsRequired: true))
+        let transport = TestTransport()
+        let client = PeerClient(store: store, connections: connections, transport: transport)
+        try await client.connect(PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                                candidateURLs: ["http://192.168.1.4"], httpsRequired: false))
+        for _ in 0..<100 {
+            if await client.state == .reconnecting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let requests = await transport.requests
+        let sockets = await transport.sockets
+        XCTAssertTrue(requests.isEmpty)
+        XCTAssertTrue(sockets.isEmpty)
+        await client.disconnect()
+    }
+
+    func testUnverified401NeverDeletesToken() async throws {
+        let transports = [TestTransport(healthStatus: 401),
+                          TestTransport(closeCode: 4401, socketStatus: 401, pingFails: true),
+                          TestTransport(closeCode: 1006, socketStatus: 401, proofMode: "invalid", pingFails: true)]
+        for transport in transports {
+            let store = InMemoryPeerTokenStore()
+            await store.save("token", for: "group")
+            let client = PeerClient(store: store, connections: TestConnectionStore(), transport: transport)
+            let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                       candidateURLs: ["https://example.test"], httpsRequired: true)
+            try await client.connect(group)
+            for _ in 0..<100 {
+                if await client.state == .reconnecting { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let state = await client.state
+            let token = await store.token(for: "group")
+            XCTAssertEqual(state, .reconnecting)
+            XCTAssertEqual(token, "token")
+            await client.disconnect()
+        }
+    }
+
+    func testVerified401DeletesToken() async throws {
+        let store = InMemoryPeerTokenStore()
+        await store.save("token", for: "group")
+        let transport = TestTransport(closeCode: 1006, socketStatus: 401, proofMode: "valid", pingFails: true)
+        let client = PeerClient(store: store, connections: TestConnectionStore(), transport: transport)
+        let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["https://example.test"], httpsRequired: true)
+        try await client.connect(group)
+        for _ in 0..<100 {
+            if await client.state == .revoked { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let state = await client.state
+        let token = await store.token(for: "group")
+        let requests = await transport.sockets
+        XCTAssertEqual(state, .revoked)
+        XCTAssertNil(token)
+        XCTAssertNotNil(requests.first?.value(forHTTPHeaderField: "x-nexum-peer-challenge"))
+        await client.disconnect()
+    }
+
+    func testMixedCaseHTTPSUsesWSS() async throws {
+        let store = InMemoryPeerTokenStore()
+        await store.save("token", for: "group")
+        let transport = TestTransport()
+        let client = PeerClient(store: store, connections: TestConnectionStore(), transport: transport)
+        let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["HTTPS://example.test"], httpsRequired: true)
+        try await client.connect(group)
+        for _ in 0..<100 {
+            if await client.state == .revoked { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let requests = await transport.sockets
+        XCTAssertEqual(requests.first?.url?.scheme?.lowercased(), "wss")
+        await client.disconnect()
+    }
+
+    func testSavedHTTPSPreventsHTTPJoinBeforeSendingInvite() async throws {
+        let connections = TestConnectionStore()
+        await connections.save(PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                              candidateURLs: ["https://example.test"], httpsRequired: true))
+        let transport = TestTransport()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: connections, transport: transport)
+        do {
+            _ = try await client.join(invite: invite(url: "http://192.168.1.4"), peerID: "peer", displayName: "Viewer")
+            XCTFail("HTTP への降格は拒否する必要があります")
+        } catch PeerClientError.noVerifiedCandidate {} catch { XCTFail("予期しないエラー: \(error)") }
+        let requests = await transport.requests
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testNewHTTPGroupCanJoinWithoutSavedHTTPSGroup() async throws {
+        let transport = TestTransport()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport)
+        let group = try await client.join(invite: invite(url: "http://192.168.1.4"), peerID: "peer", displayName: "Viewer")
+        let requests = await transport.requests
+        XCTAssertEqual(group.httpsRequired, false)
+        XCTAssertEqual(requests.last?.httpMethod, "POST")
+        XCTAssertEqual(requests.last?.url?.scheme, "http")
+    }
+}

@@ -25,6 +25,7 @@ function writeFile(root, rel, content) {
 function createValidFixture() {
   const dir = mkdtempSync(path.join(os.tmpdir(), "nexum-simver-test-"));
   writeFile(dir, "VERSION", "0.2\n");
+  writeFile(dir, "apps/ios/Config/Brand.xcconfig", "MARKETING_VERSION = 0.2.0\n");
   writeFile(
     dir,
     "Cargo.toml",
@@ -87,6 +88,20 @@ test("現行リポジトリは SimVer 同期検査を通過する", () => {
   const res = runChecker(repoRoot);
   assert.equal(res.status, 0, `stderr: ${res.stderr}\nstdout: ${res.stdout}`);
   assert.match(res.stdout, /SimVer OK:/);
+});
+
+test("iOS のバージョン不一致と設定欠落を検出する", () => {
+  const dir = createValidFixture();
+  try {
+    for (const content of ["MARKETING_VERSION = 9.0.0\n", ""]) {
+      writeFile(dir, "apps/ios/Config/Brand.xcconfig", content);
+      const res = runChecker(dir);
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr, /Brand\.xcconfig/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("正常フィクスチャ（version.workspace = true を含む）は通過する", () => {
@@ -246,6 +261,7 @@ test("単一引用符 '0.1.0' と不一致 '0.2.0'（target 依存含む）を�
   const dir = createValidFixture();
   try {
     writeFile(dir, "VERSION", "0.1\n");
+    writeFile(dir, "apps/ios/Config/Brand.xcconfig", "MARKETING_VERSION = 0.1.0\n");
     writeFile(
       dir,
       "Cargo.toml",
@@ -723,6 +739,7 @@ test("3桁パッチ版 SimVer (1.10.1) の正常系・異常系を正しく検�
   const dir = mkdtempSync(path.join(os.tmpdir(), "nexum-simver-patch-test-"));
   try {
     writeFile(dir, "VERSION", "1.10.1\n");
+    writeFile(dir, "apps/ios/Config/Brand.xcconfig", "MARKETING_VERSION = 1.10.1\n");
     writeFile(
       dir,
       "Cargo.toml",

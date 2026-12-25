@@ -19,6 +19,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseFlatTomlStrings } from "./resolve-tauri-brand-config.mjs";
 
 export const ALLOWED_FORK_BOUNDARIES = [
   { id: "branding", label: "境界 #1 (branding/)", pattern: /^branding\// },
@@ -273,6 +274,35 @@ function copyOverlayRecursive(srcDir, destDir) {
   return count;
 }
 
+export function verifyIosForkBrand(root, originalName, originalIdentifier) {
+  const script = path.join(root, "scripts", "resolve-ios-brand-config.mjs");
+  runChecked(process.execPath, [script, "--root", root], { cwd: root });
+  const config = readFileSync(path.join(root, "apps", "ios", "Config", "Brand.xcconfig"), "utf8");
+  const simver = readFileSync(path.join(root, "VERSION"), "utf8").trim();
+  const version = simver.split(".").length === 2 ? `${simver}.0` : simver;
+  assert.equal(config, `NEXUM_APP_NAME = AcmeForge\nNEXUM_IOS_BUNDLE_ID = com.example.acmeforge.ios\nMARKETING_VERSION = ${version}\nCURRENT_PROJECT_VERSION = 1\n`);
+  runChecked(process.execPath, [script, "--root", root, "--check"], { cwd: root });
+
+  const escaped = originalName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const namePattern = new RegExp(`(^|[^A-Za-z0-9_])${escaped}($|[^A-Za-z0-9_])`);
+  function scan(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) scan(full);
+      else if (entry.isFile()) {
+        if (full === path.join(root, "apps", "ios", "Config", "Brand.xcconfig")) continue;
+        const content = readFileSync(full, "utf8");
+        const literals = [...content.matchAll(/"([^"\r\n]*)"|<string>([^<]*)<\/string>/g)]
+          .map((match) => match[1] ?? match[2]);
+        literals.push(...[...content.matchAll(/(?:NEXUM_APP_NAME|PRODUCT_NAME|PRODUCT_BUNDLE_IDENTIFIER)\s*=\s*([^;\r\n]+)/g)].map((match) => match[1]));
+        assert.ok(!literals.some((literal) => namePattern.test(literal)), `iOS ファイルに旧ブランド名が残っています: ${path.relative(root, full)}`);
+        assert.ok(!content.includes(originalIdentifier), `iOS ファイルに旧バンドル ID が残っています: ${path.relative(root, full)}`);
+      }
+    }
+  }
+  scan(path.join(root, "apps", "ios"));
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -439,6 +469,7 @@ export async function runForkSmokeTest({ repoRoot } = {}) {
   try {
     console.log(`[Step 1/5] 一時リポジトリ作成: ${tmpDir}`);
     const copiedCount = copyTrackedFiles(rootDir, tmpDir);
+    const originalBrand = parseFlatTomlStrings(readFileSync(path.join(tmpDir, "branding", "brand.toml"), "utf8"));
     runChecked("git", ["init", "-q"], { cwd: tmpDir });
     runChecked("git", ["config", "user.name", "Fork Smoke"], { cwd: tmpDir });
     runChecked("git", ["config", "user.email", "fork-smoke@example.com"], { cwd: tmpDir });
@@ -546,7 +577,8 @@ export async function runForkSmokeTest({ repoRoot } = {}) {
     const tauriBrand = JSON.parse(tauriBrandRes.stdout);
     assert.equal(tauriBrand.productName, "AcmeForge");
     assert.equal(tauriBrand.identifier, "com.example.acmeforge");
-    console.log("  PASS: Web typecheck/test/build/bundle-size + AcmeForge HTML/CSS/JS + Tauri ブランド設定");
+    verifyIosForkBrand(tmpDir, originalBrand.get("app_name"), originalBrand.get("bundle_identifier"));
+    console.log("  PASS: Web typecheck/test/build/bundle-size + AcmeForge HTML/CSS/JS + Tauri/iOS ブランド設定");
 
     console.log("[Step 5/5] Rust 全テスト & nexumd 実プロセス E2E 検証");
     const targetDir =

@@ -34,10 +34,14 @@ jobs:
       - name: Check SimVer sync
         run: node scripts/check-simver.mjs
 
+      - name: Check iOS brand configuration
+        run: node scripts/resolve-ios-brand-config.mjs --check
+
       - name: Test Node.js tooling scripts
         run: >-
           node --test
           scripts/check-simver.test.mjs
+          scripts/resolve-ios-brand-config.test.mjs
           scripts/resolve-tauri-brand-config.test.mjs
           scripts/package-release.test.mjs
           scripts/bench-startup.test.mjs
@@ -59,6 +63,20 @@ jobs:
 
       - name: Test Web bundle size checker
         run: node --test apps/web/scripts/check-bundle-size.test.mjs
+
+  ios-viewer:
+    name: iOS Viewer (Swift / Xcode)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test Swift package
+        run: swift test --package-path apps/ios/NexumViewerCore
+
+      - name: Build iOS simulator app
+        run: xcodebuild -project apps/ios/NexumViewer.xcodeproj -scheme NexumViewer -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO build
 
   rust-linux:
     name: Rust (Linux)
