@@ -190,7 +190,11 @@ older_item_count?: number,
 /**
  * 今回の対象範囲の開始境界 `seq_id`（次回の `before_seq_id` に渡すカーソル）。
  */
-oldest_seq_id?: number, };
+oldest_seq_id?: number, 
+/**
+ * サニタイズ等で `events` が空になったページでも次ページへ進むための末尾 `seq_id` カーソル。
+ */
+next_after_seq_id?: number, };
 
 export type SessionSearchParams = { workspace_id?: string, query: string, limit?: number, };
 

@@ -22,6 +22,17 @@ public final class PeerDirectoryStore {
     }
 
     private let client: PeerClient
+    private let timelines = NSHashTable<SessionTimelineStore>.weakObjects()
+
+    /// 画面がストアを保持している間、その PC とセッションの配信を中継する。
+    public func openTimeline(peerID: String, sessionID: String) -> SessionTimelineStore {
+        let store = SessionTimelineStore(peerID: peerID, sessionID: sessionID) { [client] before, after in
+            try await client.sessionEvents(targetPeerId: peerID, sessionId: sessionID,
+                                           beforeSeqId: before, afterSeqId: after)
+        }
+        timelines.add(store)
+        return store
+    }
     private var group: PeerConnection?
     private var requests: [String: UUID] = [:]
     private var sessionChanges: [String: Int] = [:]
@@ -97,6 +108,7 @@ public final class PeerDirectoryStore {
     }
 
     private func reset() {
+        timelines.removeAllObjects()
         group = nil
         message = nil
         status = .unjoined
@@ -133,6 +145,12 @@ public final class PeerDirectoryStore {
         case .connected(let https):
             message = nil
             status = .connected(https: https)
+            if !sessions.isEmpty {
+                Task { [weak self] in await self?.refresh() }
+            }
+            for timeline in timelines.allObjects {
+                Task { [weak timeline] in await timeline?.refresh() }
+            }
         case .retry(let count):
             requests.removeAll()
             status = .reconnecting(count)
@@ -183,9 +201,15 @@ public final class PeerDirectoryStore {
             requests[id] = nil
             workspaces[id] = snapshot.workspaces
             sessions[id] = snapshot.sessions
+            for timeline in timelines.allObjects where timeline.peerID == id {
+                Task { [weak timeline] in await timeline?.refresh() }
+            }
         case "local_event":
             guard case .object(let event) = fields["event"] else { return }
             switch event["event_kind"]?.string {
+            case "agent_event":
+                for timeline in timelines.allObjects { timeline.receive(frame) }
+                return
             case "session_updated":
                 guard let value = event["session"] else { return }
                 let item = try decoder.decode(ViewerSessionSummary.self, from: encoder.encode(value))

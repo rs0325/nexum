@@ -85,13 +85,9 @@ struct DirectoryView: View {
 }
 
 private extension View {
-    @MainActor @ViewBuilder
+    @MainActor
     func directoryRefresh(_ store: PeerDirectoryStore) -> some View {
-        if store.connected {
-            refreshable { await store.refresh() }
-        } else {
-            self
-        }
+        refreshable { await store.refresh() }
     }
 }
 
@@ -109,11 +105,11 @@ private struct Badge: View {
     }
 }
 
-private struct SessionSummary: View {
-    let item: ViewerSessionSummary
+struct SessionStatusBadge: View {
+    let status: String
 
     private var color: Color {
-        switch item.status.lowercased() {
+        switch status.lowercased() {
         case "running": .green
         case "waiting": .orange
         case "error": .red
@@ -123,12 +119,20 @@ private struct SessionSummary: View {
     }
 
     var body: some View {
+        Badge(text: status.capitalized, color: color)
+    }
+}
+
+private struct SessionSummary: View {
+    let item: ViewerSessionSummary
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(item.title).font(.headline)
             Text(item.modelOverride ?? "既定モデル（\(item.driverID)）")
                 .font(.subheadline).foregroundStyle(.secondary)
             HStack {
-                Badge(text: item.status.capitalized, color: color)
+                SessionStatusBadge(status: item.status)
                 Spacer()
                 Text(Date(timeIntervalSince1970: Double(item.updatedAtMs) / 1000),
                      format: .dateTime.year().month().day().hour().minute())
@@ -146,20 +150,9 @@ private struct SessionDetail: View {
 
     var body: some View {
         if let item = store.sessions[peerID]?.first(where: { $0.sessionID == sessionID }),
-           let pc = store.members.first(where: { $0.peerID == peerID }),
-           let workspace = store.workspaces[peerID]?.first(where: { $0.workspaceID == item.workspaceID }) {
-            List {
-                Section("概要") {
-                    SessionSummary(item: item)
-                    LabeledContent("PC", value: pc.displayName)
-                    LabeledContent("ワークスペース", value: workspace.name)
-                }
-                Section("会話") {
-                    Label("タイムラインは準備中です", systemImage: "clock")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .navigationTitle("セッション詳細")
+           let pc = store.members.first(where: { $0.peerID == peerID }) {
+            SessionTimelineView(directory: store, peerID: peerID, pcName: pc.displayName, session: item)
+                .id(item.sessionID)
         } else {
             ContentUnavailableView("セッションを表示できません", systemImage: "bubble.left")
         }

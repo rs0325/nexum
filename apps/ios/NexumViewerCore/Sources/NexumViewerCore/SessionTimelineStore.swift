@@ -1,0 +1,289 @@
+import Foundation
+import Observation
+
+public struct TimelineItem: Identifiable, Equatable {
+    public enum Kind { case user, assistant, thought, tool, notice, error }
+    public let id: String
+    public let kind: Kind
+    public let turnID: String?
+    public fileprivate(set) var text: String
+    public fileprivate(set) var streaming = false
+}
+
+@MainActor @Observable
+public final class SessionTimelineStore {
+    public private(set) var items: [TimelineItem] = []
+    public private(set) var isLoading = false
+    public private(set) var isLoadingOlder = false
+    public private(set) var isResyncing = false
+    public private(set) var error: String?
+    public private(set) var revision = 0
+    public var hasMore: Bool { before != nil }
+    public var isEmpty: Bool { items.isEmpty && !isLoading && error == nil }
+
+    let peerID: String
+    private let sessionID: String
+    private let fetch: @MainActor (UInt64?, UInt64?) async throws -> ViewerSessionEventsResult
+    private struct LiveEvent {
+        let seqID: UInt64?
+        let event: PeerJSON
+    }
+    private static let maxOlderChunkAttempts = 8
+    private var before: UInt64?
+    private var history: [ViewerAgentEvent] = []
+    private var live: [LiveEvent] = []
+    private var syncedSeqID: UInt64?
+    private var lastLiveSeqID: UInt64?
+    private var streamingIndices: [Int] = []
+    private var loaded = false
+    private var refreshPending = false
+
+    init(peerID: String, sessionID: String,
+         fetch: @escaping @MainActor (UInt64?, UInt64?) async throws -> ViewerSessionEventsResult) {
+        self.peerID = peerID
+        self.sessionID = sessionID
+        self.fetch = fetch
+    }
+
+    /// 再接続時は最後に保存を確認したイベント以降を取り直す。
+    public func refresh() async {
+        if isLoading || isResyncing || isLoadingOlder {
+            refreshPending = true
+            return
+        }
+        repeat {
+            refreshPending = false
+            isLoading = !loaded
+            isResyncing = loaded
+            await load(older: false)
+            isLoading = false
+            isResyncing = false
+        } while refreshPending
+    }
+
+    /// 既読範囲の直前のチャンクを追加する。取得中の重複要求は無視する。
+    public func loadOlder() async {
+        guard hasMore, !isLoadingOlder, !isLoading, !isResyncing else { return }
+        isLoadingOlder = true
+        await load(older: true)
+        isLoadingOlder = false
+        if refreshPending { await refresh() }
+    }
+
+    private func load(older: Bool) async {
+        error = nil
+        let start = live.count
+        do {
+            var cursor: UInt64?
+            var batch: [ViewerAgentEvent] = []
+            var latestCursor = syncedSeqID ?? history.last?.seqID
+            let tail: Bool
+
+            if older {
+                tail = true
+                var upper = before
+                var attempts = 0
+                while let currentUpper = upper, attempts < Self.maxOlderChunkAttempts {
+                    attempts += 1
+                    var after: UInt64?
+                    var nextCursor: UInt64?
+                    repeat {
+                        let page = try await fetch(currentUpper, after)
+                        if after == nil, (page.olderItemCount ?? 0) > 0,
+                           let candidate = page.oldestSeqID, candidate < currentUpper {
+                            nextCursor = candidate
+                        }
+                        let events = page.events.filter { $0.sessionID == sessionID }
+                        batch += events
+                        guard page.hasMore else { break }
+                        guard let last = page.nextAfterSeqID ?? events.last?.seqID, last > (after ?? 0) else {
+                            throw PeerClientError.invalidResponse
+                        }
+                        after = last
+                    } while true
+                    cursor = nextCursor
+                    upper = nextCursor
+                    if !batch.isEmpty { break }
+                }
+            } else {
+                var after = latestCursor
+                tail = after == nil
+                repeat {
+                    let page = try await fetch(nil, after)
+                    if after == nil, (page.olderItemCount ?? 0) > 0 {
+                        cursor = page.oldestSeqID
+                    }
+                    let events = page.events.filter { $0.sessionID == sessionID }
+                    batch += events
+                    if let pageEnd = page.nextAfterSeqID ?? events.last?.seqID {
+                        latestCursor = max(latestCursor ?? 0, pageEnd)
+                    }
+                    // has_more は同一範囲の後続ページ。過去ターンの有無は older_item_count が示す。
+                    guard page.hasMore else { break }
+                    guard let last = page.nextAfterSeqID ?? events.last?.seqID, last > (after ?? 0) else {
+                        throw PeerClientError.invalidResponse
+                    }
+                    after = last
+                } while true
+            }
+
+            if tail { before = cursor }
+            var seen = Set(history.map(\.seqID))
+            let added = batch.sorted { $0.seqID < $1.seqID }.filter { seen.insert($0.seqID).inserted }
+            if older {
+                history.insert(contentsOf: added, at: 0)
+            } else {
+                history += added
+                if let maxAdded = added.last?.seqID {
+                    latestCursor = max(latestCursor ?? 0, maxAdded)
+                }
+                syncedSeqID = latestCursor
+                reconcileLive(added: added, legacyDropCount: start)
+            }
+            loaded = true
+            streamingIndices.removeAll()
+            items.removeAll(keepingCapacity: true)
+            for row in history { append(row.event, id: "s\(row.seqID)") }
+            for (index, entry) in live.enumerated() { append(entry.event, id: "l\(index)") }
+            if !older { revision += 1 }
+        } catch {
+            self.error = older ? "過去の会話を取得できませんでした。" : "会話を更新できませんでした。"
+        }
+    }
+
+    private func reconcileLive(added: [ViewerAgentEvent], legacyDropCount: Int) {
+        let watermark = syncedSeqID
+        var keptSequenced: [LiveEvent] = []
+        var legacyAfterFetch: [PeerJSON] = []
+        for (index, entry) in live.enumerated() {
+            if let seqID = entry.seqID {
+                if let watermark, seqID <= watermark { continue }
+                keptSequenced.append(entry)
+            } else if index >= legacyDropCount {
+                legacyAfterFetch.append(entry.event)
+            }
+        }
+        if !legacyAfterFetch.isEmpty {
+            reconcileLegacy(&legacyAfterFetch, added: added)
+        }
+        live = keptSequenced + legacyAfterFetch.map { LiveEvent(seqID: nil, event: $0) }
+        lastLiveSeqID = live.compactMap(\.seqID).max()
+    }
+
+    /// 旧サーバ（`seq_id` 未付与）向けの最小限フォールバック重複排除。
+    private func reconcileLegacy(_ pending: inout [PeerJSON], added: [ViewerAgentEvent]) {
+        var count = pending.count
+        while count > 0 {
+            var index = count
+            var end = added.endIndex
+            while index > 0, end > 0 {
+                let saved = added[end - 1].event
+                if saved == pending[index - 1] {
+                    index -= 1
+                } else if case .object(let fields) = saved, var text = fields["delta"]?.string {
+                    let initial = index
+                    while index > 0, case .object(let event) = pending[index - 1],
+                          event["kind"] == fields["kind"], event["turn_id"] == fields["turn_id"],
+                          let delta = event["delta"]?.string, text.hasSuffix(delta) {
+                        text.removeLast(delta.count)
+                        index -= 1
+                    }
+                    if index == initial || (!text.isEmpty && index > 0) { break }
+                } else {
+                    break
+                }
+                end -= 1
+            }
+            if index == 0 {
+                pending.removeFirst(count)
+                return
+            }
+            count -= 1
+        }
+    }
+
+    func receive(_ frame: PeerWireFrame) {
+        guard frame.kind == "local_event", frame.fields["peer_id"]?.string == peerID,
+              case .object(let payload) = frame.fields["event"],
+              payload["event_kind"]?.string == "agent_event", payload["session_id"]?.string == sessionID,
+              let event = payload["event"] else { return }
+        let seqID = payload["seq_id"]?.uint64
+        if let seqID {
+            if let syncedSeqID, seqID <= syncedSeqID { return }
+            if let lastLiveSeqID, seqID <= lastLiveSeqID { return }
+            lastLiveSeqID = seqID
+        }
+        append(event, id: "l\(live.count)")
+        live.append(LiveEvent(seqID: seqID, event: event))
+        revision += 1
+    }
+
+    private func append(_ event: PeerJSON, id: String) {
+        guard case .object(let fields) = event, let kind = fields["kind"]?.string else { return }
+        let turn = fields["turn_id"]?.string
+        func add(_ type: TimelineItem.Kind, _ text: String, streaming: Bool = false) {
+            if streaming { streamingIndices.append(items.count) }
+            items.append(TimelineItem(id: id, kind: type, turnID: turn, text: text, streaming: streaming))
+        }
+        switch kind {
+        case "user_message":
+            if let content = fields["content"]?.string { add(.user, content) }
+        case "turn_started":
+            add(.notice, "ターン開始")
+        case "text_delta", "thought_delta":
+            guard let delta = fields["delta"]?.string else { return }
+            let type: TimelineItem.Kind = kind == "text_delta" ? .assistant : .thought
+            if let last = items.indices.last, items[last].kind == type, items[last].turnID == turn, items[last].streaming {
+                items[last].text += delta
+            } else {
+                add(type, delta, streaming: true)
+            }
+        case "tool_call_requested":
+            add(.tool, fields["tool_name"]?.string ?? "ツール開始")
+        case "tool_call_completed":
+            add(.tool, fields["is_error"] == .bool(true) ? "ツール失敗" : "ツール完了")
+        case "turn_finished", "session_error":
+            for i in streamingIndices where turn == nil || items[i].turnID == turn {
+                items[i].streaming = false
+            }
+            streamingIndices = streamingIndices.filter { items[$0].streaming }
+            if kind == "session_error" {
+                add(.error, "セッションエラー " + (fields["code"]?.string ?? ""))
+            } else {
+                add(.notice, "ターン終了 " + (fields["stop_reason"]?.string ?? ""))
+            }
+        case "context_compacted":
+            add(.notice, "コンテキスト圧縮 " + (fields["summary"]?.string ?? ""))
+        case "subagent_linked":
+            add(.notice, "サブエージェント " + (fields["role"]?.string ?? ""))
+        default: break
+        }
+    }
+}
+
+public enum MarkdownBlock: Equatable, Sendable {
+    case prose(String), code(String)
+
+    /// 行頭のコードフェンスで分割する。配信途中の未閉じ部分もコードとして返す。
+    public static func split(_ text: String) -> [Self] {
+        var result: [Self] = []
+        var lines: [Substring] = []
+        var code = false
+        func flush() {
+            guard !lines.isEmpty else { return }
+            let content = lines.joined(separator: "\n")
+            result.append(code ? .code(content) : .prose(content))
+            lines.removeAll()
+        }
+        for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                flush()
+                code.toggle()
+            } else {
+                lines.append(line)
+            }
+        }
+        flush()
+        return result
+    }
+}

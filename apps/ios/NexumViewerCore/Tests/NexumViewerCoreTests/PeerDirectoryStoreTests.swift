@@ -5,6 +5,7 @@ import XCTest
 private actor DirectorySocket: PeerSocket {
     private let stream = AsyncStream<Data>.makeStream()
     private(set) var requests: [String] = []
+    private(set) var eventParams: [PeerJSON] = []
 
     func push(_ json: String) { stream.continuation.yield(Data(json.utf8)) }
 
@@ -15,10 +16,17 @@ private actor DirectorySocket: PeerSocket {
         }
         requests.append(peer + "/" + method)
         let key = method == "workspace.list" ? "workspaces" : "sessions"
+        let result: PeerJSON
+        if method == "session.events", let params = fields["params"] {
+            eventParams.append(params)
+            result = .object(["events": .array([]), "has_more": .bool(false)])
+        } else {
+            result = .object([key: .array([])])
+        }
         let reply = PeerWireFrame(fields: [
             "kind": .string("rpc_response"), "request_id": fields["request_id"]!,
             "from_peer_id": .string(peer), "target_peer_id": fields["from_peer_id"]!,
-            "result": .object([key: .array([])])
+            "result": result
         ])
         stream.continuation.yield(try JSONEncoder().encode(reply))
     }
@@ -89,6 +97,47 @@ final class PeerDirectoryStoreTests: XCTestCase {
         try apply(#"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"session_deleted","session_id":"s"}}"#)
         XCTAssertEqual(store.sessions["pc"]?.map(\.sessionID), ["s2"])
         XCTAssertEqual(store.sessions["owner"]?.map(\.title), ["初期"])
+    }
+
+    func testConnectedTimelineUsesSelectedPeerAndReceivesFrames() async throws {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let store = PeerDirectoryStore(client: client)
+        let timeline = store.openTimeline(peerID: "pc", sessionID: "s")
+        await store.join(inviteURI: invite(), displayName: "閲覧")
+        try await waitUntil { timeline.revision == 1 }
+        await socket.push(members)
+        await socket.push("""
+        {"kind":"local_event","peer_id":"pc","event":{"event_kind":"agent_event","session_id":"s",
+         "event":{"kind":"text_delta","turn_id":"t","delta":"受信"}}}
+        """)
+        try await waitUntil { timeline.items.last?.text == "受信" }
+        _ = try await client.sessionEvents(targetPeerId: "pc", sessionId: "s", beforeSeqId: 20)
+        let requests = await socket.requests
+        let params = await socket.eventParams
+        XCTAssertEqual(requests, ["pc/session.events", "pc/session.events"])
+        XCTAssertEqual(params, [
+            .object(["session_id": .string("s"), "tail_items": .integer(50)]),
+            .object(["session_id": .string("s"), "tail_items": .integer(50), "before_seq_id": .integer(20)])
+        ])
+        await store.leave()
+    }
+
+    func testSnapshotTriggersRefreshOnMatchingPeerTimelineOnly() async throws {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let store = PeerDirectoryStore(client: client)
+        let pcTimeline = store.openTimeline(peerID: "pc", sessionID: "s")
+        let ownerTimeline = store.openTimeline(peerID: "owner", sessionID: "s")
+        await store.join(inviteURI: invite(), displayName: "閲覧")
+        try await waitUntil { pcTimeline.revision == 1 && ownerTimeline.revision == 1 }
+        await socket.push(members)
+        await socket.push(snapshot)
+        try await waitUntil { pcTimeline.revision == 2 }
+        XCTAssertEqual(ownerTimeline.revision, 1)
+        await store.leave()
     }
 
     func testRestoreRefreshAndLeave() async throws {

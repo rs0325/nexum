@@ -5,6 +5,7 @@
   "event": {
     "event_kind": "agent_event",
     "session_id": "sess-001",
+    "seq_id": 6,
     "event": {
       "kind": "text_delta",
       "turn_id": "turn-001",

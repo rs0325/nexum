@@ -88,6 +88,13 @@ public enum PeerJSON: Codable, Sendable, Equatable {
     }
 
     public var string: String? { if case .string(let value) = self { value } else { nil } }
+    public var uint64: UInt64? {
+        switch self {
+        case .unsigned(let value): value
+        case .integer(let value) where value >= 0: UInt64(value)
+        default: nil
+        }
+    }
 }
 
 public struct PeerMemberSummary: Codable, Sendable {
@@ -251,7 +258,7 @@ public struct ViewerSessionSummary: Codable, Sendable {
 }
 
 public struct ViewerAgentEvent: Codable, Sendable {
-    public let seqID: Int64
+    public let seqID: UInt64
     public let sessionID: String
     public let turnID: String?
     public let event: PeerJSON
@@ -264,9 +271,26 @@ public struct ViewerAgentEvent: Codable, Sendable {
 public struct ViewerSessionEventsResult: Codable, Sendable {
     public let events: [ViewerAgentEvent]
     public let hasMore: Bool
-    public let oldestSeqID: Int64?
-    public let olderItemCount: Int64?
-    enum CodingKeys: String, CodingKey { case events, hasMore = "has_more", oldestSeqID = "oldest_seq_id", olderItemCount = "older_item_count" }
+    public let oldestSeqID: UInt64?
+    public let olderItemCount: UInt64?
+    public let nextAfterSeqID: UInt64?
+    public init(
+        events: [ViewerAgentEvent],
+        hasMore: Bool,
+        oldestSeqID: UInt64? = nil,
+        olderItemCount: UInt64? = nil,
+        nextAfterSeqID: UInt64? = nil
+    ) {
+        self.events = events
+        self.hasMore = hasMore
+        self.oldestSeqID = oldestSeqID
+        self.olderItemCount = olderItemCount
+        self.nextAfterSeqID = nextAfterSeqID
+    }
+    enum CodingKeys: String, CodingKey {
+        case events, hasMore = "has_more", oldestSeqID = "oldest_seq_id",
+             olderItemCount = "older_item_count", nextAfterSeqID = "next_after_seq_id"
+    }
 }
 
 public struct PeerSnapshot: Codable, Sendable {
