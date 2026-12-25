@@ -21,14 +21,28 @@ struct SessionTimelineView: View {
             .padding(.vertical, 8)
             Divider()
             if let timeline {
-                if let error = timeline.error {
-                    Text(error).font(.callout).foregroundStyle(.red).padding()
-                }
                 if timeline.isLoading {
                     ProgressView("会話を読み込み中").frame(maxHeight: .infinity)
+                } else if timeline.items.isEmpty, let error = timeline.error {
+                    ContentUnavailableView {
+                        Label("会話を読み込めませんでした", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(error)
+                    } actions: {
+                        retryButton(timeline)
+                    }
                 } else if timeline.isEmpty && !timeline.hasMore {
                     ContentUnavailableView("会話はまだありません", systemImage: "bubble.left")
                 } else {
+                    if let error = timeline.error {
+                        HStack {
+                            Text(error).font(.callout).foregroundStyle(.red)
+                            Spacer()
+                            retryButton(timeline).controlSize(.small)
+                        }
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
+                    }
                     messages(timeline)
                 }
             }
@@ -52,6 +66,14 @@ struct SessionTimelineView: View {
             timeline = store
             if directory.connected { await store.refresh() }
         }
+    }
+
+    private func retryButton(_ timeline: SessionTimelineStore) -> some View {
+        Button("再試行") {
+            Task { await timeline.refresh() }
+        }
+        .buttonStyle(.bordered)
+        .disabled(!directory.connected || timeline.isResyncing || timeline.isLoadingOlder)
     }
 
     private func messages(_ store: SessionTimelineStore) -> some View {
