@@ -6,18 +6,38 @@ private actor DirectorySocket: PeerSocket {
     private let stream = AsyncStream<Data>.makeStream()
     private(set) var requests: [String] = []
     private(set) var eventParams: [PeerJSON] = []
+    private(set) var rpcParams: [String: PeerJSON] = [:]
+    private var rpcResults: [String: PeerJSON] = [:]
+    private(set) var responses: [PeerWireFrame] = []
+    var failure: JsonRpcError?
+
+    func setFailure(_ error: JsonRpcError) { failure = error }
+    func setResults(_ results: [String: PeerJSON]) { rpcResults = results }
 
     func push(_ json: String) { stream.continuation.yield(Data(json.utf8)) }
 
     func send(_ data: Data) throws {
-        let fields = try JSONDecoder().decode(PeerWireFrame.self, from: data).fields
+        let frame = try JSONDecoder().decode(PeerWireFrame.self, from: data)
+        if frame.kind == "rpc_response" { responses.append(frame); return }
+        let fields = frame.fields
         guard let method = fields["method"]?.string, let peer = fields["target_peer_id"]?.string else {
             throw PeerClientError.invalidResponse
         }
         requests.append(peer + "/" + method)
+        rpcParams[method] = fields["params"]
+        if let failure {
+            let error = try JSONDecoder().decode(PeerJSON.self, from: JSONEncoder().encode(failure))
+            let reply = PeerWireFrame(fields: ["kind": .string("rpc_response"), "request_id": fields["request_id"]!,
+                                               "from_peer_id": .string(peer), "target_peer_id": fields["from_peer_id"]!,
+                                               "error": error])
+            stream.continuation.yield(try JSONEncoder().encode(reply))
+            return
+        }
         let key = method == "workspace.list" ? "workspaces" : "sessions"
         let result: PeerJSON
-        if method == "session.events", let params = fields["params"] {
+        if let override = rpcResults[method] {
+            result = override
+        } else if method == "session.events", let params = fields["params"] {
             eventParams.append(params)
             result = .object(["events": .array([]), "has_more": .bool(false)])
         } else {
@@ -76,6 +96,38 @@ final class PeerDirectoryStoreTests: XCTestCase {
         XCTFail("状態が時間内に変化しませんでした")
     }
 
+    func testIncomingRPCIsDeniedAndErrorIsPreserved() async throws {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let store = PeerDirectoryStore(client: client)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.connected }
+        let connection = await client.connection
+        let peer = try XCTUnwrap(connection?.peerID)
+        await socket.push("""
+        {"kind":"rpc_request","request_id":"request","from_peer_id":"pc","target_peer_id":"\(peer)","method":"session.stop","params":{}}
+        """)
+        for _ in 0..<100 {
+            if !(await socket.responses).isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let responses = await socket.responses
+        let response = try XCTUnwrap(responses.first)
+        XCTAssertEqual(response.fields["target_peer_id"], .string("pc"))
+        XCTAssertEqual(response.fields["error"], .object(["code": .string("permission_denied"),
+                                                            "message": .string("この端末では RPC を受け付けません")]))
+        let expected = JsonRpcError(code: "permission_denied", message: "拒否")
+        await socket.setFailure(expected)
+        do {
+            _ = try await client.workspaces(peerID: "pc")
+            XCTFail("RPC エラーを受け取る必要があります")
+        } catch PeerClientError.rpcFailure(let error) {
+            XCTAssertEqual(error, expected)
+        }
+        await store.leave()
+    }
+
     func testSnapshotAndSessionChangesStayOnSourcePC() async throws {
         let store = PeerDirectoryStore(client: PeerClient(store: InMemoryPeerTokenStore()))
         func apply(_ json: String) throws {
@@ -97,6 +149,196 @@ final class PeerDirectoryStoreTests: XCTestCase {
         try apply(#"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"session_deleted","session_id":"s"}}"#)
         XCTAssertEqual(store.sessions["pc"]?.map(\.sessionID), ["s2"])
         XCTAssertEqual(store.sessions["owner"]?.map(\.title), ["初期"])
+    }
+
+    func testSnapshotAndAttentionAreScopedByPeer() throws {
+        let store = PeerDirectoryStore(client: PeerClient(store: InMemoryPeerTokenStore()))
+        func apply(_ json: String) throws {
+            try store.apply(JSONDecoder().decode(PeerWireFrame.self, from: Data(json.utf8)))
+        }
+        try apply(members)
+        try apply(#"{"kind":"snapshot","peer_id":"pc","peer_name":"子","drivers":[{"id":"d"}],"provider_connections":[{"id":"p"}],"attentions":[{"attention_id":"a","title":"古い"}]}"#)
+        try apply(#"{"kind":"snapshot","peer_id":"owner","peer_name":"親","attentions":[{"attention_id":"a","title":"親"}]}"#)
+        try apply(#"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"attention_updated","item":{"attention_id":"a","title":"更新"}}}"#)
+        XCTAssertEqual(store.drivers["pc"], [.object(["id": .string("d")])])
+        XCTAssertEqual(store.providerConnections["pc"], [.object(["id": .string("p")])])
+        XCTAssertEqual(store.attentions["pc"], [.object(["attention_id": .string("a"), "title": .string("更新")])])
+        XCTAssertEqual(store.attentions["owner"], [.object(["attention_id": .string("a"), "title": .string("親")])])
+    }
+
+    func testClientOnlyAndOwnPeerAreExcluded() async throws {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket, clientOnlyMember: true))
+        let store = PeerDirectoryStore(client: client)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.connected }
+        let connection = await client.connection
+        let peerID = try XCTUnwrap(connection?.peerID)
+        await socket.push("""
+        {"kind":"members_sync","group":{"name":"共有"},"members":[
+          {"peer_id":"owner","display_name":"親","role":"owner","is_self":true,"status":"online","workspace_count":0,"session_count":0},
+          {"peer_id":"\(peerID)","display_name":"自分","role":"member","is_self":false,"status":"online","workspace_count":0,"session_count":0},
+          {"peer_id":"phone","display_name":"別端末","role":"member","client_only":true,"is_self":false,"status":"online","workspace_count":0,"session_count":0}
+        ]}
+        """)
+        try await waitUntil { store.members.contains { $0.peerID == "owner" } }
+        XCTAssertEqual(store.members.map(\.peerID), ["owner"])
+        await store.leave()
+    }
+
+    func testMemberRoleSurvivesHTTPSAndCandidateSync() async throws {
+        let socket = DirectorySocket()
+        let tokens = InMemoryPeerTokenStore()
+        let connections = TestConnectionStore()
+        await tokens.save("token", for: "group")
+        let client = PeerClient(store: tokens, connections: connections, transport: TestTransport(activeSocket: socket, clientOnlyMember: true))
+        let saved = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["https://example.test"], httpsRequired: false, role: .member)
+        try await client.connect(saved)
+        for _ in 0..<100 {
+            if await client.state == .connected { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        var current = await client.connection
+        XCTAssertEqual(current?.role, .member)
+        XCTAssertEqual(current?.httpsRequired, true)
+        await socket.push(#"{"kind":"members_sync","group":{"name":"共有","candidate_urls":["https://other.example.test"]},"members":[]}"#)
+        for _ in 0..<100 {
+            if await client.connection?.candidateURLs.contains("https://other.example.test") == true { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        current = await client.connection
+        XCTAssertEqual(current?.role, .member)
+        XCTAssertTrue(current?.candidateURLs.contains("https://other.example.test") == true)
+        await client.disconnect()
+    }
+
+    func testAllowedRPCRequestsAndResponses() async throws {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket, clientOnlyMember: true))
+        let store = PeerDirectoryStore(client: client)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.connected }
+        let json = """
+        {
+          "workspace.list":{"workspaces":[]}, "session.list":{"sessions":[]},
+          "session.events":{"events":[],"has_more":false}, "session.search":{"hits":[]},
+          "session.create":\(session), "session.update":\(session),
+          "session.send_turn":{"turn_id":"t","accepted_seq_id":1},
+          "session.steer":{"turn_id":"t","accepted_seq_id":2,"delivery":"steered"},
+          "session.cancel_turn":{"cancelled":true}, "session.stop":{"stopped":true},
+          "session.restart":{"session":\(session),"restarted_runtime":true},
+          "session.delete":{"deleted":true}, "session.set_completed":{"session":\(session)},
+          "session.stage_attachment":{"attachment_id":"a","kind":"text_file","display_name":"f","staged_path":"f","byte_length":1},
+          "worktree.list":{"worktrees":[]},
+          "worktree.create":{"path":"p","is_main":false,"is_bare":false,"is_detached":false},
+          "worktree.remove":{"removed":true},
+          "worktree.diff":{"worktree_path":"p","staged":false,"diff_text":"","truncated":false,"total_bytes":0,"files":[]},
+          "workspace.search_files":{"files":[],"truncated":false}, "workspace.list_skills":{"skills":[]},
+          "fs.preview_image":{"mime_type":"image/png","byte_length":1,"data_base64":"AA=="},
+          "fs.read_file":{"resolved_path":"p","relative_path":"p","root_path":"r","file_name":"p","byte_length":1,"is_binary":false,"truncated":false,"content_kind":"utf8_text","content":"a"},
+          "fs.list_dir":{"root_path":"r","current_path":"r","relative_path":"","entries":[],"truncated":false},
+          "attention.list":{"items":[]},
+          "attention.resolve":{"item":{"attention_id":"a","workspace_id":"w","session_id":"s","kind":"tool_approval","status":"resolved","title":"a","options":[],"blocked_downstream_count":0,"created_at_ms":1}},
+          "attention.dismiss":{"item":{"attention_id":"a","workspace_id":"w","session_id":"s","kind":"tool_approval","status":"dismissed","title":"a","options":[],"blocked_downstream_count":0,"created_at_ms":1}},
+          "driver.list":{"drivers":[]}
+        }
+        """
+        let results = try JSONDecoder().decode([String: PeerJSON].self, from: Data(json.utf8))
+        await socket.setResults(results)
+        _ = try await client.workspaces(peerID: "pc")
+        _ = try await client.sessions(workspaceID: "w", peerID: "pc")
+        _ = try await client.sessionEvents(targetPeerId: "pc", sessionId: "s")
+        _ = try await client.searchSessions(workspaceID: "w", query: "q", peerID: "pc")
+        _ = try await client.createSession(SessionCreateParams(driverID: "d"), peerID: "pc")
+        _ = try await client.updateSession(SessionUpdateParams(sessionID: "s"), peerID: "pc")
+        _ = try await client.sendTurn(sessionID: "s", prompt: "p", peerID: "pc")
+        _ = try await client.steer(sessionID: "s", prompt: "p", peerID: "pc")
+        _ = try await client.cancelTurn(sessionID: "s", peerID: "pc")
+        _ = try await client.stopSession(sessionID: "s", peerID: "pc")
+        _ = try await client.restartSession(sessionID: "s", peerID: "pc")
+        _ = try await client.deleteSession(sessionID: "s", peerID: "pc")
+        _ = try await client.setSessionCompleted(sessionID: "s", completed: true, peerID: "pc")
+        _ = try await client.stageAttachment(sessionID: "s", fileName: "f", dataBase64: "AA==", peerID: "pc")
+        _ = try await client.listWorktrees(workspaceID: "w", peerID: "pc")
+        _ = try await client.createWorktree(workspaceID: "w", branch: "b", peerID: "pc")
+        _ = try await client.removeWorktree(workspaceID: "w", path: "p", peerID: "pc")
+        _ = try await client.worktreeDiff(workspaceID: "w", peerID: "pc")
+        _ = try await client.searchFiles(workspaceID: "w", query: "q", peerID: "pc")
+        _ = try await client.listSkills(workspaceID: "w", peerID: "pc")
+        _ = try await client.previewImage(workspaceID: "w", path: "p", peerID: "pc")
+        _ = try await client.readFile(workspaceID: "w", path: "p", peerID: "pc")
+        _ = try await client.listDirectory(workspaceID: "w", peerID: "pc")
+        _ = try await client.listAttentions(peerID: "pc")
+        _ = try await client.resolveAttention(attentionID: "a", decision: .approve, peerID: "pc")
+        _ = try await client.dismissAttention(attentionID: "a", peerID: "pc")
+        _ = try await client.listDrivers(peerID: "pc")
+        let requests = await socket.requests
+        XCTAssertEqual(Set(requests), Set(results.keys.map { "pc/" + $0 }))
+        XCTAssertEqual(requests.count, 27)
+        let params = await socket.rpcParams
+        let expectedJSON = """
+        {
+          "workspace.list":{}, "session.list":{"workspace_id":"w"},
+          "session.events":{"session_id":"s","tail_items":50}, "session.search":{"workspace_id":"w","query":"q"},
+          "session.create":{"driver_id":"d"},
+          "session.update":{"session_id":"s","update_project":false,"update_model":false,"update_reasoning_effort":false},
+          "session.send_turn":{"session_id":"s","prompt":"p"}, "session.steer":{"session_id":"s","prompt":"p"},
+          "session.cancel_turn":{"session_id":"s"}, "session.stop":{"session_id":"s"}, "session.restart":{"session_id":"s"},
+          "session.delete":{"session_id":"s","force_stop":false}, "session.set_completed":{"session_id":"s","completed":true},
+          "session.stage_attachment":{"session_id":"s","file_name":"f","data_base64":"AA=="},
+          "worktree.list":{"workspace_id":"w"}, "worktree.create":{"workspace_id":"w","branch":"b","create_branch":false},
+          "worktree.remove":{"workspace_id":"w","worktree_path":"p","force":false},
+          "worktree.diff":{"workspace_id":"w","staged":false}, "workspace.search_files":{"workspace_id":"w","query":"q"},
+          "workspace.list_skills":{"workspace_id":"w"}, "fs.preview_image":{"workspace_id":"w","path":"p"},
+          "fs.read_file":{"workspace_id":"w","path":"p","include_binary_base64":false},
+          "fs.list_dir":{"workspace_id":"w","include_hidden":false}, "attention.list":{},
+          "attention.resolve":{"attention_id":"a","decision":{"kind":"approve"}},
+          "attention.dismiss":{"attention_id":"a"}, "driver.list":{}
+        }
+        """
+        XCTAssertEqual(params, try JSONDecoder().decode([String: PeerJSON].self, from: Data(expectedJSON.utf8)))
+        await store.leave()
+    }
+
+    func testOversizedRPCDoesNotSendOrDisconnect() async throws {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let store = PeerDirectoryStore(client: client)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.connected }
+        do {
+            _ = try await client.stageAttachment(sessionID: "s", fileName: "f",
+                                                 dataBase64: String(repeating: "A", count: 4 * 1024 * 1024), peerID: "pc")
+            XCTFail("上限を超えるフレームは拒否する必要があります")
+        } catch PeerClientError.frameTooLarge {}
+        let sent = await socket.requests
+        XCTAssertTrue(sent.isEmpty)
+        let state = await client.state
+        XCTAssertEqual(state, .connected)
+        _ = try await client.workspaces(peerID: "pc")
+        let after = await socket.requests
+        XCTAssertEqual(after, ["pc/workspace.list"])
+        await store.leave()
+    }
+
+    func testUnsupportedMemberHubShowsUpdateMessage() async throws {
+        let tokens = InMemoryPeerTokenStore()
+        let connections = TestConnectionStore()
+        let transport = TestTransport(closeCode: 1006, clientOnlyMember: false)
+        await tokens.save("token", for: "group")
+        await connections.save(PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                              candidateURLs: ["https://example.test"], httpsRequired: true, role: .member))
+        let store = PeerDirectoryStore(client: PeerClient(store: tokens, connections: connections, transport: transport))
+        await store.restore()
+        try await waitUntil { store.status == .reconnecting(1) }
+        XCTAssertTrue(store.message?.contains("更新") == true)
+        let sockets = await transport.sockets
+        XCTAssertTrue(sockets.isEmpty)
+        await store.leave()
     }
 
     func testConnectedTimelineUsesSelectedPeerAndReceivesFrames() async throws {

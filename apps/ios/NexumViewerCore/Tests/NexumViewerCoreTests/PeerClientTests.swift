@@ -32,6 +32,7 @@ private actor TestSocket: PeerSocket {
 }
 
 actor TestTransport: PeerTransport {
+    let clientOnlyMember: Bool?
     let activeSocket: (any PeerSocket)?
     let joinStatus: Int
     let role: String
@@ -46,7 +47,8 @@ actor TestTransport: PeerTransport {
     var sockets: [URLRequest] = []
     init(role: String = "viewer", supported: Bool = true, proofValid: Bool = true, closeCode: Int = 4401,
          healthStatus: Int = 200, socketStatus: Int? = nil, proofMode: String = "none", pingFails: Bool = false,
-         activeSocket: (any PeerSocket)? = nil, joinStatus: Int = 200) {
+         activeSocket: (any PeerSocket)? = nil, joinStatus: Int = 200, clientOnlyMember: Bool? = nil) {
+        self.clientOnlyMember = clientOnlyMember
         self.joinStatus = joinStatus
         self.activeSocket = activeSocket
         self.role = role
@@ -63,9 +65,10 @@ actor TestTransport: PeerTransport {
         if request.url?.path == "/api/peer/health" {
             if healthStatus != 200 { return (Data(), healthStatus) }
             let nonce = request.value(forHTTPHeaderField: "x-nexum-peer-challenge") ?? ""
-            let payload: [String: Any] = ["ok": true, "group_active": true, "supports_viewer_role": supported,
+            var payload: [String: Any] = ["ok": true, "group_active": true, "supports_viewer_role": supported,
                                           "invite_proof": proofValid ? PeerTransportPolicy.inviteProof(code: "code", nonce: nonce) : "bad",
                                           "owner_proof": proofValid ? PeerTransportPolicy.ownerProof(groupID: "group", nonce: nonce) : "bad"]
+            if let clientOnlyMember { payload["supports_client_only_member"] = clientOnlyMember }
             return (try JSONSerialization.data(withJSONObject: payload), 200)
         }
         let payload: [String: Any] = ["group_id": "group", "group_name": "Group", "owner_peer_id": "owner",
@@ -84,6 +87,11 @@ actor TestTransport: PeerTransport {
 }
 
 final class PeerClientTests: XCTestCase, @unchecked Sendable {
+    func testWebSocketMessageSize() throws {
+        let task = URLSessionPeerTransport().makeSocketTask(URLRequest(url: try XCTUnwrap(URL(string: "wss://example.test"))))
+        XCTAssertEqual(task.maximumMessageSize, 4 * 1024 * 1024)
+        task.cancel()
+    }
     private func invite(url: String = "https://example.test") throws -> PeerInvite {
         let json = #"{"v":1,"u":"\#(url)","c":"code","g":"Group"}"#
         let payload = Data(json.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-")
@@ -106,6 +114,99 @@ final class PeerClientTests: XCTestCase, @unchecked Sendable {
         let body = try XCTUnwrap(requests.last?.httpBody)
         let sent = try JSONDecoder().decode(PeerJoinRequest.self, from: body)
         XCTAssertEqual(sent.expectedRole, .viewer)
+    }
+
+    func testClientOnlyMemberJoin() async throws {
+        let transport = TestTransport(role: "member", clientOnlyMember: true)
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport)
+        let group = try await client.join(invite: invite(), peerID: "peer", displayName: "iOS")
+        XCTAssertEqual(group.role, .member)
+        let requests = await transport.requests
+        let request = try XCTUnwrap(requests.last)
+        let body = try XCTUnwrap(request.httpBody)
+        let sent = try JSONDecoder().decode(PeerJoinRequest.self, from: body)
+        XCTAssertNil(sent.expectedRole)
+        XCTAssertEqual(sent.clientOnly, true)
+    }
+
+    func testLegacyHubAllowsViewerAndRejectsMember() async throws {
+        for capability: Bool? in [nil, false] {
+            for role in ["viewer", "member"] {
+                let transport = TestTransport(role: role, clientOnlyMember: capability)
+                let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport)
+                if role == "viewer" {
+                    let group = try await client.join(invite: invite(), peerID: "peer", displayName: "iOS")
+                    XCTAssertEqual(group.role, .viewer)
+                } else {
+                    do {
+                        _ = try await client.join(invite: invite(), peerID: "peer", displayName: "iOS")
+                        XCTFail("旧 Hub のメンバー招待を拒否する必要があります")
+                    } catch PeerClientError.wrongRole {}
+                }
+                let requests = await transport.requests
+                let body = try XCTUnwrap(requests.last?.httpBody)
+                let request = try JSONDecoder().decode(PeerJoinRequest.self, from: body)
+                XCTAssertEqual(request.expectedRole, .viewer)
+                XCTAssertEqual(request.clientOnly, true)
+            }
+        }
+    }
+
+    func testStoredConnectionWithoutRoleRestoresViewer() throws {
+        let original = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                      candidateURLs: ["https://example.test"], httpsRequired: true, role: .member)
+        let data = try JSONEncoder().encode(original)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "role")
+        let restored = try JSONDecoder().decode(PeerConnection.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(restored.role, .viewer)
+        XCTAssertEqual(try JSONDecoder().decode(PeerConnection.self, from: data).role, .member)
+    }
+
+    func testReconnectPreservesMemberRole() async throws {
+        let tokens = InMemoryPeerTokenStore()
+        await tokens.save("token", for: "group")
+        let client = PeerClient(store: tokens, connections: TestConnectionStore(), transport: TestTransport(closeCode: 1006))
+        let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["https://example.test"], httpsRequired: true, role: .member)
+        try await client.connect(group)
+        for _ in 0..<100 {
+            if await client.state == .reconnecting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await client.reconnect()
+        let current = await client.connection
+        XCTAssertEqual(current?.role, .member)
+        await client.disconnect()
+    }
+
+    func testReconnectRejectsLegacyHubForMemberOnly() async throws {
+        for capability: Bool? in [nil, false] {
+            for role: PeerGroupRole in [.member, .viewer] {
+                let tokens = InMemoryPeerTokenStore()
+                await tokens.save("token", for: "group")
+                let transport = TestTransport(closeCode: 1006, clientOnlyMember: capability)
+                let client = PeerClient(store: tokens, connections: TestConnectionStore(), transport: transport)
+                let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                           candidateURLs: ["https://example.test"], httpsRequired: true, role: role)
+                try await client.connect(group)
+                for _ in 0..<100 {
+                    if await client.state == .reconnecting { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                let state = await client.state
+                let requests = await transport.requests
+                let sockets = await transport.sockets
+                XCTAssertEqual(state, .reconnecting)
+                XCTAssertTrue(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+                if role == .member {
+                    XCTAssertTrue(sockets.isEmpty)
+                } else {
+                    XCTAssertEqual(sockets.first?.value(forHTTPHeaderField: "Authorization"), "Bearer token")
+                }
+                await client.disconnect()
+            }
+        }
     }
 
     func testOldHubAndInvalidProofNeverReceiveCredentials() async throws {
