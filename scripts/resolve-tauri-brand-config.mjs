@@ -141,7 +141,7 @@ function parseTomlStringValue(raw) {
   return null;
 }
 
-function parseFlatTomlStrings(content) {
+export function parseFlatTomlStrings(content) {
   const result = new Map();
   let inSection = false;
   for (const rawLine of content.split(/\r?\n/)) {

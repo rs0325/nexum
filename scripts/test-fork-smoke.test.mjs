@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -11,6 +12,7 @@ import {
   parseDiffNumstat,
   parsePorcelainZ,
   resolvePnpmRunner,
+  verifyIosForkBrand,
 } from "./test-fork-smoke.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -44,6 +46,32 @@ describe("test-fork-smoke boundary gate", () => {
     ["??", "apps/web/src/extensions/acmeExtensions.tsx"],
     [" M", "apps/web/src/extensions/index.ts"],
   ];
+
+  it("iOS のフォークブランドを再生成し旧ブランドのハードコードを拒否する", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "fork-ios-test-"));
+    try {
+      mkdirSync(path.join(root, "scripts"), { recursive: true });
+      for (const file of ["resolve-ios-brand-config.mjs", "resolve-tauri-brand-config.mjs"]) {
+        cpSync(path.join(REPO_ROOT, "scripts", file), path.join(root, "scripts", file));
+      }
+      cpSync(path.join(FIXTURE_ROOT, "branding"), path.join(root, "branding"), { recursive: true });
+      cpSync(path.join(REPO_ROOT, "apps", "ios"), path.join(root, "apps", "ios"), { recursive: true });
+      writeFileSync(path.join(root, "VERSION"), "1.2\n");
+      assert.doesNotThrow(() => verifyIosForkBrand(root, "Nexum", "dev.nexum.desktop"));
+      const config = readFileSync(path.join(root, "apps/ios/Config/Brand.xcconfig"), "utf8");
+      assert.match(config, /NEXUM_APP_NAME = AcmeForge/);
+      assert.match(config, /NEXUM_IOS_BUNDLE_ID = com\.example\.acmeforge\.ios/);
+      writeFileSync(path.join(root, "apps/ios/NexumViewer/ContentView.swift"), 'let title = "Nexum Viewer"\n');
+      assert.throws(() => verifyIosForkBrand(root, "Nexum", "dev.nexum.desktop"), /旧ブランド名/);
+      writeFileSync(path.join(root, "apps/ios/NexumViewer/ContentView.swift"), 'let bundle = "dev.nexum.desktop"\n');
+      assert.throws(() => verifyIosForkBrand(root, "Nexum", "dev.nexum.desktop"), /旧バンドル ID/);
+      writeFileSync(path.join(root, "apps/ios/NexumViewer/ContentView.swift"), "import SwiftUI\n");
+      writeFileSync(path.join(root, "apps/ios/Config/Other.xcconfig"), "PRODUCT_NAME = Nexum Viewer\n");
+      assert.throws(() => verifyIosForkBrand(root, "Nexum", "dev.nexum.desktop"), /旧ブランド名/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it("正常系: 4 境界すべてに変更があり境界外が 0 件なら PASS する", () => {
     const porcelain = makePorcelainZ(validEntries);

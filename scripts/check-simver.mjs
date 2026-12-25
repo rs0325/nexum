@@ -723,6 +723,17 @@ export function checkSimver(root, options = {}) {
     checkJsonManifest(target.abs, target.rel, expected, errors);
   }
 
+  const iosConfig = "apps/ios/Config/Brand.xcconfig";
+  checkedCount += 1;
+  try {
+    const content = readFileSync(path.join(root, iosConfig), "utf8");
+    const matches = [...content.matchAll(/^\s*MARKETING_VERSION\s*=\s*(.*?)\s*$/gm)];
+    const actual = matches.length === 1 ? matches[0][1] : "(未定義または重複)";
+    if (actual !== expected) errors.push({ file: iosConfig, actual, expected });
+  } catch (err) {
+    errors.push({ file: iosConfig, actual: `読取失敗 (${err.message})`, expected });
+  }
+
   return {
     ok: errors.length === 0,
     simver,
