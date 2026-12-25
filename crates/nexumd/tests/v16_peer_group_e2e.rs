@@ -74,6 +74,53 @@ impl LiveSession for PeerTestLiveSession {
                         turn_id: input.turn_id.clone(),
                     })
                     .await;
+                if input.prompt.contains("emit-sensitive-events") {
+                    let _ = tx
+                        .send(NormalizedAgentEvent::ToolCallRequested {
+                            turn_id: input.turn_id.clone(),
+                            call_id: "call-sec-1".to_owned(),
+                            tool_name: "inspect_env".to_owned(),
+                            arguments_json: "{\"secret_arg\":\"SUPER_SECRET_ARG\"}".to_owned(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(NormalizedAgentEvent::ToolCallOutputDelta {
+                            turn_id: input.turn_id.clone(),
+                            call_id: "call-sec-1".to_owned(),
+                            delta: "RAW_TOOL_SECRET_OUTPUT".to_owned(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(NormalizedAgentEvent::AttentionRequired {
+                            turn_id: input.turn_id.clone(),
+                            attention_id: "att-sec-1".to_owned(),
+                            reason: "approval".to_owned(),
+                            kind: Some(nexum_contracts::AttentionKind::ToolApproval),
+                            title: Some("Approve Secret".to_owned()),
+                            description: Some("Secret details".to_owned()),
+                            payload_json: Some(
+                                "{\"secret_payload\":\"TOP_SECRET_JSON\"}".to_owned(),
+                            ),
+                            options: Vec::new(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(NormalizedAgentEvent::LeaseRequired {
+                            turn_id: input.turn_id.clone(),
+                            target_id: "ssh-secret".to_owned(),
+                            os_user: "SECRET_OS_USER".to_owned(),
+                            scope: "repo".to_owned(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(NormalizedAgentEvent::ToolCallCompleted {
+                            turn_id: input.turn_id.clone(),
+                            call_id: "call-sec-1".to_owned(),
+                            is_error: false,
+                            summary: Some("Tool completed safely".to_owned()),
+                        })
+                        .await;
+                }
                 let _ = tx
                     .send(NormalizedAgentEvent::TextDelta {
                         turn_id: input.turn_id.clone(),
@@ -321,7 +368,10 @@ async fn two_pc_full_lifecycle_interactivity_and_revoke() {
         .json()
         .await
         .expect("parse main health");
-    assert_eq!(main_health, json!({ "ok": true, "group_active": true }));
+    assert_eq!(
+        main_health,
+        json!({ "ok": true, "group_active": true, "supports_viewer_role": true })
+    );
 
     let lan_health: Value = pc1
         .http
@@ -332,7 +382,10 @@ async fn two_pc_full_lifecycle_interactivity_and_revoke() {
         .json()
         .await
         .expect("parse lan health");
-    assert_eq!(lan_health, json!({ "ok": true, "group_active": true }));
+    assert_eq!(
+        lan_health,
+        json!({ "ok": true, "group_active": true, "supports_viewer_role": true })
+    );
 
     let lan_rpc_resp = pc1
         .http
@@ -1857,7 +1910,7 @@ async fn owner_members_sync_learns_endpoints_member_update_url_and_group_id_non_
         .expect("parse health");
     assert_eq!(
         health_no_challenge,
-        json!({ "ok": true, "group_active": true })
+        json!({ "ok": true, "group_active": true, "supports_viewer_role": true })
     );
 
     let ws_endpoint = format!("ws://127.0.0.1:{}/ws/peer", pc1.daemon.addr.port());
@@ -2742,6 +2795,733 @@ async fn peer_provider_connections_sync_redacts_secrets_relays_three_peers_and_p
             .and_then(|m| m.get(&pc2_id))
             .and_then(|list| list.iter().find(|p| p.provider_id == "openai"))
             .is_some_and(|p| p.enabled && !p.has_api_key && !p.usable)
+    })
+    .await;
+
+    pc3.shutdown().await;
+    pc2.shutdown().await;
+    pc1.shutdown().await;
+}
+
+// =============================================================================
+// Test: Viewer ロール（招待権限固定・既存 peer_id 乗っ取り防止・Hub 読み取り専用強制）
+// =============================================================================
+
+#[tokio::test]
+async fn viewer_role_invite_isolation_readonly_allowlist_and_hijack_protection() {
+    let pc1 = TestDaemon::start().await;
+    let pc2 = TestDaemon::start().await;
+
+    // 1. PC1 でグループ作成（Owner）＋ PC2 で Member 参加
+    let pc1_status: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "Viewer Security Lab",
+                "display_name": "Hub PC",
+                "enable_lan_listener": false
+            }),
+        )
+        .await;
+    let pc1_id = pc1_status.local_peer.peer_id.clone();
+
+    // /api/peer/health が supports_viewer_role: true を返すこと
+    let health: Value = pc1
+        .http
+        .get(format!("{}/api/peer/health", pc1.base_url()))
+        .send()
+        .await
+        .expect("health request")
+        .json()
+        .await
+        .expect("parse health");
+    assert_eq!(health["ok"], json!(true));
+    assert_eq!(health["group_active"], json!(true));
+    assert_eq!(health["supports_viewer_role"], json!(true));
+
+    // Owner ロールの招待作成は InvalidParams で拒否されること
+    let owner_invite_err = pc1
+        .rpc_raw("peer_group.create_invite", json!({ "role": "owner" }))
+        .await;
+    assert_eq!(
+        owner_invite_err
+            .error
+            .expect("must reject owner invite")
+            .code,
+        ErrorCode::InvalidParams
+    );
+
+    // 既定（省略）招待は Member ロールとして発行されること
+    let member_invite: PeerGroupCreateInviteResult = pc1
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 120 }))
+        .await;
+    assert_eq!(member_invite.granted_role, PeerGroupRole::Member);
+
+    let pc2_status: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "coordinator_url": pc1.base_url(),
+                "invite_code": member_invite.invite_code,
+                "display_name": "Member PC"
+            }),
+        )
+        .await;
+    let pc2_id = pc2_status.local_peer.peer_id.clone();
+
+    wait_until(Duration::from_secs(10), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.peer_id == pc2_id && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    // 2. 既存 Member の peer_id を狙った乗っ取り参加は 409 Conflict で拒否され、既存 Member は切断されないこと
+    let hijack_invite: PeerGroupCreateInviteResult = pc1
+        .rpc(
+            "peer_group.create_invite",
+            json!({ "ttl_secs": 120, "role": "viewer" }),
+        )
+        .await;
+    assert_eq!(hijack_invite.granted_role, PeerGroupRole::Viewer);
+
+    let hijack_resp = pc1
+        .http
+        .post(format!("{}/api/peer/join", pc1.base_url()))
+        .json(&json!({
+            "invite_code": hijack_invite.invite_code,
+            "peer_id": pc2_id,
+            "display_name": "Attacker"
+        }))
+        .send()
+        .await
+        .expect("send hijack join");
+    assert_eq!(hijack_resp.status(), reqwest::StatusCode::CONFLICT);
+    let hijack_body: Value = hijack_resp.json().await.expect("parse conflict body");
+    assert_eq!(hijack_body["code"], json!("conflict"));
+
+    // 既存 Member (PC2) がオンラインかつ Member ロールのまま維持されていること
+    let after_hijack: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+    let pc2_member = after_hijack
+        .members
+        .iter()
+        .find(|m| m.peer_id == pc2_id)
+        .expect("pc2 must still exist");
+    assert_eq!(pc2_member.role, PeerGroupRole::Member);
+    assert_eq!(pc2_member.status, PeerMemberStatus::Online);
+
+    // 3. PC1 / PC2 にワークスペース・セッションを準備（Viewer の読み取り検証用）
+    let ws1_dir = pc1._tmp.path().join("ws1");
+    init_git_repo_with_diff(&ws1_dir);
+    let ws1: WorkspaceRecord = pc1
+        .rpc(
+            "workspace.create",
+            json!({ "name": "Hub Repo", "root_path": ws1_dir.to_string_lossy() }),
+        )
+        .await;
+    let sess1: SessionSummary = pc1
+        .rpc(
+            "session.create",
+            json!({ "workspace_id": ws1.workspace_id, "driver_id": "peer-mock", "title": "Hub Session" }),
+        )
+        .await;
+
+    let ws2_dir = pc2._tmp.path().join("ws2");
+    init_git_repo_with_diff(&ws2_dir);
+    let ws2: WorkspaceRecord = pc2
+        .rpc(
+            "workspace.create",
+            json!({ "name": "Member Repo", "root_path": ws2_dir.to_string_lossy() }),
+        )
+        .await;
+    let sess2: SessionSummary = pc2
+        .rpc(
+            "session.create",
+            json!({ "workspace_id": ws2.workspace_id, "driver_id": "peer-mock", "title": "Member Session" }),
+        )
+        .await;
+
+    // 4. Viewer 招待を発行し、POST /api/peer/join で Viewer 参加 + 単回消費検証
+    let viewer_invite: PeerGroupCreateInviteResult = pc1
+        .rpc(
+            "peer_group.create_invite",
+            json!({ "ttl_secs": 120, "role": "viewer" }),
+        )
+        .await;
+    assert_eq!(viewer_invite.granted_role, PeerGroupRole::Viewer);
+
+    let viewer_id = "viewer-ios-e2e-01";
+    let join_resp = pc1
+        .http
+        .post(format!("{}/api/peer/join", pc1.base_url()))
+        .json(&json!({
+            "invite_code": viewer_invite.invite_code,
+            "peer_id": viewer_id,
+            "display_name": "Pocket Viewer",
+            "requested_role": "owner"
+        }))
+        .send()
+        .await
+        .expect("send viewer join");
+    assert_eq!(join_resp.status(), reqwest::StatusCode::OK);
+    let join_body: Value = join_resp.json().await.expect("parse viewer join");
+    assert_eq!(join_body["role"], json!("viewer"));
+    let viewer_token = join_body["peer_token"]
+        .as_str()
+        .expect("peer_token string")
+        .to_owned();
+    // ワイヤ応答の members には viewer が含まれない（旧 Member PC 互換＋不要露出防止）
+    let join_members = join_body["members"].as_array().expect("members array");
+    assert!(
+        join_members.iter().all(|m| m["role"] != json!("viewer")),
+        "join response members must exclude viewer role"
+    );
+
+    // 同一招待コードの再利用は 401 Unauthorized で拒否されること
+    let reuse_resp = pc1
+        .http
+        .post(format!("{}/api/peer/join", pc1.base_url()))
+        .json(&json!({
+            "invite_code": viewer_invite.invite_code,
+            "peer_id": "viewer-ios-e2e-02",
+            "display_name": "Second Viewer"
+        }))
+        .send()
+        .await
+        .expect("send reused invite");
+    assert_eq!(reuse_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 5. Viewer が /ws/peer へ接続し、初期配信（MembersSync / Snapshot 秘匿）を検証
+    let ws_url = format!("ws://127.0.0.1:{}/ws/peer", pc1.daemon.addr.port());
+    let mut ws_req = ws_url.into_client_request().expect("ws request");
+    ws_req.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {viewer_token}")).expect("auth header"),
+    );
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect viewer ws");
+
+    // 初期 MembersSync と Snapshot を受信して検証
+    let mut saw_members_sync = false;
+    let mut saw_hub_snapshot = false;
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (!saw_members_sync || !saw_hub_snapshot) && tokio::time::Instant::now() < init_deadline {
+        if let Ok(Some(Ok(WsMessage::Text(text)))) =
+            tokio::time::timeout(Duration::from_secs(2), ws_stream.next()).await
+        {
+            let v: Value = serde_json::from_str(&text).expect("parse wire frame");
+            match v["kind"].as_str() {
+                Some("members_sync") => {
+                    saw_members_sync = true;
+                    let members = v["members"].as_array().expect("members_sync.members");
+                    assert!(
+                        members.iter().all(|m| m["role"] != json!("viewer")),
+                        "MembersSync must exclude viewer role for backwards compatibility"
+                    );
+                }
+                Some("snapshot") if v["peer_id"] == json!(pc1_id) => {
+                    saw_hub_snapshot = true;
+                    assert_eq!(
+                        v["drivers"].as_array().map(|d| d.len()),
+                        Some(0),
+                        "viewer snapshot must strip drivers"
+                    );
+                    assert_eq!(
+                        v["attentions"].as_array().map(|a| a.len()),
+                        Some(0),
+                        "viewer snapshot must strip attentions"
+                    );
+                    assert!(
+                        v.get("provider_connections").is_none(),
+                        "viewer snapshot must strip provider_connections"
+                    );
+                    for ws in v["workspaces"].as_array().expect("workspaces array") {
+                        assert_eq!(
+                            ws["root_path"],
+                            json!(""),
+                            "viewer snapshot must strip root_path"
+                        );
+                    }
+                    for s in v["sessions"].as_array().expect("sessions array") {
+                        assert_eq!(
+                            s["target"]["working_dir"],
+                            json!(""),
+                            "viewer snapshot must strip working_dir"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_members_sync, "viewer must receive MembersSync");
+    assert!(saw_hub_snapshot, "viewer must receive Hub Snapshot");
+
+    // Owner 側の peer_group.status には Viewer が Online として表示され、Member (PC2) 側には露出しないこと
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members.iter().any(|m| {
+            m.peer_id == viewer_id
+                && m.role == PeerGroupRole::Viewer
+                && m.status == PeerMemberStatus::Online
+        })
+    })
+    .await;
+    let pc2_after: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+    assert!(
+        pc2_after
+            .members
+            .iter()
+            .all(|m| m.role != PeerGroupRole::Viewer),
+        "Member PC must not receive viewer entries in MembersSync"
+    );
+
+    // 6. ヘルパー: Viewer から RpcRequest を送信して対応する RpcResponse を待機
+    async fn viewer_rpc(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        viewer_id: &str,
+        request_id: &str,
+        target_peer_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let frame = json!({
+            "kind": "rpc_request",
+            "request_id": request_id,
+            "from_peer_id": viewer_id,
+            "target_peer_id": target_peer_id,
+            "method": method,
+            "params": params,
+        });
+        ws.send(WsMessage::Text(frame.to_string().into()))
+            .await
+            .expect("send rpc_request");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(WsMessage::Text(text)))) =
+                tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+            {
+                let v: Value = serde_json::from_str(&text).expect("parse wire frame");
+                if v["kind"] == json!("rpc_response") && v["request_id"] == json!(request_id) {
+                    return v;
+                }
+            }
+        }
+        panic!("timed out waiting for RpcResponse {request_id} ({method})");
+    }
+
+    // 許可済み読み取り RPC（初版 3 種のみ: Hub 宛て + 3-PC リレー PC2 宛て双方）が成功し、
+    // 応答の内部パスや機密イベントが確実にサニタイズされること
+    let _: SessionSendTurnResult = pc1
+        .rpc(
+            "session.send_turn",
+            json!({ "session_id": sess1.session_id, "prompt": "emit-sensitive-events-hub" }),
+        )
+        .await;
+    let _: SessionSendTurnResult = pc2
+        .rpc(
+            "session.send_turn",
+            json!({ "session_id": sess2.session_id, "prompt": "emit-sensitive-events-pc2" }),
+        )
+        .await;
+
+    // リアルタイム配信された AgentEvent に機密内容が一切含まれないことを確認しつつ、完了を待つ
+    let mut saw_hub_text_delta = false;
+    let mut saw_pc2_text_delta = false;
+    let stream_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while (!saw_hub_text_delta || !saw_pc2_text_delta)
+        && tokio::time::Instant::now() < stream_deadline
+    {
+        if let Ok(Some(Ok(WsMessage::Text(text)))) =
+            tokio::time::timeout(Duration::from_secs(2), ws_stream.next()).await
+        {
+            assert!(
+                !text.contains("SUPER_SECRET_ARG")
+                    && !text.contains("RAW_TOOL_SECRET_OUTPUT")
+                    && !text.contains("TOP_SECRET_JSON")
+                    && !text.contains("SECRET_OS_USER"),
+                "viewer realtime stream leaked sensitive payload: {text}"
+            );
+            let v: Value = serde_json::from_str(&text).expect("parse wire frame");
+            if v["kind"] == json!("local_event")
+                && v["event"]["event_kind"] == json!("agent_event")
+                && v["event"]["event"]["kind"] == json!("text_delta")
+            {
+                if v["peer_id"] == json!(pc1_id) {
+                    saw_hub_text_delta = true;
+                } else if v["peer_id"] == json!(pc2_id) {
+                    saw_pc2_text_delta = true;
+                }
+            }
+        }
+    }
+    assert!(saw_hub_text_delta, "viewer must receive Hub TextDelta");
+    assert!(
+        saw_pc2_text_delta,
+        "viewer must receive relayed PC2 TextDelta"
+    );
+
+    for (req_id, target, method, params) in [
+        ("ok-hub-ws", pc1_id.as_str(), "workspace.list", json!({})),
+        ("ok-hub-sess", pc1_id.as_str(), "session.list", json!({})),
+        (
+            "ok-hub-ev",
+            pc1_id.as_str(),
+            "session.events",
+            json!({ "session_id": sess1.session_id }),
+        ),
+        ("ok-pc2-ws", pc2_id.as_str(), "workspace.list", json!({})),
+        ("ok-pc2-sess", pc2_id.as_str(), "session.list", json!({})),
+        (
+            "ok-pc2-ev",
+            pc2_id.as_str(),
+            "session.events",
+            json!({ "session_id": sess2.session_id }),
+        ),
+    ] {
+        let resp = viewer_rpc(&mut ws_stream, viewer_id, req_id, target, method, params).await;
+        assert!(
+            resp.get("error").is_none(),
+            "allowed viewer RPC {method} to {target} failed: {resp}"
+        );
+        let result = resp
+            .get("result")
+            .expect("allowed viewer RPC must return result");
+        let serialized = result.to_string();
+        assert!(
+            !serialized.contains("SUPER_SECRET_ARG")
+                && !serialized.contains("RAW_TOOL_SECRET_OUTPUT")
+                && !serialized.contains("TOP_SECRET_JSON")
+                && !serialized.contains("SECRET_OS_USER"),
+            "viewer RPC {method} to {target} leaked sensitive data: {serialized}"
+        );
+        if method == "workspace.list" {
+            for ws in result["workspaces"].as_array().expect("workspaces") {
+                assert_eq!(ws["root_path"], json!(""));
+            }
+        } else if method == "session.list" {
+            for s in result["sessions"].as_array().expect("sessions") {
+                assert_eq!(s["target"]["working_dir"], json!(""));
+            }
+        } else if method == "session.events" {
+            let events = result["events"].as_array().expect("events");
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["event"]["kind"] == json!("tool_call_requested")
+                        && e["event"]["arguments_json"] == json!("{}")),
+                "session.events must sanitize tool_call_requested arguments_json to {{}}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["event"]["kind"] == json!("text_delta")),
+                "session.events must preserve text_delta"
+            );
+            assert!(
+                events.iter().all(|e| !matches!(
+                    e["event"]["kind"].as_str(),
+                    Some(
+                        "tool_call_output_delta"
+                            | "attention_required"
+                            | "lease_required"
+                            | "external_session_bound"
+                            | "usage_reported"
+                    )
+                )),
+                "session.events must strip disallowed event kinds"
+            );
+        }
+    }
+
+    // 未許可 RPC（Mutation 14 種 + worktree.list 含むファイル読取/その他）が Hub・3-PC リレー双方で PermissionDenied になること
+    let denied_methods = [
+        "worktree.list",
+        "session.create",
+        "session.send_turn",
+        "session.steer",
+        "session.cancel_turn",
+        "session.stop",
+        "session.restart",
+        "session.update",
+        "session.delete",
+        "session.set_completed",
+        "session.stage_attachment",
+        "attention.resolve",
+        "attention.dismiss",
+        "worktree.create",
+        "worktree.remove",
+        "fs.read_file",
+        "fs.list_dir",
+        "fs.preview_image",
+        "worktree.diff",
+        "attention.list",
+        "driver.list",
+        "workspace.search_files",
+        "workspace.list_skills",
+    ];
+    for (idx, method) in denied_methods.iter().enumerate() {
+        for (suffix, target) in [("hub", pc1_id.as_str()), ("pc2", pc2_id.as_str())] {
+            let req_id = format!("deny-{suffix}-{idx}");
+            let resp = viewer_rpc(
+                &mut ws_stream,
+                viewer_id,
+                &req_id,
+                target,
+                method,
+                json!({}),
+            )
+            .await;
+            assert_eq!(
+                resp["error"]["code"],
+                json!("permission_denied"),
+                "viewer RPC {method} to {target} must be denied: {resp}"
+            );
+        }
+    }
+
+    // 7. Viewer からの偽 Snapshot / LocalEvent / RpcResponse が Hub で遮断され、キャッシュや他 PC を汚染しないこと
+    ws_stream
+        .send(WsMessage::Text(
+            json!({
+                "kind": "snapshot",
+                "peer_id": viewer_id,
+                "peer_name": "Spoofed PC",
+                "workspaces": [{
+                    "workspace_id": "fake-ws",
+                    "name": "Fake Repo",
+                    "root_path": "/tmp/fake",
+                    "is_git_repo": false,
+                    "sort_order": 0,
+                    "is_collapsed": false,
+                    "created_at_ms": 1,
+                    "updated_at_ms": 1
+                }],
+                "sessions": [],
+                "drivers": [],
+                "attentions": []
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send spoofed snapshot");
+
+    ws_stream
+        .send(WsMessage::Text(
+            json!({
+                "kind": "local_event",
+                "peer_id": viewer_id,
+                "peer_name": "Spoofed PC",
+                "event": {
+                    "event_kind": "session_deleted",
+                    "session_id": "fake-sess"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send spoofed local_event");
+
+    ws_stream
+        .send(WsMessage::Text(
+            json!({
+                "kind": "rpc_response",
+                "request_id": "spoof-req-1",
+                "from_peer_id": viewer_id,
+                "target_peer_id": pc1_id,
+                "result": { "spoofed": true }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send spoofed rpc_response");
+
+    // 同期用の許可 RPC を 1 回往復させ、上記 3 フレームが Hub で処理済みであることを保証する
+    let ping_resp = viewer_rpc(
+        &mut ws_stream,
+        viewer_id,
+        "after-spoof-check",
+        &pc1_id,
+        "workspace.list",
+        json!({}),
+    )
+    .await;
+    assert!(ping_resp.get("error").is_none());
+
+    let hub_after_spoof: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+    assert!(
+        hub_after_spoof
+            .peer_workspaces
+            .iter()
+            .all(|w| w.peer_id != viewer_id),
+        "spoofed viewer snapshot must not be cached on Hub"
+    );
+
+    // 8. Owner / Member から Viewer 宛てに RPC を送ろうとすると即時拒否されること
+    let scoped_viewer_ws = format_peer_scoped_id(viewer_id, "ws-1");
+    let owner_to_viewer = pc1
+        .rpc_raw("session.list", json!({ "workspace_id": scoped_viewer_ws }))
+        .await;
+    assert_eq!(
+        owner_to_viewer
+            .error
+            .expect("Owner RPC to viewer must fail")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    let member_to_viewer = pc2
+        .rpc_raw("session.list", json!({ "workspace_id": scoped_viewer_ws }))
+        .await;
+    assert_eq!(
+        member_to_viewer
+            .error
+            .expect("Member relayed RPC to viewer must fail")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 9. Owner が Viewer を失効すると 4401 (peer_revoked) で切断されること
+    let _: PeerGroupStatusResult = pc1
+        .rpc("peer_group.revoke_member", json!({ "peer_id": viewer_id }))
+        .await;
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut got_revoked_close = false;
+    while tokio::time::Instant::now() < close_deadline {
+        if let Ok(Some(Ok(WsMessage::Close(Some(cf))))) =
+            tokio::time::timeout(Duration::from_secs(2), ws_stream.next()).await
+            && u16::from(cf.code) == 4401
+        {
+            got_revoked_close = true;
+            break;
+        }
+    }
+    assert!(
+        got_revoked_close,
+        "revoked viewer must receive WS close 4401"
+    );
+
+    // 10. PC が誤って Viewer 招待で参加しようとした場合、登録・消費せず事前拒否されること
+    let pc3 = TestDaemon::start().await;
+    let viewer_only_invite: PeerGroupCreateInviteResult = pc1
+        .rpc(
+            "peer_group.create_invite",
+            json!({ "ttl_secs": 120, "role": "viewer" }),
+        )
+        .await;
+    let pc3_id_before = pc3
+        .rpc::<PeerGroupStatusResult>("peer_group.status", json!({}))
+        .await
+        .local_peer
+        .peer_id;
+    let mismatch_err = pc3
+        .rpc_raw(
+            "peer_group.join",
+            json!({
+                "coordinator_url": pc1.base_url(),
+                "invite_code": viewer_only_invite.invite_code,
+                "display_name": "Misconfigured PC3"
+            }),
+        )
+        .await;
+    assert_eq!(
+        mismatch_err
+            .error
+            .expect("PC must reject viewer invite")
+            .code,
+        ErrorCode::PeerInviteInvalid
+    );
+    // Hub 側に孤立メンバー行が作成されていないこと
+    let hub_members_after_mismatch: PeerGroupStatusResult =
+        pc1.rpc("peer_group.status", json!({})).await;
+    assert!(
+        hub_members_after_mismatch
+            .members
+            .iter()
+            .all(|m| m.peer_id != pc3_id_before),
+        "role mismatch must not create orphan member row on Hub"
+    );
+    // 招待コードが消費されておらず、本来の Viewer クライアントでそのまま参加できること
+    let real_viewer_join = pc1
+        .http
+        .post(format!("{}/api/peer/join", pc1.base_url()))
+        .json(&json!({
+            "invite_code": viewer_only_invite.invite_code,
+            "peer_id": "viewer-ios-e2e-real",
+            "display_name": "Real Viewer"
+        }))
+        .send()
+        .await
+        .expect("send real viewer join");
+    assert_eq!(real_viewer_join.status(), reqwest::StatusCode::OK);
+
+    // 11. 正規 PC の退出後および失効後の再参加（新 peer_id 採番により既存行上書き禁止と両立）
+    let _: Value = pc2.rpc("peer_group.leave", json!({})).await;
+    let pc2_after_leave: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+    assert_ne!(
+        pc2_after_leave.local_peer.peer_id, pc2_id,
+        "peer_group.leave must rotate local peer_id for clean rejoin"
+    );
+    let rejoin_invite_1: PeerGroupCreateInviteResult = pc1
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 120 }))
+        .await;
+    let pc2_rejoined: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "coordinator_url": pc1.base_url(),
+                "invite_code": rejoin_invite_1.invite_code,
+                "display_name": "Member PC Rejoined"
+            }),
+        )
+        .await;
+    let pc2_id_2 = pc2_rejoined.local_peer.peer_id.clone();
+    wait_until(Duration::from_secs(10), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.peer_id == pc2_id_2 && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    // 続いて Owner から失効された後、leave を挟まず新しい招待で直接再参加できること
+    let _: PeerGroupStatusResult = pc1
+        .rpc("peer_group.revoke_member", json!({ "peer_id": pc2_id_2 }))
+        .await;
+    wait_until(Duration::from_secs(10), || async {
+        let st: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.is_self && m.status == PeerMemberStatus::Revoked)
+    })
+    .await;
+    let rejoin_invite_2: PeerGroupCreateInviteResult = pc1
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 120 }))
+        .await;
+    let pc2_rejoined_after_revoke: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "coordinator_url": pc1.base_url(),
+                "invite_code": rejoin_invite_2.invite_code,
+                "display_name": "Member PC After Revoke"
+            }),
+        )
+        .await;
+    let pc2_id_3 = pc2_rejoined_after_revoke.local_peer.peer_id.clone();
+    assert_ne!(pc2_id_3, pc2_id_2);
+    wait_until(Duration::from_secs(10), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.peer_id == pc2_id_3 && m.status == PeerMemberStatus::Online)
     })
     .await;
 

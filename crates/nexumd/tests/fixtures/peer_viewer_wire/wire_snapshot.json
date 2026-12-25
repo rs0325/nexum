@@ -1,0 +1,36 @@
+{
+  "kind": "snapshot",
+  "peer_id": "peer-owner-001",
+  "peer_name": "Desktop Hub",
+  "workspaces": [
+    {
+      "workspace_id": "ws-001",
+      "name": "sample-repo",
+      "root_path": "",
+      "is_git_repo": true,
+      "sort_order": 0,
+      "is_collapsed": false,
+      "created_at_ms": 1700000000000,
+      "updated_at_ms": 1700000000500
+    }
+  ],
+  "sessions": [
+    {
+      "session_id": "sess-001",
+      "workspace_id": "ws-001",
+      "driver_id": "mock-driver",
+      "title": "Build status check",
+      "status": "idle",
+      "target": {
+        "kind": "local",
+        "working_dir": ""
+      },
+      "sort_order": 0,
+      "project_sort_order": 0,
+      "created_at_ms": 1700000000100,
+      "updated_at_ms": 1700000000600
+    }
+  ],
+  "drivers": [],
+  "attentions": []
+}

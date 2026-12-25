@@ -1,0 +1,10 @@
+{
+  "kind": "rpc_response",
+  "request_id": "prpc-viewer-002",
+  "from_peer_id": "peer-owner-001",
+  "target_peer_id": "viewer-ios-001",
+  "error": {
+    "code": "permission_denied",
+    "message": "method 'session.send_turn' is not allowed for viewer role"
+  }
+}

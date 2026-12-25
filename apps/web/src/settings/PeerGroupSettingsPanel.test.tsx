@@ -418,4 +418,83 @@ describe("PeerGroupSettingsPanel", () => {
     await flush();
     expect(sent("peer_group.update_settings")).toEqual([{ coordinator_url: "http://100.64.1.2:48200" }]);
   });
+
+  it("オーナーは閲覧専用招待（Viewer）を選択して発行でき、メンバー一覧で Viewer ロールの表示と失効ができる", async () => {
+    const withViewer = status({
+      group: group(),
+      members: [
+        member("peer-local-0123456789", "Main PC", { is_self: true, role: "owner" }),
+        member("peer-viewer-1", "Pocket Viewer", { role: "viewer", workspace_count: 0, session_count: 0 }),
+      ],
+    });
+    const { sent } = renderPanel(withViewer, {
+      "peer_group.create_invite": () => ({
+        invite_code: "VIEW-9999",
+        invite_uri: "nexum-group://viewer-invite",
+        join_url: "http://192.0.2.10:48200",
+        candidate_urls: ["http://192.0.2.10:48200"],
+        expires_at_ms: Date.now() + 60_000,
+        qr_svg: QR_SVG,
+        granted_role: "viewer",
+      }),
+      "peer_group.revoke_member": () => withViewer,
+    });
+
+    await screen.findByText("他の PC を招待");
+    const invite = card("他の PC を招待");
+    const viewerRadio = within(invite).getByRole("radio", { name: "閲覧専用招待（Viewer / iOS 等）" }) as HTMLInputElement;
+    fireEvent.click(viewerRadio);
+    expect(viewerRadio.checked).toBe(true);
+
+    fireEvent.click(within(invite).getByRole("button", { name: "招待コードを発行" }));
+    await flush();
+    expect(sent("peer_group.create_invite")).toEqual([{ ttl_secs: 60, role: "viewer" }]);
+    expect(within(invite).getByText("VIEW-9999")).toBeTruthy();
+    expect(within(invite).getByText("閲覧専用")).toBeTruthy();
+
+    const members = card("メンバー PC 一覧");
+    expect(within(members).getByText("Pocket Viewer")).toBeTruthy();
+    expect(within(members).getByText("閲覧専用")).toBeTruthy();
+    fireEvent.click(within(members).getByRole("button", { name: "失効" }));
+    fireEvent.click(within(members).getByRole("button", { name: "失効する" }));
+    await flush();
+    expect(sent("peer_group.revoke_member")).toEqual([{ peer_id: "peer-viewer-1" }]);
+  });
+
+  it("旧 Hub が granted_role を返さない・または member を返した場合、Viewer 招待のコードと QR を表示せずエラーを示す", async () => {
+    for (const legacyResponse of [
+      {
+        invite_code: "LEGACY-MEMBER-1",
+        invite_uri: "nexum-group://legacy-member-1",
+        join_url: "http://192.0.2.10:48200",
+        candidate_urls: ["http://192.0.2.10:48200"],
+        expires_at_ms: Date.now() + 60_000,
+        qr_svg: QR_SVG,
+      },
+      {
+        invite_code: "LEGACY-MEMBER-2",
+        invite_uri: "nexum-group://legacy-member-2",
+        join_url: "http://192.0.2.10:48200",
+        candidate_urls: ["http://192.0.2.10:48200"],
+        expires_at_ms: Date.now() + 60_000,
+        qr_svg: QR_SVG,
+        granted_role: "member",
+      },
+    ]) {
+      renderPanel(ownerStatus(), {
+        "peer_group.create_invite": () => legacyResponse,
+      });
+      await screen.findByText("他の PC を招待");
+      const invite = card("他の PC を招待");
+      fireEvent.click(within(invite).getByRole("radio", { name: "閲覧専用招待（Viewer / iOS 等）" }));
+      fireEvent.click(within(invite).getByRole("button", { name: "招待コードを発行" }));
+      await flush();
+
+      expect(within(invite).queryByText(legacyResponse.invite_code)).toBeNull();
+      expect(within(invite).queryByRole("img")).toBeNull();
+      const alert = within(invite).getByRole("alert");
+      expect(alert.textContent).toContain("閲覧専用（Viewer）招待に対応していません");
+      cleanup();
+    }
+  });
 });

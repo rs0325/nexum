@@ -1,0 +1,8 @@
+{
+  "kind": "local_event",
+  "peer_id": "peer-owner-001",
+  "peer_name": "Desktop Hub",
+  "event": {
+    "event_kind": "workspaces_changed"
+  }
+}

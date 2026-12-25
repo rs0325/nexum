@@ -1,0 +1,25 @@
+{
+  "kind": "rpc_response",
+  "request_id": "prpc-viewer-sess-001",
+  "from_peer_id": "peer-owner-001",
+  "target_peer_id": "viewer-ios-001",
+  "result": {
+    "sessions": [
+      {
+        "session_id": "sess-001",
+        "workspace_id": "ws-001",
+        "driver_id": "mock-driver",
+        "title": "Build status check",
+        "status": "idle",
+        "target": {
+          "kind": "local",
+          "working_dir": ""
+        },
+        "sort_order": 0,
+        "project_sort_order": 0,
+        "created_at_ms": 1700000000100,
+        "updated_at_ms": 1700000000600
+      }
+    ]
+  }
+}
