@@ -151,6 +151,8 @@ pub struct PeerMemberSummary {
     pub session_count: u32,
     #[serde(default)]
     pub drivers: Vec<DriverDescriptor>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_only: bool,
 }
 
 /// 他 PC から同期されたワークスペースレコード。
@@ -517,6 +519,35 @@ mod tests {
         assert_eq!(PeerGroupRole::parse("member"), Some(PeerGroupRole::Member));
         assert_eq!(PeerGroupRole::parse("viewer"), Some(PeerGroupRole::Viewer));
         assert_eq!(PeerGroupRole::parse("admin"), None);
+    }
+
+    #[test]
+    fn peer_member_summaryのclient_only既定値とラウンドトリップが互換性を保つ() {
+        let legacy_json = r#"{
+            "peer_id": "pc-01",
+            "display_name": "Desktop",
+            "role": "member",
+            "is_self": false,
+            "status": "online",
+            "workspace_count": 1,
+            "session_count": 2,
+            "drivers": []
+        }"#;
+        let legacy: PeerMemberSummary =
+            serde_json::from_str(legacy_json).expect("decode legacy PeerMemberSummary");
+        assert!(!legacy.client_only);
+        let reencoded = serde_json::to_string(&legacy).expect("encode legacy PeerMemberSummary");
+        assert!(!reencoded.contains("client_only"));
+
+        let client_only_member = PeerMemberSummary {
+            client_only: true,
+            ..legacy
+        };
+        let encoded = serde_json::to_string(&client_only_member).expect("encode client_only");
+        assert!(encoded.contains("\"client_only\":true"));
+        let decoded: PeerMemberSummary =
+            serde_json::from_str(&encoded).expect("decode client_only");
+        assert!(decoded.client_only);
     }
 
     #[test]

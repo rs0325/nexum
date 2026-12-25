@@ -461,6 +461,30 @@ describe("PeerGroupSettingsPanel", () => {
     expect(sent("peer_group.revoke_member")).toEqual([{ peer_id: "peer-viewer-1" }]);
   });
 
+  it("オーナーのメンバー一覧で client_only の Member にクライアントバッジを表示し失効できる", async () => {
+    const withClientOnly = status({
+      group: group(),
+      members: [
+        member("peer-local-0123456789", "Main PC", { is_self: true, role: "owner" }),
+        member("peer-mobile-1", "iPhone Control", { role: "member", client_only: true, workspace_count: 0, session_count: 0 }),
+      ],
+    });
+    const { sent } = renderPanel(withClientOnly, {
+      "peer_group.revoke_member": () => withClientOnly,
+    });
+
+    await screen.findByText("メンバー PC 一覧");
+    const members = card("メンバー PC 一覧");
+    expect(within(members).getByText("iPhone Control")).toBeTruthy();
+    expect(within(members).getByText("メンバー")).toBeTruthy();
+    expect(within(members).getByText("クライアント")).toBeTruthy();
+
+    fireEvent.click(within(members).getByRole("button", { name: "失効" }));
+    fireEvent.click(within(members).getByRole("button", { name: "失効する" }));
+    await flush();
+    expect(sent("peer_group.revoke_member")).toEqual([{ peer_id: "peer-mobile-1" }]);
+  });
+
   it("旧 Hub が granted_role を返さない・または member を返した場合、Viewer 招待のコードと QR を表示せずエラーを示す", async () => {
     for (const legacyResponse of [
       {

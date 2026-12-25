@@ -224,7 +224,8 @@
   cursor: pointer;
 }
 
-.nx-pg-badge[data-role="viewer"] {
+.nx-pg-badge[data-role="viewer"],
+.nx-pg-badge[data-client-only="true"] {
   border-color: color-mix(in srgb, var(--nx-accent, var(--nx-border)) 50%, transparent);
   color: var(--nx-accent, var(--nx-text));
 }
