@@ -4,23 +4,23 @@ import NexumViewerCore
 struct JoinGroupView: View {
     let store: PeerDirectoryStore
     @State private var invite = ""
-    @State private var name = "iOS Viewer"
+    @State private var name = "iOS"
     @State private var scanning = false
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Label("PC のセッションを閲覧", systemImage: "display.2")
+                    Label("PC のグループに接続", systemImage: "display.2")
                         .font(.headline)
-                    Text("閲覧専用です。この端末から PC の操作や推論は行いません。")
+                    Text("招待の権限に応じて、PC のセッションを閲覧または操作できます。")
                         .foregroundStyle(.secondary)
                     if let message = store.message {
                         Label(message, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.red)
                     }
                 }
-                Section("PC で発行した Viewer 招待") {
+                Section("PC で発行した招待") {
                     Button { scanning = true } label: {
                         Label("QR コードをスキャン", systemImage: "qrcode.viewfinder")
                     }

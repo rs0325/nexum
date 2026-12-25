@@ -49,6 +49,7 @@ struct GroupStatusSheet: View {
                 Section {
                     LabeledContent("グループ", value: store.groupName)
                     LabeledContent("オーナー", value: store.ownerName)
+                    LabeledContent("ロール", value: store.role == .member ? "メンバー（操作可）" : "閲覧専用")
                     Label(store.statusText, systemImage: store.connected ? "checkmark.circle.fill" : "wifi.exclamationmark")
                         .foregroundStyle(store.connected ? Color.green : Color.orange)
                     if let message = store.message { Text(message).foregroundStyle(.red) }

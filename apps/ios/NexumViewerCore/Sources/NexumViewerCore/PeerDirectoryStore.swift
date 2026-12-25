@@ -11,9 +11,13 @@ public final class PeerDirectoryStore {
     public private(set) var message: String?
     public private(set) var groupName = ""
     public private(set) var ownerName = ""
+    public var role: PeerGroupRole? { group?.role }
     public private(set) var members: [PeerMemberSummary] = []
     public private(set) var workspaces: [String: [ViewerWorkspaceSummary]] = [:]
     public private(set) var sessions: [String: [ViewerSessionSummary]] = [:]
+    public private(set) var drivers: [String: [PeerJSON]] = [:]
+    public private(set) var providerConnections: [String: [PeerJSON]] = [:]
+    public private(set) var attentions: [String: [PeerJSON]] = [:]
     public private(set) var busy = false
     public var joined: Bool { group != nil }
     public var connected: Bool {
@@ -78,6 +82,7 @@ public final class PeerDirectoryStore {
 
     private func start(_ saved: PeerConnection) async throws {
         group = saved
+        setMembers(members)
         groupName = saved.groupName ?? ""
         ownerName = saved.ownerDisplayName ?? ""
         status = .connecting
@@ -117,6 +122,9 @@ public final class PeerDirectoryStore {
         members = []
         sessions = [:]
         workspaces = [:]
+        drivers = [:]
+        providerConnections = [:]
+        attentions = [:]
         requests = [:]
         sessionChanges = [:]
     }
@@ -130,7 +138,9 @@ public final class PeerDirectoryStore {
         switch error {
         case is PeerInvite.ParseError: "招待 URI が正しくありません。QR コードか入力内容を確認してください。"
         case PeerClientError.unsupportedHub: "この Hub は Viewer に対応していません。PC 側を更新してください。"
-        case PeerClientError.wrongRole: "招待の権限が異なります。閲覧専用の Viewer 招待を使ってください。"
+        case PeerClientError.memberRequiresUpdatedHub: "この Hub ではメンバー接続を利用できません。PC 側を更新してください。"
+        case PeerClientError.frameTooLarge: "送信データが 4 MiB の上限を超えています。"
+        case PeerClientError.wrongRole: "招待の権限が利用できません。この Hub ではメンバー招待を利用できないため、PC 側を更新するか Viewer 招待を使ってください。"
         case PeerClientError.httpsRequired: "HTTPS から LAN 接続には切り替えられません。HTTPS の招待を使ってください。"
         case PeerClientError.expiredInvite: "招待が期限切れか使用済みです。新しい招待を取得してください。"
         case PeerClientError.revoked: "閲覧権限が失効しました。新しい招待で再参加してください。"
@@ -141,6 +151,8 @@ public final class PeerDirectoryStore {
 
     private func receive(_ update: PeerClient.Update) {
         switch update {
+        case .unsupportedMemberHub:
+            message = Self.explanation(PeerClientError.memberRequiresUpdatedHub)
         case .members(let list): setMembers(list)
         case .connected(let https):
             message = nil
@@ -173,11 +185,14 @@ public final class PeerDirectoryStore {
     }
 
     private func setMembers(_ list: [PeerMemberSummary]) {
-        members = list.filter { ($0.role == .owner || $0.role == .member) && $0.status != "revoked" }
+        members = list.filter { ($0.role == .owner || $0.role == .member) && $0.status != "revoked" && $0.clientOnly != true && $0.peerID != group?.peerID }
         if let owner = members.first(where: { $0.role == .owner }) { ownerName = owner.displayName }
         let ids = Set(members.map(\.peerID))
         workspaces = workspaces.filter { ids.contains($0.key) }
         sessions = sessions.filter { ids.contains($0.key) }
+        drivers = drivers.filter { ids.contains($0.key) }
+        providerConnections = providerConnections.filter { ids.contains($0.key) }
+        attentions = attentions.filter { ids.contains($0.key) }
         sessionChanges = sessionChanges.filter { ids.contains($0.key) }
         requests = requests.filter { ids.contains($0.key) }
     }
@@ -201,6 +216,9 @@ public final class PeerDirectoryStore {
             requests[id] = nil
             workspaces[id] = snapshot.workspaces
             sessions[id] = snapshot.sessions
+            drivers[id] = snapshot.drivers
+            providerConnections[id] = snapshot.providerConnections
+            attentions[id] = snapshot.attentions
             for timeline in timelines.allObjects where timeline.peerID == id {
                 Task { [weak timeline] in await timeline?.refresh() }
             }
@@ -223,6 +241,18 @@ public final class PeerDirectoryStore {
                 sessions[id]?.removeAll { $0.sessionID == key }
             case "workspaces_changed":
                 Task { [weak self] in await self?.refresh(peerID: id) }
+                return
+            case "attention_updated":
+                guard let item = event["item"], case .object(let fields) = item,
+                      let key = fields["attention_id"]?.string else { return }
+                if let index = attentions[id]?.firstIndex(where: {
+                    if case .object(let fields) = $0 { return fields["attention_id"]?.string == key }
+                    return false
+                }) {
+                    attentions[id]?[index] = item
+                } else {
+                    attentions[id, default: []].append(item)
+                }
                 return
             default: return
             }

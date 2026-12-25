@@ -23,6 +23,36 @@ final class PeerContractsTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(PeerGroupRole.self, from: JSONEncoder().encode(role)), role)
     }
 
+    func testJoinResponseRejectsMissingOrUnknownRole() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../../crates/nexumd/tests/fixtures/peer_viewer_wire")
+        let data = try Data(contentsOf: root.appendingPathComponent("peer_join_response.json"))
+        var response = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        response.removeValue(forKey: "role")
+        XCTAssertThrowsError(try JSONDecoder().decode(PeerJoinResponse.self, from: JSONSerialization.data(withJSONObject: response)))
+        response["role"] = "future"
+        XCTAssertThrowsError(try JSONDecoder().decode(PeerJoinResponse.self, from: JSONSerialization.data(withJSONObject: response)))
+    }
+
+    func testOperationContracts() throws {
+        let decoder = JSONDecoder()
+        let encoded = try JSONEncoder().encode(PromptAttachmentInput.hostPath(path: "file.txt", kind: .textFile))
+        let value = try decoder.decode(PeerJSON.self, from: encoded)
+        XCTAssertEqual(value, .object(["source": .string("host_path"), "path": .string("file.txt"), "kind": .string("text_file")]))
+        let steer = try decoder.decode(SessionSteerResult.self, from: Data(#"{"turn_id":"t","accepted_seq_id":1,"delivery":"started_new_turn"}"#.utf8))
+        XCTAssertEqual(steer.delivery, .startedNewTurn)
+        let diff = try decoder.decode(WorktreeDiffResult.self, from: Data(#"{"worktree_path":"p","staged":false,"diff_text":"","truncated":false,"total_bytes":0,"files":[{"path":"f","additions":1,"deletions":0,"is_binary":false}]}"#.utf8))
+        XCTAssertEqual(diff.files.first?.additions, 1)
+        let image = try decoder.decode(FsPreviewImageResult.self, from: Data(#"{"mime_type":"image/png","byte_length":1,"data_base64":"AA=="}"#.utf8))
+        XCTAssertEqual(image.mimeType, "image/png")
+        let decision = try decoder.decode(PeerJSON.self, from: JSONEncoder().encode(AttentionDecision.selectOption("yes")))
+        XCTAssertEqual(decision, .object(["kind": .string("select_option"), "option_id": .string("yes")]))
+        var create = SessionCreateParams(driverID: "driver")
+        create.permissionMode = .fullAccess
+        let params = try decoder.decode(PeerJSON.self, from: JSONEncoder().encode(create))
+        XCTAssertEqual(params, .object(["driver_id": .string("driver"), "permission_mode": .string("full_access")]))
+    }
+
     func testAllWireFixturesRoundTrip() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../../../crates/nexumd/tests/fixtures/peer_viewer_wire")
