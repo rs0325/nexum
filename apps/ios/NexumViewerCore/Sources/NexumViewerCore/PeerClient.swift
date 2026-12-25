@@ -116,6 +116,7 @@ public actor PeerClient {
     private func health(_ url: URL, invite: Bool, proof: (String) -> String) async throws -> Bool {
         let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         var request = URLRequest(url: url.appendingPathComponent("api/peer/health"))
+        request.timeoutInterval = 5
         request.setValue(nonce, forHTTPHeaderField: "x-nexum-peer-challenge")
         let (data, status) = try await transport.request(request)
         guard status == 200 else { return false }
@@ -139,6 +140,7 @@ public actor PeerClient {
                 continue
             } catch { continue }
             var request = URLRequest(url: url.appendingPathComponent("api/peer/join"))
+            request.timeoutInterval = 15
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(PeerJoinRequest(inviteCode: invite.inviteCode, peerID: peerID, displayName: displayName))

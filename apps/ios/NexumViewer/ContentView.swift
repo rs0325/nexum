@@ -8,17 +8,19 @@ struct ContentView: View {
 
     var body: some View {
         if store.joined {
-            DirectoryView(store: store)
-                .onChange(of: phase) { _, value in
-                    if value == .background { backgrounded = true }
-                    if value == .active && backgrounded {
-                        backgrounded = false
-                        Task { await store.reconnect() }
-                    }
+            VStack(spacing: 0) {
+                ConnectionStatusBanner(store: store)
+                Divider()
+                DirectoryView(store: store)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .onChange(of: phase) { _, value in
+                if value == .background { backgrounded = true }
+                if value == .active && backgrounded {
+                    backgrounded = false
+                    Task { await store.reconnect() }
                 }
-                .safeAreaInset(edge: .top, spacing: 0) {
-                    ConnectionStatusBanner(store: store)
-                }
+            }
         } else {
             JoinGroupView(store: store)
         }

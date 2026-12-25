@@ -283,6 +283,9 @@ final class PeerClientTests: XCTestCase, @unchecked Sendable {
         let group = try await client.join(invite: invite(url: "http://192.168.1.4"), peerID: "peer", displayName: "Viewer")
         let requests = await transport.requests
         XCTAssertEqual(group.httpsRequired, false)
+        XCTAssertEqual(requests.first?.url?.path, "/api/peer/health")
+        XCTAssertEqual(requests.first?.timeoutInterval, 5)
+        XCTAssertEqual(requests.last?.timeoutInterval, 15)
         XCTAssertEqual(requests.last?.httpMethod, "POST")
         XCTAssertEqual(requests.last?.url?.scheme, "http")
     }
