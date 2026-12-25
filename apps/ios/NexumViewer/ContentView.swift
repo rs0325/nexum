@@ -13,8 +13,20 @@ struct ContentView: View {
                 Divider()
             }
             if store.joined {
-                DirectoryView(store: store)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if store.canEdit {
+                    TabView {
+                        DirectoryView(store: store)
+                            .tabItem { Label("PC / セッション", systemImage: "desktopcomputer") }
+                        AttentionInboxView(store: store)
+                            .tabItem { Label("Inbox", systemImage: "tray") }
+                            .badge(store.pendingAttentions.count)
+                        SessionSearchView(store: store)
+                            .tabItem { Label("検索", systemImage: "magnifyingglass") }
+                    }
+                } else {
+                    DirectoryView(store: store)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else {
                 JoinGroupView(store: store)
             }

@@ -217,10 +217,85 @@ final class PeerDirectoryStoreTests: XCTestCase {
         await client.disconnect()
     }
 
+    func testSecretRequiresActiveDirectTLS() async throws {
+        for tls in [true, false] {
+            let socket = DirectorySocket()
+            let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                    transport: TestTransport(role: "member", activeSocket: socket, clientOnlyMember: true))
+            let store = PeerDirectoryStore(client: client)
+            await store.join(inviteURI: invite(tls ? "https://example.test" : "http://localhost"), displayName: "iOS")
+            try await waitUntil { store.connected }
+            XCTAssertEqual(store.allowsSecret("owner"), tls)
+            XCTAssertFalse(store.allowsSecret("pc"))
+            let reply = #"{"item":{"attention_id":"a","workspace_id":"w","session_id":"s","kind":"secret_input","status":"resolved","title":"入力","options":[],"blocked_downstream_count":0,"created_at_ms":1}}"#
+            await socket.setResults(["attention.resolve": try JSONDecoder().decode(PeerJSON.self, from: Data(reply.utf8))])
+            for peer in ["owner", "pc"] {
+                var draft = SecretDraft()
+                draft.value = UUID().uuidString
+                do {
+                    _ = try await client.resolveAttention(attentionID: "a", decision: draft.take(), peerID: peer)
+                    XCTAssertTrue(tls && peer == "owner")
+                } catch PeerClientError.httpsRequired {
+                    XCTAssertFalse(tls && peer == "owner")
+                }
+                XCTAssertTrue(draft.value.isEmpty)
+            }
+            let requests = await socket.requests
+            XCTAssertEqual(requests, tls ? ["owner/attention.resolve"] : [])
+            await client.disconnect()
+        }
+    }
+
+    func testViewerCannotUseInboxSearchOrActions() async throws {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let store = PeerDirectoryStore(client: client)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.connected }
+        XCTAssertFalse(store.canEdit)
+        XCTAssertFalse(store.allowsSecret("owner"))
+        XCTAssertTrue(store.pendingAttentions.isEmpty)
+        do { _ = try await client.listAttentions(); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.searchSessions(query: "q"); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.resolveAttention(attentionID: "a", decision: .approve); XCTFail() } catch PeerClientError.wrongRole {}
+        do { _ = try await client.dismissAttention(attentionID: "a"); XCTFail() } catch PeerClientError.wrongRole {}
+        let requests = await socket.requests
+        XCTAssertTrue(requests.isEmpty)
+        await client.disconnect()
+    }
+
+    func testSearchAndInboxSeparatePeersWithIdenticalIDs() async throws {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(role: "member", activeSocket: socket, clientOnlyMember: true))
+        let store = PeerDirectoryStore(client: client)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.connected }
+        let online = members.replacingOccurrences(of: "offline", with: "online")
+        try store.apply(JSONDecoder().decode(PeerWireFrame.self, from: Data(online.utf8)))
+        let hit = #"{"hits":[{"session_id":"s","workspace_id":"w","session_title":"会話","turn_id":"t","role":"user","snippet":"q","seq_id":1,"created_at_ms":1}]}"#
+        let item = #"{"attention_id":"a","workspace_id":"w","session_id":"s","kind":"tool_approval","status":"pending","title":"承認","options":[],"blocked_downstream_count":0,"created_at_ms":1}"#
+        let list = #"{"items":[\#(item)]}"#
+        await socket.setResults(["session.search": try JSONDecoder().decode(PeerJSON.self, from: Data(hit.utf8)),
+                                 "attention.list": try JSONDecoder().decode(PeerJSON.self, from: Data(list.utf8))])
+        let result = try await store.search(query: "q", peerID: nil, workspaceID: nil)
+        XCTAssertEqual(Set(result.hits.map(\.id)).count, 2)
+        let keys = Set(["owner", "pc"].map { PeerSessionID(peerID: $0, sessionID: "s") })
+        XCTAssertEqual(Set(result.hits.map(\.session)), keys)
+        await store.refreshAttentions()
+        XCTAssertEqual(Set(store.pendingAttentions.map(\.session)), keys)
+        let resolved = item.replacingOccurrences(of: "pending", with: "resolved")
+        let event = #"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"attention_updated","item":\#(resolved)}}"#
+        try store.apply(JSONDecoder().decode(PeerWireFrame.self, from: Data(event.utf8)))
+        XCTAssertEqual(store.pendingAttentions.map(\.session.peerID), ["owner"])
+        await client.disconnect()
+    }
+
     func testAllowedRPCRequestsAndResponses() async throws {
         let socket = DirectorySocket()
         let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
-                                transport: TestTransport(activeSocket: socket, clientOnlyMember: true))
+                                transport: TestTransport(role: "member", activeSocket: socket, clientOnlyMember: true))
         let store = PeerDirectoryStore(client: client)
         await store.join(inviteURI: invite(), displayName: "iOS")
         try await waitUntil { store.connected }

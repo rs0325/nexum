@@ -21,6 +21,23 @@ struct SessionTimelineView: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
             Divider()
+            if directory.canEdit {
+                let key = PeerSessionID(peerID: peerID, sessionID: session.sessionID)
+                let pending = directory.pendingAttentions.filter { $0.session == key }
+                if !pending.isEmpty {
+                    ScrollView {
+                        VStack(alignment: .leading) {
+                            ForEach(pending) { item in
+                                AttentionActionCard(store: directory, pending: item)
+                                Divider()
+                            }
+                        }
+                        .padding(.horizontal)
+                    }
+                    .frame(maxHeight: 220)
+                    .background(.thinMaterial)
+                }
+            }
             if let timeline {
                 if timeline.isLoading {
                     ProgressView("会話を読み込み中").frame(maxHeight: .infinity)

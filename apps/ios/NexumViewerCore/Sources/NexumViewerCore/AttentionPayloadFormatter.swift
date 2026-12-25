@@ -1,0 +1,85 @@
+import Foundation
+
+public struct AttentionPayloadFormatter {
+    public struct Question {
+        public let text: String
+        public let options: [String]
+        public let multi: Bool
+    }
+
+    public let command: String?
+    public let path: String?
+    public let sql: String?
+    public let dangerous: Bool
+    public let requiresLocalAnswer: Bool
+    public let questions: [Question]
+
+    public static func displayText(_ value: String?) -> String? {
+        guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, !text.hasPrefix("{"), !text.hasPrefix("[") else { return nil }
+        return text
+    }
+
+    public init(_ item: AttentionItem) {
+        typealias Object = [String: Any]
+        let data = Data((item.payloadJSON ?? "").utf8)
+        let root = (try? JSONSerialization.jsonObject(with: data)) as? Object ?? [:]
+        let args = (root["input"] ?? root["arguments"] ?? root["rawInput"]) as? Object ?? [:]
+        func text(_ value: Any?) -> String? { Self.displayText(value as? String) }
+        command = text(root["command"]) ?? text(args["command"]) ?? text(args["cmd"])
+        let paths = (root["locations"] as? [Any] ?? []).compactMap { location -> String? in
+            guard let field = location as? Object, let path = text(field["path"]) else { return text(location) }
+            return path + ((field["line"] as? Int).map { ":\($0)" } ?? "")
+        }
+        path = text(root["grant_root"]) ?? text(args["file_path"]) ?? text(args["path"])
+            ?? text(root["path"]) ?? text(paths.joined(separator: "\n"))
+        sql = text(root["sql"])
+        dangerous = root["is_dangerous"] as? Bool == true || root["dangerous"] as? Bool == true
+
+        let nested = root["question"] as? Object
+        let raw = root["questions"] as? [Object] ?? [nested ?? root]
+        // clarification_question にはデーモンが SecretResponse を受け付けない。
+        requiresLocalAnswer = item.kind == .clarificationQuestion && ([root] + raw).contains {
+            $0["is_secret"] as? Bool == true || $0["isSecret"] as? Bool == true
+        }
+        guard item.kind == .clarificationQuestion, !requiresLocalAnswer else { questions = []; return }
+        questions = raw.compactMap { field in
+            guard let prompt = text(field["question"]) ?? (raw.count == 1 ? text(item.title) : nil) else { return nil }
+            var options = (field["options"] as? [Any] ?? []).compactMap { option in
+                text((option as? Object)?["label"] ?? option)
+            }
+            if raw.count == 1 && options.isEmpty { options = item.options.compactMap { text($0.label) } }
+            return Question(text: prompt, options: options,
+                            multi: field["is_multi_select"] as? Bool == true || field["multiSelect"] as? Bool == true
+                                || root["is_multi_select"] as? Bool == true)
+        }
+    }
+
+    /// Web 版と同じ順序・区切りで TextResponse を組み立てる。
+    public func response(selected: [Int: [Int]], other: [Int: String]) -> String? {
+        var lines: [String] = []
+        for (i, question) in questions.enumerated() {
+            let indices = selected[i] ?? []
+            guard indices.allSatisfy(question.options.indices.contains) else { return nil }
+            var values = indices.map {
+                question.options[$0].replacingOccurrences(of: #"[\r\n]+"#, with: " ", options: .regularExpression)
+            }
+            if let text = other[i]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { values.append(text) }
+            guard !values.isEmpty else { return nil }
+            if questions.count == 1 { return values.joined(separator: "\n") }
+            lines.append("\(i + 1). \(question.text)\n回答: \(values.joined(separator: ", "))")
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+}
+
+public struct SecretDraft {
+    public var value = ""
+    public init() {}
+
+    /// 送信処理へ渡す時点で入力欄から取り除く。
+    public mutating func take() -> AttentionDecision {
+        defer { value = "" }
+        return .secretResponse(value)
+    }
+}

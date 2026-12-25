@@ -121,6 +121,7 @@ public actor PeerClient {
     private let store: any PeerTokenStore
     private let connections: any PeerConnectionStore
     private var socket: (any PeerSocket)?
+    private var activeScheme: String?
     private var runner: Task<Void, Never>?
     private var pending: [String: (peer: String, reply: CheckedContinuation<PeerJSON, any Error>)] = [:]
     enum Update: Sendable {
@@ -240,6 +241,7 @@ public actor PeerClient {
     }
 
     public func disconnect() async {
+        activeScheme = nil
         let previous = runner
         previous?.cancel()
         runner = nil
@@ -322,9 +324,11 @@ public actor PeerClient {
                     if await verifiedRevocation(active, groupID: group.groupID, nonce: nonce) { throw PeerClientError.revoked }
                     throw error
                 }
+                try Task.checkCancellation()
+                activeScheme = wsURL.scheme
                 state = .connected
                 attempt = 0
-                await notify?(.connected(https: url.scheme?.lowercased() == "https"))
+                await notify?(.connected(https: activeScheme == "wss"))
                 let ping = Task {
                     while !Task.isCancelled {
                         try await Task.sleep(for: .seconds(20))
@@ -379,6 +383,7 @@ public actor PeerClient {
                         } else { item.reply.resume(returning: frame.fields["result"] ?? .null) }
                     }
                 } catch {
+                    activeScheme = nil
                     let code = await active.closeCode()
                     if code == 4401 { throw PeerClientError.revoked }
                     if await verifiedRevocation(active, groupID: group.groupID, nonce: nonce) { throw PeerClientError.revoked }
@@ -410,6 +415,9 @@ public actor PeerClient {
         guard state == .connected, let socket, let group = connection else { throw PeerClientError.disconnected }
         let id = UUID().uuidString
         let target = peerID ?? group.ownerPeerID
+        if method == "session.search" || method.hasPrefix("attention.") {
+            guard group.role == .member else { throw PeerClientError.wrongRole }
+        }
         let frame = PeerWireFrame(fields: ["kind": .string("rpc_request"), "request_id": .string(id),
                                            "from_peer_id": .string(group.peerID), "target_peer_id": .string(target),
                                            "method": .string(method), "params": params])
@@ -592,6 +600,10 @@ public actor PeerClient {
     }
 
     public func resolveAttention(attentionID: String, decision: AttentionDecision, peerID: String? = nil) async throws -> AttentionResult {
+        if case .secretResponse = decision {
+            guard state == .connected, activeScheme == "wss", let group = connection,
+                  (peerID ?? group.ownerPeerID) == group.ownerPeerID else { throw PeerClientError.httpsRequired }
+        }
         let value = try JSONDecoder().decode(PeerJSON.self, from: JSONEncoder().encode(decision))
         return try decode(AttentionResult.self, value: await rpc("attention.resolve", peerID: peerID, params: .object([
             "attention_id": .string(attentionID), "decision": value
