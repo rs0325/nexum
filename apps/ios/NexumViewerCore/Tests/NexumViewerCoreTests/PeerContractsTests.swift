@@ -78,5 +78,12 @@ final class PeerContractsTests: XCTestCase {
         let events = try decoder.decode(ViewerSessionEventsResult.self, from: JSONEncoder().encode(result))
         XCTAssertEqual(events.events.count, 7)
         XCTAssertEqual(events.oldestSeqID, 1)
+        XCTAssertEqual(events.nextAfterSeqID, 7)
+        let localEvent = try decoder.decode(PeerWireFrame.self, from: Data(contentsOf: root.appendingPathComponent("wire_local_event_agent_event.json")))
+        if case .object(let payload) = localEvent.fields["event"] {
+            XCTAssertEqual(payload["seq_id"]?.uint64, 6)
+        } else {
+            XCTFail("agent_event payload missing")
+        }
     }
 }

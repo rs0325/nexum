@@ -373,6 +373,19 @@ public actor PeerClient {
         if let workspaceID { params["workspace_id"] = .string(workspaceID) }
         return try decode(SessionResult.self, value: await rpc("session.list", peerID: peerID, params: .object(params))).sessions
     }
+    /// 初回と過去取得はターン境界から、応答上限に達した場合は最後の連番の直後から取得する。
+    public func sessionEvents(targetPeerId: String, sessionId: String, tailItems: UInt32 = 50,
+                              beforeSeqId: UInt64? = nil, afterSeqId: UInt64? = nil) async throws -> ViewerSessionEventsResult {
+        var params: [String: PeerJSON] = ["session_id": .string(sessionId)]
+        if let beforeSeqId { params["before_seq_id"] = .unsigned(beforeSeqId) }
+        if let afterSeqId {
+            params["after_seq_id"] = .unsigned(afterSeqId)
+        } else {
+            params["tail_items"] = .unsigned(UInt64(tailItems))
+        }
+        return try decode(ViewerSessionEventsResult.self, value: await rpc("session.events", peerID: targetPeerId, params: .object(params)))
+    }
+
     public func events(sessionID: String, limit: Int) async throws -> ViewerSessionEventsResult {
         try decode(ViewerSessionEventsResult.self, value: await rpc("session.events", params: .object(["session_id": .string(sessionID), "limit": .number(Double(limit))])))
     }

@@ -1,0 +1,278 @@
+import Foundation
+import XCTest
+@testable import NexumViewerCore
+
+@MainActor
+final class SessionTimelineStoreTests: XCTestCase {
+    private func fixture() throws -> ViewerSessionEventsResult {
+        struct Response: Decodable { let result: ViewerSessionEventsResult }
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../../crates/nexumd/tests/fixtures/peer_viewer_wire/wire_rpc_response_ok.json")
+        return try JSONDecoder().decode(Response.self, from: Data(contentsOf: file)).result
+    }
+
+    private func frame(_ event: PeerJSON, peer: String = "pc", session: String = "sess-001", seqID: UInt64? = nil) -> PeerWireFrame {
+        var payload: [String: PeerJSON] = [
+            "event_kind": .string("agent_event"),
+            "session_id": .string(session),
+            "event": event
+        ]
+        if let seqID { payload["seq_id"] = .unsigned(seqID) }
+        return PeerWireFrame(fields: [
+            "kind": .string("local_event"), "peer_id": .string(peer),
+            "event": .object(payload)
+        ])
+    }
+
+    private func delta(_ text: String) -> PeerJSON {
+        .object(["kind": .string("text_delta"), "turn_id": .string("turn-001"), "delta": .string(text)])
+    }
+
+    func testGoldenHistory() async throws {
+        let page = try fixture()
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { before, after in
+            XCTAssertNil(before)
+            XCTAssertNil(after)
+            return page
+        }
+        await store.refresh()
+        XCTAssertEqual(store.items.map(\.kind), [.user, .notice, .thought, .tool, .tool, .assistant, .notice])
+        XCTAssertEqual(store.items.map(\.text), [
+            "Summarize the build status", "ターン開始", "Checking latest status", "run_tests",
+            "ツール完了", "Build is green.", "ターン終了 completed"
+        ])
+        XCTAssertFalse(store.items.contains(where: \.streaming))
+        XCTAssertFalse(store.hasMore)
+    }
+
+    func testOlderAndForwardPages() async throws {
+        let rows = try fixture().events
+        var calls = 0
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { before, after in
+            calls += 1
+            if before != nil {
+                XCTAssertEqual(before, 4)
+                XCTAssertNil(after)
+                await Task.yield()
+                return ViewerSessionEventsResult(events: Array(rows.prefix(4)), hasMore: false, oldestSeqID: 1, olderItemCount: 0)
+            }
+            if let after {
+                XCTAssertEqual(after, 5)
+                return ViewerSessionEventsResult(events: Array(rows.suffix(2)), hasMore: false, oldestSeqID: nil, olderItemCount: nil)
+            }
+            return ViewerSessionEventsResult(events: Array(rows[3...4]), hasMore: true, oldestSeqID: 4, olderItemCount: 1)
+        }
+        await store.refresh()
+        XCTAssertTrue(store.hasMore)
+        let pending = Task { await store.loadOlder() }
+        await store.loadOlder()
+        await pending.value
+        XCTAssertEqual(calls, 3)
+        XCTAssertFalse(store.hasMore)
+        XCTAssertEqual(store.items.map(\.id), (1...7).map { "s\($0)" })
+    }
+
+    func testStreamingAndResync() async throws {
+        let rows = try fixture().events
+        var requests = 0
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, after in
+            requests += 1
+            if requests == 1 {
+                return ViewerSessionEventsResult(events: Array(rows.prefix(5)), hasMore: false, oldestSeqID: 1, olderItemCount: 0)
+            }
+            XCTAssertEqual(after, 5)
+            return ViewerSessionEventsResult(events: Array(rows.suffix(2)), hasMore: false, oldestSeqID: nil, olderItemCount: nil)
+        }
+        await store.refresh()
+        store.receive(frame(delta("別の端末"), peer: "other"))
+        store.receive(frame(delta("別の会話"), session: "other"))
+        store.receive(frame(delta("Build ")))
+        store.receive(frame(delta("is green.")))
+        XCTAssertEqual(store.items.count, 6)
+        XCTAssertEqual(store.items.last?.text, "Build is green.")
+        XCTAssertEqual(store.items.last?.streaming, true)
+        store.receive(frame(rows[6].event))
+        XCTAssertEqual(store.items.last?.kind, .notice)
+        XCTAssertFalse(store.items.contains(where: \.streaming))
+        await store.refresh()
+        XCTAssertEqual(store.items.filter { $0.kind == .assistant }.map(\.text), ["Build is green."])
+        XCTAssertEqual(store.items.count, 7)
+        store.receive(frame(.object(["kind": .string("session_error"), "code": .string("internal_error"),
+                                     "message": .string("session error")])))
+        XCTAssertEqual(store.items.last?.kind, .error)
+        XCTAssertEqual(store.items.last?.text, "セッションエラー internal_error")
+    }
+
+    func testMissedEventsAndRetryAfterDisconnect() async throws {
+        let rows = try fixture().events
+        var calls = 0
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { before, after in
+            calls += 1
+            XCTAssertNil(before)
+            if calls == 1 {
+                return ViewerSessionEventsResult(events: Array(rows.prefix(5)), hasMore: false, oldestSeqID: 1, olderItemCount: 0)
+            }
+            XCTAssertEqual(after, 5)
+            if calls == 2 { throw PeerClientError.disconnected }
+            return ViewerSessionEventsResult(events: Array(rows.suffix(3)), hasMore: false, oldestSeqID: nil, olderItemCount: nil)
+        }
+        await store.refresh()
+        store.receive(frame(delta("Build ")))
+        await store.refresh()
+        XCTAssertTrue(store.error != nil)
+        XCTAssertFalse(store.isResyncing)
+        XCTAssertEqual(store.items.last?.text, "Build ")
+        await store.refresh()
+        XCTAssertNil(store.error)
+        XCTAssertEqual(store.items.count, 7)
+        XCTAssertEqual(store.items.first { $0.kind == .assistant }?.text, "Build is green.")
+        XCTAssertFalse(store.items.contains(where: \.streaming))
+    }
+
+    func testLiveOverlapDuringInitialFetch() async throws {
+        let rows = try fixture().events
+        var onFetch: (() -> Void)?
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, _ in
+            onFetch?()
+            return ViewerSessionEventsResult(events: Array(rows.prefix(6)), hasMore: false, oldestSeqID: 1, olderItemCount: 0)
+        }
+        onFetch = { [weak store] in
+            store?.receive(self.frame(self.delta("Build ")))
+            store?.receive(self.frame(self.delta("is green.")))
+            store?.receive(self.frame(rows[6].event))
+        }
+        await store.refresh()
+        XCTAssertEqual(store.items.count, 7)
+        XCTAssertEqual(store.items.last?.text, "ターン終了 completed")
+        XCTAssertEqual(store.items.first { $0.kind == .assistant }?.text, "Build is green.")
+    }
+
+    func testToolCallCompletedIgnoresSummary() async {
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, _ in
+            ViewerSessionEventsResult(events: [], hasMore: false)
+        }
+        await store.refresh()
+        store.receive(frame(.object([
+            "kind": .string("tool_call_completed"),
+            "turn_id": .string("turn-001"),
+            "call_id": .string("c1"),
+            "is_error": .bool(false),
+            "summary": .string("/secret/path/should-not-appear")
+        ]), seqID: 1))
+        store.receive(frame(.object([
+            "kind": .string("tool_call_completed"),
+            "turn_id": .string("turn-001"),
+            "call_id": .string("c2"),
+            "is_error": .bool(true),
+            "summary": .string("stderr secret")
+        ]), seqID: 2))
+        XCTAssertEqual(store.items.map(\.text), ["ツール完了", "ツール失敗"])
+    }
+
+    func testEmptySanitizedForwardAndOlderPages() async throws {
+        let rows = try fixture().events
+        var forwardCalls = 0
+        let forwardStore = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, after in
+            forwardCalls += 1
+            if after == nil {
+                return ViewerSessionEventsResult(events: [], hasMore: true, oldestSeqID: 1, olderItemCount: 0, nextAfterSeqID: 5)
+            }
+            XCTAssertEqual(after, 5)
+            return ViewerSessionEventsResult(events: Array(rows.suffix(2)), hasMore: false, nextAfterSeqID: 7)
+        }
+        await forwardStore.refresh()
+        XCTAssertNil(forwardStore.error)
+        XCTAssertEqual(forwardCalls, 2)
+        XCTAssertEqual(forwardStore.items.map(\.id), ["s6", "s7"])
+
+        // 過去ページングで空チャンクを安全にスキップし、非減少カーソルは無限ループせず終了すること
+        var olderCalls: [UInt64?] = []
+        let olderStore = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { before, _ in
+            olderCalls.append(before)
+            switch before {
+            case nil:
+                return ViewerSessionEventsResult(events: Array(rows.suffix(2)), hasMore: false, oldestSeqID: 6, olderItemCount: 5, nextAfterSeqID: 7)
+            case 6:
+                return ViewerSessionEventsResult(events: [], hasMore: false, oldestSeqID: 4, olderItemCount: 3, nextAfterSeqID: 5)
+            case 4:
+                return ViewerSessionEventsResult(events: Array(rows.prefix(2)), hasMore: false, oldestSeqID: 1, olderItemCount: 0, nextAfterSeqID: 2)
+            default:
+                XCTFail("unexpected before cursor: \(String(describing: before))")
+                return ViewerSessionEventsResult(events: [], hasMore: false)
+            }
+        }
+        await olderStore.refresh()
+        XCTAssertTrue(olderStore.hasMore)
+        await olderStore.loadOlder()
+        XCTAssertNil(olderStore.error)
+        XCTAssertFalse(olderStore.hasMore)
+        XCTAssertEqual(olderCalls, [nil, 6, 4])
+        XCTAssertEqual(olderStore.items.map(\.id), ["s1", "s2", "s6", "s7"])
+
+        var nonDecreasingCalls = 0
+        let stuckStore = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { before, _ in
+            nonDecreasingCalls += 1
+            if before == nil {
+                return ViewerSessionEventsResult(events: Array(rows.suffix(1)), hasMore: false, oldestSeqID: 7, olderItemCount: 1, nextAfterSeqID: 7)
+            }
+            return ViewerSessionEventsResult(events: [], hasMore: false, oldestSeqID: 7, olderItemCount: 1, nextAfterSeqID: 7)
+        }
+        await stuckStore.refresh()
+        await stuckStore.loadOlder()
+        XCTAssertNil(stuckStore.error)
+        XCTAssertFalse(stuckStore.hasMore)
+        XCTAssertEqual(nonDecreasingCalls, 2)
+    }
+
+    func testSeqIDDeduplicationAndRepeatedIdenticalDeltas() async {
+        let e10 = ViewerAgentEvent(seqID: 10, sessionID: "sess-001", turnID: "turn-001", event: delta("ha"), createdAtMs: 1)
+        let e11 = ViewerAgentEvent(seqID: 11, sessionID: "sess-001", turnID: "turn-001", event: delta("ha"), createdAtMs: 2)
+        let e12 = ViewerAgentEvent(seqID: 12, sessionID: "sess-001", turnID: "turn-001", event: delta("ha"), createdAtMs: 3)
+        let merged13_14 = ViewerAgentEvent(seqID: 14, sessionID: "sess-001", turnID: "turn-001", event: delta("foobar"), createdAtMs: 4)
+        var step = 0
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, after in
+            step += 1
+            switch step {
+            case 1:
+                return ViewerSessionEventsResult(events: [e10], hasMore: false, oldestSeqID: 10, olderItemCount: 0, nextAfterSeqID: 10)
+            case 2:
+                XCTAssertEqual(after, 10)
+                return ViewerSessionEventsResult(events: [e11], hasMore: false, nextAfterSeqID: 11)
+            case 3:
+                XCTAssertEqual(after, 11)
+                return ViewerSessionEventsResult(events: [e12, merged13_14], hasMore: false, nextAfterSeqID: 14)
+            default:
+                XCTFail("unexpected fetch step \(step)")
+                return ViewerSessionEventsResult(events: [], hasMore: false)
+            }
+        }
+        await store.refresh()
+        // 既取得水位(10)以下の遅延配信は無視される
+        store.receive(frame(delta("stale"), seqID: 9))
+        store.receive(frame(delta("dup"), seqID: 10))
+        XCTAssertEqual(store.items.map(\.text), ["ha"])
+
+        // 同一文字列("ha")の連続差分を seq_id: 11, 12 で受信し、重複 seq_id: 12 は無視される
+        store.receive(frame(delta("ha"), seqID: 11))
+        store.receive(frame(delta("ha"), seqID: 12))
+        store.receive(frame(delta("ha"), seqID: 12))
+        XCTAssertEqual(store.items.map(\.text), ["hahaha"])
+
+        // 水位11までの再取得では seq_id: 11 のみ除外され、同文の seq_id: 12 は誤除外されない
+        await store.refresh()
+        XCTAssertEqual(store.items.map(\.text), ["hahaha"])
+
+        // PendingDeltaGroup で 13+14 が末尾 seq_id: 14 へ集約された場合も重複なく収束する
+        store.receive(frame(delta("foo"), seqID: 13))
+        store.receive(frame(delta("bar"), seqID: 14))
+        XCTAssertEqual(store.items.map(\.text), ["hahahafoobar"])
+        await store.refresh()
+        XCTAssertEqual(store.items.map(\.text), ["hahahafoobar"])
+    }
+
+    func testMarkdownBlocks() async {
+        let fence = "```"
+        let text = "前文\n\(fence)swift\n  a\n\(fence)\n本文\n\(fence)\nb\n\(fence)\n\(fence)sh\nc"
+        XCTAssertEqual(MarkdownBlock.split(text), [.prose("前文"), .code("  a"), .prose("本文"), .code("b"), .code("c")])
+    }
+}

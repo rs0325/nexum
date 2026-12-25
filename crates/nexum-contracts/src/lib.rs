@@ -1313,6 +1313,10 @@ pub struct SessionEventsResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub oldest_seq_id: Option<u64>,
+    /// サニタイズ等で `events` が空になったページでも次ページへ進むための末尾 `seq_id` カーソル。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub next_after_seq_id: Option<u64>,
 }
 
 /// `session.search` RPC パラメータ型。

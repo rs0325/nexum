@@ -58,8 +58,7 @@
           "kind": "tool_call_completed",
           "turn_id": "turn-001",
           "call_id": "call-001",
-          "is_error": false,
-          "summary": "All tests passed"
+          "is_error": false
         },
         "created_at_ms": 1700000001400
       },
@@ -87,6 +86,7 @@
       }
     ],
     "has_more": false,
-    "oldest_seq_id": 1
+    "oldest_seq_id": 1,
+    "next_after_seq_id": 7
   }
 }

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -193,6 +194,8 @@ pub(crate) enum PeerForwardEvent {
     },
     AgentEvent {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq_id: Option<u64>,
         event: NormalizedAgentEvent,
     },
     AttentionUpdated {
@@ -242,8 +245,17 @@ struct HubPeerConnection {
     conn_id: u64,
     role: PeerGroupRole,
     tx: mpsc::Sender<PeerWireFrame>,
+    resync_pending: Arc<AtomicBool>,
+    resync_notify: Arc<Notify>,
     revoke_tx: watch::Sender<bool>,
     cancel: CancellationToken,
+}
+
+struct OutboundHubChannel {
+    conn_gen: u64,
+    tx: mpsc::Sender<PeerWireFrame>,
+    resync_pending: Arc<AtomicBool>,
+    resync_notify: Arc<Notify>,
 }
 
 struct PendingRpcEntry {
@@ -346,7 +358,7 @@ pub struct PeerGroupManager {
     join_rate_limiter: PeerJoinRateLimiter,
     hub_connections: RwLock<HashMap<String, HubPeerConnection>>,
     next_conn_id: StdMutex<u64>,
-    outbound_tx: RwLock<Option<(u64, mpsc::Sender<PeerWireFrame>)>>,
+    outbound_tx: RwLock<Option<OutboundHubChannel>>,
     member_connection_status: RwLock<PeerMemberStatus>,
     member_candidate_urls: RwLock<Vec<String>>,
     synced_members: RwLock<Vec<PeerMemberSummary>>,
@@ -578,7 +590,11 @@ impl PeerGroupManager {
                             Ok(envelope) => {
                                 forwarder_state
                                     .peer_group
-                                    .handle_local_bus_event(&forwarder_state, envelope.event)
+                                    .handle_local_bus_event(
+                                        &forwarder_state,
+                                        envelope.seq_id,
+                                        envelope.event,
+                                    )
                                     .await;
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -1073,43 +1089,78 @@ impl PeerGroupManager {
     }
 
     async fn broadcast_to_hub_peers(&self, frame: PeerWireFrame, exclude_peer_id: Option<&str>) {
-        let targets: Vec<(PeerGroupRole, mpsc::Sender<PeerWireFrame>)> = {
+        struct HubBroadcastTarget {
+            peer_id: String,
+            role: PeerGroupRole,
+            tx: mpsc::Sender<PeerWireFrame>,
+            resync_pending: Arc<AtomicBool>,
+            resync_notify: Arc<Notify>,
+        }
+
+        let targets: Vec<HubBroadcastTarget> = {
             let guard = self.hub_connections.read().await;
             guard
                 .iter()
                 .filter(|(pid, _)| exclude_peer_id != Some(pid.as_str()))
-                .map(|(_, conn)| (conn.role, conn.tx.clone()))
+                .map(|(pid, conn)| HubBroadcastTarget {
+                    peer_id: pid.clone(),
+                    role: conn.role,
+                    tx: conn.tx.clone(),
+                    resync_pending: Arc::clone(&conn.resync_pending),
+                    resync_notify: Arc::clone(&conn.resync_notify),
+                })
                 .collect()
         };
         let mut viewer_frame: Option<Option<PeerWireFrame>> = None;
-        for (role, tx) in targets {
-            if role == PeerGroupRole::Viewer {
-                let redacted =
-                    viewer_frame.get_or_insert_with(|| redact_frame_for_viewer(frame.clone()));
-                if let Some(f) = redacted {
-                    let _ = tx.try_send(f.clone());
-                }
+        for target in targets {
+            let outbound = if target.role == PeerGroupRole::Viewer {
+                viewer_frame
+                    .get_or_insert_with(|| redact_frame_for_viewer(frame.clone()))
+                    .clone()
             } else {
-                let _ = tx.try_send(frame.clone());
+                Some(frame.clone())
+            };
+            let Some(f) = outbound else { continue };
+            if matches!(
+                target.tx.try_send(f),
+                Err(mpsc::error::TrySendError::Full(_))
+            ) {
+                if !target.resync_pending.swap(true, Ordering::AcqRel) {
+                    warn!(
+                        peer_id = %target.peer_id,
+                        "hub peer WS tx queue full; scheduling snapshot resync"
+                    );
+                }
+                target.resync_notify.notify_one();
             }
         }
     }
 
     async fn send_to_hub(&self, frame: PeerWireFrame) -> bool {
-        let tx = self
-            .outbound_tx
-            .read()
-            .await
-            .as_ref()
-            .map(|(_, tx)| tx.clone());
-        if let Some(tx) = tx {
-            tx.try_send(frame).is_ok()
-        } else {
-            false
+        let target = self.outbound_tx.read().await.as_ref().map(|c| {
+            (
+                c.tx.clone(),
+                Arc::clone(&c.resync_pending),
+                Arc::clone(&c.resync_notify),
+            )
+        });
+        let Some((tx, resync_pending, resync_notify)) = target else {
+            return false;
+        };
+        match tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if !resync_pending.swap(true, Ordering::AcqRel) {
+                    warn!("member outbound WS tx queue full; scheduling snapshot resync");
+                }
+                resync_notify.notify_one();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
         }
     }
 
-    async fn handle_local_bus_event(&self, state: &AppState, event: DaemonEvent) {
+    async fn handle_local_bus_event(&self, state: &AppState, seq_id: u64, event: DaemonEvent) {
         let Ok(Some(group)) = state.storage.get_active_peer_group().await else {
             return;
         };
@@ -1151,7 +1202,11 @@ impl PeerGroupManager {
                 let frame = PeerWireFrame::LocalEvent {
                     peer_id: local.peer_id,
                     peer_name: local.display_name,
-                    event: PeerForwardEvent::AgentEvent { session_id, event },
+                    event: PeerForwardEvent::AgentEvent {
+                        session_id,
+                        seq_id: Some(seq_id),
+                        event,
+                    },
                 };
                 match group.role {
                     PeerGroupRole::Owner => self.broadcast_to_hub_peers(frame, None).await,
@@ -2194,12 +2249,7 @@ impl PeerGroupManager {
                 }
             }
             PeerGroupRole::Member => {
-                let out_tx = self
-                    .outbound_tx
-                    .read()
-                    .await
-                    .as_ref()
-                    .map(|(_, tx)| tx.clone());
+                let out_tx = self.outbound_tx.read().await.as_ref().map(|c| c.tx.clone());
                 match out_tx {
                     Some(o_tx) => o_tx.send(frame).await.is_ok(),
                     None => false,
@@ -2709,7 +2759,9 @@ impl PeerGroupManager {
                     )
                     .await;
             }
-            PeerForwardEvent::AgentEvent { session_id, event } => {
+            PeerForwardEvent::AgentEvent {
+                session_id, event, ..
+            } => {
                 let scoped_session_id = format_peer_scoped_id(peer_id, &session_id);
                 let _ = state
                     .events
@@ -2954,11 +3006,24 @@ impl PeerGroupManager {
 
                         let conn_gen = self.allocate_conn_id();
                         let (tx, mut rx) = mpsc::channel::<PeerWireFrame>(PEER_WS_TX_CAPACITY);
-                        *self.outbound_tx.write().await = Some((conn_gen, tx.clone()));
+                        let resync_pending = Arc::new(AtomicBool::new(false));
+                        let resync_notify = Arc::new(Notify::new());
+                        *self.outbound_tx.write().await = Some(OutboundHubChannel {
+                            conn_gen,
+                            tx: tx.clone(),
+                            resync_pending: Arc::clone(&resync_pending),
+                            resync_notify: Arc::clone(&resync_notify),
+                        });
 
                         // 接続直後にローカルスナップショットを Hub へ送信する。
                         let local_snap = self.build_local_snapshot_frame(&state).await;
-                        let _ = tx.try_send(local_snap);
+                        if matches!(
+                            tx.try_send(local_snap),
+                            Err(mpsc::error::TrySendError::Full(_))
+                        ) {
+                            resync_pending.store(true, Ordering::Release);
+                            resync_notify.notify_one();
+                        }
 
                         self.connected_notify.notify_waiters();
                         self.emit_peer_group_changed(&state).await;
@@ -3017,6 +3082,23 @@ impl PeerGroupManager {
                                         break;
                                     }
                                 }
+                                _ = resync_notify.notified(), if resync_pending.load(Ordering::Acquire) && rx.is_empty() => {
+                                    if resync_pending.swap(false, Ordering::AcqRel) {
+                                        let snap = self.build_local_snapshot_frame(&state).await;
+                                        if let Some(text) = serialize_outbound_peer_frame(snap)
+                                            && !matches!(
+                                                tokio::time::timeout(
+                                                    PEER_WS_SEND_TIMEOUT,
+                                                    ws_sink.send(ClientWsMessage::Text(text.into())),
+                                                )
+                                                .await,
+                                                Ok(Ok(()))
+                                            )
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
                                 maybe_frame = rx.recv() => {
                                     let Some(frame) = maybe_frame else { break; };
                                     let Some(text) = serialize_outbound_peer_frame(frame) else {
@@ -3031,6 +3113,21 @@ impl PeerGroupManager {
                                         Ok(Ok(()))
                                     ) {
                                         break;
+                                    }
+                                    if rx.is_empty() && resync_pending.swap(false, Ordering::AcqRel) {
+                                        let snap = self.build_local_snapshot_frame(&state).await;
+                                        if let Some(snap_text) = serialize_outbound_peer_frame(snap)
+                                            && !matches!(
+                                                tokio::time::timeout(
+                                                    PEER_WS_SEND_TIMEOUT,
+                                                    ws_sink.send(ClientWsMessage::Text(snap_text.into())),
+                                                )
+                                                .await,
+                                                Ok(Ok(()))
+                                            )
+                                        {
+                                            break;
+                                        }
                                     }
                                 }
                                 maybe_msg = ws_source.next() => {
@@ -3088,7 +3185,7 @@ impl PeerGroupManager {
 
                         {
                             let mut out = self.outbound_tx.write().await;
-                            if out.as_ref().is_some_and(|(g, _)| *g == conn_gen) {
+                            if out.as_ref().is_some_and(|c| c.conn_gen == conn_gen) {
                                 *out = None;
                             }
                         }
@@ -3750,6 +3847,8 @@ async fn handle_hub_peer_ws_connection(
     let peer_role = member.role;
     let conn_id = state.peer_group.allocate_conn_id();
     let (tx, mut rx) = mpsc::channel::<PeerWireFrame>(PEER_WS_TX_CAPACITY);
+    let resync_pending = Arc::new(AtomicBool::new(false));
+    let resync_notify = Arc::new(Notify::new());
     let (revoke_tx, mut revoke_rx) = watch::channel(false);
     let conn_cancel = CancellationToken::new();
 
@@ -3762,6 +3861,8 @@ async fn handle_hub_peer_ws_connection(
                 conn_id,
                 role: peer_role,
                 tx: tx.clone(),
+                resync_pending: Arc::clone(&resync_pending),
+                resync_notify: Arc::clone(&resync_notify),
                 revoke_tx,
                 cancel: conn_cancel.clone(),
             },
@@ -3819,40 +3920,10 @@ async fn handle_hub_peer_ws_connection(
     // 必ず MembersSync を先に配信してから Hub 自身および他オンラインメンバーの Snapshot を送る。
     state.peer_group.broadcast_members_sync(&state).await;
 
-    let hub_snapshot = state.peer_group.build_local_snapshot_frame(&state).await;
-    if peer_role == PeerGroupRole::Viewer {
-        if let Some(redacted) = redact_frame_for_viewer(hub_snapshot) {
-            let _ = tx.try_send(redacted);
-        }
-    } else {
-        let _ = tx.try_send(hub_snapshot);
-    }
-
-    let other_snapshots: Vec<PeerWireFrame> = {
-        let snaps = state.peer_group.remote_snapshots.read().await;
-        snaps
-            .values()
-            .filter(|s| s.peer_id != peer_id)
-            .filter_map(|s| {
-                let frame = PeerWireFrame::Snapshot {
-                    peer_id: s.peer_id.clone(),
-                    peer_name: s.peer_name.clone(),
-                    workspaces: s.workspaces.clone(),
-                    sessions: s.sessions.clone(),
-                    drivers: s.drivers.clone(),
-                    attentions: s.attentions.clone(),
-                    provider_connections: s.provider_connections.clone(),
-                };
-                if peer_role == PeerGroupRole::Viewer {
-                    redact_frame_for_viewer(frame)
-                } else {
-                    Some(frame)
-                }
-            })
-            .collect()
-    };
-    for snap in other_snapshots {
-        if tx.try_send(snap).is_err() {
+    for snap in build_hub_resync_snapshots(&state, &peer_id, peer_role).await {
+        if matches!(tx.try_send(snap), Err(mpsc::error::TrySendError::Full(_))) {
+            resync_pending.store(true, Ordering::Release);
+            resync_notify.notify_one();
             break;
         }
     }
@@ -3917,6 +3988,14 @@ async fn handle_hub_peer_ws_connection(
                     break;
                 }
             }
+            _ = resync_notify.notified(), if resync_pending.load(Ordering::Acquire) && rx.is_empty() => {
+                if resync_pending.swap(false, Ordering::AcqRel) {
+                    let snapshots = build_hub_resync_snapshots(&state, &peer_id, peer_role).await;
+                    if !send_hub_frames(&mut socket, snapshots).await {
+                        break;
+                    }
+                }
+            }
             maybe_frame = rx.recv() => {
                 let Some(frame) = maybe_frame else { break; };
                 let Some(text) = serialize_outbound_peer_frame(frame) else {
@@ -3931,6 +4010,12 @@ async fn handle_hub_peer_ws_connection(
                     Ok(Ok(()))
                 ) {
                     break;
+                }
+                if rx.is_empty() && resync_pending.swap(false, Ordering::AcqRel) {
+                    let snapshots = build_hub_resync_snapshots(&state, &peer_id, peer_role).await;
+                    if !send_hub_frames(&mut socket, snapshots).await {
+                        break;
+                    }
                 }
             }
             maybe_msg = socket.recv() => {
@@ -4016,6 +4101,62 @@ async fn handle_hub_peer_ws_connection(
         state.peer_group.broadcast_members_sync(&state).await;
         state.peer_group.emit_peer_group_changed(&state).await;
     }
+}
+
+async fn build_hub_resync_snapshots(
+    state: &AppState,
+    exclude_peer_id: &str,
+    peer_role: PeerGroupRole,
+) -> Vec<PeerWireFrame> {
+    let mut frames = Vec::new();
+    let hub_snapshot = state.peer_group.build_local_snapshot_frame(state).await;
+    if peer_role == PeerGroupRole::Viewer {
+        if let Some(redacted) = redact_frame_for_viewer(hub_snapshot) {
+            frames.push(redacted);
+        }
+    } else {
+        frames.push(hub_snapshot);
+    }
+
+    let snaps = state.peer_group.remote_snapshots.read().await;
+    for s in snaps.values().filter(|s| s.peer_id != exclude_peer_id) {
+        let frame = PeerWireFrame::Snapshot {
+            peer_id: s.peer_id.clone(),
+            peer_name: s.peer_name.clone(),
+            workspaces: s.workspaces.clone(),
+            sessions: s.sessions.clone(),
+            drivers: s.drivers.clone(),
+            attentions: s.attentions.clone(),
+            provider_connections: s.provider_connections.clone(),
+        };
+        if peer_role == PeerGroupRole::Viewer {
+            if let Some(redacted) = redact_frame_for_viewer(frame) {
+                frames.push(redacted);
+            }
+        } else {
+            frames.push(frame);
+        }
+    }
+    frames
+}
+
+async fn send_hub_frames(socket: &mut WebSocket, frames: Vec<PeerWireFrame>) -> bool {
+    for frame in frames {
+        let Some(text) = serialize_outbound_peer_frame(frame) else {
+            continue;
+        };
+        if !matches!(
+            tokio::time::timeout(
+                PEER_WS_SEND_TIMEOUT,
+                socket.send(AxumWsMessage::Text(text.into())),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn handle_hub_inbound_frame(
@@ -4514,12 +4655,12 @@ fn sanitize_agent_event_for_viewer(event: NormalizedAgentEvent) -> Option<Normal
             turn_id,
             call_id,
             is_error,
-            summary,
+            ..
         } => Some(NormalizedAgentEvent::ToolCallCompleted {
             turn_id,
             call_id,
             is_error,
-            summary,
+            summary: None,
         }),
         NormalizedAgentEvent::TurnFinished {
             turn_id,
@@ -4599,6 +4740,7 @@ fn sanitize_viewer_rpc_result(method: &str, result: Value) -> Result<Value, Json
                     message: "failed to sanitize viewer session.events response".to_owned(),
                     data: None,
                 })?;
+            let last_raw_seq_id = parsed.events.last().map(|ev| ev.seq_id);
             parsed.events = parsed
                 .events
                 .into_iter()
@@ -4607,6 +4749,9 @@ fn sanitize_viewer_rpc_result(method: &str, result: Value) -> Result<Value, Json
                     Some(ev)
                 })
                 .collect();
+            if parsed.next_after_seq_id.is_none() {
+                parsed.next_after_seq_id = last_raw_seq_id;
+            }
             serde_json::to_value(parsed).map_err(|_| JsonRpcError {
                 code: ErrorCode::InternalError,
                 message: "failed to serialize sanitized session.events response".to_owned(),
@@ -4665,10 +4810,15 @@ fn redact_frame_for_viewer(frame: PeerWireFrame) -> Option<PeerWireFrame> {
                 PeerForwardEvent::SessionDeleted { session_id } => {
                     PeerForwardEvent::SessionDeleted { session_id }
                 }
-                PeerForwardEvent::AgentEvent { session_id, event } => {
+                PeerForwardEvent::AgentEvent {
+                    session_id,
+                    seq_id,
+                    event,
+                } => {
                     let safe_event = sanitize_agent_event_for_viewer(event)?;
                     PeerForwardEvent::AgentEvent {
                         session_id,
+                        seq_id,
                         event: safe_event,
                     }
                 }
@@ -6745,6 +6895,20 @@ mod tests {
             })
         );
         assert_eq!(
+            sanitize_agent_event_for_viewer(NormalizedAgentEvent::ToolCallCompleted {
+                turn_id: "t1".to_owned(),
+                call_id: "c1".to_owned(),
+                is_error: false,
+                summary: Some("/private/path/output.log: SECRET=123".to_owned()),
+            }),
+            Some(NormalizedAgentEvent::ToolCallCompleted {
+                turn_id: "t1".to_owned(),
+                call_id: "c1".to_owned(),
+                is_error: false,
+                summary: None,
+            })
+        );
+        assert_eq!(
             sanitize_agent_event_for_viewer(NormalizedAgentEvent::SessionError {
                 code: "internal_error".to_owned(),
                 message: "/private/path/secret.key failed".to_owned(),
@@ -7083,6 +7247,7 @@ mod tests {
                 peer_name: "Desktop Hub".to_owned(),
                 event: PeerForwardEvent::AgentEvent {
                     session_id: "sess-001".to_owned(),
+                    seq_id: Some(6),
                     event: NormalizedAgentEvent::TextDelta {
                         turn_id: "turn-001".to_owned(),
                         delta: "Hello from Hub".to_owned(),
@@ -7239,6 +7404,7 @@ mod tests {
             has_more: false,
             older_item_count: None,
             oldest_seq_id: Some(1),
+            next_after_seq_id: None,
         };
         let sanitized_events = sanitize_viewer_rpc_result(
             "session.events",
@@ -7314,5 +7480,196 @@ mod tests {
                 }),
             },
         );
+    }
+
+    #[test]
+    fn サニタイズ後空ページでもnext_after_seq_idが保持されseq_idが転送される() {
+        let raw = SessionEventsResult {
+            events: vec![
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 21,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::ToolCallOutputDelta {
+                        turn_id: "turn-001".to_owned(),
+                        call_id: "call-1".to_owned(),
+                        delta: "secret output".to_owned(),
+                    },
+                    created_at_ms: 1_700_000_000_001,
+                },
+                nexum_contracts::PersistedSessionEvent {
+                    seq_id: 25,
+                    session_id: "sess-001".to_owned(),
+                    turn_id: Some("turn-001".to_owned()),
+                    event: NormalizedAgentEvent::LeaseRequired {
+                        turn_id: "turn-001".to_owned(),
+                        target_id: "ssh-1".to_owned(),
+                        os_user: "private".to_owned(),
+                        scope: "repo".to_owned(),
+                    },
+                    created_at_ms: 1_700_000_000_002,
+                },
+            ],
+            has_more: true,
+            older_item_count: None,
+            oldest_seq_id: Some(21),
+            next_after_seq_id: None,
+        };
+        let sanitized: SessionEventsResult = serde_json::from_value(
+            sanitize_viewer_rpc_result(
+                "session.events",
+                serde_json::to_value(&raw).expect("serialize"),
+            )
+            .expect("sanitize"),
+        )
+        .expect("decode");
+        assert!(sanitized.events.is_empty());
+        assert!(sanitized.has_more);
+        assert_eq!(sanitized.next_after_seq_id, Some(25));
+
+        // redact_frame_for_viewer が AgentEvent の seq_id を保持し、旧形式(seq_id 省略)も後方互換でデコードできること
+        let frame = redact_frame_for_viewer(PeerWireFrame::LocalEvent {
+            peer_id: "peer-owner-001".to_owned(),
+            peer_name: "Hub".to_owned(),
+            event: PeerForwardEvent::AgentEvent {
+                session_id: "sess-001".to_owned(),
+                seq_id: Some(42),
+                event: NormalizedAgentEvent::ToolCallCompleted {
+                    turn_id: "turn-001".to_owned(),
+                    call_id: "call-1".to_owned(),
+                    is_error: false,
+                    summary: Some("should be hidden".to_owned()),
+                },
+            },
+        })
+        .expect("agent event should remain");
+        match frame {
+            PeerWireFrame::LocalEvent {
+                event:
+                    PeerForwardEvent::AgentEvent {
+                        seq_id,
+                        event: NormalizedAgentEvent::ToolCallCompleted { summary, .. },
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(seq_id, Some(42));
+                assert!(summary.is_none());
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let legacy: PeerForwardEvent = serde_json::from_value(json!({
+            "event_kind": "agent_event",
+            "session_id": "sess-001",
+            "event": { "kind": "turn_started", "turn_id": "turn-001" }
+        }))
+        .expect("legacy agent_event without seq_id should decode");
+        match legacy {
+            PeerForwardEvent::AgentEvent { seq_id, .. } => assert_eq!(seq_id, None),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn 送信キュー満杯時にhubとmemberのresync_pendingが立つ() {
+        let storage = nexum_storage::SqliteStorage::open_in_memory()
+            .await
+            .expect("in-memory sqlite");
+        let manager = PeerGroupManager::initialize(&storage)
+            .await
+            .expect("init manager");
+
+        // Hub -> Peer (Viewer / Member) で TrySendError::Full 発生時に resync_pending が立つこと
+        let (v_tx, _v_rx) = mpsc::channel::<PeerWireFrame>(1);
+        let v_resync = Arc::new(AtomicBool::new(false));
+        let v_notify = Arc::new(Notify::new());
+        let (v_rev_tx, _v_rev_rx) = watch::channel(false);
+        v_tx.try_send(PeerWireFrame::LocalEvent {
+            peer_id: "owner".to_owned(),
+            peer_name: "Owner".to_owned(),
+            event: PeerForwardEvent::WorkspacesChanged,
+        })
+        .expect("fill viewer queue");
+
+        let (m_tx, _m_rx) = mpsc::channel::<PeerWireFrame>(1);
+        let m_resync = Arc::new(AtomicBool::new(false));
+        let m_notify = Arc::new(Notify::new());
+        let (m_rev_tx, _m_rev_rx) = watch::channel(false);
+        m_tx.try_send(PeerWireFrame::LocalEvent {
+            peer_id: "owner".to_owned(),
+            peer_name: "Owner".to_owned(),
+            event: PeerForwardEvent::WorkspacesChanged,
+        })
+        .expect("fill member queue");
+
+        {
+            let mut conns = manager.hub_connections.write().await;
+            conns.insert(
+                "viewer-1".to_owned(),
+                HubPeerConnection {
+                    conn_id: 1,
+                    role: PeerGroupRole::Viewer,
+                    tx: v_tx,
+                    resync_pending: Arc::clone(&v_resync),
+                    resync_notify: Arc::clone(&v_notify),
+                    revoke_tx: v_rev_tx,
+                    cancel: CancellationToken::new(),
+                },
+            );
+            conns.insert(
+                "member-1".to_owned(),
+                HubPeerConnection {
+                    conn_id: 2,
+                    role: PeerGroupRole::Member,
+                    tx: m_tx,
+                    resync_pending: Arc::clone(&m_resync),
+                    resync_notify: Arc::clone(&m_notify),
+                    revoke_tx: m_rev_tx,
+                    cancel: CancellationToken::new(),
+                },
+            );
+        }
+
+        manager
+            .broadcast_to_hub_peers(
+                PeerWireFrame::LocalEvent {
+                    peer_id: "owner".to_owned(),
+                    peer_name: "Owner".to_owned(),
+                    event: PeerForwardEvent::WorkspacesChanged,
+                },
+                None,
+            )
+            .await;
+        assert!(v_resync.load(Ordering::Acquire));
+        assert!(m_resync.load(Ordering::Acquire));
+
+        // Member -> Hub で TrySendError::Full 発生時に outbound resync_pending が立つこと
+        let (out_tx, _out_rx) = mpsc::channel::<PeerWireFrame>(1);
+        let out_resync = Arc::new(AtomicBool::new(false));
+        let out_notify = Arc::new(Notify::new());
+        out_tx
+            .try_send(PeerWireFrame::LocalEvent {
+                peer_id: "member-1".to_owned(),
+                peer_name: "Member".to_owned(),
+                event: PeerForwardEvent::WorkspacesChanged,
+            })
+            .expect("fill outbound queue");
+        *manager.outbound_tx.write().await = Some(OutboundHubChannel {
+            conn_gen: 1,
+            tx: out_tx,
+            resync_pending: Arc::clone(&out_resync),
+            resync_notify: Arc::clone(&out_notify),
+        });
+
+        let sent = manager
+            .send_to_hub(PeerWireFrame::LocalEvent {
+                peer_id: "member-1".to_owned(),
+                peer_name: "Member".to_owned(),
+                event: PeerForwardEvent::WorkspacesChanged,
+            })
+            .await;
+        assert!(!sent);
+        assert!(out_resync.load(Ordering::Acquire));
     }
 }
