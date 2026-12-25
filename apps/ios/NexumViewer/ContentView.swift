@@ -7,22 +7,24 @@ struct ContentView: View {
     @State private var backgrounded = false
 
     var body: some View {
-        if store.joined {
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
+            if store.status == .revoked || (store.joined && (!store.connected || store.message != nil)) {
                 ConnectionStatusBanner(store: store)
                 Divider()
+            }
+            if store.joined {
                 DirectoryView(store: store)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                JoinGroupView(store: store)
             }
-            .onChange(of: phase) { _, value in
-                if value == .background { backgrounded = true }
-                if value == .active && backgrounded {
-                    backgrounded = false
-                    Task { await store.reconnect() }
-                }
+        }
+        .onChange(of: phase) { _, value in
+            if value == .background { backgrounded = store.joined }
+            if value == .active && backgrounded {
+                backgrounded = false
+                Task { await store.reconnect() }
             }
-        } else {
-            JoinGroupView(store: store)
         }
     }
 }

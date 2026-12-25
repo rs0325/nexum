@@ -5,6 +5,7 @@ struct DirectoryView: View {
     let store: PeerDirectoryStore
     @Environment(\.horizontalSizeClass) private var size
     @State private var selectedPC: String?
+    @State private var showingGroup = false
 
     var body: some View {
         if size == .regular {
@@ -44,6 +45,12 @@ struct DirectoryView: View {
             }
         }
         .navigationTitle("PC 一覧")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("グループ情報", systemImage: "person.2.circle") { showingGroup = true }
+            }
+        }
+        .sheet(isPresented: $showingGroup) { GroupStatusSheet(store: store) }
         .directoryRefresh(store)
     }
 
