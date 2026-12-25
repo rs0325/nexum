@@ -1009,7 +1009,7 @@ export type LocalPeerInfo = { peer_id: string, display_name: string, detected_la
 
 export type PeerGroupRecord = { group_id: string, name: string, role: PeerGroupRole, coordinator_url: string, candidate_urls: Array<string>, public_url?: string, lan_enabled: boolean, lan_port?: number, created_at_ms: number, updated_at_ms: number, };
 
-export type PeerMemberSummary = { peer_id: string, display_name: string, role: PeerGroupRole, is_self: boolean, status: PeerMemberStatus, last_seen_at_ms?: number, workspace_count: number, session_count: number, drivers: Array<DriverDescriptor>, };
+export type PeerMemberSummary = { peer_id: string, display_name: string, role: PeerGroupRole, is_self: boolean, status: PeerMemberStatus, last_seen_at_ms?: number, workspace_count: number, session_count: number, drivers: Array<DriverDescriptor>, client_only?: boolean, };
 
 export type PeerWorkspaceRecord = { peer_id: string, peer_name: string, workspace: WorkspaceRecord, };
 

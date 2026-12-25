@@ -70,6 +70,7 @@ pub struct StoredPeerGroupMember {
     pub peer_id: String,
     pub display_name: String,
     pub role: PeerGroupRole,
+    pub is_client_only: bool,
     pub token_hash: Option<String>,
     pub revoked_at_ms: Option<u64>,
     pub last_seen_at_ms: Option<u64>,
@@ -83,6 +84,7 @@ impl fmt::Debug for StoredPeerGroupMember {
             .field("peer_id", &self.peer_id)
             .field("display_name", &self.display_name)
             .field("role", &self.role)
+            .field("is_client_only", &self.is_client_only)
             .field(
                 "token_hash",
                 &self.token_hash.as_ref().map(|_| "[redacted]"),
@@ -171,6 +173,7 @@ struct PeerGroupMemberRow {
     peer_id: String,
     display_name: String,
     role: String,
+    is_client_only: i64,
     token_hash: Option<String>,
     revoked_at_ms: Option<i64>,
     last_seen_at_ms: Option<i64>,
@@ -189,6 +192,7 @@ impl TryFrom<PeerGroupMemberRow> for StoredPeerGroupMember {
             peer_id: row.peer_id,
             display_name: row.display_name,
             role,
+            is_client_only: row.is_client_only != 0,
             token_hash: row.token_hash,
             revoked_at_ms: row
                 .revoked_at_ms
@@ -237,6 +241,7 @@ struct ValidatedMemberWrite<'a> {
     peer_id: &'a str,
     display_name: String,
     role: &'static str,
+    is_client_only: i64,
     token_hash: &'a Option<String>,
     revoked_ts: Option<i64>,
     last_seen_ts: Option<i64>,
@@ -281,6 +286,7 @@ fn validate_member_for_write(
         peer_id: &member.peer_id,
         display_name,
         role: member.role.as_str(),
+        is_client_only: if member.is_client_only { 1_i64 } else { 0_i64 },
         token_hash: &member.token_hash,
         revoked_ts,
         last_seen_ts,
@@ -523,7 +529,7 @@ impl SqliteStorage {
             sqlx::query_as(
                 r#"
                 SELECT
-                    group_id, peer_id, display_name, role, token_hash,
+                    group_id, peer_id, display_name, role, is_client_only, token_hash,
                     revoked_at_ms, last_seen_at_ms, created_at_ms
                 FROM peer_group_members
                 WHERE group_id = ?
@@ -537,7 +543,7 @@ impl SqliteStorage {
             sqlx::query_as(
                 r#"
                 SELECT
-                    group_id, peer_id, display_name, role, token_hash,
+                    group_id, peer_id, display_name, role, is_client_only, token_hash,
                     revoked_at_ms, last_seen_at_ms, created_at_ms
                 FROM peer_group_members
                 WHERE group_id = ? AND revoked_at_ms IS NULL
@@ -564,12 +570,13 @@ impl SqliteStorage {
         sqlx::query(
             r#"
             INSERT INTO peer_group_members (
-                group_id, peer_id, display_name, role, token_hash,
+                group_id, peer_id, display_name, role, is_client_only, token_hash,
                 revoked_at_ms, last_seen_at_ms, created_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(group_id, peer_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 role = excluded.role,
+                is_client_only = excluded.is_client_only,
                 token_hash = excluded.token_hash,
                 revoked_at_ms = excluded.revoked_at_ms,
                 last_seen_at_ms = excluded.last_seen_at_ms
@@ -579,6 +586,7 @@ impl SqliteStorage {
         .bind(v.peer_id)
         .bind(&v.display_name)
         .bind(v.role)
+        .bind(v.is_client_only)
         .bind(v.token_hash)
         .bind(v.revoked_ts)
         .bind(v.last_seen_ts)
@@ -599,15 +607,16 @@ impl SqliteStorage {
         sqlx::query(
             r#"
             INSERT INTO peer_group_members (
-                group_id, peer_id, display_name, role, token_hash,
+                group_id, peer_id, display_name, role, is_client_only, token_hash,
                 revoked_at_ms, last_seen_at_ms, created_at_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&v.group_id)
         .bind(v.peer_id)
         .bind(&v.display_name)
         .bind(v.role)
+        .bind(v.is_client_only)
         .bind(v.token_hash)
         .bind(v.revoked_ts)
         .bind(v.last_seen_ts)
@@ -655,7 +664,7 @@ impl SqliteStorage {
         let row: Option<PeerGroupMemberRow> = sqlx::query_as(
             r#"
             SELECT
-                group_id, peer_id, display_name, role, token_hash,
+                group_id, peer_id, display_name, role, is_client_only, token_hash,
                 revoked_at_ms, last_seen_at_ms, created_at_ms
             FROM peer_group_members
             WHERE group_id = ? AND token_hash = ? AND revoked_at_ms IS NULL
@@ -776,6 +785,7 @@ mod tests {
             peer_id: "pc-owner".to_owned(),
             display_name: "Owner PC".to_owned(),
             role: PeerGroupRole::Owner,
+            is_client_only: false,
             token_hash: None,
             revoked_at_ms: None,
             last_seen_at_ms: Some(10_500),
@@ -786,6 +796,7 @@ mod tests {
             peer_id: "pc-member".to_owned(),
             display_name: "Laptop".to_owned(),
             role: PeerGroupRole::Member,
+            is_client_only: false,
             token_hash: Some("hash_abc123".to_owned()),
             revoked_at_ms: None,
             last_seen_at_ms: Some(10_600),
@@ -876,6 +887,7 @@ mod tests {
             peer_id: "pc-sub".to_owned(),
             display_name: "Sub PC".to_owned(),
             role: PeerGroupRole::Member,
+            is_client_only: false,
             token_hash: Some("sha256_token_01".to_owned()),
             revoked_at_ms: None,
             last_seen_at_ms: None,
@@ -967,6 +979,7 @@ mod tests {
                 peer_id: "pc_old_member".to_owned(),
                 display_name: "Old Member".to_owned(),
                 role: PeerGroupRole::Member,
+                is_client_only: false,
                 token_hash: Some("deadbeef".to_owned()),
                 revoked_at_ms: None,
                 last_seen_at_ms: None,
@@ -1065,6 +1078,7 @@ mod tests {
             peer_id: "pc_x".to_owned(),
             display_name: "PC X".to_owned(),
             role: PeerGroupRole::Member,
+            is_client_only: false,
             token_hash: Some("secret_hash_abc123".to_owned()),
             revoked_at_ms: Some(99),
             last_seen_at_ms: None,
@@ -1207,6 +1221,7 @@ mod tests {
             peer_id: "pc-existing".to_owned(),
             display_name: "Desktop PC".to_owned(),
             role: PeerGroupRole::Member,
+            is_client_only: false,
             token_hash: Some("hash_member_original".to_owned()),
             revoked_at_ms: None,
             last_seen_at_ms: Some(1_100),
@@ -1223,6 +1238,7 @@ mod tests {
             peer_id: "pc-existing".to_owned(),
             display_name: "Hijacked".to_owned(),
             role: PeerGroupRole::Viewer,
+            is_client_only: true,
             token_hash: Some("hash_hijack".to_owned()),
             revoked_at_ms: None,
             last_seen_at_ms: Some(2_000),
@@ -1247,6 +1263,7 @@ mod tests {
             peer_id: "ios-viewer-01".to_owned(),
             display_name: "Pocket Viewer".to_owned(),
             role: PeerGroupRole::Viewer,
+            is_client_only: true,
             token_hash: Some("hash_viewer_01".to_owned()),
             revoked_at_ms: None,
             last_seen_at_ms: Some(1_200),
@@ -1387,5 +1404,86 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert viewer after 0015");
+
+        // 0016 適用後は既存行の is_client_only が既定値 0 (false) で保持される
+        sqlx::raw_sql(include_str!(
+            "../migrations/0016_peer_group_client_only_member.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("apply 0016");
+
+        let legacy_flag: i64 = sqlx::query_scalar(
+            "SELECT is_client_only FROM peer_group_members WHERE group_id = 'grp-mig' AND peer_id = 'pc-legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("select is_client_only");
+        assert_eq!(legacy_flag, 0);
+    }
+
+    #[tokio::test]
+    async fn client_onlyメンバーの永続化と検索および一覧取得が動作する() {
+        let storage = open_memory_storage().await;
+        let group = StoredPeerGroup {
+            group_id: "grp-client-only".to_owned(),
+            name: "Mobile Control".to_owned(),
+            role: PeerGroupRole::Owner,
+            coordinator_url: "http://127.0.0.1:48200".to_owned(),
+            candidate_urls: Vec::new(),
+            public_url: None,
+            lan_enabled: false,
+            lan_port: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+        storage.save_peer_group(&group).await.expect("save group");
+
+        let desktop_member = StoredPeerGroupMember {
+            group_id: "grp-client-only".to_owned(),
+            peer_id: "pc-desktop".to_owned(),
+            display_name: "Desktop".to_owned(),
+            role: PeerGroupRole::Member,
+            is_client_only: false,
+            token_hash: Some("hash_desktop".to_owned()),
+            revoked_at_ms: None,
+            last_seen_at_ms: Some(1_100),
+            created_at_ms: 1_050,
+        };
+        let mobile_member = StoredPeerGroupMember {
+            group_id: "grp-client-only".to_owned(),
+            peer_id: "ios-member".to_owned(),
+            display_name: "iPhone Control".to_owned(),
+            role: PeerGroupRole::Member,
+            is_client_only: true,
+            token_hash: Some("hash_ios".to_owned()),
+            revoked_at_ms: None,
+            last_seen_at_ms: Some(1_200),
+            created_at_ms: 1_150,
+        };
+        storage
+            .insert_new_peer_group_member(&desktop_member)
+            .await
+            .expect("insert desktop");
+        storage
+            .insert_new_peer_group_member(&mobile_member)
+            .await
+            .expect("insert mobile");
+
+        let found = storage
+            .find_active_peer_member_by_token_hash("grp-client-only", "hash_ios")
+            .await
+            .expect("find by token")
+            .expect("mobile member exists");
+        assert_eq!(found.role, PeerGroupRole::Member);
+        assert!(found.is_client_only);
+
+        let members = storage
+            .list_peer_group_members("grp-client-only", false)
+            .await
+            .expect("list members");
+        assert_eq!(members.len(), 2);
+        assert!(!members[0].is_client_only);
+        assert!(members[1].is_client_only);
     }
 }

@@ -370,7 +370,12 @@ async fn two_pc_full_lifecycle_interactivity_and_revoke() {
         .expect("parse main health");
     assert_eq!(
         main_health,
-        json!({ "ok": true, "group_active": true, "supports_viewer_role": true })
+        json!({
+            "ok": true,
+            "group_active": true,
+            "supports_viewer_role": true,
+            "supports_client_only_member": true
+        })
     );
 
     let lan_health: Value = pc1
@@ -384,7 +389,12 @@ async fn two_pc_full_lifecycle_interactivity_and_revoke() {
         .expect("parse lan health");
     assert_eq!(
         lan_health,
-        json!({ "ok": true, "group_active": true, "supports_viewer_role": true })
+        json!({
+            "ok": true,
+            "group_active": true,
+            "supports_viewer_role": true,
+            "supports_client_only_member": true
+        })
     );
 
     let lan_rpc_resp = pc1
@@ -1910,7 +1920,12 @@ async fn owner_members_sync_learns_endpoints_member_update_url_and_group_id_non_
         .expect("parse health");
     assert_eq!(
         health_no_challenge,
-        json!({ "ok": true, "group_active": true, "supports_viewer_role": true })
+        json!({
+            "ok": true,
+            "group_active": true,
+            "supports_viewer_role": true,
+            "supports_client_only_member": true
+        })
     );
 
     let ws_endpoint = format!("ws://127.0.0.1:{}/ws/peer", pc1.daemon.addr.port());
@@ -3526,6 +3541,461 @@ async fn viewer_role_invite_isolation_readonly_allowlist_and_hijack_protection()
     .await;
 
     pc3.shutdown().await;
+    pc2.shutdown().await;
+    pc1.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_only_member_isolation_rpc_session_search_and_revoke() {
+    let pc1 = TestDaemon::start().await;
+    let pc2 = TestDaemon::start().await;
+
+    // 1. PC1 (Owner) + PC2 (通常 Member) でグループ構築
+    let pc1_status: PeerGroupStatusResult = pc1
+        .rpc(
+            "peer_group.create",
+            json!({
+                "name": "ClientOnly Lab",
+                "display_name": "Hub PC",
+                "enable_lan_listener": false
+            }),
+        )
+        .await;
+    let pc1_id = pc1_status.local_peer.peer_id.clone();
+
+    let health: Value = pc1
+        .http
+        .get(format!("{}/api/peer/health", pc1.base_url()))
+        .send()
+        .await
+        .expect("health request")
+        .json()
+        .await
+        .expect("parse health");
+    assert_eq!(health["supports_viewer_role"], json!(true));
+    assert_eq!(health["supports_client_only_member"], json!(true));
+
+    let pc2_invite: PeerGroupCreateInviteResult = pc1
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 120 }))
+        .await;
+    let pc2_status: PeerGroupStatusResult = pc2
+        .rpc(
+            "peer_group.join",
+            json!({
+                "coordinator_url": pc1.base_url(),
+                "invite_code": pc2_invite.invite_code,
+                "display_name": "Desktop Member"
+            }),
+        )
+        .await;
+    let pc2_id = pc2_status.local_peer.peer_id.clone();
+
+    wait_until(Duration::from_secs(10), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members
+            .iter()
+            .any(|m| m.peer_id == pc2_id && m.status == PeerMemberStatus::Online)
+    })
+    .await;
+
+    // PC1 / PC2 それぞれにワークスペース・セッション・検索対象メッセージを準備
+    let ws1_dir = pc1._tmp.path().join("ws-hub");
+    init_git_repo_with_diff(&ws1_dir);
+    let ws1: WorkspaceRecord = pc1
+        .rpc(
+            "workspace.create",
+            json!({ "name": "Hub Repo", "root_path": ws1_dir.to_string_lossy() }),
+        )
+        .await;
+    let sess1: SessionSummary = pc1
+        .rpc(
+            "session.create",
+            json!({ "workspace_id": ws1.workspace_id, "driver_id": "peer-mock", "title": "Hub Session" }),
+        )
+        .await;
+    let _: SessionSendTurnResult = pc1
+        .rpc(
+            "session.send_turn",
+            json!({ "session_id": sess1.session_id, "prompt": "alpha_hub_needle" }),
+        )
+        .await;
+
+    let ws2_dir = pc2._tmp.path().join("ws-pc2");
+    init_git_repo_with_diff(&ws2_dir);
+    let ws2: WorkspaceRecord = pc2
+        .rpc(
+            "workspace.create",
+            json!({ "name": "Member Repo", "root_path": ws2_dir.to_string_lossy() }),
+        )
+        .await;
+    let sess2: SessionSummary = pc2
+        .rpc(
+            "session.create",
+            json!({ "workspace_id": ws2.workspace_id, "driver_id": "peer-mock", "title": "Member Session" }),
+        )
+        .await;
+    let _: SessionSendTurnResult = pc2
+        .rpc(
+            "session.send_turn",
+            json!({ "session_id": sess2.session_id, "prompt": "beta_pc2_needle" }),
+        )
+        .await;
+
+    wait_until(Duration::from_secs(10), || async {
+        let h1: Value = pc1
+            .rpc("session.search", json!({ "query": "alpha_hub_needle" }))
+            .await;
+        let h2: Value = pc2
+            .rpc("session.search", json!({ "query": "beta_pc2_needle" }))
+            .await;
+        !h1["hits"].as_array().map(|a| a.is_empty()).unwrap_or(true)
+            && !h2["hits"].as_array().map(|a| a.is_empty()).unwrap_or(true)
+    })
+    .await;
+
+    // 2. client_only: true の Member として参加（DB 永続化・MembersSync 除外・Owner status 表示確認）
+    let mobile_invite: PeerGroupCreateInviteResult = pc1
+        .rpc("peer_group.create_invite", json!({ "ttl_secs": 120 }))
+        .await;
+    let mobile_id = "ios-member-e2e-01";
+    let mobile_join_resp = pc1
+        .http
+        .post(format!("{}/api/peer/join", pc1.base_url()))
+        .json(&json!({
+            "invite_code": mobile_invite.invite_code,
+            "peer_id": mobile_id,
+            "display_name": "Mobile Control",
+            "expected_role": "member",
+            "client_only": true
+        }))
+        .send()
+        .await
+        .expect("send client_only join");
+    assert_eq!(mobile_join_resp.status(), reqwest::StatusCode::OK);
+    let mobile_join_body: Value = mobile_join_resp.json().await.expect("parse join");
+    assert_eq!(mobile_join_body["role"], json!("member"));
+    let mobile_token = mobile_join_body["peer_token"]
+        .as_str()
+        .expect("peer_token")
+        .to_owned();
+    // ワイヤ応答の members に client_only 端末自体は含まれない
+    assert!(
+        mobile_join_body["members"]
+            .as_array()
+            .expect("members")
+            .iter()
+            .all(|m| m["peer_id"] != json!(mobile_id)),
+        "join response members must exclude client_only member"
+    );
+
+    let ws_url = format!("ws://127.0.0.1:{}/ws/peer", pc1.daemon.addr.port());
+    let mut mobile_ws_req = ws_url.clone().into_client_request().expect("ws req");
+    mobile_ws_req.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {mobile_token}")).expect("auth header"),
+    );
+    let (mut mobile_ws, _) = tokio_tungstenite::connect_async(mobile_ws_req)
+        .await
+        .expect("connect mobile ws");
+
+    // Owner status に client_only: true 付きで Online 表示され、PC2 側には混入しないこと
+    wait_until(Duration::from_secs(5), || async {
+        let st: PeerGroupStatusResult = pc1.rpc("peer_group.status", json!({})).await;
+        st.members.iter().any(|m| {
+            m.peer_id == mobile_id
+                && m.role == PeerGroupRole::Member
+                && m.client_only
+                && m.status == PeerMemberStatus::Online
+        })
+    })
+    .await;
+    let pc2_status_after: PeerGroupStatusResult = pc2.rpc("peer_group.status", json!({})).await;
+    assert!(
+        pc2_status_after
+            .members
+            .iter()
+            .all(|m| m.peer_id != mobile_id && !m.client_only),
+        "MembersSync must exclude client_only members from desktop peers"
+    );
+
+    async fn raw_peer_rpc(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        from_peer_id: &str,
+        request_id: &str,
+        target_peer_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let frame = json!({
+            "kind": "rpc_request",
+            "request_id": request_id,
+            "from_peer_id": from_peer_id,
+            "target_peer_id": target_peer_id,
+            "method": method,
+            "params": params,
+        });
+        ws.send(WsMessage::Text(frame.to_string().into()))
+            .await
+            .expect("send rpc_request");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(WsMessage::Text(text)))) =
+                tokio::time::timeout(Duration::from_secs(2), ws.next()).await
+            {
+                let v: Value = serde_json::from_str(&text).expect("parse wire frame");
+                if v["kind"] == json!("rpc_response") && v["request_id"] == json!(request_id) {
+                    return v;
+                }
+            }
+        }
+        panic!("timed out waiting for RpcResponse {request_id} ({method})");
+    }
+
+    // 3. client_only Member からの Hub 直接 + 3-PC リレー session.search が成功すること
+    let hub_search = raw_peer_rpc(
+        &mut mobile_ws,
+        mobile_id,
+        "req-search-hub",
+        &pc1_id,
+        "session.search",
+        json!({ "query": "alpha_hub_needle", "limit": 10 }),
+    )
+    .await;
+    assert!(
+        hub_search.get("error").is_none(),
+        "hub search err: {hub_search}"
+    );
+    assert_eq!(
+        hub_search["result"]["hits"][0]["session_id"],
+        json!(sess1.session_id)
+    );
+
+    let pc2_search = raw_peer_rpc(
+        &mut mobile_ws,
+        mobile_id,
+        "req-search-pc2",
+        &pc2_id,
+        "session.search",
+        json!({ "query": "beta_pc2_needle", "limit": 10 }),
+    )
+    .await;
+    assert!(
+        pc2_search.get("error").is_none(),
+        "pc2 search err: {pc2_search}"
+    );
+    assert_eq!(
+        pc2_search["result"]["hits"][0]["session_id"],
+        json!(sess2.session_id)
+    );
+
+    // Owner からの透過 session.search（peer::<pc2_id>::<ws2_id>）が hits[].session_id / workspace_id を再スコープすること
+    let scoped_ws2 = format!("peer::{pc2_id}::{}", ws2.workspace_id);
+    let transparent_search: Value = pc1
+        .rpc(
+            "session.search",
+            json!({ "workspace_id": scoped_ws2, "query": "beta_pc2_needle", "limit": 10 }),
+        )
+        .await;
+    assert_eq!(
+        transparent_search["hits"][0]["session_id"],
+        json!(format!("peer::{pc2_id}::{}", sess2.session_id))
+    );
+    assert_eq!(
+        transparent_search["hits"][0]["workspace_id"],
+        json!(scoped_ws2)
+    );
+
+    // 4. client_only Member からの Snapshot / LocalEvent / RpcResponse は Hub 入口で即時破棄されること
+    let rogue_snapshot = json!({
+        "kind": "snapshot",
+        "peer_id": mobile_id,
+        "peer_name": "Fake Mobile Host",
+        "workspaces": [{
+            "workspace_id": "fake-ws-1",
+            "name": "Fake Repo",
+            "root_path": "/tmp/fake",
+            "is_git_repo": false,
+            "sort_order": 0,
+            "is_collapsed": false,
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        }],
+        "sessions": [],
+        "drivers": [],
+        "attentions": []
+    });
+    mobile_ws
+        .send(WsMessage::Text(rogue_snapshot.to_string().into()))
+        .await
+        .expect("send rogue snapshot");
+    let rogue_event = json!({
+        "kind": "local_event",
+        "peer_id": mobile_id,
+        "peer_name": "Fake Mobile Host",
+        "event": {
+            "event_kind": "session_deleted",
+            "session_id": "fake-sess-1"
+        }
+    });
+    mobile_ws
+        .send(WsMessage::Text(rogue_event.to_string().into()))
+        .await
+        .expect("send rogue local_event");
+    let rogue_response = json!({
+        "kind": "rpc_response",
+        "request_id": "nonexistent-req",
+        "from_peer_id": mobile_id,
+        "target_peer_id": pc1_id,
+        "result": { "ok": true }
+    });
+    mobile_ws
+        .send(WsMessage::Text(rogue_response.to_string().into()))
+        .await
+        .expect("send rogue rpc_response");
+
+    // 続く正常 RPC が処理された時点で上記フレームも処理済みのため、スナップショット未混入を確認
+    let ping_after = raw_peer_rpc(
+        &mut mobile_ws,
+        mobile_id,
+        "req-after-rogue",
+        &pc1_id,
+        "workspace.list",
+        json!({}),
+    )
+    .await;
+    assert!(ping_after.get("error").is_none());
+    let owner_status_after_rogue: PeerGroupStatusResult =
+        pc1.rpc("peer_group.status", json!({})).await;
+    assert!(
+        owner_status_after_rogue
+            .peer_workspaces
+            .iter()
+            .all(|w| w.peer_id != mobile_id),
+        "Hub must drop Snapshot from client_only member"
+    );
+
+    // 5. client_only Member 宛ての forward_rpc（Owner 発）および 3-PC リレー（PC2 発）は即時 PermissionDenied を返すこと
+    let t0 = tokio::time::Instant::now();
+    let owner_to_mobile_err = pc1
+        .rpc_raw(
+            "session.list",
+            json!({ "workspace_id": format!("peer::{mobile_id}::ws-1") }),
+        )
+        .await;
+    assert_eq!(
+        owner_to_mobile_err
+            .error
+            .expect("owner->client_only must fail")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "owner->client_only PermissionDenied must be immediate"
+    );
+
+    let t1 = tokio::time::Instant::now();
+    let pc2_to_mobile_err = pc2
+        .rpc_raw(
+            "session.list",
+            json!({ "workspace_id": format!("peer::{mobile_id}::ws-1") }),
+        )
+        .await;
+    assert_eq!(
+        pc2_to_mobile_err
+            .error
+            .expect("pc2->client_only relay must fail")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "3-PC relay to client_only must return immediate PermissionDenied"
+    );
+
+    // 6. 回帰検証: Viewer ロールは session.search を Hub 直接・3-PC リレー双方で PermissionDenied 拒否されること
+    let viewer_invite: PeerGroupCreateInviteResult = pc1
+        .rpc(
+            "peer_group.create_invite",
+            json!({ "ttl_secs": 120, "role": "viewer" }),
+        )
+        .await;
+    let viewer_id = "viewer-no-search-01";
+    let viewer_join: Value = pc1
+        .http
+        .post(format!("{}/api/peer/join", pc1.base_url()))
+        .json(&json!({
+            "invite_code": viewer_invite.invite_code,
+            "peer_id": viewer_id,
+            "display_name": "Viewer Only"
+        }))
+        .send()
+        .await
+        .expect("viewer join")
+        .json()
+        .await
+        .expect("parse viewer join");
+    let viewer_token = viewer_join["peer_token"].as_str().expect("viewer token");
+    let mut viewer_ws_req = ws_url.into_client_request().expect("viewer ws req");
+    viewer_ws_req.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {viewer_token}")).expect("auth"),
+    );
+    let (mut viewer_ws, _) = tokio_tungstenite::connect_async(viewer_ws_req)
+        .await
+        .expect("connect viewer ws");
+
+    let viewer_hub_search = raw_peer_rpc(
+        &mut viewer_ws,
+        viewer_id,
+        "req-viewer-search-hub",
+        &pc1_id,
+        "session.search",
+        json!({ "query": "alpha_hub_needle" }),
+    )
+    .await;
+    assert_eq!(
+        viewer_hub_search["error"]["code"],
+        json!("permission_denied")
+    );
+
+    let viewer_pc2_search = raw_peer_rpc(
+        &mut viewer_ws,
+        viewer_id,
+        "req-viewer-search-pc2",
+        &pc2_id,
+        "session.search",
+        json!({ "query": "beta_pc2_needle" }),
+    )
+    .await;
+    assert_eq!(
+        viewer_pc2_search["error"]["code"],
+        json!("permission_denied")
+    );
+
+    // 7. Owner が client_only Member を失効すると 4401 (peer_revoked) で即時切断されること
+    let _: PeerGroupStatusResult = pc1
+        .rpc("peer_group.revoke_member", json!({ "peer_id": mobile_id }))
+        .await;
+    let mut saw_revoked_close = false;
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < close_deadline {
+        if let Ok(Some(Ok(WsMessage::Close(Some(cf))))) =
+            tokio::time::timeout(Duration::from_secs(2), mobile_ws.next()).await
+            && u16::from(cf.code) == 4401
+        {
+            saw_revoked_close = true;
+            break;
+        }
+    }
+    assert!(
+        saw_revoked_close,
+        "revoked client_only member must receive WS close code 4401"
+    );
+
+    let _ = viewer_ws.close(None).await;
     pc2.shutdown().await;
     pc1.shutdown().await;
 }

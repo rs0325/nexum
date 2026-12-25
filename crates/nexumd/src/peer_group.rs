@@ -244,6 +244,7 @@ struct ActiveInvite {
 struct HubPeerConnection {
     conn_id: u64,
     role: PeerGroupRole,
+    client_only: bool,
     tx: mpsc::Sender<PeerWireFrame>,
     resync_pending: Arc<AtomicBool>,
     resync_notify: Arc<Notify>,
@@ -865,6 +866,7 @@ impl PeerGroupManager {
                     workspace_count: local_ws_count,
                     session_count: local_sess_count,
                     drivers: local_drivers,
+                    client_only: false,
                 });
 
                 for m in stored_members {
@@ -897,6 +899,7 @@ impl PeerGroupManager {
                         workspace_count,
                         session_count,
                         drivers,
+                        client_only: m.is_client_only || m.role == PeerGroupRole::Viewer,
                     });
                 }
                 Ok(result)
@@ -915,6 +918,7 @@ impl PeerGroupManager {
                         workspace_count: local_ws_count,
                         session_count: local_sess_count,
                         drivers: local_drivers,
+                        client_only: false,
                     }]);
                 }
                 let mut list = Vec::with_capacity(synced.len());
@@ -949,6 +953,7 @@ impl PeerGroupManager {
                         workspace_count: local_ws_count,
                         session_count: local_sess_count,
                         drivers: local_drivers,
+                        client_only: false,
                     });
                 }
                 Ok(list)
@@ -1806,6 +1811,7 @@ impl PeerGroupManager {
                     peer_id: join_peer_id.clone(),
                     display_name: local.display_name.clone(),
                     expected_role: Some(PeerGroupRole::Member),
+                    client_only: false,
                 })
                 .send()
                 .await
@@ -2243,18 +2249,20 @@ impl PeerGroupManager {
                     .read()
                     .await
                     .get(target_peer_id)
-                    .map(|c| (c.role, c.tx.clone()));
+                    .map(|c| (c.role, c.client_only, c.tx.clone()));
                 match target {
-                    Some((PeerGroupRole::Viewer, _)) => {
+                    Some((role, client_only, _))
+                        if role == PeerGroupRole::Viewer || client_only =>
+                    {
                         self.pending_rpcs.lock().await.remove(&request_id);
                         return Err(RpcError::new(
                             ErrorCode::PermissionDenied,
                             format!(
-                                "cannot forward peer RPC to read-only viewer peer '{target_peer_id}'"
+                                "cannot forward peer RPC to client-only peer '{target_peer_id}'"
                             ),
                         ));
                     }
-                    Some((_, c_tx)) => c_tx.send(frame).await.is_ok(),
+                    Some((_, _, c_tx)) => c_tx.send(frame).await.is_ok(),
                     None => false,
                 }
             }
@@ -3515,6 +3523,8 @@ pub(crate) struct PeerHealthResponse {
     group_active: bool,
     #[serde(default)]
     supports_viewer_role: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    supports_client_only_member: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     owner_proof: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3534,6 +3544,9 @@ pub(crate) struct PeerJoinRequest {
     /// 登録・消費を行わずに事前拒否するための安全ガード（権限昇格には一切使用しない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_role: Option<PeerGroupRole>,
+    /// クライアント操作専用端末として参加するか（ワークスペース・セッションをホストしない）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    client_only: bool,
 }
 
 impl fmt::Debug for PeerJoinRequest {
@@ -3543,6 +3556,7 @@ impl fmt::Debug for PeerJoinRequest {
             .field("peer_id", &self.peer_id)
             .field("display_name", &self.display_name)
             .field("expected_role", &self.expected_role)
+            .field("client_only", &self.client_only)
             .finish()
     }
 }
@@ -3628,6 +3642,7 @@ pub(crate) async fn handle_peer_health(
         ok: true,
         group_active,
         supports_viewer_role: true,
+        supports_client_only_member: true,
         owner_proof,
         invite_proof,
     })
@@ -3799,6 +3814,7 @@ pub(crate) async fn handle_peer_join(
         peer_id: req.peer_id.clone(),
         display_name,
         role: granted_role,
+        is_client_only: granted_role == PeerGroupRole::Viewer || req.client_only,
         token_hash: Some(token_hash),
         revoked_at_ms: None,
         last_seen_at_ms: Some(now),
@@ -3933,6 +3949,7 @@ async fn handle_hub_peer_ws_connection(
     let peer_id = member.peer_id.clone();
     let peer_name = member.display_name.clone();
     let peer_role = member.role;
+    let peer_client_only = member.is_client_only || member.role == PeerGroupRole::Viewer;
     let conn_id = state.peer_group.allocate_conn_id();
     let (tx, mut rx) = mpsc::channel::<PeerWireFrame>(PEER_WS_TX_CAPACITY);
     let resync_pending = Arc::new(AtomicBool::new(false));
@@ -3948,6 +3965,7 @@ async fn handle_hub_peer_ws_connection(
             HubPeerConnection {
                 conn_id,
                 role: peer_role,
+                client_only: peer_client_only,
                 tx: tx.clone(),
                 resync_pending: Arc::clone(&resync_pending),
                 resync_notify: Arc::clone(&resync_notify),
@@ -4123,6 +4141,7 @@ async fn handle_hub_peer_ws_connection(
                                 &peer_id,
                                 &peer_name,
                                 peer_role,
+                                peer_client_only,
                                 conn_id,
                                 &tx,
                                 frame,
@@ -4254,6 +4273,7 @@ async fn handle_hub_inbound_frame(
     auth_peer_id: &str,
     auth_peer_name: &str,
     auth_role: PeerGroupRole,
+    auth_client_only: bool,
     conn_id: u64,
     reply_tx: &mpsc::Sender<PeerWireFrame>,
     frame: PeerWireFrame,
@@ -4273,10 +4293,10 @@ async fn handle_hub_inbound_frame(
             provider_connections,
             ..
         } => {
-            if auth_role == PeerGroupRole::Viewer {
+            if auth_role == PeerGroupRole::Viewer || auth_client_only {
                 warn!(
                     peer_id = %auth_peer_id,
-                    "hub blocked Snapshot frame from read-only viewer peer"
+                    "hub blocked Snapshot frame from client-only peer"
                 );
                 return;
             }
@@ -4336,10 +4356,10 @@ async fn handle_hub_inbound_frame(
         PeerWireFrame::LocalEvent {
             peer_name, event, ..
         } => {
-            if auth_role == PeerGroupRole::Viewer {
+            if auth_role == PeerGroupRole::Viewer || auth_client_only {
                 warn!(
                     peer_id = %auth_peer_id,
-                    "hub blocked LocalEvent frame from read-only viewer peer"
+                    "hub blocked LocalEvent frame from client-only peer"
                 );
                 return;
             }
@@ -4468,9 +4488,11 @@ async fn handle_hub_inbound_frame(
                     .read()
                     .await
                     .get(&target_peer_id)
-                    .map(|c| (c.role, c.tx.clone()));
+                    .map(|c| (c.role, c.client_only, c.tx.clone()));
                 let target_tx = match target {
-                    Some((PeerGroupRole::Viewer, _)) => {
+                    Some((role, client_only, _))
+                        if role == PeerGroupRole::Viewer || client_only =>
+                    {
                         let _ = reply_tx.try_send(PeerWireFrame::RpcResponse {
                             request_id,
                             from_peer_id: hub_peer_id,
@@ -4479,14 +4501,14 @@ async fn handle_hub_inbound_frame(
                             error: Some(JsonRpcError {
                                 code: ErrorCode::PermissionDenied,
                                 message: format!(
-                                    "cannot relay peer RPC to read-only viewer peer '{target_peer_id}'"
+                                    "cannot relay peer RPC to client-only peer '{target_peer_id}'"
                                 ),
                                 data: None,
                             }),
                         });
                         return;
                     }
-                    Some((_, tx)) => tx,
+                    Some((_, _, tx)) => tx,
                     None => {
                         let _ = reply_tx.try_send(PeerWireFrame::RpcResponse {
                             request_id,
@@ -4576,11 +4598,11 @@ async fn handle_hub_inbound_frame(
             error,
             ..
         } => {
-            if auth_role == PeerGroupRole::Viewer {
+            if auth_role == PeerGroupRole::Viewer || auth_client_only {
                 warn!(
                     peer_id = %auth_peer_id,
                     request_id = %request_id,
-                    "hub blocked RpcResponse frame from read-only viewer peer"
+                    "hub blocked RpcResponse frame from client-only peer"
                 );
                 return;
             }
@@ -4686,14 +4708,14 @@ async fn execute_incoming_peer_rpc(
 // 6. 透過ピア RPC ルーティング用ヘルパー（`rpc.rs` から利用）
 // =============================================================================
 
-/// ワイヤ配信用（`MembersSync` / `POST /api/peer/join` 応答）のメンバー一覧から Viewer を除外する。
+/// ワイヤ配信用（`MembersSync` / `POST /api/peer/join` 応答）のメンバー一覧から Viewer およびクライアント専用端末を除外する。
 ///
 /// 旧バージョンの `Member` PC における `PeerGroupRole` デシリアライズ失敗を防ぎ、
-/// 非 PC の閲覧専用端末を他ピアへ不要露出させないための互換フィルタ。
+/// ワークスペースをホストしない非 PC 端末を他ピアのサイドバー等へ混入させないための互換フィルタ。
 fn filter_members_for_wire(members: Vec<PeerMemberSummary>) -> Vec<PeerMemberSummary> {
     members
         .into_iter()
-        .filter(|m| m.role != PeerGroupRole::Viewer)
+        .filter(|m| m.role != PeerGroupRole::Viewer && !m.client_only)
         .collect()
 }
 
@@ -4952,6 +4974,7 @@ pub(crate) fn is_allowed_peer_rpc_method(method: &str) -> bool {
         "workspace.list"
             | "session.list"
             | "session.events"
+            | "session.search"
             | "worktree.list"
             | "worktree.diff"
             | "driver.list"
@@ -4990,6 +5013,7 @@ pub(crate) fn extract_and_rewrite_peer_rpc_params(
     let target_fields: &[&str] = match method {
         "session.create" => &["workspace_id", "parent_session_id"],
         "session.list"
+        | "session.search"
         | "worktree.list"
         | "worktree.diff"
         | "worktree.create"
@@ -6581,6 +6605,46 @@ mod tests {
         assert_eq!(p_list, "pc2");
         assert_eq!(rw_list["workspace_id"], "ws-1");
 
+        // session.search: アローリスト許可（Viewer は拒否）+ workspace_id 書き換え + hits 再スコープ
+        assert!(is_allowed_peer_rpc_method("session.search"));
+        assert!(!is_viewer_allowed_peer_rpc_method("session.search"));
+        let search_params = Some(json!({
+            "workspace_id": "peer::pc2::ws-1",
+            "query": "needle",
+            "limit": 10
+        }));
+        let (p_search, rw_search) =
+            extract_and_rewrite_peer_rpc_params("session.search", &search_params)
+                .unwrap()
+                .unwrap();
+        assert_eq!(p_search, "pc2");
+        assert_eq!(rw_search["workspace_id"], "ws-1");
+        assert_eq!(rw_search["query"], "needle");
+        let rescoped_search = rescope_peer_rpc_result(
+            "pc2",
+            json!({
+                "hits": [{
+                    "session_id": "sess-dup",
+                    "workspace_id": "ws-1",
+                    "session_title": "Search Target",
+                    "turn_id": "turn-1",
+                    "role": "assistant",
+                    "snippet": "matched needle",
+                    "seq_id": 5,
+                    "created_at_ms": 1_700_000_000_000u64
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            rescoped_search["hits"][0]["session_id"],
+            "peer::pc2::sess-dup"
+        );
+        assert_eq!(
+            rescoped_search["hits"][0]["workspace_id"],
+            "peer::pc2::ws-1"
+        );
+
         // attention.list: workspace_id + session_id
         let att_params = Some(json!({
             "workspace_id": "peer::pc2::ws-1",
@@ -6611,6 +6675,7 @@ mod tests {
             peer_id: "peer-1".to_owned(),
             display_name: "PC".to_owned(),
             expected_role: Some(PeerGroupRole::Member),
+            client_only: false,
         };
         let req_dbg = format!("{req:?}");
         assert!(!req_dbg.contains("secret-invite-code-xyz"));
@@ -7022,7 +7087,7 @@ mod tests {
             })
         );
 
-        // filter_members_for_wire は Viewer を除外し Owner/Member を維持する
+        // filter_members_for_wire は Viewer および client_only 端末を除外し Owner/通常 Member を維持する
         let filtered = filter_members_for_wire(vec![
             PeerMemberSummary {
                 peer_id: "pc-owner".to_owned(),
@@ -7034,6 +7099,7 @@ mod tests {
                 workspace_count: 1,
                 session_count: 1,
                 drivers: Vec::new(),
+                client_only: false,
             },
             PeerMemberSummary {
                 peer_id: "pc-member".to_owned(),
@@ -7045,6 +7111,19 @@ mod tests {
                 workspace_count: 0,
                 session_count: 0,
                 drivers: Vec::new(),
+                client_only: false,
+            },
+            PeerMemberSummary {
+                peer_id: "ios-member".to_owned(),
+                display_name: "Client Member".to_owned(),
+                role: PeerGroupRole::Member,
+                is_self: false,
+                status: PeerMemberStatus::Online,
+                last_seen_at_ms: Some(3),
+                workspace_count: 0,
+                session_count: 0,
+                drivers: Vec::new(),
+                client_only: true,
             },
             PeerMemberSummary {
                 peer_id: "ios-viewer".to_owned(),
@@ -7052,14 +7131,19 @@ mod tests {
                 role: PeerGroupRole::Viewer,
                 is_self: false,
                 status: PeerMemberStatus::Online,
-                last_seen_at_ms: Some(3),
+                last_seen_at_ms: Some(4),
                 workspace_count: 0,
                 session_count: 0,
                 drivers: Vec::new(),
+                client_only: true,
             },
         ]);
         assert_eq!(filtered.len(), 2);
-        assert!(filtered.iter().all(|m| m.role != PeerGroupRole::Viewer));
+        assert!(
+            filtered
+                .iter()
+                .all(|m| m.role != PeerGroupRole::Viewer && !m.client_only)
+        );
 
         // redact_frame_for_viewer は Snapshot の attentions / provider_connections と AttentionUpdated / RpcRequest を落とす
         let sample_attention = AttentionItem {
@@ -7154,6 +7238,7 @@ mod tests {
                 ok: true,
                 group_active: true,
                 supports_viewer_role: true,
+                supports_client_only_member: false,
                 owner_proof: Some(
                     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
                 ),
@@ -7172,6 +7257,7 @@ mod tests {
                 peer_id: "viewer-ios-001".to_owned(),
                 display_name: "Pocket Viewer".to_owned(),
                 expected_role: None,
+                client_only: false,
             },
         );
 
@@ -7197,6 +7283,7 @@ mod tests {
                         workspace_count: 1,
                         session_count: 1,
                         drivers: Vec::new(),
+                        client_only: false,
                     },
                     PeerMemberSummary {
                         peer_id: "peer-member-002".to_owned(),
@@ -7208,6 +7295,7 @@ mod tests {
                         workspace_count: 0,
                         session_count: 0,
                         drivers: Vec::new(),
+                        client_only: false,
                     },
                 ],
                 candidate_urls: vec![
@@ -7246,6 +7334,7 @@ mod tests {
                     workspace_count: 1,
                     session_count: 1,
                     drivers: Vec::new(),
+                    client_only: false,
                 }],
             },
         );
@@ -7713,6 +7802,7 @@ mod tests {
                 HubPeerConnection {
                     conn_id: 1,
                     role: PeerGroupRole::Viewer,
+                    client_only: true,
                     tx: v_tx,
                     resync_pending: Arc::clone(&v_resync),
                     resync_notify: Arc::clone(&v_notify),
@@ -7725,6 +7815,7 @@ mod tests {
                 HubPeerConnection {
                     conn_id: 2,
                     role: PeerGroupRole::Member,
+                    client_only: false,
                     tx: m_tx,
                     resync_pending: Arc::clone(&m_resync),
                     resync_notify: Arc::clone(&m_notify),
@@ -7796,6 +7887,7 @@ mod tests {
                 HubPeerConnection {
                     conn_id: 10,
                     role: PeerGroupRole::Member,
+                    client_only: false,
                     tx,
                     resync_pending: Arc::new(AtomicBool::new(false)),
                     resync_notify: Arc::new(Notify::new()),

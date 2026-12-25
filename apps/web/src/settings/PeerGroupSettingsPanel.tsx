@@ -673,6 +673,11 @@ function MembersCard({
                 <span className="nx-pg-member-name">{member.display_name}</span>
                 {member.is_self && <span className="nx-pg-badge">{t("peerGroup.thisPcBadge")}</span>}
                 <RoleBadge role={member.role} />
+                {member.client_only && member.role === "member" && (
+                  <span className="nx-pg-badge" data-client-only="true">
+                    {t("peerGroup.clientOnlyBadge")}
+                  </span>
+                )}
                 <span className="nx-pg-pill" data-status={member.status}>
                   {t(STATUS_LABELS[member.status])}
                 </span>

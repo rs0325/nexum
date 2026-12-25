@@ -422,7 +422,10 @@ export function Sidebar({
 
   const sessions = useMemo(() => Object.values(sessionMap), [sessionMap]);
   const peerMembers = useMemo(
-    () => (peerGroup?.group ? peerGroup.members.filter((m) => !m.is_self && m.status !== "revoked" && m.role !== "viewer") : []),
+    () =>
+      peerGroup?.group
+        ? peerGroup.members.filter((m) => !m.is_self && m.status !== "revoked" && m.role !== "viewer" && !m.client_only)
+        : [],
     [peerGroup],
   );
   const activePeerIds = useMemo(() => new Set(peerMembers.map((m) => m.peer_id)), [peerMembers]);

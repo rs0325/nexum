@@ -1100,6 +1100,26 @@ describe("Sidebar PC グループ", () => {
     expect(screen.getByRole("tab", { name: /進行中/ }).textContent).toBe("進行中 (5)");
   });
 
+  it("viewer ロールおよび client_only メンバーはサイドバーの接続先 PC 一覧から除外する", async () => {
+    await renderSidebar(
+      {},
+      {
+        peerGroup: peerStatus({
+          members: [
+            member("self", "Main PC", { is_self: true, role: "owner" }),
+            member("peer-a", "Desk PC"),
+            member("peer-viewer", "Pocket Viewer", { role: "viewer", client_only: true }),
+            member("peer-mobile", "Mobile Control", { role: "member", client_only: true }),
+          ],
+        }),
+      },
+    );
+    const section = peerSection()!;
+    expect([...section.querySelectorAll(".nx-sb-peer-member .nx-sb-group-name")].map((el) => el.textContent)).toEqual(["Desk PC"]);
+    expect(within(section).queryByText("Pocket Viewer")).toBeNull();
+    expect(within(section).queryByText("Mobile Control")).toBeNull();
+  });
+
   it("検索語と進行中／完了済みタブで接続先 PC のセッションも絞り込む", async () => {
     await renderSidebar({}, { peerGroup: peerStatus() });
     fireEvent.change(search(), { target: { value: "review" } });
