@@ -1,6 +1,36 @@
 import Foundation
 import Observation
 
+public struct PeerSessionID: Hashable, Sendable {
+    public let peerID: String
+    public let sessionID: String
+
+    public init(peerID: String, sessionID: String) {
+        self.peerID = peerID
+        self.sessionID = sessionID
+    }
+}
+
+public struct PendingAttention: Identifiable {
+    public struct ID: Hashable {
+        let peerID: String
+        let attentionID: String
+    }
+    public let session: PeerSessionID
+    public let item: AttentionItem
+    public var id: ID { ID(peerID: session.peerID, attentionID: item.attentionID) }
+}
+
+public struct PeerSearchHit: Identifiable, Sendable {
+    public struct ID: Hashable {
+        let session: PeerSessionID
+        let seqID: UInt64
+    }
+    public let session: PeerSessionID
+    public let hit: SessionSearchResult.Hit
+    public var id: ID { ID(session: session, seqID: hit.seqID) }
+}
+
 @MainActor @Observable
 public final class PeerDirectoryStore {
     public enum Status: Equatable {
@@ -29,6 +59,83 @@ public final class PeerDirectoryStore {
     private let timelines = NSHashTable<SessionTimelineStore>.weakObjects()
 
     public var canEdit: Bool { role == .member }
+
+    public var onlinePCs: [PeerMemberSummary] {
+        connected ? members.filter { $0.status == "online" } : []
+    }
+
+    public var pendingAttentions: [PendingAttention] {
+        guard canEdit else { return [] }
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+        return onlinePCs.flatMap { pc in
+            (attentions[pc.peerID] ?? []).compactMap { value -> PendingAttention? in
+                guard case .object(let fields) = value, fields["status"]?.string == "pending",
+                      let item = try? decoder.decode(AttentionItem.self, from: encoder.encode(value)) else { return nil }
+                return PendingAttention(session: PeerSessionID(peerID: pc.peerID, sessionID: item.sessionID), item: item)
+            }
+        }.sorted { $0.item.createdAtMs > $1.item.createdAtMs }
+    }
+
+    public func allowsSecret(_ peerID: String) -> Bool {
+        canEdit && status == .connected(https: true) && peerID == group?.ownerPeerID
+    }
+
+    /// 一部の PC が応答しなくても、他の PC の結果を返す。
+    public func search(query: String, peerID: String?, workspaceID: String?) async throws
+        -> (hits: [PeerSearchHit], failures: [String]) {
+        let client = try memberClient()
+        return await withTaskGroup(of: (String, [PeerSearchHit]?).self) { group in
+            for pc in onlinePCs where peerID == nil || peerID == pc.peerID {
+                let id = pc.peerID
+                group.addTask {
+                    let result = try? await client.searchSessions(workspaceID: workspaceID, query: query, peerID: id)
+                    return (pc.displayName, result?.hits.map {
+                        PeerSearchHit(session: PeerSessionID(peerID: id, sessionID: $0.sessionID), hit: $0)
+                    })
+                }
+            }
+            var hits: [PeerSearchHit] = []
+            var failures: [String] = []
+            for await (name, results) in group {
+                if let results { hits += results } else { failures.append(name) }
+            }
+            return (hits.sorted { $0.hit.createdAtMs > $1.hit.createdAtMs }, failures)
+        }
+    }
+
+    public func refreshAttentions() async {
+        guard canEdit, connected else { return }
+        message = nil
+        for pc in onlinePCs {
+            let id = pc.peerID
+            let previous = attentions[id]
+            do {
+                let result = try await memberClient().listAttentions(status: .pending, limit: 1000, peerID: id)
+                // 再取得中に届いた更新を古い一覧で巻き戻さない。
+                guard previous == attentions[id], onlinePCs.contains(where: { $0.peerID == id }) else { continue }
+                attentions[id] = try JSONDecoder().decode([PeerJSON].self, from: JSONEncoder().encode(result.items))
+            } catch {
+                if connected { message = "Inbox を更新できませんでした。再度引き下げてください。" }
+            }
+        }
+    }
+
+    /// decision が nil の場合は回答せずに閉じる。
+    public func respond(_ pending: PendingAttention, decision: AttentionDecision?) async throws {
+        let id = pending.session.peerID
+        let key = pending.item.attentionID
+        let client = try memberClient()
+        if let decision {
+            _ = try await client.resolveAttention(attentionID: key, decision: decision, peerID: id)
+        } else {
+            _ = try await client.dismissAttention(attentionID: key, peerID: id)
+        }
+        attentions[id]?.removeAll {
+            guard case .object(let fields) = $0 else { return false }
+            return fields["attention_id"]?.string == key && fields["status"]?.string == "pending"
+        }
+    }
 
     /// 操作の直前に参加権限と接続状態を確認する。
     public func memberClient() throws -> PeerClient {
