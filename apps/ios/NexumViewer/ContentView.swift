@@ -139,7 +139,6 @@ private struct Workbench: View {
         if let active, let session = store.sessions[active.peerID]?.first(where: { $0.sessionID == active.sessionID }) {
             SessionTimelineView(directory: store, peerID: active.peerID, pcName: store.pcName(active.peerID),
                                 session: session, composing: $composing, openDrawer: openDrawer,
-                                showActions: page == .dock && !drawer && !inspector && !group,
                                 openInspector: { composing = false; inspector = true },
                                 beginAttachment: { resolver.beginAttachment(for: active, active: self.active) },
                                 prompt: $drafts[active])
