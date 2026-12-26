@@ -42,6 +42,30 @@ final class AttentionPayloadFormatterTests: XCTestCase {
         XCTAssertNil(form.response(selected: [:], other: [0: "入力"]))
     }
 
+    func testOptionDecisionRequiresValidAnswer() {
+        let options = [AttentionOption(optionID: "red", label: "赤", description: nil, tone: .neutral)]
+        let decide = AttentionPayloadFormatter.optionDecision
+        XCTAssertNil(decide(nil, options, "", true))
+        XCTAssertNil(decide(nil, options, " \n\t", true))
+        XCTAssertNil(decide("removed", options, "", false))
+        XCTAssertNil(decide(nil, options, "緑", false))
+        guard case .selectOption("red") = decide("red", options, "", false) else {
+            return XCTFail("自由回答が不可でも有効な選択肢は送信できる")
+        }
+    }
+
+    func testOptionDecisionPrefersValidSelectionOverFreeText() {
+        let options = [AttentionOption(optionID: "red", label: "赤", description: nil, tone: .neutral)]
+        for id in [nil, "removed"] {
+            guard case .textResponse("緑") = AttentionPayloadFormatter.optionDecision(
+                selectedOptionID: id, options: options, freeText: " 緑\n", allowsFreeText: true
+            ) else { return XCTFail("有効な選択肢がなければ前後の空白を除いた自由回答を使う") }
+        }
+        guard case .selectOption("red") = AttentionPayloadFormatter.optionDecision(
+            selectedOptionID: "red", options: options, freeText: "緑", allowsFreeText: true
+        ) else { return XCTFail("有効な選択肢を優先する") }
+    }
+
     func testQuestionResponsesMatchWeb() throws {
         let form = try format(#"{"questions":[{"question":"色","options":["赤",{"label":"青"}],"is_multi_select":true},{"question":"理由"}]}"#, question: true)
         XCTAssertEqual(form.questions.first?.options, ["赤", "青"])

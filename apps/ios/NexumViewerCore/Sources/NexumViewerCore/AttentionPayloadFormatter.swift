@@ -20,6 +20,17 @@ public struct AttentionPayloadFormatter {
         return text
     }
 
+    /// 現在も有効な選択肢を優先し、許可された自由回答も空なら nil を返す。
+    public static func optionDecision(selectedOptionID: String?, options: [AttentionOption],
+                                      freeText: String, allowsFreeText: Bool) -> AttentionDecision? {
+        if let selectedOptionID, options.contains(where: { $0.optionID == selectedOptionID }) {
+            return .selectOption(selectedOptionID)
+        }
+        guard allowsFreeText else { return nil }
+        let trimmed = freeText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : .textResponse(trimmed)
+    }
+
     public init(_ item: AttentionItem) {
         typealias Object = [String: Any]
         let data = Data((item.payloadJSON ?? "").utf8)
