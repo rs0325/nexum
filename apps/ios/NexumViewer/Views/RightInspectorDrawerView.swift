@@ -69,7 +69,7 @@ struct RightInspectorDrawerView: View {
                 .scrollContentBackground(.hidden)
                 .background(AppTheme.bg)
                 .disabled(busy || !store.connected)
-                .navigationTitle("インスペクター")
+                .navigationTitle(session.title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     Button("閉じる", systemImage: "xmark", action: close)

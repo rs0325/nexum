@@ -83,43 +83,47 @@ private struct Workbench: View {
                              page: $page, openDrawer: openDrawer, openGroup: { group = true })
             }
         }
-        .accessibilityHidden(drawer || inspector)
-        .allowsHitTesting(!inspector)
+        .accessibilityHidden(drawer)
         .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { drag in
-            if !inspector && drag.startLocation.x < 24 && drag.translation.width > max(44, abs(drag.translation.height)) {
+            if !drawer && !inspector && !group && drag.translation.width > 64 &&
+                drag.translation.width > abs(drag.translation.height) * 1.5 {
                 openDrawer()
             }
         })
         .overlay(alignment: .leading) {
-            if drawer {
-                Color.black.opacity(0.48).ignoresSafeArea().onTapGesture { drawer = false }
-                    .transition(.opacity)
-                GeometryReader { proxy in
-                    SidebarDrawerView(store: store, theme: $theme, active: active, select: select,
-                                      showInbox: { page = .inbox; drawer = false }, close: { drawer = false })
-                        .frame(width: min(380, proxy.size.width * 0.9))
+            ZStack {
+                if drawer {
+                    Color.black.opacity(0.48).ignoresSafeArea().onTapGesture { drawer = false }
+                        .transition(.opacity)
+                    GeometryReader { proxy in
+                        SidebarDrawerView(store: store, theme: $theme, active: active, select: select,
+                                          showInbox: { page = .inbox; drawer = false }, close: { drawer = false })
+                            .frame(width: min(380, proxy.size.width * 0.9))
+                    }
+                    .transition(.move(edge: .leading))
                 }
-                .transition(.move(edge: .leading))
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { drag in
+                if drag.translation.width < -56 && abs(drag.translation.width) > abs(drag.translation.height) * 1.5 {
+                    drawer = false
+                }
+            })
+        }
+        .sheet(isPresented: $inspector) {
+            if store.canEdit, let active,
+               let session = store.sessions[active.peerID]?.first(where: { $0.sessionID == active.sessionID }) {
+                RightInspectorDrawerView(store: store, peerID: active.peerID, session: session,
+                                         title: session.title, close: { inspector = false })
+                    .id(active)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
         }
-        .overlay(alignment: .trailing) {
-            if inspector, store.canEdit, let active,
-               let session = store.sessions[active.peerID]?.first(where: { $0.sessionID == active.sessionID }) {
-                Color.black.opacity(0.48).ignoresSafeArea().onTapGesture { inspector = false }
-                    .transition(.opacity)
-                GeometryReader { proxy in
-                    RightInspectorDrawerView(store: store, peerID: active.peerID, session: session,
-                                             title: session.title, close: { inspector = false })
-                        .id(active)
-                        .frame(width: min(420, proxy.size.width * 0.92))
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .transition(.move(edge: .trailing))
-            }
+        .onChange(of: inspector) {
+            if inspector { dismissKeyboard() }
         }
         .onChange(of: active) { inspector = false }
         .onChange(of: store.canEdit) { inspector = false; page = .dock }
-        .animation(.easeOut(duration: 0.2), value: inspector)
         .animation(.easeOut(duration: 0.2), value: drawer)
         .sheet(isPresented: $group) { GroupStatusSheet(store: store) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboard = true }
@@ -160,7 +164,12 @@ private struct Workbench: View {
 
     private func openDrawer() {
         composing = false
+        dismissKeyboard()
         drawer = true
+    }
+
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
     private func select(_ id: PeerSessionID) {
