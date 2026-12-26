@@ -1,6 +1,12 @@
 import SwiftUI
 import NexumViewerCore
 
+enum KeyboardDismiss {
+    @MainActor static func close() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
 enum AppTheme {
     private static func color(_ dark: Int, _ light: Int, darkAlpha: CGFloat = 1, lightAlpha: CGFloat = 1) -> Color {
         Color(uiColor: UIColor { traits in

@@ -14,18 +14,22 @@ struct AttentionInboxView: View {
             let spaces = store.searchWorkspaces(peerID: nil)
             let items = store.inboxItems(includeHistory: history, workspace: workspace)
             VStack(spacing: 8) {
-                Picker("対応状況", selection: $history) {
-                    Text("未対応").tag(false)
-                    Text("すべて").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                Picker("ワークスペース", selection: $workspace) {
-                    Text("全ワークスペース").tag(PeerWorkspaceID?.none)
-                    ForEach(spaces.sorted(by: { $0.value < $1.value }), id: \.key) { id, label in
-                        Text(label).tag(Optional(id))
+                VStack(spacing: 8) {
+                    Picker("対応状況", selection: $history) {
+                        Text("未対応").tag(false)
+                        Text("すべて").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal)
+                    Picker("ワークスペース", selection: $workspace) {
+                        Text("全ワークスペース").tag(PeerWorkspaceID?.none)
+                        ForEach(spaces.sorted(by: { $0.value < $1.value }), id: \.key) { id, label in
+                            Text(label).tag(Optional(id))
+                        }
                     }
                 }
+                .contentShape(Rectangle())
+                .onTapGesture { KeyboardDismiss.close() }
                 List(items) { pending in
                     VStack(alignment: .leading, spacing: 12) {
                         Button { select(pending.session) } label: {
@@ -51,6 +55,7 @@ struct AttentionInboxView: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollDismissesKeyboard(.interactively)
                 .scrollContentBackground(.hidden)
                 .refreshable { await store.refreshAttentions(includeHistory: history) }
             }

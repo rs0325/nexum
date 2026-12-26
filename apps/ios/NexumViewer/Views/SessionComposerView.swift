@@ -109,6 +109,14 @@ struct SessionComposerView: View {
         .padding(10)
         .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 18))
         .overlay { RoundedRectangle(cornerRadius: 18).stroke(AppTheme.borderStrong) }
+        .scrollDismissesKeyboard(.interactively)
+        .simultaneousGesture(DragGesture(minimumDistance: 12, coordinateSpace: .local).onChanged { value in
+            if composing.wrappedValue && value.translation.height > 24 &&
+                value.translation.height > abs(value.translation.width) * 1.2 {
+                composing.wrappedValue = false
+                KeyboardDismiss.close()
+            }
+        })
         .padding(.horizontal, 10)
         .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
         .sheet(isPresented: $choosingModel) {
