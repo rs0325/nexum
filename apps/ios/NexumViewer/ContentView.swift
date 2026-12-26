@@ -45,6 +45,8 @@ private struct Workbench: View {
     @State private var drafts = PromptDrafts()
     @State private var page = WorkbenchPage.dock
     @State private var drawer = false
+    @State private var history = false
+    @State private var inspector = false
     @State private var group = false
     @State private var keyboard = false
     @FocusState private var composing: Bool
@@ -68,9 +70,10 @@ private struct Workbench: View {
                 if inbox {
                     VStack(spacing: 0) {
                         TopBar(title: "Inbox", openDrawer: openDrawer) {
-                            Button("更新", systemImage: "arrow.clockwise") { Task { await store.refreshAttentions() } }
+                            Button("更新", systemImage: "arrow.clockwise") { Task { await store.refreshAttentions(includeHistory: history) } }
                         }
-                        AttentionInboxView(store: store, select: select)
+                        AttentionInboxView(store: store, select: select, history: $history)
+                            .disabled(drawer || group)
                     }
                 }
             }
@@ -80,9 +83,10 @@ private struct Workbench: View {
                              page: $page, openDrawer: openDrawer, openGroup: { group = true })
             }
         }
-        .accessibilityHidden(drawer)
+        .accessibilityHidden(drawer || inspector)
+        .allowsHitTesting(!inspector)
         .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { drag in
-            if drag.startLocation.x < 24 && drag.translation.width > max(44, abs(drag.translation.height)) {
+            if !inspector && drag.startLocation.x < 24 && drag.translation.width > max(44, abs(drag.translation.height)) {
                 openDrawer()
             }
         })
@@ -98,6 +102,24 @@ private struct Workbench: View {
                 .transition(.move(edge: .leading))
             }
         }
+        .overlay(alignment: .trailing) {
+            if inspector, store.canEdit, let active,
+               let session = store.sessions[active.peerID]?.first(where: { $0.sessionID == active.sessionID }) {
+                Color.black.opacity(0.48).ignoresSafeArea().onTapGesture { inspector = false }
+                    .transition(.opacity)
+                GeometryReader { proxy in
+                    RightInspectorDrawerView(store: store, peerID: active.peerID, session: session,
+                                             title: session.title, close: { inspector = false })
+                        .id(active)
+                        .frame(width: min(420, proxy.size.width * 0.92))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .transition(.move(edge: .trailing))
+            }
+        }
+        .onChange(of: active) { inspector = false }
+        .onChange(of: store.canEdit) { inspector = false; page = .dock }
+        .animation(.easeOut(duration: 0.2), value: inspector)
         .animation(.easeOut(duration: 0.2), value: drawer)
         .sheet(isPresented: $group) { GroupStatusSheet(store: store) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboard = true }
@@ -116,7 +138,11 @@ private struct Workbench: View {
     @ViewBuilder private var dock: some View {
         if let active, let session = store.sessions[active.peerID]?.first(where: { $0.sessionID == active.sessionID }) {
             SessionTimelineView(directory: store, peerID: active.peerID, pcName: store.pcName(active.peerID),
-                                session: session, composing: $composing, openDrawer: openDrawer, prompt: $drafts[active])
+                                session: session, composing: $composing, openDrawer: openDrawer,
+                                showActions: page == .dock && !drawer && !inspector && !group,
+                                openInspector: { composing = false; inspector = true },
+                                beginAttachment: { resolver.beginAttachment(for: active, active: self.active) },
+                                prompt: $drafts[active])
                 .id(PeerSessionID(peerID: active.peerID, sessionID: active.sessionID))
         } else {
             VStack(spacing: 0) {

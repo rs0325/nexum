@@ -8,15 +8,21 @@ private actor DirectorySocket: PeerSocket {
     private(set) var eventParams: [PeerJSON] = []
     private(set) var rpcParams: [String: PeerJSON] = [:]
     private var rpcResults: [String: PeerJSON] = [:]
+    private var inboxHistory: PeerJSON?
+    private var beforeHistory: (@MainActor @Sendable () throws -> Void)?
     private(set) var responses: [PeerWireFrame] = []
     var failure: JsonRpcError?
 
     func setFailure(_ error: JsonRpcError) { failure = error }
     func setResults(_ results: [String: PeerJSON]) { rpcResults = results }
+    func setInboxHistory(_ result: PeerJSON, beforeReply: (@MainActor @Sendable () throws -> Void)? = nil) {
+        inboxHistory = result
+        beforeHistory = beforeReply
+    }
 
     func push(_ json: String) { stream.continuation.yield(Data(json.utf8)) }
 
-    func send(_ data: Data) throws {
+    func send(_ data: Data) async throws {
         let frame = try JSONDecoder().decode(PeerWireFrame.self, from: data)
         if frame.kind == "rpc_response" { responses.append(frame); return }
         let fields = frame.fields
@@ -35,7 +41,11 @@ private actor DirectorySocket: PeerSocket {
         }
         let key = method == "workspace.list" ? "workspaces" : "sessions"
         let result: PeerJSON
-        if let override = rpcResults[method] {
+        if method == "attention.list", case .object(let params) = fields["params"],
+           params["status"] == nil, let inboxHistory {
+            try await beforeHistory?()
+            result = inboxHistory
+        } else if let override = rpcResults[method] {
             result = override
         } else if method == "session.events", let params = fields["params"] {
             eventParams.append(params)
@@ -319,6 +329,68 @@ final class PeerDirectoryStoreTests: XCTestCase {
         let event = #"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"attention_updated","item":\#(resolved)}}"#
         try store.apply(JSONDecoder().decode(PeerWireFrame.self, from: Data(event.utf8)))
         XCTAssertEqual(store.pendingAttentions.map(\.session.peerID), ["owner"])
+        XCTAssertEqual(store.inboxItems(includeHistory: true, workspace: child).map(\.item.status), [.resolved])
+        XCTAssertEqual(store.inboxItems(includeHistory: true, workspace: owner).map(\.item.status), [.pending])
+        XCTAssertTrue(store.inboxItems(workspace: child).isEmpty)
+        let past = resolved.replacingOccurrences(of: #""attention_id":"a""#, with: #""attention_id":"b""#)
+        let history = #"{"items":[\#(past)]}"#
+        await socket.setInboxHistory(try JSONDecoder().decode(PeerJSON.self, from: Data(history.utf8)))
+        await store.refreshAttentions(includeHistory: true)
+        XCTAssertEqual(Set(store.pendingAttentions.map(\.session)), keys)
+        XCTAssertEqual(Set(store.inboxItems(includeHistory: true, workspace: child).map(\.item.attentionID)), ["a", "b"])
+        await client.disconnect()
+    }
+
+    private func inboxItem(_ id: String, _ status: String) -> String {
+        #"{"attention_id":"\#(id)","workspace_id":"w","session_id":"s","kind":"tool_approval","status":"\#(status)","title":"承認","options":[],"blocked_downstream_count":0,"created_at_ms":1}"#
+    }
+
+    private func connectedInbox(_ socket: DirectorySocket) async throws -> (PeerDirectoryStore, PeerClient) {
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(role: "member", activeSocket: socket, clientOnlyMember: true))
+        let store = PeerDirectoryStore(client: client)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.connected }
+        try store.apply(JSONDecoder().decode(PeerWireFrame.self, from: Data(members.utf8)))
+        let pending = #"{"items":[\#(inboxItem("a", "pending"))]}"#
+        await socket.setResults(["attention.list": try JSONDecoder().decode(PeerJSON.self, from: Data(pending.utf8))])
+        return (store, client)
+    }
+
+    func testSnapshotRestoresHistoryOnlyWhileAllIsVisible() async throws {
+        let socket = DirectorySocket()
+        let (store, client) = try await connectedInbox(socket)
+        let history = #"{"items":[\#(inboxItem("past", "resolved"))]}"#
+        await socket.setInboxHistory(try JSONDecoder().decode(PeerJSON.self, from: Data(history.utf8)))
+        store.inboxHistoryVisible = true
+        await store.refreshAttentions(includeHistory: true)
+        XCTAssertEqual(store.inboxItems(includeHistory: true).count, 2)
+        let frame = try JSONDecoder().decode(PeerWireFrame.self, from: Data(snapshot.utf8))
+        try store.apply(frame)
+        try await waitUntil { store.inboxItems(includeHistory: true).count == 2 }
+        XCTAssertEqual(store.pendingAttentions.map(\.item.attentionID), ["a"])
+        store.inboxHistoryVisible = false
+        try store.apply(frame)
+        XCTAssertTrue(store.inboxItems(includeHistory: true).isEmpty)
+        await client.disconnect()
+    }
+
+    func testHistoryMergesUpdatesAndNewItemsDuringFetch() async throws {
+        let socket = DirectorySocket()
+        let (store, client) = try await connectedInbox(socket)
+        let history = #"{"items":[\#(inboxItem("past", "resolved")),\#(inboxItem("a", "pending"))]}"#
+        let events = try [inboxItem("a", "resolved"), inboxItem("new", "pending")].map { item in
+            let json = #"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"attention_updated","item":\#(item)}}"#
+            return try JSONDecoder().decode(PeerWireFrame.self, from: Data(json.utf8))
+        }
+        await socket.setInboxHistory(try JSONDecoder().decode(PeerJSON.self, from: Data(history.utf8))) {
+            for event in events { try store.apply(event) }
+        }
+        await store.refreshAttentions(includeHistory: true)
+        let all = store.inboxItems(includeHistory: true)
+        XCTAssertEqual(all.map(\.item.attentionID).sorted(), ["a", "new", "past"])
+        XCTAssertEqual(all.first { $0.item.attentionID == "a" }?.item.status, .resolved)
+        XCTAssertEqual(store.pendingAttentions.map(\.item.attentionID), ["new"])
         await client.disconnect()
     }
 

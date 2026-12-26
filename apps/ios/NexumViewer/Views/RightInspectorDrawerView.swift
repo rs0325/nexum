@@ -1,22 +1,46 @@
 import SwiftUI
 import NexumViewerCore
 
-struct SessionSettingsSheet: View {
+struct RightInspectorDrawerView: View {
     let store: PeerDirectoryStore
     let peerID: String
     let session: ViewerSessionSummary
-    @State var options: SessionOptions
+    @State var title: String
+    let close: () -> Void
     @State private var confirming = false
     @State private var busy = false
     @State private var failure: String?
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             if store.canEdit {
                 Form {
-                    SessionOptionFields(options: $options, catalog: store.catalog(peerID), canSwitch: session.canSwitchDriver)
-                    Section {
+                    if let space = store.workspaces[peerID]?.first(where: { $0.workspaceID == session.workspaceID }) {
+                        Section(space.name) {
+                            if space.isScratch != true {
+                                NavigationLink {
+                                    WorkspaceFilesView(store: store, peerID: peerID, workspaceID: space.workspaceID,
+                                                       sessionID: session.sessionID)
+                                } label: { Label("ファイル", systemImage: "folder") }
+                            }
+                            if space.isGitRepo {
+                                NavigationLink {
+                                    WorktreeDiffView(store: store, peerID: peerID, workspaceID: space.workspaceID)
+                                } label: { Label("Worktree と差分", systemImage: "arrow.triangle.branch") }
+                            }
+                        }
+                    }
+                    Section("セッション") {
+                        TextField("タイトル", text: $title)
+                        Button("タイトルを変更") {
+                            perform {
+                                var params = SessionUpdateParams(sessionID: session.sessionID)
+                                params.title = title
+                                _ = try await store.memberClient().updateSession(params, peerID: peerID)
+                                await store.refresh(peerID: peerID)
+                            }
+                        }
+                        .disabled(title == session.title || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         Button("停止") {
                             perform {
                                 _ = try await store.memberClient().stopSession(sessionID: session.sessionID, peerID: peerID)
@@ -42,16 +66,14 @@ struct SessionSettingsSheet: View {
                     }
                     if let failure { Text(failure).foregroundStyle(.red) }
                 }
-                .navigationTitle("セッション設定")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("保存") { perform { try await save() } }
-                            .disabled(options.driver != session.driverID && !session.canSwitchDriver)
-                    }
-                }
+                .scrollContentBackground(.hidden)
+                .background(AppTheme.bg)
                 .disabled(busy || !store.connected)
-                .interactiveDismissDisabled(busy)
+                .navigationTitle("インスペクター")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    Button("閉じる", systemImage: "xmark", action: close)
+                }
             }
         }
     }
@@ -63,35 +85,8 @@ struct SessionSettingsSheet: View {
             defer { busy = false }
             do {
                 try await operation()
-                dismiss()
+                close()
             } catch { failure = sessionErrorMessage(error) }
         }
-    }
-
-    private func save() async throws {
-        var params = options.modelUpdate(for: session)
-        if options.title != session.title { params.title = options.title }
-        params.updatePermissionMode = options.permission?.rawValue != session.permissionMode
-        params.permissionMode = options.permission
-        _ = try await store.memberClient().updateSession(params, peerID: peerID)
-        await store.refresh(peerID: peerID)
-    }
-}
-
-extension ViewerSessionSummary {
-    var canSwitchDriver: Bool {
-        status == "idle" && driverID != "system" && !driverID.hasPrefix("import:")
-    }
-}
-
-extension SessionOptions {
-    func modelUpdate(for session: ViewerSessionSummary) -> SessionUpdateParams {
-        var params = SessionUpdateParams(sessionID: session.sessionID)
-        if driver != session.driverID { params.driverID = driver }
-        params.updateModel = model != session.modelOverride
-        params.modelOverride = model
-        params.updateReasoningEffort = effort != session.reasoningEffort
-        params.reasoningEffort = effort
-        return params
     }
 }

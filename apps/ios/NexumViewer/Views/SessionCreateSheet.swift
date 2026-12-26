@@ -189,3 +189,21 @@ struct SessionCreateSheet: View {
         } catch { failure = sessionErrorMessage(error) }
     }
 }
+
+extension ViewerSessionSummary {
+    var canSwitchDriver: Bool {
+        status == "idle" && driverID != "system" && !driverID.hasPrefix("import:")
+    }
+}
+
+extension SessionOptions {
+    func modelUpdate(for session: ViewerSessionSummary) -> SessionUpdateParams {
+        var params = SessionUpdateParams(sessionID: session.sessionID)
+        if driver != session.driverID { params.driverID = driver }
+        params.updateModel = model != session.modelOverride
+        params.modelOverride = model
+        params.updateReasoningEffort = effort != session.reasoningEffort
+        params.reasoningEffort = effort
+        return params
+    }
+}

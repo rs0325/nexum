@@ -9,6 +9,7 @@ struct SessionComposerView: View {
     let session: ViewerSessionSummary
     let supportsSteer: Bool
     let composing: FocusState<Bool>.Binding
+    let beginAttachment: () -> Void
     @Binding var prompt: String
     @State private var choosingPhoto = false
     @State private var choosingModel = false
@@ -59,8 +60,14 @@ struct SessionComposerView: View {
                 .padding(.vertical, 6)
             HStack(spacing: 8) {
                 Menu {
-                    Button("写真", systemImage: "photo") { choosingPhoto = true }
-                    Button("ファイル", systemImage: "paperclip") { importing = true }
+                    Button("写真", systemImage: "photo") {
+                        beginAttachment()
+                        choosingPhoto = true
+                    }
+                    Button("ファイル", systemImage: "paperclip") {
+                        beginAttachment()
+                        importing = true
+                    }
                 } label: {
                     Label("添付", systemImage: "plus.circle").labelStyle(.iconOnly)
                 }
@@ -254,6 +261,7 @@ struct SessionComposerView: View {
     }
 
     private func stage(_ file: AttachmentStagingHelper) async throws {
+        beginAttachment()
         try AttachmentLimit.check(file.data.count)
         let item = try await store.memberClient().stageAttachment(
             sessionID: session.sessionID, fileName: file.name, mimeType: file.mime,

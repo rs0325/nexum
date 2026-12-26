@@ -5,41 +5,75 @@ struct WorkspaceFilesView: View {
     let store: PeerDirectoryStore
     let peerID: String
     let workspaceID: String
-    var path: String? = nil
-    @State private var listing: FsListDirResult?
-    @State private var failure: String?
+    var sessionID: String? = nil
+    @State private var filter = ""
+    @State private var revision = 0
 
     var body: some View {
         if store.canEdit {
             List {
-                if let failure { Text(failure).foregroundStyle(.red) }
-                if let listing {
-                    if listing.truncated { Text("一覧の一部のみ表示しています。").foregroundStyle(.orange) }
-                    if listing.entries.isEmpty { Text("空のフォルダです") }
-                    ForEach(listing.entries, id: \.path) { entry in
-                        NavigationLink {
-                            if entry.kind == .directory {
-                                WorkspaceFilesView(store: store, peerID: peerID, workspaceID: workspaceID, path: entry.path)
-                            } else {
-                                FileContentView(store: store, peerID: peerID, workspaceID: workspaceID, path: entry.path)
-                            }
-                        } label: {
-                            Label(entry.name, systemImage: entry.kind == .directory ? "folder" : "doc")
-                                .foregroundStyle(AppTheme.file(FileKind(path: entry.name, isDirectory: entry.kind == .directory)))
-                        }
-                    }
-                } else if failure == nil { ProgressView() }
+                Directory(store: store, peerID: peerID, workspaceID: workspaceID, sessionID: sessionID,
+                          path: nil, filter: filter)
+                    .id(revision)
             }
-            .navigationTitle(path == nil ? "ファイル" : listing?.relativePath ?? "フォルダ")
-            .task { await load() }
-            .refreshable { await load() }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(AppTheme.surface)
+            .searchable(text: $filter, prompt: "ファイル名で絞り込み")
+            .navigationTitle("ファイル")
+            .refreshable { revision += 1 }
         }
+    }
+}
+
+private struct Directory: View {
+    let store: PeerDirectoryStore
+    let peerID: String
+    let workspaceID: String
+    let sessionID: String?
+    let path: String?
+    let filter: String
+    @State private var listing: FsListDirResult?
+    @State private var expanded: Set<String> = []
+    @State private var failure: String?
+
+    var body: some View {
+        Group {
+            if let failure { Text(failure).foregroundStyle(AppTheme.error) }
+            else if let listing {
+                if listing.truncated { Text("一覧の一部のみ表示しています。").foregroundStyle(AppTheme.attention) }
+                if listing.entries.isEmpty { Text("空のフォルダです").foregroundStyle(AppTheme.textMuted) }
+                ForEach(listing.entries, id: \.path) { entry in
+                    let folder = entry.kind == .directory
+                    let label = Label(entry.name, systemImage: folder ? "folder" : "doc")
+                        .foregroundStyle(AppTheme.file(FileKind(path: entry.name, isDirectory: folder)))
+                    if folder {
+                        let open = expanded.contains(entry.path)
+                        DisclosureGroup(isExpanded: Binding(get: { expanded.contains(entry.path) }, set: { value in
+                            if value { expanded.insert(entry.path) } else { expanded.remove(entry.path) }
+                        })) {
+                            if open {
+                                Directory(store: store, peerID: peerID, workspaceID: workspaceID,
+                                          sessionID: sessionID, path: entry.path, filter: filter)
+                            }
+                        } label: { label }
+                    } else if filter.isEmpty || entry.name.localizedCaseInsensitiveContains(filter) {
+                        FilePreviewButton(store: store, peerID: peerID, workspaceID: workspaceID,
+                                          path: entry.path, sessionID: sessionID) { label }
+                    }
+                }
+            } else {
+                ProgressView().task { await load() }
+            }
+        }
+        .listRowBackground(AppTheme.surface)
     }
 
     private func load() async {
-        failure = nil
+        guard listing == nil, store.canEdit else { return }
         do {
-            listing = try await store.memberClient().listDirectory(workspaceID: workspaceID, path: path, peerID: peerID)
+            listing = try await store.memberClient().listDirectory(workspaceID: workspaceID, sessionID: sessionID,
+                                                                   path: path, peerID: peerID)
         } catch { failure = FilePreview.errorMessage(error) }
     }
 }
