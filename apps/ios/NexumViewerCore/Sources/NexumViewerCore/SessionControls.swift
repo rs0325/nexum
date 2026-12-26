@@ -35,6 +35,11 @@ public struct ActiveSessionResolver {
         preferred = id
     }
 
+    /// 写真の読み込み中に会話が切り替わっていたら、元の会話を再選択しない。
+    public mutating func beginAttachment(for session: PeerSessionID, active: PeerSessionID?) {
+        if session == active { select(session) }
+    }
+
     /// 他の PC の Snapshot が先に届いても、選択先の一覧が確定するまで復元候補を保持する。
     public mutating func resolve(_ sessions: [String: [ViewerSessionSummary]]) -> PeerSessionID? {
         if let preferred, let items = sessions[preferred.peerID] {

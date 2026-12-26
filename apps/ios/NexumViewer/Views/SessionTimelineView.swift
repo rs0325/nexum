@@ -8,9 +8,11 @@ struct SessionTimelineView: View {
     let session: ViewerSessionSummary
     let composing: FocusState<Bool>.Binding
     let openDrawer: () -> Void
+    let showActions: Bool
+    let openInspector: () -> Void
+    let beginAttachment: () -> Void
     @Binding var prompt: String
     @State private var timeline: SessionTimelineStore?
-    @State private var settings = false
     @State private var following = true
 
     var body: some View {
@@ -20,7 +22,7 @@ struct SessionTimelineView: View {
             TopBar(title: session.title, subtitle: pcName, openDrawer: openDrawer) {
                 SessionStatusBadge(status: session.status, blocking: pending.contains { SessionTone.blocksTurn($0.item) })
                 if directory.canEdit {
-                    Button("セッション設定", systemImage: "slider.horizontal.3") { settings = true }
+                    Button("インスペクター", systemImage: "sidebar.right", action: openInspector)
                 }
                 if let timeline {
                     if timeline.isResyncing {
@@ -33,7 +35,7 @@ struct SessionTimelineView: View {
                     }
                 }
             }
-            if !pending.isEmpty {
+            if showActions && directory.canEdit && !pending.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading) {
                         ForEach(pending) { item in
@@ -77,16 +79,12 @@ struct SessionTimelineView: View {
                     }
                     let driver = directory.catalog(peerID).drivers.first { $0.driverID == session.driverID }
                     SessionComposerView(store: directory, timeline: timeline, peerID: peerID, session: session,
-                                        supportsSteer: driver?.capabilities.supportsMidTurnSteer == true, composing: composing, prompt: $prompt)
+                                        supportsSteer: driver?.capabilities.supportsMidTurnSteer == true,
+                                        composing: composing, beginAttachment: beginAttachment, prompt: $prompt)
                 }
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        .sheet(isPresented: $settings) {
-            if directory.canEdit {
-                SessionSettingsSheet(store: directory, peerID: peerID, session: session, options: SessionOptions(session))
-            }
-        }
         .task {
             let store = directory.openTimeline(peerID: peerID, sessionID: session.sessionID)
             timeline = store

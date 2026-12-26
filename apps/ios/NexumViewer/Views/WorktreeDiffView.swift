@@ -9,6 +9,7 @@ struct WorktreeDiffView: View {
     @State private var branch = ""
     @State private var createBranch = true
     @State private var base = ""
+    @State private var selected: WorktreeInfo?
     @State private var deleting: WorktreeInfo?
     @State private var busy = false
     @State private var failure: String?
@@ -20,9 +21,7 @@ struct WorktreeDiffView: View {
                 if let failure { Text(failure).foregroundStyle(.red) }
                 Section("差分を開く") {
                     ForEach(trees, id: \.path) { tree in
-                        NavigationLink {
-                            DiffView(store: store, peerID: peerID, workspaceID: workspaceID, tree: tree)
-                        } label: {
+                        Button { selected = tree } label: {
                             VStack(alignment: .leading) {
                                 Text(tree.branch ?? "分離 HEAD")
                                 Text(tree.path).font(.caption).foregroundStyle(.secondary)
@@ -45,7 +44,19 @@ struct WorktreeDiffView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             }
+            .scrollContentBackground(.hidden)
+            .background(AppTheme.bg)
             .disabled(busy)
+            .sheet(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
+                if store.canEdit, let selected {
+                    NavigationStack {
+                        DiffView(store: store, peerID: peerID, workspaceID: workspaceID, tree: selected)
+                            .toolbar {
+                                Button("閉じる", systemImage: "xmark") { self.selected = nil }
+                            }
+                    }
+                }
+            }
             .navigationTitle("Worktree と差分")
             .confirmationDialog("Worktree「\(deleting?.path ?? "")」を削除しますか？",
                                 isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
@@ -108,19 +119,19 @@ private struct DiffView: View {
                     Section("Unified Diff") {
                         ForEach(lines.indices, id: \.self) { index in
                             let line = lines[index]
-                            let color = color(for: line.kind)
-                            Text(verbatim: line.text)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(color)
+                            DiffLine(line: line)
                                 .listRowBackground(line.kind == .addition ? AppTheme.diffAddBg :
-                                    line.kind == .deletion ? AppTheme.diffDelBg : Color.clear)
+                                    line.kind == .deletion ? AppTheme.diffDelBg : AppTheme.surface)
                                 .listRowSeparator(.hidden)
-                                .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
+                                .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8))
                         }
                     }
                     .environment(\.defaultMinListRowHeight, 0)
                 } else { ProgressView() }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(AppTheme.bg)
             .navigationTitle(tree.branch ?? "差分")
             .task(id: staged) {
                 failure = nil
@@ -138,13 +149,42 @@ private struct DiffView: View {
         }
     }
 
+}
+
+private struct DiffLine: View {
+    let line: UnifiedDiffParser.Line
+
+    var body: some View {
+        let added = line.kind == .addition
+        let removed = line.kind == .deletion
+        let changed = added || removed
+        let color = color(for: line.kind)
+        HStack(alignment: .top, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(line.oldLineNumber.map { String($0) } ?? "").frame(minWidth: 40, alignment: .trailing)
+                Text(line.newLineNumber.map { String($0) } ?? "").frame(minWidth: 40, alignment: .trailing)
+            }
+            .foregroundStyle(AppTheme.textMuted)
+            .background(added ? AppTheme.diffAddGutter : removed ? AppTheme.diffDelGutter : Color.clear)
+            Text(added ? "+" : removed ? "-" : " ").bold().foregroundStyle(color)
+            Text(verbatim: changed || line.kind == .context ? String(line.text.dropFirst()) : line.text)
+                .foregroundStyle(changed ? AppTheme.text : color)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(.caption, design: .monospaced))
+        .padding(.leading, 4)
+        .overlay(alignment: .leading) {
+            if changed { Rectangle().fill(color).frame(width: 3) }
+        }
+    }
+
     private func color(for kind: UnifiedDiffParser.Line.Kind) -> Color {
         switch kind {
         case .addition: AppTheme.diffAddSign
         case .deletion: AppTheme.diffDelSign
         case .context: .primary
         case .header: .secondary
-        case .hunk: .blue
+        case .hunk: AppTheme.running
         }
     }
 }

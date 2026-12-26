@@ -37,7 +37,7 @@
   B00000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPreviewView.swift; sourceTree = "<group>"; };
   B00000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorktreeDiffView.swift; sourceTree = "<group>"; };
   B00000000000000000000017 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileNavBar.swift; sourceTree = "<group>"; };
-  B0000000000000000000000E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionSettingsSheet.swift; sourceTree = "<group>"; };
+  B0000000000000000000000E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RightInspectorDrawerView.swift; sourceTree = "<group>"; };
   B0000000000000000000000D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionCreateSheet.swift; sourceTree = "<group>"; };
   B0000000000000000000000C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionComposerView.swift; sourceTree = "<group>"; };
   A00000000000000000000001 = {isa = PBXBuildFile; fileRef = B00000000000000000000001; };

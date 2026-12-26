@@ -23,6 +23,26 @@ final class FilePreviewTests: XCTestCase {
         XCTAssertTrue(UnifiedDiffParser.parse("").isEmpty)
     }
 
+    func testDiffLineNumbersResetAtHunks() {
+        let lines = UnifiedDiffParser.parse("""
+        @@ -7,3 +20,3 @@ func
+         a
+        -old
+        \\ No newline at end of file
+        +new
+         b
+        @@ -10 +23 @@
+        -x
+        +y
+        diff --git a/b b/b
+        @@ -0,0 +1,2 @@
+        +first
+        +last
+        """)
+        XCTAssertEqual(lines.map(\.oldLineNumber), [nil, 7, 8, nil, nil, 9, nil, 10, nil, nil, nil, nil, nil])
+        XCTAssertEqual(lines.map(\.newLineNumber), [nil, 20, nil, nil, 21, 22, nil, nil, 23, nil, nil, 1, 2])
+    }
+
     func testTruncatedTextAndBinary() {
         let text = FsReadFileResult(resolvedPath: "a", relativePath: "a", rootPath: ".", fileName: "a",
                                     mimeType: nil, byteLength: 2_097_153, isBinary: false, truncated: true,

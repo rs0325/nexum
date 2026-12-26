@@ -50,6 +50,21 @@ final class SessionControlsTests: XCTestCase {
         XCTAssertNil(resolver.resolve(["a": [], "b": []]))
     }
 
+    func testAttachmentPinsAutomaticSelectionBeforeAndAfterDeletion() throws {
+        var resolver = ActiveSessionResolver()
+        let idle = try session("same", 1)
+        let running = try session("same", 2, "running")
+        let initial = try XCTUnwrap(resolver.resolve(["a": [idle]]))
+        resolver.beginAttachment(for: initial, active: initial)
+        XCTAssertEqual(resolver.resolve(["a": [idle], "b": [running]]), initial)
+
+        let replacement = try XCTUnwrap(resolver.resolve(["a": [], "b": [idle]]))
+        XCTAssertEqual(replacement.peerID, "b")
+        resolver.beginAttachment(for: replacement, active: replacement)
+        resolver.beginAttachment(for: initial, active: replacement)
+        XCTAssertEqual(resolver.resolve(["a": [running], "b": [idle]]), replacement)
+    }
+
     func testFileKinds() {
         let examples: [FileKind: String] = [
             .directory: "src/", .rust: "src/lib.rs#L10-L20", .typescript: "App.TSX?raw",

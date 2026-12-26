@@ -34,11 +34,9 @@ struct RichMessageBlockView: View {
                 Thumbnail(store: store, peerID: peerID, session: session, path: path)
                     .id(path)
             }
-            NavigationLink {
-                FileContentView(store: store, peerID: peerID, workspaceID: session.workspaceID,
-                                path: path, sessionID: session.sessionID)
-            } label: { chip }
-        } else {
+            FilePreviewButton(store: store, peerID: peerID, workspaceID: session.workspaceID,
+                              path: path, sessionID: session.sessionID) { chip }
+        } else if store.canEdit {
             chip
         }
     }
@@ -122,20 +120,24 @@ private struct CodeBlock: View {
     }
 
     nonisolated private static func highlight(_ text: String) async -> AttributedString? {
-        let tokens = CodeTokenizer.tokens(text)
-        guard !tokens.isEmpty else { return nil }
-        let result = NSMutableAttributedString(string: text)
-        for token in tokens {
-            if Task.isCancelled { return nil }
-            let color: Color = switch token.kind {
-            case .keyword: AppTheme.Syntax.keyword
-            case .string: AppTheme.Syntax.string
-            case .comment: AppTheme.Syntax.comment
-            case .number: AppTheme.Syntax.number
-            case .function: AppTheme.Syntax.function
-            }
-            result.addAttribute(.foregroundColor, value: UIColor(color), range: token.range)
-        }
-        return AttributedString(result)
+        highlightedCode(text)
     }
+}
+
+nonisolated func highlightedCode(_ text: String) -> AttributedString? {
+    let tokens = CodeTokenizer.tokens(text)
+    guard !tokens.isEmpty else { return nil }
+    let result = NSMutableAttributedString(string: text)
+    for token in tokens {
+        if Task.isCancelled { return nil }
+        let color: Color = switch token.kind {
+        case .keyword: AppTheme.Syntax.keyword
+        case .string: AppTheme.Syntax.string
+        case .comment: AppTheme.Syntax.comment
+        case .number: AppTheme.Syntax.number
+        case .function: AppTheme.Syntax.function
+        }
+        result.addAttribute(.foregroundColor, value: UIColor(color), range: token.range)
+    }
+    return AttributedString(result)
 }
