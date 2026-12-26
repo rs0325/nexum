@@ -122,6 +122,8 @@ public actor PeerClient {
     private let connections: any PeerConnectionStore
     private var socket: (any PeerSocket)?
     private var activeScheme: String?
+    private var socketGeneration: UUID?
+    private var connectedNotice: Task<Void, Never>?
     private var runner: Task<Void, Never>?
     private var pending: [String: (peer: String, reply: CheckedContinuation<PeerJSON, any Error>)] = [:]
     enum Update: Sendable {
@@ -242,6 +244,8 @@ public actor PeerClient {
 
     public func disconnect() async {
         activeScheme = nil
+        socketGeneration = nil
+        connectedNotice?.cancel()
         let previous = runner
         previous?.cancel()
         runner = nil
@@ -275,6 +279,19 @@ public actor PeerClient {
         let expected = Array(PeerTransportPolicy.revokedProof(groupID: groupID, nonce: nonce).utf8)
         guard actual.count == expected.count else { return false }
         return zip(actual, expected).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
+    private func markConnected(_ generation: UUID, scheme: String?) async {
+        guard socketGeneration == generation, !Task.isCancelled else { return }
+        if connectedNotice == nil {
+            activeScheme = scheme
+            state = .connected
+            let handler = notify
+            connectedNotice = Task { @MainActor in
+                if !Task.isCancelled { handler?(.connected(https: scheme == "wss")) }
+            }
+        }
+        await connectedNotice?.value
     }
 
     private func run() async {
@@ -319,27 +336,28 @@ public actor PeerClient {
                 request.setValue(nonce, forHTTPHeaderField: "x-nexum-peer-challenge")
                 let active = try await transport.socket(request)
                 socket = active
-                do { try await active.ping() }
-                catch {
-                    if await verifiedRevocation(active, groupID: group.groupID, nonce: nonce) { throw PeerClientError.revoked }
-                    throw error
-                }
                 try Task.checkCancellation()
-                activeScheme = wsURL.scheme
-                state = .connected
-                attempt = 0
-                await notify?(.connected(https: activeScheme == "wss"))
+                let generation = UUID()
+                socketGeneration = generation
+                connectedNotice = nil
                 let ping = Task {
-                    while !Task.isCancelled {
-                        try await Task.sleep(for: .seconds(20))
-                        do { try await active.ping() }
-                        catch { await active.close(); return }
+                    do {
+                        try await active.ping()
+                        await markConnected(generation, scheme: wsURL.scheme)
+                        while !Task.isCancelled {
+                            try await Task.sleep(for: .seconds(20))
+                            try await active.ping()
+                        }
+                    } catch {
+                        if !Task.isCancelled { await active.close() }
                     }
                 }
                 defer { ping.cancel() }
                 do {
                     while !Task.isCancelled {
                         let data = try await active.receive()
+                        try Task.checkCancellation()
+                        await markConnected(generation, scheme: wsURL.scheme)
                         let frame = try JSONDecoder().decode(PeerWireFrame.self, from: data)
                         if frame.kind == "rpc_request" {
                             guard frame.fields["target_peer_id"]?.string == group.peerID,
@@ -383,10 +401,14 @@ public actor PeerClient {
                         } else { item.reply.resume(returning: frame.fields["result"] ?? .null) }
                     }
                 } catch {
+                    socketGeneration = nil
+                    connectedNotice?.cancel()
                     activeScheme = nil
+                    if state == .connected { attempt = 0 }
                     let code = await active.closeCode()
-                    if code == 4401 { throw PeerClientError.revoked }
                     if await verifiedRevocation(active, groupID: group.groupID, nonce: nonce) { throw PeerClientError.revoked }
+                    let status = await active.httpStatus()
+                    if code == 4401 && status != 401 { throw PeerClientError.revoked }
                     throw error
                 }
             } catch PeerClientError.revoked {
