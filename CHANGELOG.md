@@ -8,6 +8,17 @@ Nexum は **SimVer（通常版 `MAJOR.MINOR`、緊急パッチ版 `MAJOR.MINOR.P
 
 ---
 
+## `1.16` — 2026-12-26
+
+- **ローカルファイル閲覧・外部起動のワークスペース境界制限撤廃**（#431 / PR #432）:
+  - `nexumd` の `fs.read_file` / `fs.list_dir` / `fs.preview_image` と `nexum-desktop` 外部起動コマンドのワークスペース・`<data_dir>` 境界制限を撤廃し、入力正規化と `canonicalize` 後の危険パス（UNC / DeviceNS / ADS / 予約デバイス名）遮断へ統一。Web ファイルビューアの `~/` パス・外部フォルダ遷移・Markdown 内ローカル画像プレビュー連携に対応。
+- **テスト実行時の Peer Group LAN リスナーのループバック限定**（#433 / PR #434）:
+  - `DaemonOptions.allow_peer_lan_non_loopback`（既定 `false`、本番バイナリ起動時のみ `true`）を導入し、テスト既定時は LAN リスナーを `127.0.0.1` / `[::1]` バインドへ限定してローカル到達可能 URL 自動検出（UDP プローブ等）をスキップ。
+- **iOS アプリの別 LAN・モバイル回線 + VPN 経由接続と経路変更時再接続の修正**（#435 / PR #436）:
+  - `Info.plist` の ATS 設定とアプリ層 `PeerTransportPolicy` のプライベート/VPN 宛先検証を整合させ、`PeerClient` の HTTPS/HTTP 並列ヘルスチェック・勝者 URL 昇格・`ping` タイムアウト・`NWPathMonitor` によるネットワーク経路変更時の即時接続確認・再接続を実装。
+
+---
+
 ## `1.15` — 2026-12-26
 
 - **iOS ネイティブアプリ追加・Web パリティ UI 刷新**（PR #394–#398、#404–#408、#412–#414、#416、#418、#421、#422、#424、#426）:
