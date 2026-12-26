@@ -146,8 +146,9 @@ fn main() -> ExitCode {
         }
     };
 
-    // 本番バイナリ起動時は常にシャドウランタイム経由のデタッチワーカー実行と公式リモート使用量プローブを有効化する。
+    // 本番バイナリ起動時は常にシャドウランタイム経由のデタッチワーカー実行・公式リモート使用量プローブ・Peer LAN 非ループバックバインドを有効化する。
     cli.options.allow_remote_usage_probe = true;
+    cli.options.allow_peer_lan_non_loopback = true;
     match std::env::current_exe() {
         Ok(source_binary) => {
             cli.options.worker_mode = WorkerMode::Detached { source_binary };

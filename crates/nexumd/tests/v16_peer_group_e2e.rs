@@ -407,6 +407,37 @@ async fn two_pc_full_lifecycle_interactivity_and_revoke() {
         .expect("lan rpc probe");
     assert_eq!(lan_rpc_resp.status(), reqwest::StatusCode::NOT_FOUND);
 
+    // IPv6 ループバックが利用可能な環境では [::1] でも LAN ピアルートのみ応答すること
+    if tokio::net::TcpListener::bind("[::1]:0").await.is_ok() {
+        let lan_v6_health_resp = pc1
+            .http
+            .get(format!("http://[::1]:{lan_port}/api/peer/health"))
+            .send()
+            .await
+            .expect("lan ipv6 health");
+        assert_eq!(lan_v6_health_resp.status(), reqwest::StatusCode::OK);
+        let lan_v6_health: Value = lan_v6_health_resp.json().await.expect("parse ipv6 health");
+        assert_eq!(
+            lan_v6_health,
+            json!({
+                "ok": true,
+                "group_active": true,
+                "supports_viewer_role": true,
+                "supports_client_only_member": true
+            })
+        );
+
+        let lan_v6_rpc_resp = pc1
+            .http
+            .post(format!("http://[::1]:{lan_port}/api/rpc"))
+            .bearer_auth(&pc1.daemon.token)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"system.ping"}))
+            .send()
+            .await
+            .expect("lan ipv6 rpc probe");
+        assert_eq!(lan_v6_rpc_resp.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
     // PC1 が 60 秒招待を作成
     let invite: PeerGroupCreateInviteResult = pc1
         .rpc("peer_group.create_invite", json!({ "ttl_secs": 60 }))
@@ -2077,7 +2108,7 @@ async fn peer_group_reconnect_syncs_updated_candidate_urls_for_running_member() 
             "params": {
                 "name": "Reconnect Candidate Sync",
                 "display_name": "Hub PC",
-                "lan_enabled": false
+                "enable_lan_listener": false
             }
         }))
         .send()
@@ -2242,7 +2273,7 @@ async fn peer_group_reconnect_restarts_member_client_when_group_id_changes() {
             json!({
                 "name": "Group Alpha",
                 "display_name": "Owner Alpha",
-                "lan_enabled": false
+                "enable_lan_listener": false
             }),
         )
         .await;
@@ -2277,7 +2308,7 @@ async fn peer_group_reconnect_restarts_member_client_when_group_id_changes() {
             json!({
                 "name": "Group Beta",
                 "display_name": "Owner Beta",
-                "lan_enabled": false
+                "enable_lan_listener": false
             }),
         )
         .await;
@@ -2437,7 +2468,7 @@ async fn member_keychain_blocking_does_not_block_startup_and_connects_after_rele
             json!({
                 "name": "Delayed Keychain Group",
                 "display_name": "Hub PC",
-                "lan_enabled": false
+                "enable_lan_listener": false
             }),
         )
         .await;
@@ -3998,4 +4029,188 @@ async fn client_only_member_isolation_rpc_session_search_and_revoke() {
     let _ = viewer_ws.close(None).await;
     pc2.shutdown().await;
     pc1.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_lan_port_conflict_and_startup_ephemeral_fallback() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    let http = Client::new();
+
+    let start_owner = |data_dir: std::path::PathBuf, store: Arc<InMemorySecretStore>| async move {
+        let (driver, _) = PeerTestDriver::new("peer-mock");
+        start_daemon_with_options(
+            ServerConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 0,
+                data_dir,
+                heartbeat_interval: Duration::from_secs(30),
+            },
+            vec![Arc::new(driver)],
+            DaemonOptions {
+                secret_store: Some(store as Arc<dyn nexum_core::secrets::SecretStore>),
+                ..DaemonOptions::default()
+            },
+        )
+        .await
+        .expect("start owner daemon")
+    };
+
+    // 1. 明示 lan_port が別リスナーに占有されている場合、peer_group.create はエラーとなり DB を汚染しない
+    let owner1 = start_owner(data_dir.clone(), Arc::clone(&secret_store)).await;
+    let owner1_url = format!("http://127.0.0.1:{}", owner1.addr.port());
+    let conflict_blocker = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind conflict blocker");
+    let occupied_port = conflict_blocker
+        .local_addr()
+        .expect("conflict blocker local_addr")
+        .port();
+
+    let create_conflict_resp: JsonRpcResponse = http
+        .post(format!("{owner1_url}/api/rpc"))
+        .bearer_auth(&owner1.token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "peer_group.create",
+            "params": {
+                "name": "Port Conflict Group",
+                "display_name": "Hub PC",
+                "enable_lan_listener": true,
+                "lan_port": occupied_port
+            }
+        }))
+        .send()
+        .await
+        .expect("send conflict create")
+        .json()
+        .await
+        .expect("parse conflict create");
+    assert!(
+        create_conflict_resp.error.is_some(),
+        "peer_group.create must fail when explicit lan_port is occupied"
+    );
+
+    let status_after_conflict: JsonRpcResponse = http
+        .post(format!("{owner1_url}/api/rpc"))
+        .bearer_auth(&owner1.token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "peer_group.status",
+            "params": {}
+        }))
+        .send()
+        .await
+        .expect("send status after conflict")
+        .json()
+        .await
+        .expect("parse status after conflict");
+    assert!(status_after_conflict.error.is_none());
+    let status_after_conflict: PeerGroupStatusResult =
+        serde_json::from_value(status_after_conflict.result.expect("status result"))
+            .expect("decode status after conflict");
+    assert!(
+        status_after_conflict.group.is_none(),
+        "failed peer_group.create must not persist peer_group to DB"
+    );
+    assert!(!status_after_conflict.local_peer.lan_listener_active);
+    drop(conflict_blocker);
+
+    // 2. 正常にグループを作成して lan_port を永続化した後、再起動時に同ポートが占有されていればエフェメラルポートへフォールバックする
+    let create_ok_resp: JsonRpcResponse = http
+        .post(format!("{owner1_url}/api/rpc"))
+        .bearer_auth(&owner1.token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "peer_group.create",
+            "params": {
+                "name": "Startup Fallback Group",
+                "display_name": "Hub PC",
+                "enable_lan_listener": true
+            }
+        }))
+        .send()
+        .await
+        .expect("send ok create")
+        .json()
+        .await
+        .expect("parse ok create");
+    assert!(
+        create_ok_resp.error.is_none(),
+        "create failed: {:?}",
+        create_ok_resp.error
+    );
+    let created_status: PeerGroupStatusResult =
+        serde_json::from_value(create_ok_resp.result.expect("create result"))
+            .expect("decode created status");
+    let persisted_port = created_status
+        .local_peer
+        .lan_listen_port
+        .expect("persisted lan_listen_port");
+    assert!(persisted_port > 0);
+    assert_eq!(
+        created_status.group.as_ref().and_then(|g| g.lan_port),
+        Some(persisted_port)
+    );
+
+    owner1.request_shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), owner1.wait()).await;
+
+    let startup_blocker = tokio::net::TcpListener::bind(("127.0.0.1", persisted_port))
+        .await
+        .expect("occupy persisted lan_port before restart");
+
+    let owner2 = start_owner(data_dir, Arc::clone(&secret_store)).await;
+    let owner2_url = format!("http://127.0.0.1:{}", owner2.addr.port());
+    let restarted_status_resp: JsonRpcResponse = http
+        .post(format!("{owner2_url}/api/rpc"))
+        .bearer_auth(&owner2.token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "peer_group.status",
+            "params": {}
+        }))
+        .send()
+        .await
+        .expect("send restarted status")
+        .json()
+        .await
+        .expect("parse restarted status");
+    assert!(restarted_status_resp.error.is_none());
+    let restarted_status: PeerGroupStatusResult = serde_json::from_value(
+        restarted_status_resp
+            .result
+            .expect("restarted status result"),
+    )
+    .expect("decode restarted status");
+    assert!(restarted_status.local_peer.lan_listener_active);
+    let fallback_port = restarted_status
+        .local_peer
+        .lan_listen_port
+        .expect("fallback lan_listen_port");
+    assert!(fallback_port > 0);
+    assert_ne!(
+        fallback_port, persisted_port,
+        "startup must fall back to an ephemeral port when persisted lan_port is occupied"
+    );
+    assert_eq!(
+        restarted_status.group.as_ref().and_then(|g| g.lan_port),
+        Some(fallback_port)
+    );
+
+    let fallback_health_resp = http
+        .get(format!("http://127.0.0.1:{fallback_port}/api/peer/health"))
+        .send()
+        .await
+        .expect("fallback lan health");
+    assert_eq!(fallback_health_resp.status(), reqwest::StatusCode::OK);
+
+    drop(startup_blocker);
+    owner2.request_shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), owner2.wait()).await;
 }
