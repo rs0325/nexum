@@ -62,7 +62,7 @@ export function dockPanelDescriptor(ref: DockPanelRef): DockPanelDescriptor {
 /** セッションのファイル・URL 参照の表示先。相対パスは `workspaceRoot` 基準で解決する。 */
 export interface SessionLinkScope {
   workspaceId: string;
-  sessionId: string;
+  sessionId?: string;
   workspaceRoot?: string;
 }
 

@@ -7,6 +7,7 @@ import {
   setDefaultMessageViewMode,
 } from "../composer/promptSettingsStore";
 import {
+  classifyImageSource,
   classifyLinkUrl,
   markdownToPlainText,
   parseDelimitedText,
@@ -915,5 +916,123 @@ describe("RichMessageView リンク操作（LinkActionContext）", () => {
     expect(lexSpy).toHaveBeenCalledTimes(2);
     expect(completedSecond.container.querySelector("strong")?.textContent).toBe("本文");
     completedSecond.unmount();
+  });
+
+  it("右クリック外部起動の失敗バナーに翻訳済みエラーを表示して閉じられ、resolveFileScope が適用される", async () => {
+    const openFileWith = vi.fn().mockRejectedValue(new Error("path_denied: outside registered workspace boundary"));
+    window.__NEXUM_DESKTOP_SHELL__ = {
+      platform: "windows",
+      openFileWith,
+      revealInExplorer: vi.fn(),
+      openLocalHtmlInBrowser: vi.fn(),
+    } as unknown as NexumDesktopShellBridge;
+
+    const resolveFileScope = vi.fn(() => ({
+      workspaceId: "ws-other",
+      workspaceRoot: "D:/repos/other",
+    }));
+
+    renderWithContext({
+      workspaceId: "ws-1",
+      sessionId: "s-1",
+      workspaceRoot: "D:/repos/main",
+      resolveFileScope,
+    });
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "設定" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "VS Code で開く" }));
+
+    await waitFor(() =>
+      expect(openFileWith).toHaveBeenCalledWith(
+        expect.objectContaining({ workspaceId: "ws-other", editor: "vscode" }),
+      ),
+    );
+    expect(openFileWith.mock.calls[0][0]).not.toHaveProperty("sessionId");
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("パスへのアクセスが拒否されました");
+    expect(alert.closest(".rm-link-action-error")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "閉じる" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("Windows 拡張長パスプレフィックス付きの / 区切りドライブパス（\\\\?\\C:/...）もローカルパスとして正規化する", () => {
+    expect(classifyLinkUrl("\\\\?\\C:/repos/app/src/main.ts")).toEqual({
+      kind: "local_file",
+      path: "C:/repos/app/src/main.ts",
+    });
+    expect(classifyImageSource("\\\\?\\D:/images/shot.png")).toEqual({
+      kind: "local",
+      path: "D:/images/shot.png",
+    });
+    // UNC パスは引き続き遮断する
+    expect(classifyLinkUrl("\\\\?\\UNC\\server\\share\\secret.txt")).toEqual({ kind: "blocked" });
+    expect(classifyImageSource("\\\\?\\UNC\\server\\share\\shot.png")).toEqual({ kind: "blocked" });
+  });
+
+  it("相対 Scratch パス（scratch/<session_id>/...）の右クリック外部起動・ダウンロードで workspaceRoot を前置しない", async () => {
+    const openFileWith = vi.fn().mockResolvedValue(undefined);
+    const revealInExplorer = vi.fn().mockResolvedValue(undefined);
+    const rpc = vi.fn().mockResolvedValue({
+      file_name: "tool_out.txt",
+      mime_type: "text/plain",
+      content: "hello",
+      truncated: false,
+    }) as unknown as RpcCaller;
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    window.__NEXUM_DESKTOP_SHELL__ = {
+      platform: "windows",
+      openFileWith,
+      revealInExplorer,
+      openLocalHtmlInBrowser: vi.fn(),
+    } as unknown as NexumDesktopShellBridge;
+
+    render(
+      <LinkActionContext.Provider
+        value={{
+          rpc,
+          workspaceId: "ws-1",
+          sessionId: "s-1",
+          workspaceRoot: "D:/repos/main",
+          onOpenFile: vi.fn(),
+        }}
+      >
+        <RichMessageView text="[出力](scratch/s-1/tool_out.txt)" showToolbar={false} />
+      </LinkActionContext.Provider>,
+    );
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "出力" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "VS Code で開く" }));
+    await waitFor(() =>
+      expect(openFileWith).toHaveBeenCalledWith({
+        workspaceId: "ws-1",
+        sessionId: "s-1",
+        path: "scratch/s-1/tool_out.txt",
+        editor: "vscode",
+      }),
+    );
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "出力" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "エクスプローラーで表示" }));
+    await waitFor(() =>
+      expect(revealInExplorer).toHaveBeenCalledWith({
+        workspaceId: "ws-1",
+        sessionId: "s-1",
+        path: "scratch/s-1/tool_out.txt",
+      }),
+    );
+
+    fireEvent.contextMenu(screen.getByRole("button", { name: "出力" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "ダウンロード" }));
+    await waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+    expect(rpc).toHaveBeenCalledWith(
+      "fs.read_file",
+      expect.objectContaining({
+        workspace_id: "ws-1",
+        session_id: "s-1",
+        path: "scratch/s-1/tool_out.txt",
+      }),
+    );
   });
 });

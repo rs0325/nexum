@@ -1591,3 +1591,475 @@ async fn fs_read_file_and_list_dir_enforce_five_layer_security_and_escaped_worki
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");
 }
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: stdout={}, stderr={}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn fs_read_and_list_allow_external_linked_git_worktree_and_block_crafted_data_dir_worktree() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let main_repo = tmp.path().join("main-repo");
+    let external_wt = tmp.path().join("external-wt");
+    fs::create_dir_all(&main_repo).expect("create main repo");
+
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+    run_git(&main_repo, &["config", "user.name", "Test User"]);
+    fs::write(main_repo.join("README.md"), "# main repo\n").expect("write README");
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "init"]);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature/ext",
+            external_wt.to_str().unwrap(),
+        ],
+    );
+
+    let wt_file = external_wt.join("src").join("feature.rs");
+    fs::create_dir_all(wt_file.parent().unwrap()).expect("create wt src dir");
+    fs::write(&wt_file, "pub fn ext_worktree() -> bool { true }\n").expect("write wt file");
+
+    let daemon = start_test_daemon(data_dir.clone()).await;
+    let client = Client::new();
+
+    // <data_dir> 内を指す細工された .git/worktrees エントリを作成
+    let crafted_secret_dir = data_dir.join("crafted-secret-wt");
+    fs::create_dir_all(&crafted_secret_dir).expect("create crafted dir");
+    fs::write(crafted_secret_dir.join("leak.txt"), "top-secret").expect("write crafted leak");
+    let crafted_gitdir = main_repo.join(".git").join("worktrees").join("crafted");
+    fs::create_dir_all(&crafted_gitdir).expect("create crafted gitdir");
+    fs::write(
+        crafted_gitdir.join("gitdir"),
+        format!("{}\n", crafted_secret_dir.join(".git").to_string_lossy()),
+    )
+    .expect("write crafted gitdir");
+    fs::write(crafted_gitdir.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+
+    let ws: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": main_repo.to_string_lossy() })),
+    )
+    .await;
+    assert!(ws.is_git_repo);
+
+    // 外部 Worktree 絶対パスでの fs.read_file が成功し、root_path が外部 Worktree ルートになる
+    let read_res: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "path": wt_file.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(read_res.content_kind, FsFileContentKind::Utf8Text);
+    assert_eq!(
+        read_res.content.as_deref(),
+        Some("pub fn ext_worktree() -> bool { true }\n")
+    );
+    assert_eq!(read_res.relative_path, "src/feature.rs");
+    assert!(nexum_core::security::paths_equal(
+        Path::new(&read_res.root_path),
+        &fs::canonicalize(&external_wt).expect("canon external_wt")
+    ));
+
+    // 外部 Worktree を working_dir とするセッションから相対パスで閲覧可能
+    let session_res: Value = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "session.create",
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "driver_id": "nexum-harness",
+            "title": "ext-wt-session",
+            "working_dir": external_wt.to_string_lossy(),
+            "worktree_path": external_wt.to_string_lossy(),
+        })),
+    )
+    .await;
+    let session_id = session_res["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+
+    let rel_read: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "session_id": session_id,
+            "path": "src/feature.rs",
+        })),
+    )
+    .await;
+    assert_eq!(rel_read.relative_path, "src/feature.rs");
+
+    let list_res: FsListDirResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_LIST_DIR,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "session_id": session_id,
+            "path": external_wt.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert!(list_res.entries.iter().any(|e| e.name == "src"));
+
+    // 細工された <data_dir> 内 Worktree、無関係な外部ディレクトリを指す細工 .git/worktrees、
+    // および daemon.token は必ず拒否される
+    let unrelated_outside = tmp.path().join("unrelated-outside-dir");
+    fs::create_dir_all(&unrelated_outside).expect("create unrelated outside dir");
+    let unrelated_file = unrelated_outside.join("secret.txt");
+    fs::write(&unrelated_file, "unrelated-secret").expect("write unrelated secret");
+    let unrelated_gitdir = main_repo.join(".git").join("worktrees").join("unrelated");
+    fs::create_dir_all(&unrelated_gitdir).expect("create unrelated gitdir");
+    fs::write(
+        unrelated_gitdir.join("gitdir"),
+        format!("{}\n", unrelated_outside.join(".git").to_string_lossy()),
+    )
+    .expect("write unrelated gitdir");
+    fs::write(unrelated_gitdir.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+
+    for secret_path in [
+        crafted_secret_dir.join("leak.txt"),
+        unrelated_file,
+        data_dir.join("daemon.token"),
+    ] {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_READ_FILE,
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "session_id": session_id,
+                "path": secret_path.to_string_lossy(),
+            })),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::PermissionDenied,
+            "must deny crafted/unrelated worktree or token: {}",
+            secret_path.display()
+        );
+    }
+
+    // 境界内であっても `..` を含むパスは第 1 層で明示拒否される
+    let dotdot_code = rpc_err_code(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "session_id": session_id,
+            "path": "src/../README.md",
+        })),
+    )
+    .await;
+    assert_eq!(dotdot_code, ErrorCode::PermissionDenied);
+
+    // symlink / junction で差し替えられた管理 Worktree・セッション添付ルートは拒否される
+    let escaped_dir = tmp.path().join("escaped-root-target");
+    fs::create_dir_all(&escaped_dir).expect("create escaped root target");
+    let escaped_file = escaped_dir.join("leaked.txt");
+    fs::write(&escaped_file, "escaped-secret").expect("write escaped file");
+
+    let wt_parent = data_dir.join("worktrees");
+    let att_parent = data_dir.join("attachments");
+    fs::create_dir_all(&wt_parent).expect("create worktrees parent");
+    fs::create_dir_all(&att_parent).expect("create attachments parent");
+    let linked_wt_root = wt_parent.join(&ws.workspace_id);
+    let linked_att_root = att_parent.join(&session_id);
+
+    let create_dir_link = |link: &Path, target: &Path| -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    };
+
+    if create_dir_link(&linked_wt_root, &escaped_dir) {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_READ_FILE,
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "path": linked_wt_root.join("leaked.txt").to_string_lossy(),
+            })),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::PermissionDenied,
+            "symlinked/junctioned managed worktree root must be rejected"
+        );
+    }
+
+    if create_dir_link(&linked_att_root, &escaped_dir) {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_READ_FILE,
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "session_id": session_id,
+                "path": linked_att_root.join("leaked.txt").to_string_lossy(),
+            })),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::PermissionDenied,
+            "symlinked/junctioned session attachments root must be rejected"
+        );
+    }
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon shutdown");
+}
+
+#[tokio::test]
+async fn fs_read_and_list_allow_scratch_workspace_and_own_session_scratch_while_protecting_secrets()
+{
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let normal_ws_dir = tmp.path().join("normal-ws");
+    fs::create_dir_all(&normal_ws_dir).expect("create normal ws");
+
+    let daemon = start_test_daemon(data_dir.clone()).await;
+    let client = Client::new();
+
+    // 1. Scratch ワークスペース（<data_dir>/scratch-workspace）を作成して配下を閲覧できる
+    let scratch_ws: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({
+            "is_scratch": true,
+        })),
+    )
+    .await;
+    assert!(scratch_ws.is_scratch_workspace());
+
+    let scratch_ws_file = PathBuf::from(&scratch_ws.root_path).join("draft.md");
+    fs::write(&scratch_ws_file, "# scratch draft\n").expect("write scratch draft");
+
+    let read_scratch_ws: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": scratch_ws.workspace_id,
+            "path": "draft.md",
+        })),
+    )
+    .await;
+    assert_eq!(
+        read_scratch_ws.content.as_deref(),
+        Some("# scratch draft\n")
+    );
+
+    let list_scratch_ws: FsListDirResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_LIST_DIR,
+        Some(json!({
+            "workspace_id": scratch_ws.workspace_id,
+        })),
+    )
+    .await;
+    assert!(list_scratch_ws.entries.iter().any(|e| e.name == "draft.md"));
+
+    // Scratch ワークスペースからでも <data_dir>/daemon.token / state.db は無条件拒否
+    for secret_name in ["daemon.token", "state.db"] {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_READ_FILE,
+            Some(json!({
+                "workspace_id": scratch_ws.workspace_id,
+                "path": data_dir.join(secret_name).to_string_lossy(),
+            })),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::PermissionDenied,
+            "scratch workspace must not read {secret_name}"
+        );
+    }
+
+    // 2. 自セッションの <data_dir>/scratch/<session_id> は絶対パス・相対パス双方で許可、他セッションは拒否
+    let ws: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": normal_ws_dir.to_string_lossy() })),
+    )
+    .await;
+    let ses1_val: Value = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "session.create",
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "driver_id": "nexum-harness",
+            "title": "ses1",
+        })),
+    )
+    .await;
+    let ses1 = ses1_val["session_id"].as_str().unwrap().to_owned();
+
+    let ses2_val: Value = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "session.create",
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "driver_id": "nexum-harness",
+            "title": "ses2",
+        })),
+    )
+    .await;
+    let ses2 = ses2_val["session_id"].as_str().unwrap().to_owned();
+
+    let ses1_scratch_dir = data_dir.join("scratch").join(&ses1);
+    let ses2_scratch_dir = data_dir.join("scratch").join(&ses2);
+    let ses2_att_dir = data_dir.join("attachments").join(&ses2);
+    fs::create_dir_all(&ses1_scratch_dir).expect("create ses1 scratch");
+    fs::create_dir_all(&ses2_scratch_dir).expect("create ses2 scratch");
+    fs::create_dir_all(&ses2_att_dir).expect("create ses2 att");
+
+    let ses1_file = ses1_scratch_dir.join("tool_out.txt");
+    let ses2_file = ses2_scratch_dir.join("other_out.txt");
+    let ses2_att = ses2_att_dir.join("other.txt");
+    fs::write(&ses1_file, "offloaded output 1").expect("write ses1 scratch");
+    fs::write(&ses2_file, "offloaded output 2").expect("write ses2 scratch");
+    fs::write(&ses2_att, "other attachment").expect("write ses2 att");
+
+    // 絶対パスで自セッション scratch を閲覧
+    let abs_scratch: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "session_id": ses1,
+            "path": ses1_file.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(abs_scratch.content.as_deref(), Some("offloaded output 1"));
+
+    // 相対パス scratch/<ses1>/tool_out.txt でも自セッション scratch を閲覧
+    let rel_scratch: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws.workspace_id,
+            "session_id": ses1,
+            "path": format!("scratch/{ses1}/tool_out.txt"),
+        })),
+    )
+    .await;
+    assert_eq!(rel_scratch.content.as_deref(), Some("offloaded output 1"));
+
+    // 他セッションの scratch / attachments・相対トラバーサル・session_id なしは拒否
+    let denied_cases = [
+        (
+            Some(ses1.as_str()),
+            ses2_file.to_string_lossy().into_owned(),
+        ),
+        (Some(ses1.as_str()), ses2_att.to_string_lossy().into_owned()),
+        (
+            Some(ses1.as_str()),
+            format!("scratch/{ses1}/../../daemon.token"),
+        ),
+        (None, ses1_file.to_string_lossy().into_owned()),
+    ];
+    for (sid, path) in denied_cases {
+        let mut params = json!({
+            "workspace_id": ws.workspace_id,
+            "path": path,
+        });
+        if let Some(s) = sid {
+            params["session_id"] = json!(s);
+        }
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_READ_FILE,
+            Some(params),
+        )
+        .await;
+        assert!(
+            matches!(code, ErrorCode::PermissionDenied | ErrorCode::NotFound),
+            "must deny unauthorized scratch access (sid={sid:?}, path={path}): got {code:?}"
+        );
+    }
+
+    daemon.request_shutdown();
+    daemon.wait().await.expect("daemon shutdown");
+}

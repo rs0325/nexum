@@ -122,4 +122,30 @@ describe("formatUserError", () => {
       i18n.t("error.networkDisconnected"),
     );
   });
+
+  it("Tauri コマンドの permission_denied / path_denied / not_found 接頭辞と境界外エラーを翻訳する", async () => {
+    expect(formatUserErrorMessage(new Error("permission_denied: session mismatch"))).toBe(
+      i18n.t("error.permission_denied"),
+    );
+    expect(formatUserErrorMessage(new Error("path_denied: target path is outside registered workspace boundary"))).toBe(
+      i18n.t("error.path_denied"),
+    );
+    expect(formatUserErrorMessage(new Error("not_found: editor 'VS Code' is not installed"))).toBe(
+      i18n.t("error.not_found"),
+    );
+    expect(formatUserErrorMessage("target path is outside registered workspace boundary")).toBe(
+      i18n.t("error.path_denied"),
+    );
+    expect(formatUserErrorMessage("access to paths inside nexum data directory is denied")).toBe(
+      i18n.t("error.path_denied"),
+    );
+
+    await i18n.changeLanguage("en");
+    expect(formatUserErrorMessage(new Error("path_denied: outside boundary"))).toBe(
+      i18n.t("error.path_denied"),
+    );
+    expect(formatUserErrorMessage(new Error("not_found: file missing"))).toBe(
+      i18n.t("error.not_found"),
+    );
+  });
 });

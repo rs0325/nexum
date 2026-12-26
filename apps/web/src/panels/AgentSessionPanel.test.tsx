@@ -26,6 +26,7 @@ import {
   AgentSessionPanel,
   groupTurnParts,
   resetSessionScrollSnapshotsForTests,
+  resolveLinkScopeForPath,
   summarizeArguments,
   type SessionRecoveryShellActions,
   WorkProgressGroup,
@@ -3887,6 +3888,144 @@ describe("AgentSessionPanel", () => {
       await screen.findByRole("alert");
       expect(within(composer).getByText("next.txt")).toBeTruthy();
       expect(within(composer).queryByText("orig.txt")).toBeNull();
+    });
+
+    it("resolveLinkScopeForPath が別登録済みワークスペース・Worktree を最長一致で自動解決し別実行先は混ぜない", () => {
+      const wsMain = {
+        workspace_id: "ws-main",
+        name: "main",
+        root_path: "D:\\repos\\main",
+        is_git_repo: true,
+        sort_order: 0,
+        is_collapsed: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+      };
+      const wsOther = {
+        workspace_id: "ws-other",
+        name: "other",
+        root_path: "D:\\repos\\other",
+        is_git_repo: true,
+        sort_order: 1,
+        is_collapsed: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+      };
+      const wsNested = {
+        workspace_id: "ws-nested",
+        name: "nested",
+        root_path: "D:\\repos\\other\\packages\\sub",
+        is_git_repo: false,
+        sort_order: 2,
+        is_collapsed: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+      };
+      const workspaces = {
+        "ws-main": wsMain,
+        "ws-other": wsOther,
+        "ws-nested": wsNested,
+      };
+      const worktreesByWorkspace = {
+        "ws-other": [
+          {
+            path: "D:\\worktrees\\other-feat",
+            branch: "feat/x",
+            head_commit: "abc",
+            is_main: false,
+            is_bare: false,
+            is_detached: false,
+          },
+        ],
+      };
+      const peerWorkspaces = {
+        "peer::p1::w1": {
+          peer_id: "p1",
+          peer_name: "PC1",
+          workspace: {
+            workspace_id: "w1",
+            name: "peer-w1",
+            root_path: "/srv/p1/app",
+            is_git_repo: true,
+            sort_order: 0,
+            is_collapsed: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+          },
+        },
+        "peer::p1::w2": {
+          peer_id: "p1",
+          peer_name: "PC1",
+          workspace: {
+            workspace_id: "w2",
+            name: "peer-w2",
+            root_path: "/srv/p1/docs",
+            is_git_repo: false,
+            sort_order: 1,
+            is_collapsed: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+          },
+        },
+        "peer::p2::w3": {
+          peer_id: "p2",
+          peer_name: "PC2",
+          workspace: {
+            workspace_id: "w3",
+            name: "peer-w3",
+            root_path: "/srv/p1/docs/sub",
+            is_git_repo: false,
+            sort_order: 0,
+            is_collapsed: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+          },
+        },
+      };
+
+      // 相対パスは現在セッションのスコープを維持
+      expect(
+        resolveLinkScopeForPath(
+          "src/index.ts",
+          { workspaceId: "ws-main", sessionId: "s-1", workspaceRoot: "D:\\repos\\main" },
+          workspaces,
+          peerWorkspaces,
+          worktreesByWorkspace,
+        ),
+      ).toEqual({ workspaceId: "ws-main", sessionId: "s-1", workspaceRoot: "D:\\repos\\main" });
+
+      // 別登録済み WS の最長一致（ws-nested）へ解決し sessionId を外す
+      expect(
+        resolveLinkScopeForPath(
+          "d:/repos/other/packages/sub/README.md",
+          { workspaceId: "ws-main", sessionId: "s-1", workspaceRoot: "D:\\repos\\main" },
+          workspaces,
+          peerWorkspaces,
+          worktreesByWorkspace,
+        ),
+      ).toEqual({ workspaceId: "ws-nested", workspaceRoot: "D:\\repos\\other\\packages\\sub" });
+
+      // 別登録済み WS の外部 Worktree パスも自動解決し sessionId を外す
+      expect(
+        resolveLinkScopeForPath(
+          "D:\\worktrees\\other-feat\\src\\lib.rs",
+          { workspaceId: "ws-main", sessionId: "s-1", workspaceRoot: "D:\\repos\\main" },
+          workspaces,
+          peerWorkspaces,
+          worktreesByWorkspace,
+        ),
+      ).toEqual({ workspaceId: "ws-other", workspaceRoot: "D:\\worktrees\\other-feat" });
+
+      // ピアセッションからは同一 peerId の別 WS のみ解決し、別 peerId (p2) は混同しない
+      expect(
+        resolveLinkScopeForPath(
+          "/srv/p1/docs/sub/guide.md",
+          { workspaceId: "peer::p1::w1", sessionId: "peer::p1::s1", workspaceRoot: "/srv/p1/app" },
+          workspaces,
+          peerWorkspaces,
+          worktreesByWorkspace,
+        ),
+      ).toEqual({ workspaceId: "peer::p1::w2", workspaceRoot: "/srv/p1/docs" });
     });
   });
 });
