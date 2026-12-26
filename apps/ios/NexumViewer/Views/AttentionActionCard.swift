@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import NexumViewerCore
 
 struct AttentionActionCard: View {
@@ -70,6 +71,7 @@ struct AttentionActionCard: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .privacySensitive()
+                    .simultaneousGesture(dismissKeyboardGesture)
                 Button("送信") { send(secret.take()) }.disabled(secret.value.isEmpty)
             } else {
                 Text("秘密情報は Hub への直接 WSS 接続時、または対象 PC で入力してください")
@@ -111,12 +113,7 @@ struct AttentionActionCard: View {
                     other[0] = value
                 }), axis: .vertical)
                 .focused($otherFocused)
-                .simultaneousGesture(DragGesture().onEnded { value in
-                    let translation = value.translation
-                    if translation.height > 24 && translation.height > abs(translation.width) * 1.2 {
-                        otherFocused = false
-                    }
-                })
+                .simultaneousGesture(dismissKeyboardGesture)
             }
             let decision = AttentionPayloadFormatter.optionDecision(
                 selectedOptionID: selectedOptionID, options: item.options,
@@ -173,11 +170,26 @@ struct AttentionActionCard: View {
                 other[i] = value
             }))
             .focused($otherFocused)
+            .simultaneousGesture(dismissKeyboardGesture)
         }
         let response = details.response(selected: selected, other: other)
         Button("回答する") {
             if let response { send(.textResponse(response)) }
         }.disabled(response == nil)
+    }
+
+    private var dismissKeyboardGesture: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .local).onChanged { value in
+            let translation = value.translation
+            if translation.height > 24 && translation.height > abs(translation.width) * 1.2 {
+                dismissKeyboard()
+            }
+        }
+    }
+
+    private func dismissKeyboard() {
+        otherFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
     private func send(_ decision: AttentionDecision?) {
