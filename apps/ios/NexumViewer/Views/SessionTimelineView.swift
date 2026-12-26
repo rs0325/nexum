@@ -36,7 +36,10 @@ struct SessionTimelineView: View {
             }
             if let timeline {
                 if timeline.isLoading {
-                    ProgressView("会話を読み込み中").frame(maxHeight: .infinity)
+                    ProgressView("会話を読み込み中")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissKeyboard() }
                 } else if timeline.items.isEmpty, let error = timeline.error {
                     ContentUnavailableView {
                         Label("会話を読み込めませんでした", systemImage: "exclamationmark.triangle")
@@ -45,8 +48,14 @@ struct SessionTimelineView: View {
                     } actions: {
                         retryButton(timeline)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissKeyboard() }
                 } else if timeline.isEmpty && !timeline.hasMore {
                     ContentUnavailableView("会話はまだありません", systemImage: "bubble.left")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissKeyboard() }
                 } else {
                     if let error = timeline.error {
                         HStack {
@@ -56,12 +65,17 @@ struct SessionTimelineView: View {
                         }
                         .padding(.horizontal)
                         .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissKeyboard() }
                     }
                     messages(timeline)
                 }
                 if directory.canEdit {
                     if let pending = timeline.pendingPrompt {
                         Text(pending.isEmpty ? "添付を送信中…" : "送信中… " + pending).lineLimit(2).font(.caption).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                            .onTapGesture { dismissKeyboard() }
                     }
                     let driver = directory.catalog(peerID).drivers.first { $0.driverID == session.driverID }
                     SessionComposerView(store: directory, timeline: timeline, peerID: peerID, session: session,
@@ -76,6 +90,11 @@ struct SessionTimelineView: View {
             timeline = store
             if directory.connected { await store.refresh() }
         }
+    }
+
+    private func dismissKeyboard() {
+        if composing.wrappedValue { composing.wrappedValue = false }
+        KeyboardDismiss.close()
     }
 
     private func retryButton(_ timeline: SessionTimelineStore) -> some View {
@@ -125,6 +144,9 @@ struct SessionTimelineView: View {
                 }
             }
             .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
+            .contentShape(Rectangle())
+            .onTapGesture { dismissKeyboard() }
             .simultaneousGesture(DragGesture().onChanged { value in
                 if value.translation.height > 8 { following = false }
             })

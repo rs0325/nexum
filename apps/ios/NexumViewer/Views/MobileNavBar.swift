@@ -27,6 +27,8 @@ struct TopBar<Actions: View>: View {
         .frame(height: 40)
         .background(AppTheme.surface)
         .overlay(alignment: .bottom) { AppTheme.border.frame(height: 1) }
+        .contentShape(Rectangle())
+        .onTapGesture { KeyboardDismiss.close() }
     }
 }
 
