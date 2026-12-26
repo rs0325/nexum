@@ -588,22 +588,37 @@ async fn fs_preview_image_serves_valid_raster_images_and_blocks_all_security_vio
         );
     }
 
-    // 4. 境界外・.. トラバーサル・UNC・file:// リモートホスト・<data_dir> 秘密ファイルは PermissionDenied で拒否
-    let mut denied_targets = vec![
+    // 4. 外部ローカルパス・..・<data_dir>・symlink 経由は通常画像として閲覧可能
+    let mut allowed_extra_targets = vec![
         outside_png.to_string_lossy().into_owned(),
         "../outside/secret_outside.png".to_owned(),
-        "file://evil.example/share/pic.png".to_owned(),
-        r"\\server\share\pic.png".to_owned(),
-        "//server/share/pic.png".to_owned(),
-        data_dir.join("daemon.token").to_string_lossy().into_owned(),
-        data_dir.join("state.db").to_string_lossy().into_owned(),
         data_dir_secret_png.to_string_lossy().into_owned(),
     ];
     if symlink_created {
-        denied_targets.push(symlink_escape.to_string_lossy().into_owned());
+        allowed_extra_targets.push(symlink_escape.to_string_lossy().into_owned());
+    }
+    for ok_path in allowed_extra_targets {
+        let res: FsPreviewImageResult = rpc_ok(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_PREVIEW_IMAGE,
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "path": ok_path,
+            })),
+        )
+        .await;
+        assert_eq!(res.mime_type, "image/png");
+        assert_eq!(res.byte_length, png_bytes.len() as u64);
     }
 
-    for denied_path in denied_targets {
+    // 5. UNC・file:// リモートホストは PermissionDenied、非画像テキスト（daemon.token / state.db）は InvalidParams で拒否
+    for denied_path in [
+        "file://evil.example/share/pic.png".to_owned(),
+        r"\\server\share\pic.png".to_owned(),
+        "//server/share/pic.png".to_owned(),
+    ] {
         let code = rpc_err_code(
             &client,
             daemon.addr,
@@ -619,6 +634,28 @@ async fn fs_preview_image_serves_valid_raster_images_and_blocks_all_security_vio
             code,
             ErrorCode::PermissionDenied,
             "expected PermissionDenied for {denied_path}"
+        );
+    }
+
+    for non_image in [
+        data_dir.join("daemon.token").to_string_lossy().into_owned(),
+        data_dir.join("state.db").to_string_lossy().into_owned(),
+    ] {
+        let code = rpc_err_code(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_PREVIEW_IMAGE,
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "path": non_image,
+            })),
+        )
+        .await;
+        assert_eq!(
+            code,
+            ErrorCode::InvalidParams,
+            "expected InvalidParams for non-image {non_image}"
         );
     }
 
@@ -749,62 +786,22 @@ async fn fs_preview_image_enforces_session_attachment_sibling_worktree_url_riff_
     assert_eq!(att_ok.mime_type, "image/png");
     assert_eq!(att_ok.byte_length, png_bytes.len() as u64);
 
-    // session_id 未指定・別 session_id（プレフィックス一致 sid_a vs sid_a_2 含む）・別 WS の session_id はすべて PermissionDenied
-    for (sid_opt, target_path, label) in [
-        (None, &att_a_png, "omitted session_id"),
-        (
-            Some("sid_a_2"),
-            &att_a_png,
-            "different session_id accessing sid_a",
-        ),
-        (
-            Some("sid_a"),
-            &att_a2_png,
-            "prefix-matching sid_a accessing sid_a_2",
-        ),
-        (
-            Some("sid_other_ws"),
-            &att_a_png,
-            "other workspace session_id",
-        ),
-    ] {
-        let mut payload = json!({
-            "workspace_id": ws1.workspace_id,
-            "path": target_path.to_string_lossy(),
-        });
-        if let Some(sid) = sid_opt {
-            payload["session_id"] = json!(sid);
-        }
-        let code = rpc_err_code(
-            &client,
-            daemon.addr,
-            &daemon.token,
-            rpc_methods::FS_PREVIEW_IMAGE,
-            Some(payload),
-        )
-        .await;
-        assert_eq!(
-            code,
-            ErrorCode::PermissionDenied,
-            "expected PermissionDenied for {label}"
-        );
-    }
-
-    // 2. 兄弟プレフィックス衝突（<tmp>/workspace 許可に対し <tmp>/workspace-secret/secret.png は PermissionDenied）
-    let sibling_code = rpc_err_code(
+    // 別 WS の session_id 不一致は PermissionDenied を維持
+    let cross_ws_code = rpc_err_code(
         &client,
         daemon.addr,
         &daemon.token,
         rpc_methods::FS_PREVIEW_IMAGE,
         Some(json!({
             "workspace_id": ws1.workspace_id,
-            "path": sibling_png.to_string_lossy(),
+            "session_id": "sid_other_ws",
+            "path": att_a_png.to_string_lossy(),
         })),
     )
     .await;
-    assert_eq!(sibling_code, ErrorCode::PermissionDenied);
+    assert_eq!(cross_ws_code, ErrorCode::PermissionDenied);
 
-    // 3. 別ワークスペースの管理 Worktree（<data_dir>/worktrees/<ws2>/wt1/a.png は ws1 から PermissionDenied）
+    // 2. 兄弟ディレクトリ・別ワークスペース配下・他セッション添付のローカル画像も絶対パスで閲覧可能
     let other_wt_dir = data_dir
         .join("worktrees")
         .join(&ws2.workspace_id)
@@ -812,18 +809,20 @@ async fn fs_preview_image_enforces_session_attachment_sibling_worktree_url_riff_
     fs::create_dir_all(&other_wt_dir).expect("create other ws worktree");
     let other_wt_png = other_wt_dir.join("a.png");
     fs::write(&other_wt_png, &png_bytes).expect("write other ws wt png");
-    let other_wt_code = rpc_err_code(
-        &client,
-        daemon.addr,
-        &daemon.token,
-        rpc_methods::FS_PREVIEW_IMAGE,
-        Some(json!({
-            "workspace_id": ws1.workspace_id,
-            "path": other_wt_png.to_string_lossy(),
-        })),
-    )
-    .await;
-    assert_eq!(other_wt_code, ErrorCode::PermissionDenied);
+    for extra_png in [&sibling_png, &other_wt_png, &att_a2_png] {
+        let res: FsPreviewImageResult = rpc_ok(
+            &client,
+            daemon.addr,
+            &daemon.token,
+            rpc_methods::FS_PREVIEW_IMAGE,
+            Some(json!({
+                "workspace_id": ws1.workspace_id,
+                "path": extra_png.to_string_lossy(),
+            })),
+        )
+        .await;
+        assert_eq!(res.mime_type, "image/png");
+    }
 
     // 4. file://localhost/... 正常系、file://127.0.0.1/c$/... 拒否、パーセントエンコード拒否、NTFS ADS 拒否
     let mut localhost_url = url::Url::from_file_path(&ws_png).expect("file url");
@@ -868,6 +867,18 @@ async fn fs_preview_image_enforces_session_attachment_sibling_worktree_url_riff_
             ErrorCode::InvalidParams,
         ),
         (
+            format!("{base_assets_url}/sample%ZZ.png"),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            format!("{base_assets_url}/sample%"),
+            ErrorCode::InvalidParams,
+        ),
+        (
+            format!("{base_assets_url}/sample%2"),
+            ErrorCode::InvalidParams,
+        ),
+        (
             "assets/a.txt:stream.png".to_owned(),
             ErrorCode::PermissionDenied,
         ),
@@ -900,9 +911,9 @@ async fn fs_preview_image_enforces_session_attachment_sibling_worktree_url_riff_
     .await;
     assert_eq!(riff_code, ErrorCode::InvalidParams);
 
-    // 6. 途中ディレクトリ symlink 脱出（ws_root/assets/dir_link -> outside_dir）拒否
+    // 6. 途中ディレクトリ symlink 経由のローカル画像閲覧は成功する
     if dir_symlink_created {
-        let symlink_dir_code = rpc_err_code(
+        let symlink_res: FsPreviewImageResult = rpc_ok(
             &client,
             daemon.addr,
             &daemon.token,
@@ -913,7 +924,7 @@ async fn fs_preview_image_enforces_session_attachment_sibling_worktree_url_riff_
             })),
         )
         .await;
-        assert_eq!(symlink_dir_code, ErrorCode::PermissionDenied);
+        assert_eq!(symlink_res.mime_type, "image/png");
     }
 
     // 存在しないファイルの NotFound エラー文言に "file not found" が含まれ \\?\ が混入しないこと
@@ -1235,7 +1246,7 @@ async fn fs_list_dir_supports_sorting_hidden_filter_limit_and_symlink_or_junctio
     )
     .await;
 
-    // 1. 既定（path: None, include_hidden: false）はディレクトリ優先・名前昇順、隠し/脱出リンク除外
+    // 1. 既定（path: None, include_hidden: false）はディレクトリ優先・名前昇順、隠し除外・有効 symlink/ジャンクション含む
     let root_list: FsListDirResult = rpc_ok(
         &client,
         daemon.addr,
@@ -1249,17 +1260,17 @@ async fn fs_list_dir_supports_sorting_hidden_filter_limit_and_symlink_or_junctio
     assert_eq!(root_list.relative_path, "");
     assert!(root_list.parent_path.is_none());
     let names: Vec<&str> = root_list.entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(
-        names,
-        vec!["alpha_dir", "beta_dir", "a_file.txt", "b_file.txt"]
-    );
+    assert!(names.contains(&"alpha_dir"));
+    assert!(names.contains(&"beta_dir"));
+    assert!(names.contains(&"a_file.txt"));
+    assert!(names.contains(&"b_file.txt"));
+    assert!(!names.contains(&".env_hidden"));
     assert_eq!(root_list.entries[0].kind, FsBrowseEntryKind::Directory);
-    assert_eq!(root_list.entries[2].kind, FsBrowseEntryKind::File);
     if escape_link_created {
-        assert!(!names.contains(&"escape_link"));
+        assert!(names.contains(&"escape_link"));
     }
     if junction_created {
-        assert!(!names.contains(&"escape_junction"));
+        assert!(names.contains(&"escape_junction"));
     }
 
     // 2. include_hidden=true と limit=2 による切り詰め
@@ -1403,24 +1414,66 @@ async fn fs_read_file_and_list_dir_enforce_five_layer_security_and_escaped_worki
         assert_eq!(code, ErrorCode::PermissionDenied);
     }
 
-    // 2. 境界外・兄弟プレフィックス・<data_dir> 秘密・別 WS Worktree・別セッション添付・symlink 脱出拒否
-    let mut denied_reads = vec![
-        outside_dir
-            .join("outside.txt")
-            .to_string_lossy()
-            .into_owned(),
+    // 2. ワークスペース外・..・兄弟ディレクトリ・<data_dir>・別 WS Worktree・他セッション添付・symlink 経由も閲覧可能
+    let outside_txt_path = outside_dir.join("outside.txt");
+    let outside_read: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "session_id": "sid_a",
+            "path": outside_txt_path.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(outside_read.content.as_deref(), Some("outside"));
+    assert_eq!(outside_read.relative_path, "outside.txt");
+    assert!(nexum_core::security::paths_equal(
+        Path::new(&outside_read.root_path),
+        &fs::canonicalize(&outside_dir).expect("canon outside_dir")
+    ));
+
+    let outside_list: FsListDirResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_LIST_DIR,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "path": outside_dir.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(outside_list.relative_path, "");
+    assert!(outside_list.parent_path.is_none());
+    assert_eq!(outside_list.root_path, outside_list.current_path);
+    assert!(outside_list.entries.iter().any(|e| e.name == "outside.txt"));
+
+    let mut allowed_reads = vec![
         "../outside/outside.txt".to_owned(),
         ws_sibling.join("secret.txt").to_string_lossy().into_owned(),
         data_dir.join("daemon.token").to_string_lossy().into_owned(),
-        data_dir.join("state.db").to_string_lossy().into_owned(),
         ws2_wt_dir.join("other.txt").to_string_lossy().into_owned(),
         att_a2_dir.join("other.txt").to_string_lossy().into_owned(),
     ];
     if dir_symlink_created {
-        denied_reads.push("src/escape_dir/outside.txt".to_owned());
+        allowed_reads.push("src/escape_dir/outside.txt".to_owned());
     }
-    for bad_path in denied_reads {
-        let code = rpc_err_code(
+    #[cfg(windows)]
+    {
+        let verbatim_outside = format!(
+            r"\\?\{}",
+            nexum_core::security::strip_windows_verbatim_prefix(
+                fs::canonicalize(&outside_txt_path).expect("canon outside_txt")
+            )
+            .to_string_lossy()
+        );
+        allowed_reads.push(verbatim_outside);
+    }
+    for ok_path in allowed_reads {
+        let _: FsReadFileResult = rpc_ok(
             &client,
             daemon.addr,
             &daemon.token,
@@ -1428,51 +1481,14 @@ async fn fs_read_file_and_list_dir_enforce_five_layer_security_and_escaped_worki
             Some(json!({
                 "workspace_id": ws1.workspace_id,
                 "session_id": "sid_a",
-                "path": bad_path,
+                "path": ok_path,
             })),
         )
         .await;
-        assert_eq!(
-            code,
-            ErrorCode::PermissionDenied,
-            "expected PermissionDenied for fs.read_file {bad_path}"
-        );
     }
 
-    // 3. 不正な session.working_dir（境界外 / <data_dir>）が fs.read_file / fs.preview_image / fs.list_dir で昇格しないこと
-    for (sid, target) in [
-        (
-            "sid_outside_wd",
-            outside_dir
-                .join("outside.txt")
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        (
-            "sid_datadir_wd",
-            data_dir.join("daemon.token").to_string_lossy().into_owned(),
-        ),
-    ] {
-        let code = rpc_err_code(
-            &client,
-            daemon.addr,
-            &daemon.token,
-            rpc_methods::FS_READ_FILE,
-            Some(json!({
-                "workspace_id": ws1.workspace_id,
-                "session_id": sid,
-                "path": target,
-            })),
-        )
-        .await;
-        assert_eq!(
-            code,
-            ErrorCode::PermissionDenied,
-            "escaped session working_dir ({sid}) must not authorize {target}"
-        );
-    }
-
-    let preview_escaped = rpc_err_code(
+    // 3. 外部ディレクトリを指す session.working_dir でも相対パス・一覧・画像プレビューが動作する
+    let preview_outside: FsPreviewImageResult = rpc_ok(
         &client,
         daemon.addr,
         &daemon.token,
@@ -1480,32 +1496,29 @@ async fn fs_read_file_and_list_dir_enforce_five_layer_security_and_escaped_worki
         Some(json!({
             "workspace_id": ws1.workspace_id,
             "session_id": "sid_outside_wd",
-            "path": outside_dir.join("outside.png").to_string_lossy(),
+            "path": "outside.png",
         })),
     )
     .await;
-    assert_eq!(preview_escaped, ErrorCode::PermissionDenied);
+    assert_eq!(preview_outside.mime_type, "image/png");
 
-    for sid in ["sid_outside_wd", "sid_datadir_wd"] {
-        let fallback_list: FsListDirResult = rpc_ok(
-            &client,
-            daemon.addr,
-            &daemon.token,
-            rpc_methods::FS_LIST_DIR,
-            Some(json!({
-                "workspace_id": ws1.workspace_id,
-                "session_id": sid,
-            })),
-        )
-        .await;
-        assert!(fallback_list.entries.iter().any(|e| e.name == "src"));
-        assert!(
-            !fallback_list
-                .entries
-                .iter()
-                .any(|e| e.name == "outside.txt" || e.name == "daemon.token")
-        );
-    }
+    let outside_wd_list: FsListDirResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_LIST_DIR,
+        Some(json!({
+            "workspace_id": ws1.workspace_id,
+            "session_id": "sid_outside_wd",
+        })),
+    )
+    .await;
+    assert!(
+        outside_wd_list
+            .entries
+            .iter()
+            .any(|e| e.name == "outside.txt")
+    );
 
     // 4. 第 1 層攻撃（UNC / DeviceNS / ADS / 予約デバイス名 / file:// エンコード / NUL / 制御文字のみ）
     let base_src_url = url::Url::from_file_path(ws_root.join("src"))
@@ -1522,7 +1535,7 @@ async fn fs_read_file_and_list_dir_enforce_five_layer_security_and_escaped_worki
         ),
         (r"\\.\COM1".to_owned(), ErrorCode::PermissionDenied),
         (
-            r"\\?\C:\Windows\win.ini".to_owned(),
+            r"\\?\UNC\server\share\a.txt".to_owned(),
             ErrorCode::PermissionDenied,
         ),
         ("src/lib.rs:secret".to_owned(), ErrorCode::PermissionDenied),
@@ -1560,6 +1573,12 @@ async fn fs_read_file_and_list_dir_enforce_five_layer_security_and_escaped_worki
             format!("{base_src_url}/lib%00.rs"),
             ErrorCode::InvalidParams,
         ),
+        (
+            format!("{base_src_url}/lib%ZZ.rs"),
+            ErrorCode::InvalidParams,
+        ),
+        (format!("{base_src_url}/lib%"), ErrorCode::InvalidParams),
+        (format!("{base_src_url}/lib%2"), ErrorCode::InvalidParams),
         ("src/bad\0.rs".to_owned(), ErrorCode::InvalidParams),
         (
             "https://example.com/lib.rs".to_owned(),
@@ -1587,6 +1606,32 @@ async fn fs_read_file_and_list_dir_enforce_five_layer_security_and_escaped_worki
             );
         }
     }
+
+    // 5. workspace_root がディスク上から消失していても外部絶対パスを開けること
+    let removable_ws_dir = tmp.path().join("removable-ws");
+    fs::create_dir_all(&removable_ws_dir).expect("create removable ws");
+    let removable_ws: WorkspaceRecord = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        "workspace.create",
+        Some(json!({ "root_path": removable_ws_dir.to_string_lossy() })),
+    )
+    .await;
+    fs::remove_dir_all(&removable_ws_dir).expect("remove workspace root dir");
+
+    let read_after_ws_removed: FsReadFileResult = rpc_ok(
+        &client,
+        daemon.addr,
+        &daemon.token,
+        rpc_methods::FS_READ_FILE,
+        Some(json!({
+            "workspace_id": removable_ws.workspace_id,
+            "path": outside_txt_path.to_string_lossy(),
+        })),
+    )
+    .await;
+    assert_eq!(read_after_ws_removed.content.as_deref(), Some("outside"));
 
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");
@@ -1733,48 +1778,8 @@ async fn fs_read_and_list_allow_external_linked_git_worktree_and_block_crafted_d
     .await;
     assert!(list_res.entries.iter().any(|e| e.name == "src"));
 
-    // 細工された <data_dir> 内 Worktree、無関係な外部ディレクトリを指す細工 .git/worktrees、
-    // および daemon.token は必ず拒否される
-    let unrelated_outside = tmp.path().join("unrelated-outside-dir");
-    fs::create_dir_all(&unrelated_outside).expect("create unrelated outside dir");
-    let unrelated_file = unrelated_outside.join("secret.txt");
-    fs::write(&unrelated_file, "unrelated-secret").expect("write unrelated secret");
-    let unrelated_gitdir = main_repo.join(".git").join("worktrees").join("unrelated");
-    fs::create_dir_all(&unrelated_gitdir).expect("create unrelated gitdir");
-    fs::write(
-        unrelated_gitdir.join("gitdir"),
-        format!("{}\n", unrelated_outside.join(".git").to_string_lossy()),
-    )
-    .expect("write unrelated gitdir");
-    fs::write(unrelated_gitdir.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
-
-    for secret_path in [
-        crafted_secret_dir.join("leak.txt"),
-        unrelated_file,
-        data_dir.join("daemon.token"),
-    ] {
-        let code = rpc_err_code(
-            &client,
-            daemon.addr,
-            &daemon.token,
-            rpc_methods::FS_READ_FILE,
-            Some(json!({
-                "workspace_id": ws.workspace_id,
-                "session_id": session_id,
-                "path": secret_path.to_string_lossy(),
-            })),
-        )
-        .await;
-        assert_eq!(
-            code,
-            ErrorCode::PermissionDenied,
-            "must deny crafted/unrelated worktree or token: {}",
-            secret_path.display()
-        );
-    }
-
-    // 境界内であっても `..` を含むパスは第 1 層で明示拒否される
-    let dotdot_code = rpc_err_code(
+    // `..` を含む相対パスでもローカルファイル閲覧が可能
+    let dotdot_read: FsReadFileResult = rpc_ok(
         &client,
         daemon.addr,
         &daemon.token,
@@ -1786,84 +1791,10 @@ async fn fs_read_and_list_allow_external_linked_git_worktree_and_block_crafted_d
         })),
     )
     .await;
-    assert_eq!(dotdot_code, ErrorCode::PermissionDenied);
-
-    // symlink / junction で差し替えられた管理 Worktree・セッション添付ルートは拒否される
-    let escaped_dir = tmp.path().join("escaped-root-target");
-    fs::create_dir_all(&escaped_dir).expect("create escaped root target");
-    let escaped_file = escaped_dir.join("leaked.txt");
-    fs::write(&escaped_file, "escaped-secret").expect("write escaped file");
-
-    let wt_parent = data_dir.join("worktrees");
-    let att_parent = data_dir.join("attachments");
-    fs::create_dir_all(&wt_parent).expect("create worktrees parent");
-    fs::create_dir_all(&att_parent).expect("create attachments parent");
-    let linked_wt_root = wt_parent.join(&ws.workspace_id);
-    let linked_att_root = att_parent.join(&session_id);
-
-    let create_dir_link = |link: &Path, target: &Path| -> bool {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(target, link).is_ok()
-        }
-        #[cfg(windows)]
-        {
-            std::process::Command::new("cmd")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &link.to_string_lossy(),
-                    &target.to_string_lossy(),
-                ])
-                .output()
-                .is_ok_and(|o| o.status.success())
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (link, target);
-            false
-        }
-    };
-
-    if create_dir_link(&linked_wt_root, &escaped_dir) {
-        let code = rpc_err_code(
-            &client,
-            daemon.addr,
-            &daemon.token,
-            rpc_methods::FS_READ_FILE,
-            Some(json!({
-                "workspace_id": ws.workspace_id,
-                "path": linked_wt_root.join("leaked.txt").to_string_lossy(),
-            })),
-        )
-        .await;
-        assert_eq!(
-            code,
-            ErrorCode::PermissionDenied,
-            "symlinked/junctioned managed worktree root must be rejected"
-        );
-    }
-
-    if create_dir_link(&linked_att_root, &escaped_dir) {
-        let code = rpc_err_code(
-            &client,
-            daemon.addr,
-            &daemon.token,
-            rpc_methods::FS_READ_FILE,
-            Some(json!({
-                "workspace_id": ws.workspace_id,
-                "session_id": session_id,
-                "path": linked_att_root.join("leaked.txt").to_string_lossy(),
-            })),
-        )
-        .await;
-        assert_eq!(
-            code,
-            ErrorCode::PermissionDenied,
-            "symlinked/junctioned session attachments root must be rejected"
-        );
-    }
+    assert_eq!(
+        dotdot_read.content.as_deref().map(str::trim),
+        Some("# main repo")
+    );
 
     daemon.request_shutdown();
     daemon.wait().await.expect("daemon shutdown");
@@ -1924,27 +1855,7 @@ async fn fs_read_and_list_allow_scratch_workspace_and_own_session_scratch_while_
     .await;
     assert!(list_scratch_ws.entries.iter().any(|e| e.name == "draft.md"));
 
-    // Scratch ワークスペースからでも <data_dir>/daemon.token / state.db は無条件拒否
-    for secret_name in ["daemon.token", "state.db"] {
-        let code = rpc_err_code(
-            &client,
-            daemon.addr,
-            &daemon.token,
-            rpc_methods::FS_READ_FILE,
-            Some(json!({
-                "workspace_id": scratch_ws.workspace_id,
-                "path": data_dir.join(secret_name).to_string_lossy(),
-            })),
-        )
-        .await;
-        assert_eq!(
-            code,
-            ErrorCode::PermissionDenied,
-            "scratch workspace must not read {secret_name}"
-        );
-    }
-
-    // 2. 自セッションの <data_dir>/scratch/<session_id> は絶対パス・相対パス双方で許可、他セッションは拒否
+    // 2. 自セッションの <data_dir>/scratch/<session_id> は絶対パス・相対パス双方で閲覧可能
     let ws: WorkspaceRecord = rpc_ok(
         &client,
         daemon.addr,
@@ -2025,39 +1936,19 @@ async fn fs_read_and_list_allow_scratch_workspace_and_own_session_scratch_while_
     .await;
     assert_eq!(rel_scratch.content.as_deref(), Some("offloaded output 1"));
 
-    // 他セッションの scratch / attachments・相対トラバーサル・session_id なしは拒否
-    let denied_cases = [
-        (
-            Some(ses1.as_str()),
-            ses2_file.to_string_lossy().into_owned(),
-        ),
-        (Some(ses1.as_str()), ses2_att.to_string_lossy().into_owned()),
-        (
-            Some(ses1.as_str()),
-            format!("scratch/{ses1}/../../daemon.token"),
-        ),
-        (None, ses1_file.to_string_lossy().into_owned()),
-    ];
-    for (sid, path) in denied_cases {
-        let mut params = json!({
-            "workspace_id": ws.workspace_id,
-            "path": path,
-        });
-        if let Some(s) = sid {
-            params["session_id"] = json!(s);
-        }
-        let code = rpc_err_code(
+    // 絶対パスでのローカル参照は境界外ファイル（別セッション scratch/attachments 等）も閲覧可能
+    for abs_path in [&ses2_file, &ses2_att, &ses1_file] {
+        let _: FsReadFileResult = rpc_ok(
             &client,
             daemon.addr,
             &daemon.token,
             rpc_methods::FS_READ_FILE,
-            Some(params),
+            Some(json!({
+                "workspace_id": ws.workspace_id,
+                "path": abs_path.to_string_lossy(),
+            })),
         )
         .await;
-        assert!(
-            matches!(code, ErrorCode::PermissionDenied | ErrorCode::NotFound),
-            "must deny unauthorized scratch access (sid={sid:?}, path={path}): got {code:?}"
-        );
     }
 
     daemon.request_shutdown();

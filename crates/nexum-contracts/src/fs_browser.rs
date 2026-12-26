@@ -86,7 +86,7 @@ pub struct FsBrowseLocalResult {
     pub quick_roots: Vec<FsQuickRoot>,
 }
 
-/// `fs.preview_image` RPC パラメータ型（ワークスペース / Worktree 境界内のラスタ画像プレビュー取得）。
+/// `fs.preview_image` RPC パラメータ型（ローカルのラスタ画像・動画プレビュー取得）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsPreviewImageParams {
     pub workspace_id: String,
@@ -117,7 +117,7 @@ pub enum FsFileContentKind {
     MetadataOnly,
 }
 
-/// `fs.read_file` RPC パラメータ型（登録 WS / 管理 Worktree / 自セッション添付境界内のみ）。
+/// `fs.read_file` RPC パラメータ型（ローカルファイル読取。相対パスはワークスペース / セッション基準で解決）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsReadFileParams {
     pub workspace_id: String,
@@ -139,7 +139,7 @@ pub struct FsReadFileParams {
 pub struct FsReadFileResult {
     /// 正規化済み絶対パス（Windows `\\?\` 除去済み）。
     pub resolved_path: String,
-    /// 所属境界ルート（ワークスペースまたは Worktree ルート）からの `/` 区切り相対パス。
+    /// 解決された基準ルートディレクトリ（既知コンテキストルート、または外部ファイル時は親ディレクトリ）からの `/` 区切り相対パス。
     pub relative_path: String,
     /// 解決された基準ルートディレクトリ（右側ファイルツリーのルートに利用）。
     pub root_path: String,
@@ -160,7 +160,7 @@ pub struct FsReadFileResult {
     pub data_base64: Option<String>,
 }
 
-/// `fs.list_dir` RPC パラメータ型（インアプリファイルビューア右側ツリー探索用・境界厳格閉じ込め）。
+/// `fs.list_dir` RPC パラメータ型（インアプリファイルビューア右側ツリー探索用）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct FsListDirParams {
     pub workspace_id: String,

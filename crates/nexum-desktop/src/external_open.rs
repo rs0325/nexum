@@ -2,20 +2,16 @@
 //! 外部エディタ検出・起動、エクスプローラー表示、外部 URL およびローカル HTML 起動コマンド。
 //!
 //! すべての外部起動はシェル（`cmd.exe` / `powershell` / `sh`）を一切経由せず、
-//! 厳格なホワイトリスト・パス境界検証・URL スキーム検証を通過した対象のみを直接起動する。
+//! ホワイトリスト・ローカルパス安全検証（UNC / デバイス名前空間 / ADS / 予約デバイス名 / 引数インジェクション遮断）・
+//! URL スキーム検証を通過した対象のみを直接起動する。
 
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 
-use nexum_contracts::{
-    ExecutionTarget, SessionListParams, SessionListResult, WorkspaceListResult, WorktreeListParams,
-    WorktreeListResult,
-};
-use nexum_core::security::{
-    is_verified_git_worktree, path_is_within, paths_equal, strip_windows_verbatim_prefix,
-};
+use nexum_contracts::{ExecutionTarget, SessionListParams, SessionListResult, WorkspaceListResult};
+use nexum_core::security::{path_is_within, strip_windows_verbatim_prefix};
 use serde::{Deserialize, Serialize};
 use tauri::{State, Webview};
 
@@ -115,30 +111,176 @@ fn is_windows_reserved_device_name(segment: &str) -> bool {
     )
 }
 
-/// `\\?\C:\...` 形式の正規ローカルドライブ verbatim プレフィックスを剥がした本体を返す。
+/// `\\?\C:\...` / `\\?\C:/...` 形式の正規ローカルドライブ verbatim プレフィックスを剥がした本体を返す。
 fn strip_verbatim_disk_prefix(raw: &str) -> Option<&str> {
     let rest = raw.strip_prefix(r"\\?\")?;
     let bytes = rest.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
         Some(rest)
     } else {
         None
     }
 }
 
-fn is_symlink_or_reparse_point(sym_meta: &fs::Metadata) -> bool {
+fn resolve_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        sym_meta.file_type().is_symlink()
-            || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(profile);
+            if p.is_dir() {
+                return Some(strip_windows_verbatim_prefix(p));
+            }
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            let p = PathBuf::from(combined);
+            if p.is_dir() {
+                return Some(strip_windows_verbatim_prefix(p));
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(home);
+            if p.is_dir() {
+                return Some(strip_windows_verbatim_prefix(p));
+            }
+        }
+        None
     }
 
     #[cfg(not(windows))]
     {
-        sym_meta.file_type().is_symlink()
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
     }
+}
+
+fn expand_tilde_path(raw: &str) -> Result<PathBuf, String> {
+    if raw == "~" {
+        return resolve_home_dir()
+            .ok_or_else(|| "not_found: home directory could not be resolved".to_owned());
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\")) {
+        let home = resolve_home_dir()
+            .ok_or_else(|| "not_found: home directory could not be resolved".to_owned())?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn has_non_drive_url_scheme(raw: &str) -> bool {
+    let Some(colon_idx) = raw.find(':') else {
+        return false;
+    };
+    if colon_idx <= 1 {
+        return false;
+    }
+    let scheme = &raw[..colon_idx];
+    let bytes = scheme.as_bytes();
+    bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn reject_disallowed_file_url_encodings(raw_url: &str) -> Result<(), String> {
+    let bytes = raw_url.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'%'
+            && !bytes
+                .get(idx + 1..idx + 3)
+                .is_some_and(|hex| hex.len() == 2 && hex.iter().all(u8::is_ascii_hexdigit))
+        {
+            return Err("path_denied: file:// URL contains invalid percent-encoding".to_owned());
+        }
+    }
+    let lower = raw_url.to_ascii_lowercase();
+    if lower.contains("%00") {
+        return Err(
+            "path_denied: file:// URL must not contain percent-encoded NUL bytes".to_owned(),
+        );
+    }
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err(
+            "path_denied: percent-encoded traversal or path separators are denied in file:// URLs"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// 外部起動コマンド向けに入力パス文字列を正規化・事前検証する。
+///
+/// - 空文字・NUL・制御文字・二重引用符 `"` を拒否
+/// - ローカル `file:///` / `file://localhost/...` をローカルパスへ変換（リモートホスト・不正エンコード・非 `file:` スキームを拒否）
+/// - 先頭の正規ローカルドライブ Verbatim（`\\?\<Drive>:\` / `\\?\<Drive>:/`）を除去
+/// - `~` / `~/...` / `~\...` をホームディレクトリへ展開
+/// - 展開後のパスに `validate_raw_path` を適用
+pub fn normalize_external_open_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("path_denied: path must not be empty".to_owned());
+    }
+    if raw.bytes().any(|b| b == 0) || raw.chars().any(char::is_control) {
+        return Err("path_denied: path must not contain NUL or control characters".to_owned());
+    }
+    if raw.contains('"') {
+        return Err("path_denied: path must not contain double quotes".to_owned());
+    }
+
+    let trimmed = raw.trim();
+    let stripped = strip_verbatim_disk_prefix(trimmed).unwrap_or(trimmed);
+
+    if stripped
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        reject_disallowed_file_url_encodings(stripped)?;
+        let parsed = tauri::Url::parse(stripped)
+            .map_err(|err| format!("path_denied: invalid file:// URL: {err}"))?;
+        if let Some(host) = parsed.host_str()
+            && !host.is_empty()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            return Err("path_denied: remote file:// hosts are denied".to_owned());
+        }
+        let local_path = parsed.to_file_path().map_err(|()| {
+            "path_denied: file:// URL could not be converted to a local file path".to_owned()
+        })?;
+        let local_str = local_path
+            .to_str()
+            .ok_or_else(|| "path_denied: file:// URL resolved to invalid UTF-8".to_owned())?;
+        let normalized_local = strip_verbatim_disk_prefix(local_str).unwrap_or(local_str);
+        validate_raw_path(normalized_local)?;
+        return Ok(PathBuf::from(normalized_local));
+    }
+
+    if has_non_drive_url_scheme(stripped) {
+        return Err(
+            "path_denied: only local file paths and local file:// URLs are supported".to_owned(),
+        );
+    }
+
+    validate_raw_path(stripped)?;
+    let expanded = expand_tilde_path(stripped)?;
+    if expanded != Path::new(stripped) {
+        let expanded_str = expanded
+            .to_str()
+            .ok_or_else(|| "path_denied: expanded home path contains invalid UTF-8".to_owned())?;
+        let normalized_expanded = strip_verbatim_disk_prefix(expanded_str).unwrap_or(expanded_str);
+        validate_raw_path(normalized_expanded)?;
+        return Ok(PathBuf::from(normalized_expanded));
+    }
+
+    Ok(expanded)
 }
 
 /// `ScratchOffloader::session_scratch_dir` と同一のディレクトリ名サニタイズ規則。
@@ -247,9 +389,6 @@ pub fn validate_raw_path(raw: &str) -> Result<&str, String> {
                     );
                 }
             }
-            Component::ParentDir => {
-                return Err("path_denied: parent directory traversal ('..') is denied".to_owned());
-            }
             Component::Normal(seg) => {
                 let text = seg.to_string_lossy();
                 if is_windows_reserved_device_name(&text) {
@@ -260,11 +399,8 @@ pub fn validate_raw_path(raw: &str) -> Result<&str, String> {
         }
     }
 
-    // 非 Windows 環境でもバックスラッシュ区切りの `..` および予約デバイス名（例: `C:\tmp\CON`）を一貫拒否する。
+    // 非 Windows 環境でもバックスラッシュ区切りの予約デバイス名（例: `C:\tmp\CON`）を一貫拒否する。
     for seg in raw.split(['/', '\\']) {
-        if seg == ".." {
-            return Err("path_denied: parent directory traversal ('..') is denied".to_owned());
-        }
         if !seg.is_empty() && is_windows_reserved_device_name(seg) {
             return Err("path_denied: Windows reserved device names are denied".to_owned());
         }
@@ -369,37 +505,6 @@ pub fn is_within_data_dir(canonical_target: &Path, data_dir: &Path) -> bool {
     path_is_within(canonical_target, &canonical_data_dir)
 }
 
-/// `<data_dir>/<subdir_name>/<dir_name>` が親・対象ともに非 symlink 実体ディレクトリであり、
-/// `<data_dir>` 配下の期待パスと一致する場合のみ正規化パスを返す。
-fn resolve_verified_data_subdir(
-    cleaned_data_dir: &Path,
-    subdir_name: &str,
-    dir_name: &str,
-) -> Option<PathBuf> {
-    let parent_dir = cleaned_data_dir.join(subdir_name);
-    let parent_meta = fs::symlink_metadata(&parent_dir).ok()?;
-    if is_symlink_or_reparse_point(&parent_meta) || !parent_meta.is_dir() {
-        return None;
-    }
-    let canon_parent = fs::canonicalize(&parent_dir).ok()?;
-    let cleaned_parent = validate_resolved_path(&canon_parent).ok()?;
-    if !paths_equal(&cleaned_parent, &parent_dir) {
-        return None;
-    }
-
-    let candidate = cleaned_parent.join(dir_name);
-    let cand_meta = fs::symlink_metadata(&candidate).ok()?;
-    if is_symlink_or_reparse_point(&cand_meta) || !cand_meta.is_dir() {
-        return None;
-    }
-    let canon_cand = fs::canonicalize(&candidate).ok()?;
-    let cleaned_cand = validate_resolved_path(&canon_cand).ok()?;
-    if !paths_equal(&cleaned_cand, &candidate) {
-        return None;
-    }
-    Some(cleaned_cand)
-}
-
 fn resolve_relative_scratch_candidate(input_path: &Path, scratch_root: &Path) -> Option<PathBuf> {
     let own_dir_name = scratch_root.file_name()?;
     let mut comps = input_path.components();
@@ -422,187 +527,8 @@ fn resolve_relative_scratch_candidate(input_path: &Path, scratch_root: &Path) ->
     Some(candidate)
 }
 
-/// ワークスペース境界検証の拡張スコープ（外部 Git Worktree・Scratch WS・セッション添付/スクラッチ対応）。
-pub struct WorkspacePathScope<'a> {
-    pub workspace_id: &'a str,
-    pub workspace_root: &'a Path,
-    pub is_scratch_workspace: bool,
-    pub session_id: Option<&'a str>,
-    pub session_working_dir: Option<&'a Path>,
-    pub registered_worktrees: &'a [PathBuf],
-    pub data_dir: &'a Path,
-}
-
-/// 登録済みワークスペース境界・外部 Git Worktree・Scratch ワークスペース・
-/// セッション添付/スクラッチ領域を厳格検証し、symlink 解決済みの安全な実体パスを返す。
-pub fn resolve_and_validate_workspace_path_with_scope(
-    raw_path: &str,
-    scope: &WorkspacePathScope<'_>,
-) -> Result<PathBuf, String> {
-    validate_scope_id(scope.workspace_id, "workspaceId")?;
-    if let Some(sid) = scope.session_id {
-        validate_scope_id(sid, "sessionId")?;
-    }
-    let raw_path = validate_raw_path(raw_path)?;
-
-    // data_dir の正規化に失敗した場合はフェイルクローズで拒否する。
-    let canonical_data_dir = fs::canonicalize(scope.data_dir)
-        .map_err(|err| format!("path_denied: nexum data directory cannot be resolved: {err}"))?;
-    let cleaned_data_dir = validate_resolved_path(&canonical_data_dir)?;
-
-    let canonical_ws_root = fs::canonicalize(scope.workspace_root)
-        .map_err(|err| format!("not_found: workspace root path cannot be resolved: {err}"))?;
-    let cleaned_ws_root = validate_resolved_path(&canonical_ws_root)?;
-    let ws_meta = fs::metadata(&cleaned_ws_root)
-        .map_err(|err| format!("not_found: failed to inspect workspace root metadata: {err}"))?;
-    if !ws_meta.is_dir() {
-        return Err("path_denied: workspace root path is not a directory".to_owned());
-    }
-
-    // Scratch ワークスペースは <data_dir>/scratch-workspace の非 symlink 実体一致時のみ例外許可
-    let allowed_scratch_ws_root = if scope.is_scratch_workspace {
-        let expected_scratch_ws = cleaned_data_dir.join("scratch-workspace");
-        fs::symlink_metadata(&expected_scratch_ws)
-            .ok()
-            .filter(|meta| !is_symlink_or_reparse_point(meta) && meta.is_dir())
-            .and_then(|_| fs::canonicalize(&expected_scratch_ws).ok())
-            .and_then(|canon| validate_resolved_path(&canon).ok())
-            .filter(|cleaned| paths_equal(&cleaned_ws_root, cleaned))
-    } else {
-        None
-    };
-
-    let allowed_worktree_root =
-        resolve_verified_data_subdir(&cleaned_data_dir, "worktrees", scope.workspace_id);
-
-    // 登録済み外部 Git Worktree を双方向 .git 所属検証付きで正規化。
-    // 無関係な外部ディレクトリや <data_dir> 配下（自 WS 管理 Worktree を除く）を指す細工は除外
-    let allowed_registered_worktrees: Vec<PathBuf> = scope
-        .registered_worktrees
-        .iter()
-        .filter_map(|wt_path| {
-            if !is_verified_git_worktree(wt_path, &cleaned_ws_root) {
-                return None;
-            }
-            let canon = fs::canonicalize(wt_path).ok()?;
-            let cleaned = validate_resolved_path(&canon).ok()?;
-            if !fs::metadata(&cleaned).is_ok_and(|m| m.is_dir()) {
-                return None;
-            }
-            let in_data_dir = path_is_within(&cleaned, &cleaned_data_dir);
-            let in_own_wt = allowed_worktree_root
-                .as_deref()
-                .is_some_and(|own| path_is_within(&cleaned, own));
-            if in_data_dir && !in_own_wt {
-                return None;
-            }
-            Some(cleaned)
-        })
-        .collect();
-
-    let (allowed_att_root, allowed_scratch_root) = if let Some(sid) = scope.session_id {
-        let att = resolve_verified_data_subdir(&cleaned_data_dir, "attachments", sid);
-        let scratch_name = sanitize_scratch_component(sid);
-        let scratch = resolve_verified_data_subdir(&cleaned_data_dir, "scratch", &scratch_name);
-        (att, scratch)
-    } else {
-        (None, None)
-    };
-
-    let is_in_allowed_boundary = |candidate: &Path| -> Result<(), String> {
-        let in_own_worktree = allowed_worktree_root
-            .as_deref()
-            .is_some_and(|wt_root| path_is_within(candidate, wt_root));
-        let in_session_attachments = allowed_att_root
-            .as_deref()
-            .is_some_and(|att_root| path_is_within(candidate, att_root));
-        let in_session_scratch = allowed_scratch_root
-            .as_deref()
-            .is_some_and(|scratch_root| path_is_within(candidate, scratch_root));
-        let in_scratch_workspace = allowed_scratch_ws_root
-            .as_deref()
-            .is_some_and(|scratch_ws| path_is_within(candidate, scratch_ws));
-
-        if path_is_within(candidate, &cleaned_data_dir)
-            && !in_own_worktree
-            && !in_session_attachments
-            && !in_session_scratch
-            && !in_scratch_workspace
-        {
-            return Err(
-                "path_denied: access to paths inside nexum data directory is denied".to_owned(),
-            );
-        }
-
-        let in_workspace = path_is_within(candidate, &cleaned_ws_root);
-        let in_registered_worktree = allowed_registered_worktrees
-            .iter()
-            .any(|wt_root| path_is_within(candidate, wt_root));
-
-        if !in_workspace
-            && !in_own_worktree
-            && !in_registered_worktree
-            && !in_session_attachments
-            && !in_session_scratch
-        {
-            return Err(
-                "path_denied: target path is outside registered workspace boundary".to_owned(),
-            );
-        }
-        Ok(())
-    };
-
-    // session_working_dir が指定された場合は、許可境界内に正規化される正当なディレクトリであることを事前検証する。
-    let validated_session_dir = if let Some(swd) = scope.session_working_dir {
-        let swd_str = swd.to_str().ok_or_else(|| {
-            "path_denied: session working directory contains invalid UTF-8".to_owned()
-        })?;
-        validate_raw_path(swd_str)?;
-        let canonical_swd = fs::canonicalize(swd).map_err(|err| {
-            format!("not_found: session working directory cannot be resolved: {err}")
-        })?;
-        let cleaned_swd = validate_resolved_path(&canonical_swd)?;
-        let swd_meta = fs::metadata(&cleaned_swd).map_err(|err| {
-            format!("not_found: failed to inspect session working directory: {err}")
-        })?;
-        if !swd_meta.is_dir() {
-            return Err("path_denied: session working directory is not a directory".to_owned());
-        }
-        is_in_allowed_boundary(&cleaned_swd).map_err(|_| {
-            "path_denied: session working directory is outside workspace boundary".to_owned()
-        })?;
-        Some(cleaned_swd)
-    } else {
-        None
-    };
-
-    let candidate = {
-        let p = Path::new(raw_path);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else if let Some(ref base) = validated_session_dir {
-            let via_session = base.join(p);
-            if fs::symlink_metadata(&via_session).is_ok() {
-                via_session
-            } else if let Some(ref scratch_root) = allowed_scratch_root
-                && let Some(via_scratch) = resolve_relative_scratch_candidate(p, scratch_root)
-                && fs::symlink_metadata(&via_scratch).is_ok()
-            {
-                via_scratch
-            } else {
-                cleaned_ws_root.join(p)
-            }
-        } else if let Some(ref scratch_root) = allowed_scratch_root
-            && let Some(via_scratch) = resolve_relative_scratch_candidate(p, scratch_root)
-            && fs::symlink_metadata(&via_scratch).is_ok()
-        {
-            via_scratch
-        } else {
-            cleaned_ws_root.join(p)
-        }
-    };
-
-    let canonical_target = fs::canonicalize(&candidate).map_err(|err| match err.kind() {
+fn resolve_canonical_local_target(candidate: &Path) -> Result<PathBuf, String> {
+    let canonical_target = fs::canonicalize(candidate).map_err(|err| match err.kind() {
         io::ErrorKind::NotFound => {
             format!("not_found: target path does not exist or cannot be resolved: {err}")
         }
@@ -612,8 +538,6 @@ pub fn resolve_and_validate_workspace_path_with_scope(
         _ => format!("path_denied: target path cannot be resolved: {err}"),
     })?;
     let cleaned_target = validate_resolved_path(&canonical_target)?;
-
-    is_in_allowed_boundary(&cleaned_target)?;
 
     let meta = fs::metadata(&cleaned_target).map_err(|err| match err.kind() {
         io::ErrorKind::NotFound => {
@@ -631,7 +555,101 @@ pub fn resolve_and_validate_workspace_path_with_scope(
     Ok(cleaned_target)
 }
 
-/// 登録済みワークスペース境界・セッション作業ディレクトリ・管理 Worktree 境界を厳格検証し、
+fn ensure_local_html_file(cleaned: PathBuf) -> Result<PathBuf, String> {
+    let meta = fs::metadata(&cleaned)
+        .map_err(|err| format!("not_found: failed to inspect local HTML metadata: {err}"))?;
+    if !meta.is_file() {
+        return Err("path_denied: local HTML target must be a regular file".to_owned());
+    }
+
+    let ext_ok = cleaned
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
+    if !ext_ok {
+        return Err(
+            "path_denied: only .html and .htm files can be opened in the browser".to_owned(),
+        );
+    }
+
+    Ok(cleaned)
+}
+
+/// ワークスペース相対パス解決用のスコープ情報。
+pub struct WorkspacePathScope<'a> {
+    pub workspace_id: &'a str,
+    pub workspace_root: &'a Path,
+    pub is_scratch_workspace: bool,
+    pub session_id: Option<&'a str>,
+    pub session_working_dir: Option<&'a Path>,
+    pub registered_worktrees: &'a [PathBuf],
+    pub data_dir: &'a Path,
+}
+
+/// 入力パスを正規化・相対解決し、symlink 解決後の実体パスが安全なローカルファイル／ディレクトリであることを検証する。
+pub fn resolve_and_validate_workspace_path_with_scope(
+    raw_path: &str,
+    scope: &WorkspacePathScope<'_>,
+) -> Result<PathBuf, String> {
+    validate_scope_id(scope.workspace_id, "workspaceId")?;
+    if let Some(sid) = scope.session_id {
+        validate_scope_id(sid, "sessionId")?;
+    }
+    let normalized = normalize_external_open_path(raw_path)?;
+
+    if normalized.is_absolute() {
+        return resolve_canonical_local_target(&normalized);
+    }
+
+    let validated_session_dir = scope
+        .session_working_dir
+        .and_then(|swd| fs::canonicalize(swd).ok())
+        .and_then(|canon| validate_resolved_path(&canon).ok())
+        .filter(|cleaned| fs::metadata(cleaned).is_ok_and(|m| m.is_dir()));
+
+    let scratch_root = scope.session_id.and_then(|sid| {
+        let scratch_name = sanitize_scratch_component(sid);
+        let dir = scope.data_dir.join("scratch").join(scratch_name);
+        fs::canonicalize(&dir)
+            .ok()
+            .and_then(|canon| validate_resolved_path(&canon).ok())
+            .filter(|cleaned| fs::metadata(cleaned).is_ok_and(|m| m.is_dir()))
+    });
+
+    let cleaned_ws_root = fs::canonicalize(scope.workspace_root)
+        .ok()
+        .and_then(|canon| validate_resolved_path(&canon).ok())
+        .filter(|cleaned| fs::metadata(cleaned).is_ok_and(|m| m.is_dir()));
+
+    let candidate = if let Some(ref base) = validated_session_dir {
+        let via_session = base.join(&normalized);
+        if fs::symlink_metadata(&via_session).is_ok() {
+            via_session
+        } else if let Some(ref scratch) = scratch_root
+            && let Some(via_scratch) = resolve_relative_scratch_candidate(&normalized, scratch)
+            && fs::symlink_metadata(&via_scratch).is_ok()
+        {
+            via_scratch
+        } else if let Some(ref ws_root) = cleaned_ws_root {
+            ws_root.join(&normalized)
+        } else {
+            via_session
+        }
+    } else if let Some(ref scratch) = scratch_root
+        && let Some(via_scratch) = resolve_relative_scratch_candidate(&normalized, scratch)
+        && fs::symlink_metadata(&via_scratch).is_ok()
+    {
+        via_scratch
+    } else if let Some(ref ws_root) = cleaned_ws_root {
+        ws_root.join(&normalized)
+    } else {
+        return Err("not_found: workspace root path cannot be resolved".to_owned());
+    };
+
+    resolve_canonical_local_target(&candidate)
+}
+
+/// 登録済みワークスペース・セッション作業ディレクトリ基準でパスを解決し、
 /// symlink 解決済みの安全な実体パスを返す。
 pub fn resolve_and_validate_workspace_path(
     raw_path: &str,
@@ -660,23 +678,7 @@ pub fn validate_local_html_path_with_scope(
     scope: &WorkspacePathScope<'_>,
 ) -> Result<PathBuf, String> {
     let cleaned = resolve_and_validate_workspace_path_with_scope(raw_path, scope)?;
-    let meta = fs::metadata(&cleaned)
-        .map_err(|err| format!("not_found: failed to inspect local HTML metadata: {err}"))?;
-    if !meta.is_file() {
-        return Err("path_denied: local HTML target must be a regular file".to_owned());
-    }
-
-    let ext_ok = cleaned
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
-    if !ext_ok {
-        return Err(
-            "path_denied: only .html and .htm files can be opened in the browser".to_owned(),
-        );
-    }
-
-    Ok(cleaned)
+    ensure_local_html_file(cleaned)
 }
 
 /// ローカル HTML ブラウザ起動向けに、ワークスペース境界内・symlink 解決後 `.html`/`.htm` 通常ファイル限定で検証する。
@@ -1166,13 +1168,11 @@ fn launch_file_manager_reveal(canonical_target: &Path) -> Result<(), String> {
 
 struct ResolvedWorkspaceScope {
     workspace_root: PathBuf,
-    is_scratch_workspace: bool,
     session_working_dir: Option<PathBuf>,
-    registered_worktrees: Vec<PathBuf>,
 }
 
 /// 認証付きループバック RPC で `workspace_id`（および指定時 `session_id`）の実在・所属を検証し、
-/// 登録済み `workspace.root_path`・`is_scratch_workspace`・`registered_worktrees`・`session.working_dir` を取得する。
+/// 相対パス解決用の `workspace.root_path`・`session.working_dir` を取得する。
 async fn resolve_workspace_scope(
     state: &AppRuntimeState,
     workspace_id: &str,
@@ -1223,30 +1223,9 @@ async fn resolve_workspace_scope(
         None
     };
 
-    let registered_worktrees = if workspace.is_git_repo {
-        let params = WorktreeListParams {
-            workspace_id: workspace_id.to_owned(),
-        };
-        daemon::call_daemon_rpc::<_, WorktreeListResult>(&bootstrap, "worktree.list", Some(&params))
-            .await
-            .map(|res| {
-                res.worktrees
-                    .into_iter()
-                    .map(|wt| PathBuf::from(wt.path))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let is_scratch_workspace = workspace.is_scratch_workspace();
-
     Ok(ResolvedWorkspaceScope {
         workspace_root: PathBuf::from(workspace.root_path),
-        is_scratch_workspace,
         session_working_dir,
-        registered_worktrees,
     })
 }
 
@@ -1259,7 +1238,7 @@ pub async fn desktop_detect_editors(webview: Webview) -> Result<Vec<DetectedEdit
         .map_err(|err| format!("editor detection task failed: {err}"))
 }
 
-/// 境界検証通過後のファイル／ディレクトリを指定外部エディタでシェル非経由起動する Tauri コマンド。
+/// 検証通過後のファイル／ディレクトリを指定外部エディタでシェル非経由起動する Tauri コマンド。
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn desktop_open_file_with(
@@ -1277,25 +1256,31 @@ pub async fn desktop_open_file_with(
     if let Some(ref sid) = session_id {
         validate_scope_id(sid, "sessionId")?;
     }
-    validate_raw_path(&path)?;
+    let normalized = normalize_external_open_path(&path)?;
 
-    let scope =
-        resolve_workspace_scope(state.inner(), &workspace_id, session_id.as_deref()).await?;
+    let scope = if normalized.is_absolute() {
+        None
+    } else {
+        Some(resolve_workspace_scope(state.inner(), &workspace_id, session_id.as_deref()).await?)
+    };
     let data_dir = state.data_dir().to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        let cleaned = resolve_and_validate_workspace_path_with_scope(
-            &path,
-            &WorkspacePathScope {
-                workspace_id: &workspace_id,
-                workspace_root: &scope.workspace_root,
-                is_scratch_workspace: scope.is_scratch_workspace,
-                session_id: session_id.as_deref(),
-                session_working_dir: scope.session_working_dir.as_deref(),
-                registered_worktrees: &scope.registered_worktrees,
-                data_dir: &data_dir,
-            },
-        )?;
+        let cleaned = match scope {
+            None => resolve_canonical_local_target(&normalized)?,
+            Some(scope) => resolve_and_validate_workspace_path_with_scope(
+                &path,
+                &WorkspacePathScope {
+                    workspace_id: &workspace_id,
+                    workspace_root: &scope.workspace_root,
+                    is_scratch_workspace: false,
+                    session_id: session_id.as_deref(),
+                    session_working_dir: scope.session_working_dir.as_deref(),
+                    registered_worktrees: &[],
+                    data_dir: &data_dir,
+                },
+            )?,
+        };
         let is_dir = fs::metadata(&cleaned).is_ok_and(|m| m.is_dir());
         let cleaned_str = cleaned
             .to_str()
@@ -1317,7 +1302,7 @@ pub async fn desktop_open_file_with(
     .map_err(|err| format!("open file with editor task failed: {err}"))?
 }
 
-/// 境界検証通過後のファイル／ディレクトリを OS のファイルマネージャーで表示する Tauri コマンド。
+/// 検証通過後のファイル／ディレクトリを OS のファイルマネージャーで表示する Tauri コマンド。
 #[tauri::command]
 pub async fn desktop_reveal_in_explorer(
     webview: Webview,
@@ -1331,25 +1316,31 @@ pub async fn desktop_reveal_in_explorer(
     if let Some(ref sid) = session_id {
         validate_scope_id(sid, "sessionId")?;
     }
-    validate_raw_path(&path)?;
+    let normalized = normalize_external_open_path(&path)?;
 
-    let scope =
-        resolve_workspace_scope(state.inner(), &workspace_id, session_id.as_deref()).await?;
+    let scope = if normalized.is_absolute() {
+        None
+    } else {
+        Some(resolve_workspace_scope(state.inner(), &workspace_id, session_id.as_deref()).await?)
+    };
     let data_dir = state.data_dir().to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        let cleaned = resolve_and_validate_workspace_path_with_scope(
-            &path,
-            &WorkspacePathScope {
-                workspace_id: &workspace_id,
-                workspace_root: &scope.workspace_root,
-                is_scratch_workspace: scope.is_scratch_workspace,
-                session_id: session_id.as_deref(),
-                session_working_dir: scope.session_working_dir.as_deref(),
-                registered_worktrees: &scope.registered_worktrees,
-                data_dir: &data_dir,
-            },
-        )?;
+        let cleaned = match scope {
+            None => resolve_canonical_local_target(&normalized)?,
+            Some(scope) => resolve_and_validate_workspace_path_with_scope(
+                &path,
+                &WorkspacePathScope {
+                    workspace_id: &workspace_id,
+                    workspace_root: &scope.workspace_root,
+                    is_scratch_workspace: false,
+                    session_id: session_id.as_deref(),
+                    session_working_dir: scope.session_working_dir.as_deref(),
+                    registered_worktrees: &[],
+                    data_dir: &data_dir,
+                },
+            )?,
+        };
         launch_file_manager_reveal(&cleaned)
     })
     .await
@@ -1366,7 +1357,7 @@ pub async fn desktop_open_external_url(webview: Webview, url: String) -> Result<
         .map_err(|err| format!("open external URL task failed: {err}"))?
 }
 
-/// 境界内の `.html` / `.htm` 通常ファイルのみを OS 既定ブラウザで起動する Tauri コマンド。
+/// `.html` / `.htm` 通常ファイルのみを OS 既定ブラウザで起動する Tauri コマンド。
 #[tauri::command]
 pub async fn desktop_open_local_html_in_browser(
     webview: Webview,
@@ -1380,25 +1371,31 @@ pub async fn desktop_open_local_html_in_browser(
     if let Some(ref sid) = session_id {
         validate_scope_id(sid, "sessionId")?;
     }
-    validate_raw_path(&path)?;
+    let normalized = normalize_external_open_path(&path)?;
 
-    let scope =
-        resolve_workspace_scope(state.inner(), &workspace_id, session_id.as_deref()).await?;
+    let scope = if normalized.is_absolute() {
+        None
+    } else {
+        Some(resolve_workspace_scope(state.inner(), &workspace_id, session_id.as_deref()).await?)
+    };
     let data_dir = state.data_dir().to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        let cleaned = validate_local_html_path_with_scope(
-            &path,
-            &WorkspacePathScope {
-                workspace_id: &workspace_id,
-                workspace_root: &scope.workspace_root,
-                is_scratch_workspace: scope.is_scratch_workspace,
-                session_id: session_id.as_deref(),
-                session_working_dir: scope.session_working_dir.as_deref(),
-                registered_worktrees: &scope.registered_worktrees,
-                data_dir: &data_dir,
-            },
-        )?;
+        let cleaned = match scope {
+            None => ensure_local_html_file(resolve_canonical_local_target(&normalized)?)?,
+            Some(scope) => validate_local_html_path_with_scope(
+                &path,
+                &WorkspacePathScope {
+                    workspace_id: &workspace_id,
+                    workspace_root: &scope.workspace_root,
+                    is_scratch_workspace: false,
+                    session_id: session_id.as_deref(),
+                    session_working_dir: scope.session_working_dir.as_deref(),
+                    registered_worktrees: &[],
+                    data_dir: &data_dir,
+                },
+            )?,
+        };
         let file_url = tauri::Url::from_file_path(&cleaned).map_err(|()| {
             "path_denied: failed to convert local HTML path to file URL".to_owned()
         })?;

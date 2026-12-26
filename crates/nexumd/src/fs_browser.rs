@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 //! `fs.browse_local` / `fs.preview_image` / `fs.read_file` / `fs.list_dir` RPC ハンドラ。
 //!
-//! 5 層防御境界検証（生パス検査・`<data_dir>` フェイルクローズ・許可ルート閉じ込め・
-//! symlink 脱出除外・`File::open` 後メタデータ再検証＋有界読取＋`spawn_blocking` タイムアウト）
-//! を共通ヘルパー化して提供する。
+//! 生パス検査（NUL・制御文字・UNC・デバイス名前空間・予約デバイス名・NTFS ADS・リモート `file://` 遮断）、
+//! `fs::canonicalize` 後の解決先ローカルパス検証、`File::open` 後メタデータ再検証＋有界読取＋
+//! `spawn_blocking` タイムアウトを共通ヘルパー化して提供する。
 
 use std::collections::HashSet;
 use std::fs;
@@ -19,9 +19,7 @@ use nexum_contracts::{
     FsPreviewImageParams, FsPreviewImageResult, FsQuickRoot, FsQuickRootKind, FsReadFileParams,
     FsReadFileResult, rpc_methods,
 };
-use nexum_core::security::{
-    is_verified_git_worktree, path_is_within, paths_equal, strip_windows_verbatim_prefix,
-};
+use nexum_core::security::{path_is_within, strip_windows_verbatim_prefix};
 use nexum_harness::context::ScratchOffloader;
 use serde_json::Value;
 
@@ -603,36 +601,32 @@ fn browse_local_blocking(
 }
 
 // =========================================================================
-// 共通 5 層防御境界ヘルパー（`fs.preview_image` / `fs.read_file` / `fs.list_dir`）
+// 共通ローカルパス解決・検証ヘルパー（`fs.preview_image` / `fs.read_file` / `fs.list_dir`）
 // =========================================================================
 
-struct WorkspaceBoundaryInput {
+struct WorkspaceContextInput {
     workspace_root: PathBuf,
     managed_worktrees_root: PathBuf,
     registered_worktrees: Vec<PathBuf>,
-    is_scratch_workspace: bool,
     session_working_dir: Option<PathBuf>,
     session_attachments_dir: Option<PathBuf>,
     session_scratch_dir: Option<PathBuf>,
-    data_dir: PathBuf,
 }
 
-struct ResolvedBoundaryRoots {
-    canonical_ws_root: PathBuf,
+struct ResolvedContextRoots {
+    canonical_ws_root: Option<PathBuf>,
     canonical_wt_root: Option<PathBuf>,
     canonical_registered_worktrees: Vec<PathBuf>,
-    canonical_scratch_ws_root: Option<PathBuf>,
     canonical_session_wd: Option<PathBuf>,
     canonical_att_root: Option<PathBuf>,
     canonical_scratch_root: Option<PathBuf>,
-    canonical_data_dir: PathBuf,
 }
 
-async fn resolve_workspace_boundary_input(
+async fn resolve_workspace_context_input(
     state: &Arc<AppState>,
     raw_workspace_id: &str,
     raw_session_id: Option<&str>,
-) -> Result<WorkspaceBoundaryInput, RpcError> {
+) -> Result<WorkspaceContextInput, RpcError> {
     let workspace_id = raw_workspace_id.trim();
     if workspace_id.is_empty() || workspace_id.chars().any(char::is_control) {
         return Err(RpcError::new(
@@ -706,150 +700,59 @@ async fn resolve_workspace_boundary_input(
         Vec::new()
     };
 
-    let is_scratch_workspace = workspace.is_scratch_workspace();
-
-    Ok(WorkspaceBoundaryInput {
+    Ok(WorkspaceContextInput {
         workspace_root: PathBuf::from(workspace.root_path),
         managed_worktrees_root: state.worktrees_root().join(&workspace.workspace_id),
         registered_worktrees,
-        is_scratch_workspace,
         session_working_dir,
         session_attachments_dir,
         session_scratch_dir,
-        data_dir: state.data_dir.clone(),
     })
 }
 
-fn resolve_verified_data_subdir(
-    canonical_data_dir: &Path,
-    subdir_name: &str,
-    child_path: &Path,
-) -> Option<PathBuf> {
-    let child_name = child_path.file_name()?;
-    let parent = canonical_data_dir.join(subdir_name);
-    let parent_meta = fs::symlink_metadata(&parent).ok()?;
-    if is_symlink_or_reparse_point(&parent_meta) || !parent_meta.is_dir() {
-        return None;
-    }
-    let canon_parent = fs::canonicalize(&parent).ok()?;
-    if !paths_equal(&canon_parent, &parent) {
-        return None;
-    }
-
-    let expected_child = canon_parent.join(child_name);
-    let child_meta = fs::symlink_metadata(&expected_child).ok()?;
-    if is_symlink_or_reparse_point(&child_meta) || !child_meta.is_dir() {
-        return None;
-    }
-    let canon_child = fs::canonicalize(&expected_child).ok()?;
-    if !paths_equal(&canon_child, &expected_child) {
-        return None;
-    }
-    let raw_canon = fs::canonicalize(child_path).ok()?;
-    if !paths_equal(&raw_canon, &canon_child) {
-        return None;
-    }
-    Some(canon_child)
-}
-
-impl WorkspaceBoundaryInput {
-    fn resolve_canonical(&self) -> Result<ResolvedBoundaryRoots, RpcError> {
-        let canonical_ws_root = fs::canonicalize(&self.workspace_root).map_err(|err| {
-            RpcError::new(
-                ErrorCode::NotFound,
-                format!("workspace root could not be resolved: {err}"),
-            )
-        })?;
-        // 第 2 層: <data_dir> の正規化失敗時はフェイルクローズ
-        let canonical_data_dir = fs::canonicalize(&self.data_dir).map_err(|err| {
-            RpcError::new(
-                ErrorCode::InternalError,
-                format!("daemon data directory could not be resolved: {err}"),
-            )
-        })?;
-        let canonical_wt_root = resolve_verified_data_subdir(
-            &canonical_data_dir,
-            "worktrees",
-            &self.managed_worktrees_root,
-        );
+impl WorkspaceContextInput {
+    fn resolve_canonical(&self) -> ResolvedContextRoots {
+        let canonical_ws_root = fs::canonicalize(&self.workspace_root)
+            .ok()
+            .filter(|p| p.is_dir());
+        let canonical_wt_root = fs::canonicalize(&self.managed_worktrees_root)
+            .ok()
+            .filter(|p| p.is_dir());
         let canonical_att_root = self
             .session_attachments_dir
             .as_deref()
-            .and_then(|p| resolve_verified_data_subdir(&canonical_data_dir, "attachments", p));
+            .and_then(|p| fs::canonicalize(p).ok())
+            .filter(|p| p.is_dir());
         let canonical_scratch_root = self
             .session_scratch_dir
             .as_deref()
-            .and_then(|p| resolve_verified_data_subdir(&canonical_data_dir, "scratch", p));
+            .and_then(|p| fs::canonicalize(p).ok())
+            .filter(|p| p.is_dir());
 
-        // Scratch ワークスペースは <data_dir>/scratch-workspace の非 symlink 実体ディレクトリ一致時のみ許可
-        let canonical_scratch_ws_root = if self.is_scratch_workspace {
-            let expected_scratch_ws = canonical_data_dir.join("scratch-workspace");
-            fs::symlink_metadata(&expected_scratch_ws)
-                .ok()
-                .filter(|meta| !is_symlink_or_reparse_point(meta) && meta.is_dir())
-                .and_then(|_| fs::canonicalize(&expected_scratch_ws).ok())
-                .filter(|canon| paths_equal(&canonical_ws_root, canon))
-        } else {
-            None
-        };
-
-        // 登録済み外部 Git Worktree を双方向 .git 所属検証付きで正規化。
-        // 無関係な外部ディレクトリや <data_dir> 配下（自 WS 管理 Worktree を除く）を指す細工は除外
         let canonical_registered_worktrees: Vec<PathBuf> = self
             .registered_worktrees
             .iter()
-            .filter_map(|wt_path| {
-                if !is_verified_git_worktree(wt_path, &canonical_ws_root) {
-                    return None;
-                }
-                let canon = fs::canonicalize(wt_path).ok()?;
-                if !canon.is_dir() {
-                    return None;
-                }
-                let in_data_dir = path_is_within(&canon, &canonical_data_dir);
-                let in_own_managed_wt = canonical_wt_root
-                    .as_deref()
-                    .is_some_and(|own| path_is_within(&canon, own));
-                if in_data_dir && !in_own_managed_wt {
-                    return None;
-                }
-                Some(canon)
-            })
+            .filter_map(|wt_path| fs::canonicalize(wt_path).ok().filter(|c| c.is_dir()))
             .collect();
 
         let canonical_session_wd = self
             .session_working_dir
             .as_deref()
             .and_then(|p| fs::canonicalize(p).ok())
-            .filter(|swd| {
-                let in_wt = canonical_wt_root
-                    .as_deref()
-                    .is_some_and(|root| path_is_within(swd, root));
-                let in_registered_wt = canonical_registered_worktrees
-                    .iter()
-                    .any(|root| path_is_within(swd, root));
-                let in_scratch_ws = canonical_scratch_ws_root
-                    .as_deref()
-                    .is_some_and(|root| path_is_within(swd, root));
-                let in_ws = path_is_within(swd, &canonical_ws_root)
-                    && (!path_is_within(swd, &canonical_data_dir) || in_scratch_ws);
-                in_wt || in_registered_wt || in_ws
-            });
+            .filter(|p| p.is_dir());
 
-        Ok(ResolvedBoundaryRoots {
+        ResolvedContextRoots {
             canonical_ws_root,
             canonical_wt_root,
             canonical_registered_worktrees,
-            canonical_scratch_ws_root,
             canonical_session_wd,
             canonical_att_root,
             canonical_scratch_root,
-            canonical_data_dir,
-        })
+        }
     }
 }
 
-impl ResolvedBoundaryRoots {
+impl ResolvedContextRoots {
     fn resolve_relative_scratch_candidate(&self, input_path: &Path) -> Option<PathBuf> {
         let scratch_root = self.canonical_scratch_root.as_deref()?;
         let own_dir_name = scratch_root.file_name()?;
@@ -873,100 +776,156 @@ impl ResolvedBoundaryRoots {
         Some(candidate)
     }
 
-    fn resolve_candidate(&self, input_path: &Path) -> PathBuf {
+    fn resolve_candidate(&self, input_path: &Path) -> Result<PathBuf, RpcError> {
         if input_path.is_relative() {
             if let Some(swd) = self.canonical_session_wd.as_deref() {
                 let via_session = swd.join(input_path);
                 if fs::symlink_metadata(&via_session).is_ok() {
-                    return via_session;
+                    return Ok(via_session);
                 }
             }
             if let Some(via_scratch) = self.resolve_relative_scratch_candidate(input_path)
                 && fs::symlink_metadata(&via_scratch).is_ok()
             {
-                return via_scratch;
+                return Ok(via_scratch);
             }
-            self.canonical_ws_root.join(input_path)
+            if let Some(ws_root) = self.canonical_ws_root.as_deref() {
+                return Ok(ws_root.join(input_path));
+            }
+            if let Some(swd) = self.canonical_session_wd.as_deref() {
+                return Ok(swd.join(input_path));
+            }
+            Err(RpcError::new(
+                ErrorCode::NotFound,
+                "workspace root could not be resolved",
+            ))
         } else {
-            input_path.to_path_buf()
+            Ok(input_path.to_path_buf())
         }
     }
 
-    fn default_dir_candidate(&self) -> &Path {
+    fn default_dir_candidate(&self) -> Result<&Path, RpcError> {
         self.canonical_session_wd
             .as_deref()
-            .unwrap_or(&self.canonical_ws_root)
+            .or(self.canonical_ws_root.as_deref())
+            .ok_or_else(|| {
+                RpcError::new(ErrorCode::NotFound, "workspace root could not be resolved")
+            })
     }
 
-    /// 第 2 層（`<data_dir>` 遮断）＋第 3 層（許可ルート閉じ込め）を検証し、所属ルートを返す。
-    fn check_allowed<'a>(&'a self, canonical_target: &Path) -> Result<&'a Path, RpcError> {
-        let in_managed_worktree = self
-            .canonical_wt_root
-            .as_deref()
-            .is_some_and(|root| path_is_within(canonical_target, root));
-        let in_session_attachments = self
-            .canonical_att_root
-            .as_deref()
-            .is_some_and(|root| path_is_within(canonical_target, root));
-        let in_session_scratch = self
-            .canonical_scratch_root
-            .as_deref()
-            .is_some_and(|root| path_is_within(canonical_target, root));
-        let in_scratch_workspace = self
-            .canonical_scratch_ws_root
-            .as_deref()
-            .is_some_and(|root| path_is_within(canonical_target, root));
+    /// 対象が既知のコンテキストルート配下にある場合、最長一致ルートを返す。
+    fn match_context_root<'a>(&'a self, canonical_target: &Path) -> Option<&'a Path> {
+        let mut best: Option<&'a Path> = None;
+        let mut consider = |candidate: &'a Path| {
+            if path_is_within(canonical_target, candidate)
+                && best.is_none_or(|cur| candidate.as_os_str().len() > cur.as_os_str().len())
+            {
+                best = Some(candidate);
+            }
+        };
 
-        // <data_dir> 配下は管理 Worktree・当該セッション添付/スクラッチ・検証済み Scratch WS 以外を無条件拒否
-        if path_is_within(canonical_target, &self.canonical_data_dir)
-            && !in_managed_worktree
-            && !in_session_attachments
-            && !in_session_scratch
-            && !in_scratch_workspace
+        if let Some(ws_root) = self.canonical_ws_root.as_deref() {
+            consider(ws_root);
+        }
+        for wt in &self.canonical_registered_worktrees {
+            consider(wt.as_path());
+        }
+        if let Some(swd) = self.canonical_session_wd.as_deref() {
+            consider(swd);
+        }
+        if let Some(wt_root) = self.canonical_wt_root.as_deref() {
+            consider(wt_root);
+        }
+        if let Some(att_root) = self.canonical_att_root.as_deref() {
+            consider(att_root);
+        }
+        if let Some(scratch_root) = self.canonical_scratch_root.as_deref() {
+            consider(scratch_root);
+        }
+
+        best
+    }
+}
+
+/// 先頭が正規ローカルドライブ Verbatim（`\\?\<Drive>:\` または `\\?\<Drive>:/`）の場合のみ `\\?\` を除去する。
+fn strip_leading_verbatim_disk_prefix(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// `fs::canonicalize` 後の実体パスに対して UNC / デバイス名前空間 / 予約デバイス名 / NTFS ADS への脱出を遮断する。
+///
+/// 260 文字超の `Prefix::VerbatimDisk`（`\\?\<Drive>:\...`）はローカルドライブとして許容する。
+fn validate_resolved_local_path(canonical: &Path) -> Result<(), RpcError> {
+    for comp in canonical.components() {
+        if let Component::Prefix(prefix_comp) = comp
+            && matches!(
+                prefix_comp.kind(),
+                Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::DeviceNS(_)
+                    | Prefix::Verbatim(_)
+            )
         {
             return Err(RpcError::new(
                 ErrorCode::PermissionDenied,
-                "access to daemon data directory is denied",
+                "resolved path points to UNC or device namespace",
             ));
         }
-
-        if path_is_within(canonical_target, &self.canonical_ws_root) {
-            return Ok(&self.canonical_ws_root);
-        }
-        if let Some(matched_wt) = self
-            .canonical_registered_worktrees
-            .iter()
-            .filter(|root| path_is_within(canonical_target, root))
-            .max_by_key(|root| root.as_os_str().len())
-        {
-            return Ok(matched_wt.as_path());
-        }
-        if let Some(swd) = self.canonical_session_wd.as_deref()
-            && path_is_within(canonical_target, swd)
-        {
-            return Ok(swd);
-        }
-        if let Some(wt_root) = self.canonical_wt_root.as_deref()
-            && in_managed_worktree
-        {
-            return Ok(wt_root);
-        }
-        if let Some(att_root) = self.canonical_att_root.as_deref()
-            && in_session_attachments
-        {
-            return Ok(att_root);
-        }
-        if let Some(scratch_root) = self.canonical_scratch_root.as_deref()
-            && in_session_scratch
-        {
-            return Ok(scratch_root);
-        }
-
-        Err(RpcError::new(
-            ErrorCode::PermissionDenied,
-            "path is outside allowed workspace boundary",
-        ))
     }
+
+    let cleaned = strip_windows_verbatim_prefix(canonical.to_path_buf());
+    let cleaned_str = cleaned.to_string_lossy();
+
+    if cleaned_str.bytes().any(|b| b == 0) || cleaned_str.chars().any(char::is_control) {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            "resolved path contains NUL or control characters",
+        ));
+    }
+
+    let verbatim_disk_body = strip_leading_verbatim_disk_prefix(&cleaned_str);
+    if verbatim_disk_body.is_none()
+        && (cleaned_str.starts_with(r"\\") || cleaned_str.starts_with("//"))
+    {
+        return Err(RpcError::new(
+            ErrorCode::PermissionDenied,
+            "resolved path points to UNC or device namespace",
+        ));
+    }
+
+    let body = verbatim_disk_body.unwrap_or(&cleaned_str);
+    for (idx, segment) in body.split(['/', '\\']).enumerate() {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        let bytes = segment.as_bytes();
+        let is_leading_drive =
+            idx == 0 && bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if !is_leading_drive && segment.contains(':') {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                "resolved path contains NTFS alternate data stream",
+            ));
+        }
+        if !is_leading_drive && is_windows_reserved_device_name(segment) {
+            return Err(RpcError::new(
+                ErrorCode::PermissionDenied,
+                format!("resolved path contains reserved device name: {segment}"),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn clean_path_string(path: &Path) -> String {
@@ -1034,26 +993,11 @@ fn validate_bounded_raw_path(raw: &str) -> Result<(), RpcError> {
         }
     })?;
 
-    // 親ディレクトリトラバーサル (`..`) および Windows NTFS ADS（非ドライブセグメントの `:` 含有）を第 1 層で明示拒否
+    // Windows NTFS ADS（非ドライブセグメントの `:` 含有）を第 1 層で明示拒否
     let trimmed = raw.trim();
-    if Path::new(trimmed)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(RpcError::new(
-            ErrorCode::PermissionDenied,
-            "parent directory traversal ('..') is not allowed",
-        ));
-    }
     for (idx, segment) in trimmed.split(['/', '\\']).enumerate() {
         if segment.is_empty() {
             continue;
-        }
-        if segment == ".." {
-            return Err(RpcError::new(
-                ErrorCode::PermissionDenied,
-                "parent directory traversal ('..') is not allowed",
-            ));
         }
         let bytes = segment.as_bytes();
         let is_leading_drive =
@@ -1070,6 +1014,19 @@ fn validate_bounded_raw_path(raw: &str) -> Result<(), RpcError> {
 }
 
 fn reject_disallowed_file_url_encodings(raw_url: &str) -> Result<(), RpcError> {
+    let bytes = raw_url.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'%'
+            && !bytes
+                .get(idx + 1..idx + 3)
+                .is_some_and(|hex| hex.len() == 2 && hex.iter().all(u8::is_ascii_hexdigit))
+        {
+            return Err(RpcError::new(
+                ErrorCode::InvalidParams,
+                "file:// URL contains invalid percent-encoding",
+            ));
+        }
+    }
     let lower = raw_url.to_ascii_lowercase();
     if lower.contains("%00") {
         return Err(RpcError::new(
@@ -1102,12 +1059,14 @@ fn normalize_bounded_input_path(raw: &str) -> Result<PathBuf, RpcError> {
         ));
     }
 
-    if trimmed
+    let stripped = strip_leading_verbatim_disk_prefix(trimmed).unwrap_or(trimmed);
+
+    if stripped
         .get(..5)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
     {
-        reject_disallowed_file_url_encodings(trimmed)?;
-        let parsed_url = url::Url::parse(trimmed).map_err(|err| {
+        reject_disallowed_file_url_encodings(stripped)?;
+        let parsed_url = url::Url::parse(stripped).map_err(|err| {
             RpcError::new(
                 ErrorCode::InvalidParams,
                 format!("invalid file:// URL: {err}"),
@@ -1129,37 +1088,24 @@ fn normalize_bounded_input_path(raw: &str) -> Result<PathBuf, RpcError> {
             )
         })?;
         let local_str = local_path.to_string_lossy();
-        validate_bounded_raw_path(&local_str)?;
-        return Ok(local_path);
+        let normalized_local = strip_leading_verbatim_disk_prefix(&local_str).unwrap_or(&local_str);
+        validate_bounded_raw_path(normalized_local)?;
+        return Ok(PathBuf::from(normalized_local));
     }
 
-    if has_non_drive_url_scheme(trimmed) {
+    if has_non_drive_url_scheme(stripped) {
         return Err(RpcError::new(
             ErrorCode::InvalidParams,
             "only local file paths and local file:// URLs are supported",
         ));
     }
 
-    validate_bounded_raw_path(trimmed)?;
-    Ok(PathBuf::from(trimmed))
-}
-
-fn normalize_preview_input_path(raw: &str) -> Result<PathBuf, RpcError> {
-    if raw.bytes().any(|b| b == 0) || raw.chars().any(char::is_control) {
-        return Err(RpcError::new(
-            ErrorCode::InvalidParams,
-            "path must not contain NUL or control characters",
-        ));
+    validate_bounded_raw_path(stripped)?;
+    let expanded = expand_tilde_path(stripped)?;
+    if expanded != Path::new(stripped) {
+        validate_bounded_raw_path(&expanded.to_string_lossy())?;
     }
-
-    let trimmed = raw.trim();
-    let normalized = trimmed
-        .strip_prefix(r"\\?\")
-        .filter(|path| {
-            matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
-        })
-        .unwrap_or(trimmed);
-    normalize_bounded_input_path(normalized)
+    Ok(expanded)
 }
 
 fn detect_video_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -1305,21 +1251,21 @@ fn map_bounded_fs_error(path: &Path, err: io::Error, is_dir: bool) -> RpcError {
 }
 
 // =========================================================================
-// `fs.preview_image` — 5 層防御付き境界閉じ込めローカル画像プレビュー
+// `fs.preview_image` — ローカル画像プレビュー取得
 // =========================================================================
 
 async fn handle_fs_preview_image(
     state: &Arc<AppState>,
     params: FsPreviewImageParams,
 ) -> Result<Value, RpcError> {
-    // 第 1 層: I/O 発行前に生パス・file:// リモートホスト・UNC・予約デバイス名を厳格遮断
-    let parsed_path = normalize_preview_input_path(&params.path)?;
-    let boundary_input =
-        resolve_workspace_boundary_input(state, &params.workspace_id, params.session_id.as_deref())
+    // I/O 発行前に生パス・file:// リモートホスト・UNC・ADS・予約デバイス名を遮断
+    let parsed_path = normalize_bounded_input_path(&params.path)?;
+    let context_input =
+        resolve_workspace_context_input(state, &params.workspace_id, params.session_id.as_deref())
             .await?;
 
     let join_fut =
-        tokio::task::spawn_blocking(move || preview_image_blocking(&parsed_path, &boundary_input));
+        tokio::task::spawn_blocking(move || preview_image_blocking(&parsed_path, &context_input));
 
     let result = tokio::time::timeout(BROWSE_TIMEOUT, join_fut)
         .await
@@ -1346,15 +1292,14 @@ async fn handle_fs_preview_image(
 
 fn preview_image_blocking(
     input_path: &Path,
-    boundary_input: &WorkspaceBoundaryInput,
+    context_input: &WorkspaceContextInput,
 ) -> Result<FsPreviewImageResult, RpcError> {
-    let boundary = boundary_input.resolve_canonical()?;
-    let candidate = boundary.resolve_candidate(input_path);
+    let context = context_input.resolve_canonical();
+    let candidate = context.resolve_candidate(input_path)?;
 
-    // 第 2・3 層: canonicalize 後の実体パスで <data_dir> 遮断 & 許可ルート閉じ込め検証
     let canonical_target =
         fs::canonicalize(&candidate).map_err(|err| map_bounded_fs_error(&candidate, err, false))?;
-    let _matched_root = boundary.check_allowed(&canonical_target)?;
+    validate_resolved_local_path(&canonical_target)?;
 
     let meta = fs::metadata(&canonical_target)
         .map_err(|err| map_bounded_fs_error(&canonical_target, err, false))?;
@@ -1434,17 +1379,17 @@ fn preview_image_blocking(
 }
 
 // =========================================================================
-// `fs.read_file` — 5 層防御付き境界閉じ込めファイル読取
+// `fs.read_file` — ローカルファイル読取
 // =========================================================================
 
 async fn handle_fs_read_file(
     state: &Arc<AppState>,
     params: FsReadFileParams,
 ) -> Result<Value, RpcError> {
-    // 第 1 層: I/O 発行前に生パス・file://・UNC・ADS・予約デバイス名を厳格遮断
+    // I/O 発行前に生パス・file://・UNC・ADS・予約デバイス名を遮断
     let parsed_path = normalize_bounded_input_path(&params.path)?;
-    let boundary_input =
-        resolve_workspace_boundary_input(state, &params.workspace_id, params.session_id.as_deref())
+    let context_input =
+        resolve_workspace_context_input(state, &params.workspace_id, params.session_id.as_deref())
             .await?;
 
     let max_bytes = params.max_bytes;
@@ -1453,7 +1398,7 @@ async fn handle_fs_read_file(
     let join_fut = tokio::task::spawn_blocking(move || {
         read_file_blocking(
             &parsed_path,
-            &boundary_input,
+            &context_input,
             max_bytes,
             include_binary_base64,
         )
@@ -1484,17 +1429,19 @@ async fn handle_fs_read_file(
 
 fn read_file_blocking(
     input_path: &Path,
-    boundary_input: &WorkspaceBoundaryInput,
+    context_input: &WorkspaceContextInput,
     max_bytes: Option<u64>,
     include_binary_base64: bool,
 ) -> Result<FsReadFileResult, RpcError> {
-    let boundary = boundary_input.resolve_canonical()?;
-    let candidate = boundary.resolve_candidate(input_path);
+    let context = context_input.resolve_canonical();
+    let candidate = context.resolve_candidate(input_path)?;
 
-    // 第 2・3 層: canonicalize 後の実体パスで <data_dir> 遮断 & 許可ルート閉じ込め検証
     let canonical_target =
         fs::canonicalize(&candidate).map_err(|err| map_bounded_fs_error(&candidate, err, false))?;
-    let matched_root = boundary.check_allowed(&canonical_target)?;
+    validate_resolved_local_path(&canonical_target)?;
+    let matched_root = context
+        .match_context_root(&canonical_target)
+        .unwrap_or_else(|| canonical_target.parent().unwrap_or(&canonical_target));
 
     let pre_meta = fs::metadata(&canonical_target)
         .map_err(|err| map_bounded_fs_error(&canonical_target, err, false))?;
@@ -1616,14 +1563,14 @@ fn read_file_blocking(
 }
 
 // =========================================================================
-// `fs.list_dir` — 5 層防御付き境界閉じ込めディレクトリ一覧
+// `fs.list_dir` — ローカルディレクトリ一覧
 // =========================================================================
 
 async fn handle_fs_list_dir(
     state: &Arc<AppState>,
     params: FsListDirParams,
 ) -> Result<Value, RpcError> {
-    // 第 1 層: パス指定がある場合は I/O 発行前に厳格検証（制御文字のみの入力も拒否）
+    // パス指定がある場合は I/O 発行前に検証（制御文字のみの入力も拒否）
     let parsed_path = match params.path.as_deref() {
         None => None,
         Some(raw) => {
@@ -1641,8 +1588,8 @@ async fn handle_fs_list_dir(
         }
     };
 
-    let boundary_input =
-        resolve_workspace_boundary_input(state, &params.workspace_id, params.session_id.as_deref())
+    let context_input =
+        resolve_workspace_context_input(state, &params.workspace_id, params.session_id.as_deref())
             .await?;
 
     let include_hidden = params.include_hidden;
@@ -1654,7 +1601,7 @@ async fn handle_fs_list_dir(
     let join_fut = tokio::task::spawn_blocking(move || {
         list_dir_blocking(
             parsed_path.as_deref(),
-            &boundary_input,
+            &context_input,
             include_hidden,
             limit,
         )
@@ -1685,20 +1632,22 @@ async fn handle_fs_list_dir(
 
 fn list_dir_blocking(
     input_path: Option<&Path>,
-    boundary_input: &WorkspaceBoundaryInput,
+    context_input: &WorkspaceContextInput,
     include_hidden: bool,
     limit: usize,
 ) -> Result<FsListDirResult, RpcError> {
-    let boundary = boundary_input.resolve_canonical()?;
+    let context = context_input.resolve_canonical();
     let candidate = match input_path {
-        Some(p) => boundary.resolve_candidate(p),
-        None => boundary.default_dir_candidate().to_path_buf(),
+        Some(p) => context.resolve_candidate(p)?,
+        None => context.default_dir_candidate()?.to_path_buf(),
     };
 
-    // 第 2・3 層: canonicalize 後の実体パスで <data_dir> 遮断 & 許可ルート閉じ込め検証
     let canonical_dir =
         fs::canonicalize(&candidate).map_err(|err| map_bounded_fs_error(&candidate, err, true))?;
-    let matched_root = boundary.check_allowed(&canonical_dir)?;
+    validate_resolved_local_path(&canonical_dir)?;
+    let matched_root = context
+        .match_context_root(&canonical_dir)
+        .unwrap_or(&canonical_dir);
 
     let dir_meta = fs::metadata(&canonical_dir)
         .map_err(|err| map_bounded_fs_error(&canonical_dir, err, true))?;
@@ -1713,7 +1662,6 @@ fn list_dir_blocking(
     let current_path = clean_path_string(&canonical_dir);
     let relative_path = compute_relative_path(&canonical_dir, matched_root);
 
-    // 所属境界ルートより上への親ディレクトリ参照を禁止
     let parent_path = if relative_path.is_empty() {
         None
     } else {
@@ -1729,7 +1677,7 @@ fn list_dir_blocking(
     let mut entries: Vec<FsListDirEntry> = Vec::new();
     let mut scan_truncated = false;
 
-    // 第 4 層: 各エントリの symlink 脱出除外 & 特殊ファイル除外 & 上限保護
+    // 各エントリの壊れたリンク・危険パス先リンク・特殊ファイル除外 & 上限保護
     for (scanned, dir_entry_res) in read_dir.enumerate() {
         if scanned >= MAX_SCAN_ENTRIES {
             scan_truncated = true;
@@ -1754,11 +1702,11 @@ fn list_dir_blocking(
         }
 
         let (kind, byte_length) = if is_symlink_or_reparse_point(&sym_meta) {
-            // symlink / Windows リパースポイント（ジャンクション等）の先が壊れているか許可ルート外へ脱出する場合は除外
+            // symlink / Windows リパースポイント（ジャンクション等）の先が壊れているか危険パスを指す場合は除外
             let Ok(canon_entry) = fs::canonicalize(&entry_path) else {
                 continue;
             };
-            if boundary.check_allowed(&canon_entry).is_err() {
+            if validate_resolved_local_path(&canon_entry).is_err() {
                 continue;
             }
             let Ok(target_meta) = fs::metadata(&canon_entry) else {
@@ -1827,8 +1775,12 @@ mod media_tests {
     #[test]
     fn 通常ドライブだけを正規化する() {
         assert_eq!(
-            normalize_preview_input_path(r"\\?\C:\docs\a.png").unwrap(),
+            normalize_bounded_input_path(r"\\?\C:\docs\a.png").unwrap(),
             Path::new(r"C:\docs\a.png")
+        );
+        assert_eq!(
+            normalize_bounded_input_path(r"\\?\C:/docs/a.png").unwrap(),
+            Path::new(r"C:/docs/a.png")
         );
         for path in [
             r"\\?\UNC\server\share",
@@ -1837,13 +1789,16 @@ mod media_tests {
             r"\\?\C:\a:stream",
             "a\0.png",
         ] {
-            assert!(normalize_preview_input_path(path).is_err());
+            assert!(normalize_bounded_input_path(path).is_err());
         }
-        assert_eq!(
-            normalize_bounded_input_path(r"\\?\C:\Windows\win.ini")
-                .unwrap_err()
-                .code,
-            ErrorCode::PermissionDenied
+        assert!(validate_resolved_local_path(Path::new(r"\\?\UNC\server\share\a.png")).is_err());
+        assert!(validate_resolved_local_path(Path::new(r"\\.\COM1")).is_err());
+        assert!(validate_resolved_local_path(Path::new(r"C:\docs\a.png:stream")).is_err());
+        assert!(validate_resolved_local_path(Path::new(r"C:\docs\CON.png")).is_err());
+        let long_seg = "a".repeat(260);
+        assert!(
+            validate_resolved_local_path(Path::new(&format!(r"\\?\C:\docs\{long_seg}\a.png")))
+                .is_ok()
         );
     }
 
@@ -1862,7 +1817,7 @@ mod media_tests {
     }
 
     #[tokio::test]
-    async fn 出力を添付へ実体化し秘密ファイルと上限超過を拒否する() {
+    async fn 出力を添付へ実体化し通常画像と上限超過を検証する() {
         let root = tempfile::tempdir().unwrap();
         let data_dir = root.path().join("data");
         fs::create_dir(&data_dir).unwrap();
@@ -1882,23 +1837,24 @@ mod media_tests {
                 .strip_suffix(">)")
                 .unwrap(),
         );
-        let input = WorkspaceBoundaryInput {
+        let input = WorkspaceContextInput {
             workspace_root: root.path().to_owned(),
             managed_worktrees_root: root.path().join("worktrees"),
             registered_worktrees: Vec::new(),
-            is_scratch_workspace: false,
             session_working_dir: None,
             session_attachments_dir: Some(data_dir.join("attachments/ses_1")),
             session_scratch_dir: None,
-            data_dir: data_dir.clone(),
         };
         assert_eq!(
             preview_image_blocking(path, &input).unwrap().mime_type,
             "image/png"
         );
-        let secret = data_dir.join("secret.png");
-        fs::copy(path, &secret).unwrap();
-        assert!(preview_image_blocking(&secret, &input).is_err());
+        let data_png = data_dir.join("local.png");
+        fs::copy(path, &data_png).unwrap();
+        assert_eq!(
+            preview_image_blocking(&data_png, &input).unwrap().mime_type,
+            "image/png"
+        );
         let file = fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_len(10 * 1024 * 1024).unwrap();
         assert_eq!(

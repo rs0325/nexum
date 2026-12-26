@@ -168,10 +168,16 @@ describe("fileLinkParser", () => {
     expect(parseLinkTarget("mailto:a@example.com")).toEqual({ kind: "mailto", href: "mailto:a@example.com" });
   });
 
-  it("ドライブ直下まで遡ってもドライブ単独にならず、#L10C5-L20C8 形式を解釈する", () => {
+  it("ドライブ直下まで遡ってもドライブ単独にならず、#L10C5-L20C8 形式と ~/... パスを解釈する", () => {
     expect(resolveWorkspacePath("..", "C:\\repo")).toBe("C:\\");
     expect(resolveWorkspacePath("../..", "C:/repo")).toBe("C:/");
     expect(resolveWorkspacePath("..", "/repo")).toBe("/");
+    expect(resolveWorkspacePath("~/artifacts/out.md", "/repo")).toBe("~/artifacts/out.md");
+    expect(resolveWorkspacePath("~\\artifacts\\out.md", "C:\\repo")).toBe("~\\artifacts\\out.md");
+    expect(resolveWorkspacePath("~", "/repo")).toBe("~");
+    expect(toRelativePath("~/artifacts/out.md", "/repo")).toBe("~/artifacts/out.md");
+    expect(toRelativePath("~\\artifacts\\out.md", "C:\\repo")).toBe("~/artifacts/out.md");
+    expect(detectFilePathText("~/artifacts/out.md:12")).toEqual({ path: "~/artifacts/out.md", startLine: 12 });
     expect(parseLinkTarget("src/app.ts#L10C5-L20C8")).toEqual({
       kind: "file",
       target: { path: "src/app.ts", startLine: 10, column: 5, endLine: 20 },
@@ -703,5 +709,206 @@ describe("FileViewerModal（シンタックスハイライト・最小化・ビ�
       line.getAttribute("data-line"),
     );
     expect(highlighted).toEqual(["2", "3"]);
+  });
+
+  it("外部フォルダの右ツリーからサブフォルダ内ファイルを開いても treeRoot とパンくずが縮小しない", async () => {
+    const extRoot = "/external/project";
+    const extSubFile = "/external/project/sub/detail.txt";
+    const extTopFile = "/external/project/top.txt";
+    const rpc = makeRpc(
+      {
+        [extTopFile]: {
+          resolved_path: extTopFile,
+          relative_path: "top.txt",
+          root_path: extRoot,
+          file_name: "top.txt",
+          byte_length: 10,
+          is_binary: false,
+          truncated: false,
+          content_kind: "utf8_text",
+          content: "top body",
+        },
+        [extSubFile]: {
+          resolved_path: extSubFile,
+          relative_path: "detail.txt",
+          root_path: "/external/project/sub",
+          file_name: "detail.txt",
+          byte_length: 12,
+          is_binary: false,
+          truncated: false,
+          content_kind: "utf8_text",
+          content: "detail body",
+        },
+      },
+      {
+        [extRoot]: [
+          { name: "sub", path: "/external/project/sub", relative_path: "sub", kind: "directory", byte_length: 0, is_hidden: false },
+          { name: "top.txt", path: extTopFile, relative_path: "top.txt", kind: "file", byte_length: 10, is_hidden: false },
+        ],
+        "/external/project/sub": [
+          { name: "detail.txt", path: extSubFile, relative_path: "detail.txt", kind: "file", byte_length: 12, is_hidden: false },
+        ],
+      },
+    );
+    renderViewer(extTopFile, {}, rpc);
+    await screen.findByText("top body");
+    const tree = await findTree();
+    fireEvent.click(await within(tree).findByText("sub"));
+    fireEvent.click(await within(tree).findByText("detail.txt"));
+    await screen.findByText("detail body");
+
+    const crumbs = document.querySelector(".fv-breadcrumbs");
+    expect(crumbs?.textContent).toContain("project");
+    expect(crumbs?.textContent).toContain("sub");
+    expect(crumbs?.textContent).toContain("detail.txt");
+    expect(within(tree).getByText("top.txt")).toBeTruthy();
+  });
+
+  it("Markdown プレビュー内のローカル画像を fs.preview_image で読み込む（ルート直下・外部フォルダを含む）", async () => {
+    const mdPath = "/repo/docs/review/with-image.md";
+    const rootMdPath = "/report.md";
+    const extMdPath = "/external/notes/guide.md";
+    const baseRpc = makeRpc({
+      [mdPath]: file(mdPath, { content: "# Img\n\n![diagram](./shot.png)" }),
+      [rootMdPath]: {
+        resolved_path: rootMdPath,
+        relative_path: "report.md",
+        root_path: "/",
+        file_name: "report.md",
+        byte_length: 32,
+        is_binary: false,
+        truncated: false,
+        content_kind: "utf8_text",
+        content: "# Root\n\n![root-shot](./shot.png)",
+      },
+      [extMdPath]: {
+        resolved_path: extMdPath,
+        relative_path: "guide.md",
+        root_path: "/external/notes",
+        file_name: "guide.md",
+        byte_length: 32,
+        is_binary: false,
+        truncated: false,
+        content_kind: "utf8_text",
+        content: "# Ext\n\n![ext-shot](./shot.png)",
+      },
+    });
+    const rpc = vi.fn(async (method: string, params: { path: string }) => {
+      if (method === "fs.preview_image") {
+        return { mime_type: "image/png", byte_length: 8, data_base64: "iVBORw0KGgo=" };
+      }
+      return baseRpc(method, params);
+    });
+    renderViewer(mdPath, {}, rpc as unknown as ReturnType<typeof makeRpc>);
+    await screen.findByText("# Img");
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
+    await waitFor(() =>
+      expect(rpc).toHaveBeenCalledWith("fs.preview_image", {
+        workspace_id: "ws-1",
+        session_id: "sess-1",
+        path: "/repo/docs/review/shot.png",
+      }),
+    );
+    cleanup();
+
+    renderViewer(rootMdPath, {}, rpc as unknown as ReturnType<typeof makeRpc>);
+    await screen.findByText("# Root");
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
+    await waitFor(() =>
+      expect(rpc).toHaveBeenCalledWith("fs.preview_image", {
+        workspace_id: "ws-1",
+        session_id: "sess-1",
+        path: "/shot.png",
+      }),
+    );
+    cleanup();
+
+    renderViewer(extMdPath, {}, rpc as unknown as ReturnType<typeof makeRpc>);
+    await screen.findByText("# Ext");
+    fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
+    await waitFor(() =>
+      expect(rpc).toHaveBeenCalledWith("fs.preview_image", {
+        workspace_id: "ws-1",
+        session_id: "sess-1",
+        path: "/external/notes/shot.png",
+      }),
+    );
+  });
+
+  it("外部フォルダ A から別外部フォルダ B へ移った後、B 配下のサブフォルダを開いても treeRoot が B に維持される", async () => {
+    const extAFile = "/ext-a/a.txt";
+    const extBFile = "/ext-b/b.txt";
+    const extBSubFile = "/ext-b/sub/c.txt";
+    const rpc = makeRpc(
+      {
+        [extAFile]: {
+          resolved_path: extAFile,
+          relative_path: "a.txt",
+          root_path: "/ext-a",
+          file_name: "a.txt",
+          byte_length: 8,
+          is_binary: false,
+          truncated: false,
+          content_kind: "utf8_text",
+          content: "body A",
+        },
+        [extBFile]: {
+          resolved_path: extBFile,
+          relative_path: "b.txt",
+          root_path: "/ext-b",
+          file_name: "b.txt",
+          byte_length: 8,
+          is_binary: false,
+          truncated: false,
+          content_kind: "utf8_text",
+          content: "body B",
+        },
+        [extBSubFile]: {
+          resolved_path: extBSubFile,
+          relative_path: "c.txt",
+          root_path: "/ext-b/sub",
+          file_name: "c.txt",
+          byte_length: 8,
+          is_binary: false,
+          truncated: false,
+          content_kind: "utf8_text",
+          content: "body C",
+        },
+      },
+      {
+        "/ext-a": [{ name: "a.txt", path: extAFile, relative_path: "a.txt", kind: "file", byte_length: 8, is_hidden: false }],
+        "/ext-b": [
+          { name: "sub", path: "/ext-b/sub", relative_path: "sub", kind: "directory", byte_length: 0, is_hidden: false },
+          { name: "b.txt", path: extBFile, relative_path: "b.txt", kind: "file", byte_length: 8, is_hidden: false },
+        ],
+        "/ext-b/sub": [
+          { name: "c.txt", path: extBSubFile, relative_path: "c.txt", kind: "file", byte_length: 8, is_hidden: false },
+        ],
+      },
+    );
+    const { rerender, onClose } = renderViewer(extAFile, {}, rpc);
+    await screen.findByText("body A");
+
+    rerender(
+      <FileViewerModal
+        rpc={rpc as unknown as RpcCaller}
+        workspaceId="ws-1"
+        sessionId="sess-1"
+        workspaceRoot={ROOT}
+        initialTarget={{ path: extBFile }}
+        onClose={onClose}
+      />,
+    );
+    await screen.findByText("body B");
+    const tree = await findTree();
+    fireEvent.click(await within(tree).findByText("sub"));
+    fireEvent.click(await within(tree).findByText("c.txt"));
+    await screen.findByText("body C");
+
+    const crumbs = document.querySelector(".fv-breadcrumbs");
+    expect(crumbs?.textContent).toContain("ext-b");
+    expect(crumbs?.textContent).toContain("sub");
+    expect(crumbs?.textContent).toContain("c.txt");
+    expect(within(tree).getByText("b.txt")).toBeTruthy();
   });
 });

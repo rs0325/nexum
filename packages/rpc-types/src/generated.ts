@@ -869,7 +869,7 @@ export type FsReadFileResult = {
  */
 resolved_path: string, 
 /**
- * 所属境界ルート（ワークスペースまたは Worktree ルート）からの `/` 区切り相対パス。
+ * 解決された基準ルートディレクトリ（既知コンテキストルート、または外部ファイル時は親ディレクトリ）からの `/` 区切り相対パス。
  */
 relative_path: string, 
 /**
