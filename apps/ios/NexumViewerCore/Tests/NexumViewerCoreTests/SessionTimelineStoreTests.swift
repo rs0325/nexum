@@ -56,8 +56,9 @@ final class SessionTimelineStoreTests: XCTestCase {
         }
         try await store.submit("") { 8 }
         store.receive(frame(event, seqID: 8))
-        XCTAssertEqual(store.items.map(\.text), ["📎 例.txt"])
-        XCTAssertEqual(store.items.first?.attachmentPaths, ["att_例.txt"])
+        XCTAssertEqual(store.items.map(\.text), [""])
+        XCTAssertEqual(store.items.first?.attachments.first?.name, "例.txt")
+        XCTAssertEqual(store.items.first?.attachments.first?.path, "att_例.txt")
         do {
             try await store.submit("再送") { throw PeerClientError.disconnected }
             XCTFail("切断時は送信失敗を返す")
@@ -74,10 +75,10 @@ final class SessionTimelineStoreTests: XCTestCase {
             return page
         }
         await store.refresh()
-        XCTAssertEqual(store.items.map(\.kind), [.user, .notice, .thought, .tool, .tool, .assistant, .notice])
+        XCTAssertEqual(store.items.map(\.kind), [.user, .thought, .tool, .assistant])
         XCTAssertEqual(store.items.map(\.text), [
-            "Summarize the build status", "ターン開始", "Checking latest status", "run_tests",
-            "ツール完了", "Build is green.", "ターン終了 completed"
+            "Summarize the build status", "Checking latest status", "run_tests",
+            "Build is green."
         ])
         XCTAssertFalse(store.items.contains(where: \.streaming))
         XCTAssertFalse(store.hasMore)
@@ -107,7 +108,7 @@ final class SessionTimelineStoreTests: XCTestCase {
         await pending.value
         XCTAssertEqual(calls, 3)
         XCTAssertFalse(store.hasMore)
-        XCTAssertEqual(store.items.map(\.id), (1...7).map { "s\($0)" })
+        XCTAssertEqual(store.items.map(\.id), [1, 3, 4, 6].map { "s\($0)" })
     }
 
     func testStreamingAndResync() async throws {
@@ -126,15 +127,15 @@ final class SessionTimelineStoreTests: XCTestCase {
         store.receive(frame(delta("別の会話"), session: "other"))
         store.receive(frame(delta("Build ")))
         store.receive(frame(delta("is green.")))
-        XCTAssertEqual(store.items.count, 6)
+        XCTAssertEqual(store.items.count, 4)
         XCTAssertEqual(store.items.last?.text, "Build is green.")
         XCTAssertEqual(store.items.last?.streaming, true)
         store.receive(frame(rows[6].event))
-        XCTAssertEqual(store.items.last?.kind, .notice)
+        XCTAssertEqual(store.items.last?.kind, .assistant)
         XCTAssertFalse(store.items.contains(where: \.streaming))
         await store.refresh()
         XCTAssertEqual(store.items.filter { $0.kind == .assistant }.map(\.text), ["Build is green."])
-        XCTAssertEqual(store.items.count, 7)
+        XCTAssertEqual(store.items.count, 4)
         store.receive(frame(.object(["kind": .string("session_error"), "code": .string("internal_error"),
                                      "message": .string("session error")])))
         XCTAssertEqual(store.items.last?.kind, .error)
@@ -162,7 +163,7 @@ final class SessionTimelineStoreTests: XCTestCase {
         XCTAssertEqual(store.items.last?.text, "Build ")
         await store.refresh()
         XCTAssertNil(store.error)
-        XCTAssertEqual(store.items.count, 7)
+        XCTAssertEqual(store.items.count, 4)
         XCTAssertEqual(store.items.first { $0.kind == .assistant }?.text, "Build is green.")
         XCTAssertFalse(store.items.contains(where: \.streaming))
     }
@@ -180,8 +181,8 @@ final class SessionTimelineStoreTests: XCTestCase {
             store?.receive(self.frame(rows[6].event))
         }
         await store.refresh()
-        XCTAssertEqual(store.items.count, 7)
-        XCTAssertEqual(store.items.last?.text, "ターン終了 completed")
+        XCTAssertEqual(store.items.count, 4)
+        XCTAssertEqual(store.items.last?.text, "Build is green.")
         XCTAssertEqual(store.items.first { $0.kind == .assistant }?.text, "Build is green.")
     }
 
@@ -221,7 +222,7 @@ final class SessionTimelineStoreTests: XCTestCase {
         await forwardStore.refresh()
         XCTAssertNil(forwardStore.error)
         XCTAssertEqual(forwardCalls, 2)
-        XCTAssertEqual(forwardStore.items.map(\.id), ["s6", "s7"])
+        XCTAssertEqual(forwardStore.items.map(\.id), ["s6"])
 
         // 過去ページングで空チャンクを安全にスキップし、非減少カーソルは無限ループせず終了すること
         var olderCalls: [UInt64?] = []
@@ -245,7 +246,7 @@ final class SessionTimelineStoreTests: XCTestCase {
         XCTAssertNil(olderStore.error)
         XCTAssertFalse(olderStore.hasMore)
         XCTAssertEqual(olderCalls, [nil, 6, 4])
-        XCTAssertEqual(olderStore.items.map(\.id), ["s1", "s2", "s6", "s7"])
+        XCTAssertEqual(olderStore.items.map(\.id), ["s1", "s6"])
 
         var nonDecreasingCalls = 0
         let stuckStore = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { before, _ in
@@ -308,9 +309,55 @@ final class SessionTimelineStoreTests: XCTestCase {
         XCTAssertEqual(store.items.map(\.text), ["hahahafoobar"])
     }
 
+    func testInterleavedCallsAndAttachments() async {
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, _ in
+            ViewerSessionEventsResult(events: [], hasMore: false)
+        }
+        store.receive(frame(.object(["kind": .string("user_message"), "content": .string("確認"),
+                                     "attachments": .array([.object(["display_name": .string("a.png"),
+                                                                    "staged_path": .string("files/a.png")])])])))
+        XCTAssertEqual(store.items.first?.text, "確認")
+        XCTAssertEqual(store.items.first?.attachments.first?.kind, .image)
+        for call in ["a", "b"] {
+            store.receive(frame(.object(["kind": .string("tool_call_requested"), "tool_name": .string("read"),
+                                         "call_id": .string(call), "arguments_json": .string("{\n  \"x\": 1\n}")])))
+        }
+        XCTAssertEqual(store.items.last?.tool?.summary, "{ \"x\": 1 }")
+        XCTAssertEqual(store.items.last?.tool?.status, .running)
+        store.receive(frame(.object(["kind": .string("tool_call_output_delta"), "call_id": .string("b"),
+                                     "delta": .string("結果")])))
+        for call in ["b", "a"] {
+            store.receive(frame(.object(["kind": .string("tool_call_completed"), "call_id": .string(call),
+                                         "is_error": .bool(call == "b")])))
+        }
+        XCTAssertEqual(store.items.compactMap { $0.tool?.status }, [.completed, .error])
+        XCTAssertEqual(store.items.compactMap { $0.tool?.output }, ["", "結果"])
+        XCTAssertFalse(store.items.contains(where: \.streaming))
+    }
+
+    func testTokensAndLimit() async {
+        let text = "let value = f(42, \"文字\") // 末尾"
+        XCTAssertEqual(CodeTokenizer.tokens(text).map(\.kind), [.keyword, .function, .number, .string, .comment])
+        XCTAssertTrue(CodeTokenizer.tokens(text + String(repeating: "あ", count: 70_000)).isEmpty)
+    }
+
+    func testDraftsAndThumbnailAccess() async {
+        let a = PeerSessionID(peerID: "a", sessionID: "same")
+        let b = PeerSessionID(peerID: "b", sessionID: "same")
+        var drafts = PromptDrafts()
+        drafts[a] = "一"
+        XCTAssertEqual(drafts[b], "")
+        drafts[b] = "二"
+        drafts[a] = ""
+        XCTAssertEqual(drafts[b], "二")
+        XCTAssertFalse(FilePreview.canLoadThumbnail(path: "a.png", role: .viewer))
+        XCTAssertFalse(FilePreview.canLoadThumbnail(path: "https://example.org/a.png", role: .member))
+        XCTAssertTrue(FilePreview.canLoadThumbnail(path: "a.png", role: .member))
+    }
+
     func testMarkdownBlocks() async {
         let fence = "```"
         let text = "前文\n\(fence)swift\n  a\n\(fence)\n本文\n\(fence)\nb\n\(fence)\n\(fence)sh\nc"
-        XCTAssertEqual(MarkdownBlock.split(text), [.prose("前文"), .code("  a"), .prose("本文"), .code("b"), .code("c")])
+        XCTAssertEqual(MarkdownBlock.split(text), [.prose("前文"), .code("  a", language: "swift"), .prose("本文"), .code("b", language: ""), .code("c", language: "sh")])
     }
 }

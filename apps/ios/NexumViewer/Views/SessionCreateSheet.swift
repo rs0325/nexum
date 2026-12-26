@@ -26,45 +26,67 @@ struct SessionOptionFields: View {
     var body: some View {
         Section("セッション") {
             TextField("タイトル", text: $options.title)
-            Picker("ドライバー", selection: $options.driver) {
-                if options.driver.isEmpty {
-                    Text("選択してください").tag("")
-                } else if !catalog.drivers.contains(where: { $0.driverID == options.driver }) {
-                    Text(options.driver).tag(options.driver)
-                }
-                ForEach(catalog.drivers, id: \.driverID) { driver in
-                    Text(driver.displayName).tag(driver.driverID)
-                }
-            }
-            .disabled(!canSwitch)
-            .onChange(of: options.driver) {
-                options.model = nil
-                options.effort = nil
-            }
-            let models = catalog.models(for: options.driver)
-            Picker("モデル", selection: $options.model) {
-                Text("既定").tag(String?.none)
-                if let model = options.model, !models.contains(where: { $0.id == model }) {
-                    Text(model).tag(Optional(model))
-                }
-                ForEach(models) { model in Text(model.label).tag(Optional(model.id)) }
-            }
-            let efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
-            Picker("推論レベル", selection: $options.effort) {
-                Text("既定").tag(String?.none)
-                if let value = options.effort, !efforts.contains(value) {
-                    Text(value).tag(Optional(value))
-                }
-                ForEach(efforts, id: \.self) { Text($0).tag(Optional($0)) }
-            }
+            ModelFields(options: $options, catalog: catalog, canSwitch: canSwitch)
             Picker("権限", selection: $options.permission) {
                 Text("既定").tag(PermissionMode?.none)
-                Text("承認を要求").tag(PermissionMode.approvalRequired as PermissionMode?)
-                Text("編集を自動承認").tag(PermissionMode.autoEdit as PermissionMode?)
-                Text("自動").tag(PermissionMode.auto as PermissionMode?)
-                Text("計画のみ").tag(PermissionMode.plan as PermissionMode?)
-                Text("フルアクセス").tag(PermissionMode.fullAccess as PermissionMode?)
+                ForEach(PermissionMode.choices, id: \.self) { mode in
+                    Text(mode.label).tag(Optional(mode))
+                }
             }
+        }
+    }
+}
+
+extension PermissionMode {
+    static let choices: [Self] = [.approvalRequired, .autoEdit, .auto, .plan, .fullAccess]
+
+    var label: String {
+        switch self {
+        case .approvalRequired: "承認を要求"
+        case .autoEdit: "編集を自動承認"
+        case .auto: "自動"
+        case .plan: "計画のみ"
+        case .fullAccess: "フルアクセス"
+        }
+    }
+}
+
+struct ModelFields: View {
+    @Binding var options: SessionOptions
+    let catalog: SessionCatalog
+    let canSwitch: Bool
+
+    var body: some View {
+        Picker("ドライバー", selection: $options.driver) {
+            if options.driver.isEmpty {
+                Text("選択してください").tag("")
+            } else if !catalog.drivers.contains(where: { $0.driverID == options.driver }) {
+                Text(options.driver).tag(options.driver)
+            }
+            ForEach(catalog.drivers, id: \.driverID) { driver in
+                Text(driver.displayName).tag(driver.driverID)
+            }
+        }
+        .disabled(!canSwitch)
+        .onChange(of: options.driver) {
+            options.model = nil
+            options.effort = nil
+        }
+        let models = catalog.models(for: options.driver)
+        Picker("モデル", selection: $options.model) {
+            Text("既定").tag(String?.none)
+            if let model = options.model, !models.contains(where: { $0.id == model }) {
+                Text(model).tag(Optional(model))
+            }
+            ForEach(models) { model in Text(model.label).tag(Optional(model.id)) }
+        }
+        let efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
+        Picker("推論レベル", selection: $options.effort) {
+            Text("既定").tag(String?.none)
+            if let value = options.effort, !efforts.contains(value) {
+                Text(value).tag(Optional(value))
+            }
+            ForEach(efforts, id: \.self) { Text($0).tag(Optional($0)) }
         }
     }
 }

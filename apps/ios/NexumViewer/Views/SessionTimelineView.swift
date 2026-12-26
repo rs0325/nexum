@@ -8,6 +8,7 @@ struct SessionTimelineView: View {
     let session: ViewerSessionSummary
     let composing: FocusState<Bool>.Binding
     let openDrawer: () -> Void
+    @Binding var prompt: String
     @State private var timeline: SessionTimelineStore?
     @State private var settings = false
     @State private var following = true
@@ -76,7 +77,7 @@ struct SessionTimelineView: View {
                     }
                     let driver = directory.catalog(peerID).drivers.first { $0.driverID == session.driverID }
                     SessionComposerView(store: directory, timeline: timeline, peerID: peerID, session: session,
-                                        supportsSteer: driver?.capabilities.supportsMidTurnSteer == true, composing: composing)
+                                        supportsSteer: driver?.capabilities.supportsMidTurnSteer == true, composing: composing, prompt: $prompt)
                 }
             }
         }
@@ -116,19 +117,18 @@ struct SessionTimelineView: View {
                         }
                         .disabled(!directory.connected || store.isLoadingOlder || store.isResyncing)
                     }
-                    ForEach(store.items) { item in
-                        TimelineMessageView(item: item)
-                        if directory.canEdit, item.kind == .user || item.kind == .assistant {
-                            let links = item.attachmentPaths + FilePreview.mediaPaths(in: item.text)
-                            ForEach(Array(links.enumerated()), id: \.offset) { _, path in
-                                NavigationLink {
-                                    FileContentView(store: directory, peerID: peerID, workspaceID: session.workspaceID,
-                                                    path: path, sessionID: session.sessionID)
-                                } label: {
-                                    Label((path.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent,
-                                          systemImage: "doc.viewfinder")
-                                }
+                    ForEach(rows(store.items)) { row in
+                        let item = row.first
+                        if item.isWork {
+                            WorkProgressGroup(items: row.items)
+                        } else if item.kind == .user || item.kind == .assistant {
+                            MessageCard(item: item, store: directory, peerID: peerID, session: session) {
+                                prompt = item.text
+                                composing.wrappedValue = true
                             }
+                        } else {
+                            Text(verbatim: item.text).font(.caption)
+                                .foregroundStyle(item.kind == .error ? AppTheme.error : AppTheme.textMuted)
                         }
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -161,44 +161,100 @@ struct SessionTimelineView: View {
             }
         }
     }
-}
 
-private struct TimelineMessageView: View {
-    let item: TimelineItem
+    private struct Row: Identifiable {
+        let items: ArraySlice<TimelineItem>
+        var first: TimelineItem { items[items.startIndex] }
+        var id: String { first.id }
+    }
 
-    var body: some View {
-        switch item.kind {
-        case .user, .assistant:
-            let user = item.kind == .user
-            VStack(alignment: .leading, spacing: 8) {
-                Text(user ? "あなた" : (item.streaming ? "応答中…" : "アシスタント"))
-                    .font(.caption.bold()).foregroundStyle(.secondary)
-                ForEach(Array(MarkdownBlock.split(item.text).enumerated()), id: \.offset) { _, block in
-                    switch block {
-                    case .prose(let text):
-                        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-                        Text((try? AttributedString(markdown: text, options: options)) ?? AttributedString(text))
-                    case .code(let text):
-                        ScrollView(.horizontal) {
-                            Text(verbatim: text).font(.system(.callout, design: .monospaced)).padding(10)
-                        }
-                        .background(.background, in: RoundedRectangle(cornerRadius: 8))
-                    }
+    private func rows(_ items: [TimelineItem]) -> [Row] {
+        var result: [Row] = []
+        var start = 0
+        while start < items.count {
+            var end = start + 1
+            if items[start].isWork {
+                while end < items.count && items[end].isWork && items[end].turnID == items[start].turnID {
+                    end += 1
                 }
             }
-            .textSelection(.enabled)
-            .padding(12)
-            .background(user ? AppTheme.userCardBg : AppTheme.surface, in: RoundedRectangle(cornerRadius: 12))
-            .overlay { RoundedRectangle(cornerRadius: 12).stroke(user ? AppTheme.userCardBorder : AppTheme.border) }
-            .padding(user ? .leading : .trailing, 28)
-            .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
-        case .thought, .tool:
-            DisclosureGroup(item.kind == .thought ? "思考ログ" : "ツール実行") {
-                Text(verbatim: item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .font(.callout)
-        case .notice, .error:
-            Text(verbatim: item.text).font(.caption).foregroundStyle(item.kind == .error ? Color.red : Color.secondary)
+            result.append(Row(items: items[start..<end]))
+            start = end
         }
+        return result
+    }
+}
+
+private struct WorkProgressGroup: View {
+    let items: ArraySlice<TimelineItem>
+    @State private var expanded = false
+
+    var body: some View {
+        let running = items.contains(where: \.streaming)
+        DisclosureGroup(isExpanded: $expanded) {
+            ForEach(items) { item in
+                if let tool = item.tool {
+                    DisclosureGroup {
+                        Text(verbatim: tool.arguments).textSelection(.enabled)
+                        if !tool.output.isEmpty { Text(verbatim: tool.output).textSelection(.enabled) }
+                    } label: {
+                        VStack(alignment: .leading) {
+                            HStack {
+                                Text(item.text).bold()
+                                switch tool.status {
+                                case .running: Text("実行中").foregroundStyle(AppTheme.running)
+                                case .completed: Text("完了").foregroundStyle(AppTheme.done)
+                                case .error: Text("エラー").foregroundStyle(AppTheme.error)
+                                }
+                            }
+                            Text(verbatim: tool.summary).lineLimit(1).foregroundStyle(AppTheme.textMuted)
+                        }
+                    }
+                } else {
+                    Text(verbatim: item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        } label: {
+            Label("作業経過（\(items.count)件）", systemImage: running ? "ellipsis.circle" : "list.bullet")
+        }
+        .font(.callout)
+        .onChange(of: running, initial: true) { expanded = running }
+    }
+}
+
+private struct MessageCard: View {
+    let item: TimelineItem
+    let store: PeerDirectoryStore
+    let peerID: String
+    let session: ViewerSessionSummary
+    let edit: () -> Void
+    @State private var collapsed = false
+
+    var body: some View {
+        let user = item.kind == .user
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button { collapsed.toggle() } label: {
+                    Label(user ? "あなた" : (item.streaming ? "応答中…" : "アシスタント"),
+                          systemImage: collapsed ? "chevron.right" : "chevron.down")
+                }
+                Spacer()
+                if user && store.canEdit && !item.text.isEmpty {
+                    Button("再編集", systemImage: "pencil", action: edit).labelStyle(.iconOnly)
+                }
+                Button("本文をコピー", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = item.text
+                }.labelStyle(.iconOnly)
+            }
+            .font(.subheadline.bold())
+            .foregroundStyle(AppTheme.textMuted)
+            if !collapsed {
+                RichMessageBlockView(item: item, store: store, peerID: peerID, session: session)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(user ? AppTheme.userCardBg : AppTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).stroke(user ? AppTheme.userCardBorder : AppTheme.border) }
     }
 }

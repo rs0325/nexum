@@ -42,6 +42,7 @@ private struct Workbench: View {
     @Binding var saved: Data?
     @State private var resolver: ActiveSessionResolver
     @State private var active: PeerSessionID?
+    @State private var drafts = PromptDrafts()
     @State private var page = WorkbenchPage.dock
     @State private var drawer = false
     @State private var group = false
@@ -115,7 +116,7 @@ private struct Workbench: View {
     @ViewBuilder private var dock: some View {
         if let active, let session = store.sessions[active.peerID]?.first(where: { $0.sessionID == active.sessionID }) {
             SessionTimelineView(directory: store, peerID: active.peerID, pcName: store.pcName(active.peerID),
-                                session: session, composing: $composing, openDrawer: openDrawer)
+                                session: session, composing: $composing, openDrawer: openDrawer, prompt: $drafts[active])
                 .id(PeerSessionID(peerID: active.peerID, sessionID: active.sessionID))
         } else {
             VStack(spacing: 0) {

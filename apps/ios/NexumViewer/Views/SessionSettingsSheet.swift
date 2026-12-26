@@ -11,15 +11,11 @@ struct SessionSettingsSheet: View {
     @State private var failure: String?
     @Environment(\.dismiss) private var dismiss
 
-    private var canSwitch: Bool {
-        session.status == "idle" && session.driverID != "system" && !session.driverID.hasPrefix("import:")
-    }
-
     var body: some View {
         NavigationStack {
             if store.canEdit {
                 Form {
-                    SessionOptionFields(options: $options, catalog: store.catalog(peerID), canSwitch: canSwitch)
+                    SessionOptionFields(options: $options, catalog: store.catalog(peerID), canSwitch: session.canSwitchDriver)
                     Section {
                         Button("停止") {
                             perform {
@@ -51,7 +47,7 @@ struct SessionSettingsSheet: View {
                     ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") { perform { try await save() } }
-                            .disabled(options.driver != session.driverID && !canSwitch)
+                            .disabled(options.driver != session.driverID && !session.canSwitchDriver)
                     }
                 }
                 .disabled(busy || !store.connected)
@@ -73,16 +69,29 @@ struct SessionSettingsSheet: View {
     }
 
     private func save() async throws {
-        var params = SessionUpdateParams(sessionID: session.sessionID)
+        var params = options.modelUpdate(for: session)
         if options.title != session.title { params.title = options.title }
-        if options.driver != session.driverID { params.driverID = options.driver }
-        params.updateModel = options.model != session.modelOverride
-        params.modelOverride = options.model
-        params.updateReasoningEffort = options.effort != session.reasoningEffort
-        params.reasoningEffort = options.effort
         params.updatePermissionMode = options.permission?.rawValue != session.permissionMode
         params.permissionMode = options.permission
         _ = try await store.memberClient().updateSession(params, peerID: peerID)
         await store.refresh(peerID: peerID)
+    }
+}
+
+extension ViewerSessionSummary {
+    var canSwitchDriver: Bool {
+        status == "idle" && driverID != "system" && !driverID.hasPrefix("import:")
+    }
+}
+
+extension SessionOptions {
+    func modelUpdate(for session: ViewerSessionSummary) -> SessionUpdateParams {
+        var params = SessionUpdateParams(sessionID: session.sessionID)
+        if driver != session.driverID { params.driverID = driver }
+        params.updateModel = model != session.modelOverride
+        params.modelOverride = model
+        params.updateReasoningEffort = effort != session.reasoningEffort
+        params.reasoningEffort = effort
+        return params
     }
 }

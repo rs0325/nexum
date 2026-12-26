@@ -48,6 +48,8 @@ final class FilePreviewTests: XCTestCase {
         }
         let links = "![画像](a%20b.PNG) [動画](clip.mov) ![](https://example.org/a.png)"
         XCTAssertEqual(FilePreview.mediaPaths(in: links), ["a b.PNG", "clip.mov"])
+        let references = links + " `src/main.rs` [同じ画像](<a b.PNG>) ![](//example.org/b.png)"
+        XCTAssertEqual(FilePreview.localPaths(in: references), ["a b.PNG", "clip.mov", "src/main.rs"])
     }
 
     func testFrameError() {

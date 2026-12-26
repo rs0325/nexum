@@ -4,6 +4,7 @@ import NexumViewerCore
 
 struct MediaPreviewView: View {
     let preview: FilePreview
+    var thumbnail = false
     @State private var enlarged = false
     @State private var zoom: CGFloat = 1
     @GestureState private var pinch: CGFloat = 1
@@ -16,7 +17,9 @@ struct MediaPreviewView: View {
         case .image(let data):
             if let image = UIImage(data: data) {
                 Button { enlarged = true } label: {
-                    Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: 320, maxHeight: 240)
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .frame(maxWidth: thumbnail ? 220 : 320, maxHeight: thumbnail ? 160 : 240)
+                        .clipShape(RoundedRectangle(cornerRadius: thumbnail ? 8 : 0))
                 }
                 .accessibilityLabel("画像を拡大")
                 .fullScreenCover(isPresented: $enlarged, onDismiss: { zoom = 1 }) {

@@ -112,6 +112,24 @@ public struct SessionCatalog {
         }
     }
 
+    public func metadata(driver: String, model: String?, effort: String?) -> (provider: String, model: String, effort: String) {
+        let rows = providers.filter { $0["driver_id"]?.string == driver }
+        let parts = model?.components(separatedBy: "::") ?? []
+        let row = rows.first { parts.count == 2 && $0["provider_id"]?.string == parts.first } ?? rows.first
+        let provider = row?["display_name"]?.string ?? row?["default_display_name"]?.string
+            ?? drivers.first { $0.driverID == driver }?.displayName ?? driver
+        var name = parts.last ?? row?["default_model_id"]?.string
+        if case .array(let models) = row?["available_models"] {
+            for case .object(let entry) in models {
+                if name == nil ? entry["is_default"] == .bool(true) : entry["model_id"]?.string == name {
+                    name = entry["display_name"]?.string ?? entry["model_id"]?.string
+                    break
+                }
+            }
+        }
+        return (provider, name ?? "既定", effort ?? row?["default_reasoning_effort"]?.string ?? "既定")
+    }
+
     public func models(for driver: String) -> [Model] {
         var result: [Model] = []
         var seen = Set<String>()
@@ -123,12 +141,24 @@ public struct SessionCatalog {
                 var label = model["display_name"]?.string ?? name
                 if driver == "nexum-harness", let provider = row["provider_id"]?.string {
                     id = "\(provider)::\(name)"
-                    label = "\(provider) / \(label)"
+                    label = "\(row["display_name"]?.string ?? provider) / \(label)"
                 }
                 if seen.insert(id).inserted { result.append(Model(id: id, label: label)) }
             }
         }
         return result
+    }
+}
+
+/// ワークベンチを閉じるまで本文だけを保持する。
+public struct PromptDrafts {
+    private var values: [PeerSessionID: String] = [:]
+
+    public init() {}
+
+    public subscript(key: PeerSessionID) -> String {
+        get { values[key] ?? "" }
+        set { values[key] = newValue.isEmpty ? nil : newValue }
     }
 }
 
