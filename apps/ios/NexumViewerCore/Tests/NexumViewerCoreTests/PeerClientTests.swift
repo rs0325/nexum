@@ -121,7 +121,163 @@ actor TestTransport: PeerTransport {
     }
 }
 
+private actor ParallelTransport: PeerTransport {
+    let base = TestTransport(activeSocket: BufferedSocket(empty: true))
+    var cancelled = false
+    func request(_ request: URLRequest) async throws -> (Data, Int) {
+        if request.url?.host == "192.168.1.10" {
+            do { try await Task.sleep(for: .seconds(30)) }
+            catch { cancelled = true; throw error }
+        }
+        return try await base.request(request)
+    }
+    func socket(_ request: URLRequest) async throws -> any PeerSocket { try await base.socket(request) }
+}
+
+actor NetworkTestSocket: PeerSocket {
+    enum PingMode: Equatable { case healthy, fail, hang }
+    private let stream = AsyncStream<Data>.makeStream()
+    private var waiter: CheckedContinuation<Void, any Error>?
+    private var mode: PingMode = .healthy
+    private(set) var pingCount = 0
+    private(set) var closed = false
+    func setMode(_ value: PingMode) { mode = value }
+    func push(_ data: Data) { stream.continuation.yield(data) }
+    func send(_ data: Data) async throws {}
+    func receive() async throws -> Data {
+        for await data in stream.stream { return data }
+        throw PeerClientError.disconnected
+    }
+    func ping() async throws {
+        pingCount += 1
+        switch mode {
+        case .healthy: return
+        case .fail: throw PeerClientError.disconnected
+        case .hang:
+            if closed { throw PeerClientError.disconnected }
+            try await withCheckedThrowingContinuation { waiter = $0 }
+        }
+    }
+    func close() {
+        closed = true
+        stream.continuation.finish()
+        waiter?.resume(throwing: PeerClientError.disconnected)
+        waiter = nil
+    }
+    func closeCode() -> Int { 1006 }
+    func httpStatus() -> Int? { nil }
+    func revocationProof() -> String? { nil }
+}
+
+actor NetworkTestTransport: PeerTransport {
+    let base = TestTransport()
+    let first = NetworkTestSocket()
+    private(set) var socketCount = 0
+    func request(_ request: URLRequest) async throws -> (Data, Int) { try await base.request(request) }
+    func socket(_ request: URLRequest) async throws -> any PeerSocket {
+        socketCount += 1
+        return socketCount == 1 ? first : NetworkTestSocket()
+    }
+}
+
 final class PeerClientTests: XCTestCase, @unchecked Sendable {
+    @MainActor
+    func testHTTPSCandidatePrecedesHTTP() async throws {
+        let transport = TestTransport(activeSocket: BufferedSocket(empty: true))
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport)
+        let json = #"{"v":1,"u":"http://100.64.0.1","c":"code","g":"Group","urls":["https://example.test"]}"#
+        let payload = Data(json.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let result = try await client.join(invite: PeerInvite(uri: "nexum-group://" + payload), peerID: "peer", displayName: "Viewer")
+        let requests = await transport.requests
+        XCTAssertEqual(result.candidateURLs.first, "https://example.test")
+        XCTAssertEqual(requests.filter { $0.url?.path == "/api/peer/health" }.map { $0.url?.scheme }, ["https"])
+        XCTAssertEqual(requests.filter { $0.httpMethod == "POST" }.count, 1)
+    }
+
+    @MainActor
+    func testVerificationFailureAndTimeoutReconnectImmediately() async throws {
+        for mode: NetworkTestSocket.PingMode in [.fail, .hang] {
+            let tokens = InMemoryPeerTokenStore()
+            await tokens.save("token", for: "group")
+            let transport = NetworkTestTransport()
+            let client = PeerClient(store: tokens, connections: TestConnectionStore(), transport: transport)
+            let connected = expectation(description: "初回接続")
+            await client.observe { update in if case .connected = update { connected.fulfill() } }
+            connected.assertForOverFulfill = false
+            let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer", candidateURLs: ["https://example.test"], httpsRequired: true)
+            try await client.connect(group)
+            await fulfillment(of: [connected], timeout: 3)
+            await transport.first.setMode(mode)
+            let start = ContinuousClock.now
+            await client.verifyActiveConnection()
+            for _ in 0..<80 {
+                if await transport.socketCount >= 2 { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let count = await transport.socketCount
+            let closed = await transport.first.closed
+            XCTAssertTrue(closed)
+            XCTAssertGreaterThanOrEqual(count, 2)
+            XCTAssertLessThan(start.duration(to: .now), mode == .hang ? .seconds(4) : .seconds(1))
+            await client.disconnect()
+        }
+    }
+
+    @MainActor
+    func testRunRacesCandidatesAndSavesWinner() async throws {
+        let tokens = InMemoryPeerTokenStore()
+        await tokens.save("token", for: "group")
+        let connections = TestConnectionStore()
+        let transport = ParallelTransport()
+        let client = PeerClient(store: tokens, connections: connections, transport: transport)
+        let connected = expectation(description: "VPN 経由で接続")
+        await client.observe { update in if case .connected = update { connected.fulfill() } }
+        let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["http://192.168.1.10", "http://100.64.0.1"], httpsRequired: false)
+        try await client.connect(group)
+        await fulfillment(of: [connected], timeout: 3)
+        let saved = await connections.load(groupID: "group")
+        let cancelled = await transport.cancelled
+        XCTAssertEqual(saved?.candidateURLs.first, "http://100.64.0.1")
+        XCTAssertTrue(cancelled)
+        await client.disconnect()
+    }
+
+    func testJoinRacesCandidates() async throws {
+        let transport = ParallelTransport()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport)
+        let json = #"{"v":1,"u":"http://192.168.1.10","c":"code","g":"Group","urls":["http://100.64.0.1"]}"#
+        let payload = Data(json.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let group = try await client.join(invite: PeerInvite(uri: "nexum-group://" + payload), peerID: "peer", displayName: "Viewer")
+        let cancelled = await transport.cancelled
+        XCTAssertEqual(group.candidateURLs.first, "http://100.64.0.1")
+        XCTAssertTrue(cancelled)
+    }
+
+    @MainActor
+    func testNetworkVerificationKeepsHealthyConnection() async throws {
+        let tokens = InMemoryPeerTokenStore()
+        await tokens.save("token", for: "group")
+        let transport = TestTransport(activeSocket: BufferedSocket(empty: true))
+        let client = PeerClient(store: tokens, connections: TestConnectionStore(), transport: transport)
+        let connected = expectation(description: "接続完了")
+        await client.observe { update in
+            if case .connected = update { connected.fulfill() }
+        }
+        let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["https://example.test"], httpsRequired: true)
+        try await client.connect(group)
+        await fulfillment(of: [connected], timeout: 3)
+        await client.verifyActiveConnection()
+        let state = await client.state
+        let sockets = await transport.sockets
+        XCTAssertEqual(state, .connected)
+        XCTAssertEqual(sockets.count, 1)
+        await client.disconnect()
+    }
+
     @MainActor
     func testInitialPingConnectsWithoutFrames() async throws {
         let tokens = InMemoryPeerTokenStore()

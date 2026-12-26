@@ -55,6 +55,14 @@ public final class PeerDirectoryStore {
     public private(set) var attentions: [String: [PeerJSON]] = [:]
     public private(set) var busy = false
     public var joined: Bool { group != nil }
+    public func handleNetworkChange() async {
+        guard joined, !busy, status != .revoked else { return }
+        switch status {
+        case .connected: await client.verifyActiveConnection()
+        case .reconnecting, .error: await reconnect()
+        default: break
+        }
+    }
     public var connected: Bool {
         if case .connected = status { return true }
         return false

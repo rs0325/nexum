@@ -2,6 +2,13 @@ import Foundation
 import XCTest
 @testable import NexumViewerCore
 
+private actor FailingDeleteTokenStore: PeerTokenStore {
+    private var value: String?
+    func token(for groupID: String) -> String? { value }
+    func save(_ token: String, for groupID: String) { value = token }
+    func delete(for groupID: String) throws { throw PeerClientError.invalidResponse }
+}
+
 private actor DirectorySocket: PeerSocket {
     private let stream = AsyncStream<Data>.makeStream()
     private(set) var requests: [String] = []
@@ -75,6 +82,59 @@ private actor DirectorySocket: PeerSocket {
 
 @MainActor
 final class PeerDirectoryStoreTests: XCTestCase {
+    func testNetworkChangeVerifiesConnectedSocket() async throws {
+        let transport = NetworkTestTransport()
+        let store = PeerDirectoryStore(client: PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport))
+        await store.handleNetworkChange()
+        let initialCount = await transport.socketCount
+        XCTAssertEqual(initialCount, 0)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.connected }
+        let before = await transport.first.pingCount
+        await store.handleNetworkChange()
+        let after = await transport.first.pingCount
+        let sockets = await transport.socketCount
+        XCTAssertEqual(after, before + 1)
+        XCTAssertEqual(sockets, 1)
+        XCTAssertTrue(store.connected)
+        await store.leave()
+    }
+
+    func testNetworkChangeRetriesDuringBackoff() async throws {
+        let transport = TestTransport(closeCode: 1006, pingFails: true)
+        let store = PeerDirectoryStore(client: PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport))
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.status == .reconnecting(1) }
+        let before = await transport.sockets.count
+        await store.handleNetworkChange()
+        for _ in 0..<50 {
+            if await transport.sockets.count > before { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let after = await transport.sockets.count
+        XCTAssertGreaterThan(after, before)
+        await store.leave()
+    }
+
+    func testNetworkChangeRetriesAfterRevocationStorageError() async throws {
+        let tokens = FailingDeleteTokenStore()
+        let transport = TestTransport(closeCode: 4401)
+        let client = PeerClient(store: tokens, connections: TestConnectionStore(), transport: transport)
+        let store = PeerDirectoryStore(client: client)
+        await store.join(inviteURI: invite(), displayName: "iOS")
+        try await waitUntil { store.status == .error }
+        XCTAssertTrue(store.joined)
+        let before = await transport.sockets.count
+        await store.handleNetworkChange()
+        for _ in 0..<50 {
+            if await transport.sockets.count > before { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let after = await transport.sockets.count
+        XCTAssertGreaterThan(after, before)
+        await client.disconnect()
+    }
+
     private let members = """
     {"kind":"members_sync","group":{"name":"共有"},"members":[
       {"peer_id":"owner","display_name":"親","role":"owner","is_self":false,"status":"offline","workspace_count":1,"session_count":1},
@@ -224,6 +284,18 @@ final class PeerDirectoryStoreTests: XCTestCase {
         current = await client.connection
         XCTAssertEqual(current?.role, .member)
         XCTAssertTrue(current?.candidateURLs.contains("https://other.example.test") == true)
+        let candidates = (0..<20).map { "https://host\($0).example.test" }
+        let frame = PeerWireFrame(fields: ["kind": .string("members_sync"),
+                                           "group": .object(["candidate_urls": .array(candidates.map { .string($0) })]),
+                                           "members": .array([])])
+        await socket.push(String(decoding: try JSONEncoder().encode(frame), as: UTF8.self))
+        for _ in 0..<100 {
+            if await client.connection?.candidateURLs.count == 16 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let updated = await connections.load(groupID: "group")
+        XCTAssertEqual(updated?.candidateURLs.count, 16)
+        XCTAssertEqual(updated?.candidateURLs.first, "https://example.test")
         await client.disconnect()
     }
 
@@ -664,6 +736,8 @@ final class PeerDirectoryStoreTests: XCTestCase {
             await socket.close()
         }
         try await waitUntil { store.status == .revoked }
+        await store.handleNetworkChange()
+        XCTAssertEqual(store.status, .revoked)
         XCTAssertFalse(store.joined)
         XCTAssertTrue(store.members.isEmpty && store.workspaces.isEmpty && store.sessions.isEmpty)
         XCTAssertTrue(store.message?.contains("再参加") == true)

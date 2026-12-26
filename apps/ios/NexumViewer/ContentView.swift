@@ -1,5 +1,6 @@
 import SwiftUI
 import NexumViewerCore
+import Network
 
 struct ContentView: View {
     let store: PeerDirectoryStore
@@ -23,6 +24,30 @@ struct ContentView: View {
         .background(AppTheme.bg)
         .tint(AppTheme.accent)
         .preferredColorScheme(theme == "light" ? .light : .dark)
+        .task(id: store.joined) {
+            guard store.joined else { return }
+            let monitor = NWPathMonitor()
+            let paths = AsyncStream<(Bool, [String])> { continuation in
+                monitor.pathUpdateHandler = { path in
+                    continuation.yield((path.status == .satisfied, path.availableInterfaces.map(\.name).sorted()))
+                }
+                continuation.onTermination = { _ in monitor.cancel() }
+                monitor.start(queue: DispatchQueue(label: "network-monitor"))
+            }
+            var previous: (Bool, [String])?
+            var debounce: Task<Void, Never>?
+            defer { debounce?.cancel(); monitor.cancel() }
+            for await path in paths {
+                if let previous, path.0 && (previous.0 != path.0 || previous.1 != path.1) {
+                    debounce?.cancel()
+                    debounce = Task {
+                        do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                        await store.handleNetworkChange()
+                    }
+                } else if !path.0 { debounce?.cancel() }
+                previous = path
+            }
+        }
         .onChange(of: store.joined) {
             if !store.joined { saved = nil }
         }
