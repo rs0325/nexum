@@ -30,34 +30,41 @@ struct AttentionInboxView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture { KeyboardDismiss.close() }
-                List(items) { pending in
-                    VStack(alignment: .leading, spacing: 12) {
-                        Button { select(pending.session) } label: {
-                            let peer = pending.session.peerID
-                            let title = store.sessions[peer]?.first { $0.sessionID == pending.session.sessionID }?.title
-                            Label(store.pcName(peer) + " ・ " + (title ?? "会話を開く"), systemImage: "bubble.left")
-                                .font(.subheadline).foregroundStyle(AppTheme.running)
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(items) { pending in
+                            VStack(alignment: .leading, spacing: 12) {
+                                Button { select(pending.session) } label: {
+                                    let peer = pending.session.peerID
+                                    let title = store.sessions[peer]?.first { $0.sessionID == pending.session.sessionID }?.title
+                                    Label(store.pcName(peer) + " ・ " + (title ?? "会話を開く"), systemImage: "bubble.left")
+                                        .font(.subheadline).foregroundStyle(AppTheme.running)
+                                }
+                                .buttonStyle(.plain)
+                                AttentionActionCard(store: store, pending: pending)
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay { RoundedRectangle(cornerRadius: 12).stroke(AppTheme.border) }
+                            .contentShape(Rectangle())
+                            .onTapGesture { KeyboardDismiss.close() }
                         }
-                        .buttonStyle(.plain)
-                        AttentionActionCard(store: store, pending: pending)
                     }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay { RoundedRectangle(cornerRadius: 12).stroke(AppTheme.border) }
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { KeyboardDismiss.close() }
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable { await store.refreshAttentions(includeHistory: history) }
                 .overlay {
                     if items.isEmpty {
                         ContentUnavailableView(history ? "項目はありません" : "未対応の項目はありません", systemImage: "tray")
                             .allowsHitTesting(false)
                     }
                 }
-                .listStyle(.plain)
-                .scrollDismissesKeyboard(.interactively)
-                .scrollContentBackground(.hidden)
-                .refreshable { await store.refreshAttentions(includeHistory: history) }
             }
             .onChange(of: history, initial: true) { store.inboxHistoryVisible = history }
             .onDisappear { store.inboxHistoryVisible = false }
