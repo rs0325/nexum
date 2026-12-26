@@ -117,7 +117,16 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 function dirName(path: string): string {
   const index = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-  return index > 0 ? path.slice(0, index) : path;
+  if (index < 0) return path;
+  if (index === 0) return "/";
+  if (index === 2 && /^[A-Za-z]:/.test(path)) return path.slice(0, index + 1);
+  return path.slice(0, index);
+}
+
+function isWithinRoot(path: string, root: string): boolean {
+  const base = comparable(root);
+  const target = comparable(path);
+  return target === base || target.startsWith(`${base}/`);
 }
 
 /** トークン済みの行は `.nx-tok-*` の `<span>` で着色し、未着色・空行は元の文字列で描画する。 */
@@ -227,7 +236,7 @@ export function FileViewerModal({
       .then((next) => {
         if (!current()) return;
         setLoads((prev) => new Map(prev).set(key, { status: "loaded", result: next }));
-        setTreeRoot((prev) => prev ?? next.root_path);
+        setTreeRoot((prev) => (prev && isWithinRoot(next.resolved_path, prev) ? prev : next.root_path));
       })
       .catch((error: unknown) => {
         if (!current()) return;
@@ -243,6 +252,11 @@ export function FileViewerModal({
     () => (result?.content_kind === "utf8_text" && result.content != null ? result.content.split(/\r\n|\r|\n/) : null),
     [result],
   );
+
+  useEffect(() => {
+    if (!result) return;
+    setTreeRoot((prev) => (prev && isWithinRoot(result.resolved_path, prev) ? prev : result.root_path));
+  }, [result]);
 
   // 遅延チャンクで行単位トークンを得る。対象行が差し替わった後に届いた古い結果は `lines` の同一性で破棄する。
   const fileName = result?.file_name;
@@ -403,10 +417,16 @@ export function FileViewerModal({
     }
   };
 
+  const useTreeRoot = treeRoot !== null && isWithinRoot(targetPath, treeRoot);
+  const root = useTreeRoot ? treeRoot : (result?.root_path ?? treeRoot);
+  const relative = useTreeRoot
+    ? toRelativePath(targetPath, treeRoot)
+    : (result?.relative_path ?? toRelativePath(active.path, root ?? workspaceRoot));
+
   const linkContext = {
     rpc,
     workspaceId,
-    workspaceRoot: result?.root_path ?? treeRoot ?? workspaceRoot,
+    workspaceRoot: root ?? workspaceRoot,
     sessionId,
     onOpenFile: openTab,
     onOpenHtmlInBrowser,
@@ -417,8 +437,6 @@ export function FileViewerModal({
     setMenu({ x: event.clientX, y: event.clientY, items: buildFileMenuItems({ path: entry.path }, linkContext, t, report) });
   };
 
-  const root = result?.root_path ?? treeRoot;
-  const relative = result?.relative_path ?? toRelativePath(active.path, root ?? workspaceRoot);
   const crumbs = relative.split("/").filter(Boolean);
   const html = isHtmlPath(active.path);
   const previewable = PREVIEWABLE.test(active.path) && lines !== null;
@@ -480,7 +498,13 @@ export function FileViewerModal({
               onOpenFile: (target) => openTab({ ...target, path: resolveWorkspacePath(target.path, baseDir) }),
             }}
           >
-            <RichMessageView text={file.content ?? ""} defaultMode="preview" />
+            <RichMessageView
+              text={file.content ?? ""}
+              defaultMode="preview"
+              previewImage={(imgPath) =>
+                rpc("fs.preview_image", { ...rpcScope, path: resolveWorkspacePath(imgPath, baseDir) })
+              }
+            />
           </LinkActionContext.Provider>
         </div>
       );

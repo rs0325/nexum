@@ -17,8 +17,9 @@ export type ParsedLinkTarget =
 
 const LINE_ANCHOR = /#L(\d+)(?:C(\d+))?(?:-L?(\d+)(?:C\d+)?)?$/i;
 const LINE_SUFFIX = /:(\d+)(?::(\d+))?$/;
+const TILDE_PATH = /^~(?:[\\/]|$)/;
 const PATH_LIKE =
-  /^(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|[\\/](?![\\/]))?(?:[\w.@+-]+[\\/])+[\w.@+-]*\.[A-Za-z0-9]{1,10}$/;
+  /^(?:~[\\/]|[A-Za-z]:[\\/]|\.{1,2}[\\/]|[\\/](?![\\/]))?(?:[\w.@+-]+[\\/])+[\w.@+-]*\.[A-Za-z0-9]{1,10}$/;
 
 function positive(value: string | undefined): number | undefined {
   if (value === undefined) return undefined;
@@ -135,15 +136,16 @@ function joinNormalized(root: string, relative: string): string {
   return joined === "" || /^[A-Za-z]:$/.test(joined) ? `${joined}${separator}` : joined;
 }
 
-/** ワークスペースルート基準でフルパスへ解決する。ルート不明の相対パスはそのまま返す。 */
+/** ワークスペースルート基準でフルパスへ解決する。絶対パス・`~` 始まり・ルート不明の相対パスはそのまま返す。 */
 export function resolveWorkspacePath(path: string, root?: string): string {
-  if (isAbsolutePath(path) || !root) return path;
+  if (isAbsolutePath(path) || TILDE_PATH.test(path) || !root) return path;
   return joinNormalized(root, path);
 }
 
-/** ワークスペースルート基準の `/` 区切り相対パスへ変換する。ルート外の絶対パスは `/` 正規化したまま返す。 */
+/** ワークスペースルート基準の `/` 区切り相対パスへ変換する。ルート外の絶対パスや `~` 始まりは `/` 正規化したまま返す。 */
 export function toRelativePath(path: string, root?: string): string {
   const slashed = path.replace(/\\/g, "/");
+  if (TILDE_PATH.test(path)) return slashed;
   if (!isAbsolutePath(path)) return slashed.replace(/^(?:\.\/)+/, "");
   if (!root) return slashed;
   const base = comparable(root);

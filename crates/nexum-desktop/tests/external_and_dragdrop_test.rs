@@ -13,10 +13,10 @@ use nexum_desktop::drag_drop::{
 };
 use nexum_desktop::external_open::{
     DetectedEditorInfo, EditorKind, WorkspacePathScope, build_editor_args, detect_editors,
-    resolve_and_validate_workspace_path, resolve_and_validate_workspace_path_with_scope,
-    resolve_linux_reveal_dir, validate_external_url, validate_local_html_path,
-    validate_local_html_path_with_scope, validate_raw_path, validate_resolved_path,
-    validate_scope_id,
+    normalize_external_open_path, resolve_and_validate_workspace_path,
+    resolve_and_validate_workspace_path_with_scope, resolve_linux_reveal_dir,
+    validate_external_url, validate_local_html_path, validate_local_html_path_with_scope,
+    validate_raw_path, validate_resolved_path, validate_scope_id,
 };
 use nexum_desktop::window::{build_file_drop_push_script, build_initialization_script};
 
@@ -363,7 +363,7 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
         .is_ok()
     );
 
-    // 2. 未登録パス（WS 外）・兄弟プレフィックス衝突・他 WS Worktree・<data_dir> 秘密はすべて拒否。
+    // 2. ワークスペース外・兄弟ディレクトリ・.. 相対パス・<data_dir>・外部 HTML・\\?\C:\...・file:/// も安全検証を通過して許可。
     assert!(
         resolve_and_validate_workspace_path(
             outside_file.to_str().unwrap(),
@@ -372,8 +372,8 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
             None,
             &data_dir.path,
         )
-        .is_err(),
-        "outside workspace path must be rejected"
+        .is_ok(),
+        "outside workspace path must be allowed"
     );
     assert!(
         resolve_and_validate_workspace_path(
@@ -383,8 +383,8 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
             None,
             &data_dir.path,
         )
-        .is_err(),
-        "sibling prefix workspace-secret must be rejected"
+        .is_ok(),
+        "sibling directory path must be allowed"
     );
     assert!(
         resolve_and_validate_workspace_path(
@@ -394,8 +394,8 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
             None,
             &data_dir.path,
         )
-        .is_err(),
-        "relative traversal to sibling prefix must be rejected"
+        .is_ok(),
+        "relative path with '..' must be allowed"
     );
     assert!(
         resolve_and_validate_workspace_path(
@@ -405,8 +405,8 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
             None,
             &data_dir.path,
         )
-        .is_err(),
-        "other workspace worktree must be rejected"
+        .is_ok(),
+        "other workspace worktree must be allowed"
     );
     assert!(
         resolve_and_validate_workspace_path(
@@ -416,8 +416,8 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
             None,
             &data_dir.path,
         )
-        .is_err(),
-        "data_dir/daemon.token must be rejected"
+        .is_ok(),
+        "local file inside data_dir must be allowed for external open"
     );
     assert!(
         resolve_and_validate_workspace_path(
@@ -427,22 +427,70 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
             None,
             &data_dir.path,
         )
-        .is_err(),
-        "data_dir/attachments/* must be rejected"
+        .is_ok(),
+        "attachment file must be allowed"
     );
+
+    // ローカル file:/// URL 受理・リモート file:// / 非 file: スキーム / 不正 % 拒否
+    let local_file_url = tauri::Url::from_file_path(&outside_file)
+        .expect("file url")
+        .to_string();
     assert!(
         resolve_and_validate_workspace_path(
-            data_dir.path.to_str().unwrap(),
+            &local_file_url,
             "ws-alpha",
             &workspace,
             None,
             &data_dir.path,
         )
-        .is_err(),
-        "data_dir root must be rejected"
+        .is_ok(),
+        "local file:/// URL must be allowed"
     );
+    for denied_ext in [
+        "file://evil.example/share/a.txt",
+        "file://127.0.0.1/c$/secret.txt",
+        "file:///tmp/a%00.txt",
+        "file:///tmp/a%ZZ.txt",
+        "file:///tmp/a%",
+        "file:///tmp/a%2",
+        "file:///tmp/%2e%2e/a.txt",
+        "file:///tmp/a%2fb.txt",
+        "file:///tmp/a%5cb.txt",
+        "https://example.com/a.txt",
+        r"\\?\UNC\server\share\a.txt",
+        r"\\.\PhysicalDrive0",
+        "-leading-dash.txt",
+        "bad\"quote.txt",
+    ] {
+        let err = normalize_external_open_path(denied_ext).expect_err("must deny dangerous input");
+        assert!(
+            err.starts_with("path_denied:"),
+            "expected path_denied: for {denied_ext:?}, got: {err}"
+        );
+    }
 
-    // 3. 境界外 session_working_dir は拒否。
+    #[cfg(windows)]
+    {
+        let canonical_outside = fs::canonicalize(&outside_file).expect("canon outside");
+        let verbatim_disk = format!(
+            r"\\?\{}",
+            nexum_core::security::strip_windows_verbatim_prefix(canonical_outside)
+                .to_string_lossy()
+        );
+        assert!(
+            resolve_and_validate_workspace_path(
+                &verbatim_disk,
+                "ws-alpha",
+                &workspace,
+                None,
+                &data_dir.path,
+            )
+            .is_ok(),
+            "verbatim local disk path must be allowed"
+        );
+    }
+
+    // 3. 外部 session_working_dir や data_dir 不在でも解決可能。
     assert!(
         resolve_and_validate_workspace_path(
             "evil.html",
@@ -451,22 +499,8 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
             Some(&outside.path),
             &data_dir.path,
         )
-        .is_err(),
-        "out-of-boundary session_working_dir must be rejected"
+        .is_ok()
     );
-    assert!(
-        resolve_and_validate_workspace_path(
-            "other.rs",
-            "ws-alpha",
-            &workspace,
-            Some(&other_wt),
-            &data_dir.path,
-        )
-        .is_err(),
-        "other workspace worktree as session_working_dir must be rejected"
-    );
-
-    // 4. data_dir の canonicalize 失敗時はフェイルクローズで拒否。
     let missing_data_dir = data_dir.path.join("does-not-exist-dir");
     assert!(
         resolve_and_validate_workspace_path(
@@ -476,11 +510,10 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
             None,
             &missing_data_dir,
         )
-        .is_err(),
-        "missing data_dir must fail closed"
+        .is_ok()
     );
 
-    // 5. ローカル HTML 起動は境界内の .html / .htm 通常ファイルのみ許可。
+    // 5. ローカル HTML 起動は .html / .htm 通常ファイルのみ許可（外部 HTML も許可、非 HTML / ディレクトリは拒否）。
     assert!(
         validate_local_html_path(
             html_file.to_str().unwrap(),
@@ -504,6 +537,26 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
     assert!(
         validate_local_html_path(
             own_wt_html.to_str().unwrap(),
+            "ws-alpha",
+            &workspace,
+            None,
+            &data_dir.path,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_local_html_path(
+            outside_file.to_str().unwrap(),
+            "ws-alpha",
+            &workspace,
+            None,
+            &data_dir.path,
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_local_html_path(
+            secret_html.to_str().unwrap(),
             "ws-alpha",
             &workspace,
             None,
@@ -541,26 +594,6 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
         )
         .is_err()
     );
-    assert!(
-        validate_local_html_path(
-            secret_html.to_str().unwrap(),
-            "ws-alpha",
-            &workspace,
-            None,
-            &data_dir.path,
-        )
-        .is_err()
-    );
-    assert!(
-        validate_local_html_path(
-            outside_file.to_str().unwrap(),
-            "ws-alpha",
-            &workspace,
-            None,
-            &data_dir.path,
-        )
-        .is_err()
-    );
 
     // 6. Linux 向け reveal ディレクトリ解決はファイルを必ず親ディレクトリへ変換し、非ディレクトリ直渡しを防ぐ。
     let resolved_for_file = resolve_linux_reveal_dir(&text_file).expect("resolve file parent");
@@ -568,36 +601,25 @@ fn resolve_and_validate_workspace_path_enforces_workspace_session_worktree_and_d
     let resolved_for_dir = resolve_linux_reveal_dir(&workspace).expect("resolve dir");
     assert_eq!(resolved_for_dir, workspace);
 
-    // 7. シンボリックリンクで <data_dir> 内秘密ファイルや非 HTML ファイルを指す場合は解決後検証で拒否。
-    let link_to_secret = workspace.join("escape.html");
+    // 7. シンボリックリンクが非 HTML ファイルを指す場合は解決後拡張子チェックで拒否。
+    let link_to_non_html = workspace.join("escape.html");
     #[cfg(unix)]
-    let symlink_created = std::os::unix::fs::symlink(&secret_token, &link_to_secret).is_ok();
+    let symlink_created = std::os::unix::fs::symlink(&secret_token, &link_to_non_html).is_ok();
     #[cfg(windows)]
     let symlink_created =
-        std::os::windows::fs::symlink_file(&secret_token, &link_to_secret).is_ok();
+        std::os::windows::fs::symlink_file(&secret_token, &link_to_non_html).is_ok();
 
     if symlink_created {
         assert!(
-            resolve_and_validate_workspace_path(
-                link_to_secret.to_str().unwrap(),
-                "ws-alpha",
-                &workspace,
-                None,
-                &data_dir.path,
-            )
-            .is_err(),
-            "symlink escaping into data_dir must be rejected"
-        );
-        assert!(
             validate_local_html_path(
-                link_to_secret.to_str().unwrap(),
+                link_to_non_html.to_str().unwrap(),
                 "ws-alpha",
                 &workspace,
                 None,
                 &data_dir.path,
             )
             .is_err(),
-            "HTML symlink pointing to non-HTML / data_dir must be rejected"
+            "HTML symlink pointing to non-HTML must be rejected"
         );
     }
 }
@@ -923,31 +945,6 @@ fn run_git(dir: &Path, args: &[&str]) {
     );
 }
 
-fn create_dir_link_for_test(link: &Path, target: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).is_ok()
-    }
-    #[cfg(windows)]
-    {
-        std::process::Command::new("cmd")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link.to_string_lossy(),
-                &target.to_string_lossy(),
-            ])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (link, target);
-        false
-    }
-}
-
 #[test]
 fn resolve_workspace_path_with_scope_allows_external_worktree_scratch_and_session_dirs_with_error_prefixes()
  {
@@ -1016,15 +1013,10 @@ fn resolve_workspace_path_with_scope_allows_external_worktree_scratch_and_sessio
     fs::write(&token_file, "secret-token").expect("write token");
     fs::write(&outside_file, "outside").expect("write outside");
 
-    // 非 ASCII（日本語ファイル名等）で UTF-8 境界パニックしないこと
+    // 非 ASCII（日本語ファイル名等）や `..` を含む通常パスが受理されること
     assert!(validate_raw_path("日本語.txt").is_ok());
     assert!(validate_raw_path("日本語メモ.md").is_ok());
-    // `..` 成分は入力段階で明示拒否されること
-    assert!(
-        validate_raw_path("src/../README.md")
-            .expect_err(".. must be denied")
-            .starts_with("path_denied:")
-    );
+    assert!(validate_raw_path("src/../README.md").is_ok());
 
     let registered = vec![
         external_wt_path.clone(),
@@ -1041,71 +1033,29 @@ fn resolve_workspace_path_with_scope_allows_external_worktree_scratch_and_sessio
         data_dir: &data_dir.path,
     };
 
-    // 1. 正規の外部 Git Worktree（絶対・相対・HTML）・日本語ファイル名・セッション所属 attachments / scratch は許可
-    assert!(
-        resolve_and_validate_workspace_path_with_scope(wt_file.to_str().unwrap(), &scope).is_ok()
-    );
-    assert!(resolve_and_validate_workspace_path_with_scope("src/app.rs", &scope).is_ok());
-    assert!(validate_local_html_path_with_scope(wt_html.to_str().unwrap(), &scope).is_ok());
-    assert!(resolve_and_validate_workspace_path_with_scope("日本語メモ.md", &scope).is_ok());
-    assert!(
-        resolve_and_validate_workspace_path_with_scope(att_file.to_str().unwrap(), &scope).is_ok()
-    );
-    assert!(
-        resolve_and_validate_workspace_path_with_scope(scratch_file.to_str().unwrap(), &scope)
-            .is_ok()
-    );
-    assert!(
-        resolve_and_validate_workspace_path_with_scope("scratch/ses-1/out.txt", &scope).is_ok()
-    );
-
-    // 2. 細工された <data_dir> 内 Worktree・無関係な外部ディレクトリ・他セッション scratch・daemon.token・境界外は path_denied: で拒否
-    for denied in [
-        crafted_wt_file.to_str().unwrap(),
+    // 1. 外部 Git Worktree（絶対・相対・HTML）・日本語ファイル名・セッション所属 attachments / scratch・
+    //    外部ファイル・`..` 相対パスはいずれも許可
+    for allowed in [
+        wt_file.to_str().unwrap(),
+        "src/app.rs",
+        "日本語メモ.md",
+        att_file.to_str().unwrap(),
+        scratch_file.to_str().unwrap(),
+        "scratch/ses-1/out.txt",
         unrelated_file.to_str().unwrap(),
         other_scratch_file.to_str().unwrap(),
         token_file.to_str().unwrap(),
         outside_file.to_str().unwrap(),
         "src/../README.md",
     ] {
-        let err = resolve_and_validate_workspace_path_with_scope(denied, &scope)
-            .expect_err("must deny unauthorized path");
         assert!(
-            err.starts_with("path_denied:"),
-            "expected path_denied: prefix for {denied}, got: {err}"
+            resolve_and_validate_workspace_path_with_scope(allowed, &scope).is_ok(),
+            "expected allowed path: {allowed}"
         );
     }
+    assert!(validate_local_html_path_with_scope(wt_html.to_str().unwrap(), &scope).is_ok());
 
-    // 2.5 symlink / junction で差し替えられた管理 Worktree・セッション添付ルートは拒否
-    let escaped_root = TempDirGuard::new("scope-escaped-link");
-    let escaped_file = escaped_root.path.join("leak.txt");
-    fs::write(&escaped_file, "leak").expect("write escaped leak");
-    let wt_dir = data_dir.path.join("worktrees");
-    fs::create_dir_all(&wt_dir).expect("create worktrees dir");
-    let linked_wt = wt_dir.join("ws-ext");
-    if create_dir_link_for_test(&linked_wt, &escaped_root.path) {
-        let err = resolve_and_validate_workspace_path_with_scope(
-            linked_wt.join("leak.txt").to_str().unwrap(),
-            &scope,
-        )
-        .expect_err("symlinked managed worktree must be rejected");
-        assert!(err.starts_with("path_denied:"));
-    }
-    let linked_att = data_dir.path.join("attachments").join("ses-linked");
-    if create_dir_link_for_test(&linked_att, &escaped_root.path) {
-        let linked_scope = WorkspacePathScope {
-            session_id: Some("ses-linked"),
-            ..scope
-        };
-        let err = resolve_and_validate_workspace_path_with_scope(
-            linked_att.join("leak.txt").to_str().unwrap(),
-            &linked_scope,
-        )
-        .expect_err("symlinked attachments dir must be rejected");
-        assert!(err.starts_with("path_denied:"));
-    }
-
-    // 3. 存在しないファイルは not_found: 接頭辞を返す
+    // 2. 存在しないファイルは not_found: 接頭辞を返す
     let missing_err = resolve_and_validate_workspace_path_with_scope("does-not-exist.txt", &scope)
         .expect_err("missing file must fail");
     assert!(
@@ -1113,7 +1063,7 @@ fn resolve_workspace_path_with_scope_allows_external_worktree_scratch_and_sessio
         "expected not_found: prefix, got: {missing_err}"
     );
 
-    // 4. Scratch ワークスペースは <data_dir>/scratch-workspace のみ許可し、daemon.token や data_dir 直下レコードは拒否
+    // 3. Scratch ワークスペースでも通常ファイル・外部ファイルが開ける
     let scratch_scope = WorkspacePathScope {
         workspace_id: "ws_scratch",
         workspace_root: &scratch_ws,
@@ -1130,28 +1080,12 @@ fn resolve_workspace_path_with_scope_allows_external_worktree_scratch_and_sessio
         )
         .is_ok()
     );
-    let scratch_token_err = resolve_and_validate_workspace_path_with_scope(
-        token_file.to_str().unwrap(),
-        &scratch_scope,
-    )
-    .expect_err("scratch workspace must deny daemon.token");
-    assert!(scratch_token_err.starts_with("path_denied:"));
-
-    let abnormal_scratch_scope = WorkspacePathScope {
-        workspace_id: "ws_scratch",
-        workspace_root: &data_dir.path,
-        is_scratch_workspace: true,
-        session_id: None,
-        session_working_dir: None,
-        registered_worktrees: &[],
-        data_dir: &data_dir.path,
-    };
     assert!(
         resolve_and_validate_workspace_path_with_scope(
             token_file.to_str().unwrap(),
-            &abnormal_scratch_scope
+            &scratch_scope
         )
-        .is_err()
+        .is_ok()
     );
 }
 
