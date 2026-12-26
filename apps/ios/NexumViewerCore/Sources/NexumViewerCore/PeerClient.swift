@@ -156,20 +156,54 @@ public actor PeerClient {
         return proof(nonce) == (invite ? response.inviteProof : response.ownerProof) ? response : nil
     }
 
+    private func verifiedCandidate(_ urls: [URL], invite: PeerInvite? = nil, group: PeerConnection? = nil) async throws -> (URL, PeerHealthResponse) {
+        var failure = PeerClientError.noVerifiedCandidate
+        func priority(_ error: PeerClientError) -> Int {
+            switch error {
+            case .memberRequiresUpdatedHub: 3
+            case .expiredInvite: 2
+            case .unsupportedHub: 1
+            default: 0
+            }
+        }
+        for scheme in ["https", "http"] {
+            let tier = urls.filter { $0.scheme?.lowercased() == scheme }
+            let result: (URL?, PeerHealthResponse?, PeerClientError?) = await withTaskGroup(of: (URL, PeerHealthResponse?, PeerClientError?).self) { tasks in
+                for url in tier {
+                    tasks.addTask {
+                        do {
+                            let response = try await self.health(url, invite: invite != nil) { nonce in
+                                if let invite { return PeerTransportPolicy.inviteProof(code: invite.inviteCode, nonce: nonce) }
+                                return PeerTransportPolicy.ownerProof(groupID: group!.groupID, nonce: nonce)
+                            }
+                            if let response, group?.role == .member && response.supportsClientOnlyMember != true {
+                                return (url, nil, .memberRequiresUpdatedHub)
+                            }
+                            return (url, response, nil)
+                        } catch let error as PeerClientError { return (url, nil, error) }
+                        catch { return (url, nil, nil) }
+                    }
+                }
+                var error: PeerClientError?
+                for await (url, response, currentError) in tasks {
+                    if let response { tasks.cancelAll(); return (url, response, error) }
+                    if let currentError, error == nil || priority(currentError) > priority(error!) { error = currentError }
+                }
+                return (nil, nil, error)
+            }
+            if let url = result.0, let response = result.1 { return (url, response) }
+            if let error = result.2, priority(error) > priority(failure) { failure = error }
+        }
+        throw failure
+    }
+
     public func join(invite: PeerInvite, peerID: String, displayName: String) async throws -> PeerConnection {
         let httpsRequired = try await connections.hasHTTPSConnection() || connection?.httpsRequired == true
         let urls = PeerTransportPolicy.candidates([invite.joinURL] + invite.candidateURLs, httpsRequired: httpsRequired)
         if urls.isEmpty && httpsRequired { throw PeerClientError.httpsRequired }
-        var failure = PeerClientError.noVerifiedCandidate
-        for url in urls {
-            let supportsMember: Bool
-            do {
-                guard let response = try await health(url, invite: true, proof: { PeerTransportPolicy.inviteProof(code: invite.inviteCode, nonce: $0) }) else { continue }
-                supportsMember = response.supportsClientOnlyMember == true
-            } catch let error as PeerClientError {
-                failure = error
-                continue
-            } catch { continue }
+        let (url, healthResponse) = try await verifiedCandidate(urls, invite: invite)
+        let supportsMember = healthResponse.supportsClientOnlyMember == true
+        do {
             var request = URLRequest(url: url.appendingPathComponent("api/peer/join"))
             request.timeoutInterval = 15
             request.httpMethod = "POST"
@@ -196,7 +230,6 @@ public actor PeerClient {
             await notify?(.members(response.members))
             return group
         }
-        throw failure
     }
 
     public func restore(groupID: String) async throws -> PeerConnection? {
@@ -256,6 +289,28 @@ public actor PeerClient {
         state = .disconnected
     }
 
+    private func ping(_ socket: any PeerSocket, timeout: Duration) async -> Bool {
+        await withTaskGroup(of: Bool.self) { tasks in
+            tasks.addTask {
+                do { try await socket.ping(); return true } catch { return false }
+            }
+            tasks.addTask {
+                do { try await Task.sleep(for: timeout) } catch { return false }
+                await socket.close()
+                return false
+            }
+            let success = await tasks.next() ?? false
+            if !success { await socket.close() }
+            tasks.cancelAll()
+            return success
+        }
+    }
+
+    public func verifyActiveConnection() async {
+        guard state == .connected, let socket else { return }
+        if !(await ping(socket, timeout: .seconds(3))) { await socket.close() }
+    }
+
     private func revoke(_ groupID: String) async {
         let deleted: Bool
         do { try await clear(groupID); deleted = true }
@@ -297,6 +352,7 @@ public actor PeerClient {
     private func run() async {
         var attempt = 0
         while !Task.isCancelled, let group = connection {
+            var retryImmediately = false
             do {
                 guard let token = try await store.token(for: group.groupID) else {
                     state = .disconnected
@@ -304,25 +360,13 @@ public actor PeerClient {
                     return
                 }
                 let urls = PeerTransportPolicy.candidates(group.candidateURLs, httpsRequired: group.httpsRequired)
-                var verified: URL?
-                var unsupportedMemberHub = false
-                for url in urls {
-                    do {
-                        guard let response = try await health(url, invite: false, proof: { PeerTransportPolicy.ownerProof(groupID: group.groupID, nonce: $0) }) else { continue }
-                        if group.role == .member && response.supportsClientOnlyMember != true {
-                            unsupportedMemberHub = true
-                            continue
-                        }
-                        verified = url
-                        break
-                    } catch { continue }
-                }
-                guard let url = verified else {
-                    throw unsupportedMemberHub ? PeerClientError.memberRequiresUpdatedHub : PeerClientError.noVerifiedCandidate
-                }
-                if url.scheme?.lowercased() == "https" && !group.httpsRequired {
+                let (url, _) = try await verifiedCandidate(urls, group: group)
+                let httpsRequired = group.httpsRequired || url.scheme?.lowercased() == "https"
+                let candidateURLs = Array(PeerTransportPolicy.candidates([url.absoluteString] + group.candidateURLs,
+                                                                          httpsRequired: httpsRequired).prefix(16)).map(\.absoluteString)
+                if candidateURLs != group.candidateURLs || httpsRequired != group.httpsRequired {
                     let upgraded = PeerConnection(groupID: group.groupID, ownerPeerID: group.ownerPeerID, peerID: group.peerID,
-                                                  candidateURLs: group.candidateURLs, httpsRequired: true,
+                                                  candidateURLs: candidateURLs, httpsRequired: httpsRequired,
                                                   groupName: group.groupName, ownerDisplayName: group.ownerDisplayName, role: group.role)
                     try await connections.save(upgraded)
                     connection = upgraded
@@ -342,11 +386,11 @@ public actor PeerClient {
                 connectedNotice = nil
                 let ping = Task {
                     do {
-                        try await active.ping()
+                        guard await self.ping(active, timeout: .seconds(10)) else { throw PeerClientError.disconnected }
                         await markConnected(generation, scheme: wsURL.scheme)
                         while !Task.isCancelled {
                             try await Task.sleep(for: .seconds(20))
-                            try await active.ping()
+                            guard await self.ping(active, timeout: .seconds(10)) else { throw PeerClientError.disconnected }
                         }
                     } catch {
                         if !Task.isCancelled { await active.close() }
@@ -376,14 +420,16 @@ public actor PeerClient {
                         }
                         if frame.kind == "members_sync", case .object(let info) = frame.fields["group"],
                            case .array(let values) = info["candidate_urls"], let current = connection {
-                            let urls = PeerTransportPolicy.candidates(values.compactMap(\.string) + current.candidateURLs,
-                                                                      httpsRequired: current.httpsRequired).map(\.absoluteString)
+                            let urls = Array(PeerTransportPolicy.candidates([url.absoluteString] + values.compactMap(\.string) + current.candidateURLs,
+                                                                            httpsRequired: current.httpsRequired).prefix(16)).map(\.absoluteString)
                             let updated = PeerConnection(groupID: current.groupID, ownerPeerID: current.ownerPeerID,
                                                          peerID: current.peerID, candidateURLs: urls,
                                                          httpsRequired: current.httpsRequired, groupName: current.groupName,
                                                          ownerDisplayName: current.ownerDisplayName, role: current.role)
-                            try await connections.save(updated)
-                            connection = updated
+                            if urls != current.candidateURLs {
+                                try await connections.save(updated)
+                                connection = updated
+                            }
                         }
                         if frame.kind != "rpc_response" {
                             await notify?(.frame(frame))
@@ -404,7 +450,7 @@ public actor PeerClient {
                     socketGeneration = nil
                     connectedNotice?.cancel()
                     activeScheme = nil
-                    if state == .connected { attempt = 0 }
+                    if state == .connected { attempt = 0; retryImmediately = true }
                     let code = await active.closeCode()
                     if await verifiedRevocation(active, groupID: group.groupID, nonce: nonce) { throw PeerClientError.revoked }
                     let status = await active.httpStatus()
@@ -424,7 +470,7 @@ public actor PeerClient {
                 let delay = min(30, 1 << min(attempt, 5))
                 attempt += 1
                 await notify?(.retry(attempt))
-                try? await Task.sleep(for: .seconds(delay))
+                if !retryImmediately { try? await Task.sleep(for: .seconds(delay)) }
             }
         }
     }

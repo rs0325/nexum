@@ -13,7 +13,7 @@ macOS、Xcode 16 以降、iOS 17 以降の実機を用意します。実機の O
 
 PC 側で「設定 → PC グループ」を開き、オーナーの PC（Hub）でグループを作成するか既存のグループを使います。招待の発行前に経路を設定します。
 
-- **同一 Wi-Fi** では端末と Hub を信頼できる LAN に接続し、端末のローカルネットワークへのアクセスを許可します。LAN の HTTP / WS は平文で、会話や参加情報を盗み見られるリスクがあります。共有 Wi-Fi では避けてください。アプリは ATS の [NSAllowsLocalNetworking](https://developer.apple.com/documentation/bundleresources/information-property-list/nsapptransportsecurity/nsallowslocalnetworking) を有効にしています。接続できない場合は OS の制限、端末間通信の遮断、Hub の待受ポートとファイアウォールを確認します。
+- **同一 Wi-Fi** では端末と Hub を信頼できる LAN に接続し、端末のローカルネットワークへのアクセスを許可します。LAN の HTTP / WS は平文で、会話や参加情報を盗み見られるリスクがあります。共有 Wi-Fi では避けてください。アプリは ATS の NSAllowsArbitraryLoads を有効にし、PeerTransportPolicy で平文接続をプライベートネットワークと VPN 向けのアドレス・ホスト名に制限します。VPN 経由では到達可能な候補を並列に確認し、ネットワーク経路の変更時に接続を検証します。接続できない場合は OS の制限、端末間通信の遮断、Hub の待受ポートとファイアウォールを確認します。
 - **外出先** では両端末で同じ tailnet に参加し、[Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) を推奨します。Hub で `tailscale serve --bg http://127.0.0.1:<ポート>` のポートを PC グループの待受番号に置き換えて実行し、表示される HTTPS 設定を完了します。`tailscale serve status` で転送先を確認し、PC グループの「公開 URL」に `https://<host>.<tailnet>.ts.net` を保存します。アクセスは必要な端末に限定し、インターネットへ一般公開しません。
 - HTTPS 接続が保存された後は HTTP / WS に降格しません。接続に失敗した場合は Tailscale、証明書、公開 URL を確認します。
 

@@ -16,6 +16,30 @@ final class PeerTransportPolicyTests: XCTestCase {
         XCTAssertEqual(PeerTransportPolicy.candidates(input, httpsRequired: true).map(\.scheme), ["https"])
     }
 
+    func testPrivateAndVPNHosts() {
+        let suffixes = ["localhost", "local", "lan", "home.arpa", "internal", "intranet", "corp", "home", "localdomain", "priv", "vpn", "ts.net", "netbird.cloud", "netbird.selfhosted", "zt"]
+        let input = ["http://100.64.0.1", "http://[fd12::1]", "http://[::ffff:100.64.0.1]", "http://machine"]
+            + suffixes.map { "http://machine.\($0)" }
+        XCTAssertEqual(PeerTransportPolicy.candidates(input, httpsRequired: false).count, input.count)
+        XCTAssertEqual(PeerTransportPolicy.candidates([" HTTP://machine./ ", "http://machine"], httpsRequired: false).map(\.absoluteString), ["http://machine"])
+    }
+
+    func testForbiddenHosts() {
+        let hosts = ["169.254.169.254", "0.0.0.0", "224.0.0.1", "[::]", "[fe80::1]", "[fd00:ec2::254]", "[64:ff9b::169.254.169.254]", "metadata.google.internal", "x.metadata.google.internal", "metadata.goog", "1572395042", "0x5db8d822", "0177.0.0.1"]
+        for scheme in ["http", "https"] {
+            XCTAssertTrue(PeerTransportPolicy.candidates(hosts.map { "\(scheme)://\($0)" }, httpsRequired: false).isEmpty)
+        }
+        XCTAssertTrue(PeerTransportPolicy.candidates(["http://8.8.8.8", "http://example.com", "http://ts.net"], httpsRequired: false).isEmpty)
+    }
+
+    func testReservedIPv4MatchesServerPolicy() {
+        let allowed = ["https://240.0.0.1", "https://254.255.255.255", "https://255.0.0.1"]
+        XCTAssertEqual(PeerTransportPolicy.candidates(allowed, httpsRequired: false).count, allowed.count)
+        let forbidden = ["https://224.0.0.1", "https://239.255.255.255", "https://255.255.255.255"]
+        XCTAssertTrue(PeerTransportPolicy.candidates(forbidden, httpsRequired: false).isEmpty)
+        XCTAssertTrue(PeerTransportPolicy.candidates(["http://240.0.0.1"], httpsRequired: false).isEmpty)
+    }
+
     func testRedirectIsRejected() {
         let url = URL(string: "https://example.test")!
         let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: nil, headerFields: ["Location": "http://example.test"])!
