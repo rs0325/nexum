@@ -4,12 +4,14 @@ import NexumViewerCore
 struct AttentionInboxView: View {
     let store: PeerDirectoryStore
 
+    let select: (PeerSessionID) -> Void
+
     var body: some View {
-        NavigationStack {
+        Group {
             let items = store.pendingAttentions
             List(items) { pending in
                 VStack(alignment: .leading, spacing: 12) {
-                    NavigationLink(value: pending.session) {
+                    Button { select(pending.session) } label: {
                         let peer = pending.session.peerID
                         let title = store.sessions[peer]?.first { $0.sessionID == pending.session.sessionID }?.title
                         Label(store.pcName(peer) + " ・ " + (title ?? "会話を開く"), systemImage: "bubble.left")
@@ -19,6 +21,7 @@ struct AttentionInboxView: View {
                     AttentionActionCard(store: store, pending: pending)
                 }
                 .padding(.vertical, 6)
+                .listRowBackground(AppTheme.surface)
             }
             .overlay {
                 if items.isEmpty {
@@ -26,8 +29,8 @@ struct AttentionInboxView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .navigationTitle("Inbox")
-            .navigationDestination(for: PeerSessionID.self) { SessionDestination(store: store, id: $0) }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .refreshable { await store.refreshAttentions() }
         }
     }
@@ -36,24 +39,5 @@ struct AttentionInboxView: View {
 extension PeerDirectoryStore {
     func pcName(_ id: String) -> String {
         members.first { $0.peerID == id }?.displayName ?? id
-    }
-}
-
-struct SessionDestination: View {
-    let store: PeerDirectoryStore
-    let id: PeerSessionID
-    @State private var refreshed = false
-
-    var body: some View {
-        if let session = store.sessions[id.peerID]?.first(where: { $0.sessionID == id.sessionID }) {
-            SessionTimelineView(directory: store, peerID: id.peerID, pcName: store.pcName(id.peerID), session: session)
-        } else if refreshed {
-            ContentUnavailableView("セッションを取得できませんでした", systemImage: "bubble.left")
-        } else {
-            ProgressView().task {
-                await store.refresh(peerID: id.peerID)
-                refreshed = true
-            }
-        }
     }
 }

@@ -4,6 +4,8 @@ import NexumViewerCore
 struct ContentView: View {
     let store: PeerDirectoryStore
     @Environment(\.scenePhase) private var phase
+    @AppStorage("app.theme") private var theme = "dark"
+    @AppStorage("app.session") private var saved: Data?
     @State private var backgrounded = false
 
     var body: some View {
@@ -13,29 +15,136 @@ struct ContentView: View {
                 Divider()
             }
             if store.joined {
-                if store.canEdit {
-                    TabView {
-                        DirectoryView(store: store)
-                            .tabItem { Label("PC / セッション", systemImage: "desktopcomputer") }
-                        AttentionInboxView(store: store)
-                            .tabItem { Label("Inbox", systemImage: "tray") }
-                            .badge(store.pendingAttentions.count)
-                        SessionSearchView(store: store)
-                            .tabItem { Label("検索", systemImage: "magnifyingglass") }
-                    }
-                } else {
-                    DirectoryView(store: store)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                Workbench(store: store, theme: $theme, saved: $saved)
             } else {
                 JoinGroupView(store: store)
             }
+        }
+        .background(AppTheme.bg)
+        .tint(AppTheme.accent)
+        .preferredColorScheme(theme == "light" ? .light : .dark)
+        .onChange(of: store.joined) {
+            if !store.joined { saved = nil }
         }
         .onChange(of: phase) { _, value in
             if value == .background { backgrounded = store.joined }
             if value == .active && backgrounded {
                 backgrounded = false
                 Task { await store.reconnect() }
+            }
+        }
+    }
+}
+
+private struct Workbench: View {
+    let store: PeerDirectoryStore
+    @Binding var theme: String
+    @Binding var saved: Data?
+    @State private var resolver: ActiveSessionResolver
+    @State private var active: PeerSessionID?
+    @State private var page = WorkbenchPage.dock
+    @State private var drawer = false
+    @State private var group = false
+    @State private var keyboard = false
+    @FocusState private var composing: Bool
+
+    init(store: PeerDirectoryStore, theme: Binding<String>, saved: Binding<Data?>) {
+        self.store = store
+        _theme = theme
+        _saved = saved
+        let previous = saved.wrappedValue.flatMap { try? JSONDecoder().decode(PeerSessionID.self, from: $0) }
+        _resolver = State(initialValue: ActiveSessionResolver(saved: previous))
+    }
+
+    var body: some View {
+        let inbox = store.canEdit && page == .inbox
+        VStack(spacing: 0) {
+            ZStack {
+                dock
+                    .opacity(inbox ? 0 : 1)
+                    .allowsHitTesting(!inbox)
+                    .accessibilityHidden(inbox)
+                if inbox {
+                    VStack(spacing: 0) {
+                        TopBar(title: "Inbox", openDrawer: openDrawer) {
+                            Button("更新", systemImage: "arrow.clockwise") { Task { await store.refreshAttentions() } }
+                        }
+                        AttentionInboxView(store: store, select: select)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !keyboard && !composing {
+                MobileNavBar(canEdit: store.canEdit, count: store.pendingAttentions.count,
+                             page: $page, openDrawer: openDrawer, openGroup: { group = true })
+            }
+        }
+        .accessibilityHidden(drawer)
+        .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { drag in
+            if drag.startLocation.x < 24 && drag.translation.width > max(44, abs(drag.translation.height)) {
+                openDrawer()
+            }
+        })
+        .overlay(alignment: .leading) {
+            if drawer {
+                Color.black.opacity(0.48).ignoresSafeArea().onTapGesture { drawer = false }
+                    .transition(.opacity)
+                GeometryReader { proxy in
+                    SidebarDrawerView(store: store, theme: $theme, active: active, select: select,
+                                      showInbox: { page = .inbox; drawer = false }, close: { drawer = false })
+                        .frame(width: min(380, proxy.size.width * 0.9))
+                }
+                .transition(.move(edge: .leading))
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: drawer)
+        .sheet(isPresented: $group) { GroupStatusSheet(store: store) }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboard = true }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboard = false }
+        .onChange(of: store.sessions, initial: true) { _, sessions in
+            active = resolver.resolve(sessions)
+        }
+        .onChange(of: composing) {
+            if composing, let active { resolver.select(active) }
+        }
+        .onChange(of: resolver.preferred ?? active) { _, id in
+            saved = id.flatMap { try? JSONEncoder().encode($0) }
+        }
+    }
+
+    @ViewBuilder private var dock: some View {
+        if let active, let session = store.sessions[active.peerID]?.first(where: { $0.sessionID == active.sessionID }) {
+            SessionTimelineView(directory: store, peerID: active.peerID, pcName: store.pcName(active.peerID),
+                                session: session, composing: $composing, openDrawer: openDrawer)
+                .id(PeerSessionID(peerID: active.peerID, sessionID: active.sessionID))
+        } else {
+            VStack(spacing: 0) {
+                TopBar(title: "チャット", openDrawer: openDrawer) {
+                    Button("一覧を更新", systemImage: "arrow.clockwise") { Task { await store.refresh() } }
+                }
+                ContentUnavailableView {
+                    Label("会話がありません", systemImage: "bubble.left.and.bubble.right")
+                } actions: {
+                    Button("ワークスペースを開く", action: openDrawer)
+                }
+            }
+        }
+    }
+
+    private func openDrawer() {
+        composing = false
+        drawer = true
+    }
+
+    private func select(_ id: PeerSessionID) {
+        resolver.select(id)
+        active = id
+        page = .dock
+        drawer = false
+        if store.sessions[id.peerID]?.contains(where: { $0.sessionID == id.sessionID }) != true {
+            Task {
+                await store.refresh(peerID: id.peerID)
+                if active == id { active = resolver.resolve(store.sessions) }
             }
         }
     }

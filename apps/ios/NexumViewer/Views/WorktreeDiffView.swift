@@ -112,7 +112,8 @@ private struct DiffView: View {
                             Text(verbatim: line.text)
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(color)
-                                .listRowBackground(color.opacity(line.kind == .context ? 0 : 0.1))
+                                .listRowBackground(line.kind == .addition ? AppTheme.diffAddBg :
+                                    line.kind == .deletion ? AppTheme.diffDelBg : Color.clear)
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
                         }
@@ -139,8 +140,8 @@ private struct DiffView: View {
 
     private func color(for kind: UnifiedDiffParser.Line.Kind) -> Color {
         switch kind {
-        case .addition: .green
-        case .deletion: .red
+        case .addition: AppTheme.diffAddSign
+        case .deletion: AppTheme.diffDelSign
         case .context: .primary
         case .header: .secondary
         case .hunk: .blue

@@ -2,6 +2,68 @@ import XCTest
 @testable import NexumViewerCore
 
 final class SessionControlsTests: XCTestCase {
+    func testSessionTone() {
+        XCTAssertEqual(SessionTone(status: "running"), .running)
+        XCTAssertEqual(SessionTone(status: "running", blocking: true), .attention)
+        XCTAssertEqual(SessionTone(status: "idle", blocking: true), .attention)
+        XCTAssertEqual(SessionTone(status: "done"), .idle)
+        XCTAssertEqual(SessionTone(status: "idle"), .idle)
+        XCTAssertEqual(SessionTone(status: "lease_wait", blocking: true), .leaseWait)
+        XCTAssertEqual(SessionTone(status: "lease-wait"), .leaseWait)
+        XCTAssertEqual(SessionTone(status: "error", blocking: true), .error)
+        XCTAssertEqual(SessionTone(status: "stopped"), .stopped)
+    }
+
+    private func session(_ id: String, _ updated: Int, _ status: String = "idle",
+                         completed: Bool = false) throws -> ViewerSessionSummary {
+        let json = """
+        {"session_id":"\(id)","workspace_id":"ws","driver_id":"d","title":"会話","target":{},
+         "status":"\(status)","created_at_ms":1,"updated_at_ms":\(updated),"completed_at_ms":\(completed ? "1" : "null")}
+        """
+        return try JSONDecoder().decode(ViewerSessionSummary.self, from: Data(json.utf8))
+    }
+
+    func testAutomaticSelectionAcrossSnapshots() throws {
+        var resolver = ActiveSessionResolver()
+        let idle = try session("new", 10)
+        let done = try session("done", 11, completed: true)
+        let running = try session("live", 5, "running")
+        XCTAssertNil(resolver.resolve([:]))
+        XCTAssertEqual(resolver.resolve(["a": [idle, done]])?.sessionID, "new")
+        XCTAssertEqual(resolver.resolve(["a": [idle, done], "b": [running]])?.sessionID, "live")
+        XCTAssertEqual(resolver.resolve(["a": [done]])?.sessionID, "done")
+    }
+
+    func testDelayedRestoreManualSelectionAndDeletion() throws {
+        let a = PeerSessionID(peerID: "a", sessionID: "same")
+        let b = PeerSessionID(peerID: "b", sessionID: "same")
+        let older = try session("same", 1)
+        let newer = try session("same", 2, "running")
+        var resolver = ActiveSessionResolver(saved: b)
+        XCTAssertEqual(resolver.resolve(["a": [newer]]), a)
+        XCTAssertEqual(resolver.preferred, b)
+        XCTAssertEqual(resolver.resolve(["a": [newer], "b": [older]]), b)
+        resolver.select(a)
+        XCTAssertEqual(resolver.resolve(["a": [older], "b": [newer]]), a)
+        XCTAssertEqual(resolver.resolve(["a": [], "b": [newer]]), b)
+        XCTAssertNil(resolver.preferred)
+        XCTAssertNil(resolver.resolve(["a": [], "b": []]))
+    }
+
+    func testFileKinds() {
+        let examples: [FileKind: String] = [
+            .directory: "src/", .rust: "src/lib.rs#L10-L20", .typescript: "App.TSX?raw",
+            .javascript: "index.cjs", .python: "types.pyi", .style: "theme.less", .markup: "App.vue",
+            .script: "tools\\Dockerfile", .config: ".env.local", .doc: "LICENSE", .image: "photo.JPEG"
+        ]
+        XCTAssertEqual(examples.count, FileKind.allCases.count)
+        for (kind, path) in examples { XCTAssertEqual(FileKind(path: path), kind) }
+        XCTAssertEqual(FileKind(path: "dir.ts", isDirectory: true), .directory)
+        XCTAssertEqual(FileKind(path: ".env.js"), .javascript)
+        XCTAssertNil(FileKind(path: "README"))
+        XCTAssertNil(FileKind(path: "rs"))
+    }
+
     func testCatalogRespectsDriverAndProvider() {
         func provider(_ name: String, _ driver: String, enabled: Bool = true) -> PeerJSON {
             .object(["provider_id": .string(name), "driver_id": .string(driver), "enabled": .bool(enabled),

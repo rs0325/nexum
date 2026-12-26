@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-public struct PeerSessionID: Hashable, Sendable {
+public struct PeerSessionID: Hashable, Codable, Sendable {
     public let peerID: String
     public let sessionID: String
 

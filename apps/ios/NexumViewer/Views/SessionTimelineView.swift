@@ -6,37 +6,44 @@ struct SessionTimelineView: View {
     let peerID: String
     let pcName: String
     let session: ViewerSessionSummary
+    let composing: FocusState<Bool>.Binding
+    let openDrawer: () -> Void
     @State private var timeline: SessionTimelineStore?
     @State private var settings = false
     @State private var following = true
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Label(pcName, systemImage: "desktopcomputer").lineLimit(1)
-                Spacer()
-                SessionStatusBadge(status: session.status)
-            }
-            .font(.subheadline)
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-            Divider()
-            if directory.canEdit {
-                let key = PeerSessionID(peerID: peerID, sessionID: session.sessionID)
-                let pending = directory.pendingAttentions.filter { $0.session == key }
-                if !pending.isEmpty {
-                    ScrollView {
-                        VStack(alignment: .leading) {
-                            ForEach(pending) { item in
-                                AttentionActionCard(store: directory, pending: item)
-                                Divider()
-                            }
-                        }
-                        .padding(.horizontal)
-                    }
-                    .frame(maxHeight: 220)
-                    .background(.thinMaterial)
+            let key = PeerSessionID(peerID: peerID, sessionID: session.sessionID)
+            let pending = directory.pendingAttentions.filter { $0.session == key }
+            TopBar(title: session.title, subtitle: pcName, openDrawer: openDrawer) {
+                SessionStatusBadge(status: session.status, blocking: pending.contains { SessionTone.blocksTurn($0.item) })
+                if directory.canEdit {
+                    Button("セッション設定", systemImage: "slider.horizontal.3") { settings = true }
                 }
+                if let timeline {
+                    if timeline.isResyncing {
+                        ProgressView("再同期中")
+                    } else {
+                        Button("会話を更新", systemImage: "arrow.clockwise") {
+                            Task { await timeline.refresh() }
+                        }
+                        .disabled(!directory.connected || timeline.isLoading || timeline.isLoadingOlder)
+                    }
+                }
+            }
+            if !pending.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading) {
+                        ForEach(pending) { item in
+                            AttentionActionCard(store: directory, pending: item)
+                            Divider()
+                        }
+                    }
+                    .padding(.horizontal)
+                }
+                .frame(maxHeight: 220)
+                .background(AppTheme.surfaceElevated)
             }
             if let timeline {
                 if timeline.isLoading {
@@ -69,30 +76,14 @@ struct SessionTimelineView: View {
                     }
                     let driver = directory.catalog(peerID).drivers.first { $0.driverID == session.driverID }
                     SessionComposerView(store: directory, timeline: timeline, peerID: peerID, session: session,
-                                        supportsSteer: driver?.capabilities.supportsMidTurnSteer == true)
+                                        supportsSteer: driver?.capabilities.supportsMidTurnSteer == true, composing: composing)
                 }
             }
         }
-        .navigationTitle(session.title)
-        .navigationBarTitleDisplayMode(.inline)
+        .frame(maxHeight: .infinity, alignment: .top)
         .sheet(isPresented: $settings) {
             if directory.canEdit {
                 SessionSettingsSheet(store: directory, peerID: peerID, session: session, options: SessionOptions(session))
-            }
-        }
-        .toolbar {
-            if directory.canEdit {
-                Button("セッション設定", systemImage: "slider.horizontal.3") { settings = true }
-            }
-            if let timeline {
-                if timeline.isResyncing {
-                    ProgressView("再同期中")
-                } else {
-                    Button("会話を更新", systemImage: "arrow.clockwise") {
-                        Task { await timeline.refresh() }
-                    }
-                    .disabled(!directory.connected || timeline.isLoading || timeline.isLoadingOlder)
-                }
             }
         }
         .task {
@@ -197,7 +188,8 @@ private struct TimelineMessageView: View {
             }
             .textSelection(.enabled)
             .padding(12)
-            .background((user ? Color.accentColor : Color.secondary).opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+            .background(user ? AppTheme.userCardBg : AppTheme.surface, in: RoundedRectangle(cornerRadius: 12))
+            .overlay { RoundedRectangle(cornerRadius: 12).stroke(user ? AppTheme.userCardBorder : AppTheme.border) }
             .padding(user ? .leading : .trailing, 28)
             .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
         case .thought, .tool:

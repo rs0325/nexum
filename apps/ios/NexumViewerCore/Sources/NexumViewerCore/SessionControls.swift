@@ -1,5 +1,93 @@
 import Foundation
 
+public enum SessionTone: Sendable {
+    case running, idle, attention, leaseWait, error, stopped
+
+    public init(status: String, blocking: Bool = false) {
+        switch status.lowercased() {
+        case "running": self = blocking ? .attention : .running
+        case "idle": self = blocking ? .attention : .idle
+        case "done": self = .idle
+        case "attention", "waiting": self = .attention
+        case "lease_wait", "lease-wait": self = .leaseWait
+        case "error": self = .error
+        default: self = .stopped
+        }
+    }
+
+    public static func blocksTurn(_ item: AttentionItem) -> Bool {
+        guard item.status == .pending else { return false }
+        guard item.kind == .agentTask, let payload = item.payloadJSON,
+              case .object(let fields) = try? JSONDecoder().decode(PeerJSON.self, from: Data(payload.utf8))
+        else { return true }
+        return fields["non_blocking"] != .bool(true)
+    }
+}
+
+public struct ActiveSessionResolver {
+    public private(set) var preferred: PeerSessionID?
+
+    public init(saved: PeerSessionID? = nil) {
+        preferred = saved
+    }
+
+    public mutating func select(_ id: PeerSessionID) {
+        preferred = id
+    }
+
+    /// 他の PC の Snapshot が先に届いても、選択先の一覧が確定するまで復元候補を保持する。
+    public mutating func resolve(_ sessions: [String: [ViewerSessionSummary]]) -> PeerSessionID? {
+        if let preferred, let items = sessions[preferred.peerID] {
+            if items.contains(where: { $0.sessionID == preferred.sessionID }) { return preferred }
+            self.preferred = nil
+        }
+        var best: (id: PeerSessionID, rank: (Int, Int64, String, String))?
+        for (peer, items) in sessions {
+            for item in items {
+                let priority = item.completedAtMs != nil ? 0 : (item.status == "running" ? 2 : 1)
+                let rank = (priority, item.updatedAtMs, peer, item.sessionID)
+                if let best, best.rank >= rank { continue }
+                best = (PeerSessionID(peerID: peer, sessionID: item.sessionID), rank)
+            }
+        }
+        return best?.id
+    }
+}
+
+public enum FileKind: CaseIterable, Sendable {
+    case directory, rust, typescript, javascript, python, style, markup, script, config, doc, image
+
+    /// Web と同様に未知の拡張子は既定の文字色を維持する。
+    public init?(path: String, isDirectory: Bool = false) {
+        let clean = path.replacingOccurrences(of: #"(?i)\?.*$|#L[0-9][^\\/]*$"#, with: "", options: .regularExpression)
+        if isDirectory || clean.last == "/" || clean.last == "\\" {
+            self = .directory
+            return
+        }
+        let name = clean.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last?.lowercased() ?? ""
+        let ext = name.lastIndex(of: ".").map { String(name[name.index(after: $0)...]) }
+        switch ext {
+        case "rs": self = .rust
+        case "ts", "tsx", "mts", "cts": self = .typescript
+        case "js", "jsx", "mjs", "cjs": self = .javascript
+        case "py", "pyi": self = .python
+        case "css", "scss", "less": self = .style
+        case "htm", "html", "vue", "svelte", "xml": self = .markup
+        case "sh", "bash", "zsh", "ps1", "bat", "cmd": self = .script
+        case "json", "jsonc", "toml", "yaml", "yml", "ini", "lock", "sql": self = .config
+        case _ where name.hasPrefix(".env"): self = .config
+        case "md", "mdx", "txt", "rst": self = .doc
+        case "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "avif": self = .image
+        default:
+            switch name {
+            case "dockerfile", "makefile": self = .script
+            case "license", "notice": self = .doc
+            default: return nil
+            }
+        }
+    }
+}
+
 public struct SessionCatalog {
     public struct Model: Identifiable {
         public let id: String

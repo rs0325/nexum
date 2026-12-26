@@ -14,10 +14,10 @@ struct JoinGroupView: View {
                     Label("PC のグループに接続", systemImage: "display.2")
                         .font(.headline)
                     Text("招待の権限に応じて、PC のセッションを閲覧または操作できます。")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppTheme.textMuted)
                     if let message = store.message {
                         Label(message, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(AppTheme.error)
                     }
                 }
                 Section("PC で発行した招待") {
@@ -43,11 +43,16 @@ struct JoinGroupView: View {
                         Button("グループに参加") {
                             Task { await store.join(inviteURI: invite, displayName: name) }
                         }
+                        .buttonStyle(.borderedProminent)
+                        .foregroundStyle(AppTheme.textInverse)
                         .disabled(invite.isEmpty || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
             .disabled(store.busy)
+            .scrollContentBackground(.hidden)
+            .background(AppTheme.bg)
+            .tint(AppTheme.accent)
             .navigationTitle(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "グループ参加")
             .sheet(isPresented: $scanning) {
                 QRScannerSheet { value in
