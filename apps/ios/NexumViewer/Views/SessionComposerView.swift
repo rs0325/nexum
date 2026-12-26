@@ -9,7 +9,10 @@ struct SessionComposerView: View {
     let session: ViewerSessionSummary
     let supportsSteer: Bool
     let composing: FocusState<Bool>.Binding
-    @State private var prompt = ""
+    @Binding var prompt: String
+    @State private var choosingPhoto = false
+    @State private var choosingModel = false
+    @State private var options = SessionOptions()
     @State private var photo: PhotosPickerItem?
     @State private var importing = false
     @State private var attachments: [Chip] = []
@@ -20,6 +23,7 @@ struct SessionComposerView: View {
     private struct Chip: Identifiable {
         let item: StagedAttachment
         let resized: Bool
+        let thumbnail: UIImage?
         var id: String { item.attachmentID }
     }
 
@@ -30,32 +34,13 @@ struct SessionComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Divider()
             if let failure {
                 Text(failure).font(.caption).foregroundStyle(.red).lineLimit(4)
             }
             if action == .interruptOnly { Text("このドライバーは途中介入に対応していません。").font(.caption) }
             if action == .disabled { Text("設定からセッションを再起動してください。").font(.caption) }
             if !attachments.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack {
-                        ForEach(attachments) { chip in
-                            Button {
-                                attachments.removeAll { $0.id == chip.id }
-                            } label: {
-                                HStack {
-                                    Text(chip.item.displayName)
-                                    if chip.resized {
-                                        Text("縮小済み").font(.caption2.bold()).padding(4)
-                                            .background(.green.opacity(0.15), in: Capsule())
-                                    }
-                                    Image(systemName: "xmark.circle")
-                                }
-                            }
-                            .accessibilityHint("添付を外す")
-                        }
-                    }
-                }
+                attachmentBar
             }
             if let token = PromptCompletion(prompt), !suggestions.isEmpty {
                 ScrollView(.horizontal) {
@@ -67,15 +52,26 @@ struct SessionComposerView: View {
                     }
                 }
             }
-            HStack(alignment: .bottom) {
-                PhotosPicker(selection: $photo, matching: .images) {
-                    Label("写真", systemImage: "photo")
+            TextField("メッセージ・@ファイル・$スキル", text: $prompt, axis: .vertical)
+                .lineLimit(1...5)
+                .focused(composing)
+                .textFieldStyle(.plain)
+                .padding(.vertical, 6)
+            HStack(spacing: 8) {
+                Menu {
+                    Button("写真", systemImage: "photo") { choosingPhoto = true }
+                    Button("ファイル", systemImage: "paperclip") { importing = true }
+                } label: {
+                    Label("添付", systemImage: "plus.circle").labelStyle(.iconOnly)
                 }
-                Button("ファイル", systemImage: "paperclip") { importing = true }
-                TextField("メッセージ・@ファイル・$スキル", text: $prompt, axis: .vertical)
-                    .lineLimit(1...5)
-                    .focused(composing)
-                    .textFieldStyle(.roundedBorder)
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        modelPill
+                        permissionPill
+                    }
+                    .font(.caption.bold())
+                }
+                .scrollIndicators(.hidden)
                 if session.status == "running" {
                     Button("中断", systemImage: "stop.circle.fill", role: .destructive) {
                         run {
@@ -83,6 +79,8 @@ struct SessionComposerView: View {
                             if !result.cancelled { failure = "中断できるターンがありません。" }
                         }
                     }
+                    .labelStyle(.iconOnly)
+                    .foregroundStyle(AppTheme.error)
                 }
                 if busy {
                     ProgressView()
@@ -91,17 +89,44 @@ struct SessionComposerView: View {
                            systemImage: action == .steer ? "arrow.turn.up.right" : "arrow.up.circle.fill") {
                         run { try await submit() }
                     }
+                    .labelStyle(.iconOnly)
                     .disabled(!action.canSubmit(prompt, hasAttachments: !attachments.isEmpty))
                 }
             }
-            .labelStyle(.iconOnly)
             .imageScale(.large)
             .controlSize(.large)
             .buttonStyle(.borderless)
             .frame(minHeight: 44)
         }
         .disabled(busy || !store.connected)
-        .padding(.horizontal)
+        .padding(10)
+        .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 18))
+        .overlay { RoundedRectangle(cornerRadius: 18).stroke(AppTheme.borderStrong) }
+        .padding(.horizontal, 10)
+        .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
+        .sheet(isPresented: $choosingModel) {
+            NavigationStack {
+                Form {
+                    ModelFields(options: $options, catalog: store.catalog(peerID), canSwitch: session.canSwitchDriver)
+                }
+                .navigationTitle("モデルと推論レベル")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("キャンセル") { choosingModel = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("適用") {
+                            choosingModel = false
+                            update(options.modelUpdate(for: session))
+                        }
+                        .disabled(!store.canEdit || !store.connected || busy ||
+                                  (options.driver != session.driverID && !session.canSwitchDriver))
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .padding(.bottom, 6)
         .task(id: prompt) { await complete() }
         .onChange(of: photo) {
@@ -116,6 +141,84 @@ struct SessionComposerView: View {
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             run { try await stage(AttachmentStagingHelper.file(result.get())) }
+        }
+    }
+
+    private var attachmentBar: some View {
+        ScrollView(.horizontal) {
+            HStack {
+                ForEach(attachments) { chip in
+                    Button {
+                        attachments.removeAll { $0.id == chip.id }
+                    } label: {
+                        HStack {
+                            if let image = chip.thumbnail {
+                                Image(uiImage: image).resizable().scaledToFill()
+                                    .frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                            VStack(alignment: .leading) {
+                                Text(chip.item.displayName).lineLimit(1)
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: chip.item.byteLength), countStyle: .file))
+                                    .font(.caption2).foregroundStyle(AppTheme.textMuted)
+                            }
+                            if chip.resized {
+                                Text("縮小済み").font(.caption2.bold()).padding(4)
+                                    .background(.green.opacity(0.15), in: Capsule())
+                            }
+                            Image(systemName: "xmark.circle")
+                        }
+                    }
+                    .padding(6)
+                    .background(AppTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHint("添付を外す")
+                }
+            }
+        }
+    }
+
+    private var modelPill: some View {
+        let meta = store.catalog(peerID).metadata(driver: session.driverID, model: session.modelOverride,
+                                                  effort: session.reasoningEffort)
+        return Button {
+            options = SessionOptions(session)
+            choosingModel = true
+        } label: {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(meta.provider).font(.caption2).foregroundStyle(AppTheme.textMuted)
+                Text("\(meta.model) · \(meta.effort)")
+            }
+            .lineLimit(1).frame(maxWidth: 155)
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .background(AppTheme.surfaceSelected, in: Capsule())
+        }
+        .accessibilityLabel("\(meta.provider)・\(meta.model)・\(meta.effort)")
+    }
+
+    private var permissionPill: some View {
+        let current = session.permissionMode.flatMap(PermissionMode.init(rawValue:))
+        return Menu {
+            ForEach(PermissionMode.choices, id: \.self) { mode in
+                Button(role: mode == .fullAccess ? .destructive : nil) {
+                    var params = SessionUpdateParams(sessionID: session.sessionID)
+                    params.updatePermissionMode = true
+                    params.permissionMode = mode
+                    update(params)
+                } label: {
+                    if mode == current { Label(mode.label, systemImage: "checkmark") }
+                    else { Text(mode.label) }
+                }
+            }
+        } label: {
+            Text(current?.label ?? "権限・既定")
+                .foregroundStyle(current == .fullAccess ? AppTheme.error : AppTheme.text)
+                .padding(8).background(AppTheme.surfaceSelected, in: Capsule())
+        }
+    }
+
+    private func update(_ params: SessionUpdateParams) {
+        run {
+            _ = try await store.memberClient().updateSession(params, peerID: peerID)
+            await store.refresh(peerID: peerID)
         }
     }
 
@@ -155,7 +258,8 @@ struct SessionComposerView: View {
         let item = try await store.memberClient().stageAttachment(
             sessionID: session.sessionID, fileName: file.name, mimeType: file.mime,
             dataBase64: file.data.base64EncodedString(), peerID: peerID)
-        attachments.append(Chip(item: item, resized: file.resized))
+        let thumbnail = UIImage(data: file.data)?.preparingThumbnail(of: CGSize(width: 96, height: 96))
+        attachments.append(Chip(item: item, resized: file.resized, thumbnail: thumbnail))
     }
 
     private func submit() async throws {
@@ -163,15 +267,16 @@ struct SessionComposerView: View {
         guard mode.canSubmit(prompt, hasAttachments: !attachments.isEmpty) else { return }
         let client = try store.memberClient()
         let inputs = attachments.map { PromptAttachmentInput.staged(attachmentID: $0.id) }
-        try await timeline.submit(prompt) {
+        let submitted = prompt
+        try await timeline.submit(submitted) {
             if mode == .steer {
-                return try await client.steer(sessionID: session.sessionID, prompt: prompt,
+                return try await client.steer(sessionID: session.sessionID, prompt: submitted,
                                               attachments: inputs, peerID: peerID).acceptedSeqID
             }
-            return try await client.sendTurn(sessionID: session.sessionID, prompt: prompt,
+            return try await client.sendTurn(sessionID: session.sessionID, prompt: submitted,
                                              attachments: inputs, peerID: peerID).acceptedSeqID
         }
-        prompt = ""
+        if prompt == submitted { prompt = "" }
         attachments = []
     }
 }

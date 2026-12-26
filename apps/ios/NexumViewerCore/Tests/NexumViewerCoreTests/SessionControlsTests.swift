@@ -67,6 +67,8 @@ final class SessionControlsTests: XCTestCase {
     func testCatalogRespectsDriverAndProvider() {
         func provider(_ name: String, _ driver: String, enabled: Bool = true) -> PeerJSON {
             .object(["provider_id": .string(name), "driver_id": .string(driver), "enabled": .bool(enabled),
+                     "display_name": .string("接続 " + name), "default_model_id": .string("m"),
+                     "default_reasoning_effort": .string("medium"),
                      "available_models": .array([.object(["model_id": .string("m"), "display_name": .string("モデル")])])])
         }
         let catalog = SessionCatalog(drivers: [], connections: [
@@ -76,6 +78,12 @@ final class SessionControlsTests: XCTestCase {
         XCTAssertEqual(catalog.models(for: "nexum-harness").map(\.id), ["one::m", "two::m"])
         XCTAssertEqual(catalog.models(for: "external").map(\.id), ["m"])
         XCTAssertTrue(catalog.models(for: "missing").isEmpty)
+        let defaults = catalog.metadata(driver: "external", model: nil, effort: nil)
+        XCTAssertEqual(defaults.model, "モデル")
+        XCTAssertEqual(defaults.effort, "medium")
+        let explicit = catalog.metadata(driver: "nexum-harness", model: "two::m", effort: "high")
+        XCTAssertEqual(explicit.provider, "接続 two")
+        XCTAssertEqual(explicit.effort, "high")
     }
 
     func testSnapshotDriverCapabilitiesAndDisabledProviders() throws {

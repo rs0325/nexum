@@ -24,14 +24,35 @@ public enum FilePreview: Equatable, Sendable {
 
     /// 会話内のローカル参照だけを対象にし、外部 URL は取得しない。
     public static func mediaPaths(in text: String) -> [String] {
+        localPaths(in: text, mediaOnly: true)
+    }
+
+    /// Markdown リンクとインラインコードから表示対象のパスを出現順に抽出する。
+    public static func localPaths(in text: String, mediaOnly: Bool = false) -> [String] {
         var paths: [String] = []
-        for match in text.matches(of: /\]\(\s*<?([^>)\n]+?\.(?i:png|jpe?g|gif|webp|mp4|mov|m4v|webm|ogv|ogg))>?\s*\)/) {
-            let raw = String(match.1)
-            guard !raw.contains("://") || raw.hasPrefix("file://"), !raw.hasPrefix("//") else { continue }
+        var seen = Set<String>()
+        for match in text.matches(of: /\]\(\s*<?([^>)\n]+?)>?\s*\)|\x60([^\x60\n]+)\x60/) {
+            guard let value = match.1 ?? match.2 else { continue }
+            let raw = String(value)
             let path = raw.hasPrefix("file://") ? raw : (raw.removingPercentEncoding ?? raw)
-            if !paths.contains(path) { paths.append(path) }
+            guard isLocal(path), seen.insert(path).inserted else { continue }
+            let ext = (path as NSString).pathExtension.lowercased()
+            let media = imageExtensions.contains(ext) || videoExtensions.contains(ext)
+            if media || (!mediaOnly && FileKind(path: path) != nil) { paths.append(path) }
         }
         return paths
+    }
+
+    fileprivate static let imageExtensions = ["png", "jpg", "jpeg", "gif", "webp"]
+    fileprivate static let videoExtensions = ["mp4", "mov", "m4v", "webm", "ogg", "ogv"]
+
+    private static func isLocal(_ path: String) -> Bool {
+        !path.hasPrefix("//") && !path.hasPrefix("\\\\") && (!path.contains("://") || path.hasPrefix("file://"))
+    }
+
+    /// 自動取得は編集権限がある接続のローカル画像に限定する。
+    public static func canLoadThumbnail(path: String, role: PeerGroupRole?) -> Bool {
+        role == .member && isLocal(path) && imageExtensions.contains((path as NSString).pathExtension.lowercased())
     }
 
     public static func errorMessage(_ error: Error) -> String {
@@ -51,8 +72,8 @@ extension PeerClient {
     public func filePreview(workspaceID: String, sessionID: String? = nil, path: String,
                             peerID: String) async throws -> FilePreview {
         let ext = (path as NSString).pathExtension.lowercased()
-        var image = ["png", "jpg", "jpeg", "gif", "webp"].contains(ext)
-        if !image && !["mp4", "mov", "m4v", "webm", "ogg", "ogv"].contains(ext) {
+        var image = FilePreview.imageExtensions.contains(ext)
+        if !image && !FilePreview.videoExtensions.contains(ext) {
             let file = try await readFile(workspaceID: workspaceID, sessionID: sessionID, path: path,
                                           maxBytes: 2 * 1024 * 1024, peerID: peerID)
             if !file.isBinary { return FilePreview(file) }

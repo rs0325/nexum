@@ -1,6 +1,25 @@
 import Foundation
 import Observation
 
+public struct TimelineAttachment: Equatable {
+    public let name: String
+    public let path: String?
+    public let kind: FileKind?
+}
+
+public struct TimelineTool: Equatable {
+    public enum Status { case running, completed, error }
+    public let callID: String
+    public let arguments: String
+    public fileprivate(set) var status = Status.running
+    public fileprivate(set) var output = ""
+
+    public var summary: String {
+        let line = arguments.prefix(512).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return line.count > 100 ? String(line.prefix(99)) + "…" : line
+    }
+}
+
 public struct TimelineItem: Identifiable, Equatable {
     public enum Kind { case user, assistant, thought, tool, notice, error }
     public let id: String
@@ -8,7 +27,9 @@ public struct TimelineItem: Identifiable, Equatable {
     public let turnID: String?
     public fileprivate(set) var text: String
     public fileprivate(set) var streaming = false
-    public fileprivate(set) var attachmentPaths: [String] = []
+    public fileprivate(set) var attachments: [TimelineAttachment] = []
+    public fileprivate(set) var tool: TimelineTool?
+    public var isWork: Bool { kind == .thought || kind == .tool }
 }
 
 @MainActor @Observable
@@ -59,6 +80,11 @@ public final class SessionTimelineStore {
     private var live: [LiveEvent] = []
     private var syncedSeqID: UInt64?
     private var lastLiveSeqID: UInt64?
+    private struct CallKey: Hashable {
+        let turn: String?
+        let call: String
+    }
+    private var calls: [CallKey: Int] = [:]
     private var streamingIndices: [Int] = []
     private var loaded = false
     private var refreshPending = false
@@ -167,6 +193,7 @@ public final class SessionTimelineStore {
                 reconcileLive(added: added, legacyDropCount: start)
             }
             loaded = true
+            calls.removeAll()
             streamingIndices.removeAll()
             items.removeAll(keepingCapacity: true)
             for row in history { append(row.event, id: "s\(row.seqID)") }
@@ -264,22 +291,17 @@ public final class SessionTimelineStore {
         }
         switch kind {
         case "user_message":
-            guard var content = fields["content"]?.string else { return }
-            var paths: [String] = []
+            guard let content = fields["content"]?.string else { return }
+            add(.user, content)
             if case .array(let attachments) = fields["attachments"] {
                 for case .object(let file) in attachments {
-                    if let path = file["staged_path"]?.string, file["kind"]?.string != "directory" {
-                        paths.append(path)
-                    }
-                    if let name = file["display_name"]?.string {
-                        content += (content.isEmpty ? "" : "\n") + "📎 " + name
-                    }
+                    guard let name = file["display_name"]?.string else { continue }
+                    let directory = file["kind"]?.string == "directory"
+                    let attachment = TimelineAttachment(name: name, path: directory ? nil : file["staged_path"]?.string,
+                                                        kind: FileKind(path: name, isDirectory: directory))
+                    items[items.count - 1].attachments.append(attachment)
                 }
             }
-            add(.user, content)
-            items[items.count - 1].attachmentPaths = paths
-        case "turn_started":
-            add(.notice, "ターン開始")
         case "text_delta", "thought_delta":
             guard let delta = fields["delta"]?.string else { return }
             let type: TimelineItem.Kind = kind == "text_delta" ? .assistant : .thought
@@ -288,19 +310,31 @@ public final class SessionTimelineStore {
             } else {
                 add(type, delta, streaming: true)
             }
-        case "tool_call_requested":
-            add(.tool, fields["tool_name"]?.string ?? "ツール開始")
-        case "tool_call_completed":
-            add(.tool, fields["is_error"] == .bool(true) ? "ツール失敗" : "ツール完了")
+        case "tool_call_requested", "tool_call_output_delta", "tool_call_completed":
+            guard let call = fields["call_id"]?.string else { return }
+            let key = CallKey(turn: turn, call: call)
+            let failed = fields["is_error"] == .bool(true)
+            if calls[key] == nil {
+                calls[key] = items.count
+                let fallback = kind == "tool_call_completed" ? (failed ? "ツール失敗" : "ツール完了") : "ツール"
+                add(.tool, fields["tool_name"]?.string ?? fallback, streaming: kind != "tool_call_completed")
+                items[items.count - 1].tool = TimelineTool(callID: call, arguments: fields["arguments_json"]?.string ?? "")
+            }
+            guard let index = calls[key] else { return }
+            if kind == "tool_call_output_delta" {
+                items[index].tool?.output += fields["delta"]?.string ?? ""
+            } else if kind == "tool_call_completed" {
+                items[index].tool?.status = failed ? .error : .completed
+                items[index].streaming = false
+            }
         case "turn_finished", "session_error":
             for i in streamingIndices where turn == nil || items[i].turnID == turn {
+                if items[i].tool?.status == .running { items[i].tool?.status = .error }
                 items[i].streaming = false
             }
             streamingIndices = streamingIndices.filter { items[$0].streaming }
             if kind == "session_error" {
                 add(.error, "セッションエラー " + (fields["code"]?.string ?? ""))
-            } else {
-                add(.notice, "ターン終了 " + (fields["stop_reason"]?.string ?? ""))
             }
         case "context_compacted":
             add(.notice, "コンテキスト圧縮 " + (fields["summary"]?.string ?? ""))
@@ -312,23 +346,24 @@ public final class SessionTimelineStore {
 }
 
 public enum MarkdownBlock: Equatable, Sendable {
-    case prose(String), code(String)
+    case prose(String), code(String, language: String)
 
     /// 行頭のコードフェンスで分割する。配信途中の未閉じ部分もコードとして返す。
     public static func split(_ text: String) -> [Self] {
         var result: [Self] = []
         var lines: [Substring] = []
-        var code = false
+        var language: String?
         func flush() {
             guard !lines.isEmpty else { return }
             let content = lines.joined(separator: "\n")
-            result.append(code ? .code(content) : .prose(content))
+            result.append(language.map { .code(content, language: $0) } ?? .prose(content))
             lines.removeAll()
         }
         for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
                 flush()
-                code.toggle()
+                let info = line.trimmingCharacters(in: .whitespaces).dropFirst(3)
+                language = language == nil ? String(info.split(whereSeparator: \.isWhitespace).first ?? "") : nil
             } else {
                 lines.append(line)
             }
