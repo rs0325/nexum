@@ -8,17 +8,36 @@ struct TopBar<Actions: View>: View {
     let title: String
     var subtitle: String?
     let openDrawer: () -> Void
+    var onTitleTap: (() -> Void)? = nil
     @ViewBuilder let actions: () -> Actions
+
+    private var titleLabel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                Text(title).font(.subheadline.bold())
+                if onTitleTap != nil {
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AppTheme.textMuted)
+                        .accessibilityHidden(true)
+                }
+            }
+            if let subtitle { Text(subtitle).font(.caption2).foregroundStyle(AppTheme.textMuted) }
+        }
+        .lineLimit(1)
+    }
 
     var body: some View {
         HStack(spacing: 10) {
             Button("ワークスペース", systemImage: "sidebar.left", action: openDrawer)
                 .frame(width: 36, height: 40)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(title).font(.subheadline.bold())
-                if let subtitle { Text(subtitle).font(.caption2).foregroundStyle(AppTheme.textMuted) }
+            if let onTitleTap {
+                Button(action: onTitleTap) { titleLabel }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("セッションメニューを開く")
+            } else {
+                titleLabel
             }
-            .lineLimit(1)
             Spacer(minLength: 0)
             actions()
         }

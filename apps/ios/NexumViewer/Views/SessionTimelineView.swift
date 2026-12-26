@@ -18,11 +18,9 @@ struct SessionTimelineView: View {
         VStack(spacing: 0) {
             let key = PeerSessionID(peerID: peerID, sessionID: session.sessionID)
             let pending = directory.pendingAttentions.filter { $0.session == key }
-            TopBar(title: session.title, subtitle: pcName, openDrawer: openDrawer) {
+            TopBar(title: session.title, subtitle: pcName, openDrawer: openDrawer,
+                   onTitleTap: directory.canEdit ? openInspector : nil) {
                 SessionStatusBadge(status: session.status, blocking: pending.contains { SessionTone.blocksTurn($0.item) })
-                if directory.canEdit {
-                    Button("インスペクター", systemImage: "sidebar.right", action: openInspector)
-                }
                 if let timeline {
                     if timeline.isResyncing {
                         ProgressView("再同期中")
