@@ -8,7 +8,6 @@ struct SessionTimelineView: View {
     let session: ViewerSessionSummary
     let composing: FocusState<Bool>.Binding
     let openDrawer: () -> Void
-    let showActions: Bool
     let openInspector: () -> Void
     let beginAttachment: () -> Void
     @Binding var prompt: String
@@ -34,19 +33,6 @@ struct SessionTimelineView: View {
                         .disabled(!directory.connected || timeline.isLoading || timeline.isLoadingOlder)
                     }
                 }
-            }
-            if showActions && directory.canEdit && !pending.isEmpty {
-                ScrollView {
-                    VStack(alignment: .leading) {
-                        ForEach(pending) { item in
-                            AttentionActionCard(store: directory, pending: item)
-                            Divider()
-                        }
-                    }
-                    .padding(.horizontal)
-                }
-                .frame(maxHeight: 220)
-                .background(AppTheme.surfaceElevated)
             }
             if let timeline {
                 if timeline.isLoading {
