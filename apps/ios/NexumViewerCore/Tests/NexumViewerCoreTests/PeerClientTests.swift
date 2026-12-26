@@ -31,6 +31,41 @@ private actor TestSocket: PeerSocket {
     func revocationProof() async -> String? { proof }
 }
 
+private actor BufferedSocket: PeerSocket {
+    private var frames = [Data(#"{"kind":"members_sync"}"#.utf8), Data(#"{"kind":"snapshot"}"#.utf8)]
+    private var pingWaiter: CheckedContinuation<Void, any Error>?
+    private var receiveWaiter: CheckedContinuation<Data, any Error>?
+    private var closed = false
+
+    init(empty: Bool = false) { if empty { frames = [] } }
+
+    func send(_ data: Data) async throws {}
+    func receive() async throws -> Data {
+        if !frames.isEmpty {
+            let frame = frames.removeFirst()
+            if frames.isEmpty { pingWaiter?.resume(); pingWaiter = nil }
+            return frame
+        }
+        if closed { throw PeerClientError.disconnected }
+        return try await withCheckedThrowingContinuation { receiveWaiter = $0 }
+    }
+    func ping() async throws {
+        if closed { throw PeerClientError.disconnected }
+        if frames.isEmpty { return }
+        try await withCheckedThrowingContinuation { pingWaiter = $0 }
+    }
+    func close() async {
+        closed = true
+        pingWaiter?.resume(throwing: PeerClientError.disconnected)
+        pingWaiter = nil
+        receiveWaiter?.resume(throwing: PeerClientError.disconnected)
+        receiveWaiter = nil
+    }
+    func closeCode() async -> Int { 1006 }
+    func httpStatus() async -> Int? { nil }
+    func revocationProof() async -> String? { nil }
+}
+
 actor TestTransport: PeerTransport {
     let clientOnlyMember: Bool?
     let activeSocket: (any PeerSocket)?
@@ -87,6 +122,52 @@ actor TestTransport: PeerTransport {
 }
 
 final class PeerClientTests: XCTestCase, @unchecked Sendable {
+    @MainActor
+    func testInitialPingConnectsWithoutFrames() async throws {
+        let tokens = InMemoryPeerTokenStore()
+        await tokens.save("token", for: "group")
+        let client = PeerClient(store: tokens, connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: BufferedSocket(empty: true)))
+        let connected = expectation(description: "ping による接続通知")
+        await client.observe { update in
+            if case .connected = update { connected.fulfill() }
+        }
+        let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["https://example.test"], httpsRequired: true)
+        try await client.connect(group)
+        await fulfillment(of: [connected], timeout: 3)
+        let state = await client.state
+        XCTAssertEqual(state, .connected)
+        await client.disconnect()
+    }
+
+    @MainActor
+    func testBufferedFramesDoNotBlockInitialPing() async throws {
+        let tokens = InMemoryPeerTokenStore()
+        await tokens.save("token", for: "group")
+        let socket = BufferedSocket()
+        let client = PeerClient(store: tokens, connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let received = expectation(description: "接続と先行フレームを受信")
+        var updates: [String] = []
+        await client.observe { update in
+            switch update {
+            case .connected: updates.append("connected")
+            case .frame(let frame):
+                updates.append(frame.kind ?? "")
+                if updates.count == 3 { received.fulfill() }
+            default: break
+            }
+        }
+        let group = PeerConnection(groupID: "group", ownerPeerID: "owner", peerID: "peer",
+                                   candidateURLs: ["https://example.test"], httpsRequired: true)
+        try await client.connect(group)
+        await fulfillment(of: [received], timeout: 3)
+        XCTAssertEqual(updates, ["connected", "members_sync", "snapshot"])
+        let state = await client.state
+        XCTAssertEqual(state, .connected)
+        await client.disconnect()
+    }
     func testWebSocketMessageSize() throws {
         let task = URLSessionPeerTransport().makeSocketTask(URLRequest(url: try XCTUnwrap(URL(string: "wss://example.test"))))
         XCTAssertEqual(task.maximumMessageSize, 4 * 1024 * 1024)
