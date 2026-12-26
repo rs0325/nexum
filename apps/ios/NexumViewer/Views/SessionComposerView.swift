@@ -8,6 +8,7 @@ struct SessionComposerView: View {
     let peerID: String
     let session: ViewerSessionSummary
     let supportsSteer: Bool
+    let composing: FocusState<Bool>.Binding
     @State private var prompt = ""
     @State private var photo: PhotosPickerItem?
     @State private var importing = false
@@ -73,6 +74,7 @@ struct SessionComposerView: View {
                 Button("ファイル", systemImage: "paperclip") { importing = true }
                 TextField("メッセージ・@ファイル・$スキル", text: $prompt, axis: .vertical)
                     .lineLimit(1...5)
+                    .focused(composing)
                     .textFieldStyle(.roundedBorder)
                 if session.status == "running" {
                     Button("中断", systemImage: "stop.circle.fill", role: .destructive) {

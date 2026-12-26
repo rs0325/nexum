@@ -1,7 +1,7 @@
 import SwiftUI
 import NexumViewerCore
 
-private extension PeerDirectoryStore {
+extension PeerDirectoryStore {
     var statusText: String {
         switch status {
         case .connected(let https): https ? "接続済み · HTTPS" : "接続済み · LAN"
@@ -20,7 +20,7 @@ struct ConnectionStatusBanner: View {
         HStack {
             let warning = store.joined ? store.message ?? store.statusText : store.statusText
             Label(warning, systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(store.message == nil ? Color.orange : Color.red)
+                .foregroundStyle(store.message == nil ? AppTheme.attention : AppTheme.error)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if store.joined {
                 Button("再接続") { Task { await store.reconnect() } }
@@ -34,7 +34,7 @@ struct ConnectionStatusBanner: View {
         .font(.footnote)
         .padding(.horizontal)
         .padding(.vertical, 4)
-        .background(.bar)
+        .background(AppTheme.surfaceElevated)
     }
 }
 
@@ -51,8 +51,8 @@ struct GroupStatusSheet: View {
                     LabeledContent("オーナー", value: store.ownerName)
                     LabeledContent("ロール", value: store.role == .member ? "メンバー（操作可）" : "閲覧専用")
                     Label(store.statusText, systemImage: store.connected ? "checkmark.circle.fill" : "wifi.exclamationmark")
-                        .foregroundStyle(store.connected ? Color.green : Color.orange)
-                    if let message = store.message { Text(message).foregroundStyle(.red) }
+                        .foregroundStyle(store.connected ? AppTheme.done : AppTheme.attention)
+                    if let message = store.message { Text(message).foregroundStyle(AppTheme.error) }
                 }
                 Section {
                     Button { Task { await store.reconnect() } } label: {
@@ -62,6 +62,9 @@ struct GroupStatusSheet: View {
                 }
                 .disabled(store.busy)
             }
+            .scrollContentBackground(.hidden)
+            .background(AppTheme.bg)
+            .tint(AppTheme.accent)
             .navigationTitle("グループ情報")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

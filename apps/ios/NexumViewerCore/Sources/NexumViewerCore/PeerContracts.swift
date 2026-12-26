@@ -604,7 +604,7 @@ public struct ViewerWorkspaceSummary: Codable, Sendable {
     }
 }
 
-public struct ViewerSessionSummary: Codable, Sendable {
+public struct ViewerSessionSummary: Codable, Sendable, Equatable {
     public let sessionID: String
     public let workspaceID: String
     public let driverID: String

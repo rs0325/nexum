@@ -25,6 +25,7 @@ struct WorkspaceFilesView: View {
                             }
                         } label: {
                             Label(entry.name, systemImage: entry.kind == .directory ? "folder" : "doc")
+                                .foregroundStyle(AppTheme.file(FileKind(path: entry.name, isDirectory: entry.kind == .directory)))
                         }
                     }
                 } else if failure == nil { ProgressView() }

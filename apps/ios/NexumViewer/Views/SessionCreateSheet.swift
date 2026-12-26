@@ -71,8 +71,8 @@ struct SessionOptionFields: View {
 
 struct SessionCreateSheet: View {
     let store: PeerDirectoryStore
-    let peerID: String
-    let created: (String) -> Void
+    @State var peerID: String
+    let created: (PeerSessionID) -> Void
     @State var workspace: String
     @State private var options = SessionOptions()
     @State private var trees: [WorktreeInfo] = []
@@ -88,6 +88,15 @@ struct SessionCreateSheet: View {
                 let catalog = store.catalog(peerID)
                 Form {
                     Section("作業場所") {
+                        Picker("PC", selection: $peerID) {
+                            ForEach(store.onlinePCs, id: \.peerID) { pc in
+                                Text(pc.displayName).tag(pc.peerID)
+                            }
+                        }
+                        .onChange(of: peerID) {
+                            workspace = "__scratch__"
+                            options = SessionOptions()
+                        }
                         Picker("ワークスペース", selection: $workspace) {
                             Text("Scratch").tag("__scratch__")
                             ForEach(spaces.filter { $0.isScratch != true }, id: \.workspaceID) {
@@ -105,12 +114,12 @@ struct SessionCreateSheet: View {
                     }
                     if catalog.drivers.isEmpty {
                         Text("利用可能なドライバーがありません。PC の接続設定を確認してください。")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppTheme.textMuted)
                     }
                     SessionOptionFields(options: $options, catalog: catalog, canSwitch: true)
-                    if let failure { Text(failure).foregroundStyle(.red) }
+                    if let failure { Text(failure).foregroundStyle(AppTheme.error) }
                 }
-                .task(id: workspace) {
+                .task(id: [peerID, workspace]) {
                     path = nil
                     trees = []
                     failure = nil
@@ -122,12 +131,16 @@ struct SessionCreateSheet: View {
                         if !Task.isCancelled { failure = sessionErrorMessage(error) }
                     }
                 }
+                .scrollContentBackground(.hidden)
+                .background(AppTheme.bg)
+                .tint(AppTheme.accent)
                 .navigationTitle("新規セッション")
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("作成") { Task { await create() } }
-                            .disabled(!catalog.drivers.contains { $0.driverID == options.driver } || !store.connected)
+                            .disabled(!catalog.drivers.contains { $0.driverID == options.driver } ||
+                                      !store.onlinePCs.contains { $0.peerID == peerID })
                     }
                 }
                 .disabled(busy)
@@ -149,7 +162,7 @@ struct SessionCreateSheet: View {
         params.permissionMode = options.permission
         do {
             let item = try await store.create(params, peerID: peerID)
-            created(item.sessionID)
+            created(PeerSessionID(peerID: peerID, sessionID: item.sessionID))
             dismiss()
         } catch { failure = sessionErrorMessage(error) }
     }
