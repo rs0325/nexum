@@ -202,6 +202,8 @@ pub struct DaemonOptions {
     pub importer_registry: Option<Arc<ImporterRegistry>>,
     /// 定額プラン CLI の公式リモート使用量プローブを許可するか（テスト既定は `false`、本番バイナリのみ `true`）。
     pub allow_remote_usage_probe: bool,
+    /// Peer Group LAN リスナーの非ループバックバインドおよびローカル到達可能 URL 自動検出を許可するか（テスト既定は `false`、本番バイナリのみ `true`）。
+    pub allow_peer_lan_non_loopback: bool,
 }
 
 impl fmt::Debug for DaemonOptions {
@@ -238,6 +240,10 @@ impl fmt::Debug for DaemonOptions {
                 &self.importer_registry.is_some(),
             )
             .field("allow_remote_usage_probe", &self.allow_remote_usage_probe)
+            .field(
+                "allow_peer_lan_non_loopback",
+                &self.allow_peer_lan_non_loopback,
+            )
             .finish()
     }
 }
@@ -1201,7 +1207,7 @@ pub async fn start_daemon_with_options(
         .unwrap_or_else(|| Arc::new(ImporterRegistry::with_builtin_and_extensions()));
 
     let peer_group = match peer_group::PeerGroupManager::initialize(&storage).await {
-        Ok(mgr) => Arc::new(mgr),
+        Ok(mgr) => Arc::new(mgr.with_allow_non_loopback_lan(options.allow_peer_lan_non_loopback)),
         Err(err) => {
             ledger.close_postgres_if_shared().await;
             storage.close().await;

@@ -376,6 +376,7 @@ pub struct PeerGroupManager {
     provider_sync_notify: Arc<Notify>,
     shutdown_cancel: CancellationToken,
     connected_notify: Arc<Notify>,
+    allow_non_loopback_lan: bool,
 }
 
 impl PeerGroupManager {
@@ -416,7 +417,14 @@ impl PeerGroupManager {
             provider_sync_notify: Arc::new(Notify::new()),
             shutdown_cancel: CancellationToken::new(),
             connected_notify: Arc::new(Notify::new()),
+            allow_non_loopback_lan: false,
         })
+    }
+
+    /// LAN ピアリスナーの非ループバックバインドおよびローカル到達可能 URL 自動検出の許可を設定する。
+    pub fn with_allow_non_loopback_lan(mut self, allow: bool) -> Self {
+        self.allow_non_loopback_lan = allow;
+        self
     }
 
     /// 起動時の永続グループ復元・LAN リスナー/アウトバウンド WS クライアント・EventBus 転送タスクを起動する。
@@ -700,7 +708,11 @@ impl PeerGroupManager {
             .or_else(|| group.and_then(|g| g.lan_port).filter(|&p| p > 0))
             .unwrap_or(state.bound_port);
 
-        let detected_lan_urls = detect_local_reachable_urls(port_hint).await;
+        let detected_lan_urls = if self.allow_non_loopback_lan {
+            detect_local_reachable_urls(port_hint).await
+        } else {
+            Vec::new()
+        };
 
         LocalPeerInfo {
             peer_id: identity.peer_id,
@@ -749,8 +761,8 @@ impl PeerGroupManager {
             .as_ref()
             .map(|handle| handle.listen_port);
         let detected_lan_urls = match lan_listen_port {
-            Some(port) => detect_local_reachable_urls(port).await,
-            None => Vec::new(),
+            Some(port) if self.allow_non_loopback_lan => detect_local_reachable_urls(port).await,
+            _ => Vec::new(),
         };
         Self::owner_advertised_candidate_urls_from_detected(group, &detected_lan_urls)
     }
@@ -1304,7 +1316,7 @@ impl PeerGroupManager {
 
         // LAN リスナー有効時は bind 成功を確認してから SQLite を確定する（DB/ランタイム整合性）。
         let bound_lan = if lan_enabled {
-            match bind_lan_listener(lan_port).await {
+            match bind_lan_listener(lan_port, self.allow_non_loopback_lan).await {
                 Ok(bound) => Some(bound),
                 Err((_, err)) => {
                     if let Some(ref prev) = previous_group
@@ -1518,7 +1530,7 @@ impl PeerGroupManager {
         let bound_lan = if lan_changed {
             self.stop_lan_listener().await;
             if group.lan_enabled {
-                match bind_lan_listener(group.lan_port).await {
+                match bind_lan_listener(group.lan_port, self.allow_non_loopback_lan).await {
                     Ok(bound) => {
                         group.lan_port = Some(bound.2);
                         Some(bound)
@@ -2446,7 +2458,8 @@ impl PeerGroupManager {
         lan_port: Option<u16>,
     ) -> Result<u16, (Option<ErrorKind>, String)> {
         self.stop_lan_listener().await;
-        let (v4_listener, v6_listener, actual_port) = bind_lan_listener(lan_port).await?;
+        let (v4_listener, v6_listener, actual_port) =
+            bind_lan_listener(lan_port, self.allow_non_loopback_lan).await?;
         self.spawn_lan_listener(state, v4_listener, v6_listener, actual_port)
             .await;
         Ok(actual_port)
@@ -5240,7 +5253,15 @@ fn serialize_outbound_peer_frame(frame: PeerWireFrame) -> Option<String> {
     }
 }
 
-fn bind_ipv6_only_listener(port: u16) -> Option<TcpListener> {
+fn lan_listener_bind_ips(allow_non_loopback: bool) -> (Ipv4Addr, Ipv6Addr) {
+    if allow_non_loopback {
+        (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED)
+    } else {
+        (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST)
+    }
+}
+
+fn bind_ipv6_only_listener(bind_ip: Ipv6Addr, port: u16) -> Option<TcpListener> {
     let socket = match socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::STREAM,
@@ -5263,7 +5284,7 @@ fn bind_ipv6_only_listener(port: u16) -> Option<TcpListener> {
         );
         return None;
     }
-    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    let addr = SocketAddr::new(IpAddr::V6(bind_ip), port);
     if let Err(err) = socket.bind(&addr.into()) {
         debug!(port, "IPv6 dual-stack bind skipped for LAN listener: {err}");
         return None;
@@ -5284,9 +5305,11 @@ fn bind_ipv6_only_listener(port: u16) -> Option<TcpListener> {
 
 async fn bind_lan_listener(
     lan_port: Option<u16>,
+    allow_non_loopback: bool,
 ) -> Result<(TcpListener, Option<TcpListener>, u16), (Option<ErrorKind>, String)> {
     let bind_port = lan_port.unwrap_or(0);
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), bind_port);
+    let (v4_ip, v6_ip) = lan_listener_bind_ips(allow_non_loopback);
+    let bind_addr = SocketAddr::new(IpAddr::V4(v4_ip), bind_port);
     crate::ensure_port_not_in_use(bind_port)
         .await
         .map_err(|err| {
@@ -5310,7 +5333,7 @@ async fn bind_lan_listener(
             )
         })?
         .port();
-    let v6_listener = bind_ipv6_only_listener(actual_port);
+    let v6_listener = bind_ipv6_only_listener(v6_ip, actual_port);
     Ok((v4_listener, v6_listener, actual_port))
 }
 
@@ -8182,5 +8205,18 @@ mod tests {
         assert!(sessions.iter().any(|s| s.peer_id == "peer-offline"));
         assert!(attentions.iter().any(|a| a.peer_id == "peer-online"));
         assert!(attentions.iter().any(|a| a.peer_id == "peer-offline"));
+    }
+
+    #[test]
+    fn lan_listener_bind_ipsとdaemon_options既定値はテスト時にループバックへ限定される() {
+        assert_eq!(
+            lan_listener_bind_ips(false),
+            (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST)
+        );
+        assert_eq!(
+            lan_listener_bind_ips(true),
+            (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED)
+        );
+        assert!(!crate::DaemonOptions::default().allow_peer_lan_non_loopback);
     }
 }
