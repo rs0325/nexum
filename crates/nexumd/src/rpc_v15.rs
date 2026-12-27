@@ -1144,17 +1144,24 @@ pub(crate) async fn resolve_turn_attachments(
     validate_identifier_segment(session_id, "session_id")?;
 
     let workspaces = state.storage.list_workspaces().await?;
-    // `HostPath` で許可されるルートは「登録済みワークスペースルート」「worktrees ルート」
-    // および「自セッション自身の検証済み添付ディレクトリ（`attachments/<session_id>`）」のみ。
-    // 他セッションの `attachments/<other>` や `<data_dir>` 内秘密ファイルは絶対不可とする。
     let mut allowed_host_roots: Vec<PathBuf> = workspaces
         .iter()
         .filter_map(|ws| fs::canonicalize(&ws.root_path).ok())
         .collect();
-    let canonical_worktrees_root = fs::canonicalize(state.worktrees_root()).ok();
-    if let Some(ref wt_root) = canonical_worktrees_root {
-        allowed_host_roots.push(wt_root.clone());
+    if inputs
+        .iter()
+        .any(|input| matches!(input, PromptAttachmentInput::HostPath { .. }))
+        && let Some(session) = state.storage.get_session(session_id).await?
+        && let ExecutionTarget::Local { working_dir } = session.target
+    {
+        allowed_host_roots.extend(
+            std::iter::once(working_dir)
+                .chain(session.worktree_path)
+                .filter_map(|dir| fs::canonicalize(dir).ok())
+                .filter(|dir| dir.is_dir()),
+        );
     }
+    let mut git_workspaces = workspaces.iter().filter(|ws| ws.is_git_repo);
 
     // `data_dir` の canonicalize は失敗時フェイルクローズ。
     let canonical_data_dir = fs::canonicalize(&state.data_dir).map_err(|err| {
@@ -1163,6 +1170,8 @@ pub(crate) async fn resolve_turn_attachments(
             format!("failed to canonicalize daemon data directory: {err}"),
         )
     })?;
+    let managed_root = canonical_data_dir.join("worktrees");
+    allowed_host_roots.push(managed_root.clone());
     let canonical_session_attachments_dir =
         resolve_verified_session_attachments_dir(&state.data_dir, &canonical_data_dir, session_id)?;
     if let Some(ref dir) = canonical_session_attachments_dir {
@@ -1285,6 +1294,10 @@ pub(crate) async fn resolve_turn_attachments(
                     }
                 })?;
 
+                validate_raw_host_attachment_path(
+                    &nexum_core::security::strip_windows_verbatim_prefix(canon_path.clone())
+                        .to_string_lossy(),
+                )?;
                 // `<data_dir>` 配下の秘密ファイル群（daemon.token, state.db, daemon.json 等）および
                 // 他セッションの `attachments/<other>`・`scratch/<other>` を無条件遮断する。
                 // `<data_dir>` 内で許可されるのは自セッションの `attachments/<session_id>` と
@@ -1293,9 +1306,7 @@ pub(crate) async fn resolve_turn_attachments(
                     let in_own_attachments = canonical_session_attachments_dir
                         .as_deref()
                         .is_some_and(|own| path_is_within(&canon_path, own));
-                    let in_worktrees = canonical_worktrees_root
-                        .as_deref()
-                        .is_some_and(|wt| path_is_within(&canon_path, wt));
+                    let in_worktrees = path_is_within(&canon_path, &managed_root);
                     if !in_own_attachments && !in_worktrees {
                         return Err(RpcError::new(
                             ErrorCode::PathDenied,
@@ -1304,14 +1315,28 @@ pub(crate) async fn resolve_turn_attachments(
                     }
                 }
 
-                if !allowed_host_roots
+                // 既知のルート外でのみ Git を照会し、同じターンでは一覧を再利用する。
+                while !allowed_host_roots
                     .iter()
                     .any(|root| path_is_within(&canon_path, root))
                 {
-                    return Err(RpcError::new(
-                        ErrorCode::PathDenied,
-                        "host attachment path is outside registered workspace boundaries",
-                    ));
+                    let Some(ws) = git_workspaces.next() else {
+                        return Err(RpcError::new(
+                            ErrorCode::PathDenied,
+                            "host attachment path is outside registered workspace boundaries",
+                        ));
+                    };
+                    if let Ok(list) = state
+                        .worktrees
+                        .list_worktrees(Path::new(&ws.root_path))
+                        .await
+                    {
+                        allowed_host_roots.extend(
+                            list.into_iter()
+                                .filter_map(|wt| fs::canonicalize(wt.path).ok())
+                                .filter(|dir| dir.is_dir()),
+                        );
+                    }
                 }
 
                 let meta = fs::metadata(&canon_path).map_err(|err| {
@@ -1349,6 +1374,11 @@ pub(crate) async fn resolve_turn_attachments(
                     .unwrap_or("attachment")
                     .to_owned();
 
+                let mime_type = if meta.is_file() {
+                    detect_attachment_kind(&read_prefix_bytes(&canon_path, 4096), None, true).1
+                } else {
+                    None
+                };
                 resolved.push(StagedAttachment {
                     attachment_id: new_id("host"),
                     kind: effective_kind,
@@ -1356,7 +1386,7 @@ pub(crate) async fn resolve_turn_attachments(
                     staged_path: nexum_core::security::strip_windows_verbatim_prefix(canon_path)
                         .to_string_lossy()
                         .into_owned(),
-                    mime_type: None,
+                    mime_type,
                     byte_length,
                 });
             }
@@ -1720,6 +1750,12 @@ fn validate_raw_host_attachment_path(raw: &str) -> Result<(), RpcError> {
             }
             Component::Normal(segment) => {
                 let seg_str = segment.to_string_lossy();
+                if seg_str.contains(':') {
+                    return Err(RpcError::new(
+                        ErrorCode::PathDenied,
+                        "alternate data streams are denied",
+                    ));
+                }
                 let stem_upper = seg_str
                     .split('.')
                     .next()

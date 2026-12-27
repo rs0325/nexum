@@ -1146,6 +1146,50 @@ describe("AgentSessionPanel", () => {
     await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("添付できませんでした（notes.txt）: disk full"));
   });
 
+  it("ヘッダからのファイルドロップでパネルに案内を表示し、一度だけ添付する", async () => {
+    const { callsOf } = await mount("claude-cli", {
+      handlers: {
+        "session.stage_attachment": () => ({
+          attachment_id: "a", kind: "text_file", staged_path: "/data/note.txt", display_name: "note.txt", byte_length: 4,
+        }),
+      },
+    });
+    const header = document.querySelector(".agent-header")!;
+    const dataTransfer = { types: ["Files"], files: [new File(["memo"], "note.txt", { type: "text/plain" })] };
+    fireEvent.dragEnter(header, { dataTransfer });
+    expect(screen.getByText("ファイルをドロップして添付").parentElement).toBe(header.parentElement);
+    fireEvent.drop(header, { dataTransfer });
+    expect(screen.queryByText("ファイルをドロップして添付")).toBeNull();
+    await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(1));
+    expect(screen.getByText("note.txt")).toBeTruthy();
+  });
+
+  it("デスクトップの画像参照にドロップ時のサイズとプレビューを表示する", async () => {
+    let emit!: Parameters<NonNullable<typeof window.__NEXUM_FILE_DROP__>["onDropEvent"]>[0];
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = vi.fn(() => "blob:shot");
+      static revokeObjectURL = vi.fn();
+    });
+    window.__NEXUM_FILE_DROP__ = {
+      onDropEvent: (listener) => {
+        emit = listener;
+        return () => {};
+      },
+    };
+    try {
+      const { callsOf } = await mount("claude-cli", {
+        handlers: { "fs.preview_image": () => ({ mime_type: "image/png", data_base64: "AQ==", byte_length: 1 }) },
+      });
+      act(() => emit({ phase: "drop", items: [{ path: "/w/shot.png", name: "shot.png", isDirectory: false, byteLength: 123 }] }));
+      expect(screen.getByText("123 B")).toBeTruthy();
+      await waitFor(() => expect(document.querySelector("img.nx-attachment-thumb")?.getAttribute("src")).toBe("blob:shot"));
+      expect(callsOf("fs.preview_image")).toEqual([{ session_id: "s1", workspace_id: "w1", path: "/w/shot.png" }]);
+      expect(callsOf("session.stage_attachment")).toEqual([]);
+    } finally {
+      delete window.__NEXUM_FILE_DROP__;
+    }
+  });
+
   it("ファイル添付とクリップボード画像をステージングし、送信に添付して成功時に添付を空にする", async () => {
     const { prompt, callsOf } = await mount("claude-cli", {
       handlers: {

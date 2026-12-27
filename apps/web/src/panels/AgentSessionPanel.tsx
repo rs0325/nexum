@@ -108,7 +108,7 @@ import {
   resolveEffectiveSessionModelEffort,
 } from "../model-meta/modelMeta";
 import { RichMessageView } from "../rich-message";
-import { LocalImagePreview, VIDEO_PATH } from "../rich-message/LocalImagePreview";
+import { LocalImagePreview, mediaBlob, VIDEO_PATH } from "../rich-message/LocalImagePreview";
 import { classifyImageSource, copyToClipboard } from "../rich-message/clipboardFormatters";
 import { LinkActionContext, UserMessageBody, type LinkActionContextValue } from "../rich-message/RichMessageView";
 import { COMPACT, measure } from "../rich-message/messageWindow";
@@ -1904,12 +1904,26 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
           ],
     [peerSession, workspaces, worktreesByWorkspace, localWorkingDir, localWorktreePath],
   );
+  const previewImage = useCallback<PreviewImage>(
+    (path) => connection.callRpc("fs.preview_image", { workspace_id: workspaceId ?? "", session_id: sessionId, path }),
+    [connection, workspaceId, sessionId],
+  );
   const { desktopDragActive } = useDesktopComposerFileDrop({
     sessionId,
     allowedRoots,
     onAddHostPaths: (inputs: HostPathAttachmentInput[]) => {
       for (const input of inputs) {
-        addAttachment({ id: newId(), kind: input.kind, displayName: lastSegment(input.path), hostPath: input.path });
+        const id = newId();
+        addAttachment({ id, kind: input.kind, displayName: lastSegment(input.path), hostPath: input.path, byteLength: input.byteLength });
+        if (input.kind === "image") {
+          void previewImage(input.path)
+            .then(({ mime_type, data_base64 }) => {
+              if (!mime_type.startsWith("image/")) return;
+              const previewUrl = URL.createObjectURL(mediaBlob(data_base64, mime_type));
+              updateSessionAttachment(sessionId, id, { previewUrl, mimeType: mime_type });
+            })
+            .catch(() => undefined); // プレビューを取得できなくても添付は維持する。
+        }
       }
     },
     onAddFiles: addFiles,
@@ -1919,10 +1933,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     onFileSizeExceeded: reportTooLarge,
   });
 
-  const previewImage = useCallback<PreviewImage>(
-    (path) => connection.callRpc("fs.preview_image", { workspace_id: workspaceId ?? "", session_id: sessionId, path }),
-    [connection, workspaceId, sessionId],
-  );
   const editPrompt = useCallback(
     (text: string) => {
       setPrompt(text);
@@ -2413,10 +2423,11 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const voiceLabel = !voice.supported ? t("composer.voiceUnsupported") : t(voice.listening ? "composer.voiceStop" : "composer.voiceStart");
 
   return (
-    <div className="agent-panel" data-session-id={sessionId} onFocusCapture={() =>
+    <div className="agent-panel" data-session-id={sessionId} {...dropHandlers} onFocusCapture={() =>
         void glossary.setContext({ workspaceId: glossaryWorkspaceId ?? null, projectId: glossaryProjectId, sessionId: glossarySessionId })
       }
     >
+      {(dragActive || desktopDragActive) && <div className="agent-drop-overlay">{t("composer.dropOverlay")}</div>}
       <header className="agent-header">
         <span className="tone-dot" data-tone={tone} />
         <ModelIcon model={headerModelId} provider={headerProviderId} driverId={session.driver_id} size={18} />
@@ -2626,7 +2637,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
         </Suspense>
       )}
 
-      <div className="composer" data-composer-session-id={sessionId} {...dropHandlers}>
+      <div className="composer" data-composer-session-id={sessionId}>
         {readOnly && (
           <p className="inline-notice" role="note">
             {t("agent.readOnlyImport")}
