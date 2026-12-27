@@ -59,10 +59,12 @@ import { PermissionModePicker } from "../composer/PermissionModePicker";
 import { PromptAutocompletePopover, type PromptAutocompleteHandle } from "../composer/PromptAutocompletePopover";
 import { PromptQueueBar } from "../composer/PromptQueueBar";
 import { useActiveQueueItemId } from "../composer/promptQueueRunner";
-import { setComposerInputMode, usePromptSettings } from "../composer/promptSettingsStore";
+import { setComposerInputMode, usePromptSettings, type MessageViewMode } from "../composer/promptSettingsStore";
 import { useVoiceInput } from "../composer/useVoiceInput";
 import { Collapsible } from "../components/Collapsible";
+import type { ContextMenuItem } from "../components/ContextMenu";
 import { Icon } from "../components/icons";
+import { buildSelectionMenuItems, captureSelectionGlossary } from "../components/SelectionContextMenu";
 import { ModelIcon } from "../components/ModelIcon";
 import { isBlockingPendingAttention, sessionTone } from "../components/sessionTone";
 import { formatDuration, useNow } from "../components/Sidebar";
@@ -109,7 +111,7 @@ import {
 } from "../model-meta/modelMeta";
 import { RichMessageView } from "../rich-message";
 import { LocalImagePreview, mediaBlob, VIDEO_PATH } from "../rich-message/LocalImagePreview";
-import { classifyImageSource, copyToClipboard } from "../rich-message/clipboardFormatters";
+import { classifyImageSource, copyToClipboard, markdownToPlainText } from "../rich-message/clipboardFormatters";
 import { FileChipLink, LinkActionContext, useLinkMenu, UserMessageBody, type LinkActionContextValue } from "../rich-message/RichMessageView";
 import { COMPACT, measure } from "../rich-message/messageWindow";
 import type { PaneActions, SessionLinkScope, SessionShellActions } from "../views/dockTypes";
@@ -596,7 +598,58 @@ function useCollapseState(command: CollapseCommand | undefined, initialOpen = tr
   return [open, setOpen] as const;
 }
 
-/** 送信済みのユーザープロンプト。原文のコピーと、コンポーザへ戻して編集・再送信する操作を持つ。 */
+type RegisterTerm = (term: string, contextExcerpt: string) => void;
+
+function useMessageCard(
+  initialOpen: boolean,
+  command: CollapseCommand | undefined,
+  register: RegisterTerm,
+  body: string | TurnSegment[],
+) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useCollapseState(command, initialOpen);
+  const [override, setMode] = useState<MessageViewMode>();
+  const settings = usePromptSettings();
+  const mode = override ?? (typeof body === "string" ? "preview" : settings.defaultMessageViewMode);
+  const { fileHandlers, openMenu, overlay } = useLinkMenu(useContext(LinkActionContext));
+
+  function onContextMenu(event: React.MouseEvent<HTMLDivElement>) {
+    if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
+    if (event.defaultPrevented) return;
+    if (event.target instanceof HTMLElement && event.target.isContentEditable) return;
+    if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return;
+    const items: ContextMenuItem[] = [];
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(event.currentTarget)) {
+      const text = selection.toString();
+      const timeline = event.currentTarget.closest<HTMLElement>(".timeline");
+      if (text.trim() && timeline) {
+        const candidate = captureSelectionGlossary(selection, timeline, t);
+        items.push(...buildSelectionMenuItems(text, candidate, register, t), { type: "separator", id: "selection-sep" });
+      }
+    }
+    const markdown = typeof body === "string" ? body
+      : body.filter((part) => part.kind === "text").map((part) => part.text).join("\n\n");
+    const disabled = !markdown.trim();
+    openMenu(event, [
+      ...items,
+      {
+        id: "mode",
+        label: t(mode === "preview" ? "richMessage.showRaw" : "richMessage.showPreview"),
+        onSelect: () => {
+          setMode(mode === "preview" ? "raw" : "preview");
+          setOpen(true);
+        },
+      },
+      { id: "markdown", label: t("richMessage.copyMarkdown"), disabled, onSelect: () => void copyToClipboard(markdown) },
+      { id: "text", label: t("richMessage.copyText"), disabled, onSelect: () => void copyToClipboard(markdownToPlainText(markdown)) },
+      { type: "separator", id: "collapse-sep" },
+      { id: "collapse", label: t(open ? "richMessage.collapse" : "richMessage.expand"), onSelect: () => setOpen(!open) },
+    ]);
+  }
+  return { open, setOpen, mode, onContextMenu, fileHandlers, overlay };
+}
+
 function pendingAttachment(item: ComposerAttachmentItem): StagedAttachment {
   return {
     attachment_id: item.stagedId ?? item.id,
@@ -614,6 +667,7 @@ function UserMessage({
   text,
   editDisabled,
   onEdit,
+  register,
   collapseCommand,
   initialOpen = true,
 }: {
@@ -622,12 +676,13 @@ function UserMessage({
   text: string;
   editDisabled: boolean;
   onEdit: (text: string) => void;
+  register: RegisterTerm;
   collapseCommand?: CollapseCommand;
   initialOpen?: boolean;
 }) {
   const { t } = useTranslation();
-  const { fileHandlers, overlay } = useLinkMenu(useContext(LinkActionContext));
-  const [open, setOpen] = useCollapseState(collapseCommand, initialOpen);
+  const { open, setOpen, mode, onContextMenu, fileHandlers, overlay } =
+    useMessageCard(initialOpen, collapseCommand, register, text);
   const bodyId = useId();
   const [copied, setCopied] = useState<boolean | null>(null);
   useEffect(() => {
@@ -640,7 +695,7 @@ function UserMessage({
   const preview = open ? "" : toOneLinePreview(hasText ? text : attachmentNames);
   const previewId = `${bodyId}-preview`;
   return (
-    <div className="message" data-role="user" data-collapsed={open ? undefined : "true"}>
+    <div className="message" data-role="user" data-collapsed={open ? undefined : "true"} onContextMenu={onContextMenu}>
       <div className="message-header">
         <button
           type="button"
@@ -689,7 +744,7 @@ function UserMessage({
         )}
       </div>
       <Collapsible open={open} id={bodyId} lazy>
-        {hasText && <UserMessageBody text={text} />}
+        {hasText && <UserMessageBody text={text} mode={mode} previewImage={previewImage} />}
         {!!attachments?.length && (
           <div className="message-attachments">
             {attachments.map((file) => {
@@ -1001,6 +1056,7 @@ interface TurnProps {
   previewImage: PreviewImage;
   editDisabled: boolean;
   onEditPrompt: (text: string) => void;
+  register: RegisterTerm;
   /** 一括開閉の指示。ストリーミング中の再描画を避けるため、一括操作時だけ参照を変える。 */
   collapseCommand?: CollapseCommand;
   /** マウント時の初期開閉状態。一括折りたたみ中に後から展開された過去ターンは `false` にする。 */
@@ -1012,6 +1068,7 @@ interface TurnProps {
  * ターン全体の状態（実行中・使用量・終了理由・要対応）は `isLastEpoch` の区間だけが示す。
  */
 function AssistantMessage({
+  register,
   turn,
   epoch,
   isLastEpoch,
@@ -1025,10 +1082,10 @@ function AssistantMessage({
   initialOpen = true,
 }: Omit<TurnProps, "editDisabled" | "onEditPrompt" | "pendingSteers"> & { epoch: TurnEpoch; isLastEpoch: boolean }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useCollapseState(collapseCommand, initialOpen);
   const bodyId = useId();
   const previewId = `${bodyId}-preview`;
   const segments = groupTurnParts(epoch.parts);
+  const { open, setOpen, mode, onContextMenu, overlay } = useMessageCard(initialOpen, collapseCommand, register, segments);
   const createAnnotator = useMemo(
     () => annotation ? () => createInlineAnnotator(annotation) : undefined,
     [annotation],
@@ -1063,7 +1120,8 @@ function AssistantMessage({
     }
   }
   return (
-    <div className="message" data-role="assistant" data-collapsed={open ? undefined : "true"}>
+    <div className="message" data-role="assistant" data-collapsed={open ? undefined : "true"} onContextMenu={onContextMenu}>
+      {overlay}
       <div className="message-header">
         <button
           type="button"
@@ -1099,6 +1157,8 @@ function AssistantMessage({
               <RichMessageView
                 key={segment.index}
                 text={segment.text}
+                mode={mode}
+                showToolbar={false}
                 running={effectiveTurnRunning && last}
                 createAnnotator={createAnnotator}
                 compact={position < compactBefore}
@@ -1167,6 +1227,7 @@ const Turn = memo(function Turn({
   previewImage,
   editDisabled,
   onEditPrompt,
+  register,
   collapseCommand,
   initialOpen = true,
 }: TurnProps) {
@@ -1190,6 +1251,7 @@ const Turn = memo(function Turn({
                 previewImage={previewImage}
                 editDisabled={editDisabled}
                 onEdit={onEditPrompt}
+                register={register}
                 collapseCommand={collapseCommand}
                 initialOpen={epochOpen}
               />
@@ -1198,6 +1260,7 @@ const Turn = memo(function Turn({
               <AssistantMessage
                 turn={turn}
                 epoch={epoch}
+                register={register}
                 isLastEpoch={index === lastEpoch}
                 turnLive={turnLive}
                 runningStartedAtMs={runningStartedAtMs}
@@ -2601,6 +2664,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                     previewImage={previewImage}
                     editDisabled={composerDisabled}
                     onEditPrompt={editPrompt}
+                    register={registerGlossaryTerm}
                     collapseCommand={activeCollapseCommand}
                     initialOpen={
                       !(allCollapsed && remoteOlderCount + localHiddenCount + localIndex < activeCollapseCommand.collapsedUpTo)
@@ -2619,6 +2683,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                   previewImage={previewImage}
                   editDisabled={composerDisabled}
                   onEditPrompt={editPrompt}
+                  register={registerGlossaryTerm}
                 />
               )}
             </>

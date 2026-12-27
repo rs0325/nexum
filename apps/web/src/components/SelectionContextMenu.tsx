@@ -47,14 +47,29 @@ export interface SelectionContextMenuProps {
   onClose: () => void;
 }
 
+export function buildSelectionMenuItems(
+  text: string,
+  glossary: SelectionGlossaryCandidate | null,
+  onRegister: (term: string, contextExcerpt: string) => void,
+  t: SelectionTranslateFn,
+): ContextMenuItem[] {
+  const items: ContextMenuItem[] = [
+    { id: "copy", label: t("glossarySelection.copySelection"), icon: "copy", onSelect: () => void copyToClipboard(text) },
+  ];
+  if (glossary) {
+    items.push({
+      id: "register-glossary", label: glossary.label, icon: "book",
+      onSelect: () => onRegister(glossary.term, glossary.contextExcerpt),
+    });
+  }
+  return items;
+}
+
 /** 非入力領域で選択テキストを右クリックしたときのアプリ独自メニュー（遅延チャンク）。 */
 export default function SelectionContextMenu({ x, y, text, glossary, onRegister, onClose }: SelectionContextMenuProps) {
   const { t } = useTranslation();
   const items = useMemo<ContextMenuItem[]>(
-    () => [
-      { id: "copy", label: t("glossarySelection.copySelection"), icon: "copy", onSelect: () => void copyToClipboard(text) },
-      ...(glossary ? [{ id: "register-glossary", label: glossary.label, icon: "book" as const, onSelect: onRegister }] : []),
-    ],
+    () => buildSelectionMenuItems(text, glossary, onRegister, t),
     [t, text, glossary, onRegister],
   );
   return <ContextMenu open x={x} y={y} items={items} onClose={onClose} />;

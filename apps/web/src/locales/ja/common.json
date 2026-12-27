@@ -1300,6 +1300,10 @@
   "richMessage": {
     "previewMode": "プレビュー",
     "rawMode": "生テキスト",
+    "showRaw": "生テキスト表示",
+    "showPreview": "プレビュー表示",
+    "collapse": "折りたたむ",
+    "expand": "展開する",
     "copyMarkdown": "Markdown コピー",
     "copyText": "テキストコピー",
     "copyCsv": "CSV コピー",
