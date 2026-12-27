@@ -47,6 +47,27 @@ export function validateExternalUrl(raw: string): string | null {
   return parsed.href;
 }
 
+/** メニュー表示用。起動時はホスト側で実体の拡張子を再検証する。 */
+export function isExecutablePath(path: string, platform = desktopPlatform(), directory?: boolean): boolean {
+  const extensions = {
+    windows: ["exe", "bat", "cmd", "ps1"],
+    macos: ["sh", "bash", "zsh", "command", "app"],
+    linux: ["sh", "bash", "zsh", "appimage"],
+  };
+  const ext = /[^/\\]\.([a-z0-9]+)$/i.exec(path)?.[1];
+  if (directory !== undefined && directory !== (ext?.toLowerCase() === "app")) return false;
+  return Boolean(platform && ext && extensions[platform].includes(ext.toLowerCase()));
+}
+
+/** ホスト側で実体パスと作業フォルダを確認し、承認時に起動する。 */
+export async function executeFile(scope: DesktopFileScope): Promise<void> {
+  return requireBridge().executeFile(scope);
+}
+
+export async function copyFileToClipboard(scope: DesktopFileScope): Promise<void> {
+  return requireBridge().copyFileToClipboard(scope);
+}
+
 /** ホスト上の外部エディタを検出する。ブラウザ・PWA では空配列。 */
 export async function detectEditors(): Promise<DetectedEditorInfo[]> {
   const value = bridge();

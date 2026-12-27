@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! 外部エディタ検出・起動、エクスプローラー表示、外部 URL およびローカル HTML 起動コマンド。
 //!
-//! すべての外部起動はシェル（`cmd.exe` / `powershell` / `sh`）を一切経由せず、
+//! 外部起動時はコマンド文字列を組み立てず、
 //! ホワイトリスト・ローカルパス安全検証（UNC / デバイス名前空間 / ADS / 予約デバイス名 / 引数インジェクション遮断）・
 //! URL スキーム検証を通過した対象のみを直接起動する。
 
@@ -14,6 +14,7 @@ use nexum_contracts::{ExecutionTarget, SessionListParams, SessionListResult, Wor
 use nexum_core::security::{path_is_within, strip_windows_verbatim_prefix};
 use serde::{Deserialize, Serialize};
 use tauri::{State, Webview};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 use crate::daemon;
 use crate::state::AppRuntimeState;
@@ -1403,4 +1404,232 @@ pub async fn desktop_open_local_html_in_browser(
     })
     .await
     .map_err(|err| format!("open local HTML task failed: {err}"))?
+}
+
+/// 実体パスに対して内部データとその親フォルダの持ち出しを禁止する。
+pub fn validate_file_action_target(target: &Path, data_dir: &Path) -> Result<(), String> {
+    let data = fs::canonicalize(data_dir)
+        .map_err(|_| "path_denied: データディレクトリを確認できません".to_owned())?;
+    if path_is_within(&data, target)
+        || (path_is_within(target, &data)
+            && !["attachments", "scratch", "worktrees"]
+                .iter()
+                .any(|name| path_is_within(target, &data.join(name))))
+    {
+        return Err("path_denied: 内部データは操作できません".to_owned());
+    }
+    Ok(())
+}
+
+/// 正規化済みの実体がホスト OS で実行を許可されたファイルか判定する。
+pub fn is_execution_target(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    if cfg!(target_os = "macos") && ext == "app" {
+        return path.is_dir();
+    }
+    path.is_file()
+        && match std::env::consts::OS {
+            "windows" => matches!(ext.as_str(), "exe" | "bat" | "cmd" | "ps1"),
+            "macos" => matches!(ext.as_str(), "sh" | "bash" | "zsh" | "command"),
+            "linux" => matches!(ext.as_str(), "sh" | "bash" | "zsh" | "appimage"),
+            _ => false,
+        }
+}
+
+pub(crate) async fn file_action_path(
+    webview: &Webview,
+    state: &AppRuntimeState,
+    workspace_id: String,
+    session_id: Option<String>,
+    path: String,
+) -> Result<PathBuf, String> {
+    ensure_authorized_main_webview(webview).map_err(|err| format!("permission_denied: {err}"))?;
+    validate_scope_id(&workspace_id, "workspaceId")?;
+    if let Some(sid) = &session_id {
+        validate_scope_id(sid, "sessionId")?;
+    }
+    let scope = resolve_workspace_scope(state, &workspace_id, session_id.as_deref()).await?;
+    if session_id.is_some() && scope.session_working_dir.is_none() {
+        return Err("path_denied: リモートセッションのパスは操作できません".to_owned());
+    }
+    let data_dir = state.data_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let target = resolve_and_validate_workspace_path_with_scope(
+            &path,
+            &WorkspacePathScope {
+                workspace_id: &workspace_id,
+                workspace_root: &scope.workspace_root,
+                is_scratch_workspace: false,
+                session_id: session_id.as_deref(),
+                session_working_dir: scope.session_working_dir.as_deref(),
+                registered_worktrees: &[],
+                data_dir: &data_dir,
+            },
+        )?;
+        validate_file_action_target(&target, &data_dir)?;
+        Ok(target)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+/// 実体パスと作業フォルダをネイティブダイアログで確認し、承認時だけ起動する。
+#[tauri::command]
+pub async fn desktop_execute_file(
+    webview: Webview,
+    state: State<'_, AppRuntimeState>,
+    workspace_id: String,
+    session_id: Option<String>,
+    path: String,
+) -> Result<(), String> {
+    let target = file_action_path(&webview, state.inner(), workspace_id, session_id, path).await?;
+    if !is_execution_target(&target) {
+        return Err("path_denied: 実行対象外です".to_owned());
+    }
+    let parent = target
+        .parent()
+        .ok_or("path_denied: 作業フォルダがありません")?
+        .to_owned();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let window = webview.window();
+    window
+        .dialog()
+        .message(format!(
+            "実行対象パス / File to run\n{}\n\n作業フォルダ / Working directory\n{}",
+            target.display(),
+            parent.display()
+        ))
+        .parent(&window)
+        .title("このファイルを実行しますか？ / Run this file?")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "実行 / Run".into(),
+            "キャンセル / Cancel".into(),
+        ))
+        .show(move |approved| {
+            let _ = tx.send(approved);
+        });
+    let approved = rx.await.map_err(|err| err.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let Some(mut command) = confirmed_command(&target, approved)? else {
+            return Ok(());
+        };
+        let mut child = command
+            .current_dir(parent)
+            .spawn()
+            .map_err(|err| err.to_string())?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+fn confirmed_command(target: &Path, approved: bool) -> Result<Option<Command>, String> {
+    if !approved {
+        return Ok(None);
+    }
+    if resolve_canonical_local_target(target)? != target || !is_execution_target(target) {
+        return Err("path_denied: 実行対象が変更されました".to_owned());
+    }
+    let ext = target
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    execution_command(target, &ext).map(Some)
+}
+
+#[cfg(windows)]
+fn execution_command(path: &Path, ext: &str) -> Result<Command, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x10;
+
+    let mut command = if ext == "ps1" {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let mut ps = Command::new(
+            PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        );
+        ps.args(["-NoLogo", "-NoProfile", "-File"]).arg(path);
+        ps
+    } else {
+        Command::new(path)
+    };
+    if ext != "exe" {
+        command.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    Ok(command)
+}
+
+#[cfg(target_os = "macos")]
+fn execution_command(path: &Path, ext: &str) -> Result<Command, String> {
+    if ext == "app" {
+        let mut command = Command::new("/usr/bin/open");
+        command.arg(path);
+        return Ok(command);
+    }
+    // パスは AppleScript のソースに埋め込まず、Terminal に渡す時点で個別に引用する。
+    const SCRIPT: &str = r#"on run argv
+    set folderPath to quoted form of (item 1 of argv)
+    set filePath to quoted form of (item 2 of argv)
+    tell application "Terminal"
+        do script ("cd " & folderPath & " && " & filePath)
+        activate
+    end tell
+end run"#;
+    let mut command = Command::new("/usr/bin/osascript");
+    command
+        .args(["-e", SCRIPT])
+        .arg(path.parent().ok_or("作業フォルダがありません")?)
+        .arg(path);
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn execution_command(path: &Path, ext: &str) -> Result<Command, String> {
+    if ext == "appimage" {
+        return Ok(Command::new(path));
+    }
+    for (name, flag) in [
+        ("x-terminal-emulator", "-e"),
+        ("gnome-terminal", "--"),
+        ("konsole", "-e"),
+        ("xfce4-terminal", "-x"),
+        ("xterm", "-e"),
+    ] {
+        if let Some(bin) = find_unix_executable_in_path(&[name]).filter(|p| p.is_absolute()) {
+            let mut command = Command::new(bin);
+            command.arg(flag).arg(format!("/bin/{ext}")).arg(path);
+            return Ok(command);
+        }
+    }
+    Err("端末エミュレータが見つかりません".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_requires_approval_and_rechecks_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) {
+            "run.ps1"
+        } else if cfg!(target_os = "macos") {
+            "run.sh"
+        } else {
+            "run.AppImage"
+        };
+        let path = dir.path().join(name);
+        fs::write(&path, []).unwrap();
+        let target = resolve_canonical_local_target(&path).unwrap();
+        assert!(confirmed_command(&target, false).unwrap().is_none());
+        assert!(confirmed_command(&target, true).unwrap().is_some());
+        fs::remove_file(&path).unwrap();
+        assert!(confirmed_command(&target, true).is_err());
+    }
 }

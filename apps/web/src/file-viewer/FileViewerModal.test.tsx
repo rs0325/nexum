@@ -92,15 +92,17 @@ function renderViewer(path: string, extra: Partial<Parameters<typeof FileViewerM
   return { ...utils, rpc, onClose };
 }
 
-function installDesktop() {
+function installDesktop(platform: NexumDesktopShellBridge["platform"] = "windows") {
   const bridge = {
-    platform: "windows" as const,
+    platform,
     detectEditors: vi.fn(async () => [
       { kind: "vscode" as const, displayName: "VS Code", available: true },
       { kind: "intellij" as const, displayName: "IntelliJ IDEA", available: true },
       { kind: "zed" as const, displayName: "Zed", available: false },
     ]),
     openFileWith: vi.fn(async () => undefined),
+    executeFile: vi.fn(async () => undefined),
+    copyFileToClipboard: vi.fn(async () => undefined),
     revealInExplorer: vi.fn(async () => undefined),
     openExternalUrl: vi.fn(async () => undefined),
     openLocalHtmlInBrowser: vi.fn(async () => undefined),
@@ -423,6 +425,57 @@ describe("FileViewerModal", () => {
     expect(rpc).toHaveBeenCalledWith("fs.read_file", expect.objectContaining({ include_binary_base64: true }));
   });
 
+  it("フォルダの右クリックではファイル専用の操作を隠し、実体をコピーできる", async () => {
+    const bridge = installDesktop();
+    renderViewer("/repo/docs/review/answers.txt");
+    const tree = await findTree();
+    fireEvent.contextMenu(await within(tree).findByText("src"));
+    const menu = within(screen.getByRole("menu"));
+    expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "エクスプローラーで表示", "ファイルのコピー", "ファイル名コピー", "相対パスをコピー", "フルパスをコピー",
+    ]);
+    fireEvent.click(menu.getByText("ファイルのコピー"));
+    expect(bridge.copyFileToClipboard).toHaveBeenCalledWith({ workspaceId: "ws-1", sessionId: "sess-1", path: "/repo/src" });
+  });
+
+  it("SSH セッションでは実行と実体コピーを無効にし、名前はコピーできる", async () => {
+    installDesktop();
+    const path = "/repo/remote.exe";
+    renderViewer(path, { remoteSession: true }, makeRpc({ [path]: file(path) }));
+    fireEvent.contextMenu(await screen.findByRole("tab", { name: /remote.exe/ }));
+    const disabled = (name: string) => (screen.getByRole("menuitem", { name }) as HTMLButtonElement).disabled;
+    expect(disabled("実行")).toBe(true);
+    expect(disabled("ファイルのコピー")).toBe(true);
+    expect(disabled("ファイル名コピー")).toBe(false);
+  });
+
+  it("タブの実行は確認と起動を一度だけホストに依頼する", async () => {
+    const bridge = installDesktop();
+    const path = "/repo/start.PS1";
+    renderViewer(path, {}, makeRpc({ [path]: file(path) }));
+    fireEvent.contextMenu(await screen.findByRole("tab", { name: /start.PS1/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "実行" }));
+    expect(bridge.executeFile).toHaveBeenCalledTimes(1);
+    expect(bridge.executeFile).toHaveBeenCalledWith({ workspaceId: "ws-1", sessionId: "sess-1", path });
+  });
+
+  it("macOS のツリーでは .app バンドルだけが実行できるフォルダになる", async () => {
+    const bridge = installDesktop("macos");
+    const path = "/repo/Example.APP";
+    const dirs = { [ROOT]: [entry(path, "directory"), entry("/repo/tools.sh", "directory"), entry("/repo/file.app", "file")] };
+    renderViewer("/repo/docs/review/answers.txt", {}, makeRpc({}, dirs));
+    const tree = within(await findTree());
+    for (const name of ["tools.sh", "file.app"]) {
+      fireEvent.contextMenu(await tree.findByText(name));
+      expect(screen.queryByRole("menuitem", { name: "実行" })).toBeNull();
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
+    fireEvent.contextMenu(await tree.findByText("Example.APP"));
+    expect(screen.queryByRole("menuitem", { name: "ダウンロード" })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "実行" }));
+    expect(bridge.executeFile).toHaveBeenCalledWith({ workspaceId: "ws-1", sessionId: "sess-1", path });
+  });
+
   it("ツリーの右クリックでファイルメニューを開き、Escape はドロップダウン→モーダルの順に閉じる", async () => {
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
@@ -434,6 +487,8 @@ describe("FileViewerModal", () => {
       "VS Code で開く",
       "エクスプローラーで表示",
       "ダウンロード",
+      "ファイルのコピー",
+      "ファイル名コピー",
       "相対パスをコピー",
       "フルパスをコピー",
       "統合ブラウザーで開く",

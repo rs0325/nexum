@@ -205,7 +205,7 @@ export function FileTreePane({
             style={{ paddingLeft: depth * 14 + 6 }}
             title={entry.relative_path}
             onClick={() => (directory ? toggle(entry) : onOpenFile(entry.path))}
-            onContextMenu={directory || !onEntryContextMenu ? undefined : (event) => onEntryContextMenu(event, entry)}
+            onContextMenu={onEntryContextMenu && ((event) => onEntryContextMenu(event, entry))}
           >
             <span className="fv-tree-chevron" aria-hidden="true">
               {directory && <Icon name={open ? "chevronDown" : "chevronRight"} />}

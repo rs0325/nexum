@@ -1736,6 +1736,11 @@
     "revealInFileManager": "ファイルマネージャーで表示",
     "download": "ダウンロード",
     "copyRelativePath": "相対パスをコピー",
+    "execute": "実行",
+    "executeFailed": "ファイルを実行できませんでした。",
+    "copyFailed": "クリップボードにコピーできませんでした。",
+    "copyFile": "ファイルのコピー",
+    "copyName": "ファイル名コピー",
     "copyFullPath": "フルパスをコピー"
   },
   "splitPane": {

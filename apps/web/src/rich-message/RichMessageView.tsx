@@ -26,8 +26,11 @@ import type { RpcCaller } from "../daemon-client";
 import { formatUserErrorMessage } from "../errors/formatUserError";
 import { HighlightedCodeBlock } from "../syntax/syntaxHighlighter";
 import {
+  copyFileToClipboard,
   desktopPlatform,
   downloadWorkspaceFile,
+  executeFile,
+  isExecutablePath,
   isDesktopShellAvailable,
   openExternalUrl,
   openFileWith,
@@ -36,6 +39,7 @@ import {
 } from "../desktop-shell";
 import { classifyFileKind } from "../file-viewer/fileKind";
 import {
+  baseName,
   detectFilePathText,
   isHtmlPath,
   parseLinkTarget,
@@ -123,6 +127,7 @@ export interface LinkActionContextValue {
   /** 相対パス解決・相対パスコピーの基準となるワークスペース / Worktree ルート。 */
   workspaceRoot?: string;
   sessionId?: string;
+  remoteSession?: boolean;
   /** ファイルパスに応じて同一実行先の別登録済みワークスペースへスコープを自動解決する。 */
   resolveFileScope?: (path: string) => { workspaceId: string; sessionId?: string; workspaceRoot?: string };
   /** ファイル参照の左クリック（インアプリファイルビューア起動）。 */
@@ -136,7 +141,7 @@ export interface LinkActionContextValue {
 /** 未提供時、リンクは従来どおり新規タブ・コピー専用チップとして動作する。 */
 export const LinkActionContext = createContext<LinkActionContextValue | null>(null);
 
-type ReportError = (error: unknown) => void;
+type ReportError = (error: unknown, fallbackKey?: string) => void;
 
 function revealLabel(t: TFunction): string {
   const platform = desktopPlatform();
@@ -183,9 +188,9 @@ function isSessionScratchRelativePath(rawPath: string, sessionId?: string): bool
   return normalized.startsWith(`scratch/${sessionId}/`) || normalized.startsWith(`scratch/${safeSession}/`);
 }
 
-/** ファイル右クリックメニュー（外部エディタ / 表示 / DL / パスコピー、HTML のみブラウザー表示を追加）。 */
+/** 本文リンク、ツリー、タブの共通ファイルメニュー。 */
 export function buildFileMenuItems(
-  target: FileLinkTarget,
+  target: FileLinkTarget & { directory?: boolean },
   ctx: LinkActionContextValue,
   t: TFunction,
   report: ReportError,
@@ -199,7 +204,7 @@ export function buildFileMenuItems(
     : null;
   const fullPath = normalizedScratch ?? resolveWorkspacePath(target.path, workspaceRoot);
   // ピアのファイルは自端末に無いため、外部エディタ・エクスプローラー・既定ブラウザーでは開かせない。
-  const desktopReady = isDesktopShellAvailable() && Boolean(workspaceId) && !isPeerScopedId(workspaceId);
+  const desktopReady = isDesktopShellAvailable() && Boolean(workspaceId) && !isPeerScopedId(workspaceId) && !ctx.remoteSession;
   const scope = workspaceId ? { workspaceId, ...(sessionId ? { sessionId } : {}), path: fullPath } : null;
   const items: ContextMenuItem[] = [
     {
@@ -241,6 +246,23 @@ export function buildFileMenuItems(
       },
     },
     {
+      id: "copy-file",
+      label: t("linkMenu.copyFile"),
+      icon: "copy",
+      disabled: !desktopReady,
+      onSelect: () => {
+        if (desktopReady && scope) void copyFileToClipboard(scope).catch((error) => report(error, "linkMenu.copyFailed"));
+      },
+    },
+    {
+      id: "copy-name",
+      label: t("linkMenu.copyName"),
+      icon: "copy",
+      onSelect: () => void copyToClipboard(baseName(target.path)).then((copied) => {
+        if (!copied) report(null, "linkMenu.copyFailed");
+      }),
+    },
+    {
       id: "copy-relative",
       label: t("linkMenu.copyRelativePath"),
       icon: "copy",
@@ -253,6 +275,15 @@ export function buildFileMenuItems(
       onSelect: () => void copyToClipboard(fullPath),
     },
   ];
+  if (scope && isExecutablePath(fullPath, desktopPlatform(), target.directory)) {
+    items.unshift({
+      id: "execute",
+      label: t("linkMenu.execute"),
+      disabled: !desktopReady,
+      onSelect: () => void executeFile(scope).catch((error) => report(error, "linkMenu.executeFailed")),
+    });
+  }
+  if (target.directory) return items.filter((item) => item.id !== "open-vscode" && item.id !== "download");
   if (isHtmlPath(target.path)) {
     items.push(
       { type: "separator", id: "html-sep" },
@@ -522,8 +553,8 @@ export const RichMessageView = memo(function RichMessageView({
   const [actionError, setActionError] = useState<string | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
 
-  const reportError = (error: unknown) => {
-    setActionError(formatUserErrorMessage(error));
+  const reportError = (error: unknown, fallbackKey?: string) => {
+    setActionError(formatUserErrorMessage(error, fallbackKey));
   };
 
   const openMenu = (event: ReactMouseEvent, items: ContextMenuItem[]) => {

@@ -2021,12 +2021,13 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       workspaceId,
       sessionId,
       workspaceRoot,
+      remoteSession: session?.target.kind === "ssh_lease",
       resolveFileScope,
       onOpenFile: (target) => shellActions.openFile(target, resolveFileScope(target.path)),
       onOpenUrl: shellActions.openUrl,
       onOpenHtmlInBrowser: (target) => shellActions.openLocalHtml(target, resolveFileScope(target.path)),
     };
-  }, [shellActions, connection, store, workspaceId, sessionId, workspaceRoot, fallbackWorkspaceRoot]);
+  }, [shellActions, connection, store, workspaceId, sessionId, workspaceRoot, fallbackWorkspaceRoot, session?.target.kind]);
   const registerGlossaryTerm = useCallback(
     (term: string, contextExcerpt: string) =>
       shellActions?.registerGlossaryTerm({

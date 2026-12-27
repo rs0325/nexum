@@ -810,13 +810,19 @@ describe("RichMessageView リンク操作（LinkActionContext）", () => {
     expect(ctx.onOpenUrl).toHaveBeenCalledWith("https://example.com/docs");
   });
 
-  it("ファイルの右クリックで 5 項目、HTML は 7 項目を出し、Web では外部アプリ操作を無効化する", async () => {
+  it("Web ではファイル名だけをコピーでき、実体のコピーと外部アプリ操作は無効になる", async () => {
     const { ctx } = renderWithContext();
+    fireEvent.contextMenu(screen.getByRole("button", { name: "設定" }));
+    expect((screen.getByRole("menuitem", { name: "ファイルのコピー" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("menuitem", { name: "ファイル名コピー" }));
+    await waitFor(() => expect(writeTextMock).toHaveBeenCalledWith("app.ts"));
     fireEvent.contextMenu(screen.getByRole("button", { name: "設定" }));
     expect(menuLabels()).toEqual([
       "VS Code で開く",
       "エクスプローラーで表示",
       "ダウンロード",
+      "ファイルのコピー",
+      "ファイル名コピー",
       "相対パスをコピー",
       "フルパスをコピー",
     ]);
@@ -830,6 +836,8 @@ describe("RichMessageView リンク操作（LinkActionContext）", () => {
       "VS Code で開く",
       "エクスプローラーで表示",
       "ダウンロード",
+      "ファイルのコピー",
+      "ファイル名コピー",
       "相対パスをコピー",
       "フルパスをコピー",
       "統合ブラウザーで開く",
@@ -894,6 +902,8 @@ describe("RichMessageView リンク操作（LinkActionContext）", () => {
     expect(disabled("VS Code で開く")).toBe(true);
     expect(disabled("Finder で表示")).toBe(true);
     expect(disabled("デフォルトブラウザーで開く")).toBe(true);
+    expect(disabled("ファイルのコピー")).toBe(true);
+    expect(disabled("ファイル名コピー")).toBe(false);
     expect(disabled("ダウンロード")).toBe(false);
     expect(disabled("統合ブラウザーで開く")).toBe(false);
   });

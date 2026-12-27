@@ -421,6 +421,8 @@ fn main() -> ExitCode {
             nexum_desktop::external_open::desktop_detect_editors,
             nexum_desktop::external_open::desktop_open_file_with,
             nexum_desktop::external_open::desktop_reveal_in_explorer,
+            nexum_desktop::external_open::desktop_execute_file,
+            nexum_desktop::os_clipboard::desktop_copy_file_to_clipboard,
             nexum_desktop::external_open::desktop_open_external_url,
             nexum_desktop::external_open::desktop_open_local_html_in_browser,
             nexum_desktop::drag_drop::desktop_read_dropped_file,
