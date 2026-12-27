@@ -117,6 +117,8 @@ export interface RichMessageViewProps {
   previewImage?: (path: string) => Promise<FsPreviewImageResult>;
   /** 初期表示モードの上書き（未指定時は `promptSettingsStore.defaultMessageViewMode` に連動）。 */
   defaultMode?: MessageViewMode;
+  /** 指定時は親が表示モードを管理する。 */
+  mode?: MessageViewMode;
   showToolbar?: boolean;
   className?: string;
 }
@@ -476,8 +478,8 @@ function GfmTableBlock({
 }
 
 function useMessageWindow(text: string, {
-  running = false, compact = false, raw = false, markdown = true,
-}: { running?: boolean; compact?: boolean; raw?: boolean; markdown?: boolean }) {
+  running = false, compact = false, raw = false,
+}: { running?: boolean; compact?: boolean; raw?: boolean }) {
   const [step, setStep] = useState(0);
   const initial = compact ? COMPACT : INITIAL;
   const view = useMemo(() => {
@@ -497,8 +499,8 @@ function useMessageWindow(text: string, {
         ) : <pre className="rm-raw-pre">{text}</pre>,
       };
     }
-    return { ...messageWindow(text, limit, running, markdown), plain: null };
-  }, [text, initial, step, running, raw, markdown]);
+    return { ...messageWindow(text, limit, running, true), plain: null };
+  }, [text, initial, step, running, raw]);
   const controls = view.chars > 0 && (
     <ExpansionControls chars={view.chars} lines={view.lines} step={step} setStep={setStep} />
   );
@@ -528,9 +530,8 @@ function ExpansionControls({ chars, lines, step, setStep }: {
   );
 }
 
-export function UserMessageBody({ text }: { text: string }) {
-  const view = useMessageWindow(text, { markdown: false });
-  return <><div className="message-body">{view.plain ?? view.body}</div>{view.controls}</>;
+export function UserMessageBody(props: Pick<RichMessageViewProps, "text" | "mode" | "previewImage">) {
+  return <RichMessageView {...props} defaultMode="preview" showToolbar={false} className="message-body" />;
 }
 
 export function useLinkMenu(linkActions: LinkActionContextValue | null) {
@@ -594,6 +595,7 @@ export const RichMessageView = memo(function RichMessageView({
   renderText,
   previewImage,
   defaultMode,
+  mode,
   showToolbar = true,
   className,
 }: RichMessageViewProps) {
@@ -620,7 +622,7 @@ export const RichMessageView = memo(function RichMessageView({
   };
 
   const activeMode: MessageViewMode =
-    modeOverride ?? defaultMode ?? promptSettings.defaultMessageViewMode;
+    mode ?? modeOverride ?? defaultMode ?? promptSettings.defaultMessageViewMode;
 
   const deferredText = useDeferredValue(text);
   const view = useMessageWindow(running ? deferredText : text, { running, compact, raw: activeMode === "raw" });
@@ -965,6 +967,7 @@ export const RichMessageView = memo(function RichMessageView({
             type="button"
             className="rm-action-btn"
             aria-pressed={activeMode === "raw"}
+            disabled={mode !== undefined}
             onClick={toggleMode}
           >
             <Icon name={activeMode === "preview" ? "code" : "eye"} />

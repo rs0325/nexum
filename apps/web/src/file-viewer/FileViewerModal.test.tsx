@@ -389,6 +389,7 @@ describe("FileViewerModal", () => {
     await screen.findByText("# Title");
     fireEvent.click(screen.getByRole("button", { name: "プレビュー" }));
     expect(await screen.findByRole("heading", { name: "Title" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "生テキスト" }).closest(".rm-toolbar")).toBeTruthy();
     // プレビュー内の相対リンクは Markdown ファイルのフォルダ基準で解決してタブで開く。
     fireEvent.click(screen.getByRole("button", { name: "鍵" }));
     await screen.findByText('{"a":1}');

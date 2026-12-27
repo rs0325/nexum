@@ -1300,6 +1300,10 @@
   "richMessage": {
     "previewMode": "Preview",
     "rawMode": "Raw",
+    "showRaw": "Show raw text",
+    "showPreview": "Show preview",
+    "collapse": "Collapse",
+    "expand": "Expand",
     "copyMarkdown": "Copy Markdown",
     "copyText": "Copy text",
     "copyCsv": "Copy CSV",

@@ -241,8 +241,101 @@ describe("AgentSessionPanel", () => {
     const assistant = await waitFor(() => document.querySelector<HTMLElement>('[data-role="assistant"]')!);
     expect(within(assistant).getByRole("heading", { name: "要約" })).toBeTruthy();
     expect(assistant.querySelector("strong")!.textContent).toBe("太字");
-    fireEvent.click(within(assistant).getByRole("button", { name: "生テキスト" }));
+    expect(document.querySelector(".message .rm-toolbar")).toBeNull();
+    fireEvent.contextMenu(assistant);
+    fireEvent.click(screen.getByRole("menuitem", { name: "生テキスト表示" }));
     expect(assistant.querySelector(".rm-raw-pre")!.textContent).toBe("## 要約\n\n- **太字** の項目");
+  });
+
+  it.each(["user", "assistant"])("%s の右クリックで本文のコピー、開閉、表示切替をカード単位で行う", async (role) => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    await mount("claude-cli", { events: [
+      persisted(1, { kind: "user_message", turn_id: "t1", content: "# 依頼" }),
+      HISTORY[1],
+      persisted(3, { kind: "text_delta", turn_id: "t1", delta: "**前半**" }),
+      persisted(4, { kind: "thought_delta", turn_id: "t1", delta: "作業" }),
+      persisted(5, { kind: "text_delta", turn_id: "t1", delta: "## 後半" }),
+      persisted(6, { kind: "turn_finished", turn_id: "t1", stop_reason: "completed" }),
+    ] });
+    const user = role === "user";
+    const heading = await screen.findByRole("heading", { name: user ? "依頼" : "後半" });
+    const card = heading.closest<HTMLElement>(".message")!;
+    const choose = (name: string) => {
+      fireEvent.contextMenu(card);
+      fireEvent.click(screen.getByRole("menuitem", { name }));
+    };
+    const parts = user ? ["# 依頼"] : ["**前半**", "## 後半"];
+    choose("Markdown コピー");
+    expect(writeText).toHaveBeenLastCalledWith(parts.join("\n\n"));
+    choose("テキストコピー");
+    expect(writeText).toHaveBeenLastCalledWith(user ? "依頼" : "前半\n\n後半");
+    choose("折りたたむ");
+    expect(card.dataset.collapsed).toBe("true");
+    choose("展開する");
+    expect(card.dataset.collapsed).toBeUndefined();
+    choose("折りたたむ");
+    choose("生テキスト表示");
+    expect(card.dataset.collapsed).toBeUndefined();
+    expect(Array.from(document.querySelectorAll(".message .rm-raw-pre"), (pre) => pre.textContent)).toEqual(parts);
+    choose("プレビュー表示");
+    expect(card.querySelector(".rm-heading")).toBeTruthy();
+  });
+
+  it("作業だけの出力では本文コピーを無効にする", async () => {
+    await mount("claude-cli", { events: [
+      HISTORY[0], HISTORY[1],
+      persisted(3, { kind: "thought_delta", turn_id: "t1", delta: "検討中" }),
+    ] });
+    fireEvent.contextMenu(document.querySelector('[data-role="assistant"]')!);
+    for (const name of ["Markdown コピー", "テキストコピー"]) {
+      expect(screen.getByRole("menuitem", { name }).hasAttribute("disabled")).toBe(true);
+    }
+  });
+
+  it("本文の選択操作をカード操作の前に並べ、選択解除後も元の語を登録する", async () => {
+    const registerGlossaryTerm = vi.fn();
+    await mount("claude-cli", {
+      events: HISTORY,
+      shellActions: { openFile: vi.fn(), openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm, openProviderSettings: vi.fn() },
+    });
+    const term = document.querySelector('[data-role="user"] strong')!;
+    const range = document.createRange();
+    range.getBoundingClientRect = () => new DOMRect(10, 10, 40, 16);
+    range.selectNodeContents(term);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent.contextMenu(term);
+    selection.removeAllRanges();
+    const items = screen.getAllByRole("menuitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "コピー", "「要約」を辞書に登録…", "生テキスト表示", "Markdown コピー", "テキストコピー", "折りたたむ",
+    ]);
+    expect(screen.getAllByRole("separator")).toHaveLength(2);
+    fireEvent.click(items[1]);
+    expect(registerGlossaryTerm).toHaveBeenCalledWith(expect.objectContaining({ term: "要約", sessionId: "s1" }));
+  });
+
+  it("長い選択はコピーだけをカード操作に追加し、入力欄では標準メニューを妨げない", async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const text = "語".repeat(33);
+    await mount("claude-cli", { events: [persisted(1, { kind: "user_message", turn_id: "t1", content: text })] });
+    const paragraph = await screen.findByText(text);
+    const input = document.createElement("textarea");
+    paragraph.append(input);
+    expect(fireEvent.contextMenu(input)).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+    input.remove();
+    const selection = window.getSelection()!;
+    selection.selectAllChildren(paragraph);
+    fireEvent.contextMenu(paragraph);
+    selection.removeAllRanges();
+    expect(screen.queryByRole("menuitem", { name: /辞書に登録/ })).toBeNull();
+    expect(screen.getAllByRole("menuitem")).toHaveLength(5);
+    fireEvent.click(screen.getByRole("menuitem", { name: "コピー" }));
+    expect(writeText).toHaveBeenCalledWith(text);
   });
 
   it("送信済みプロンプトの原文をコピーし、編集でコンポーザへ戻してフォーカスする", async () => {
@@ -250,7 +343,7 @@ describe("AgentSessionPanel", () => {
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
     const { prompt } = await mount("claude-cli", { events: HISTORY });
     const user = await waitFor(() => document.querySelector<HTMLElement>('[data-role="user"]')!);
-    expect(user.querySelector(".message-body")!.textContent).toBe("README を **要約** して");
+    expect(user.querySelector(".message-body strong")!.textContent).toBe("要約");
 
     fireEvent.click(within(user).getByRole("button", { name: "コピー" }));
     await within(user).findByText("コピーしました");
@@ -306,7 +399,7 @@ describe("AgentSessionPanel", () => {
     await mount("claude-cli", {
       shellActions: { openFile, openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings: vi.fn() },
       events: [
-        persisted(1, { kind: "user_message", turn_id: "t1", content: "画像", attachments: [file] }),
+        persisted(1, { kind: "user_message", turn_id: "t1", content: "[画像](./a.png)", attachments: [file] }),
         persisted(2, { kind: "user_message", turn_id: "t1", content: "動画", attachments: [
           { ...file, attachment_id: "b", kind: "binary_file", display_name: "b.mp4", staged_path: "./b.mp4" },
           { ...file, attachment_id: "c", kind: "text_file", display_name: "c.txt", staged_path: "./c.txt" },
@@ -323,15 +416,23 @@ describe("AgentSessionPanel", () => {
     fireEvent.click(chip);
     expect(openFile).toHaveBeenCalledWith({ path: "./c.txt" }, expect.objectContaining({ workspaceId: "w1" }));
     await waitFor(() => expect(group.querySelector(".rm-file-chip img")?.getAttribute("src")).toBe("data:image/png;base64,AQ=="));
-    for (const target of [chip, screen.getByAltText("a.png"), group.querySelector("video")!]) {
+    for (const target of [screen.getByRole("button", { name: "画像" }), chip, screen.getByAltText("a.png"), group.querySelector("video")!]) {
       fireEvent.contextMenu(target);
       expect(screen.getByRole("menuitem", { name: "ファイル名コピー" })).toBeTruthy();
+      expect(screen.queryByRole("menuitem", { name: "生テキスト表示" })).toBeNull();
       fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     }
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
-    fireEvent.click(group.querySelector(".rm-media-thumb")!);
-    expect(screen.getByRole("dialog", { name: "b.mp4" }).querySelector("video[controls]")).toBeTruthy();
-    fireEvent.keyDown(window, { key: "Escape" });
+    for (const [thumb, name, selector] of [
+      [screen.getByAltText("a.png"), "a.png", "img"],
+      [group.querySelector(".rm-media-thumb")!, "b.mp4", "video[controls]"],
+    ] as const) {
+      fireEvent.click(thumb);
+      const dialog = screen.getByRole("dialog", { name });
+      fireEvent.contextMenu(dialog.querySelector(selector)!);
+      expect(screen.queryByRole("menu")).toBeNull();
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
   });
 
   it("送信済みプロンプトを個別に折りたたみ、1 行要約を出してもコピー・編集は開閉に影響しない", async () => {
@@ -356,7 +457,7 @@ describe("AgentSessionPanel", () => {
     expect(body.dataset.open).toBe("false");
     expect(body.getAttribute("aria-hidden")).toBe("true");
     expect(body.hasAttribute("inert")).toBe(true);
-    expect(body.querySelector(".message-body")!.textContent).toBe("一行目\n\n  二行目");
+    expect(Array.from(body.querySelectorAll(".rm-paragraph"), (p) => p.textContent?.trim())).toEqual(["一行目", "二行目"]);
     const previewEl = user.querySelector<HTMLElement>(".message-preview")!;
     expect(previewEl.textContent).toBe("一行目 二行目");
     expect(toggle.getAttribute("aria-describedby")).toBe(previewEl.id);
@@ -2274,7 +2375,7 @@ describe("AgentSessionPanel", () => {
     cleanup();
 
     await mount("claude-cli", { overrides: { model_override: "claude-opus-4-6" }, events: HISTORY });
-    await screen.findByText("要約");
+    await screen.findByRole("heading", { name: "要約" });
     expect(document.querySelector(".context-usage")).toBeNull();
   });
 
@@ -2733,7 +2834,7 @@ describe("AgentSessionPanel", () => {
         },
       });
       const bodies = await waitFor(() => {
-        const found = document.querySelectorAll(".rm-body");
+        const found = document.querySelectorAll('[data-role="assistant"] .rm-body');
         expect(found).toHaveLength(2);
         return found;
       });
@@ -2743,7 +2844,7 @@ describe("AgentSessionPanel", () => {
         await waitFor(() => expect(body.querySelectorAll(".nx-glossary-term")).toHaveLength(160));
       }
       const user = document.querySelector<HTMLElement>('[data-role="user"]')!;
-      expect(user.querySelector(".message-body")?.textContent).toHaveLength(12_000);
+      expect(user.querySelector(".rm-body")?.textContent).toHaveLength(12_000);
       fireEvent.click(within(user).getByText("全文を表示"));
       expect(user.textContent).toContain("末尾");
     });
@@ -3924,7 +4025,7 @@ describe("AgentSessionPanel", () => {
       });
 
       // 空の UserMessageBody が描画されていないこと
-      expect(userMessage.querySelector(".rm-user-body")).toBeNull();
+      expect(userMessage.querySelector(".message-body")).toBeNull();
       // 添付ファイルチップが表示されていること
       expect(within(userMessage).getByText("report.md")).toBeTruthy();
       expect(within(userMessage).getByText("data.csv")).toBeTruthy();
