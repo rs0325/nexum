@@ -524,7 +524,7 @@ public actor PeerClient {
         return try decode(SessionResult.self, value: await rpc("session.list", peerID: peerID, params: .object(params))).sessions
     }
     /// 初回と過去取得はターン境界から、応答上限に達した場合は最後の連番の直後から取得する。
-    public func sessionEvents(targetPeerId: String, sessionId: String, tailItems: UInt32 = 50,
+    public func sessionEvents(targetPeerId: String, sessionId: String, tailItems: UInt32 = 24,
                               beforeSeqId: UInt64? = nil, afterSeqId: UInt64? = nil) async throws -> ViewerSessionEventsResult {
         var params: [String: PeerJSON] = ["session_id": .string(sessionId)]
         if let beforeSeqId { params["before_seq_id"] = .unsigned(beforeSeqId) }
@@ -533,16 +533,16 @@ public actor PeerClient {
         } else {
             params["tail_items"] = .unsigned(UInt64(tailItems))
         }
-        return try decode(ViewerSessionEventsResult.self, value: await rpc("session.events", peerID: targetPeerId, params: .object(params)))
+        return try ViewerSessionEventsResult(await rpc("session.events", peerID: targetPeerId, params: .object(params)))
     }
 
     public func events(sessionID: String, limit: Int) async throws -> ViewerSessionEventsResult {
-        try decode(ViewerSessionEventsResult.self, value: await rpc("session.events", params: .object(["session_id": .string(sessionID), "limit": .number(Double(limit))])))
+        try ViewerSessionEventsResult(await rpc("session.events", params: .object(["session_id": .string(sessionID), "limit": .number(Double(limit))])))
     }
 
     public func sessionEvents(_ params: SessionEventsParams, peerID: String? = nil) async throws -> ViewerSessionEventsResult {
         let value = try JSONDecoder().decode(PeerJSON.self, from: JSONEncoder().encode(params))
-        return try decode(ViewerSessionEventsResult.self, value: await rpc("session.events", peerID: peerID, params: value))
+        return try ViewerSessionEventsResult(await rpc("session.events", peerID: peerID, params: value))
     }
 
     public func searchFiles(workspaceID: String, query: String, limit: UInt32? = nil, peerID: String? = nil) async throws -> WorkspaceSearchFilesResult {

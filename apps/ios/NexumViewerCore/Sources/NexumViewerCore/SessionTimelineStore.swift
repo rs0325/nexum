@@ -79,7 +79,7 @@ public final class SessionTimelineStore {
     let peerID: String
     private let sessionID: String
     private let fetch: @MainActor (UInt64?, UInt64?) async throws -> ViewerSessionEventsResult
-    private struct LiveEvent {
+    private struct LiveEvent: Equatable {
         let seqID: UInt64?
         let event: PeerJSON
     }
@@ -188,7 +188,7 @@ public final class SessionTimelineStore {
             }
 
             if tail { before = cursor }
-            var seen = Set(history.map(\.seqID))
+            var seen = batch.isEmpty ? Set<UInt64>() : Set(history.map(\.seqID))
             let added = batch.sorted { $0.seqID < $1.seqID }.filter { seen.insert($0.seqID).inserted }
             if older {
                 history.insert(contentsOf: added, at: 0)
@@ -199,7 +199,12 @@ public final class SessionTimelineStore {
                     latestCursor = max(latestCursor ?? 0, maxAdded)
                 }
                 syncedSeqID = latestCursor
+                let previous = live
                 reconcileLive(added: added, legacyDropCount: start)
+                if loaded && added.isEmpty && live == previous {
+                    revision += 1
+                    return
+                }
             }
             loaded = true
             calls.removeAll()

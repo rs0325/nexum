@@ -56,6 +56,11 @@ public final class PeerDirectoryStore {
     public private(set) var busy = false
     public var joined: Bool { group != nil }
     public func handleNetworkChange() async {
+        await handleForegroundReturn()
+    }
+
+    /// 復帰時に接続を検査し、再試行待ちかエラーの場合だけ再接続する。
+    public func handleForegroundReturn() async {
         guard joined, !busy, status != .revoked else { return }
         switch status {
         case .connected: await client.verifyActiveConnection()
@@ -69,7 +74,8 @@ public final class PeerDirectoryStore {
     }
 
     private let client: PeerClient
-    private let timelines = NSHashTable<SessionTimelineStore>.weakObjects()
+    @ObservationIgnored private var cachedTimelines: [PeerSessionID: SessionTimelineStore] = [:]
+    @ObservationIgnored private var timelineOrder: [PeerSessionID] = []
 
     public var canEdit: Bool { role == .member }
 
@@ -221,13 +227,25 @@ public final class PeerDirectoryStore {
         await refresh(peerID: peerID)
     }
 
-    /// 画面がストアを保持している間、その PC とセッションの配信を中継する。
+    /// 直近20件の会話を保持し、非表示の間もイベントを反映する。
     public func openTimeline(peerID: String, sessionID: String) -> SessionTimelineStore {
+        let key = PeerSessionID(peerID: peerID, sessionID: sessionID)
+        if let cached = cachedTimelines[key] {
+            if timelineOrder.last != key {
+                timelineOrder.removeAll { $0 == key }
+                timelineOrder.append(key)
+            }
+            return cached
+        }
         let store = SessionTimelineStore(peerID: peerID, sessionID: sessionID) { [client] before, after in
             try await client.sessionEvents(targetPeerId: peerID, sessionId: sessionID,
                                            beforeSeqId: before, afterSeqId: after)
         }
-        timelines.add(store)
+        cachedTimelines[key] = store
+        timelineOrder.append(key)
+        if timelineOrder.count > 20 {
+            cachedTimelines.removeValue(forKey: timelineOrder.removeFirst())
+        }
         return store
     }
     private var group: PeerConnection?
@@ -307,7 +325,8 @@ public final class PeerDirectoryStore {
     }
 
     private func reset() {
-        timelines.removeAllObjects()
+        cachedTimelines.removeAll()
+        timelineOrder.removeAll()
         group = nil
         message = nil
         status = .unjoined
@@ -356,7 +375,7 @@ public final class PeerDirectoryStore {
             if !sessions.isEmpty {
                 Task { [weak self] in await self?.refresh() }
             }
-            for timeline in timelines.allObjects {
+            for timeline in cachedTimelines.values {
                 Task { [weak timeline] in await timeline?.refresh() }
             }
         case .retry(let count):
@@ -424,14 +443,15 @@ public final class PeerDirectoryStore {
                     await self.refreshAttentions(includeHistory: true, peerID: id)
                 }
             }
-            for timeline in timelines.allObjects where timeline.peerID == id {
+            for timeline in cachedTimelines.values where timeline.peerID == id {
                 Task { [weak timeline] in await timeline?.refresh() }
             }
         case "local_event":
             guard case .object(let event) = fields["event"] else { return }
             switch event["event_kind"]?.string {
             case "agent_event":
-                for timeline in timelines.allObjects { timeline.receive(frame) }
+                guard let sid = event["session_id"]?.string else { return }
+                cachedTimelines[PeerSessionID(peerID: id, sessionID: sid)]?.receive(frame)
                 return
             case "session_updated":
                 guard let value = event["session"] else { return }
@@ -444,6 +464,9 @@ public final class PeerDirectoryStore {
             case "session_deleted":
                 guard let key = event["session_id"]?.string else { return }
                 sessions[id]?.removeAll { $0.sessionID == key }
+                let deleted = PeerSessionID(peerID: id, sessionID: key)
+                cachedTimelines.removeValue(forKey: deleted)
+                timelineOrder.removeAll { $0 == deleted }
             case "workspaces_changed":
                 Task { [weak self] in await self?.refresh(peerID: id) }
                 return

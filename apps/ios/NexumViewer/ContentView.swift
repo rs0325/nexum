@@ -55,13 +55,14 @@ struct ContentView: View {
             if value == .background { backgrounded = store.joined }
             if value == .active && backgrounded {
                 backgrounded = false
-                Task { await store.reconnect() }
+                Task { await store.handleForegroundReturn() }
             }
         }
     }
 }
 
 private struct Workbench: View {
+    @Environment(\.scenePhase) private var phase
     let store: PeerDirectoryStore
     @Binding var theme: String
     @Binding var saved: Data?
@@ -173,8 +174,12 @@ private struct Workbench: View {
         .onChange(of: store.canEdit) { inspector = false; page = .dock }
         .animation(.easeOut(duration: 0.2), value: drawer)
         .sheet(isPresented: $group) { GroupStatusSheet(store: store) }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboard = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboard = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            if phase == .active { keyboard = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            if phase == .active { keyboard = false }
+        }
         .onChange(of: store.sessions, initial: true) { _, sessions in
             active = resolver.resolve(sessions)
         }

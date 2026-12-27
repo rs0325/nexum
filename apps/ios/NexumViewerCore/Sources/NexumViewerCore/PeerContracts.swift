@@ -704,6 +704,42 @@ public struct ViewerSessionEventsResult: Codable, Sendable {
     }
 }
 
+extension ViewerAgentEvent {
+    init(_ value: PeerJSON) throws {
+        guard case .object(let fields) = value,
+              let seqID = fields["seq_id"]?.uint64,
+              let sessionID = fields["session_id"]?.string,
+              let event = fields["event"] else { throw PeerClientError.invalidResponse }
+        let createdAtMs: Int64
+        switch fields["created_at_ms"] {
+        case .integer(let time): createdAtMs = time
+        case .unsigned(let time) where time <= Int64.max: createdAtMs = Int64(time)
+        default: throw PeerClientError.invalidResponse
+        }
+        let turnID: String?
+        switch fields["turn_id"] {
+        case nil, .null: turnID = nil
+        case .string(let id): turnID = id
+        default: throw PeerClientError.invalidResponse
+        }
+        self.init(seqID: seqID, sessionID: sessionID, turnID: turnID, event: event, createdAtMs: createdAtMs)
+    }
+}
+
+extension ViewerSessionEventsResult {
+    init(_ value: PeerJSON) throws {
+        guard case .object(let fields) = value, case .array(let rows) = fields["events"],
+              case .bool(let hasMore) = fields["has_more"] else { throw PeerClientError.invalidResponse }
+        func cursor(_ key: String) throws -> UInt64? {
+            guard let value = fields[key], value != .null else { return nil }
+            guard let number = value.uint64 else { throw PeerClientError.invalidResponse }
+            return number
+        }
+        try self.init(events: rows.map(ViewerAgentEvent.init), hasMore: hasMore,
+                      oldestSeqID: cursor("oldest_seq_id"), olderItemCount: cursor("older_item_count"),
+                      nextAfterSeqID: cursor("next_after_seq_id"))
+    }
+}
 public struct PeerSnapshot: Codable, Sendable {
     public let kind: String
     public let peerID: String

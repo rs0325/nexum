@@ -28,6 +28,31 @@ final class SessionTimelineStoreTests: XCTestCase {
         .object(["kind": .string("text_delta"), "turn_id": .string("turn-001"), "delta": .string(text)])
     }
 
+    func testSessionEventsFromPeerJSON() throws {
+        let event = delta("受信")
+        var row: [String: PeerJSON] = [
+            "seq_id": .unsigned(.max), "session_id": .string("s"), "turn_id": .null,
+            "created_at_ms": .integer(-1), "event": event
+        ]
+        let result = try ViewerSessionEventsResult(.object([
+            "events": .array([.object(row)]), "has_more": .bool(true),
+            "oldest_seq_id": .integer(2), "older_item_count": .null, "next_after_seq_id": .unsigned(.max)
+        ]))
+        let item = try XCTUnwrap(result.events.first)
+        XCTAssertEqual(item.seqID, UInt64.max)
+        XCTAssertEqual(item.sessionID, "s")
+        XCTAssertNil(item.turnID)
+        XCTAssertEqual(item.createdAtMs, -1)
+        XCTAssertEqual(item.event, event)
+        XCTAssertTrue(result.hasMore)
+        XCTAssertEqual(result.oldestSeqID, 2)
+        XCTAssertNil(result.olderItemCount)
+        XCTAssertEqual(result.nextAfterSeqID, UInt64.max)
+        row["seq_id"] = .integer(-1)
+        XCTAssertThrowsError(try ViewerSessionEventsResult(.object([
+            "events": .array([.object(row)]), "has_more": .bool(false)
+        ])))
+    }
     func testSubmissionAndSnapshotDoNotDuplicateLiveMessage() async throws {
         let event = PeerJSON.object(["kind": .string("user_message"), "content": .string("入力")])
         let row = ViewerAgentEvent(seqID: 42, sessionID: "sess-001", turnID: "t", event: event, createdAtMs: 0)

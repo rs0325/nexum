@@ -45,13 +45,6 @@ struct SessionComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Capsule()
-                .fill(.secondary.opacity(0.4))
-                .frame(width: 36, height: 4)
-                .frame(maxWidth: .infinity, minHeight: 20)
-                .contentShape(Rectangle())
-                .simultaneousGesture(dismissKeyboardGesture)
-                .accessibilityHidden(true)
             if let failure {
                 ViewThatFits(in: .vertical) {
                     Text(failure).fixedSize(horizontal: false, vertical: true)
@@ -81,6 +74,7 @@ struct SessionComposerView: View {
                 .focused(composing)
                 .textFieldStyle(.plain)
                 .padding(.vertical, 6)
+                .layoutPriority(1)
             HStack(spacing: 8) {
                 Menu {
                     Button("写真・動画", systemImage: "photo") {
@@ -116,7 +110,7 @@ struct SessionComposerView: View {
                     ProgressView()
                 } else {
                     Button {
-                        run { try await submit() }
+                        submit()
                     } label: {
                         Image(systemName: action == .steer ? "arrow.turn.up.right" : "arrow.up.circle.fill")
                             .font(.system(size: 34))
@@ -132,14 +126,20 @@ struct SessionComposerView: View {
             .controlSize(.large)
             .buttonStyle(.borderless)
             .frame(minHeight: 44)
+            .disabled(busy || !store.connected)
             .contentShape(Rectangle())
             .simultaneousGesture(dismissKeyboardGesture)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { composerWidth = $0 }
-        .disabled(busy || !store.connected)
-        .padding([.horizontal, .bottom], 10)
+        .padding(10)
         .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 18))
         .overlay { RoundedRectangle(cornerRadius: 18).stroke(AppTheme.borderStrong) }
+        .overlay(alignment: .top) {
+            Color.clear.frame(height: 10)
+                .contentShape(Rectangle())
+                .simultaneousGesture(dismissKeyboardGesture)
+                .allowsHitTesting(composing.wrappedValue)
+        }
         .padding(.horizontal, 10)
         .photosPicker(isPresented: $choosingPhoto, selection: $photos, matching: .any(of: [.images, .videos]))
         .fullScreenCover(item: $enlarged) { attachment in
@@ -208,7 +208,11 @@ struct SessionComposerView: View {
         let rows = (attachments.count + columns - 1) / columns
         let fullHeight = CGFloat(rows) * (AttachmentTile.side + 8) - 8
         let maxHeight = composing.wrappedValue ? AttachmentTile.side : AttachmentTile.side * 2 + 8
-        if fullHeight <= maxHeight {
+        if rows == 1 {
+            tiles.frame(height: fullHeight, alignment: .topLeading)
+                .contentShape(Rectangle())
+                .simultaneousGesture(dismissKeyboardGesture)
+        } else if fullHeight <= maxHeight {
             tiles.frame(height: fullHeight, alignment: .topLeading)
         } else {
             ScrollView(.vertical) { tiles }.frame(height: maxHeight)
@@ -355,21 +359,23 @@ struct SessionComposerView: View {
         attachments.append(ComposerAttachment(item: item, thumbnail: thumbnail, preview: preview))
     }
 
-    private func submit() async throws {
+    private func submit() {
         let mode = action
-        guard mode.canSubmit(prompt, hasAttachments: !attachments.isEmpty) else { return }
-        let client = try store.memberClient()
+        guard !busy, store.connected, mode.canSubmit(prompt, hasAttachments: !attachments.isEmpty) else { return }
         let inputs = attachments.map { PromptAttachmentInput.staged(attachmentID: $0.id) }
         let submitted = prompt
-        try await timeline.submit(submitted) {
-            if mode == .steer {
-                return try await client.steer(sessionID: session.sessionID, prompt: submitted,
-                                              attachments: inputs, peerID: peerID).acceptedSeqID
+        run {
+            let client = try store.memberClient()
+            try await timeline.submit(submitted) {
+                if mode == .steer {
+                    return try await client.steer(sessionID: session.sessionID, prompt: submitted,
+                                                  attachments: inputs, peerID: peerID).acceptedSeqID
+                }
+                return try await client.sendTurn(sessionID: session.sessionID, prompt: submitted,
+                                                 attachments: inputs, peerID: peerID).acceptedSeqID
             }
-            return try await client.sendTurn(sessionID: session.sessionID, prompt: submitted,
-                                             attachments: inputs, peerID: peerID).acceptedSeqID
+            if prompt == submitted { prompt = "" }
+            attachments = []
         }
-        if prompt == submitted { prompt = "" }
-        attachments = []
     }
 }
