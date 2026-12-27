@@ -50,6 +50,16 @@ final class AttentionPayloadFormatterTests: XCTestCase {
         XCTAssertNil(form.response(selected: [:], other: [0: "入力"]))
     }
 
+    func testAcknowledgeOptionLabel() {
+        for (label, expected) in [("Acknowledge", "確認済み"), ("", "確認済み"),
+                                  ("確認済み", "確認済み"), (" 受領しました ", "受領しました")] {
+            let option = AttentionOption(optionID: "acknowledge", label: label, description: nil, tone: .neutral)
+            XCTAssertEqual(AttentionPayloadFormatter.optionLabel(option), expected)
+        }
+        let other = AttentionOption(optionID: "other", label: "Acknowledge", description: nil, tone: .neutral)
+        XCTAssertEqual(AttentionPayloadFormatter.optionLabel(other), "Acknowledge")
+    }
+
     func testOptionDecisionRequiresValidAnswer() {
         let options = [AttentionOption(optionID: "red", label: "赤", description: nil, tone: .neutral)]
         let decide = AttentionPayloadFormatter.optionDecision

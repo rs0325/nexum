@@ -3,6 +3,20 @@ import PhotosUI
 import UniformTypeIdentifiers
 import NexumViewerCore
 
+struct ComposerAttachment: Identifiable {
+    let item: StagedAttachment
+    let thumbnail: UIImage?
+    let preview: FilePreview?
+    var media: FilePreview.Media? {
+        switch preview {
+        case .image: .image
+        case .video: .video
+        default: nil
+        }
+    }
+    var id: String { item.attachmentID }
+}
+
 struct SessionComposerView: View {
     let store: PeerDirectoryStore
     let timeline: SessionTimelineStore
@@ -12,30 +26,17 @@ struct SessionComposerView: View {
     let composing: FocusState<Bool>.Binding
     let beginAttachment: () -> Void
     @Binding var prompt: String
+    @Binding var attachments: [ComposerAttachment]
     @State private var choosingPhoto = false
     @State private var choosingModel = false
     @State private var options = SessionOptions()
     @State private var photos: [PhotosPickerItem] = []
     @State private var importing = false
-    @State private var attachments: [Attachment] = []
-    @State private var enlarged: Attachment?
+    @State private var composerWidth: CGFloat = 300
+    @State private var enlarged: ComposerAttachment?
     @State private var suggestions: [String] = []
     @State private var failure: String?
     @State private var busy = false
-
-    private struct Attachment: Identifiable {
-        let item: StagedAttachment
-        let thumbnail: UIImage?
-        let preview: FilePreview?
-        var media: FilePreview.Media? {
-            switch preview {
-            case .image: .image
-            case .video: .video
-            default: nil
-            }
-        }
-        var id: String { item.attachmentID }
-    }
 
     private var action: ComposerAction {
         return .resolve(role: store.role, status: session.status,
@@ -44,6 +45,13 @@ struct SessionComposerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            Capsule()
+                .fill(.secondary.opacity(0.4))
+                .frame(width: 36, height: 4)
+                .frame(maxWidth: .infinity, minHeight: 20)
+                .contentShape(Rectangle())
+                .simultaneousGesture(dismissKeyboardGesture)
+                .accessibilityHidden(true)
             if let failure {
                 ViewThatFits(in: .vertical) {
                     Text(failure).fixedSize(horizontal: false, vertical: true)
@@ -55,7 +63,7 @@ struct SessionComposerView: View {
             if action == .interruptOnly { Text("このドライバーは途中介入に対応していません。").font(.caption) }
             if action == .disabled { Text("設定からセッションを再起動してください。").font(.caption) }
             if !attachments.isEmpty {
-                attachmentBar
+                attachmentBar.clipped()
             }
             if let token = PromptCompletion(prompt), !suggestions.isEmpty {
                 ScrollView(.horizontal) {
@@ -68,7 +76,8 @@ struct SessionComposerView: View {
                 }
             }
             TextField("メッセージ・@ファイル・$スキル", text: $prompt, axis: .vertical)
-                .lineLimit(1...5)
+                .lineLimit(1...10)
+                .scrollDismissesKeyboard(.never)
                 .focused(composing)
                 .textFieldStyle(.plain)
                 .padding(.vertical, 6)
@@ -106,11 +115,16 @@ struct SessionComposerView: View {
                 if busy {
                     ProgressView()
                 } else {
-                    Button(action == .steer ? "途中介入" : "送信",
-                           systemImage: action == .steer ? "arrow.turn.up.right" : "arrow.up.circle.fill") {
+                    Button {
                         run { try await submit() }
+                    } label: {
+                        Image(systemName: action == .steer ? "arrow.turn.up.right" : "arrow.up.circle.fill")
+                            .font(.system(size: 34))
+                            .imageScale(.medium)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-                    .labelStyle(.iconOnly)
+                    .accessibilityLabel(action == .steer ? "途中介入" : "送信")
                     .disabled(!action.canSubmit(prompt, hasAttachments: !attachments.isEmpty))
                 }
             }
@@ -118,19 +132,14 @@ struct SessionComposerView: View {
             .controlSize(.large)
             .buttonStyle(.borderless)
             .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .simultaneousGesture(dismissKeyboardGesture)
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { composerWidth = $0 }
         .disabled(busy || !store.connected)
-        .padding(10)
+        .padding([.horizontal, .bottom], 10)
         .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 18))
         .overlay { RoundedRectangle(cornerRadius: 18).stroke(AppTheme.borderStrong) }
-        .scrollDismissesKeyboard(.interactively)
-        .simultaneousGesture(DragGesture(minimumDistance: 12, coordinateSpace: .local).onChanged { value in
-            if composing.wrappedValue && value.translation.height > 24 &&
-                value.translation.height > abs(value.translation.width) * 1.2 {
-                composing.wrappedValue = false
-                KeyboardDismiss.close()
-            }
-        })
         .padding(.horizontal, 10)
         .photosPicker(isPresented: $choosingPhoto, selection: $photos, matching: .any(of: [.images, .videos]))
         .fullScreenCover(item: $enlarged) { attachment in
@@ -184,12 +193,26 @@ struct SessionComposerView: View {
         }
     }
 
-    private var attachmentBar: some View {
-        ViewThatFits(in: .vertical) {
-            tiles.fixedSize(horizontal: false, vertical: true)
-            ScrollView { tiles }
+    private var dismissKeyboardGesture: some Gesture {
+        DragGesture(minimumDistance: 12).onChanged { value in
+            if composing.wrappedValue && value.translation.height > 24 &&
+                value.translation.height > abs(value.translation.width) * 1.2 {
+                composing.wrappedValue = false
+                KeyboardDismiss.close()
+            }
         }
-        .frame(maxHeight: 204, alignment: .topLeading)
+    }
+
+    @ViewBuilder private var attachmentBar: some View {
+        let columns = max(1, Int((composerWidth + 8) / (AttachmentTile.side + 8)))
+        let rows = (attachments.count + columns - 1) / columns
+        let fullHeight = CGFloat(rows) * (AttachmentTile.side + 8) - 8
+        let maxHeight = composing.wrappedValue ? AttachmentTile.side : AttachmentTile.side * 2 + 8
+        if fullHeight <= maxHeight {
+            tiles.frame(height: fullHeight, alignment: .topLeading)
+        } else {
+            ScrollView(.vertical) { tiles }.frame(height: maxHeight)
+        }
     }
 
     private var tiles: some View {
@@ -329,7 +352,7 @@ struct SessionComposerView: View {
             thumbnail = nil
             preview = nil
         }
-        attachments.append(Attachment(item: item, thumbnail: thumbnail, preview: preview))
+        attachments.append(ComposerAttachment(item: item, thumbnail: thumbnail, preview: preview))
     }
 
     private func submit() async throws {

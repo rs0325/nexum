@@ -90,7 +90,7 @@ struct AttentionActionCard: View {
         } else {
             if let prompt = details.questions.first?.text, prompt != item.title { MarkdownContentView(text: prompt) }
             ForEach(item.options, id: \.optionID) { option in
-                if let label = AttentionPayloadFormatter.displayText(option.label) {
+                if let label = AttentionPayloadFormatter.optionLabel(option) {
                     let checked = selectedOptionID == option.optionID
                     Button {
                         selectedOptionID = checked ? nil : option.optionID

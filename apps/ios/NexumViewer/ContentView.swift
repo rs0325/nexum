@@ -68,8 +68,10 @@ private struct Workbench: View {
     @State private var resolver: ActiveSessionResolver
     @State private var active: PeerSessionID?
     @State private var drafts = PromptDrafts()
+    @State private var attachmentDrafts: [PeerSessionID: [ComposerAttachment]] = [:]
     @State private var page = WorkbenchPage.dock
     @State private var drawer = false
+    @State private var swipingDrawer = false
     @State private var opening: PendingAttention.ID?
     @State private var history = false
     @State private var inspector = false
@@ -128,18 +130,31 @@ private struct Workbench: View {
                     Color.black.opacity(0.48).ignoresSafeArea().onTapGesture { drawer = false }
                         .transition(.opacity)
                     GeometryReader { proxy in
-                        SidebarDrawerView(store: store, theme: $theme, active: active, select: select,
-                                          showInbox: { page = .inbox; drawer = false }, close: { drawer = false })
+                        SidebarDrawerView(store: store, theme: $theme, active: active, select: { id in
+                            guard !swipingDrawer else { return }
+                            select(id)
+                        }, showInbox: { page = .inbox; drawer = false }, close: { drawer = false })
                             .frame(width: min(380, proxy.size.width * 0.9))
                     }
                     .transition(.move(edge: .leading))
                 }
             }
-            .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { drag in
+            .simultaneousGesture(DragGesture(minimumDistance: 16).onChanged { drag in
+                if drag.translation.width < -16 && abs(drag.translation.width) > abs(drag.translation.height) * 1.2 {
+                    swipingDrawer = true
+                }
+            }.onEnded { drag in
                 if drag.translation.width < -56 && abs(drag.translation.width) > abs(drag.translation.height) * 1.5 {
                     drawer = false
                 }
+                Task { @MainActor in swipingDrawer = false }
             })
+        }
+        .onChange(of: drawer) {
+            if !drawer { swipingDrawer = false }
+        }
+        .onDisappear {
+            if !store.joined { attachmentDrafts = [:] }
         }
         .sheet(isPresented: $inspector) {
             if store.canEdit, let active,
@@ -177,7 +192,10 @@ private struct Workbench: View {
                                 session: session, composing: $composing, openDrawer: openDrawer,
                                 openInspector: { composing = false; inspector = true },
                                 beginAttachment: { resolver.beginAttachment(for: active, active: self.active) },
-                                prompt: $drafts[active])
+                                prompt: $drafts[active], attachments: Binding(
+                                    get: { attachmentDrafts[active] ?? [] },
+                                    set: { attachmentDrafts[active] = $0.isEmpty ? nil : $0 }
+                                ))
                 .id(PeerSessionID(peerID: active.peerID, sessionID: active.sessionID))
         } else {
             VStack(spacing: 0) {

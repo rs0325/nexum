@@ -22,6 +22,15 @@ public struct AttentionPayloadFormatter {
         return text
     }
 
+    /// 確認操作の既定ラベルを日本語に統一し、独自の表示文言は維持する。
+    public static func optionLabel(_ option: AttentionOption) -> String? {
+        let label = displayText(option.label)
+        if option.optionID == "acknowledge", label == nil || label == "Acknowledge" || label == "確認済み" {
+            return "確認済み"
+        }
+        return label
+    }
+
     /// 現在も有効な選択肢を優先し、許可された自由回答も空なら nil を返す。
     public static func optionDecision(selectedOptionID: String?, options: [AttentionOption],
                                       freeText: String, allowsFreeText: Bool) -> AttentionDecision? {

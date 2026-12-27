@@ -11,6 +11,7 @@ struct SessionTimelineView: View {
     let openInspector: () -> Void
     let beginAttachment: () -> Void
     @Binding var prompt: String
+    @Binding var attachments: [ComposerAttachment]
     @State private var timeline: SessionTimelineStore?
     @State private var following = true
 
@@ -78,7 +79,8 @@ struct SessionTimelineView: View {
                     let driver = directory.catalog(peerID).drivers.first { $0.driverID == session.driverID }
                     SessionComposerView(store: directory, timeline: timeline, peerID: peerID, session: session,
                                         supportsSteer: driver?.capabilities.supportsMidTurnSteer == true,
-                                        composing: composing, beginAttachment: beginAttachment, prompt: $prompt)
+                                        composing: composing, beginAttachment: beginAttachment,
+                                        prompt: $prompt, attachments: $attachments)
                 }
             }
         }
@@ -143,9 +145,9 @@ struct SessionTimelineView: View {
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
-            .background {
-                Color.clear.contentShape(Rectangle()).onTapGesture { dismissKeyboard() }
-            }
+            .simultaneousGesture(TapGesture().onEnded {
+                if composing.wrappedValue { dismissKeyboard() }
+            })
             .simultaneousGesture(DragGesture().onChanged { value in
                 if value.translation.height > 8 { following = false }
             })
