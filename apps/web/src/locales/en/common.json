@@ -1736,6 +1736,11 @@
     "revealInFileManager": "Reveal in File Manager",
     "download": "Download",
     "copyRelativePath": "Copy relative path",
+    "execute": "Run",
+    "executeFailed": "Could not run the file.",
+    "copyFailed": "Could not copy to the clipboard.",
+    "copyFile": "Copy file",
+    "copyName": "Copy file name",
     "copyFullPath": "Copy full path"
   },
   "splitPane": {

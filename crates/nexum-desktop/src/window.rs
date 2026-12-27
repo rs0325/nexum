@@ -303,6 +303,16 @@ column: opts && opts.column \
 }} \
 return Promise.reject(new Error(\"tauri invoke unavailable\")); \
 }}, \
+executeFile: function(opts) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_execute_file\", {{ \
+workspaceId: opts.workspaceId, sessionId: opts.sessionId, path: opts.path \
+}}); \
+}}, \
+copyFileToClipboard: function(opts) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_copy_file_to_clipboard\", {{ \
+workspaceId: opts.workspaceId, sessionId: opts.sessionId, path: opts.path \
+}}); \
+}}, \
 revealInExplorer: function(opts) {{ \
 if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
 return window.__TAURI_INTERNALS__.invoke(\"desktop_reveal_in_explorer\", {{ \

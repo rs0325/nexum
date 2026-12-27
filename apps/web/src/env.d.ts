@@ -120,6 +120,12 @@ declare global {
     dataBase64: string;
   }
 
+  interface DesktopFileScope {
+    workspaceId: string;
+    sessionId?: string;
+    path: string;
+  }
+
   /** デスクトップシェルが注入する外部エディタ・エクスプローラー・外部 URL 起動ブリッジ。 */
   interface NexumDesktopShellBridge {
     platform: "windows" | "macos" | "linux";
@@ -137,6 +143,8 @@ declare global {
       sessionId?: string;
       path: string;
     }): Promise<void>;
+    executeFile(opts: DesktopFileScope): Promise<void>;
+    copyFileToClipboard(opts: DesktopFileScope): Promise<void>;
     openExternalUrl(url: string): Promise<void>;
     openLocalHtmlInBrowser(opts: {
       workspaceId: string;

@@ -1049,6 +1049,7 @@ function Workbench({
             rpc={connection.callRpc}
             workspaceId={openView.scope.workspaceId}
             sessionId={openView.scope.sessionId}
+            remoteSession={!!openView.scope.sessionId && sessions[openView.scope.sessionId]?.target.kind === "ssh_lease"}
             workspaceRoot={openView.scope.workspaceRoot}
             initialTarget={openView.target}
             onClose={() => closeView(openView.id)}

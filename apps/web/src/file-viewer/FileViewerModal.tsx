@@ -40,6 +40,7 @@ export interface FileViewerModalProps {
   rpc: RpcCaller;
   workspaceId: string;
   sessionId?: string;
+  remoteSession?: boolean;
   /** 相対パス指定の解決基準（ワークスペース / Worktree ルート）。 */
   workspaceRoot?: string;
   initialTarget: FileLinkTarget;
@@ -151,6 +152,7 @@ export function FileViewerModal({
   rpc,
   workspaceId,
   sessionId,
+  remoteSession,
   workspaceRoot,
   initialTarget,
   onClose,
@@ -196,8 +198,8 @@ export function FileViewerModal({
   const scope = { workspaceId, ...(sessionId ? { sessionId } : {}) };
   const rpcScope = { workspace_id: workspaceId, ...(sessionId ? { session_id: sessionId } : {}) };
 
-  const report = useCallback((error: unknown) => {
-    setActionError(formatUserErrorMessage(error));
+  const report = useCallback((error: unknown, fallbackKey?: string) => {
+    setActionError(formatUserErrorMessage(error, fallbackKey));
   }, []);
 
   useEffect(() => {
@@ -427,14 +429,19 @@ export function FileViewerModal({
     rpc,
     workspaceId,
     workspaceRoot: root ?? workspaceRoot,
+    remoteSession,
     sessionId,
     onOpenFile: openTab,
     onOpenHtmlInBrowser,
   };
 
-  const onTreeContextMenu = (event: ReactMouseEvent, entry: FsListDirEntry) => {
+  const onFileContextMenu = (event: ReactMouseEvent, entry: Pick<FsListDirEntry, "path" | "kind">) => {
     event.preventDefault();
-    setMenu({ x: event.clientX, y: event.clientY, items: buildFileMenuItems({ path: entry.path }, linkContext, t, report) });
+    event.stopPropagation();
+    const items = buildFileMenuItems(
+      { path: entry.path, directory: entry.kind === "directory" }, linkContext, t, report,
+    );
+    setMenu({ x: event.clientX, y: event.clientY, items });
   };
 
   const crumbs = relative.split("/").filter(Boolean);
@@ -543,7 +550,8 @@ export function FileViewerModal({
           <header className="fv-header">
             <div className="fv-tabs" role="tablist">
               {tabs.map((tab, index) => (
-                <div key={tab.path} className="fv-tab" data-active={index === activeIndex ? "true" : undefined}>
+                <div key={tab.path} className="fv-tab" data-active={index === activeIndex ? "true" : undefined}
+                  onContextMenu={(event) => onFileContextMenu(event, { path: tab.path, kind: "file" })}>
                   <button
                     type="button"
                     role="tab"
@@ -796,7 +804,7 @@ export function FileViewerModal({
                 activePath={targetPath}
                 revealRequest={revealRequest}
                 onOpenFile={(path) => openTab({ path })}
-                onEntryContextMenu={onTreeContextMenu}
+                onEntryContextMenu={onFileContextMenu}
               />
             )}
           </div>

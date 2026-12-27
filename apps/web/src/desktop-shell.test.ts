@@ -5,6 +5,7 @@ import {
   desktopPlatform,
   detectEditors,
   downloadWorkspaceFile,
+  isExecutablePath,
   isDesktopShellAvailable,
   openExternalUrl,
   openFileWith,
@@ -17,11 +18,25 @@ import {
   validateExternalUrl,
 } from "./desktop-shell";
 
+it.each([
+  ["windows", ["exe", "bat", "cmd", "ps1"], "sh"],
+  ["macos", ["sh", "bash", "zsh", "command", "app"], "appimage"],
+  ["linux", ["sh", "bash", "zsh", "appimage"], "exe"],
+] as const)("%s の実行対象を拡張子で絞る", (platform, allowed, denied) => {
+  for (const ext of allowed) {
+    expect(isExecutablePath("dir/run." + ext.toUpperCase(), platform)).toBe(true);
+  }
+  expect(isExecutablePath("run." + denied, platform)).toBe(false);
+  expect(isExecutablePath("run.sh.txt", platform)).toBe(false);
+});
+
 function installBridge() {
   const bridge = {
     platform: "windows" as const,
     detectEditors: vi.fn(async () => [{ kind: "vscode" as const, displayName: "VS Code", available: true }]),
     openFileWith: vi.fn(async () => undefined),
+    executeFile: vi.fn(),
+    copyFileToClipboard: vi.fn(),
     revealInExplorer: vi.fn(async () => undefined),
     openExternalUrl: vi.fn(async () => undefined),
     openLocalHtmlInBrowser: vi.fn(async () => undefined),

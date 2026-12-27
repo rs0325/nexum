@@ -711,6 +711,7 @@ export default function TriageInboxView({
               rpc: connection.callRpc,
               workspaceId,
               workspaceRoot: session?.worktree_path ?? session?.target.working_dir ?? workspace?.root_path,
+              remoteSession: session?.target.kind === "ssh_lease",
               sessionId,
             }}
           >

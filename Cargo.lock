@@ -3327,9 +3327,13 @@ dependencies = [
 name = "nexum-desktop"
 version = "1.16.0"
 dependencies = [
+ "gtk",
  "nexum-contracts",
  "nexum-core",
  "nexumd",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "reqwest",
  "serde",
  "serde_json",
@@ -3338,6 +3342,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "windows 0.62.2",
  "windows-future 0.3.2",
