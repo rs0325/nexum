@@ -5,6 +5,8 @@ import {
   desktopPlatform,
   detectEditors,
   downloadWorkspaceFile,
+  isImageViewerPath,
+  openImageInViewer,
   isExecutablePath,
   isDesktopShellAvailable,
   openExternalUrl,
@@ -30,11 +32,20 @@ it.each([
   expect(isExecutablePath("run.sh.txt", platform)).toBe(false);
 });
 
+it("画像ビューアの対象からフォルダ・SVG・実行形式を除く", () => {
+  for (const ext of ["PNG", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tif", "tiff", "heic", "heif"]) {
+    expect(isImageViewerPath("a." + ext)).toBe(true);
+  }
+  expect(isImageViewerPath("dir.png", true)).toBe(false);
+  for (const ext of ["svg", "svgz", "png.exe", "html"]) expect(isImageViewerPath("a." + ext)).toBe(false);
+});
+
 function installBridge() {
   const bridge = {
     platform: "windows" as const,
     detectEditors: vi.fn(async () => [{ kind: "vscode" as const, displayName: "VS Code", available: true }]),
     openFileWith: vi.fn(async () => undefined),
+    openImageInViewer: vi.fn(),
     executeFile: vi.fn(),
     copyFileToClipboard: vi.fn(),
     revealInExplorer: vi.fn(async () => undefined),
@@ -129,6 +140,9 @@ describe("desktop-shell（デスクトップブリッジ）", () => {
     expect(isDesktopShellAvailable()).toBe(true);
     expect(desktopPlatform()).toBe("windows");
     await expect(detectEditors()).resolves.toHaveLength(1);
+    const scope = { workspaceId: "w", sessionId: "s", path: "./a.PNG" };
+    await openImageInViewer(scope);
+    expect(bridge.openImageInViewer).toHaveBeenCalledWith(scope);
     await openFileWith({ workspaceId: "w", path: "C:/repo/a.ts", editor: "intellij", line: 3 });
     expect(bridge.openFileWith).toHaveBeenCalledWith({ workspaceId: "w", path: "C:/repo/a.ts", editor: "intellij", line: 3 });
     await revealInExplorer({ workspaceId: "w", path: "C:/repo/a.ts" });

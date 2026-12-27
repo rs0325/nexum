@@ -465,6 +465,40 @@ describe("RichMessageView", () => {
     expect(revokeObjectUrlSpy).toHaveBeenCalledWith("blob:nexum-test-1");
   });
 
+  it("空白と改行を挟む画像だけをまとめ、本文混在段落で区切る", () => {
+    const { container } = render(<RichMessageView text={"![](a.png)  \n![](b.png) <br> ![](c.png)\n\n本文 ![](d.png)\n\n![](e.png)"} />);
+    expect(Array.from(container.querySelectorAll(".rm-media-grid"), (grid) => grid.children.length)).toEqual([3, 1]);
+    expect(container.querySelector("p.rm-paragraph [data-local-image]")).toBeTruthy();
+  });
+
+  it.each([
+    ["windows", "フォトで開く"], ["macos", "プレビューで開く"], ["linux", "画像ビューアで開く"],
+    [null, "フォトで開く"],
+  ] as const)("画像メニューのラベルと利用可否を切り替える（%s）", (platform, label) => {
+    const openImageInViewer = vi.fn().mockResolvedValue(undefined);
+    if (platform) vi.stubGlobal("__NEXUM_DESKTOP_SHELL__", { platform, openImageInViewer });
+    const view = (remoteSession: boolean, workspaceId = "ws") => (
+      <LinkActionContext.Provider value={{ workspaceId, remoteSession, onOpenFile: vi.fn() }}>
+        <RichMessageView text="[画像](a.PNG)" />
+      </LinkActionContext.Provider>
+    );
+    const { rerender } = render(view(false));
+    fireEvent.contextMenu(screen.getByRole("button", { name: "画像" }));
+    const item = screen.getByRole("menuitem", { name: label });
+    expect(screen.getAllByRole("menuitem")[0]).toBe(item);
+    fireEvent.click(item);
+    expect(openImageInViewer).toHaveBeenCalledTimes(platform ? 1 : 0);
+    fireEvent.keyDown(window, { key: "Escape" });
+    for (const disabledView of [view(true), view(false, "")]) {
+      rerender(disabledView);
+      fireEvent.contextMenu(screen.getByRole("button", { name: "画像" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: label }));
+      expect(openImageInViewer).toHaveBeenCalledTimes(platform ? 1 : 0);
+      fireEvent.keyDown(window, { key: "Escape" });
+    }
+    vi.unstubAllGlobals();
+  });
+
   it("画像と動画の各記法でローカルパスのコピー、ビューア起動、右クリックを提供する", async () => {
     const onOpenFile = vi.fn();
     const previewImage = vi.fn(async (path: string) => ({
@@ -477,7 +511,9 @@ describe("RichMessageView", () => {
       </LinkActionContext.Provider>,
     );
     await waitFor(() => expect(container.querySelectorAll(".rm-media-thumb")).toHaveLength(3));
-    expect(container.querySelector(".rm-local-image-caption")?.textContent).toBe("a.png");
+    expect(container.querySelector(".rm-local-image-caption")).toBeNull();
+    expect(container.querySelector(".rm-media-grid")?.children).toHaveLength(3);
+    expect(container.querySelector(".rm-media-thumb")?.getAttribute("title")).toBe("./a.png");
     const thumbs = container.querySelectorAll(".rm-media-thumb");
     for (const [i, path] of ["./a.png", "./b.mp4", "./c.mp4"].entries()) {
       fireEvent.click(thumbs[i]);

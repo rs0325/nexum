@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use nexum_desktop::external_open::{
-    is_execution_target, normalize_external_open_path, resolve_and_validate_workspace_path,
-    validate_file_action_target,
+    is_execution_target, is_image_viewer_target, normalize_external_open_path,
+    resolve_and_validate_workspace_path, validate_file_action_target,
 };
 
 #[test]
@@ -103,7 +103,27 @@ fn protects_internal_data_even_when_copying_a_parent() {
 }
 
 #[test]
-fn executable_link_cannot_disguise_a_secret() {
+fn image_viewer_accepts_only_raster_files() {
+    let temp = tempfile::tempdir().unwrap();
+    for ext in [
+        "PNG", "jpg", "Jpeg", "gif", "webp", "bmp", "ico", "avif", "tif", "tiff", "heic", "heif",
+        "svg", "svgz", "html", "png.exe", "sh",
+    ] {
+        let path = temp.path().join(format!("sample.{ext}"));
+        fs::write(&path, []).unwrap();
+        assert_eq!(
+            is_image_viewer_target(&path),
+            !matches!(ext, "svg" | "svgz" | "html" | "png.exe" | "sh"),
+            "{ext}"
+        );
+    }
+    let dir = temp.path().join("folder.png");
+    fs::create_dir(&dir).unwrap();
+    assert!(!is_image_viewer_target(&dir));
+}
+
+#[test]
+fn executable_and_image_links_cannot_disguise_a_secret() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let data = root.join("data");
@@ -115,20 +135,23 @@ fn executable_link_cannot_disguise_a_secret() {
     } else {
         "data/scratch/run.sh"
     };
-    #[cfg(windows)]
-    if let Err(err) = std::os::windows::fs::symlink_file(&secret, root.join(name)) {
-        if err.raw_os_error() == Some(1314) {
-            eprintln!("シンボリックリンク作成権限がないため未検証");
-            return;
+    for name in [name, "data/scratch/photo.png"] {
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&secret, root.join(name)) {
+            if err.raw_os_error() == Some(1314) {
+                eprintln!("シンボリックリンク作成権限がないため未検証");
+                return;
+            }
+            panic!("{err}");
         }
-        panic!("{err}");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, root.join(name)).unwrap();
+        let target = resolve(root, name);
+        assert_eq!(target.file_name().unwrap(), "daemon.token");
+        assert!(!is_execution_target(&target));
+        assert!(!is_image_viewer_target(&target));
+        assert!(validate_file_action_target(&target, &data).is_err());
     }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&secret, root.join(name)).unwrap();
-    let target = resolve(root, name);
-    assert_eq!(target.file_name().unwrap(), "daemon.token");
-    assert!(!is_execution_target(&target));
-    assert!(validate_file_action_target(&target, &data).is_err());
 }
 
 #[cfg(windows)]

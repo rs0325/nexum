@@ -22,6 +22,8 @@ it("出力と未送信チップで同一拡張子の取得中・取得後の PNG
   );
   expect(container.querySelectorAll(".fv-file-badge")).toHaveLength(2);
   await waitFor(() => expect(container.querySelectorAll(".rm-file-chip img, .nx-attachment-chip img")).toHaveLength(2));
+  expect(container.querySelector(".rm-file-chip img")?.getAttribute("width")).toBe("16");
+  expect(container.querySelector(".nx-attachment-chip img")?.getAttribute("width")).toBe("32");
   const next = render(<NativeFileIcon path="again.rs" />);
   await waitFor(() => expect(next.container.querySelector("img")?.getAttribute("src")).toBe("data:image/png;base64,AQ=="));
   expect(getFileIcon).toHaveBeenCalledTimes(1);
@@ -66,16 +68,14 @@ it("デコードに失敗したアイコンを破棄し、次の表示で再取�
   expect(getFileIcon).toHaveBeenCalledTimes(2);
 });
 
-it("サムネイル本体は縦横比を保ち、最小サイズはクリック枠だけに設定する", () => {
+it("画像と動画は正方形に切り抜き、拡大時は全体を表示する", () => {
   const css = readFileSync("src/rich-message/rich-message.css", "utf8").replaceAll("\r\n", "\n");
   const rule = (selector: string) => css.split(selector + " {")[1].split("}")[0];
   const media = rule(".rm-media-thumb-img,\n.rm-media-thumb-video");
-  expect(media).toContain("max-width: min(380px, 100%)");
-  expect(media).toContain("max-height: 280px");
-  expect(media).toContain("object-fit: contain");
-  expect(media).not.toMatch(/min-(width|height):/);
-  expect(rule(".rm-media-thumb")).toContain("min-width: 48px");
-  expect(rule(".rm-media-thumb")).toContain("min-height: 48px");
-  expect(rule(".rm-local-image-figure")).toContain("width: fit-content");
-  expect(rule(".rm-local-image-caption")).toContain("max-width: 100%");
+  expect(media).toContain("width: 100%");
+  expect(media).toContain("height: 100%");
+  expect(media).toContain("object-fit: cover");
+  expect(rule(".rm-media-thumb")).toContain("width: 96px");
+  expect(rule(".rm-media-thumb")).toContain("height: 96px");
+  expect(rule(".rm-lightbox-media")).toContain("object-fit: contain");
 });

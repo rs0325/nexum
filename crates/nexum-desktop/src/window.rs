@@ -306,6 +306,11 @@ column: opts && opts.column \
 }} \
 return Promise.reject(new Error(\"tauri invoke unavailable\")); \
 }}, \
+openImageInViewer: function(opts) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_open_image_in_viewer\", {{ \
+workspaceId: opts.workspaceId, sessionId: opts.sessionId, path: opts.path \
+}}); \
+}}, \
 executeFile: function(opts) {{ \
 return window.__TAURI_INTERNALS__.invoke(\"desktop_execute_file\", {{ \
 workspaceId: opts.workspaceId, sessionId: opts.sessionId, path: opts.path \

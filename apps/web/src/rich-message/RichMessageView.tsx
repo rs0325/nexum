@@ -31,6 +31,8 @@ import {
   downloadWorkspaceFile,
   executeFile,
   isExecutablePath,
+  isImageViewerPath,
+  openImageInViewer,
   isDesktopShellAvailable,
   openExternalUrl,
   openFileWith,
@@ -278,6 +280,19 @@ export function buildFileMenuItems(
       onSelect: () => void copyToClipboard(fullPath),
     },
   ];
+  if (!target.directory && isImageViewerPath(fullPath, target.directory)) {
+    const platform = desktopPlatform();
+    items.unshift({
+      id: "open-image-viewer",
+      label: t(platform === "macos" ? "linkMenu.openInPreview"
+        : platform === "linux" ? "linkMenu.openInImageViewer" : "linkMenu.openInPhotos"),
+      icon: "image",
+      disabled: !desktopReady || !scope,
+      onSelect: () => {
+        if (scope) void openImageInViewer(scope).catch((error) => report(error, "linkMenu.openImageFailed"));
+      },
+    });
+  }
   if (scope && isExecutablePath(fullPath, desktopPlatform(), target.directory)) {
     items.unshift({
       id: "execute",
@@ -794,11 +809,37 @@ export const RichMessageView = memo(function RichMessageView({
     };
 
     const renderBlockTokens = (blockTokens: Token[], keyPrefix: string): ReactNode => {
-      return blockTokens.map((token, idx) => {
+      const blocks: (Token | Token[])[] = [];
+      for (const token of blockTokens) {
+        if (token.type === "space") continue;
+        if (token.type === "paragraph") {
+          const content = (token as Tokens.Paragraph).tokens.filter((part) =>
+            part.type !== "br" && !(part.type === "text" && !part.raw.trim())
+            && !(part.type === "html" && /^<br\s*\/?>$/i.test(part.raw)));
+          if (content.length && content.every((part) => {
+            if (part.type === "image") return true;
+            const path = part.type === "link" ? (part as Tokens.Link).href
+              : part.type === "text" && !/\s/.test(part.raw) ? part.raw : "";
+            return VIDEO_PATH.test(path) && parseLinkTarget(path).kind === "file";
+          })) {
+            const previous = blocks.at(-1);
+            if (Array.isArray(previous)) previous.push(...content);
+            else blocks.push(content);
+            continue;
+          }
+        }
+        blocks.push(token);
+      }
+      return blocks.map((token, idx) => {
         const key = `${keyPrefix}-${idx}`;
+        if (Array.isArray(token)) {
+          return (
+            <div key={key} className="rm-media-grid">
+              {token.map((part, i) => renderInlineTokens([part], key + "-" + i))}
+            </div>
+          );
+        }
         switch (token.type) {
-          case "space":
-            return null;
           case "heading": {
             const heading = token as Tokens.Heading;
             const depth = Math.min(6, Math.max(1, heading.depth));

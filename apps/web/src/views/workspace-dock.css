@@ -318,10 +318,6 @@
   margin-top: 6px;
 }
 
-.message-attachments .rm-local-image-figure {
-  margin: 0;
-}
-
 .message-role {
   display: flex;
   align-items: center;

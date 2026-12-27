@@ -1101,27 +1101,27 @@ fn resolve_windows_explorer_exe() -> PathBuf {
     PathBuf::from("explorer.exe")
 }
 
-/// 検証済み URL（`http:`/`https:` またはローカル `.html` の `file:`）をシェル非経由で既定ブラウザ起動する。
-fn launch_default_browser(validated_url: &str) -> Result<(), String> {
+/// 検証済みの URL または絶対パスを OS の既定アプリで開く。
+fn launch_default_handler(target: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         // `cmd.exe` を一切経由せず `rundll32.exe url.dll,FileProtocolHandler <url>` を直接起動する。
         let mut cmd = Command::new(resolve_windows_system_exe("rundll32.exe"));
-        cmd.arg("url.dll,FileProtocolHandler").arg(validated_url);
+        cmd.arg("url.dll,FileProtocolHandler").arg(target);
         spawn_detached(cmd)
     }
 
     #[cfg(target_os = "macos")]
     {
         let mut cmd = Command::new("/usr/bin/open");
-        cmd.arg(validated_url);
+        cmd.arg(target);
         spawn_detached(cmd)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let mut cmd = Command::new("xdg-open");
-        cmd.arg(validated_url);
+        cmd.arg(target);
         spawn_detached(cmd)
     }
 }
@@ -1353,7 +1353,7 @@ pub async fn desktop_reveal_in_explorer(
 pub async fn desktop_open_external_url(webview: Webview, url: String) -> Result<(), String> {
     ensure_authorized_main_webview(&webview).map_err(|err| format!("permission_denied: {err}"))?;
     let validated = validate_external_url(&url)?;
-    tokio::task::spawn_blocking(move || launch_default_browser(&validated))
+    tokio::task::spawn_blocking(move || launch_default_handler(&validated))
         .await
         .map_err(|err| format!("open external URL task failed: {err}"))?
 }
@@ -1400,7 +1400,7 @@ pub async fn desktop_open_local_html_in_browser(
         let file_url = tauri::Url::from_file_path(&cleaned).map_err(|()| {
             "path_denied: failed to convert local HTML path to file URL".to_owned()
         })?;
-        launch_default_browser(file_url.as_str())
+        launch_default_handler(file_url.as_str())
     })
     .await
     .map_err(|err| format!("open local HTML task failed: {err}"))?
@@ -1419,6 +1419,50 @@ pub fn validate_file_action_target(target: &Path, data_dir: &Path) -> Result<(),
         return Err("path_denied: 内部データは操作できません".to_owned());
     }
     Ok(())
+}
+
+pub const IMAGE_VIEWER_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tif", "tiff", "heic", "heif",
+];
+
+/// 正規化済みの実体が画像ビューアに渡せる通常ファイルか判定する。
+pub fn is_image_viewer_target(target: &Path) -> bool {
+    target.is_file()
+        && target
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                IMAGE_VIEWER_EXTENSIONS
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            })
+}
+
+/// ローカルのスコープ検証を通過した画像を OS の既定アプリで開く。
+#[tauri::command]
+pub async fn desktop_open_image_in_viewer(
+    webview: Webview,
+    state: State<'_, AppRuntimeState>,
+    workspace_id: String,
+    session_id: Option<String>,
+    path: String,
+) -> Result<(), String> {
+    let target = file_action_path(&webview, state.inner(), workspace_id, session_id, path).await?;
+    tokio::task::spawn_blocking(move || {
+        if !is_image_viewer_target(&target) {
+            return Err("path_denied: 画像ビューアの対象外です".to_owned());
+        }
+        #[cfg(windows)]
+        {
+            crate::windows_shell::open_file(&target)
+        }
+        #[cfg(not(windows))]
+        {
+            launch_default_handler(&target)
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 /// 正規化済みの実体がホスト OS で実行を許可されたファイルか判定する。

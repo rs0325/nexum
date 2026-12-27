@@ -50,84 +50,143 @@
   padding: 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--nx-space-2, 8px);
 }
 
-.nx-attachment-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 240px;
-  padding: 3px 6px;
+.nx-attachment-chip,
+.message-attachments > .nx-attachment-file {
+  position: relative;
+  box-sizing: border-box;
+  flex: none;
+  width: 96px;
+  height: 96px;
+  aspect-ratio: 1 / 1;
   border: 1px solid var(--nx-border);
-  border-radius: var(--nx-radius-sm, 4px);
+  border-radius: var(--nx-radius-lg, 12px);
   background: var(--nx-surface);
-  font-size: 12px;
+  overflow: hidden;
 }
 
 .nx-attachment-chip[data-error="true"] {
   border-color: var(--nx-danger, #ef4444);
 }
 
-.nx-attachment-chip svg {
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-}
-
-.nx-attachment-thumb {
-  width: 22px;
-  height: 22px;
-  object-fit: cover;
-  border-radius: 3px;
-  flex-shrink: 0;
-}
-
 .nx-attachment-preview {
-  display: inline-flex;
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: inherit;
-  min-width: 0;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
   padding: 0;
   border: 0;
   background: transparent;
-  font: inherit;
   color: inherit;
+}
+
+.nx-attachment-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 button.nx-attachment-preview {
   cursor: pointer;
 }
 
+.nx-attachment-preview:focus-visible,
+.nx-attachment-remove:focus-visible {
+  outline: 2px solid var(--nx-accent);
+  outline-offset: -2px;
+}
+
+.nx-attachment-file {
+  gap: 3px;
+  padding: 4px;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 12px;
+  text-align: center;
+}
+
+.nx-attachment-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.nx-attachment-icon > svg,
+.nx-attachment-icon > .fv-file-badge {
+  width: 100%;
+  height: 100%;
+  align-items: center;
+  font-size: 16px;
+}
+
 .nx-attachment-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  max-width: 100%;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.2;
 }
 
 .nx-attachment-size {
   font-size: 10px;
   color: var(--nx-text-muted);
-  flex-shrink: 0;
+}
+
+.nx-attachment-error,
+.nx-attachment-status,
+.nx-attachment-remove {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  color: white;
+  background: rgba(0, 0, 0, 0.68);
+  border-radius: 999px;
+  padding: 0 5px;
+  font-size: 12px;
+}
+
+.nx-attachment-status {
+  bottom: 3px;
+  left: 3px;
 }
 
 .nx-attachment-error {
-  color: var(--nx-danger, #ef4444);
+  top: 3px;
+  left: 3px;
+  background: var(--nx-danger, #ef4444);
   font-weight: 700;
 }
 
 .nx-attachment-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  border: 0;
-  background: transparent;
-  color: var(--nx-text-muted);
+  top: 3px;
+  right: 3px;
+  z-index: 2;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  cursor: pointer;
+}
+
+.nx-attachment-remove:disabled {
+  cursor: not-allowed;
+}
+
+.nx-attachment-remove svg {
+  width: 14px;
+  height: 14px;
 }
 
 .nx-attachment-remove:hover:not(:disabled) {
-  color: var(--nx-text);
+  background: black;
 }
 
 /* Prompt queue bar */

@@ -64,6 +64,15 @@ export function isExecutablePath(path: string, platform = desktopPlatform(), dir
   return Boolean(platform && ext && extensions[platform].includes(ext.toLowerCase()));
 }
 
+/** メニュー表示用。ホスト側ではリンク解決後の実体を再検証する。 */
+export function isImageViewerPath(path: string, directory = false): boolean {
+  return !directory && /[^/\\]\.(?:png|jpe?g|gif|webp|bmp|ico|avif|tiff?|heic|heif)$/i.test(path);
+}
+
+export async function openImageInViewer(scope: DesktopFileScope): Promise<void> {
+  return requireBridge().openImageInViewer(scope);
+}
+
 /** ホスト側で実体パスと作業フォルダを確認し、承認時に起動する。 */
 export async function executeFile(scope: DesktopFileScope): Promise<void> {
   return requireBridge().executeFile(scope);

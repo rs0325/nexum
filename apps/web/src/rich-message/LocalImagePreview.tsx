@@ -144,6 +144,7 @@ function MediaPreview({ src, alt, previewImage, onOpenInFileViewer, onContextMen
           role="button"
           tabIndex={0}
           className={video ? "rm-media-thumb is-video" : "rm-media-thumb is-image"}
+          title={path}
           aria-label={action + ": " + label}
           onClick={open}
           onContextMenu={onContextMenu}
@@ -152,30 +153,12 @@ function MediaPreview({ src, alt, previewImage, onOpenInFileViewer, onContextMen
           }}
         >
           {video ? (
-            <>
-              <video
-                className="rm-image rm-media-thumb-video"
-                src={url}
-                muted playsInline preload="metadata" tabIndex={-1}
-                onLoadedMetadata={({ currentTarget: media }) => {
-                  if (media.currentTime === 0) {
-                    // WebKit で先頭フレームを表示する。シーク不可の場合はそのままにする。
-                    try { media.currentTime = 0.001; } catch {}
-                  }
-                }}
-              />
-              <span className="rm-media-play-overlay">
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <polygon points="8,5 19,12 8,19" fill="currentColor" />
-                </svg>
-              </span>
-            </>
+            <VideoThumbnail url={url} />
           ) : (
             <img className="rm-image rm-media-thumb-img" src={url} alt={alt ?? label}
               loading={external ? "lazy" : undefined} referrerPolicy={external ? "no-referrer" : undefined} />
           )}
         </span>
-        {!external && <span className="rm-local-image-caption mono" title={path} onContextMenu={onContextMenu}>{label}</span>}
         {lightboxOpen && createPortal(
           <MediaLightbox
             url={url} path={path} label={label} video={video} external={external}
@@ -202,7 +185,7 @@ function MediaPreview({ src, alt, previewImage, onOpenInFileViewer, onContextMen
   };
 
   return (
-    <span ref={observe} className="rm-local-image-card" onContextMenu={onContextMenu}
+    <span ref={observe} title={path} className="rm-local-image-card" onContextMenu={onContextMenu}
       data-local-image={loading ? "loading" : failed ? "error" : "fallback"}>
       <Icon name="image" />
       <span className="rm-local-image-label">{alt || path}</span>
@@ -224,9 +207,32 @@ function MediaPreview({ src, alt, previewImage, onOpenInFileViewer, onContextMen
   );
 }
 
-function MediaLightbox({ url, path, label, video, external, onClose, onOpenInFileViewer }: {
+export function VideoThumbnail({ url }: { url: string }) {
+  return (
+    <>
+      <video
+        className="rm-image rm-media-thumb-video"
+        src={url}
+        muted playsInline preload="metadata" tabIndex={-1}
+        onLoadedMetadata={({ currentTarget: media }) => {
+          if (media.currentTime === 0) {
+            // WebKit で先頭フレームを表示する。シーク不可の場合はそのままにする。
+            try { media.currentTime = 0.001; } catch {}
+          }
+        }}
+      />
+      <span className="rm-media-play-overlay">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <polygon points="8,5 19,12 8,19" fill="currentColor" />
+        </svg>
+      </span>
+    </>
+  );
+}
+
+export function MediaLightbox({ url, path, label, video, external, onClose, onOpenInFileViewer }: {
   url: string;
-  path: string;
+  path?: string;
   label: string;
   video: boolean;
   external: boolean;
@@ -279,12 +285,14 @@ function MediaLightbox({ url, path, label, video, external, onClose, onOpenInFil
         <div className="rm-lightbox-header" onClick={(event) => event.stopPropagation()}>
           <div className="rm-lightbox-info">
             <strong>{label}</strong>
-            <span className="rm-lightbox-path mono" title={path}>{path}</span>
+            {path && <span className="rm-lightbox-path mono" title={path}>{path}</span>}
           </div>
-          <button type="button" aria-label={t(external ? "linkMenu.copyLink" : "linkMenu.copyFullPath")}
-            onClick={async () => setCopied(await copyToClipboard(path))}>
-            <Icon name={copied ? "check" : "copy"} />
-          </button>
+          {path && (
+            <button type="button" aria-label={t(external ? "linkMenu.copyLink" : "linkMenu.copyFullPath")}
+              onClick={async () => setCopied(await copyToClipboard(path))}>
+              <Icon name={copied ? "check" : "copy"} />
+            </button>
+          )}
           {onOpenInFileViewer && (
             <button type="button" aria-label={t("fileViewer.title")} onClick={() => {
               onClose();

@@ -36,15 +36,15 @@ impl Cache {
         Some(icon)
     }
 
-    fn insert(&mut self, key: String, png: Vec<u8>) -> Option<DesktopFileIcon> {
+    fn insert(&mut self, key: String, (png, size): (Vec<u8>, u32)) -> Option<DesktopFileIcon> {
         if png.is_empty() || png.len().div_ceil(3) * 4 > 64 * 1024 {
             return None;
         }
         let icon = DesktopFileIcon {
             mime_type: "image/png",
             data_base64: STANDARD.encode(png),
-            width: 32,
-            height: 32,
+            width: size,
+            height: size,
         };
         self.0.retain(|(k, _)| k != &key);
         if self.0.len() == 256 {
@@ -76,7 +76,7 @@ fn lookup(
     raw: &str,
     dir: bool,
     data_dir: &Path,
-    load: impl Fn(&str, bool, Option<&Path>) -> Option<Vec<u8>>,
+    load: impl Fn(&str, bool, Option<&Path>) -> Option<(Vec<u8>, u32)>,
 ) -> Option<DesktopFileIcon> {
     let ext = Path::new(
         raw.trim_end_matches(['/', '\\'])
@@ -116,7 +116,7 @@ fn lookup(
     )
 }
 
-/// メイン画面に 32px の透過 PNG を返す。取得できない環境ではバッジ表示に委ねる。
+/// メイン画面に 32〜64px の透過 PNG を返す。取得できない環境ではバッジ表示に委ねる。
 #[tauri::command]
 pub async fn desktop_get_file_icon(
     webview: Webview,
@@ -239,7 +239,7 @@ mod platform {
         (lines == size).then_some(bytes)
     }
 
-    pub(super) fn load(ext: &str, dir: bool, path: Option<&Path>) -> Option<Vec<u8>> {
+    pub(super) fn load(ext: &str, dir: bool, path: Option<&Path>) -> Option<(Vec<u8>, u32)> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()? };
         let _com = Com;
         let mut flags = SHGFI_ICON | SHGFI_LARGEICON;
@@ -298,23 +298,66 @@ mod platform {
         } else {
             None
         };
-        let mut rgba = Vec::with_capacity(4096);
-        for y in 0..32 {
-            for x in 0..32 {
-                let i = 4 * ((y * size / 32) * size + x * size / 32);
-                let alpha = mask.as_ref().map_or(color[i + 3], |m| 255 - m[i]);
-                // Windows の乗算済み BGRA を PNG の非乗算 RGBA に戻す。
-                for &v in color[i..i + 3].iter().rev() {
-                    rgba.push(((v as u16 * 255) / alpha.max(1) as u16).min(255) as u8);
-                }
-                rgba.push(alpha);
+        encode_icon(&color, mask.as_deref(), size)
+    }
+
+    fn encode_icon(color: &[u8], mask: Option<&[u8]>, size: usize) -> Option<(Vec<u8>, u32)> {
+        let out = size.clamp(32, 64);
+        let mut rgba = Vec::with_capacity(out * out * 4);
+        for pixel in 0..out * out {
+            let source = if size == out {
+                pixel
+            } else {
+                let (x, y) = (pixel % out, pixel / out);
+                (y * size / out) * size + x * size / out
+            };
+            let i = source * 4;
+            let alpha = mask.map_or(color[i + 3], |m| 255 - m[i]);
+            // Windows の乗算済み BGRA を PNG の非乗算 RGBA に戻す。
+            for &v in color[i..i + 3].iter().rev() {
+                rgba.push(((v as u16 * 255) / alpha.max(1) as u16).min(255) as u8);
             }
+            rgba.push(alpha);
         }
         let mut png = Vec::new();
-        let mut encoder = png::Encoder::new(&mut png, 32, 32);
+        let mut encoder = png::Encoder::new(&mut png, out as u32, out as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.write_header().ok()?.write_image_data(&rgba).ok()?;
-        Some(png)
+        Some((png, out as u32))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn icon_png_normalizes_small_and_high_dpi_sizes() {
+        for (size, out, last) in [
+            (16, 32, 15),
+            (32, 32, 31),
+            (48, 48, 47),
+            (64, 64, 63),
+            (72, 64, 70),
+            (80, 64, 78),
+            (96, 64, 94),
+        ] {
+            let mut color = Vec::with_capacity(size * size * 4);
+            for y in 0..size {
+                for x in 0..size {
+                    color.extend_from_slice(&[x as u8, y as u8, 32, 128]);
+                }
+            }
+            let (png, width) = encode_icon(&color, None, size).unwrap();
+            assert_eq!(width, out);
+            let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+                .read_info()
+                .unwrap();
+            let mut buf = vec![0; (out * out * 4) as usize];
+            let info = reader.next_frame(&mut buf).unwrap();
+            assert_eq!(info.width, out);
+            assert_eq!(info.height, out);
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            let last = (last * 255 / 128) as u8;
+            assert_eq!(&buf[..4], &[63, 0, 0, 128]);
+            assert_eq!(&buf[buf.len() - 4..], &[63, last, last, 128]);
+        }
     }
 }
 
@@ -328,7 +371,7 @@ mod platform {
     };
     use std::path::Path;
 
-    pub(super) fn load(ext: &str, dir: bool, path: Option<&Path>) -> Option<Vec<u8>> {
+    pub(super) fn load(ext: &str, dir: bool, path: Option<&Path>) -> Option<(Vec<u8>, u32)> {
         if !gtk::is_initialized_main_thread() {
             return None;
         }
@@ -349,13 +392,14 @@ mod platform {
             gio::content_type_get_icon(&mime)
         };
         let pixbuf = theme
-            .lookup_by_gicon(&icon, 32, IconLookupFlags::FORCE_SIZE)?
+            .lookup_by_gicon(&icon, 64, IconLookupFlags::FORCE_SIZE)?
             .load_icon()
             .ok()?;
         pixbuf
-            .scale_simple(32, 32, InterpType::Bilinear)?
+            .scale_simple(64, 64, InterpType::Bilinear)?
             .save_to_bufferv("png", &[])
             .ok()
+            .map(|png| (png, 64))
     }
 }
 
@@ -370,7 +414,7 @@ mod platform {
     use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
     use std::path::Path;
 
-    pub(super) fn load(ext: &str, dir: bool, path: Option<&Path>) -> Option<Vec<u8>> {
+    pub(super) fn load(ext: &str, dir: bool, path: Option<&Path>) -> Option<(Vec<u8>, u32)> {
         let workspace = NSWorkspace::sharedWorkspace();
         let image = if let Some(path) = path {
             workspace.iconForFile(&NSString::from_str(path.to_str()?))
@@ -389,15 +433,15 @@ mod platform {
         // planes が null の場合、バッファは AppKit が確保・解放する。
         let rep = unsafe {
             NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-                NSBitmapImageRep::alloc(), std::ptr::null_mut(), 32, 32, 8, 4, true, false,
-                NSDeviceRGBColorSpace, 128, 32,
+                NSBitmapImageRep::alloc(), std::ptr::null_mut(), 64, 64, 8, 4, true, false,
+                NSDeviceRGBColorSpace, 256, 32,
             )?
         };
         let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
         NSGraphicsContext::saveGraphicsState_class();
         NSGraphicsContext::setCurrentContext(Some(&context));
         image.drawInRect_fromRect_operation_fraction(
-            NSRect::new(NSPoint::new(0., 0.), NSSize::new(32., 32.)),
+            NSRect::new(NSPoint::new(0., 0.), NSSize::new(64., 64.)),
             NSRect::default(),
             NSCompositingOperation::Copy,
             1.,
@@ -407,7 +451,7 @@ mod platform {
         unsafe {
             rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
         }
-        .map(|data| data.to_vec())
+        .map(|data| (data.to_vec(), 64))
     }
 }
 
@@ -427,7 +471,7 @@ mod tests {
             lookup(&cache, name, dir, Path::new("."), |_, _, path| {
                 assert!(path.is_none());
                 calls.set(calls.get() + 1);
-                Some(vec![1])
+                Some((vec![1], 64))
             })
             .unwrap();
         }
@@ -445,7 +489,7 @@ mod tests {
         let load = |ext: &str, dir: bool, path: Option<&Path>| {
             assert_eq!(ext, "app");
             assert!(!dir);
-            Some(vec![u8::from(path.is_some())])
+            Some((vec![u8::from(path.is_some())], 64))
         };
         let remote = lookup(&cache, "Remote.app", true, &data, load).unwrap();
         let local = lookup(&cache, bundle.to_str().unwrap(), true, &data, load).unwrap();
@@ -473,7 +517,7 @@ mod tests {
             lookup(&Mutex::default(), raw, false, &data, |ext, _, path| {
                 assert_eq!(ext, "exe");
                 assert!(path.is_none());
-                Some(vec![1])
+                Some((vec![1], 64))
             })
             .unwrap();
         }
@@ -483,11 +527,11 @@ mod tests {
     fn evicts_least_recent_and_bounds_encoded_bytes() {
         let mut cache = Cache::default();
         for i in 0..256 {
-            cache.insert(i.to_string(), vec![1]).unwrap();
+            cache.insert(i.to_string(), (vec![1], 64)).unwrap();
         }
         cache.get("0").unwrap();
-        cache.insert("new".into(), vec![0; 49152]).unwrap();
-        assert!(cache.insert("large".into(), vec![0; 49153]).is_none());
+        cache.insert("new".into(), (vec![0; 49152], 64)).unwrap();
+        assert!(cache.insert("large".into(), (vec![0; 49153], 64)).is_none());
         assert_eq!(cache.0.len(), 256);
         assert!(cache.get("1").is_none());
         assert!(cache.get("0").is_some());
@@ -497,15 +541,25 @@ mod tests {
     #[test]
     fn native_png_has_transparent_and_visible_pixels() {
         for dir in [true, false] {
-            let png = platform::load("txt", dir, None).unwrap();
+            let icon = lookup(
+                &Mutex::default(),
+                "sample.txt",
+                dir,
+                Path::new("."),
+                platform::load,
+            )
+            .unwrap();
+            assert!((32..=64).contains(&icon.width));
+            assert_eq!(icon.width, icon.height);
+            let png = STANDARD.decode(icon.data_base64).unwrap();
             let mut reader = png::Decoder::new(std::io::Cursor::new(png))
                 .read_info()
                 .unwrap();
-            let mut buf = [0; 4096];
+            let mut buf = vec![0; (icon.width * icon.height * 4) as usize];
             let info = reader.next_frame(&mut buf).unwrap();
             assert_eq!(
                 (info.width, info.height, info.color_type),
-                (32, 32, png::ColorType::Rgba)
+                (icon.width, icon.height, png::ColorType::Rgba)
             );
             assert!(buf.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
             assert!(buf.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
