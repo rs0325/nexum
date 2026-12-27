@@ -93,7 +93,7 @@ private struct RemoteTile: View {
                     if media == .video { preview = nil }
                 }) {
                     if let preview, store.canEdit {
-                        MediaLightbox(preview: preview)
+                        MediaLightbox(preview: preview) { showing = false }
                     } else {
                         VStack {
                             if let failure { Text(failure) } else { ProgressView() }

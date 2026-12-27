@@ -10,7 +10,6 @@ struct AttachmentStagingHelper: Sendable, Transferable {
     let data: Data
     let name: String
     let mime: String?
-    var resized = false
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .movie) { received in
@@ -66,7 +65,7 @@ struct AttachmentStagingHelper: Sendable, Transferable {
             for quality in [CGFloat(0.85), 0.65, 0.45] {
                 if let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: quality),
                    jpeg.count <= AttachmentLimit.bytes {
-                    return Self(data: jpeg, name: "photo.jpg", mime: "image/jpeg", resized: true)
+                    return Self(data: jpeg, name: "photo.jpg", mime: "image/jpeg")
                 }
             }
         }

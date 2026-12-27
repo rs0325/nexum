@@ -15,7 +15,7 @@ struct SessionComposerView: View {
     @State private var choosingPhoto = false
     @State private var choosingModel = false
     @State private var options = SessionOptions()
-    @State private var photo: PhotosPickerItem?
+    @State private var photos: [PhotosPickerItem] = []
     @State private var importing = false
     @State private var attachments: [Attachment] = []
     @State private var enlarged: Attachment?
@@ -25,7 +25,6 @@ struct SessionComposerView: View {
 
     private struct Attachment: Identifiable {
         let item: StagedAttachment
-        let resized: Bool
         let thumbnail: UIImage?
         let preview: FilePreview?
         var media: FilePreview.Media? {
@@ -46,7 +45,12 @@ struct SessionComposerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let failure {
-                Text(failure).font(.caption).foregroundStyle(.red).lineLimit(4)
+                ViewThatFits(in: .vertical) {
+                    Text(failure).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { Text(failure) }
+                }
+                .font(.caption).foregroundStyle(.red)
+                .frame(maxHeight: 80, alignment: .topLeading)
             }
             if action == .interruptOnly { Text("このドライバーは途中介入に対応していません。").font(.caption) }
             if action == .disabled { Text("設定からセッションを再起動してください。").font(.caption) }
@@ -128,9 +132,9 @@ struct SessionComposerView: View {
             }
         })
         .padding(.horizontal, 10)
-        .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .any(of: [.images, .videos]))
+        .photosPicker(isPresented: $choosingPhoto, selection: $photos, matching: .any(of: [.images, .videos]))
         .fullScreenCover(item: $enlarged) { attachment in
-            if let preview = attachment.preview { MediaLightbox(preview: preview) }
+            if let preview = attachment.preview { MediaLightbox(preview: preview) { enlarged = nil } }
         }
         .sheet(isPresented: $choosingModel) {
             NavigationStack {
@@ -157,25 +161,26 @@ struct SessionComposerView: View {
         }
         .padding(.bottom, 6)
         .task(id: prompt) { await complete() }
-        .onChange(of: photo) {
-            guard let photo else { return }
-            self.photo = nil
+        .onChange(of: photos) { _, selection in
+            guard !selection.isEmpty else { return }
+            photos = []
             run {
-                if photo.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }) {
-                    guard let video = try await photo.loadTransferable(type: AttachmentStagingHelper.self) else {
-                        throw AttachmentStagingHelper.PhotoError.invalidVideo
+                await stageBatch(selection) { photo in
+                    if photo.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }) {
+                        guard let video = try await photo.loadTransferable(type: AttachmentStagingHelper.self) else {
+                            throw AttachmentStagingHelper.PhotoError.invalidVideo
+                        }
+                        return video
                     }
-                    try await stage(video)
-                    return
+                    guard let data = try await photo.loadTransferable(type: Data.self) else {
+                        throw AttachmentStagingHelper.PhotoError.invalid
+                    }
+                    return try await AttachmentStagingHelper.photo(data)
                 }
-                guard let data = try await photo.loadTransferable(type: Data.self) else {
-                    throw AttachmentStagingHelper.PhotoError.invalid
-                }
-                try await stage(AttachmentStagingHelper.photo(data))
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
-            run { try await stage(AttachmentStagingHelper.file(result.get())) }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
+            run { try await stageBatch(result.get(), load: AttachmentStagingHelper.file) }
         }
     }
 
@@ -201,12 +206,6 @@ struct SessionComposerView: View {
                                        kind: FileKind(path: item.displayName, isDirectory: item.kind == .directory),
                                        bytes: Int(exactly: item.byteLength), media: attachment.media,
                                        image: attachment.thumbnail)
-                            .overlay(alignment: .bottom) {
-                                if attachment.resized {
-                                    Text("縮小済み").font(.caption2.bold()).foregroundStyle(.white)
-                                        .padding(4).background(.black.opacity(0.6), in: Capsule()).padding(4)
-                                }
-                            }
                     }
                     .disabled(attachment.preview == nil)
                     Button {
@@ -301,6 +300,17 @@ struct SessionComposerView: View {
         }
     }
 
+    private func stageBatch<Item: Sendable>(_ items: [Item], load: (Item) async throws -> AttachmentStagingHelper) async {
+        var errors: [String] = []
+        for (index, item) in items.enumerated() {
+            do { try await stage(load(item)) }
+            catch { errors.append("\(index + 1)件目：\(sessionErrorMessage(error))") }
+        }
+        if !errors.isEmpty {
+            failure = "\(errors.count)件の添付に失敗しました。\n" + errors.joined(separator: "\n")
+        }
+    }
+
     private func stage(_ file: AttachmentStagingHelper) async throws {
         beginAttachment()
         try AttachmentLimit.check(file.data.count)
@@ -319,7 +329,7 @@ struct SessionComposerView: View {
             thumbnail = nil
             preview = nil
         }
-        attachments.append(Attachment(item: item, resized: file.resized, thumbnail: thumbnail, preview: preview))
+        attachments.append(Attachment(item: item, thumbnail: thumbnail, preview: preview))
     }
 
     private func submit() async throws {

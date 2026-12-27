@@ -77,27 +77,34 @@ struct AttachmentTile: View {
 
 struct MediaLightbox: View {
     let preview: FilePreview
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var fadingOut = false
     @State private var isZoomed = false
     @State private var dismissOffset: CGFloat = 0
 
     var body: some View {
+        let mediaOpacity = max(0.4, 1 - Double(dismissOffset) / 500)
         ZStack(alignment: .topTrailing) {
             Color.black.opacity(max(0.2, 1 - Double(dismissOffset) / 300)).ignoresSafeArea()
             if case .image(let data) = preview, let image = UIImage(data: data) {
                 ZoomableImageView(image: image) { isZoomed = $0 }
                     .ignoresSafeArea()
+                    .opacity(mediaOpacity)
                     .offset(y: dismissOffset)
-                    .simultaneousGesture(dismissGesture)
+                    .simultaneousGesture(dismissGesture(topOnly: isZoomed))
                     .onChange(of: isZoomed) { if isZoomed { dismissOffset = 0 } }
             } else if case .video = preview {
                 MediaPreviewView(preview: preview, autoplay: true)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(mediaOpacity)
+                    .offset(y: dismissOffset)
+                    .simultaneousGesture(dismissGesture(topOnly: true))
             } else {
                 ContentUnavailableView("表示できません。形式やサイズを PC で確認してください。", systemImage: "photo")
                     .preferredColorScheme(.dark)
             }
-            Button("閉じる", systemImage: "xmark") { dismiss() }
+            Button("閉じる", systemImage: "xmark") { close() }
                 .labelStyle(.iconOnly)
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
@@ -107,14 +114,27 @@ struct MediaLightbox: View {
                 .overlay { Circle().stroke(Color.white.opacity(0.28), lineWidth: 1) }
                 .padding()
         }
+        .opacity(fadingOut ? 0 : 1)
+        .allowsHitTesting(!fadingOut)
         .presentationBackground(.clear)
     }
 
-    private var dismissGesture: some Gesture {
+    private func close() {
+        guard !fadingOut else { return }
+        withAnimation(.easeOut(duration: 0.2)) {
+            fadingOut = true
+        } completion: {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { onClose?() ?? dismiss() }
+        }
+    }
+
+    private func dismissGesture(topOnly: Bool) -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .local)
             .onChanged { value in
                 let height = value.translation.height
-                if (!isZoomed || value.startLocation.y < 120),
+                if (!topOnly || value.startLocation.y < 140),
                    height > 12, height > abs(value.translation.width) * 1.2 {
                     dismissOffset = height
                 } else {
@@ -124,7 +144,7 @@ struct MediaLightbox: View {
             .onEnded { value in
                 guard dismissOffset > 0 else { return }
                 if value.translation.height > 90 || value.predictedEndTranslation.height > 180 {
-                    dismiss()
+                    close()
                 } else {
                     withAnimation(.spring(duration: 0.25)) { dismissOffset = 0 }
                 }
@@ -153,7 +173,9 @@ struct MediaPreviewView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("画像を拡大")
-                .fullScreenCover(isPresented: $enlarged) { MediaLightbox(preview: preview) }
+                .fullScreenCover(isPresented: $enlarged) {
+                    MediaLightbox(preview: preview) { enlarged = false }
+                }
             } else {
                 ContentUnavailableView("画像を読み込めません", systemImage: "photo")
             }
