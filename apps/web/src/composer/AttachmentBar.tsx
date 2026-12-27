@@ -138,7 +138,7 @@ function partitionFilesBySize(
   return { accepted, rejected };
 }
 
-/** コンポーザ領域のドラッグ＆ドロップと `Ctrl+V` 画像貼り付けをまとめて扱うフック。 */
+/** セッションパネルのドラッグ＆ドロップと `Ctrl+V` 画像貼り付けをまとめて扱うフック。 */
 export function useComposerDropAndPaste({
   onAddFiles,
   disabled = false,
@@ -251,7 +251,7 @@ export function useComposerDropAndPaste({
   };
 }
 
-export type HostPathAttachmentInput = Extract<PromptAttachmentInput, { source: "host_path" }>;
+export type HostPathAttachmentInput = Extract<PromptAttachmentInput, { source: "host_path" }> & { byteLength?: number };
 
 function normalizeHostPath(path: string): string {
   const slashed = path.replace(/\\/g, "/").replace(/\/+/g, "/");
@@ -289,11 +289,11 @@ function decodeDroppedFile(content: DesktopDroppedFileContent): File {
   return new File([bytes], content.fileName, content.mimeType ? { type: content.mimeType } : undefined);
 }
 
-/** 座標位置のコンポーザ所属セッション。該当なしでコンポーザが 1 つだけならそのセッションとする。 */
+/** 座標位置のパネルを優先し、該当なしでコンポーザが 1 つだけならそのセッションとする。 */
 function resolveDropSessionId(x?: number, y?: number): string | null {
   if (typeof x === "number" && typeof y === "number") {
-    const hit = document.elementFromPoint?.(x, y)?.closest("[data-composer-session-id]");
-    if (hit) return hit.getAttribute("data-composer-session-id");
+    const hit = document.elementFromPoint?.(x, y)?.closest("[data-composer-session-id], [data-session-id]");
+    if (hit) return hit.getAttribute("data-composer-session-id") ?? hit.getAttribute("data-session-id");
   }
   const all = document.querySelectorAll("[data-composer-session-id]");
   return all.length === 1 ? all[0].getAttribute("data-composer-session-id") : null;
@@ -317,7 +317,7 @@ export interface DesktopComposerFileDropOptions {
 
 /**
  * デスクトップシェルのネイティブ D&D（`window.__NEXUM_FILE_DROP__`）を購読し、座標が自セッションの
- * コンポーザ上にあるときだけハイライト・添付を行う。ブラウザ版ではブリッジが無いため何もしない。
+ * パネル上にあるときだけハイライト・添付を行う。ブラウザ版ではブリッジが無いため何もしない。
  */
 export function useDesktopComposerFileDrop(options: DesktopComposerFileDropOptions): { desktopDragActive: boolean } {
   const { t } = useTranslation();
@@ -340,7 +340,7 @@ export function useDesktopComposerFileDrop(options: DesktopComposerFileDropOptio
       const hostPaths: HostPathAttachmentInput[] = [];
       for (const entry of items) {
         if (isPathWithinAllowedRoots(entry.path, current.allowedRoots)) {
-          hostPaths.push({ source: "host_path", path: entry.path, kind: hostPathKind(entry) });
+          hostPaths.push({ source: "host_path", path: entry.path, kind: hostPathKind(entry), byteLength: entry.byteLength });
         } else if (entry.isDirectory) {
           current.onError(`${translate("composer.dropFolderOutsideRoot")} (${entry.name})`);
         } else {

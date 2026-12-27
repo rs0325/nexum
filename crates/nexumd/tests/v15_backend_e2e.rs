@@ -273,7 +273,21 @@ async fn projects_sessions_workspace_search_skills_and_attachments_e2e() {
     fs::create_dir_all(ws_a.join("src")).expect("ws_a/src");
     fs::create_dir_all(ws_a.join("node_modules/pkg")).expect("node_modules");
     fs::create_dir_all(ws_a.join("target/debug")).expect("target");
-    fs::create_dir_all(ws_a.join(".git/objects")).expect(".git");
+    for args in [
+        vec!["init"],
+        vec!["worktree", "add", "--orphan", "-b", "linked", "../linked"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&ws_a)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let linked_image = tmp.path().join("linked/shot.png");
+    fs::write(&linked_image, b"\x89PNG\r\n\x1a\n").unwrap();
     fs::create_dir_all(ws_a.join(".nexum/skills/code-review")).expect("nexum skill");
     fs::create_dir_all(ws_a.join(".claude/skills/refactor")).expect("claude skill");
     fs::create_dir_all(&ws_b).expect("ws_b");
@@ -558,6 +572,10 @@ async fn projects_sessions_workspace_search_skills_and_attachments_e2e() {
                 PromptAttachmentInput::HostPath {
                     path: ws_a.join("src/notes.txt").to_string_lossy().into_owned(),
                     kind: PromptAttachmentKind::TextFile,
+                },
+                PromptAttachmentInput::HostPath {
+                    path: linked_image.to_string_lossy().into_owned(),
+                    kind: PromptAttachmentKind::Image,
                 }
             ]
         }),
@@ -597,7 +615,10 @@ async fn projects_sessions_workspace_search_skills_and_attachments_e2e() {
         })
         .expect("UserMessage present");
     assert_eq!(user_msg.0, "Please inspect these files");
-    assert_eq!(user_msg.1.as_ref().map(Vec::len), Some(2));
+    let attachments = user_msg.1.unwrap();
+    assert_eq!(attachments.len(), 3);
+    assert_eq!(attachments[2].mime_type.as_deref(), Some("image/png"));
+    assert_eq!(attachments[2].byte_length, 8);
 
     // セッション完了切替・並べ替え・稼働時刻・reasoning_effort の永続化確認
     let completed: SessionSetCompletedResult = rpc_ok(
@@ -1015,8 +1036,14 @@ async fn v15_security_and_edge_case_regressions() {
         .expect("s1 present");
     assert_eq!(s1_after_fail.reasoning_effort.as_deref(), Some("low"));
 
-    // 5. [B-4] HostPath 相対パス（ドライブ相対含む）および予約デバイス名を PathDenied で拒否
-    for bad_host in ["src/sample.txt", "C:sample.txt", "CON.txt"] {
+    // 5. [B-4] 相対パス、予約デバイス名、代替データストリームを拒否する。
+    let ads = ws.join("src/sample.txt:stream");
+    for bad_host in [
+        "src/sample.txt",
+        "C:sample.txt",
+        "CON.txt",
+        ads.to_str().unwrap(),
+    ] {
         let resp = rpc_call(
             &client,
             &base_url,

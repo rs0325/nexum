@@ -1454,8 +1454,9 @@ describe("useDesktopComposerFileDrop", () => {
       ...props,
     });
     return (
-      <div data-composer-session-id={props.sessionId} data-testid={`pane-${props.sessionId}`} data-active={String(desktopDragActive)}>
+      <div data-session-id={props.sessionId} data-testid={`pane-${props.sessionId}`} data-active={String(desktopDragActive)}>
         <span data-testid={`inner-${props.sessionId}`} />
+        <div data-composer-session-id={props.sessionId} />
       </div>
     );
   }

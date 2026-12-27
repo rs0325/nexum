@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! ネイティブ `WindowEvent::DragDrop` ブリッジおよび一時ドロップ許可証付きファイル読取。
+//! ネイティブ `WebviewEvent::DragDrop` ブリッジおよび一時ドロップ許可証付きファイル読取。
 //!
 //! OS ネイティブ D&D で実際にドロップされた正規化パスのみをメモリ内に TTL 60 秒・件数上限付きで保持し、
 //! WebView JS からの任意ホストファイル読み取りを構造的に防止する。
@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nexum_core::security::strip_windows_verbatim_prefix;
+use nexum_core::security::{path_is_within, strip_windows_verbatim_prefix};
 use serde::{Deserialize, Serialize};
 use tauri::{State, Webview};
 
-use crate::external_open::{is_within_data_dir, validate_raw_path, validate_resolved_path};
+use crate::external_open::{validate_raw_path, validate_resolved_path};
 use crate::state::AppRuntimeState;
 use crate::window::ensure_authorized_main_webview;
 
@@ -118,7 +118,7 @@ impl RecentDroppedPaths {
 
     /// `Drop` イベントで受け取ったパス群を検証・登録し、WebView へ渡すメタデータ一覧を返す。
     ///
-    /// `<data_dir>` 配下および UNC / デバイス名前空間 / 制御文字パスは登録も通知も行わず完全に除外する。
+    /// 管理 worktree 以外のデータ領域と UNC / デバイス名前空間 / 制御文字パスは除外する。
     /// 大量ファイル一括ドロップによる UI スレッド DoS と先頭追い出し不整合を防ぐため、
     /// 処理件数は `self.max_entries` で打ち切る。
     pub fn record_dropped_paths(
@@ -158,7 +158,7 @@ impl RecentDroppedPaths {
             let Ok(cleaned) = validate_resolved_path(&canonical) else {
                 continue;
             };
-            if is_within_data_dir(&cleaned, data_dir) {
+            if is_protected_drop_path(&cleaned, data_dir) {
                 continue;
             }
             let Ok(meta) = fs::metadata(&cleaned) else {
@@ -269,7 +269,7 @@ pub fn inspect_drag_enter_entries(paths: &[PathBuf], data_dir: &Path) -> Vec<Des
         let Ok(cleaned) = validate_resolved_path(&canonical) else {
             continue;
         };
-        if is_within_data_dir(&cleaned, data_dir) {
+        if is_protected_drop_path(&cleaned, data_dir) {
             continue;
         }
         let Ok(meta) = fs::metadata(&cleaned) else {
@@ -368,7 +368,15 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-/// ドロップ許可証・`<data_dir>` 拒否・通常ファイル・10 MiB 上限のすべてを満たす場合のみ Base64 内容を返す。
+fn is_protected_drop_path(path: &Path, data_dir: &Path) -> bool {
+    let Ok(root) = fs::canonicalize(data_dir) else {
+        return true;
+    };
+    // worktrees 自体が機密領域へのリンクでも例外を広げない。
+    path_is_within(path, &root) && !path_is_within(path, &root.join("worktrees"))
+}
+
+/// ドロップ許可証・データ領域の制限・通常ファイル・10 MiB 上限を満たす場合のみ Base64 内容を返す。
 pub fn read_dropped_file_at(
     raw_path: &str,
     data_dir: &Path,
@@ -380,7 +388,7 @@ pub fn read_dropped_file_at(
         .map_err(|err| format!("dropped file not found or cannot be resolved: {err}"))?;
     let cleaned = validate_resolved_path(&canonical)?;
 
-    if is_within_data_dir(&cleaned, data_dir) {
+    if is_protected_drop_path(&cleaned, data_dir) {
         return Err("reading files inside nexum data directory is denied".to_owned());
     }
 

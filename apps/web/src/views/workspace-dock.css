@@ -176,10 +176,24 @@
 /* Agent session panel */
 
 .agent-panel {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
   background: var(--nx-bg);
+}
+
+.agent-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  border: 2px dashed var(--nx-accent);
+  background: color-mix(in srgb, var(--nx-bg) 85%, transparent);
+  color: var(--nx-accent);
+  font-weight: 600;
 }
 
 .agent-header {

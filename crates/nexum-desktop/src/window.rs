@@ -679,6 +679,13 @@ pub fn show_or_create_main_window(
     let (_reopen_seq, promote_visible) = state.residency.complete_create();
     state.set_maximized_state(window.is_maximized().unwrap_or(false));
 
+    // unstable 有効時は子 WebView に届くため、ウィンドウ側では購読しない。
+    let app_for_drop = app.clone();
+    window.on_webview_event(move |event| {
+        if let tauri::WebviewEvent::DragDrop(event) = event {
+            handle_drag_drop_event(&app_for_drop, event);
+        }
+    });
     let app_for_event = app.clone();
     let brand_for_event = brand.clone();
     window.on_window_event(move |event| match event {
@@ -696,64 +703,6 @@ pub fn show_or_create_main_window(
                     emit_maximize_changed(&app_for_event, maximized);
                 }
             }
-        }
-        WindowEvent::DragDrop(drag_event) => {
-            let Some(webview) = app_for_event.get_webview(MAIN_WINDOW_LABEL) else {
-                return;
-            };
-            if !webview
-                .url()
-                .ok()
-                .is_some_and(|u| is_allowed_webview_url(&u))
-            {
-                return;
-            }
-            let scale_factor = app_for_event
-                .get_window(MAIN_WINDOW_LABEL)
-                .and_then(|win| win.scale_factor().ok())
-                .unwrap_or(1.0);
-            let runtime_state = app_for_event.state::<AppRuntimeState>();
-            let payload = match drag_event {
-                DragDropEvent::Enter { paths, position } => {
-                    let (x, y) = physical_to_logical(position.x, position.y, scale_factor);
-                    let items = inspect_drag_enter_entries(paths, runtime_state.data_dir());
-                    DesktopFileDropPayload {
-                        phase: DesktopFileDropPhase::Enter,
-                        x: Some(x),
-                        y: Some(y),
-                        items: Some(items),
-                    }
-                }
-                DragDropEvent::Over { position } => {
-                    let (x, y) = physical_to_logical(position.x, position.y, scale_factor);
-                    DesktopFileDropPayload {
-                        phase: DesktopFileDropPhase::Over,
-                        x: Some(x),
-                        y: Some(y),
-                        items: None,
-                    }
-                }
-                DragDropEvent::Drop { paths, position } => {
-                    let (x, y) = physical_to_logical(position.x, position.y, scale_factor);
-                    let dropped_registry = app_for_event.state::<RecentDroppedPaths>();
-                    let items =
-                        dropped_registry.record_dropped_paths(paths, runtime_state.data_dir());
-                    DesktopFileDropPayload {
-                        phase: DesktopFileDropPhase::Drop,
-                        x: Some(x),
-                        y: Some(y),
-                        items: Some(items),
-                    }
-                }
-                DragDropEvent::Leave => DesktopFileDropPayload {
-                    phase: DesktopFileDropPhase::Leave,
-                    x: None,
-                    y: None,
-                    items: None,
-                },
-                _ => return,
-            };
-            let _ = emit_file_drop(&app_for_event, &payload);
         }
         WindowEvent::Destroyed => {
             crate::speech::stop_active_recognition(&app_for_event);
@@ -786,6 +735,64 @@ pub fn show_or_create_main_window(
         let _ = window.set_focus();
     }
     Ok(app.get_window(MAIN_WINDOW_LABEL))
+}
+
+fn handle_drag_drop_event(app: &AppHandle, drag_event: &DragDropEvent) {
+    let Some(webview) = app.get_webview(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    if !webview
+        .url()
+        .ok()
+        .is_some_and(|u| is_allowed_webview_url(&u))
+    {
+        return;
+    }
+    let scale_factor = app
+        .get_window(MAIN_WINDOW_LABEL)
+        .and_then(|win| win.scale_factor().ok())
+        .unwrap_or(1.0);
+    let runtime_state = app.state::<AppRuntimeState>();
+    let payload = match drag_event {
+        DragDropEvent::Enter { paths, position } => {
+            let (x, y) = physical_to_logical(position.x, position.y, scale_factor);
+            let items = inspect_drag_enter_entries(paths, runtime_state.data_dir());
+            DesktopFileDropPayload {
+                phase: DesktopFileDropPhase::Enter,
+                x: Some(x),
+                y: Some(y),
+                items: Some(items),
+            }
+        }
+        DragDropEvent::Over { position } => {
+            let (x, y) = physical_to_logical(position.x, position.y, scale_factor);
+            DesktopFileDropPayload {
+                phase: DesktopFileDropPhase::Over,
+                x: Some(x),
+                y: Some(y),
+                items: None,
+            }
+        }
+        DragDropEvent::Drop { paths, position } => {
+            let (x, y) = physical_to_logical(position.x, position.y, scale_factor);
+            let dropped_registry = app.state::<RecentDroppedPaths>();
+            let items = dropped_registry.record_dropped_paths(paths, runtime_state.data_dir());
+            DesktopFileDropPayload {
+                phase: DesktopFileDropPhase::Drop,
+                x: Some(x),
+                y: Some(y),
+                items: Some(items),
+            }
+        }
+        DragDropEvent::Leave => DesktopFileDropPayload {
+            phase: DesktopFileDropPhase::Leave,
+            x: None,
+            y: None,
+            items: None,
+        },
+        _ => return,
+    };
+    let _ = emit_file_drop(app, &payload);
 }
 
 /// Stage 1: メインウィンドウを即座に非表示化し、アイドル解放タイマーを開始する（`0` 秒時は即 Stage 2）。

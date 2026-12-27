@@ -647,6 +647,38 @@ fn validate_resolved_path_rejects_post_canonicalize_unc_device_ads_and_reserved_
 }
 
 #[test]
+fn managed_worktree_is_the_only_droppable_data_subtree() {
+    let data = TempDirGuard::new("drop-data");
+    let paths = [
+        "worktrees/ws/note.txt",
+        "daemon.token",
+        "state.db",
+        "attachments/other/a",
+        "worktrees-old/a",
+    ]
+    .map(|name| data.path.join(name));
+    for path in &paths {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"abc").unwrap();
+    }
+    let registry = RecentDroppedPaths::default();
+    let now = Instant::now();
+    let entries = inspect_drag_enter_entries(&paths, &data.path);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "note.txt");
+    assert_eq!(
+        registry.record_dropped_paths_at(&paths, &data.path, now),
+        entries
+    );
+    assert_eq!(
+        read_dropped_file_at(&entries[0].path, &data.path, &registry, now)
+            .unwrap()
+            .byte_length,
+        3
+    );
+}
+
+#[test]
 fn recent_dropped_paths_enforces_drop_permission_ttl_capacity_data_dir_and_size_limit() {
     let outside = TempDirGuard::new("outside");
     let data_dir = TempDirGuard::new("data");
