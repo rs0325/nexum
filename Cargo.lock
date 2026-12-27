@@ -3327,6 +3327,7 @@ dependencies = [
 name = "nexum-desktop"
 version = "1.16.0"
 dependencies = [
+ "base64 0.22.1",
  "gtk",
  "nexum-contracts",
  "nexum-core",
@@ -3334,6 +3335,8 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "objc2-uniform-type-identifiers",
+ "png",
  "reqwest",
  "serde",
  "serde_json",

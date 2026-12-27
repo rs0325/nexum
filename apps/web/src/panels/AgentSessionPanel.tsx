@@ -110,7 +110,7 @@ import {
 import { RichMessageView } from "../rich-message";
 import { LocalImagePreview, mediaBlob, VIDEO_PATH } from "../rich-message/LocalImagePreview";
 import { classifyImageSource, copyToClipboard } from "../rich-message/clipboardFormatters";
-import { LinkActionContext, UserMessageBody, type LinkActionContextValue } from "../rich-message/RichMessageView";
+import { FileChipLink, LinkActionContext, useLinkMenu, UserMessageBody, type LinkActionContextValue } from "../rich-message/RichMessageView";
 import { COMPACT, measure } from "../rich-message/messageWindow";
 import type { PaneActions, SessionLinkScope, SessionShellActions } from "../views/dockTypes";
 
@@ -626,7 +626,7 @@ function UserMessage({
   initialOpen?: boolean;
 }) {
   const { t } = useTranslation();
-  const linkActions = useContext(LinkActionContext);
+  const { fileHandlers, overlay } = useLinkMenu(useContext(LinkActionContext));
   const [open, setOpen] = useCollapseState(collapseCommand, initialOpen);
   const bodyId = useId();
   const [copied, setCopied] = useState<boolean | null>(null);
@@ -694,25 +694,36 @@ function UserMessage({
           <div className="message-attachments">
             {attachments.map((file) => {
               const path = file.staged_path;
-              const media = file.kind === "image" || file.mime_type?.startsWith("video/") || VIDEO_PATH.test(path);
-              if (!path || !media || file.kind === "directory") {
-                return <span key={file.attachment_id} className="rm-file-chip" title={path}>{file.display_name}</span>;
-              }
               const source = classifyImageSource(path);
-              const openFile = linkActions?.onOpenFile;
+              const directory = file.kind === "directory";
+              const handlers = source.kind === "local" ? fileHandlers({ path: source.path }, directory) : {};
+              const media = file.kind === "image" || file.mime_type?.startsWith("video/") || VIDEO_PATH.test(path);
+              if (!path || !media || directory) {
+                return (
+                  <FileChipLink
+                    key={file.attachment_id}
+                    label={file.display_name}
+                    path={source.kind === "local" ? source.path : path || file.display_name}
+                    directory={directory}
+                    {...handlers}
+                  />
+                );
+              }
               return (
                 <LocalImagePreview
                   key={file.attachment_id}
                   src={path}
                   alt={file.display_name}
                   previewImage={previewImage}
-                  onOpenInFileViewer={openFile && source.kind === "local" ? () => openFile({ path: source.path }) : undefined}
+                  onOpenInFileViewer={handlers.onOpen}
+                  onContextMenu={handlers.onContextMenu}
                 />
               );
             })}
           </div>
         )}
       </Collapsible>
+      {overlay}
     </div>
   );
 }
@@ -1886,6 +1897,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   // デスクトップのネイティブ D&D でゼロコピー参照を許すのは、登録済みワークスペース・管理 worktree と
   // ローカルセッション自身の作業ディレクトリの配下だけ。SSH リース先・ピア PC のパスは含めない。
   const peerSession = peerRecord !== undefined;
+  const remoteSession = peerSession || session?.target.kind === "ssh_lease";
   const localWorkingDir = session?.target.kind === "local" ? session.target.working_dir : undefined;
   const localWorktreePath = session?.target.kind === "local" ? session.worktree_path : undefined;
   const allowedRoots = useMemo(
@@ -2015,7 +2027,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
   const workspaceRoot = session?.worktree_path ?? session?.target.working_dir;
   const fallbackWorkspaceRoot = workspace?.root_path;
   const linkActions = useMemo<LinkActionContextValue | null>(() => {
-    if (!shellActions || !workspaceId) return null;
+    if (!shellActions || !workspaceId) return remoteSession ? { remoteSession } : null;
     const resolveFileScope = (path: string): SessionLinkScope => {
       const s = store.getState();
       return resolveLinkScopeForPath(
@@ -2031,13 +2043,14 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       workspaceId,
       sessionId,
       workspaceRoot,
-      remoteSession: session?.target.kind === "ssh_lease",
+      remoteSession,
       resolveFileScope,
       onOpenFile: (target) => shellActions.openFile(target, resolveFileScope(target.path)),
       onOpenUrl: shellActions.openUrl,
       onOpenHtmlInBrowser: (target) => shellActions.openLocalHtml(target, resolveFileScope(target.path)),
     };
-  }, [shellActions, connection, store, workspaceId, sessionId, workspaceRoot, fallbackWorkspaceRoot, session?.target.kind]);
+  }, [shellActions, connection, store, workspaceId, sessionId, workspaceRoot, fallbackWorkspaceRoot, remoteSession]);
+  const attachmentMenu = useLinkMenu(linkActions);
   const registerGlossaryTerm = useCallback(
     (term: string, contextExcerpt: string) =>
       shellActions?.registerGlossaryTerm({
@@ -2672,8 +2685,13 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
             {recoveryAction.error && <span className="form-error">{recoveryAction.error}</span>}
           </div>
         )}
+        {attachmentMenu.overlay}
         <AttachmentBar
           attachments={attachments}
+          remote={remoteSession}
+          onOpenFile={linkActions?.onOpenFile}
+          onFileContextMenu={(event, path, directory) =>
+            attachmentMenu.fileHandlers({ path }, directory).onContextMenu?.(event)}
           onAddFiles={addFiles}
           onAddDirectory={peerSession ? undefined : addDirectory}
           onPickDirectoryFallback={peerSession ? undefined : () => setBrowsingFolder(true)}

@@ -145,6 +145,12 @@ declare global {
     }): Promise<void>;
     executeFile(opts: DesktopFileScope): Promise<void>;
     copyFileToClipboard(opts: DesktopFileScope): Promise<void>;
+    getFileIcon?(pathOrName: string, isDirectory?: boolean): Promise<{
+      mimeType: "image/png";
+      dataBase64: string;
+      width: number;
+      height: number;
+    } | null>;
     openExternalUrl(url: string): Promise<void>;
     openLocalHtmlInBrowser(opts: {
       workspaceId: string;

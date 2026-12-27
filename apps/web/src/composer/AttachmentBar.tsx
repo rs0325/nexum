@@ -17,6 +17,7 @@ import {
   pickDesktopDirectory,
   type PickPathResult,
 } from "../desktop-dialog";
+import { NativeFileIcon } from "../components/NativeFileIcon";
 import { classifyFileKind } from "../file-viewer/fileKind";
 import "./composer.css";
 
@@ -35,6 +36,9 @@ export interface ComposerAttachmentItem {
 }
 
 export interface AttachmentBarProps {
+  remote?: boolean;
+  onOpenFile?: (target: { path: string }) => void;
+  onFileContextMenu?: (event: React.MouseEvent, path: string, directory: boolean) => void;
   attachments: ComposerAttachmentItem[];
   onAddFiles: (files: File[]) => void;
   onAddDirectory?: (path: string) => void;
@@ -398,6 +402,9 @@ export function useDesktopComposerFileDrop(options: DesktopComposerFileDropOptio
 /** ファイル添付・フォルダ参照・添付チップ一覧を提供するコンポーザバー。 */
 export function AttachmentBar({
   attachments,
+  remote,
+  onOpenFile,
+  onFileContextMenu,
   onAddFiles,
   onAddDirectory,
   onPickDirectoryFallback,
@@ -494,57 +501,63 @@ export function AttachmentBar({
 
       {attachments.length > 0 && (
         <ul className="nx-attachment-chips" aria-label="添付ファイル一覧">
-          {attachments.map((item) => (
-            <li
-              key={item.id}
-              className="nx-attachment-chip"
-              data-attachment-kind={item.kind}
-              data-error={item.error ? "true" : undefined}
-            >
-              {item.kind === "image" && item.previewUrl ? (
-                <img
-                  className="nx-attachment-thumb"
-                  src={item.previewUrl}
-                  alt={item.displayName}
-                />
-              ) : (
-                <Icon
-                  name={
-                    item.kind === "directory"
-                      ? "folder"
-                      : item.kind === "image"
-                        ? "image"
-                        : "file"
-                  }
-                />
-              )}
-              <span
-                className="nx-attachment-name"
-                title={item.hostPath ?? item.displayName}
-                data-file-kind={classifyFileKind(item.displayName, { isDir: item.kind === "directory" })}
+          {attachments.map((item) => {
+            const path = item.stagedPath || item.hostPath;
+            const open = path && onOpenFile ? () => onOpenFile({ path }) : undefined;
+            const Preview = open ? "button" : "span";
+            return (
+              <li
+                key={item.id}
+                className="nx-attachment-chip"
+                onContextMenu={(event) => {
+                  if (path) onFileContextMenu?.(event, path, item.kind === "directory");
+                }}
+                data-attachment-kind={item.kind}
+                data-error={item.error ? "true" : undefined}
               >
-                {item.displayName}
-              </span>
-              {typeof item.byteLength === "number" && (
-                <span className="nx-attachment-size mono">{formatByteSize(item.byteLength)}</span>
-              )}
-              {item.staging && <span className="nx-attachment-status">…</span>}
-              {item.error && (
-                <span className="nx-attachment-error" title={formatUserErrorMessage(item.error)}>
-                  !
-                </span>
-              )}
-              <button
-                type="button"
-                className="nx-attachment-remove"
-                disabled={disabled}
-                onClick={() => onRemove(item.id)}
-                aria-label={`${item.displayName} を削除`}
-              >
-                <Icon name="x" />
-              </button>
-            </li>
-          ))}
+                <Preview className="nx-attachment-preview" type={open ? "button" : undefined} onClick={open}>
+                  {item.kind === "image" && item.previewUrl ? (
+                    <img
+                      className="nx-attachment-thumb"
+                      src={item.previewUrl}
+                      alt={item.displayName}
+                    />
+                  ) : (
+                    <NativeFileIcon
+                      path={item.hostPath || item.stagedPath || item.displayName}
+                      directory={item.kind === "directory"}
+                      remote={remote}
+                    />
+                  )}
+                  <span
+                    className="nx-attachment-name"
+                    title={item.hostPath ?? item.displayName}
+                    data-file-kind={classifyFileKind(item.displayName, { isDir: item.kind === "directory" })}
+                  >
+                    {item.displayName}
+                  </span>
+                </Preview>
+                {typeof item.byteLength === "number" && (
+                  <span className="nx-attachment-size mono">{formatByteSize(item.byteLength)}</span>
+                )}
+                {item.staging && <span className="nx-attachment-status">…</span>}
+                {item.error && (
+                  <span className="nx-attachment-error" title={formatUserErrorMessage(item.error)}>
+                    !
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="nx-attachment-remove"
+                  disabled={disabled}
+                  onClick={() => onRemove(item.id)}
+                  aria-label={`${item.displayName} を削除`}
+                >
+                  <Icon name="x" />
+                </button>
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

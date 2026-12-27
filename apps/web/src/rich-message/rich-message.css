@@ -165,6 +165,7 @@
 
 .rm-file-chip {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   gap: 4px;
   padding: 1px 6px;
@@ -174,6 +175,13 @@
   font-family: var(--nx-font-mono);
   font-size: 11px;
   vertical-align: middle;
+}
+
+.rm-file-chip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  overflow-wrap: anywhere;
 }
 
 .rm-file-chip svg {
@@ -386,7 +394,8 @@
 .rm-local-image-figure {
   vertical-align: top;
   margin: 2px 6px 2px 0;
-  max-width: calc(100% - 6px);
+  width: fit-content;
+  max-width: min(380px, 100%);
   align-items: flex-start;
   display: inline-flex;
   flex-direction: column;
@@ -394,7 +403,8 @@
 }
 
 .rm-local-image-caption {
-  max-width: 220px;
+  contain: inline-size;
+  max-width: 100%;
   width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -405,7 +415,12 @@
 
 .rm-media-thumb {
   position: relative;
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 0;
   max-width: 100%;
   border-radius: var(--nx-radius-md, 8px);
   border: 1px solid var(--nx-border);
@@ -429,11 +444,9 @@
   display: block;
   width: auto;
   height: auto;
-  max-width: min(220px, 100%);
-  max-height: 160px;
-  min-width: 80px;
-  min-height: 56px;
-  object-fit: cover;
+  max-width: min(380px, 100%);
+  max-height: 280px;
+  object-fit: contain;
   border: 0;
   border-radius: 0;
 }
