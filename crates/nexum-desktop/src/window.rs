@@ -290,6 +290,9 @@ return window.__TAURI_INTERNALS__.invoke(\"desktop_detect_editors\"); \
 }} \
 return Promise.reject(new Error(\"tauri invoke unavailable\")); \
 }}, \
+getFileIcon: function(pathOrName, isDirectory) {{ \
+return window.__TAURI_INTERNALS__.invoke(\"desktop_get_file_icon\", {{ pathOrName, isDirectory }}); \
+}}, \
 openFileWith: function(opts) {{ \
 if (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke) {{ \
 return window.__TAURI_INTERNALS__.invoke(\"desktop_open_file_with\", {{ \

@@ -57,6 +57,7 @@ import {
 } from "./clipboardFormatters";
 import { CsvTableBlock } from "./CsvTableBlock";
 import { HtmlSandboxBlock } from "./HtmlSandboxBlock";
+import { NativeFileIcon } from "../components/NativeFileIcon";
 import { LocalImagePreview, VIDEO_PATH } from "./LocalImagePreview";
 import "./rich-message.css";
 import { COMPACT, INITIAL, SAFE, exceedsSafeSize, messageWindow, plainChunks } from "./messageWindow";
@@ -314,19 +315,23 @@ interface MenuState {
   items: ContextMenuItem[];
 }
 
-function FileChipLink({
+export function FileChipLink({
   label,
   path,
+  directory,
   onOpen,
   onContextMenu,
 }: {
   label: ReactNode;
   path: string;
+  directory?: boolean;
   onOpen?: () => void;
   onContextMenu?: (event: ReactMouseEvent) => void;
 }) {
   const [copied, setCopied] = useState(false);
 
+  const ctx = useContext(LinkActionContext);
+  const icon = <NativeFileIcon path={path} directory={directory} remote={ctx?.remoteSession || isPeerScopedId(ctx?.workspaceId)} />;
   const handleCopy = async () => {
     const ok = await copyToClipboard(path);
     if (ok) {
@@ -339,16 +344,15 @@ function FileChipLink({
     <span
       className="rm-file-chip"
       data-local-file-path={path}
-      data-file-kind={classifyFileKind(path)}
+      data-file-kind={classifyFileKind(path, { isDir: directory })}
       onContextMenu={onContextMenu}
     >
-      <Icon name="file" />
       {onOpen ? (
         <button type="button" className="rm-file-chip-label rm-file-chip-open" onClick={onOpen} title={path}>
-          {label}
+          {icon}{label}
         </button>
       ) : (
-        <span className="rm-file-chip-label">{label}</span>
+        <span className="rm-file-chip-label" title={path}>{icon}{label}</span>
       )}
       <button
         type="button"
@@ -529,6 +533,55 @@ export function UserMessageBody({ text }: { text: string }) {
   return <><div className="message-body">{view.plain ?? view.body}</div>{view.controls}</>;
 }
 
+export function useLinkMenu(linkActions: LinkActionContextValue | null) {
+  const { t } = useTranslation();
+  const [menu, setMenu] = useState<MenuState | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+
+  const reportError = (error: unknown, fallbackKey?: string) => {
+    setActionError(formatUserErrorMessage(error, fallbackKey));
+  };
+
+  const openMenu = (event: ReactMouseEvent, items: ContextMenuItem[]) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setActionError(null);
+    setMenu({ x: event.clientX, y: event.clientY, items });
+  };
+
+  const fileHandlers = (target: FileLinkTarget, directory = false) => {
+    if (!linkActions) return {};
+    return {
+      onOpen: linkActions.onOpenFile ? () => linkActions.onOpenFile?.(target) : undefined,
+      onContextMenu: (event: ReactMouseEvent) =>
+        openMenu(event, buildFileMenuItems(directory ? { ...target, directory } : target, linkActions, t, reportError)),
+    };
+  };
+
+  const overlay = (
+    <>
+      {actionError && (
+        <div className="rm-link-action-error">
+          <span role="alert">{actionError}</span>
+          <button
+            type="button"
+            className="rm-link-action-error-close"
+            aria-label={t("common.close")}
+            onClick={() => setActionError(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+      {menu && (
+        <ContextMenu open x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />
+      )}
+    </>
+  );
+  return { fileHandlers, openMenu, reportError, overlay };
+}
+
 /**
  * GitHub 風リッチプレビュー。
  * `marked.lexer()` の GFM AST から Pure React 要素のみを生成し、`dangerouslySetInnerHTML` を一切使用しない。
@@ -549,29 +602,7 @@ export const RichMessageView = memo(function RichMessageView({
   const [modeOverride, setModeOverride] = useState<MessageViewMode | null>(null);
   const [copiedKind, setCopiedKind] = useState<"md" | "text" | null>(null);
   const linkActions = useContext(LinkActionContext);
-  const [menu, setMenu] = useState<MenuState | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const closeMenu = useCallback(() => setMenu(null), []);
-
-  const reportError = (error: unknown, fallbackKey?: string) => {
-    setActionError(formatUserErrorMessage(error, fallbackKey));
-  };
-
-  const openMenu = (event: ReactMouseEvent, items: ContextMenuItem[]) => {
-    event.preventDefault();
-    event.stopPropagation();
-    setActionError(null);
-    setMenu({ x: event.clientX, y: event.clientY, items });
-  };
-
-  const fileHandlers = (target: FileLinkTarget) => {
-    if (!linkActions) return {};
-    return {
-      onOpen: linkActions.onOpenFile ? () => linkActions.onOpenFile?.(target) : undefined,
-      onContextMenu: (event: ReactMouseEvent) =>
-        openMenu(event, buildFileMenuItems(target, linkActions, t, reportError)),
-    };
-  };
+  const { fileHandlers, openMenu, reportError, overlay } = useLinkMenu(linkActions);
 
   const renderMedia = (key: string, src: string, alt?: string) => {
     const source = classifyImageSource(src);
@@ -954,23 +985,7 @@ export const RichMessageView = memo(function RichMessageView({
       {running && view.controls}
       {view.plain ?? <div className="rm-body">{rendered}</div>}
       {!running && view.controls}
-
-      {actionError && (
-        <div className="rm-link-action-error">
-          <span role="alert">{actionError}</span>
-          <button
-            type="button"
-            className="rm-link-action-error-close"
-            aria-label={t("common.close")}
-            onClick={() => setActionError(null)}
-          >
-            ×
-          </button>
-        </div>
-      )}
-      {menu && (
-        <ContextMenu open x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />
-      )}
+      {overlay}
     </div>
   );
 });

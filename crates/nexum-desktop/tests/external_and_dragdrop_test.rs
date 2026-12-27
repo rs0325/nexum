@@ -862,6 +862,8 @@ fn initialization_script_injects_desktop_shell_and_file_drop_bridges() {
     assert!(script.contains("window.__NEXUM_DESKTOP_SHELL__ = {"));
     assert!(script.contains("detectEditors: function()"));
     assert!(script.contains("desktop_detect_editors"));
+    assert!(script.contains("getFileIcon: function(pathOrName, isDirectory)"));
+    assert!(script.contains("desktop_get_file_icon"));
     assert!(script.contains("openFileWith: function(opts)"));
     assert!(script.contains("desktop_open_file_with"));
     assert!(script.contains("revealInExplorer: function(opts)"));

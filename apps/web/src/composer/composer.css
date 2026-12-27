@@ -83,6 +83,22 @@
   flex-shrink: 0;
 }
 
+.nx-attachment-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+}
+
+button.nx-attachment-preview {
+  cursor: pointer;
+}
+
 .nx-attachment-name {
   overflow: hidden;
   text-overflow: ellipsis;

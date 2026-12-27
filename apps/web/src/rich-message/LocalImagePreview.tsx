@@ -145,8 +145,8 @@ function MediaPreview({ src, alt, previewImage, onOpenInFileViewer, onContextMen
           tabIndex={0}
           className={video ? "rm-media-thumb is-video" : "rm-media-thumb is-image"}
           aria-label={action + ": " + label}
-          onContextMenu={onContextMenu}
           onClick={open}
+          onContextMenu={onContextMenu}
           onKeyDown={(event) => {
             if (event.key === "Enter" || event.key === " ") open(event);
           }}
@@ -175,7 +175,7 @@ function MediaPreview({ src, alt, previewImage, onOpenInFileViewer, onContextMen
               loading={external ? "lazy" : undefined} referrerPolicy={external ? "no-referrer" : undefined} />
           )}
         </span>
-        {!external && <span className="rm-local-image-caption mono" title={path}>{label}</span>}
+        {!external && <span className="rm-local-image-caption mono" title={path} onContextMenu={onContextMenu}>{label}</span>}
         {lightboxOpen && createPortal(
           <MediaLightbox
             url={url} path={path} label={label} video={video} external={external}

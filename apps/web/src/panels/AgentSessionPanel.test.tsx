@@ -261,12 +261,50 @@ describe("AgentSessionPanel", () => {
     expect(document.activeElement).toBe(prompt);
   });
 
+  it("シェル操作のない SSH セッションでも添付と出力の実体パスをアイコン取得に渡さない", async () => {
+    const getFileIcon = vi.fn().mockResolvedValue(null);
+    vi.stubGlobal("__NEXUM_DESKTOP_SHELL__", { getFileIcon });
+    await mount("claude-cli", {
+      overrides: { target: {
+        kind: "ssh_lease", target_id: "host", os_user: "dev", working_dir: "/work",
+        lease: { lease_id: "lease", lease_epoch: 1 },
+      } },
+      events: [
+        persisted(1, { kind: "user_message", turn_id: "t1", content: "添付", attachments: [
+          { attachment_id: "a", kind: "binary_file", display_name: "a.exe", staged_path: "/work/a.exe", byte_length: 1 },
+        ] }),
+        HISTORY[1],
+        persisted(3, { kind: "text_delta", turn_id: "t1", delta: "[出力](/work/b.exe)" }),
+        HISTORY[3],
+      ],
+      handlers: {
+        "session.stage_attachment": () => ({
+          attachment_id: "c", kind: "binary_file", staged_path: "/work/c.exe", display_name: "c.exe", byte_length: 1,
+        }),
+      },
+    });
+    fireEvent.change(screen.getByLabelText("ファイルを添付", { selector: "input" }), {
+      target: { files: [new File(["c"], "c.exe")] },
+    });
+    await waitFor(() => expect(document.querySelector(".nx-attachment-status")).toBeNull());
+    await waitFor(() => {
+      for (const name of ["a.exe", "b.exe", "c.exe"]) expect(getFileIcon).toHaveBeenCalledWith(name, false);
+    });
+    expect(getFileIcon.mock.calls.every(([path]) => !path.includes("/"))).toBe(true);
+  });
+
   it("履歴の通常送信と途中送信で画像・動画・ファイルを表示する", async () => {
+    const openFile = vi.fn();
+    vi.stubGlobal("__NEXUM_DESKTOP_SHELL__", {
+      platform: "windows",
+      getFileIcon: async () => ({ mimeType: "image/png", dataBase64: "AQ==", width: 32, height: 32 }),
+    });
     const preview = vi.fn(({ path }: { path: string }) => ({
       mime_type: path.endsWith(".png") ? "image/png" : "video/mp4", data_base64: "AQ==", byte_length: 1,
     }));
     const file = { attachment_id: "a", display_name: "a.png", staged_path: "\\\\?\\C:\\docs\\a.png", kind: "image" as const, byte_length: 1 };
     await mount("claude-cli", {
+      shellActions: { openFile, openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings: vi.fn() },
       events: [
         persisted(1, { kind: "user_message", turn_id: "t1", content: "画像", attachments: [file] }),
         persisted(2, { kind: "user_message", turn_id: "t1", content: "動画", attachments: [
@@ -281,6 +319,15 @@ describe("AgentSessionPanel", () => {
     const group = screen.getByText("c.txt").closest(".message-attachments")!;
     await waitFor(() => expect(group.querySelector("video:not([controls])")).toBeTruthy());
     expect(group.children).toHaveLength(2);
+    const chip = screen.getByRole("button", { name: "c.txt" });
+    fireEvent.click(chip);
+    expect(openFile).toHaveBeenCalledWith({ path: "./c.txt" }, expect.objectContaining({ workspaceId: "w1" }));
+    await waitFor(() => expect(group.querySelector(".rm-file-chip img")?.getAttribute("src")).toBe("data:image/png;base64,AQ=="));
+    for (const target of [chip, screen.getByAltText("a.png"), group.querySelector("video")!]) {
+      fireEvent.contextMenu(target);
+      expect(screen.getByRole("menuitem", { name: "ファイル名コピー" })).toBeTruthy();
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    }
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
     fireEvent.click(group.querySelector(".rm-media-thumb")!);
     expect(screen.getByRole("dialog", { name: "b.mp4" }).querySelector("video[controls]")).toBeTruthy();
@@ -1147,7 +1194,9 @@ describe("AgentSessionPanel", () => {
   });
 
   it("ヘッダからのファイルドロップでパネルに案内を表示し、一度だけ添付する", async () => {
+    const openFile = vi.fn();
     const { callsOf } = await mount("claude-cli", {
+      shellActions: { openFile, openUrl: vi.fn(), openLocalHtml: vi.fn(), registerGlossaryTerm: vi.fn(), openProviderSettings: vi.fn() },
       handlers: {
         "session.stage_attachment": () => ({
           attachment_id: "a", kind: "text_file", staged_path: "/data/note.txt", display_name: "note.txt", byte_length: 4,
@@ -1161,7 +1210,11 @@ describe("AgentSessionPanel", () => {
     fireEvent.drop(header, { dataTransfer });
     expect(screen.queryByText("ファイルをドロップして添付")).toBeNull();
     await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(1));
-    expect(screen.getByText("note.txt")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "note.txt" }));
+    expect(openFile).toHaveBeenCalledWith({ path: "/data/note.txt" }, expect.objectContaining({ workspaceId: "w1" }));
+    fireEvent.click(screen.getByRole("button", { name: "note.txt を削除" }));
+    expect(openFile).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("note.txt")).toBeNull();
   });
 
   it("デスクトップの画像参照にドロップ時のサイズとプレビューを表示する", async () => {

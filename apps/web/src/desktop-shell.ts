@@ -23,6 +23,11 @@ export function isDesktopShellAvailable(): boolean {
   return bridge() !== null;
 }
 
+/** 実体を参照しない場合はファイル名だけを渡す。 */
+export async function getFileIcon(pathOrName: string, isDirectory = false) {
+  return bridge()?.getFileIcon?.(pathOrName, isDirectory) ?? null;
+}
+
 /** デスクトップシェルのホスト OS。ブラウザ・PWA では `null`。 */
 export function desktopPlatform(): DesktopPlatform | null {
   return bridge()?.platform ?? null;
