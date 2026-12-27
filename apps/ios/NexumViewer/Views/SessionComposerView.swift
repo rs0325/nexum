@@ -86,8 +86,13 @@ struct SessionComposerView: View {
                         importing = true
                     }
                 } label: {
-                    Label("添付", systemImage: "plus.circle").labelStyle(.iconOnly)
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 30))
+                        .imageScale(.medium)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("添付")
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         modelPill

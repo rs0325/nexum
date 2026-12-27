@@ -73,6 +73,8 @@ private struct Workbench: View {
     @State private var page = WorkbenchPage.dock
     @State private var drawer = false
     @State private var swipingDrawer = false
+    @State private var swipingOpenDrawer = false
+    @State private var openDrawerRejected = false
     @State private var opening: PendingAttention.ID?
     @State private var history = false
     @State private var inspector = false
@@ -113,17 +115,29 @@ private struct Workbench: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scrollDisabled(swipingOpenDrawer)
+            .allowsHitTesting(!swipingOpenDrawer)
             if !keyboard && !composing {
                 MobileNavBar(canEdit: store.canEdit, count: store.pendingAttentions.count,
                              page: $page, openDrawer: openDrawer, openGroup: { group = true })
             }
         }
         .accessibilityHidden(drawer)
-        .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { drag in
-            if !drawer && !inspector && !group && drag.translation.width > 64 &&
-                drag.translation.width > abs(drag.translation.height) * 1.5 {
+        .simultaneousGesture(DragGesture(minimumDistance: 20).onChanged { drag in
+            guard !drawer, !inspector, !group, !openDrawerRejected else { return }
+            let height = abs(drag.translation.height)
+            if !swipingOpenDrawer && height > abs(drag.translation.width) && height > 12 {
+                openDrawerRejected = true
+            } else if drag.translation.width > 20 && drag.translation.width > height * 1.8 {
+                swipingOpenDrawer = true
+            }
+        }.onEnded { drag in
+            if !drawer && !inspector && !group && !openDrawerRejected &&
+                drag.translation.width > 64 && drag.translation.width > abs(drag.translation.height) * 1.8 {
                 openDrawer()
             }
+            openDrawerRejected = false
+            Task { @MainActor in swipingOpenDrawer = false }
         })
         .overlay(alignment: .leading) {
             ZStack {
@@ -152,6 +166,8 @@ private struct Workbench: View {
             })
         }
         .onChange(of: drawer) {
+            swipingOpenDrawer = false
+            openDrawerRejected = false
             if !drawer { swipingDrawer = false }
         }
         .onDisappear {

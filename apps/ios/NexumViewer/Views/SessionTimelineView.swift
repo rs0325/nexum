@@ -13,6 +13,7 @@ struct SessionTimelineView: View {
     @Binding var prompt: String
     @Binding var attachments: [ComposerAttachment]
     @State private var following = true
+    @State private var distanceFromBottom: CGFloat = 0
 
     var body: some View {
         let timeline = directory.openTimeline(peerID: peerID, sessionID: session.sessionID)
@@ -135,8 +136,9 @@ struct SessionTimelineView: View {
                 }
                 .padding()
                 .onGeometryChange(for: CGFloat.self) { geometry in
-                    geometry.frame(in: .scrollView).maxY - (geometry.bounds(of: .scrollView)?.height ?? 0)
+                    max(0, geometry.frame(in: .scrollView).maxY - (geometry.bounds(of: .scrollView)?.height ?? 0))
                 } action: { distance in
+                    distanceFromBottom = distance
                     if distance < 32 && !store.isLoadingOlder { following = true }
                 }
             }
@@ -146,19 +148,21 @@ struct SessionTimelineView: View {
                 if composing.wrappedValue { dismissKeyboard() }
             })
             .simultaneousGesture(DragGesture().onChanged { value in
-                if value.translation.height > 8 { following = false }
+                if value.translation.height > 20 && distanceFromBottom > 48 { following = false }
             })
             .onChange(of: store.revision) {
                 if following { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !following {
+                if !following && distanceFromBottom > 240 {
                     Button("最下部へ", systemImage: "arrow.down") {
                         following = true
                         proxy.scrollTo("bottom", anchor: .bottom)
                     }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.accent)
+                    .foregroundStyle(AppTheme.textInverse)
                     .buttonBorderShape(.circle)
                     .padding()
                 }
@@ -191,7 +195,12 @@ struct SessionTimelineView: View {
 
 private struct WorkProgressGroup: View {
     let items: ArraySlice<TimelineItem>
-    @State private var expanded = false
+    @State private var expanded: Bool
+
+    init(items: ArraySlice<TimelineItem>) {
+        self.items = items
+        _expanded = State(initialValue: items.contains(where: \.streaming))
+    }
 
     var body: some View {
         let running = items.contains(where: \.streaming)
@@ -233,6 +242,9 @@ private struct WorkProgressGroup: View {
                   systemImage: running ? "ellipsis.circle" : "list.bullet")
         }
         .font(.callout)
+        .onChange(of: running) {
+            if !running { expanded = false }
+        }
     }
 }
 
