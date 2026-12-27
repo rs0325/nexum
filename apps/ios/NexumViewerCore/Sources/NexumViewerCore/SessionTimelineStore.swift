@@ -5,6 +5,15 @@ public struct TimelineAttachment: Equatable {
     public let name: String
     public let path: String?
     public let kind: FileKind?
+    public let byteLength: Int?
+    public let mimeType: String?
+
+    public var media: FilePreview.Media? {
+        guard kind != .directory else { return nil }
+        return FilePreview.media(path: name, mimeType: mimeType)
+            ?? path.flatMap { FilePreview.media(path: $0) }
+            ?? (kind == .image ? .image : nil)
+    }
 }
 
 public struct TimelineTool: Equatable {
@@ -297,8 +306,12 @@ public final class SessionTimelineStore {
                 for case .object(let file) in attachments {
                     guard let name = file["display_name"]?.string else { continue }
                     let directory = file["kind"]?.string == "directory"
-                    let attachment = TimelineAttachment(name: name, path: directory ? nil : file["staged_path"]?.string,
-                                                        kind: FileKind(path: name, isDirectory: directory))
+                    let attachment = TimelineAttachment(
+                        name: name, path: file["staged_path"]?.string,
+                        kind: file["kind"]?.string == "image" ? .image : FileKind(path: name, isDirectory: directory),
+                        byteLength: file["byte_length"]?.uint64.flatMap { Int(exactly: $0) },
+                        mimeType: file["mime_type"]?.string
+                    )
                     items[items.count - 1].attachments.append(attachment)
                 }
             }
@@ -346,26 +359,57 @@ public final class SessionTimelineStore {
 }
 
 public enum MarkdownBlock: Equatable, Sendable {
-    case prose(String), code(String, language: String)
+    case prose(String), code(String, language: String), media([String])
 
-    /// 行頭のコードフェンスで分割する。配信途中の未閉じ部分もコードとして返す。
-    public static func split(_ text: String) -> [Self] {
+    public enum Line: Equatable, Sendable {
+        case heading(Int, String), quote(String), rule, list(String, String), text(String)
+
+        public init(_ line: String) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if ["---", "***", "___"].contains(trimmed) {
+                self = .rule
+            } else if let match = line.prefixMatch(of: /^(#{1,6}) (.*)/) {
+                self = .heading(match.1.count, String(match.2))
+            } else if line.hasPrefix(">") {
+                self = .quote(String(line.dropFirst()))
+            } else if let match = trimmed.prefixMatch(of: /^([-*+]|[0-9]+\.) (.*)/) {
+                self = .list(match.1.count == 1 ? "•" : String(match.1), String(match.2))
+            } else {
+                self = .text(line)
+            }
+        }
+    }
+
+    /// 未閉じフェンスもコードとして扱う。groupMedia はローカル参照を表示できる会話でのみ指定する。
+    public static func split(_ text: String, groupMedia: Bool = false) -> [Self] {
         var result: [Self] = []
         var lines: [Substring] = []
+        var paths: [String] = []
         var language: String?
         func flush() {
+            if !paths.isEmpty {
+                result.append(.media(paths))
+                paths = []
+            }
             guard !lines.isEmpty else { return }
             let content = lines.joined(separator: "\n")
             result.append(language.map { .code(content, language: $0) } ?? .prose(content))
             lines.removeAll()
         }
         for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if groupMedia, language == nil, !paths.isEmpty, trimmed.isEmpty { continue }
+            if trimmed.hasPrefix("```") {
                 flush()
-                let info = line.trimmingCharacters(in: .whitespaces).dropFirst(3)
+                let info = trimmed.dropFirst(3)
                 language = language == nil ? String(info.split(whereSeparator: \.isWhitespace).first ?? "") : nil
+            } else if groupMedia, language == nil, let media = FilePreview.mediaLine(String(line)) {
+                if !lines.isEmpty { flush() }
+                paths += media
             } else {
+                if !paths.isEmpty { flush() }
                 lines.append(line)
+                if groupMedia, language == nil, !FilePreview.mediaPaths(in: String(line)).isEmpty { flush() }
             }
         }
         flush()

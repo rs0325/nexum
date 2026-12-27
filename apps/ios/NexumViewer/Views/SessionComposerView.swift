@@ -1,5 +1,6 @@
 import SwiftUI
 import PhotosUI
+import UniformTypeIdentifiers
 import NexumViewerCore
 
 struct SessionComposerView: View {
@@ -16,15 +17,24 @@ struct SessionComposerView: View {
     @State private var options = SessionOptions()
     @State private var photo: PhotosPickerItem?
     @State private var importing = false
-    @State private var attachments: [Chip] = []
+    @State private var attachments: [Attachment] = []
+    @State private var enlarged: Attachment?
     @State private var suggestions: [String] = []
     @State private var failure: String?
     @State private var busy = false
 
-    private struct Chip: Identifiable {
+    private struct Attachment: Identifiable {
         let item: StagedAttachment
         let resized: Bool
         let thumbnail: UIImage?
+        let preview: FilePreview?
+        var media: FilePreview.Media? {
+            switch preview {
+            case .image: .image
+            case .video: .video
+            default: nil
+            }
+        }
         var id: String { item.attachmentID }
     }
 
@@ -60,7 +70,7 @@ struct SessionComposerView: View {
                 .padding(.vertical, 6)
             HStack(spacing: 8) {
                 Menu {
-                    Button("写真", systemImage: "photo") {
+                    Button("写真・動画", systemImage: "photo") {
                         beginAttachment()
                         choosingPhoto = true
                     }
@@ -118,7 +128,10 @@ struct SessionComposerView: View {
             }
         })
         .padding(.horizontal, 10)
-        .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
+        .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .any(of: [.images, .videos]))
+        .fullScreenCover(item: $enlarged) { attachment in
+            if let preview = attachment.preview { MediaLightbox(preview: preview) }
+        }
         .sheet(isPresented: $choosingModel) {
             NavigationStack {
                 Form {
@@ -148,6 +161,13 @@ struct SessionComposerView: View {
             guard let photo else { return }
             self.photo = nil
             run {
+                if photo.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }) {
+                    guard let video = try await photo.loadTransferable(type: AttachmentStagingHelper.self) else {
+                        throw AttachmentStagingHelper.PhotoError.invalidVideo
+                    }
+                    try await stage(video)
+                    return
+                }
                 guard let data = try await photo.loadTransferable(type: Data.self) else {
                     throw AttachmentStagingHelper.PhotoError.invalid
                 }
@@ -160,35 +180,48 @@ struct SessionComposerView: View {
     }
 
     private var attachmentBar: some View {
-        ScrollView(.horizontal) {
-            HStack {
-                ForEach(attachments) { chip in
+        ViewThatFits(in: .vertical) {
+            tiles.fixedSize(horizontal: false, vertical: true)
+            ScrollView { tiles }
+        }
+        .frame(maxHeight: 204, alignment: .topLeading)
+    }
+
+    private var tiles: some View {
+        FlowLayout(spacing: 8) {
+            ForEach(attachments) { attachment in
+                let item = attachment.item
+                ZStack(alignment: .topTrailing) {
                     Button {
-                        attachments.removeAll { $0.id == chip.id }
+                        composing.wrappedValue = false
+                        KeyboardDismiss.close()
+                        enlarged = attachment
                     } label: {
-                        HStack {
-                            if let image = chip.thumbnail {
-                                Image(uiImage: image).resizable().scaledToFill()
-                                    .frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 6))
+                        AttachmentTile(name: item.displayName,
+                                       kind: FileKind(path: item.displayName, isDirectory: item.kind == .directory),
+                                       bytes: Int(exactly: item.byteLength), media: attachment.media,
+                                       image: attachment.thumbnail)
+                            .overlay(alignment: .bottom) {
+                                if attachment.resized {
+                                    Text("縮小済み").font(.caption2.bold()).foregroundStyle(.white)
+                                        .padding(4).background(.black.opacity(0.6), in: Capsule()).padding(4)
+                                }
                             }
-                            VStack(alignment: .leading) {
-                                Text(chip.item.displayName).lineLimit(1)
-                                Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: chip.item.byteLength), countStyle: .file))
-                                    .font(.caption2).foregroundStyle(AppTheme.textMuted)
-                            }
-                            if chip.resized {
-                                Text("縮小済み").font(.caption2.bold()).padding(4)
-                                    .background(.green.opacity(0.15), in: Capsule())
-                            }
-                            Image(systemName: "xmark.circle")
-                        }
                     }
-                    .padding(6)
-                    .background(AppTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
-                    .accessibilityHint("添付を外す")
+                    .disabled(attachment.preview == nil)
+                    Button {
+                        attachments.removeAll { $0.id == attachment.id }
+                    } label: {
+                        Image(systemName: "xmark").font(.caption.bold()).foregroundStyle(.white)
+                            .frame(width: 22, height: 22).background(.black.opacity(0.65), in: Circle())
+                            .frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(item.displayName + " の添付を外す")
                 }
+                .buttonStyle(.plain)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var modelPill: some View {
@@ -274,8 +307,19 @@ struct SessionComposerView: View {
         let item = try await store.memberClient().stageAttachment(
             sessionID: session.sessionID, fileName: file.name, mimeType: file.mime,
             dataBase64: file.data.base64EncodedString(), peerID: peerID)
-        let thumbnail = UIImage(data: file.data)?.preparingThumbnail(of: CGSize(width: 96, height: 96))
-        attachments.append(Chip(item: item, resized: file.resized, thumbnail: thumbnail))
+        let thumbnail: UIImage?
+        let preview: FilePreview?
+        if FilePreview.media(path: file.name, mimeType: file.mime) == .video {
+            thumbnail = await file.videoThumbnail()
+            preview = .video(file.data, extensionName: file.videoExtension)
+        } else if let image = UIImage(data: file.data) {
+            thumbnail = image.preparingThumbnail(of: CGSize(width: 576, height: 576))
+            preview = .image(file.data)
+        } else {
+            thumbnail = nil
+            preview = nil
+        }
+        attachments.append(Attachment(item: item, resized: file.resized, thumbnail: thumbnail, preview: preview))
     }
 
     private func submit() async throws {

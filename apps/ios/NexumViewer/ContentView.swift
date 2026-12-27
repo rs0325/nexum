@@ -70,6 +70,7 @@ private struct Workbench: View {
     @State private var drafts = PromptDrafts()
     @State private var page = WorkbenchPage.dock
     @State private var drawer = false
+    @State private var opening: PendingAttention.ID?
     @State private var history = false
     @State private var inspector = false
     @State private var group = false
@@ -96,8 +97,14 @@ private struct Workbench: View {
                     VStack(spacing: 0) {
                         TopBar(title: "Inbox", openDrawer: openDrawer) {
                             Button("更新", systemImage: "arrow.clockwise") { Task { await store.refreshAttentions(includeHistory: history) } }
+                                .disabled(opening != nil)
                         }
-                        AttentionInboxView(store: store, select: select, history: $history)
+                        AttentionInboxView(store: store, select: { id in
+                            guard page == .inbox, !drawer, !group,
+                                  store.sessions[id.peerID]?.contains(where: { $0.sessionID == id.sessionID }) == true else { return }
+                            composing = false
+                            select(id)
+                        }, opening: $opening, history: $history)
                             .disabled(drawer || group)
                     }
                 }

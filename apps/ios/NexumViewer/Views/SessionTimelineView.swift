@@ -143,8 +143,9 @@ struct SessionTimelineView: View {
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
-            .contentShape(Rectangle())
-            .onTapGesture { dismissKeyboard() }
+            .background {
+                Color.clear.contentShape(Rectangle()).onTapGesture { dismissKeyboard() }
+            }
             .simultaneousGesture(DragGesture().onChanged { value in
                 if value.translation.height > 8 { following = false }
             })
@@ -246,9 +247,11 @@ private struct MessageCard: View {
                 if user && store.canEdit && !item.text.isEmpty {
                     Button("再編集", systemImage: "pencil", action: edit).labelStyle(.iconOnly)
                 }
-                Button("本文をコピー", systemImage: "doc.on.doc") {
-                    UIPasteboard.general.string = item.text
-                }.labelStyle(.iconOnly)
+                if !item.text.isEmpty {
+                    Button("本文をコピー", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = item.text
+                    }.labelStyle(.iconOnly)
+                }
             }
             .font(.subheadline.bold())
             .foregroundStyle(AppTheme.textMuted)

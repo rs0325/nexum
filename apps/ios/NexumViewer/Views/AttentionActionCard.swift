@@ -28,14 +28,14 @@ struct AttentionActionCard: View {
             Text(item.status.rawValue.capitalized)
                 .font(.caption.bold())
                 .foregroundStyle(item.status == .pending ? AppTheme.attention : AppTheme.textMuted)
-            Text(AttentionPayloadFormatter.displayText(item.title) ?? "要対応").font(.headline)
+            inlineMarkdown(AttentionPayloadFormatter.displayText(item.title) ?? "要対応").font(.headline)
             if details.dangerous {
                 Label("危険な操作です。内容を確認してください", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
             }
             if let description = AttentionPayloadFormatter.displayText(item.description),
                description != item.payloadJSON {
-                Text(description)
+                MarkdownContentView(text: description)
             }
             if let command = details.command { detail("コマンド", command) }
             if let path = details.path { detail("対象パス", path) }
@@ -88,7 +88,7 @@ struct AttentionActionCard: View {
             }
             Button("拒否", role: .destructive) { send(.deny(reason: nil)) }
         } else {
-            if let prompt = details.questions.first?.text, prompt != item.title { Text(prompt) }
+            if let prompt = details.questions.first?.text, prompt != item.title { MarkdownContentView(text: prompt) }
             ForEach(item.options, id: \.optionID) { option in
                 if let label = AttentionPayloadFormatter.displayText(option.label) {
                     let checked = selectedOptionID == option.optionID
@@ -102,7 +102,7 @@ struct AttentionActionCard: View {
                     }
                     .tint(checked ? AppTheme.running : nil)
                     if let note = AttentionPayloadFormatter.displayText(option.description) {
-                        Text(note).font(.caption)
+                        MarkdownContentView(text: note).font(.caption)
                     }
                 }
             }
@@ -145,7 +145,8 @@ struct AttentionActionCard: View {
     @ViewBuilder private func questions(_ details: AttentionPayloadFormatter) -> some View {
         ForEach(details.questions.indices, id: \.self) { i in
             let question = details.questions[i]
-            Text(question.text + (question.multi ? "（複数選択可）" : ""))
+            MarkdownContentView(text: question.text)
+            if question.multi { Text("複数選択可").font(.caption) }
             ForEach(question.options.indices, id: \.self) { j in
                 let checked = selected[i, default: []].contains(j)
                 Button {
@@ -163,6 +164,9 @@ struct AttentionActionCard: View {
                           ? (checked ? "checkmark.square.fill" : "square")
                           : (checked ? "checkmark.circle.fill" : "circle"))
                         .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let note = question.optionDescriptions[j] {
+                    MarkdownContentView(text: note).font(.caption)
                 }
             }
             TextField("自由回答", text: Binding(get: { other[i] ?? "" }, set: { value in

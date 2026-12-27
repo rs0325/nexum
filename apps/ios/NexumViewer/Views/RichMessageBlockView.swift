@@ -8,57 +8,157 @@ struct RichMessageBlockView: View {
     let session: ViewerSessionSummary
 
     var body: some View {
-        ForEach(Array(MarkdownBlock.split(item.text).enumerated()), id: \.offset) { _, block in
-            switch block {
-            case .prose(let text):
-                Prose(text: text)
-                ForEach(FilePreview.localPaths(in: text), id: \.self) { path in
-                    file((path as NSString).lastPathComponent, path, FileKind(path: path))
+        if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            MarkdownContentView(text: item.text, groupMedia: store.canEdit) { paths in
+                if store.canEdit {
+                    let media = paths.filter { FilePreview.media(path: $0) != nil }
+                    if !media.isEmpty {
+                        FlowLayout(spacing: 8) {
+                            ForEach(Array(media.enumerated()), id: \.offset) { _, path in
+                                RemoteTile(store: store, peerID: peerID, session: session,
+                                           name: (path as NSString).lastPathComponent, path: path,
+                                           kind: FileKind(path: path), bytes: nil, media: FilePreview.media(path: path))
+                                    .id(path)
+                            }
+                        }
+                    }
+                    ForEach(paths.filter { FilePreview.media(path: $0) == nil }, id: \.self) { path in
+                        FilePreviewButton(store: store, peerID: peerID, workspaceID: session.workspaceID,
+                                          path: path, sessionID: session.sessionID) {
+                            let kind = FileKind(path: path)
+                            Label((path as NSString).lastPathComponent, systemImage: kind == .directory ? "folder" : "doc")
+                                .font(.caption.bold()).foregroundStyle(AppTheme.file(kind))
+                                .padding(6).background(AppTheme.surfaceElevated, in: Capsule())
+                        }
+                    }
                 }
-            case .code(let text, let language):
-                CodeBlock(text: text, language: language)
             }
         }
-        ForEach(Array(item.attachments.enumerated()), id: \.offset) { _, attachment in
-            file(attachment.name, attachment.path, attachment.kind)
-        }
-    }
-
-    @ViewBuilder
-    private func file(_ name: String, _ path: String?, _ kind: FileKind?) -> some View {
-        let chip = Label(name, systemImage: kind == .directory ? "folder" : "doc")
-            .font(.caption.bold()).foregroundStyle(AppTheme.file(kind))
-            .padding(6).background(AppTheme.surfaceElevated, in: Capsule())
-        if store.canEdit, let path {
-            if FilePreview.canLoadThumbnail(path: path, role: store.role) {
-                Thumbnail(store: store, peerID: peerID, session: session, path: path)
-                    .id(path)
+        if store.canEdit, !item.attachments.isEmpty {
+            FlowLayout(spacing: 8) {
+                ForEach(Array(item.attachments.enumerated()), id: \.offset) { _, file in
+                    RemoteTile(store: store, peerID: peerID, session: session, name: file.name, path: file.path,
+                               kind: file.kind, bytes: file.byteLength, media: file.media)
+                        .id(file.path)
+                }
             }
-            FilePreviewButton(store: store, peerID: peerID, workspaceID: session.workspaceID,
-                              path: path, sessionID: session.sessionID) { chip }
-        } else if store.canEdit {
-            chip
         }
     }
 }
 
-private struct Thumbnail: View {
+private struct RemoteTile: View {
     let store: PeerDirectoryStore
     let peerID: String
     let session: ViewerSessionSummary
-    let path: String
+    let name: String
+    let path: String?
+    let kind: FileKind?
+    let bytes: Int?
+    let media: FilePreview.Media?
     @State private var preview: FilePreview?
+    @State private var loading = false
+    @State private var showing = false
+    @State private var failure: String?
+
+    private var tile: some View {
+        let image: UIImage? = if case .image(let data) = preview { UIImage(data: data) } else { nil }
+        return AttachmentTile(name: name, kind: kind, bytes: bytes, media: media, image: image)
+    }
 
     var body: some View {
-        VStack {
-            if let preview { MediaPreviewView(preview: preview, thumbnail: true) }
-        }
-        .task(id: store.connected) {
-            guard preview == nil, store.connected, store.canEdit else { return }
-            preview = try? await store.memberClient().filePreview(workspaceID: session.workspaceID,
-                                                                  sessionID: session.sessionID, path: path, peerID: peerID)
+        if let path {
+            if kind == .directory {
+                Button { showing = true } label: { tile }
+                    .buttonStyle(.plain)
+                    .sheet(isPresented: $showing) {
+                        NavigationStack {
+                            WorkspaceFilesView(store: store, peerID: peerID, workspaceID: session.workspaceID,
+                                               sessionID: session.sessionID, initialPath: path)
+                                .toolbar { Button("閉じる") { showing = false } }
+                        }
+                    }
+            } else if let media {
+                Button {
+                    KeyboardDismiss.close()
+                    failure = nil
+                    showing = true
+                } label: { tile }
+                .buttonStyle(.plain)
+                .task(id: store.connected) {
+                    if media == .image, FilePreview.canLoadThumbnail(path: path, role: store.role) {
+                        await load(path)
+                    }
+                }
+                .fullScreenCover(isPresented: $showing, onDismiss: {
+                    if media == .video { preview = nil }
+                }) {
+                    if let preview, store.canEdit {
+                        MediaLightbox(preview: preview)
+                    } else {
+                        VStack {
+                            if let failure { Text(failure) } else { ProgressView() }
+                            Button("閉じる") { showing = false }
+                        }
+                        .task { await load(path) }
+                    }
+                }
+            } else {
+                FilePreviewButton(store: store, peerID: peerID, workspaceID: session.workspaceID,
+                                  path: path, sessionID: session.sessionID) { tile }
+            }
+        } else {
+            tile
         }
     }
+
+    private func load(_ path: String) async {
+        guard preview == nil, !loading else { return }
+        guard store.connected, store.canEdit else {
+            failure = "対象 PC への接続を確認してください。"
+            return
+        }
+        loading = true
+        defer { loading = false }
+        do {
+            let result = try await store.memberClient().filePreview(workspaceID: session.workspaceID,
+                                                                     sessionID: session.sessionID, path: path, peerID: peerID)
+            preview = result
+        } catch { failure = FilePreview.errorMessage(error) }
+    }
+}
+
+struct MarkdownContentView<References: View>: View {
+    let text: String
+    let groupMedia: Bool
+    let references: @MainActor ([String]) -> References
+
+    init(text: String, groupMedia: Bool = false,
+         @ViewBuilder references: @escaping @MainActor ([String]) -> References = { _ in EmptyView() }) {
+        self.text = text
+        self.groupMedia = groupMedia
+        self.references = references
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(MarkdownBlock.split(text, groupMedia: groupMedia).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .prose(let text):
+                    Prose(text: text)
+                    if groupMedia { references(FilePreview.localPaths(in: text)) }
+                case .media(let paths):
+                    references(paths)
+                case .code(let text, let language):
+                    CodeBlock(text: text, language: language)
+                }
+            }
+        }
+    }
+}
+
+func inlineMarkdown(_ line: String) -> Text {
+    let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+    return Text((try? AttributedString(markdown: line, options: options)) ?? AttributedString(line))
 }
 
 private struct Prose: View {
@@ -67,25 +167,27 @@ private struct Prose: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                let hashes = line.prefix(while: { $0 == "#" }).count
-                if (1...6).contains(hashes), line.dropFirst(hashes).first == " " {
-                    markdown(String(line.dropFirst(hashes + 1))).font(hashes <= 2 ? .title3.bold() : .headline)
-                } else if line.hasPrefix(">") {
-                    markdown(String(line.dropFirst())).foregroundStyle(AppTheme.textMuted)
+                switch MarkdownBlock.Line(line) {
+                case .heading(let level, let title):
+                    inlineMarkdown(title).font(level <= 2 ? .title3.bold() : .headline)
+                case .quote(let quote):
+                    inlineMarkdown(quote).foregroundStyle(AppTheme.textMuted)
                         .padding(.leading, 10).overlay(alignment: .leading) {
                             Rectangle().fill(AppTheme.borderStrong).frame(width: 3)
                         }
-                } else {
-                    markdown(line)
+                case .rule:
+                    Divider()
+                case .list(let marker, let value):
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(verbatim: marker)
+                        inlineMarkdown(value)
+                    }
+                case .text(let value):
+                    inlineMarkdown(value)
                 }
             }
         }
         .textSelection(.enabled)
-    }
-
-    private func markdown(_ line: String) -> Text {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return Text((try? AttributedString(markdown: line, options: options)) ?? AttributedString(line))
     }
 }
 
