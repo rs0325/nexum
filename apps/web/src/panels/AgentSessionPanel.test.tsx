@@ -412,10 +412,13 @@ describe("AgentSessionPanel", () => {
     const group = screen.getByText("c.txt").closest(".message-attachments")!;
     await waitFor(() => expect(group.querySelector("video:not([controls])")).toBeTruthy());
     expect(group.children).toHaveLength(2);
+    expect(group.querySelector(".nx-attachment-size")?.textContent).toBe("1 B");
+    expect(group.querySelector(".nx-attachment-remove")).toBeNull();
+    expect(screen.getByRole("button", { name: "画像" }).closest(".rm-file-chip")).toBeTruthy();
     const chip = screen.getByRole("button", { name: "c.txt" });
     fireEvent.click(chip);
     expect(openFile).toHaveBeenCalledWith({ path: "./c.txt" }, expect.objectContaining({ workspaceId: "w1" }));
-    await waitFor(() => expect(group.querySelector(".rm-file-chip img")?.getAttribute("src")).toBe("data:image/png;base64,AQ=="));
+    await waitFor(() => expect(group.querySelector(".nx-attachment-file img")?.getAttribute("src")).toBe("data:image/png;base64,AQ=="));
     for (const target of [screen.getByRole("button", { name: "画像" }), chip, screen.getByAltText("a.png"), group.querySelector("video")!]) {
       fireEvent.contextMenu(target);
       expect(screen.getByRole("menuitem", { name: "ファイル名コピー" })).toBeTruthy();
@@ -3389,7 +3392,7 @@ describe("AgentSessionPanel", () => {
           "session.send_turn": () => ({}),
         },
       });
-      expect(screen.getByText("shot.png")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "shot.png" })).toBeTruthy();
       expect(screen.getByText("notes.txt")).toBeTruthy();
       expect(document.querySelector("img.nx-attachment-thumb")?.getAttribute("src")).toBe("blob:preview-1");
 
@@ -3450,11 +3453,11 @@ describe("AgentSessionPanel", () => {
       const image = new File([new Uint8Array([137, 80, 78, 71])], "s1-shot.png", { type: "image/png" });
       fireEvent.change(screen.getByLabelText("ファイルを添付", { selector: "input" }), { target: { files: [image] } });
       await waitFor(() => expect(callsOf("session.stage_attachment")).toHaveLength(1));
-      expect(screen.getByText("s1-shot.png")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "s1-shot.png" })).toBeTruthy();
 
       // ステージング完了前に同一インスタンスで s2 へ切り替える
       act(() => switchSession("s2"));
-      expect(screen.queryByText("s1-shot.png")).toBeNull();
+      expect(screen.queryByRole("button", { name: "s1-shot.png" })).toBeNull();
       expect(revokeObjectURL).not.toHaveBeenCalled();
 
       // s2 表示中に s1 のステージングが完了しても s2 に表示されない
@@ -3467,11 +3470,11 @@ describe("AgentSessionPanel", () => {
           byte_length: 4,
         });
       });
-      expect(screen.queryByText("s1-shot.png")).toBeNull();
+      expect(screen.queryByRole("button", { name: "s1-shot.png" })).toBeNull();
 
       // s1 に戻すと完了済みの添付とプレビューが表示され、送信可能になっている
       act(() => switchSession("s1"));
-      expect(screen.getByText("s1-shot.png")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "s1-shot.png" })).toBeTruthy();
       expect(document.querySelector("img.nx-attachment-thumb")?.getAttribute("src")).toBe("blob:switch-1");
       expect(document.querySelector(".nx-attachment-status")).toBeNull();
     });
@@ -3498,12 +3501,12 @@ describe("AgentSessionPanel", () => {
 
       // ステージング完了前に個別削除する
       fireEvent.click(screen.getByRole("button", { name: "cancel-me.png を削除" }));
-      expect(screen.queryByText("cancel-me.png")).toBeNull();
+      expect(screen.queryByRole("button", { name: "cancel-me.png" })).toBeNull();
       expect(revokeObjectURL).toHaveBeenCalledWith("blob:del-1");
 
       // 後からステージングが失敗しても復活・エラー表示されない
       await act(async () => firstStaging.reject(new Error("late failure")));
-      expect(screen.queryByText("cancel-me.png")).toBeNull();
+      expect(screen.queryByRole("button", { name: "cancel-me.png" })).toBeNull();
       expect(screen.queryByRole("alert")).toBeNull();
 
       // 別ファイルをステージング中にセッション削除された場合も解放され復活しない

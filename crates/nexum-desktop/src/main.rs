@@ -422,6 +422,7 @@ fn main() -> ExitCode {
             nexum_desktop::external_open::desktop_open_file_with,
             nexum_desktop::native_icon::desktop_get_file_icon,
             nexum_desktop::external_open::desktop_reveal_in_explorer,
+            nexum_desktop::external_open::desktop_open_image_in_viewer,
             nexum_desktop::external_open::desktop_execute_file,
             nexum_desktop::os_clipboard::desktop_copy_file_to_clipboard,
             nexum_desktop::external_open::desktop_open_external_url,

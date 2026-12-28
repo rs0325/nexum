@@ -101,6 +101,7 @@ function installDesktop(platform: NexumDesktopShellBridge["platform"] = "windows
       { kind: "zed" as const, displayName: "Zed", available: false },
     ]),
     openFileWith: vi.fn(async () => undefined),
+    openImageInViewer: vi.fn(),
     executeFile: vi.fn(async () => undefined),
     copyFileToClipboard: vi.fn(async () => undefined),
     revealInExplorer: vi.fn(async () => undefined),

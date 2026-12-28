@@ -7,6 +7,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import type { PromptAttachmentInput, PromptAttachmentKind } from "@nexum/rpc-types";
 import { Icon } from "../components/icons";
@@ -17,6 +18,7 @@ import {
   pickDesktopDirectory,
   type PickPathResult,
 } from "../desktop-dialog";
+import { MediaLightbox, VideoThumbnail, VIDEO_PATH } from "../rich-message/LocalImagePreview";
 import { NativeFileIcon } from "../components/NativeFileIcon";
 import { classifyFileKind } from "../file-viewer/fileKind";
 import "./composer.css";
@@ -399,7 +401,29 @@ export function useDesktopComposerFileDrop(options: DesktopComposerFileDropOptio
   return { desktopDragActive };
 }
 
-/** ファイル添付・フォルダ参照・添付チップ一覧を提供するコンポーザバー。 */
+export function AttachmentFileTile({ name, path, directory, remote, byteLength, onOpen, onContextMenu }: {
+  name: string;
+  path: string;
+  directory: boolean;
+  remote?: boolean;
+  byteLength?: number;
+  onOpen?: () => void;
+  onContextMenu?: React.MouseEventHandler<HTMLElement>;
+}) {
+  const Preview = onOpen ? "button" : "span";
+  return (
+    <Preview className="nx-attachment-preview nx-attachment-file" type={onOpen ? "button" : undefined}
+      aria-label={name} title={path} onClick={onOpen} onContextMenu={onContextMenu}>
+      <NativeFileIcon path={path} directory={directory} remote={remote} size={32} />
+      <span className="nx-attachment-name" data-file-kind={classifyFileKind(name, { isDir: directory })}>
+        {name}
+      </span>
+      {byteLength !== undefined && <span className="nx-attachment-size mono">{formatByteSize(byteLength)}</span>}
+    </Preview>
+  );
+}
+
+/** ファイル添付・フォルダ参照・添付タイル一覧を提供するコンポーザバー。 */
 export function AttachmentBar({
   attachments,
   remote,
@@ -417,6 +441,8 @@ export function AttachmentBar({
   dragActive = false,
 }: AttachmentBarProps) {
   const { t } = useTranslation();
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -504,41 +530,47 @@ export function AttachmentBar({
           {attachments.map((item) => {
             const path = item.stagedPath || item.hostPath;
             const open = path && onOpenFile ? () => onOpenFile({ path }) : undefined;
-            const Preview = open ? "button" : "span";
+            const video = Boolean(item.mimeType?.startsWith("video/") || VIDEO_PATH.test(item.displayName));
+            const media = item.kind !== "directory" && (item.kind === "image" || video);
             return (
               <li
                 key={item.id}
                 className="nx-attachment-chip"
                 onContextMenu={(event) => {
-                  if (path) onFileContextMenu?.(event, path, item.kind === "directory");
+                  if (path && event.currentTarget.contains(event.target as Node)) {
+                    onFileContextMenu?.(event, path, item.kind === "directory");
+                  }
                 }}
                 data-attachment-kind={item.kind}
                 data-error={item.error ? "true" : undefined}
               >
-                <Preview className="nx-attachment-preview" type={open ? "button" : undefined} onClick={open}>
-                  {item.kind === "image" && item.previewUrl ? (
-                    <img
-                      className="nx-attachment-thumb"
-                      src={item.previewUrl}
-                      alt={item.displayName}
-                    />
-                  ) : (
-                    <NativeFileIcon
-                      path={item.hostPath || item.stagedPath || item.displayName}
-                      directory={item.kind === "directory"}
-                      remote={remote}
-                    />
-                  )}
-                  <span
-                    className="nx-attachment-name"
-                    title={item.hostPath ?? item.displayName}
-                    data-file-kind={classifyFileKind(item.displayName, { isDir: item.kind === "directory" })}
-                  >
-                    {item.displayName}
-                  </span>
-                </Preview>
-                {typeof item.byteLength === "number" && (
-                  <span className="nx-attachment-size mono">{formatByteSize(item.byteLength)}</span>
+                {media && item.previewUrl ? (
+                  <button type="button" className="nx-attachment-preview" aria-label={item.displayName}
+                    title={path || item.displayName} onClick={(event) => {
+                      trigger.current = event.currentTarget;
+                      setPreviewId(item.id);
+                    }}>
+                    {video ? <VideoThumbnail url={item.previewUrl} /> : (
+                      <img className="nx-attachment-thumb" src={item.previewUrl} alt={item.displayName} />
+                    )}
+                  </button>
+                ) : (
+                  <AttachmentFileTile
+                    name={item.displayName}
+                    path={item.hostPath || item.stagedPath || item.displayName}
+                    directory={item.kind === "directory"}
+                    remote={remote}
+                    byteLength={item.byteLength}
+                    onOpen={open}
+                  />
+                )}
+                {previewId === item.id && item.previewUrl && createPortal(
+                  <MediaLightbox url={item.previewUrl} path={path} label={item.displayName}
+                    video={video} external={false} onOpenInFileViewer={open} onClose={() => {
+                      setPreviewId(null);
+                      trigger.current?.focus({ preventScroll: true });
+                    }} />,
+                  document.body,
                 )}
                 {item.staging && <span className="nx-attachment-status">…</span>}
                 {item.error && (

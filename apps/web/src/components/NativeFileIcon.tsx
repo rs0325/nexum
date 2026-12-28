@@ -22,10 +22,11 @@ function requestIcon(key: string, path: string, directory: boolean) {
   return request;
 }
 
-export function NativeFileIcon({ path, directory = false, remote = false }: {
+export function NativeFileIcon({ path, directory = false, remote = false, size = 16 }: {
   path: string;
   directory?: boolean;
   remote?: boolean;
+  size?: number;
 }) {
   const name = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
   const ext = /^.+\.([^./\\]+)$/.exec(name)?.[1]?.toLowerCase() ?? "";
@@ -45,10 +46,13 @@ export function NativeFileIcon({ path, directory = false, remote = false }: {
   }, [desktop, key, source, directory]);
 
   if (desktop && loaded?.key === key) {
-    return <img alt="" width={16} height={16} style={{ flexShrink: 0 }} src={loaded.url} draggable={false} onError={() => {
+    return <img alt="" width={size} height={size} style={{ flexShrink: 0 }} src={loaded.url} draggable={false} onError={() => {
       if (icons.get(key) === loaded.request) icons.delete(key);
       setLoaded(null);
     }} />;
   }
-  return directory ? <Icon name="folder" /> : <FileTypeIcon name={name} />;
+  const fallback = directory ? <Icon name="folder" /> : <FileTypeIcon name={name} />;
+  return size === 16 ? fallback : (
+    <span className="nx-attachment-icon" style={{ width: size, height: size }}>{fallback}</span>
+  );
 }

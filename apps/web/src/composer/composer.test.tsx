@@ -227,10 +227,37 @@ describe("AttachmentBar & useComposerDropAndPaste", () => {
     await waitFor(() => expect(onAddDirectory).toHaveBeenCalledWith("/workspace/src"));
 
     expect(container.querySelector("img.nx-attachment-thumb")?.getAttribute("src")).toBe("blob:preview-1");
-    expect(screen.getByText("4.0 KB")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "shot.png" }));
+    expect(screen.getByRole("dialog", { name: "shot.png" }).querySelector("img")?.getAttribute("src")).toBe("blob:preview-1");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "shot.png を削除" }));
     expect(onRemove).toHaveBeenCalledWith("att-1");
+  });
+
+  it("動画の拡大表示からビューアを開き、ファイルとフォルダは直接開く", () => {
+    const open = vi.fn();
+    const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const { container } = render(
+      <AttachmentBar attachments={[
+        { id: "1", kind: "binary_file", displayName: "clip.mp4", previewUrl: "blob:clip", stagedPath: "./clip.mp4" },
+        { id: "2", kind: "text_file", displayName: "a.txt", byteLength: 4096, stagedPath: "./a.txt" },
+        { id: "3", kind: "directory", displayName: "src", hostPath: "./src" },
+      ]} onOpenFile={open} onAddFiles={vi.fn()} onRemove={vi.fn()} />,
+    );
+    expect(screen.getByText("4.0 KB")).toBeTruthy();
+    expect(container.querySelector(".rm-media-play-overlay")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "clip.mp4" }));
+    expect(screen.getByRole("dialog").querySelector("video[controls]")).toBeTruthy();
+    expect(open).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "ファイルビューア" }));
+    expect(open).toHaveBeenCalledWith({ path: "./clip.mp4" });
+    for (const name of ["a.txt", "src"]) {
+      fireEvent.click(screen.getByRole("button", { name }));
+      expect(open).toHaveBeenLastCalledWith({ path: "./" + name });
+    }
+    pause.mockRestore();
   });
 
   it("クリップボード画像貼り付けとドラッグ＆ドロップを処理する", () => {

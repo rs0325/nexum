@@ -28,6 +28,7 @@ import {
 import { useTranslation } from "react-i18next";
 import {
   AttachmentBar,
+  AttachmentFileTile,
   formatByteSize,
   useComposerDropAndPaste,
   useDesktopComposerFileDrop,
@@ -112,7 +113,8 @@ import {
 import { RichMessageView } from "../rich-message";
 import { LocalImagePreview, mediaBlob, VIDEO_PATH } from "../rich-message/LocalImagePreview";
 import { classifyImageSource, copyToClipboard, markdownToPlainText } from "../rich-message/clipboardFormatters";
-import { FileChipLink, LinkActionContext, useLinkMenu, UserMessageBody, type LinkActionContextValue } from "../rich-message/RichMessageView";
+import { isPeerScopedId } from "../core-store/coreStore";
+import { LinkActionContext, useLinkMenu, UserMessageBody, type LinkActionContextValue } from "../rich-message/RichMessageView";
 import { COMPACT, measure } from "../rich-message/messageWindow";
 import type { PaneActions, SessionLinkScope, SessionShellActions } from "../views/dockTypes";
 
@@ -611,7 +613,8 @@ function useMessageCard(
   const [override, setMode] = useState<MessageViewMode>();
   const settings = usePromptSettings();
   const mode = override ?? (typeof body === "string" ? "preview" : settings.defaultMessageViewMode);
-  const { fileHandlers, openMenu, overlay } = useLinkMenu(useContext(LinkActionContext));
+  const links = useContext(LinkActionContext);
+  const { fileHandlers, openMenu, overlay } = useLinkMenu(links);
 
   function onContextMenu(event: React.MouseEvent<HTMLDivElement>) {
     if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
@@ -647,7 +650,7 @@ function useMessageCard(
       { id: "collapse", label: t(open ? "richMessage.collapse" : "richMessage.expand"), onSelect: () => setOpen(!open) },
     ]);
   }
-  return { open, setOpen, mode, onContextMenu, fileHandlers, overlay };
+  return { open, setOpen, mode, onContextMenu, fileHandlers, overlay, links };
 }
 
 function pendingAttachment(item: ComposerAttachmentItem): StagedAttachment {
@@ -681,7 +684,7 @@ function UserMessage({
   initialOpen?: boolean;
 }) {
   const { t } = useTranslation();
-  const { open, setOpen, mode, onContextMenu, fileHandlers, overlay } =
+  const { open, setOpen, mode, onContextMenu, fileHandlers, overlay, links } =
     useMessageCard(initialOpen, collapseCommand, register, text);
   const bodyId = useId();
   const [copied, setCopied] = useState<boolean | null>(null);
@@ -755,9 +758,11 @@ function UserMessage({
               const media = file.kind === "image" || file.mime_type?.startsWith("video/") || VIDEO_PATH.test(path);
               if (!path || !media || directory) {
                 return (
-                  <FileChipLink
+                  <AttachmentFileTile
                     key={file.attachment_id}
-                    label={file.display_name}
+                    name={file.display_name}
+                    remote={links?.remoteSession || isPeerScopedId(links?.workspaceId)}
+                    byteLength={file.byte_length > 0 ? file.byte_length : undefined}
                     path={source.kind === "local" ? source.path : path || file.display_name}
                     directory={directory}
                     {...handlers}
@@ -1894,7 +1899,7 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
         displayName: file.name,
         byteLength: file.size,
         mimeType: file.type || undefined,
-        previewUrl: image ? URL.createObjectURL(file) : undefined,
+        previewUrl: image || file.type.startsWith("video/") || VIDEO_PATH.test(file.name) ? URL.createObjectURL(file) : undefined,
         staging: true,
       });
       void readBase64(file)
@@ -1990,10 +1995,10 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
       for (const input of inputs) {
         const id = newId();
         addAttachment({ id, kind: input.kind, displayName: lastSegment(input.path), hostPath: input.path, byteLength: input.byteLength });
-        if (input.kind === "image") {
+        if (input.kind === "image" || (input.kind !== "directory" && VIDEO_PATH.test(input.path))) {
           void previewImage(input.path)
             .then(({ mime_type, data_base64 }) => {
-              if (!mime_type.startsWith("image/")) return;
+              if (!mime_type.startsWith("image/") && !mime_type.startsWith("video/")) return;
               const previewUrl = URL.createObjectURL(mediaBlob(data_base64, mime_type));
               updateSessionAttachment(sessionId, id, { previewUrl, mimeType: mime_type });
             })

@@ -143,6 +143,7 @@ declare global {
       sessionId?: string;
       path: string;
     }): Promise<void>;
+    openImageInViewer(opts: DesktopFileScope): Promise<void>;
     executeFile(opts: DesktopFileScope): Promise<void>;
     copyFileToClipboard(opts: DesktopFileScope): Promise<void>;
     getFileIcon?(pathOrName: string, isDirectory?: boolean): Promise<{
