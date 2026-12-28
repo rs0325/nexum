@@ -41,9 +41,17 @@ public struct TimelineItem: Identifiable, Equatable {
     public var isWork: Bool { kind == .thought || kind == .tool }
 }
 
+/// 同一ターンで連続する作業経過を一行にまとめる。
+public struct TimelineRow: Identifiable {
+    public let items: ArraySlice<TimelineItem>
+    public var first: TimelineItem { items[items.startIndex] }
+    public var id: String { first.id }
+}
+
 @MainActor @Observable
 public final class SessionTimelineStore {
     public private(set) var items: [TimelineItem] = []
+    public private(set) var rows: [TimelineRow] = []
     public private(set) var isLoading = false
     public private(set) var isLoadingOlder = false
     public private(set) var isResyncing = false
@@ -212,6 +220,7 @@ public final class SessionTimelineStore {
             items.removeAll(keepingCapacity: true)
             for row in history { append(row.event, id: "s\(row.seqID)") }
             for (index, entry) in live.enumerated() { append(entry.event, id: "l\(index)") }
+            updateRows()
             if !older { revision += 1 }
         } catch {
             self.error = older ? "過去の会話を取得できませんでした。" : "会話を更新できませんでした。"
@@ -282,8 +291,25 @@ public final class SessionTimelineStore {
         }
         confirm(event, sequence: seqID)
         append(event, id: "l\(live.count)")
+        updateRows()
         live.append(LiveEvent(seqID: seqID, event: event))
         revision += 1
+    }
+
+    private func updateRows() {
+        var result: [TimelineRow] = []
+        var start = 0
+        while start < items.count {
+            var end = start + 1
+            if items[start].isWork {
+                while end < items.count && items[end].isWork && items[end].turnID == items[start].turnID {
+                    end += 1
+                }
+            }
+            result.append(TimelineRow(items: items[start..<end]))
+            start = end
+        }
+        rows = result
     }
 
     private func confirm(_ event: PeerJSON, sequence: UInt64?) {

@@ -402,7 +402,7 @@ public actor PeerClient {
                         let data = try await active.receive()
                         try Task.checkCancellation()
                         await markConnected(generation, scheme: wsURL.scheme)
-                        let frame = try JSONDecoder().decode(PeerWireFrame.self, from: data)
+                        let frame = try PeerWireFrame.decode(from: data)
                         if frame.kind == "rpc_request" {
                             guard frame.fields["target_peer_id"]?.string == group.peerID,
                                   let id = frame.fields["request_id"]?.string,
@@ -524,7 +524,7 @@ public actor PeerClient {
         return try decode(SessionResult.self, value: await rpc("session.list", peerID: peerID, params: .object(params))).sessions
     }
     /// 初回と過去取得はターン境界から、応答上限に達した場合は最後の連番の直後から取得する。
-    public func sessionEvents(targetPeerId: String, sessionId: String, tailItems: UInt32 = 24,
+    public func sessionEvents(targetPeerId: String, sessionId: String, tailItems: UInt32 = 8,
                               beforeSeqId: UInt64? = nil, afterSeqId: UInt64? = nil) async throws -> ViewerSessionEventsResult {
         var params: [String: PeerJSON] = ["session_id": .string(sessionId)]
         if let beforeSeqId { params["before_seq_id"] = .unsigned(beforeSeqId) }

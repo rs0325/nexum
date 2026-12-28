@@ -466,6 +466,26 @@ public struct PeerJoinRequest: Codable, Sendable {
 public enum PeerJSON: Codable, Sendable, Equatable {
     case object([String: PeerJSON]), array([PeerJSON]), string(String), integer(Int64), unsigned(UInt64), number(Double), bool(Bool), null
 
+    init(jsonObject: Any) throws {
+        switch jsonObject {
+        case let number as NSNumber:
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                self = .bool(number.boolValue)
+            } else if CFNumberIsFloatType(number) {
+                self = .number(number.doubleValue)
+            } else if number.int64Value < 0 && number.compare(0) == .orderedDescending {
+                self = .unsigned(number.uint64Value)
+            } else {
+                self = .integer(number.int64Value)
+            }
+        case let text as String: self = .string(text)
+        case let values as [Any]: self = .array(try values.map(PeerJSON.init(jsonObject:)))
+        case let fields as [String: Any]: self = .object(try fields.mapValues(PeerJSON.init(jsonObject:)))
+        case is NSNull: self = .null
+        default: throw CocoaError(.propertyListReadCorrupt)
+        }
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         if container.decodeNil() { self = .null }
@@ -567,6 +587,13 @@ public struct PeerWireFrame: Codable, Sendable, Equatable {
     public let fields: [String: PeerJSON]
     public var kind: String? { fields["kind"]?.string }
     public init(fields: [String: PeerJSON]) { self.fields = fields }
+    /// WebSocket の JSON オブジェクトを読み込み、配列などの不正なフレームは拒否する。
+    public static func decode(from data: Data) throws -> Self {
+        guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "フレームがオブジェクトではありません"))
+        }
+        return Self(fields: try fields.mapValues(PeerJSON.init(jsonObject:)))
+    }
     public init(from decoder: Decoder) throws { fields = try [String: PeerJSON](from: decoder) }
     public func encode(to encoder: Encoder) throws { try fields.encode(to: encoder) }
 }

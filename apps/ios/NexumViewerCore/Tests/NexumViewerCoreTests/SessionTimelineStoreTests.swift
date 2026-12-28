@@ -101,6 +101,8 @@ final class SessionTimelineStoreTests: XCTestCase {
         }
         await store.refresh()
         XCTAssertEqual(store.items.map(\.kind), [.user, .thought, .tool, .assistant])
+        XCTAssertEqual(store.rows.map(\.items.count), [1, 2, 1])
+        XCTAssertEqual(store.rows.flatMap(\.items), store.items)
         XCTAssertEqual(store.items.map(\.text), [
             "Summarize the build status", "Checking latest status", "run_tests",
             "Build is green."

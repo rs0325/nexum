@@ -13,7 +13,8 @@ struct SessionTimelineView: View {
     @Binding var prompt: String
     @Binding var attachments: [ComposerAttachment]
     @State private var following = true
-    @State private var distanceFromBottom: CGFloat = 0
+    private enum ScrollPosition: Equatable { case bottom, nearBottom, away }
+    @State private var scrollPosition: ScrollPosition = .bottom
 
     var body: some View {
         let timeline = directory.openTimeline(peerID: peerID, sessionID: session.sessionID)
@@ -118,7 +119,7 @@ struct SessionTimelineView: View {
                         }
                         .disabled(!directory.connected || store.isLoadingOlder || store.isResyncing)
                     }
-                    ForEach(rows(store.items)) { row in
+                    ForEach(store.rows) { row in
                         let item = row.first
                         if item.isWork {
                             WorkProgressGroup(items: row.items)
@@ -135,11 +136,12 @@ struct SessionTimelineView: View {
                     Color.clear.frame(height: 1).id("bottom")
                 }
                 .padding()
-                .onGeometryChange(for: CGFloat.self) { geometry in
-                    max(0, geometry.frame(in: .scrollView).maxY - (geometry.bounds(of: .scrollView)?.height ?? 0))
-                } action: { distance in
-                    distanceFromBottom = distance
-                    if distance < 32 && !store.isLoadingOlder { following = true }
+                .onGeometryChange(for: ScrollPosition.self) { geometry in
+                    let distance = geometry.frame(in: .scrollView).maxY - (geometry.bounds(of: .scrollView)?.height ?? 0)
+                    return distance < 32 ? .bottom : distance <= 240 ? .nearBottom : .away
+                } action: { position in
+                    scrollPosition = position
+                    if position == .bottom && !store.isLoadingOlder && !following { following = true }
                 }
             }
             .defaultScrollAnchor(.bottom)
@@ -148,13 +150,13 @@ struct SessionTimelineView: View {
                 if composing.wrappedValue { dismissKeyboard() }
             })
             .simultaneousGesture(DragGesture().onChanged { value in
-                if value.translation.height > 20 && distanceFromBottom > 48 { following = false }
+                if following && value.translation.height > 20 && scrollPosition != .bottom { following = false }
             })
             .onChange(of: store.revision) {
                 if following { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !following && distanceFromBottom > 240 {
+                if !following && scrollPosition == .away {
                     Button("最下部へ", systemImage: "arrow.down") {
                         following = true
                         proxy.scrollTo("bottom", anchor: .bottom)
@@ -168,28 +170,6 @@ struct SessionTimelineView: View {
                 }
             }
         }
-    }
-
-    private struct Row: Identifiable {
-        let items: ArraySlice<TimelineItem>
-        var first: TimelineItem { items[items.startIndex] }
-        var id: String { first.id }
-    }
-
-    private func rows(_ items: [TimelineItem]) -> [Row] {
-        var result: [Row] = []
-        var start = 0
-        while start < items.count {
-            var end = start + 1
-            if items[start].isWork {
-                while end < items.count && items[end].isWork && items[end].turnID == items[start].turnID {
-                    end += 1
-                }
-            }
-            result.append(Row(items: items[start..<end]))
-            start = end
-        }
-        return result
     }
 }
 

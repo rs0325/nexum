@@ -9,7 +9,7 @@ struct RichMessageBlockView: View {
 
     var body: some View {
         if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            MarkdownContentView(text: item.text, groupMedia: store.canEdit) { paths in
+            MarkdownContentView(text: item.text, groupMedia: store.canEdit, streaming: item.streaming) { paths in
                 if store.canEdit {
                     let media = paths.filter { FilePreview.media(path: $0) != nil }
                     if !media.isEmpty {
@@ -47,6 +47,12 @@ struct RichMessageBlockView: View {
 }
 
 private struct RemoteTile: View {
+    private static let thumbnails: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 100
+        return cache
+    }()
+
     let store: PeerDirectoryStore
     let peerID: String
     let session: ViewerSessionSummary
@@ -56,13 +62,13 @@ private struct RemoteTile: View {
     let bytes: Int?
     let media: FilePreview.Media?
     @State private var preview: FilePreview?
+    @State private var thumbnail: UIImage?
     @State private var loading = false
     @State private var showing = false
     @State private var failure: String?
 
     private var tile: some View {
-        let image: UIImage? = if case .image(let data) = preview { UIImage(data: data) } else { nil }
-        return AttachmentTile(name: name, kind: kind, bytes: bytes, media: media, image: image)
+        AttachmentTile(name: name, kind: kind, bytes: bytes, media: media, image: thumbnail)
     }
 
     var body: some View {
@@ -85,8 +91,12 @@ private struct RemoteTile: View {
                 } label: { tile }
                 .buttonStyle(.plain)
                 .task(id: store.connected) {
-                    if media == .image, FilePreview.canLoadThumbnail(path: path, role: store.role) {
-                        await load(path)
+                    if media == .image, thumbnail == nil, FilePreview.canLoadThumbnail(path: path, role: store.role) {
+                        if let cached = Self.thumbnails.object(forKey: cacheKey(path)) {
+                            thumbnail = cached
+                        } else {
+                            await load(path)
+                        }
                     }
                 }
                 .fullScreenCover(isPresented: $showing, onDismiss: {
@@ -111,6 +121,10 @@ private struct RemoteTile: View {
         }
     }
 
+    private func cacheKey(_ path: String) -> NSString {
+        [peerID, session.workspaceID, session.sessionID, path].joined(separator: "\0") as NSString
+    }
+
     private func load(_ path: String) async {
         guard preview == nil, !loading else { return }
         guard store.connected, store.canEdit else {
@@ -123,29 +137,86 @@ private struct RemoteTile: View {
             let result = try await store.memberClient().filePreview(workspaceID: session.workspaceID,
                                                                      sessionID: session.sessionID, path: path, peerID: peerID)
             preview = result
+            if thumbnail == nil, case .image(let data) = result,
+               let image = await Task.detached(priority: .utility, operation: {
+                   UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 288, height: 288))
+               }).value {
+                Self.thumbnails.setObject(image, forKey: cacheKey(path))
+                thumbnail = image
+            }
         } catch { failure = FilePreview.errorMessage(error) }
     }
 }
 
+@MainActor
+private final class ParsedMarkdown {
+    enum Block {
+        case prose([Line], [String])
+        case media([String])
+        case code(String, String)
+    }
+
+    enum Line {
+        case heading(Int, AttributedString), quote(AttributedString), rule
+        case list(String, AttributedString), text(AttributedString)
+
+        init(_ line: String) {
+            switch MarkdownBlock.Line(line) {
+            case .heading(let level, let title): self = .heading(level, parseInline(title))
+            case .quote(let quote): self = .quote(parseInline(quote))
+            case .rule: self = .rule
+            case .list(let marker, let value): self = .list(marker, parseInline(value))
+            case .text(let value): self = .text(parseInline(value))
+            }
+        }
+    }
+
+    private static let cache: NSCache<NSString, ParsedMarkdown> = {
+        let cache = NSCache<NSString, ParsedMarkdown>()
+        cache.countLimit = 200
+        return cache
+    }()
+    let blocks: [Block]
+
+    private init(_ text: String, groupMedia: Bool) {
+        blocks = MarkdownBlock.split(text, groupMedia: groupMedia).map { block in
+            switch block {
+            case .prose(let value):
+                .prose(value.components(separatedBy: "\n").map(Line.init),
+                       groupMedia ? FilePreview.localPaths(in: value) : [])
+            case .media(let paths): .media(paths)
+            case .code(let value, let language): .code(value, language)
+            }
+        }
+    }
+
+    static func parse(_ text: String, groupMedia: Bool, streaming: Bool) -> ParsedMarkdown {
+        if streaming { return ParsedMarkdown(text, groupMedia: groupMedia) }
+        let key = ((groupMedia ? "1" : "0") + text) as NSString
+        if let parsed = cache.object(forKey: key) { return parsed }
+        let parsed = ParsedMarkdown(text, groupMedia: groupMedia)
+        cache.setObject(parsed, forKey: key)
+        return parsed
+    }
+}
+
 struct MarkdownContentView<References: View>: View {
-    let text: String
-    let groupMedia: Bool
+    private let parsed: ParsedMarkdown
     let references: @MainActor ([String]) -> References
 
-    init(text: String, groupMedia: Bool = false,
+    init(text: String, groupMedia: Bool = false, streaming: Bool = false,
          @ViewBuilder references: @escaping @MainActor ([String]) -> References = { _ in EmptyView() }) {
-        self.text = text
-        self.groupMedia = groupMedia
+        parsed = ParsedMarkdown.parse(text, groupMedia: groupMedia, streaming: streaming)
         self.references = references
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(MarkdownBlock.split(text, groupMedia: groupMedia).enumerated()), id: \.offset) { _, block in
+            ForEach(Array(parsed.blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
-                case .prose(let text):
-                    Prose(text: text)
-                    if groupMedia { references(FilePreview.localPaths(in: text)) }
+                case .prose(let lines, let paths):
+                    Prose(lines: lines)
+                    if !paths.isEmpty { references(paths) }
                 case .media(let paths):
                     references(paths)
                 case .code(let text, let language):
@@ -157,21 +228,25 @@ struct MarkdownContentView<References: View>: View {
 }
 
 func inlineMarkdown(_ line: String) -> Text {
+    Text(parseInline(line))
+}
+
+private func parseInline(_ line: String) -> AttributedString {
     let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    return Text((try? AttributedString(markdown: line, options: options)) ?? AttributedString(line))
+    return (try? AttributedString(markdown: line, options: options)) ?? AttributedString(line)
 }
 
 private struct Prose: View {
-    let text: String
+    let lines: [ParsedMarkdown.Line]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(text.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
-                switch MarkdownBlock.Line(line) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                switch line {
                 case .heading(let level, let title):
-                    inlineMarkdown(title).font(level <= 2 ? .title3.bold() : .headline)
+                    Text(title).font(level <= 2 ? .title3.bold() : .headline)
                 case .quote(let quote):
-                    inlineMarkdown(quote).foregroundStyle(AppTheme.textMuted)
+                    Text(quote).foregroundStyle(AppTheme.textMuted)
                         .padding(.leading, 10).overlay(alignment: .leading) {
                             Rectangle().fill(AppTheme.borderStrong).frame(width: 3)
                         }
@@ -180,10 +255,10 @@ private struct Prose: View {
                 case .list(let marker, let value):
                     HStack(alignment: .firstTextBaseline) {
                         Text(verbatim: marker)
-                        inlineMarkdown(value)
+                        Text(value)
                     }
                 case .text(let value):
-                    inlineMarkdown(value)
+                    Text(value)
                 }
             }
         }

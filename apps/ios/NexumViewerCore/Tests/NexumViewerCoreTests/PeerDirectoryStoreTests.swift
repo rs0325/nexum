@@ -554,7 +554,7 @@ final class PeerDirectoryStoreTests: XCTestCase {
         let expectedJSON = """
         {
           "workspace.list":{}, "session.list":{"workspace_id":"w"},
-          "session.events":{"session_id":"s","tail_items":24}, "session.search":{"workspace_id":"w","query":"q"},
+          "session.events":{"session_id":"s","tail_items":8}, "session.search":{"workspace_id":"w","query":"q"},
           "session.create":{"driver_id":"d"},
           "session.update":{"session_id":"s","update_project":false,"update_model":false,"update_reasoning_effort":false},
           "session.send_turn":{"session_id":"s","prompt":"p"}, "session.steer":{"session_id":"s","prompt":"p"},
@@ -689,8 +689,8 @@ final class PeerDirectoryStoreTests: XCTestCase {
         let params = await socket.eventParams
         XCTAssertEqual(requests, ["pc/session.events", "pc/session.events"])
         XCTAssertEqual(params, [
-            .object(["session_id": .string("s"), "tail_items": .integer(24)]),
-            .object(["session_id": .string("s"), "tail_items": .integer(24), "before_seq_id": .integer(20)])
+            .object(["session_id": .string("s"), "tail_items": .integer(8)]),
+            .object(["session_id": .string("s"), "tail_items": .integer(8), "before_seq_id": .integer(20)])
         ])
         await store.leave()
         XCTAssertFalse(timeline === store.openTimeline(peerID: "pc", sessionID: "s"))
