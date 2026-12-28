@@ -7,6 +7,10 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # 上流の依存元が zbus 6 に対応した時点で、この例外を削除する。
+    { id = "RUSTSEC-2026-0724", reason = "tauri-plugin-single-instance 2.5.5、secret-service 5.2.0、keyring 4.2.0 経由の zbus-secret-service-keyring-store 1.0.1 はいずれも zbus ^5 に固定されているため、zbus 6.9.0 以上へ更新できない。Nexum での D-Bus 利用はローカルユーザーセッションのクライアントに限られる。" },
+]
 
 [licenses]
 version = 2
