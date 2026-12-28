@@ -53,9 +53,15 @@ public final class PeerDirectoryStore {
     public private(set) var drivers: [String: [PeerJSON]] = [:]
     public private(set) var providerConnections: [String: [PeerJSON]] = [:]
     public private(set) var attentions: [String: [PeerJSON]] = [:]
+    private var decodedAttentions: [String: [AttentionItem]] = [:]
     public private(set) var busy = false
     public var joined: Bool { group != nil }
     public func handleNetworkChange() async {
+        await handleForegroundReturn()
+    }
+
+    /// 復帰時に接続を検査し、再試行待ちかエラーの場合だけ再接続する。
+    public func handleForegroundReturn() async {
         guard joined, !busy, status != .revoked else { return }
         switch status {
         case .connected: await client.verifyActiveConnection()
@@ -69,7 +75,8 @@ public final class PeerDirectoryStore {
     }
 
     private let client: PeerClient
-    private let timelines = NSHashTable<SessionTimelineStore>.weakObjects()
+    @ObservationIgnored private var cachedTimelines: [PeerSessionID: SessionTimelineStore] = [:]
+    @ObservationIgnored private var timelineOrder: [PeerSessionID] = []
 
     public var canEdit: Bool { role == .member }
 
@@ -82,17 +89,17 @@ public final class PeerDirectoryStore {
     /// 同名のワークスペースや同じ ID の項目を PC ごとに区別する。
     public func inboxItems(includeHistory: Bool = false, workspace: PeerWorkspaceID? = nil) -> [PendingAttention] {
         guard canEdit else { return [] }
-        let decoder = JSONDecoder()
-        let encoder = JSONEncoder()
         return onlinePCs.filter { workspace == nil || workspace?.peerID == $0.peerID }.flatMap { pc in
-            (attentions[pc.peerID] ?? []).compactMap { value -> PendingAttention? in
-                guard case .object(let fields) = value,
-                      includeHistory || fields["status"]?.string == "pending",
-                      workspace == nil || fields["workspace_id"]?.string == workspace?.workspaceID,
-                      let item = try? decoder.decode(AttentionItem.self, from: encoder.encode(value)) else { return nil }
+            (decodedAttentions[pc.peerID] ?? []).compactMap { item -> PendingAttention? in
+                guard includeHistory || item.status == .pending,
+                      workspace == nil || item.workspaceID == workspace?.workspaceID else { return nil }
                 return PendingAttention(session: PeerSessionID(peerID: pc.peerID, sessionID: item.sessionID), item: item)
             }
         }.sorted { $0.item.createdAtMs > $1.item.createdAtMs }
+    }
+
+    private func decodeAttention(_ value: PeerJSON) -> AttentionItem? {
+        try? JSONDecoder().decode(AttentionItem.self, from: JSONEncoder().encode(value))
     }
 
     public func allowsSecret(_ peerID: String) -> Bool {
@@ -160,6 +167,7 @@ public final class PeerDirectoryStore {
                 items.removeAll { current.updates[$0.attentionID] != nil }
                 let fetched = try JSONDecoder().decode([PeerJSON].self, from: JSONEncoder().encode(items))
                 attentions[id] = fetched + current.updates.values
+                decodedAttentions[id] = items + current.updates.values.compactMap { decodeAttention($0) }
             } catch {
                 if connected, inboxRequests[id]?.id == request, !Task.isCancelled {
                     message = "Inbox を更新できませんでした。再度引き下げてください。"
@@ -185,6 +193,8 @@ public final class PeerDirectoryStore {
         }) {
             let item = try JSONDecoder().decode(PeerJSON.self, from: JSONEncoder().encode(result.item))
             attentions[id]?[index] = item
+            decodedAttentions[id]?.removeAll { $0.attentionID == key }
+            decodedAttentions[id, default: []].append(result.item)
             inboxRequests[id]?.updates[key] = item
         }
     }
@@ -221,13 +231,25 @@ public final class PeerDirectoryStore {
         await refresh(peerID: peerID)
     }
 
-    /// 画面がストアを保持している間、その PC とセッションの配信を中継する。
+    /// 直近20件の会話を保持し、非表示の間もイベントを反映する。
     public func openTimeline(peerID: String, sessionID: String) -> SessionTimelineStore {
+        let key = PeerSessionID(peerID: peerID, sessionID: sessionID)
+        if let cached = cachedTimelines[key] {
+            if timelineOrder.last != key {
+                timelineOrder.removeAll { $0 == key }
+                timelineOrder.append(key)
+            }
+            return cached
+        }
         let store = SessionTimelineStore(peerID: peerID, sessionID: sessionID) { [client] before, after in
             try await client.sessionEvents(targetPeerId: peerID, sessionId: sessionID,
                                            beforeSeqId: before, afterSeqId: after)
         }
-        timelines.add(store)
+        cachedTimelines[key] = store
+        timelineOrder.append(key)
+        if timelineOrder.count > 20 {
+            cachedTimelines.removeValue(forKey: timelineOrder.removeFirst())
+        }
         return store
     }
     private var group: PeerConnection?
@@ -307,7 +329,8 @@ public final class PeerDirectoryStore {
     }
 
     private func reset() {
-        timelines.removeAllObjects()
+        cachedTimelines.removeAll()
+        timelineOrder.removeAll()
         group = nil
         message = nil
         status = .unjoined
@@ -319,6 +342,7 @@ public final class PeerDirectoryStore {
         drivers = [:]
         providerConnections = [:]
         attentions = [:]
+        decodedAttentions = [:]
         inboxRequests = [:]
         inboxHistoryVisible = false
         requests = [:]
@@ -356,7 +380,7 @@ public final class PeerDirectoryStore {
             if !sessions.isEmpty {
                 Task { [weak self] in await self?.refresh() }
             }
-            for timeline in timelines.allObjects {
+            for timeline in cachedTimelines.values {
                 Task { [weak timeline] in await timeline?.refresh() }
             }
         case .retry(let count):
@@ -390,6 +414,7 @@ public final class PeerDirectoryStore {
         drivers = drivers.filter { ids.contains($0.key) }
         providerConnections = providerConnections.filter { ids.contains($0.key) }
         attentions = attentions.filter { ids.contains($0.key) }
+        decodedAttentions = decodedAttentions.filter { ids.contains($0.key) }
         inboxRequests = inboxRequests.filter { ids.contains($0.key) }
         sessionChanges = sessionChanges.filter { ids.contains($0.key) }
         requests = requests.filter { ids.contains($0.key) }
@@ -417,6 +442,7 @@ public final class PeerDirectoryStore {
             drivers[id] = snapshot.drivers
             providerConnections[id] = snapshot.providerConnections
             attentions[id] = snapshot.attentions
+            decodedAttentions[id] = snapshot.attentions.compactMap { decodeAttention($0) }
             inboxRequests[id] = nil
             if canEdit, inboxHistoryVisible {
                 Task { [weak self] in
@@ -424,14 +450,15 @@ public final class PeerDirectoryStore {
                     await self.refreshAttentions(includeHistory: true, peerID: id)
                 }
             }
-            for timeline in timelines.allObjects where timeline.peerID == id {
+            for timeline in cachedTimelines.values where timeline.peerID == id {
                 Task { [weak timeline] in await timeline?.refresh() }
             }
         case "local_event":
             guard case .object(let event) = fields["event"] else { return }
             switch event["event_kind"]?.string {
             case "agent_event":
-                for timeline in timelines.allObjects { timeline.receive(frame) }
+                guard let sid = event["session_id"]?.string else { return }
+                cachedTimelines[PeerSessionID(peerID: id, sessionID: sid)]?.receive(frame)
                 return
             case "session_updated":
                 guard let value = event["session"] else { return }
@@ -444,6 +471,9 @@ public final class PeerDirectoryStore {
             case "session_deleted":
                 guard let key = event["session_id"]?.string else { return }
                 sessions[id]?.removeAll { $0.sessionID == key }
+                let deleted = PeerSessionID(peerID: id, sessionID: key)
+                cachedTimelines.removeValue(forKey: deleted)
+                timelineOrder.removeAll { $0 == deleted }
             case "workspaces_changed":
                 Task { [weak self] in await self?.refresh(peerID: id) }
                 return
@@ -458,6 +488,10 @@ public final class PeerDirectoryStore {
                     attentions[id]?[index] = item
                 } else {
                     attentions[id, default: []].append(item)
+                }
+                decodedAttentions[id]?.removeAll { $0.attentionID == key }
+                if let decoded = decodeAttention(item) {
+                    decodedAttentions[id, default: []].append(decoded)
                 }
                 return
             default: return

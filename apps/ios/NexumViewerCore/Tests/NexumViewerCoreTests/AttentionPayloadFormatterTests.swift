@@ -13,6 +13,14 @@ final class AttentionPayloadFormatterTests: XCTestCase {
         return AttentionPayloadFormatter(try JSONDecoder().decode(AttentionItem.self, from: JSONSerialization.data(withJSONObject: item)))
     }
 
+    func testLeadingMarkdownLink() {
+        let link = "[確認](https://example.org) を開く"
+        XCTAssertEqual(AttentionPayloadFormatter.displayText(" " + link), link)
+        for hidden in ["[1,2]", "{broken", "[リンク](未完", "[改\n行](url)", "[空]()"] {
+            XCTAssertNil(AttentionPayloadFormatter.displayText(hidden))
+        }
+    }
+
     func testStructuredFields() throws {
         let tool = try format(#"{"input":{"command":"git status","file_path":"README.md"},"dangerous":true}"#)
         XCTAssertEqual(tool.command, "git status")
@@ -42,6 +50,16 @@ final class AttentionPayloadFormatterTests: XCTestCase {
         XCTAssertNil(form.response(selected: [:], other: [0: "入力"]))
     }
 
+    func testAcknowledgeOptionLabel() {
+        for (label, expected) in [("Acknowledge", "確認済み"), ("", "確認済み"),
+                                  ("確認済み", "確認済み"), (" 受領しました ", "受領しました")] {
+            let option = AttentionOption(optionID: "acknowledge", label: label, description: nil, tone: .neutral)
+            XCTAssertEqual(AttentionPayloadFormatter.optionLabel(option), expected)
+        }
+        let other = AttentionOption(optionID: "other", label: "Acknowledge", description: nil, tone: .neutral)
+        XCTAssertEqual(AttentionPayloadFormatter.optionLabel(other), "Acknowledge")
+    }
+
     func testOptionDecisionRequiresValidAnswer() {
         let options = [AttentionOption(optionID: "red", label: "赤", description: nil, tone: .neutral)]
         let decide = AttentionPayloadFormatter.optionDecision
@@ -67,8 +85,9 @@ final class AttentionPayloadFormatterTests: XCTestCase {
     }
 
     func testQuestionResponsesMatchWeb() throws {
-        let form = try format(#"{"questions":[{"question":"色","options":["赤",{"label":"青"}],"is_multi_select":true},{"question":"理由"}]}"#, question: true)
+        let form = try format(#"{"questions":[{"question":"色","options":["赤",{"label":"青","description":"**寒色**"}],"is_multi_select":true},{"question":"理由"}]}"#, question: true)
         XCTAssertEqual(form.questions.first?.options, ["赤", "青"])
+        XCTAssertEqual(form.questions.first?.optionDescriptions, [1: "**寒色**"])
         XCTAssertTrue(try XCTUnwrap(form.questions.first).multi)
         XCTAssertNil(form.response(selected: [0: [1]], other: [:]))
         XCTAssertEqual(form.response(selected: [0: [1, 0]], other: [1: "好み"]), "1. 色\n回答: 青, 赤\n2. 理由\n回答: 好み")

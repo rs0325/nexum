@@ -2,12 +2,160 @@ import SwiftUI
 import AVKit
 import NexumViewerCore
 
-struct MediaPreviewView: View {
+struct FlowLayout: Layout {
+    let spacing: CGFloat
+
+    private func columns(_ width: CGFloat?, count: Int) -> Int {
+        guard let width, width.isFinite else { return max(1, count) }
+        return max(1, min(count, Int((width + spacing) / (AttachmentTile.side + spacing))))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let count = columns(proposal.width, count: subviews.count)
+        let rows = (subviews.count + count - 1) / count
+        let step = AttachmentTile.side + spacing
+        return CGSize(width: CGFloat(count) * step - spacing, height: CGFloat(rows) * step - spacing)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let count = columns(bounds.width, count: subviews.count)
+        let step = AttachmentTile.side + spacing
+        for (index, view) in subviews.enumerated() {
+            view.place(at: CGPoint(x: bounds.minX + CGFloat(index % count) * step,
+                                   y: bounds.minY + CGFloat(index / count) * step),
+                       anchor: .topLeading, proposal: .unspecified)
+        }
+    }
+}
+
+struct AttachmentTile: View {
+    nonisolated static let side: CGFloat = 96
+    let name: String
+    let kind: FileKind?
+    let bytes: Int?
+    let media: FilePreview.Media?
+    let image: UIImage?
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        ZStack {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+                    .frame(width: Self.side, height: Self.side).clipped()
+                if media == .video {
+                    Image(systemName: "play.fill").foregroundStyle(.white)
+                        .frame(width: 36, height: 36).background(.black.opacity(0.6), in: Circle())
+                }
+            } else {
+                VStack(spacing: 3) {
+                    let icon = switch media {
+                    case .video: "play.circle.fill"
+                    case .image: "photo"
+                    case nil: kind == .directory ? "folder" : "doc"
+                    }
+                    Image(systemName: icon)
+                        .font(.system(size: 28)).foregroundStyle(AppTheme.file(kind))
+                    Text(verbatim: name).font(.caption).lineLimit(2).multilineTextAlignment(.center)
+                    if let bytes {
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+                            .font(.caption2).foregroundStyle(AppTheme.textMuted).lineLimit(1)
+                    }
+                }
+                .padding(6)
+            }
+        }
+        .frame(width: Self.side, height: Self.side)
+        .background(AppTheme.surfaceElevated)
+        .clipShape(shape)
+        .overlay { shape.strokeBorder(AppTheme.border, lineWidth: 1) }
+        .contentShape(shape)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(name)
+    }
+}
+
+struct MediaLightbox: View {
     let preview: FilePreview
-    var thumbnail = false
-    @State private var enlarged = false
+    var onClose: (() -> Void)? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var fadingOut = false
     @State private var isZoomed = false
     @State private var dismissOffset: CGFloat = 0
+
+    var body: some View {
+        let mediaOpacity = max(0.4, 1 - Double(dismissOffset) / 500)
+        ZStack(alignment: .topTrailing) {
+            Color.black.opacity(max(0.2, 1 - Double(dismissOffset) / 300)).ignoresSafeArea()
+            if case .image(let data) = preview, let image = UIImage(data: data) {
+                ZoomableImageView(image: image) { isZoomed = $0 }
+                    .ignoresSafeArea()
+                    .opacity(mediaOpacity)
+                    .offset(y: dismissOffset)
+                    .simultaneousGesture(dismissGesture(topOnly: isZoomed))
+                    .onChange(of: isZoomed) { if isZoomed { dismissOffset = 0 } }
+            } else if case .video = preview {
+                MediaPreviewView(preview: preview, autoplay: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .opacity(mediaOpacity)
+                    .offset(y: dismissOffset)
+                    .simultaneousGesture(dismissGesture(topOnly: true))
+            } else {
+                ContentUnavailableView("表示できません。形式やサイズを PC で確認してください。", systemImage: "photo")
+                    .preferredColorScheme(.dark)
+            }
+            Button("閉じる", systemImage: "xmark") { close() }
+                .labelStyle(.iconOnly)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 36, height: 36)
+                .background(Color.white.opacity(0.2), in: Circle())
+                .background(Color.black.opacity(0.65), in: Circle())
+                .overlay { Circle().stroke(Color.white.opacity(0.28), lineWidth: 1) }
+                .padding()
+        }
+        .opacity(fadingOut ? 0 : 1)
+        .allowsHitTesting(!fadingOut)
+        .presentationBackground(.clear)
+    }
+
+    private func close() {
+        guard !fadingOut else { return }
+        withAnimation(.easeOut(duration: 0.2)) {
+            fadingOut = true
+        } completion: {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { onClose?() ?? dismiss() }
+        }
+    }
+
+    private func dismissGesture(topOnly: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .local)
+            .onChanged { value in
+                let height = value.translation.height
+                if (!topOnly || value.startLocation.y < 140),
+                   height > 12, height > abs(value.translation.width) * 1.2 {
+                    dismissOffset = height
+                } else {
+                    dismissOffset = 0
+                }
+            }
+            .onEnded { value in
+                guard dismissOffset > 0 else { return }
+                if value.translation.height > 90 || value.predictedEndTranslation.height > 180 {
+                    close()
+                } else {
+                    withAnimation(.spring(duration: 0.25)) { dismissOffset = 0 }
+                }
+            }
+    }
+}
+
+struct MediaPreviewView: View {
+    let preview: FilePreview
+    var autoplay = false
+    @State private var enlarged = false
     @State private var video: TemporaryVideo?
     @State private var player: AVPlayer?
     @State private var failed = false
@@ -16,42 +164,18 @@ struct MediaPreviewView: View {
         switch preview {
         case .image(let data):
             if let image = UIImage(data: data) {
-                Image(uiImage: image).resizable().scaledToFit()
-                    .frame(maxWidth: thumbnail ? 220 : 320, maxHeight: thumbnail ? 160 : 240)
-                    .clipShape(RoundedRectangle(cornerRadius: thumbnail ? 8 : 0))
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
-                                                        to: nil, from: nil, for: nil)
-                        enlarged = true
-                    }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("画像を拡大")
-                    .fullScreenCover(isPresented: $enlarged, onDismiss: {
-                        isZoomed = false
-                        dismissOffset = 0
-                    }) {
-                        ZStack(alignment: .topTrailing) {
-                            Color.black.opacity(max(0.2, 1 - Double(dismissOffset) / 300)).ignoresSafeArea()
-                            ZoomableImageView(image: image) { isZoomed = $0 }
-                                .ignoresSafeArea()
-                                .offset(y: dismissOffset)
-                            Button("閉じる", systemImage: "xmark") { enlarged = false }
-                                .labelStyle(.iconOnly)
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .background(Color.white.opacity(0.2), in: Circle())
-                                .background(Color.black.opacity(0.65), in: Circle())
-                                .overlay { Circle().stroke(Color.white.opacity(0.28), lineWidth: 1) }
-                                .padding()
-                        }
-                        .presentationBackground(.clear)
-                        .simultaneousGesture(dismissGesture)
-                        .onChange(of: isZoomed) {
-                            if isZoomed { dismissOffset = 0 }
-                        }
-                    }
+                Button {
+                    KeyboardDismiss.close()
+                    enlarged = true
+                } label: {
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .frame(maxWidth: 320, maxHeight: 240)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("画像を拡大")
+                .fullScreenCover(isPresented: $enlarged) {
+                    MediaLightbox(preview: preview) { enlarged = false }
+                }
             } else {
                 ContentUnavailableView("画像を読み込めません", systemImage: "photo")
             }
@@ -75,32 +199,12 @@ struct MediaPreviewView: View {
                     let file = try TemporaryVideo(data: data, extensionName: ext)
                     video = file
                     player = AVPlayer(url: file.url)
+                    if autoplay { player?.play() }
                 } catch { stop(failure: true) }
             }
             .onDisappear { stop(failure: false) }
         default: EmptyView()
         }
-    }
-
-    private var dismissGesture: some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .local)
-            .onChanged { value in
-                let height = value.translation.height
-                if (!isZoomed || value.startLocation.y < 120),
-                   height > 12, height > abs(value.translation.width) * 1.2 {
-                    dismissOffset = height
-                } else {
-                    dismissOffset = 0
-                }
-            }
-            .onEnded { value in
-                guard dismissOffset > 0 else { return }
-                if value.translation.height > 90 || value.predictedEndTranslation.height > 180 {
-                    enlarged = false
-                } else {
-                    withAnimation(.spring(duration: 0.25)) { dismissOffset = 0 }
-                }
-            }
     }
 
     private func stop(failure: Bool) {

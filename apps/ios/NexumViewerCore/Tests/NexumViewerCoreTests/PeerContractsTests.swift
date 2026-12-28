@@ -3,6 +3,20 @@ import XCTest
 @testable import NexumViewerCore
 
 final class PeerContractsTests: XCTestCase {
+    func testWireFrameJSONTypes() throws {
+        let json = """
+        {"values":[null,true,false,0,1,-1,9223372036854775807,9223372036854775808,
+                   18446744073709551615,1.25,1.0,{"nested":{"key":"値"}}]}
+        """
+        let frame = try PeerWireFrame.decode(from: Data(json.utf8))
+        XCTAssertEqual(frame.fields["values"], .array([
+            .null, .bool(true), .bool(false), .integer(0), .integer(1), .integer(-1),
+            .integer(.max), .unsigned(UInt64(Int64.max) + 1), .unsigned(.max), .number(1.25), .number(1),
+            .object(["nested": .object(["key": .string("値")])])
+        ]))
+        XCTAssertThrowsError(try PeerWireFrame.decode(from: Data("[]".utf8)))
+    }
+
     func testHealthAndJoinRequestFixtures() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../../../crates/nexumd/tests/fixtures/peer_viewer_wire")
@@ -103,7 +117,9 @@ final class PeerContractsTests: XCTestCase {
         let snapshot = try decoder.decode(PeerSnapshot.self, from: Data(contentsOf: root.appendingPathComponent("wire_snapshot.json")))
         XCTAssertEqual(snapshot.workspaces.first?.workspaceID, "ws-001")
         XCTAssertEqual(snapshot.sessions.first?.sessionID, "sess-001")
-        let frame = try decoder.decode(PeerWireFrame.self, from: Data(contentsOf: root.appendingPathComponent("wire_rpc_response_ok.json")))
+        let data = try Data(contentsOf: root.appendingPathComponent("wire_rpc_response_ok.json"))
+        let frame = try PeerWireFrame.decode(from: data)
+        XCTAssertEqual(frame, try decoder.decode(PeerWireFrame.self, from: data))
         let result = try XCTUnwrap(frame.fields["result"])
         let events = try decoder.decode(ViewerSessionEventsResult.self, from: JSONEncoder().encode(result))
         XCTAssertEqual(events.events.count, 7)

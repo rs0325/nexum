@@ -55,21 +55,27 @@ struct ContentView: View {
             if value == .background { backgrounded = store.joined }
             if value == .active && backgrounded {
                 backgrounded = false
-                Task { await store.reconnect() }
+                Task { await store.handleForegroundReturn() }
             }
         }
     }
 }
 
 private struct Workbench: View {
+    @Environment(\.scenePhase) private var phase
     let store: PeerDirectoryStore
     @Binding var theme: String
     @Binding var saved: Data?
     @State private var resolver: ActiveSessionResolver
     @State private var active: PeerSessionID?
     @State private var drafts = PromptDrafts()
+    @State private var attachmentDrafts: [PeerSessionID: [ComposerAttachment]] = [:]
     @State private var page = WorkbenchPage.dock
     @State private var drawer = false
+    @State private var swipingDrawer = false
+    @State private var swipingOpenDrawer = false
+    @State private var openDrawerRejected = false
+    @State private var opening: PendingAttention.ID?
     @State private var history = false
     @State private var inspector = false
     @State private var group = false
@@ -96,24 +102,42 @@ private struct Workbench: View {
                     VStack(spacing: 0) {
                         TopBar(title: "Inbox", openDrawer: openDrawer) {
                             Button("更新", systemImage: "arrow.clockwise") { Task { await store.refreshAttentions(includeHistory: history) } }
+                                .disabled(opening != nil)
                         }
-                        AttentionInboxView(store: store, select: select, history: $history)
+                        AttentionInboxView(store: store, select: { id in
+                            guard page == .inbox, !drawer, !group,
+                                  store.sessions[id.peerID]?.contains(where: { $0.sessionID == id.sessionID }) == true else { return }
+                            composing = false
+                            select(id)
+                        }, opening: $opening, history: $history)
                             .disabled(drawer || group)
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scrollDisabled(swipingOpenDrawer)
+            .allowsHitTesting(!swipingOpenDrawer)
             if !keyboard && !composing {
                 MobileNavBar(canEdit: store.canEdit, count: store.pendingAttentions.count,
                              page: $page, openDrawer: openDrawer, openGroup: { group = true })
             }
         }
         .accessibilityHidden(drawer)
-        .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { drag in
-            if !drawer && !inspector && !group && drag.translation.width > 64 &&
-                drag.translation.width > abs(drag.translation.height) * 1.5 {
+        .simultaneousGesture(DragGesture(minimumDistance: 20).onChanged { drag in
+            guard !drawer, !inspector, !group, !openDrawerRejected else { return }
+            let height = abs(drag.translation.height)
+            if !swipingOpenDrawer && height > abs(drag.translation.width) && height > 12 {
+                openDrawerRejected = true
+            } else if drag.translation.width > 20 && drag.translation.width > height * 1.8 {
+                swipingOpenDrawer = true
+            }
+        }.onEnded { drag in
+            if !drawer && !inspector && !group && !openDrawerRejected &&
+                drag.translation.width > 64 && drag.translation.width > abs(drag.translation.height) * 1.8 {
                 openDrawer()
             }
+            openDrawerRejected = false
+            Task { @MainActor in swipingOpenDrawer = false }
         })
         .overlay(alignment: .leading) {
             ZStack {
@@ -121,18 +145,33 @@ private struct Workbench: View {
                     Color.black.opacity(0.48).ignoresSafeArea().onTapGesture { drawer = false }
                         .transition(.opacity)
                     GeometryReader { proxy in
-                        SidebarDrawerView(store: store, theme: $theme, active: active, select: select,
-                                          showInbox: { page = .inbox; drawer = false }, close: { drawer = false })
+                        SidebarDrawerView(store: store, theme: $theme, active: active, select: { id in
+                            guard !swipingDrawer else { return }
+                            select(id)
+                        }, showInbox: { page = .inbox; drawer = false }, close: { drawer = false })
                             .frame(width: min(380, proxy.size.width * 0.9))
                     }
                     .transition(.move(edge: .leading))
                 }
             }
-            .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { drag in
+            .simultaneousGesture(DragGesture(minimumDistance: 16).onChanged { drag in
+                if drag.translation.width < -16 && abs(drag.translation.width) > abs(drag.translation.height) * 1.2 {
+                    swipingDrawer = true
+                }
+            }.onEnded { drag in
                 if drag.translation.width < -56 && abs(drag.translation.width) > abs(drag.translation.height) * 1.5 {
                     drawer = false
                 }
+                Task { @MainActor in swipingDrawer = false }
             })
+        }
+        .onChange(of: drawer) {
+            swipingOpenDrawer = false
+            openDrawerRejected = false
+            if !drawer { swipingDrawer = false }
+        }
+        .onDisappear {
+            if !store.joined { attachmentDrafts = [:] }
         }
         .sheet(isPresented: $inspector) {
             if store.canEdit, let active,
@@ -151,8 +190,12 @@ private struct Workbench: View {
         .onChange(of: store.canEdit) { inspector = false; page = .dock }
         .animation(.easeOut(duration: 0.2), value: drawer)
         .sheet(isPresented: $group) { GroupStatusSheet(store: store) }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboard = true }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboard = false }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            if phase == .active { keyboard = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            if phase == .active { keyboard = false }
+        }
         .onChange(of: store.sessions, initial: true) { _, sessions in
             active = resolver.resolve(sessions)
         }
@@ -170,7 +213,10 @@ private struct Workbench: View {
                                 session: session, composing: $composing, openDrawer: openDrawer,
                                 openInspector: { composing = false; inspector = true },
                                 beginAttachment: { resolver.beginAttachment(for: active, active: self.active) },
-                                prompt: $drafts[active])
+                                prompt: $drafts[active], attachments: Binding(
+                                    get: { attachmentDrafts[active] ?? [] },
+                                    set: { attachmentDrafts[active] = $0.isEmpty ? nil : $0 }
+                                ))
                 .id(PeerSessionID(peerID: active.peerID, sessionID: active.sessionID))
         } else {
             VStack(spacing: 0) {

@@ -83,15 +83,23 @@ private actor DirectorySocket: PeerSocket {
 @MainActor
 final class PeerDirectoryStoreTests: XCTestCase {
     func testNetworkChangeVerifiesConnectedSocket() async throws {
+        try await checkConnectedSocket { await $0.handleNetworkChange() }
+    }
+
+    func testForegroundReturnVerifiesConnectedSocket() async throws {
+        try await checkConnectedSocket { await $0.handleForegroundReturn() }
+    }
+
+    private func checkConnectedSocket(_ handle: (PeerDirectoryStore) async -> Void) async throws {
         let transport = NetworkTestTransport()
         let store = PeerDirectoryStore(client: PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport))
-        await store.handleNetworkChange()
+        await handle(store)
         let initialCount = await transport.socketCount
         XCTAssertEqual(initialCount, 0)
         await store.join(inviteURI: invite(), displayName: "iOS")
         try await waitUntil { store.connected }
         let before = await transport.first.pingCount
-        await store.handleNetworkChange()
+        await handle(store)
         let after = await transport.first.pingCount
         let sockets = await transport.socketCount
         XCTAssertEqual(after, before + 1)
@@ -101,12 +109,20 @@ final class PeerDirectoryStoreTests: XCTestCase {
     }
 
     func testNetworkChangeRetriesDuringBackoff() async throws {
+        try await checkRetryDuringBackoff { await $0.handleNetworkChange() }
+    }
+
+    func testForegroundReturnRetriesDuringBackoff() async throws {
+        try await checkRetryDuringBackoff { await $0.handleForegroundReturn() }
+    }
+
+    private func checkRetryDuringBackoff(_ handle: (PeerDirectoryStore) async -> Void) async throws {
         let transport = TestTransport(closeCode: 1006, pingFails: true)
         let store = PeerDirectoryStore(client: PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport))
         await store.join(inviteURI: invite(), displayName: "iOS")
         try await waitUntil { store.status == .reconnecting(1) }
         let before = await transport.sockets.count
-        await store.handleNetworkChange()
+        await handle(store)
         for _ in 0..<50 {
             if await transport.sockets.count > before { break }
             try await Task.sleep(for: .milliseconds(10))
@@ -219,7 +235,11 @@ final class PeerDirectoryStoreTests: XCTestCase {
         XCTAssertEqual(store.sessions["pc"]?.map(\.title), ["更新"])
         try apply(updated.replacingOccurrences(of: #""s""#, with: #""s2""#))
         XCTAssertEqual(store.sessions["pc"]?.count, 2)
+        let deleted = store.openTimeline(peerID: "pc", sessionID: "s")
+        let retained = store.openTimeline(peerID: "owner", sessionID: "s")
         try apply(#"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"session_deleted","session_id":"s"}}"#)
+        XCTAssertFalse(deleted === store.openTimeline(peerID: "pc", sessionID: "s"))
+        XCTAssertTrue(retained === store.openTimeline(peerID: "owner", sessionID: "s"))
         XCTAssertEqual(store.sessions["pc"]?.map(\.sessionID), ["s2"])
         XCTAssertEqual(store.sessions["owner"]?.map(\.title), ["初期"])
     }
@@ -534,7 +554,7 @@ final class PeerDirectoryStoreTests: XCTestCase {
         let expectedJSON = """
         {
           "workspace.list":{}, "session.list":{"workspace_id":"w"},
-          "session.events":{"session_id":"s","tail_items":50}, "session.search":{"workspace_id":"w","query":"q"},
+          "session.events":{"session_id":"s","tail_items":8}, "session.search":{"workspace_id":"w","query":"q"},
           "session.create":{"driver_id":"d"},
           "session.update":{"session_id":"s","update_project":false,"update_model":false,"update_reasoning_effort":false},
           "session.send_turn":{"session_id":"s","prompt":"p"}, "session.steer":{"session_id":"s","prompt":"p"},
@@ -634,6 +654,19 @@ final class PeerDirectoryStoreTests: XCTestCase {
         await store.leave()
     }
 
+    func testTimelineCacheEvictsLeastRecentlyOpenedSession() {
+        let store = PeerDirectoryStore(client: PeerClient(store: InMemoryPeerTokenStore()))
+        func open(_ id: Int) -> SessionTimelineStore {
+            store.openTimeline(peerID: "pc", sessionID: String(id))
+        }
+        weak var first = open(0)
+        let second = open(1)
+        for id in 2..<20 { _ = open(id) }
+        XCTAssertTrue(first === open(0))
+        _ = open(20)
+        XCTAssertFalse(second === open(1))
+        XCTAssertTrue(first === open(0))
+    }
     func testConnectedTimelineUsesSelectedPeerAndReceivesFrames() async throws {
         let socket = DirectorySocket()
         let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
@@ -643,20 +676,24 @@ final class PeerDirectoryStoreTests: XCTestCase {
         await store.join(inviteURI: invite(), displayName: "閲覧")
         try await waitUntil { timeline.revision == 1 }
         await socket.push(members)
+        let other = store.openTimeline(peerID: "pc", sessionID: "other")
         await socket.push("""
         {"kind":"local_event","peer_id":"pc","event":{"event_kind":"agent_event","session_id":"s",
          "event":{"kind":"text_delta","turn_id":"t","delta":"受信"}}}
         """)
         try await waitUntil { timeline.items.last?.text == "受信" }
+        XCTAssertTrue(other.items.isEmpty)
+        XCTAssertTrue(timeline === store.openTimeline(peerID: "pc", sessionID: "s"))
         _ = try await client.sessionEvents(targetPeerId: "pc", sessionId: "s", beforeSeqId: 20)
         let requests = await socket.requests
         let params = await socket.eventParams
         XCTAssertEqual(requests, ["pc/session.events", "pc/session.events"])
         XCTAssertEqual(params, [
-            .object(["session_id": .string("s"), "tail_items": .integer(50)]),
-            .object(["session_id": .string("s"), "tail_items": .integer(50), "before_seq_id": .integer(20)])
+            .object(["session_id": .string("s"), "tail_items": .integer(8)]),
+            .object(["session_id": .string("s"), "tail_items": .integer(8), "before_seq_id": .integer(20)])
         ])
         await store.leave()
+        XCTAssertFalse(timeline === store.openTimeline(peerID: "pc", sessionID: "s"))
     }
 
     func testSnapshotTriggersRefreshOnMatchingPeerTimelineOnly() async throws {

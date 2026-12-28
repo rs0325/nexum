@@ -28,6 +28,31 @@ final class SessionTimelineStoreTests: XCTestCase {
         .object(["kind": .string("text_delta"), "turn_id": .string("turn-001"), "delta": .string(text)])
     }
 
+    func testSessionEventsFromPeerJSON() throws {
+        let event = delta("受信")
+        var row: [String: PeerJSON] = [
+            "seq_id": .unsigned(.max), "session_id": .string("s"), "turn_id": .null,
+            "created_at_ms": .integer(-1), "event": event
+        ]
+        let result = try ViewerSessionEventsResult(.object([
+            "events": .array([.object(row)]), "has_more": .bool(true),
+            "oldest_seq_id": .integer(2), "older_item_count": .null, "next_after_seq_id": .unsigned(.max)
+        ]))
+        let item = try XCTUnwrap(result.events.first)
+        XCTAssertEqual(item.seqID, UInt64.max)
+        XCTAssertEqual(item.sessionID, "s")
+        XCTAssertNil(item.turnID)
+        XCTAssertEqual(item.createdAtMs, -1)
+        XCTAssertEqual(item.event, event)
+        XCTAssertTrue(result.hasMore)
+        XCTAssertEqual(result.oldestSeqID, 2)
+        XCTAssertNil(result.olderItemCount)
+        XCTAssertEqual(result.nextAfterSeqID, UInt64.max)
+        row["seq_id"] = .integer(-1)
+        XCTAssertThrowsError(try ViewerSessionEventsResult(.object([
+            "events": .array([.object(row)]), "has_more": .bool(false)
+        ])))
+    }
     func testSubmissionAndSnapshotDoNotDuplicateLiveMessage() async throws {
         let event = PeerJSON.object(["kind": .string("user_message"), "content": .string("入力")])
         let row = ViewerAgentEvent(seqID: 42, sessionID: "sess-001", turnID: "t", event: event, createdAtMs: 0)
@@ -76,6 +101,8 @@ final class SessionTimelineStoreTests: XCTestCase {
         }
         await store.refresh()
         XCTAssertEqual(store.items.map(\.kind), [.user, .thought, .tool, .assistant])
+        XCTAssertEqual(store.rows.map(\.items.count), [1, 2, 1])
+        XCTAssertEqual(store.rows.flatMap(\.items), store.items)
         XCTAssertEqual(store.items.map(\.text), [
             "Summarize the build status", "Checking latest status", "run_tests",
             "Build is green."
@@ -353,6 +380,49 @@ final class SessionTimelineStoreTests: XCTestCase {
         XCTAssertFalse(FilePreview.canLoadThumbnail(path: "a.png", role: .viewer))
         XCTAssertFalse(FilePreview.canLoadThumbnail(path: "https://example.org/a.png", role: .member))
         XCTAssertTrue(FilePreview.canLoadThumbnail(path: "a.png", role: .member))
+    }
+
+    func testAttachmentOnlyMessage() async throws {
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, _ in
+            ViewerSessionEventsResult(events: [], hasMore: false)
+        }
+        store.receive(frame(.object(["kind": .string("user_message"), "content": .string(""),
+                                     "attachments": .array([
+                                        .object(["display_name": .string("folder.png"), "kind": .string("directory"),
+                                                 "staged_path": .string("files/folder.png")]),
+                                        .object(["display_name": .string("movie"), "mime_type": .string("video/mp4"),
+                                                 "byte_length": .integer(123), "staged_path": .string("files/movie")])
+                                     ])])))
+        let files = try XCTUnwrap(store.items.first?.attachments)
+        XCTAssertEqual(files.first?.kind, .directory)
+        XCTAssertEqual(files.first?.path, "files/folder.png")
+        XCTAssertNil(files.first?.media)
+        XCTAssertEqual(files.last?.byteLength, 123)
+        XCTAssertEqual(files.last?.mimeType, "video/mp4")
+        XCTAssertEqual(files.last?.media, .video)
+    }
+
+    func testMarkdownLines() async {
+        for rule in ["---", "***", "___"] { XCTAssertEqual(MarkdownBlock.Line(rule), .rule) }
+        for bullet in ["-", "*", "+"] { XCTAssertEqual(MarkdownBlock.Line(bullet + " **項目**"), .list("•", "**項目**")) }
+        XCTAssertEqual(MarkdownBlock.Line("12. 項目"), .list("12.", "項目"))
+        XCTAssertEqual(MarkdownBlock.Line("## 見出し"), .heading(2, "見出し"))
+        XCTAssertEqual(MarkdownBlock.Line("> 引用"), .quote(" 引用"))
+        XCTAssertEqual(MarkdownBlock.Line("1.2"), .text("1.2"))
+    }
+
+    func testMixedMediaBlocks() async {
+        let images = "![図](a.png) [動画](b.mov)\n`c.jpg`"
+        let mixed = "本文 ![図](a.png)\n[資料](a.md)\n[外部](https://example.org/b.jpg)"
+        let text = images + "\n" + mixed + "\n`d.mp4`\n```\n---\n" + images + "\n```\n![図](e.png)"
+        XCTAssertEqual(MarkdownBlock.split(images), [.prose(images)])
+        XCTAssertEqual(MarkdownBlock.split("![図](a.png)\n\n`c.jpg`", groupMedia: true),
+                       [.media(["a.png", "c.jpg"])])
+        XCTAssertEqual(MarkdownBlock.split(text, groupMedia: true), [
+            .media(["a.png", "b.mov", "c.jpg"]), .prose("本文 ![図](a.png)"),
+            .prose("[資料](a.md)\n[外部](https://example.org/b.jpg)"), .media(["d.mp4"]),
+            .code("---\n" + images, language: ""), .media(["e.png"])
+        ])
     }
 
     func testMarkdownBlocks() async {

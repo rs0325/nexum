@@ -6,6 +6,7 @@ struct WorkspaceFilesView: View {
     let peerID: String
     let workspaceID: String
     var sessionID: String? = nil
+    var initialPath: String? = nil
     @State private var filter = ""
     @State private var revision = 0
 
@@ -13,7 +14,7 @@ struct WorkspaceFilesView: View {
         if store.canEdit {
             List {
                 Directory(store: store, peerID: peerID, workspaceID: workspaceID, sessionID: sessionID,
-                          path: nil, filter: filter)
+                          path: initialPath, filter: filter)
                     .id(revision)
             }
             .listStyle(.plain)

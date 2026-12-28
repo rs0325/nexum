@@ -1,14 +1,37 @@
 import Foundation
+import AVFoundation
+import CoreTransferable
 import ImageIO
 import UniformTypeIdentifiers
 import UIKit
 import NexumViewerCore
 
-struct AttachmentStagingHelper: Sendable {
+struct AttachmentStagingHelper: Sendable, Transferable {
     let data: Data
     let name: String
     let mime: String?
-    var resized = false
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            try await AttachmentStagingHelper.file(received.file)
+        }
+    }
+
+    var videoExtension: String {
+        let ext = (name as NSString).pathExtension
+        if !ext.isEmpty { return ext }
+        return mime == "video/quicktime" ? "mov" : "mp4"
+    }
+
+    func videoThumbnail() async -> UIImage? {
+        guard let file = try? TemporaryVideo(data: data, extensionName: videoExtension) else { return nil }
+        defer { file.remove() }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: file.url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 576, height: 576)
+        guard let frame = try? await generator.image(at: .zero) else { return nil }
+        return UIImage(cgImage: frame.image)
+    }
 
     static func file(_ url: URL) async throws -> Self {
         let scoped = url.startAccessingSecurityScopedResource()
@@ -42,7 +65,7 @@ struct AttachmentStagingHelper: Sendable {
             for quality in [CGFloat(0.85), 0.65, 0.45] {
                 if let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: quality),
                    jpeg.count <= AttachmentLimit.bytes {
-                    return Self(data: jpeg, name: "photo.jpg", mime: "image/jpeg", resized: true)
+                    return Self(data: jpeg, name: "photo.jpg", mime: "image/jpeg")
                 }
             }
         }
@@ -50,9 +73,13 @@ struct AttachmentStagingHelper: Sendable {
     }
 
     enum PhotoError: LocalizedError {
-        case invalid, tooLarge
+        case invalid, invalidVideo, tooLarge
         var errorDescription: String? {
-            self == .invalid ? "写真を読み込めませんでした。" : "写真を 3.0 MB 以下に縮小できませんでした。"
+            switch self {
+            case .invalid: "写真を読み込めませんでした。"
+            case .invalidVideo: "動画を読み込めませんでした。"
+            case .tooLarge: "写真を 3.0 MB 以下に縮小できませんでした。"
+            }
         }
     }
 }

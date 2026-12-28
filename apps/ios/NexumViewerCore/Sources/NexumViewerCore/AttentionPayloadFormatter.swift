@@ -4,6 +4,7 @@ public struct AttentionPayloadFormatter {
     public struct Question {
         public let text: String
         public let options: [String]
+        public let optionDescriptions: [Int: String]
         public let multi: Bool
     }
 
@@ -16,8 +17,18 @@ public struct AttentionPayloadFormatter {
 
     public static func displayText(_ value: String?) -> String? {
         guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty, !text.hasPrefix("{"), !text.hasPrefix("[") else { return nil }
+              !text.isEmpty, !text.hasPrefix("{"),
+              !text.hasPrefix("[") || text.prefixMatch(of: /^\[[^\]\n]+\]\([^)\n]+\)/) != nil else { return nil }
         return text
+    }
+
+    /// 確認操作の既定ラベルを日本語に統一し、独自の表示文言は維持する。
+    public static func optionLabel(_ option: AttentionOption) -> String? {
+        let label = displayText(option.label)
+        if option.optionID == "acknowledge", label == nil || label == "Acknowledge" || label == "確認済み" {
+            return "確認済み"
+        }
+        return label
     }
 
     /// 現在も有効な選択肢を優先し、許可された自由回答も空なら nil を返す。
@@ -56,11 +67,21 @@ public struct AttentionPayloadFormatter {
         guard item.kind == .clarificationQuestion, !requiresLocalAnswer else { questions = []; return }
         questions = raw.compactMap { field in
             guard let prompt = text(field["question"]) ?? (raw.count == 1 ? text(item.title) : nil) else { return nil }
-            var options = (field["options"] as? [Any] ?? []).compactMap { option in
-                text((option as? Object)?["label"] ?? option)
+            var options: [String] = []
+            var descriptions: [Int: String] = [:]
+            func append(_ label: Any?, _ description: Any?) {
+                guard let label = text(label) else { return }
+                descriptions[options.count] = text(description)
+                options.append(label)
             }
-            if raw.count == 1 && options.isEmpty { options = item.options.compactMap { text($0.label) } }
-            return Question(text: prompt, options: options,
+            for value in field["options"] as? [Any] ?? [] {
+                let option = value as? Object
+                append(option?["label"] ?? value, option?["description"])
+            }
+            if raw.count == 1 && options.isEmpty {
+                for option in item.options { append(option.label, option.description) }
+            }
+            return Question(text: prompt, options: options, optionDescriptions: descriptions,
                             multi: field["is_multi_select"] as? Bool == true || field["multiSelect"] as? Bool == true
                                 || root["is_multi_select"] as? Bool == true)
         }

@@ -22,6 +22,31 @@ public enum FilePreview: Equatable, Sendable {
         }
     }
 
+    public enum Media: Sendable { case image, video }
+
+    public static func media(path: String, mimeType: String? = nil) -> Media? {
+        if mimeType?.hasPrefix("video/") == true { return .video }
+        if mimeType?.hasPrefix("image/") == true { return .image }
+        let ext = (path as NSString).pathExtension.lowercased()
+        if videoExtensions.contains(ext) { return .video }
+        if imageExtensions.contains(ext) { return .image }
+        return nil
+    }
+
+    /// 行全体がローカルメディア参照だけの場合に限り、本文をタイルに置き換える。
+    static func mediaLine(_ line: String) -> [String]? {
+        var rest = line[...].drop(while: \.isWhitespace)
+        var paths: [String] = []
+        while !rest.isEmpty {
+            guard let match = rest.prefixMatch(of: /!?\[[^\]]*(\]\([^)]+\))|(\x60[^\x60]+\x60)/),
+                  let reference = match.1 ?? match.2,
+                  let path = mediaPaths(in: String(reference)).first else { return nil }
+            paths.append(path)
+            rest = rest[match.range.upperBound...].drop(while: \.isWhitespace)
+        }
+        return paths.isEmpty ? nil : paths
+    }
+
     /// 会話内のローカル参照だけを対象にし、外部 URL は取得しない。
     public static func mediaPaths(in text: String) -> [String] {
         localPaths(in: text, mediaOnly: true)
@@ -36,9 +61,7 @@ public enum FilePreview: Equatable, Sendable {
             let raw = String(value)
             let path = raw.hasPrefix("file://") ? raw : (raw.removingPercentEncoding ?? raw)
             guard isLocal(path), seen.insert(path).inserted else { continue }
-            let ext = (path as NSString).pathExtension.lowercased()
-            let media = imageExtensions.contains(ext) || videoExtensions.contains(ext)
-            if media || (!mediaOnly && FileKind(path: path) != nil) { paths.append(path) }
+            if media(path: path) != nil || (!mediaOnly && FileKind(path: path) != nil) { paths.append(path) }
         }
         return paths
     }

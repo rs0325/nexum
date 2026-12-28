@@ -466,6 +466,26 @@ public struct PeerJoinRequest: Codable, Sendable {
 public enum PeerJSON: Codable, Sendable, Equatable {
     case object([String: PeerJSON]), array([PeerJSON]), string(String), integer(Int64), unsigned(UInt64), number(Double), bool(Bool), null
 
+    init(jsonObject: Any) throws {
+        switch jsonObject {
+        case let number as NSNumber:
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                self = .bool(number.boolValue)
+            } else if CFNumberIsFloatType(number) {
+                self = .number(number.doubleValue)
+            } else if number.int64Value < 0 && number.compare(0) == .orderedDescending {
+                self = .unsigned(number.uint64Value)
+            } else {
+                self = .integer(number.int64Value)
+            }
+        case let text as String: self = .string(text)
+        case let values as [Any]: self = .array(try values.map(PeerJSON.init(jsonObject:)))
+        case let fields as [String: Any]: self = .object(try fields.mapValues(PeerJSON.init(jsonObject:)))
+        case is NSNull: self = .null
+        default: throw CocoaError(.propertyListReadCorrupt)
+        }
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.singleValueContainer()
         if container.decodeNil() { self = .null }
@@ -567,6 +587,13 @@ public struct PeerWireFrame: Codable, Sendable, Equatable {
     public let fields: [String: PeerJSON]
     public var kind: String? { fields["kind"]?.string }
     public init(fields: [String: PeerJSON]) { self.fields = fields }
+    /// WebSocket の JSON オブジェクトを読み込み、配列などの不正なフレームは拒否する。
+    public static func decode(from data: Data) throws -> Self {
+        guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "フレームがオブジェクトではありません"))
+        }
+        return Self(fields: try fields.mapValues(PeerJSON.init(jsonObject:)))
+    }
     public init(from decoder: Decoder) throws { fields = try [String: PeerJSON](from: decoder) }
     public func encode(to encoder: Encoder) throws { try fields.encode(to: encoder) }
 }
@@ -704,6 +731,42 @@ public struct ViewerSessionEventsResult: Codable, Sendable {
     }
 }
 
+extension ViewerAgentEvent {
+    init(_ value: PeerJSON) throws {
+        guard case .object(let fields) = value,
+              let seqID = fields["seq_id"]?.uint64,
+              let sessionID = fields["session_id"]?.string,
+              let event = fields["event"] else { throw PeerClientError.invalidResponse }
+        let createdAtMs: Int64
+        switch fields["created_at_ms"] {
+        case .integer(let time): createdAtMs = time
+        case .unsigned(let time) where time <= Int64.max: createdAtMs = Int64(time)
+        default: throw PeerClientError.invalidResponse
+        }
+        let turnID: String?
+        switch fields["turn_id"] {
+        case nil, .null: turnID = nil
+        case .string(let id): turnID = id
+        default: throw PeerClientError.invalidResponse
+        }
+        self.init(seqID: seqID, sessionID: sessionID, turnID: turnID, event: event, createdAtMs: createdAtMs)
+    }
+}
+
+extension ViewerSessionEventsResult {
+    init(_ value: PeerJSON) throws {
+        guard case .object(let fields) = value, case .array(let rows) = fields["events"],
+              case .bool(let hasMore) = fields["has_more"] else { throw PeerClientError.invalidResponse }
+        func cursor(_ key: String) throws -> UInt64? {
+            guard let value = fields[key], value != .null else { return nil }
+            guard let number = value.uint64 else { throw PeerClientError.invalidResponse }
+            return number
+        }
+        try self.init(events: rows.map(ViewerAgentEvent.init), hasMore: hasMore,
+                      oldestSeqID: cursor("oldest_seq_id"), olderItemCount: cursor("older_item_count"),
+                      nextAfterSeqID: cursor("next_after_seq_id"))
+    }
+}
 public struct PeerSnapshot: Codable, Sendable {
     public let kind: String
     public let peerID: String

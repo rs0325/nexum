@@ -5,6 +5,15 @@ public struct TimelineAttachment: Equatable {
     public let name: String
     public let path: String?
     public let kind: FileKind?
+    public let byteLength: Int?
+    public let mimeType: String?
+
+    public var media: FilePreview.Media? {
+        guard kind != .directory else { return nil }
+        return FilePreview.media(path: name, mimeType: mimeType)
+            ?? path.flatMap { FilePreview.media(path: $0) }
+            ?? (kind == .image ? .image : nil)
+    }
 }
 
 public struct TimelineTool: Equatable {
@@ -32,9 +41,17 @@ public struct TimelineItem: Identifiable, Equatable {
     public var isWork: Bool { kind == .thought || kind == .tool }
 }
 
+/// 同一ターンで連続する作業経過を一行にまとめる。
+public struct TimelineRow: Identifiable {
+    public let items: ArraySlice<TimelineItem>
+    public var first: TimelineItem { items[items.startIndex] }
+    public var id: String { first.id }
+}
+
 @MainActor @Observable
 public final class SessionTimelineStore {
     public private(set) var items: [TimelineItem] = []
+    public private(set) var rows: [TimelineRow] = []
     public private(set) var isLoading = false
     public private(set) var isLoadingOlder = false
     public private(set) var isResyncing = false
@@ -70,7 +87,7 @@ public final class SessionTimelineStore {
     let peerID: String
     private let sessionID: String
     private let fetch: @MainActor (UInt64?, UInt64?) async throws -> ViewerSessionEventsResult
-    private struct LiveEvent {
+    private struct LiveEvent: Equatable {
         let seqID: UInt64?
         let event: PeerJSON
     }
@@ -179,7 +196,7 @@ public final class SessionTimelineStore {
             }
 
             if tail { before = cursor }
-            var seen = Set(history.map(\.seqID))
+            var seen = batch.isEmpty ? Set<UInt64>() : Set(history.map(\.seqID))
             let added = batch.sorted { $0.seqID < $1.seqID }.filter { seen.insert($0.seqID).inserted }
             if older {
                 history.insert(contentsOf: added, at: 0)
@@ -190,7 +207,12 @@ public final class SessionTimelineStore {
                     latestCursor = max(latestCursor ?? 0, maxAdded)
                 }
                 syncedSeqID = latestCursor
+                let previous = live
                 reconcileLive(added: added, legacyDropCount: start)
+                if loaded && added.isEmpty && live == previous {
+                    revision += 1
+                    return
+                }
             }
             loaded = true
             calls.removeAll()
@@ -198,6 +220,7 @@ public final class SessionTimelineStore {
             items.removeAll(keepingCapacity: true)
             for row in history { append(row.event, id: "s\(row.seqID)") }
             for (index, entry) in live.enumerated() { append(entry.event, id: "l\(index)") }
+            updateRows()
             if !older { revision += 1 }
         } catch {
             self.error = older ? "過去の会話を取得できませんでした。" : "会話を更新できませんでした。"
@@ -268,8 +291,25 @@ public final class SessionTimelineStore {
         }
         confirm(event, sequence: seqID)
         append(event, id: "l\(live.count)")
+        updateRows()
         live.append(LiveEvent(seqID: seqID, event: event))
         revision += 1
+    }
+
+    private func updateRows() {
+        var result: [TimelineRow] = []
+        var start = 0
+        while start < items.count {
+            var end = start + 1
+            if items[start].isWork {
+                while end < items.count && items[end].isWork && items[end].turnID == items[start].turnID {
+                    end += 1
+                }
+            }
+            result.append(TimelineRow(items: items[start..<end]))
+            start = end
+        }
+        rows = result
     }
 
     private func confirm(_ event: PeerJSON, sequence: UInt64?) {
@@ -297,8 +337,12 @@ public final class SessionTimelineStore {
                 for case .object(let file) in attachments {
                     guard let name = file["display_name"]?.string else { continue }
                     let directory = file["kind"]?.string == "directory"
-                    let attachment = TimelineAttachment(name: name, path: directory ? nil : file["staged_path"]?.string,
-                                                        kind: FileKind(path: name, isDirectory: directory))
+                    let attachment = TimelineAttachment(
+                        name: name, path: file["staged_path"]?.string,
+                        kind: file["kind"]?.string == "image" ? .image : FileKind(path: name, isDirectory: directory),
+                        byteLength: file["byte_length"]?.uint64.flatMap { Int(exactly: $0) },
+                        mimeType: file["mime_type"]?.string
+                    )
                     items[items.count - 1].attachments.append(attachment)
                 }
             }
@@ -346,26 +390,57 @@ public final class SessionTimelineStore {
 }
 
 public enum MarkdownBlock: Equatable, Sendable {
-    case prose(String), code(String, language: String)
+    case prose(String), code(String, language: String), media([String])
 
-    /// 行頭のコードフェンスで分割する。配信途中の未閉じ部分もコードとして返す。
-    public static func split(_ text: String) -> [Self] {
+    public enum Line: Equatable, Sendable {
+        case heading(Int, String), quote(String), rule, list(String, String), text(String)
+
+        public init(_ line: String) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if ["---", "***", "___"].contains(trimmed) {
+                self = .rule
+            } else if let match = line.prefixMatch(of: /^(#{1,6}) (.*)/) {
+                self = .heading(match.1.count, String(match.2))
+            } else if line.hasPrefix(">") {
+                self = .quote(String(line.dropFirst()))
+            } else if let match = trimmed.prefixMatch(of: /^([-*+]|[0-9]+\.) (.*)/) {
+                self = .list(match.1.count == 1 ? "•" : String(match.1), String(match.2))
+            } else {
+                self = .text(line)
+            }
+        }
+    }
+
+    /// 未閉じフェンスもコードとして扱う。groupMedia はローカル参照を表示できる会話でのみ指定する。
+    public static func split(_ text: String, groupMedia: Bool = false) -> [Self] {
         var result: [Self] = []
         var lines: [Substring] = []
+        var paths: [String] = []
         var language: String?
         func flush() {
+            if !paths.isEmpty {
+                result.append(.media(paths))
+                paths = []
+            }
             guard !lines.isEmpty else { return }
             let content = lines.joined(separator: "\n")
             result.append(language.map { .code(content, language: $0) } ?? .prose(content))
             lines.removeAll()
         }
         for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if groupMedia, language == nil, !paths.isEmpty, trimmed.isEmpty { continue }
+            if trimmed.hasPrefix("```") {
                 flush()
-                let info = line.trimmingCharacters(in: .whitespaces).dropFirst(3)
+                let info = trimmed.dropFirst(3)
                 language = language == nil ? String(info.split(whereSeparator: \.isWhitespace).first ?? "") : nil
+            } else if groupMedia, language == nil, let media = FilePreview.mediaLine(String(line)) {
+                if !lines.isEmpty { flush() }
+                paths += media
             } else {
+                if !paths.isEmpty { flush() }
                 lines.append(line)
+                if groupMedia, language == nil, !FilePreview.mediaPaths(in: String(line)).isEmpty { flush() }
             }
         }
         flush()

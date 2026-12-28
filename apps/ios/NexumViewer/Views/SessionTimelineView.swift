@@ -11,82 +11,83 @@ struct SessionTimelineView: View {
     let openInspector: () -> Void
     let beginAttachment: () -> Void
     @Binding var prompt: String
-    @State private var timeline: SessionTimelineStore?
+    @Binding var attachments: [ComposerAttachment]
     @State private var following = true
+    private enum ScrollPosition: Equatable { case bottom, nearBottom, away }
+    @State private var scrollPosition: ScrollPosition = .bottom
 
     var body: some View {
+        let timeline = directory.openTimeline(peerID: peerID, sessionID: session.sessionID)
         VStack(spacing: 0) {
             let key = PeerSessionID(peerID: peerID, sessionID: session.sessionID)
             let pending = directory.pendingAttentions.filter { $0.session == key }
             TopBar(title: session.title, subtitle: pcName, openDrawer: openDrawer,
                    onTitleTap: directory.canEdit ? openInspector : nil) {
                 SessionStatusBadge(status: session.status, blocking: pending.contains { SessionTone.blocksTurn($0.item) })
-                if let timeline {
-                    if timeline.isResyncing {
-                        ProgressView("再同期中")
-                    } else {
-                        Button("会話を更新", systemImage: "arrow.clockwise") {
-                            Task { await timeline.refresh() }
-                        }
-                        .disabled(!directory.connected || timeline.isLoading || timeline.isLoadingOlder)
+                if timeline.isResyncing {
+                    ProgressView("再同期中")
+                } else {
+                    Button("会話を更新", systemImage: "arrow.clockwise") {
+                        Task { await timeline.refresh() }
                     }
+                    .disabled(!directory.connected || timeline.isLoading || timeline.isLoadingOlder)
                 }
             }
-            if let timeline {
-                if timeline.isLoading {
-                    ProgressView("会話を読み込み中")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                        .onTapGesture { dismissKeyboard() }
-                } else if timeline.items.isEmpty, let error = timeline.error {
-                    ContentUnavailableView {
-                        Label("会話を読み込めませんでした", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(error)
-                    } actions: {
-                        retryButton(timeline)
-                    }
+            .layoutPriority(2)
+            if timeline.isLoading {
+                ProgressView("会話を読み込み中")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .onTapGesture { dismissKeyboard() }
-                } else if timeline.isEmpty && !timeline.hasMore {
-                    ContentUnavailableView("会話はまだありません", systemImage: "bubble.left")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if timeline.items.isEmpty, let error = timeline.error {
+                ContentUnavailableView {
+                    Label("会話を読み込めませんでした", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(error)
+                } actions: {
+                    retryButton(timeline)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { dismissKeyboard() }
+            } else if timeline.isEmpty && !timeline.hasMore {
+                ContentUnavailableView("会話はまだありません", systemImage: "bubble.left")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissKeyboard() }
+            } else {
+                if let error = timeline.error {
+                    HStack {
+                        Text(error).font(.callout).foregroundStyle(.red)
+                        Spacer()
+                        retryButton(timeline).controlSize(.small)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissKeyboard() }
+                }
+                messages(timeline)
+                    .frame(minHeight: 56, maxHeight: .infinity)
+            }
+            if directory.canEdit {
+                if let pending = timeline.pendingPrompt {
+                    Text(pending.isEmpty ? "添付を送信中…" : "送信中… " + pending).lineLimit(2).font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
                         .contentShape(Rectangle())
                         .onTapGesture { dismissKeyboard() }
-                } else {
-                    if let error = timeline.error {
-                        HStack {
-                            Text(error).font(.callout).foregroundStyle(.red)
-                            Spacer()
-                            retryButton(timeline).controlSize(.small)
-                        }
-                        .padding(.horizontal)
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
-                        .onTapGesture { dismissKeyboard() }
-                    }
-                    messages(timeline)
                 }
-                if directory.canEdit {
-                    if let pending = timeline.pendingPrompt {
-                        Text(pending.isEmpty ? "添付を送信中…" : "送信中… " + pending).lineLimit(2).font(.caption).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity)
-                            .contentShape(Rectangle())
-                            .onTapGesture { dismissKeyboard() }
-                    }
-                    let driver = directory.catalog(peerID).drivers.first { $0.driverID == session.driverID }
-                    SessionComposerView(store: directory, timeline: timeline, peerID: peerID, session: session,
-                                        supportsSteer: driver?.capabilities.supportsMidTurnSteer == true,
-                                        composing: composing, beginAttachment: beginAttachment, prompt: $prompt)
-                }
+                let driver = directory.catalog(peerID).drivers.first { $0.driverID == session.driverID }
+                SessionComposerView(store: directory, timeline: timeline, peerID: peerID, session: session,
+                                    supportsSteer: driver?.capabilities.supportsMidTurnSteer == true,
+                                    composing: composing, beginAttachment: beginAttachment,
+                                    prompt: $prompt, attachments: $attachments)
+                    .layoutPriority(1)
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        .task {
-            let store = directory.openTimeline(peerID: peerID, sessionID: session.sessionID)
-            timeline = store
-            if directory.connected { await store.refresh() }
+        .task(id: ObjectIdentifier(timeline)) {
+            if directory.connected { await timeline.refresh() }
         }
     }
 
@@ -118,7 +119,7 @@ struct SessionTimelineView: View {
                         }
                         .disabled(!directory.connected || store.isLoadingOlder || store.isResyncing)
                     }
-                    ForEach(rows(store.items)) { row in
+                    ForEach(store.rows) { row in
                         let item = row.first
                         if item.isWork {
                             WorkProgressGroup(items: row.items)
@@ -135,63 +136,51 @@ struct SessionTimelineView: View {
                     Color.clear.frame(height: 1).id("bottom")
                 }
                 .padding()
-                .onGeometryChange(for: CGFloat.self) { geometry in
-                    geometry.frame(in: .scrollView).maxY - (geometry.bounds(of: .scrollView)?.height ?? 0)
-                } action: { distance in
-                    if distance < 32 && !store.isLoadingOlder { following = true }
+                .onGeometryChange(for: ScrollPosition.self) { geometry in
+                    let distance = geometry.frame(in: .scrollView).maxY - (geometry.bounds(of: .scrollView)?.height ?? 0)
+                    return distance < 32 ? .bottom : distance <= 240 ? .nearBottom : .away
+                } action: { position in
+                    scrollPosition = position
+                    if position == .bottom && !store.isLoadingOlder && !following { following = true }
                 }
             }
             .defaultScrollAnchor(.bottom)
             .scrollDismissesKeyboard(.interactively)
-            .contentShape(Rectangle())
-            .onTapGesture { dismissKeyboard() }
+            .simultaneousGesture(TapGesture().onEnded {
+                if composing.wrappedValue { dismissKeyboard() }
+            })
             .simultaneousGesture(DragGesture().onChanged { value in
-                if value.translation.height > 8 { following = false }
+                if following && value.translation.height > 20 && scrollPosition != .bottom { following = false }
             })
             .onChange(of: store.revision) {
                 if following { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !following {
+                if !following && scrollPosition == .away {
                     Button("最下部へ", systemImage: "arrow.down") {
                         following = true
                         proxy.scrollTo("bottom", anchor: .bottom)
                     }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderedProminent)
+                    .tint(AppTheme.accent)
+                    .foregroundStyle(AppTheme.textInverse)
                     .buttonBorderShape(.circle)
                     .padding()
                 }
             }
         }
     }
-
-    private struct Row: Identifiable {
-        let items: ArraySlice<TimelineItem>
-        var first: TimelineItem { items[items.startIndex] }
-        var id: String { first.id }
-    }
-
-    private func rows(_ items: [TimelineItem]) -> [Row] {
-        var result: [Row] = []
-        var start = 0
-        while start < items.count {
-            var end = start + 1
-            if items[start].isWork {
-                while end < items.count && items[end].isWork && items[end].turnID == items[start].turnID {
-                    end += 1
-                }
-            }
-            result.append(Row(items: items[start..<end]))
-            start = end
-        }
-        return result
-    }
 }
 
 private struct WorkProgressGroup: View {
     let items: ArraySlice<TimelineItem>
-    @State private var expanded = false
+    @State private var expanded: Bool
+
+    init(items: ArraySlice<TimelineItem>) {
+        self.items = items
+        _expanded = State(initialValue: items.contains(where: \.streaming))
+    }
 
     var body: some View {
         let running = items.contains(where: \.streaming)
@@ -214,15 +203,28 @@ private struct WorkProgressGroup: View {
                             Text(verbatim: tool.summary).lineLimit(1).foregroundStyle(AppTheme.textMuted)
                         }
                     }
+                } else if item.kind == .thought {
+                    DisclosureGroup {
+                        Text(verbatim: item.text).textSelection(.enabled)
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text("思考プロセス").bold()
+                            Text(verbatim: item.text.prefix(512).split(whereSeparator: \.isWhitespace).joined(separator: " "))
+                                .lineLimit(1).foregroundStyle(AppTheme.textMuted)
+                        }
+                    }
                 } else {
                     Text(verbatim: item.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         } label: {
-            Label("作業経過（\(items.count)件）", systemImage: running ? "ellipsis.circle" : "list.bullet")
+            Label(running ? "作業中（\(items.count)件）" : "作業経過（\(items.count)件）",
+                  systemImage: running ? "ellipsis.circle" : "list.bullet")
         }
         .font(.callout)
-        .onChange(of: running, initial: true) { expanded = running }
+        .onChange(of: running) {
+            if !running { expanded = false }
+        }
     }
 }
 
@@ -246,9 +248,11 @@ private struct MessageCard: View {
                 if user && store.canEdit && !item.text.isEmpty {
                     Button("再編集", systemImage: "pencil", action: edit).labelStyle(.iconOnly)
                 }
-                Button("本文をコピー", systemImage: "doc.on.doc") {
-                    UIPasteboard.general.string = item.text
-                }.labelStyle(.iconOnly)
+                if !item.text.isEmpty {
+                    Button("本文をコピー", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = item.text
+                    }.labelStyle(.iconOnly)
+                }
             }
             .font(.subheadline.bold())
             .foregroundStyle(AppTheme.textMuted)
