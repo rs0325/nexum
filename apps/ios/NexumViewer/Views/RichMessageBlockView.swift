@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import NexumViewerCore
 
 struct RichMessageBlockView: View {
@@ -154,6 +155,7 @@ private final class ParsedMarkdown {
         case prose([Line], [String])
         case media([String])
         case code(String, String)
+        case table(ParsedTable, [String])
     }
 
     enum Line {
@@ -178,23 +180,29 @@ private final class ParsedMarkdown {
     }()
     let blocks: [Block]
 
-    private init(_ text: String, groupMedia: Bool) {
-        blocks = MarkdownBlock.split(text, groupMedia: groupMedia).map { block in
+    private init(_ text: String, groupMedia: Bool, streaming: Bool) {
+        blocks = MarkdownBlock.split(text, groupMedia: groupMedia, streaming: streaming).map { block in
             switch block {
             case .prose(let value):
-                .prose(value.components(separatedBy: "\n").map(Line.init),
-                       groupMedia ? FilePreview.localPaths(in: value) : [])
-            case .media(let paths): .media(paths)
-            case .code(let value, let language): .code(value, language)
+                return .prose(value.components(separatedBy: "\n").map(Line.init),
+                              groupMedia ? FilePreview.localPaths(in: value) : [])
+            case .media(let paths):
+                return .media(paths)
+            case .code(let value, let language):
+                return .code(value, language)
+            case .table(let table):
+                let rows = [table.headers] + table.rows
+                let paths = groupMedia ? FilePreview.localPaths(in: rows.joined().joined(separator: "\n")) : []
+                return .table(ParsedTable(rows: rows, alignments: table.alignments), paths)
             }
         }
     }
 
     static func parse(_ text: String, groupMedia: Bool, streaming: Bool) -> ParsedMarkdown {
-        if streaming { return ParsedMarkdown(text, groupMedia: groupMedia) }
+        if streaming { return ParsedMarkdown(text, groupMedia: groupMedia, streaming: true) }
         let key = ((groupMedia ? "1" : "0") + text) as NSString
         if let parsed = cache.object(forKey: key) { return parsed }
-        let parsed = ParsedMarkdown(text, groupMedia: groupMedia)
+        let parsed = ParsedMarkdown(text, groupMedia: groupMedia, streaming: false)
         cache.setObject(parsed, forKey: key)
         return parsed
     }
@@ -221,6 +229,9 @@ struct MarkdownContentView<References: View>: View {
                     references(paths)
                 case .code(let text, let language):
                     CodeBlock(text: text, language: language)
+                case .table(let table, let paths):
+                    MarkdownTableView(table: table)
+                    if !paths.isEmpty { references(paths) }
                 }
             }
         }
@@ -266,6 +277,166 @@ private struct Prose: View {
     }
 }
 
+@MainActor
+private struct ParsedTable {
+    let alignments: [MarkdownBlock.ColumnAlignment]
+    let widths: [CGFloat]
+    private let rows: [[String]]
+    private let parsedRows: [[AttributedString]]?
+
+    init(rows: [[String]], alignments: [MarkdownBlock.ColumnAlignment]) {
+        self.rows = rows
+        self.alignments = alignments
+        parsedRows = rows.count <= 200 / alignments.count ? rows.map { $0.map(parseInline) } : nil
+
+        let headerFont = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        let bodyFont = UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        var widths = Array(repeating: CGFloat(72), count: alignments.count)
+        for (index, row) in rows.prefix(41).enumerated() {
+            let font = index == 0 ? headerFont : bodyFont
+            for (column, cell) in row.enumerated() {
+                let visibleText = String((parsedRows?[index][column] ?? parseInline(cell)).characters)
+                let width = (visibleText as NSString).size(withAttributes: [.font: font]).width
+                widths[column] = max(widths[column], min(220, ceil(width) + 20))
+            }
+        }
+        self.widths = widths
+    }
+
+    var rowIndices: Range<Int> { rows.indices }
+
+    func cell(row: Int, column: Int) -> AttributedString {
+        parsedRows?[row][column] ?? parseInline(rows[row][column])
+    }
+}
+
+private struct MarkdownTableView: View {
+    let table: ParsedTable
+    @ScaledMetric(relativeTo: .footnote) private var widthScale: CGFloat = 1
+    @State private var availableWidth: CGFloat = 0
+
+    var body: some View {
+        let baseWidth = table.widths.reduce(0, +)
+        let scale = max(widthScale, availableWidth / baseWidth)
+        let widths = table.widths.map { $0 * scale }
+        HorizontalScrollBlock {
+            LazyVStack(spacing: 0) {
+                row(0, widths: widths)
+                    .font(.footnote.weight(.semibold))
+                    .background(AppTheme.surfaceElevated)
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(AppTheme.borderStrong).frame(height: 1)
+                    }
+                ForEach(table.rowIndices.dropFirst(), id: \.self) { index in
+                    row(index, widths: widths)
+                        .font(.footnote.monospacedDigit())
+                        .overlay(alignment: .bottom) {
+                            if index < table.rowIndices.upperBound - 1 {
+                                Rectangle().fill(AppTheme.border).frame(height: 0.5)
+                            }
+                        }
+                }
+            }
+            .frame(width: baseWidth * scale)
+            .foregroundStyle(AppTheme.text)
+            .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.bg)
+        .overlay {
+            RoundedRectangle(cornerRadius: 8).strokeBorder(AppTheme.border, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
+    }
+
+    private func row(_ index: Int, widths: [CGFloat]) -> some View {
+        MarkdownTableRow(widths: widths) {
+            ForEach(widths.indices, id: \.self) { column in
+                let alignment: (Alignment, TextAlignment) = switch table.alignments[column] {
+                case .leading: (.topLeading, .leading)
+                case .center: (.top, .center)
+                case .trailing: (.topTrailing, .trailing)
+                }
+                Text(table.cell(row: index, column: column))
+                    .multilineTextAlignment(alignment.1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment.0)
+                    .overlay(alignment: .trailing) {
+                        if column < widths.count - 1 {
+                            Rectangle().fill(AppTheme.border).frame(width: 0.5)
+                        }
+                    }
+            }
+        }
+    }
+}
+
+private struct MarkdownTableRow: Layout {
+    let widths: [CGFloat]
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let height = zip(subviews, widths).map { subview, width in
+            subview.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+        }.max() ?? 0
+        return CGSize(width: widths.reduce(0, +), height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        for (subview, width) in zip(subviews, widths) {
+            subview.place(at: CGPoint(x: x, y: bounds.minY), anchor: .topLeading,
+                          proposal: ProposedViewSize(width: width, height: bounds.height))
+            x += width
+        }
+    }
+}
+
+private struct HorizontalScrollBlock<Content: View>: View {
+    private final class FrameBox {
+        var frame: CGRect?
+    }
+
+    @Environment(\.horizontalScrollRegions) private var regions
+    @Environment(\.workbenchPage) private var page
+    @State private var id = UUID()
+    @State private var frameBox = FrameBox()
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: true) {
+            content()
+                .onGeometryChange(for: CGRect?.self) { geometry in
+                    guard let viewport = geometry.bounds(of: .scrollView(axis: .horizontal)), !viewport.isEmpty,
+                          geometry.size.width > viewport.width + 1 else { return nil }
+                    let visible = geometry.bounds(of: .scrollView(axis: .vertical))
+                        .map { viewport.intersection($0) } ?? viewport
+                    guard !visible.isEmpty else { return nil }
+                    // 子の座標で取得した可視領域を、ドロワーのジェスチャーと同じ座標へ移す。
+                    let origin = geometry.frame(in: .named("workbench")).origin
+                    return visible.offsetBy(dx: origin.x, dy: origin.y)
+                } action: { frame in
+                    frameBox.frame = frame
+                    register(frame)
+                }
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .onAppear { register(frameBox.frame) }
+        .onDisappear { regions?.remove(id) }
+    }
+
+    private func register(_ frame: CGRect?) {
+        if let frame {
+            regions?.update(id, frame: frame, page: page)
+        } else {
+            regions?.remove(id)
+        }
+    }
+}
+
 private struct CodeBlock: View {
     let text: String
     let language: String
@@ -279,9 +450,12 @@ private struct CodeBlock: View {
                 Button("コピー", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
             }
             .font(.caption).padding(8).background(AppTheme.surfaceElevated)
-            ScrollView(.horizontal) {
+            HorizontalScrollBlock {
                 (highlighted.map(Text.init) ?? Text(verbatim: text))
-                    .font(.system(.callout, design: .monospaced)).textSelection(.enabled).padding(10)
+                    .font(.system(.callout, design: .monospaced))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .textSelection(.enabled)
+                    .padding(10)
             }
         }
         .background(AppTheme.bg, in: RoundedRectangle(cornerRadius: 8))

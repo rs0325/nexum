@@ -61,6 +61,43 @@ struct ContentView: View {
     }
 }
 
+@MainActor
+final class HorizontalScrollRegions {
+    private var regions: [UUID: (frame: CGRect, page: WorkbenchPage)] = [:]
+
+    func update(_ id: UUID, frame: CGRect, page: WorkbenchPage) {
+        regions[id] = (frame, page)
+    }
+
+    func remove(_ id: UUID) {
+        regions.removeValue(forKey: id)
+    }
+
+    func contains(_ point: CGPoint, page: WorkbenchPage) -> Bool {
+        regions.values.contains { $0.page == page && $0.frame.contains(point) }
+    }
+}
+
+private struct HorizontalScrollRegionsKey: EnvironmentKey {
+    static let defaultValue: HorizontalScrollRegions? = nil
+}
+
+private struct WorkbenchPageKey: EnvironmentKey {
+    static let defaultValue: WorkbenchPage = .dock
+}
+
+extension EnvironmentValues {
+    var horizontalScrollRegions: HorizontalScrollRegions? {
+        get { self[HorizontalScrollRegionsKey.self] }
+        set { self[HorizontalScrollRegionsKey.self] = newValue }
+    }
+
+    var workbenchPage: WorkbenchPage {
+        get { self[WorkbenchPageKey.self] }
+        set { self[WorkbenchPageKey.self] = newValue }
+    }
+}
+
 private struct Workbench: View {
     @Environment(\.scenePhase) private var phase
     let store: PeerDirectoryStore
@@ -71,6 +108,7 @@ private struct Workbench: View {
     @State private var drafts = PromptDrafts()
     @State private var attachmentDrafts: [PeerSessionID: [ComposerAttachment]] = [:]
     @State private var page = WorkbenchPage.dock
+    @State private var scrollRegions = HorizontalScrollRegions()
     @State private var drawer = false
     @State private var swipingDrawer = false
     @State private var swipingOpenDrawer = false
@@ -95,6 +133,7 @@ private struct Workbench: View {
         VStack(spacing: 0) {
             ZStack {
                 dock
+                    .environment(\.workbenchPage, .dock)
                     .opacity(inbox ? 0 : 1)
                     .allowsHitTesting(!inbox)
                     .accessibilityHidden(inbox)
@@ -112,6 +151,7 @@ private struct Workbench: View {
                         }, opening: $opening, history: $history)
                             .disabled(drawer || group)
                     }
+                    .environment(\.workbenchPage, .inbox)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -123,8 +163,14 @@ private struct Workbench: View {
             }
         }
         .accessibilityHidden(drawer)
-        .simultaneousGesture(DragGesture(minimumDistance: 20).onChanged { drag in
+        .environment(\.horizontalScrollRegions, scrollRegions)
+        .coordinateSpace(.named("workbench"))
+        .simultaneousGesture(DragGesture(minimumDistance: 20, coordinateSpace: .named("workbench")).onChanged { drag in
             guard !drawer, !inspector, !group, !openDrawerRejected else { return }
+            if !swipingOpenDrawer, scrollRegions.contains(drag.startLocation, page: inbox ? .inbox : .dock) {
+                openDrawerRejected = true
+                return
+            }
             let height = abs(drag.translation.height)
             if !swipingOpenDrawer && height > abs(drag.translation.width) && height > 12 {
                 openDrawerRejected = true
