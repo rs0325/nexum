@@ -390,7 +390,17 @@ public final class SessionTimelineStore {
 }
 
 public enum MarkdownBlock: Equatable, Sendable {
-    case prose(String), code(String, language: String), media([String])
+    case prose(String), code(String, language: String), media([String]), table(Table)
+
+    public enum ColumnAlignment: Equatable, Sendable {
+        case leading, center, trailing
+    }
+
+    public struct Table: Equatable, Sendable {
+        public let headers: [String]
+        public let alignments: [ColumnAlignment]
+        public let rows: [[String]]
+    }
 
     public enum Line: Equatable, Sendable {
         case heading(Int, String), quote(String), rule, list(String, String), text(String)
@@ -412,7 +422,8 @@ public enum MarkdownBlock: Equatable, Sendable {
     }
 
     /// 未閉じフェンスもコードとして扱う。groupMedia はローカル参照を表示できる会話でのみ指定する。
-    public static func split(_ text: String, groupMedia: Bool = false) -> [Self] {
+    /// streaming 中は区切り行の改行を受け取ってから表を確定する。
+    public static func split(_ text: String, groupMedia: Bool = false, streaming: Bool = false) -> [Self] {
         var result: [Self] = []
         var lines: [Substring] = []
         var paths: [String] = []
@@ -427,13 +438,38 @@ public enum MarkdownBlock: Equatable, Sendable {
             result.append(language.map { .code(content, language: $0) } ?? .prose(content))
             lines.removeAll()
         }
-        for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+        let input = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        var index = 0
+        while index < input.count {
+            let line = input[index]
+            index += 1
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if groupMedia, language == nil, !paths.isEmpty, trimmed.isEmpty { continue }
             if trimmed.hasPrefix("```") {
                 flush()
                 let info = trimmed.dropFirst(3)
                 language = language == nil ? String(info.split(whereSeparator: \.isWhitespace).first ?? "") : nil
+            } else if language == nil, index < input.count - (streaming ? 1 : 0),
+                      let headers = tableCells(line), let delimiters = tableCells(input[index]),
+                      headers.count == delimiters.count, !headers.isEmpty,
+                      delimiters.allSatisfy({ $0.wholeMatch(of: /:?-+:?/) != nil }) {
+                flush()
+                index += 1
+                let alignments: [ColumnAlignment] = delimiters.map { cell in
+                    guard cell.hasSuffix(":") else { return .leading }
+                    return cell.hasPrefix(":") ? .center : .trailing
+                }
+                var rows: [[String]] = []
+                while index < input.count {
+                    let row = input[index]
+                    guard !row.trimmingCharacters(in: .whitespaces).hasPrefix("```"),
+                          case .text = Line(String(row)), let cells = tableCells(row) else { break }
+                    rows.append(Array(cells.prefix(headers.count)) +
+                                Array(repeating: "", count: max(0, headers.count - cells.count)))
+                    index += 1
+                }
+                result.append(.table(Table(headers: headers, alignments: alignments, rows: rows)))
+                if index == input.count - 1, input[index].isEmpty { index += 1 }
             } else if groupMedia, language == nil, let media = FilePreview.mediaLine(String(line)) {
                 if !lines.isEmpty { flush() }
                 paths += media
@@ -445,5 +481,62 @@ public enum MarkdownBlock: Equatable, Sendable {
         }
         flush()
         return result
+    }
+
+    private static func tableCells(_ line: Substring) -> [String]? {
+        guard line.contains("|") else { return nil }
+        let indent = line.prefix { $0 == " " || $0 == "\t" }
+        guard indent.count < 4, !indent.contains("\t") else { return nil }
+        let characters = Array(line.trimmingCharacters(in: .whitespaces))
+
+        // 同じ長さの次の列を先に求め、未閉鎖の列がパイプを隠さないようにする。
+        var lastRun: [Int: Int] = [:]
+        var runs: [Int: (end: Int, next: Int?)] = [:]
+        var index = characters.count
+        while index > 0 {
+            let end = index
+            index -= 1
+            guard characters[index] == "`" else { continue }
+            while index > 0, characters[index - 1] == "`" { index -= 1 }
+            runs[index] = (end, lastRun.updateValue(index, forKey: end - index))
+        }
+
+        var cells: [String] = []
+        var cell = ""
+        var backslashes = 0
+        var closingRun: Int?
+        var hasPipe = false
+        index = 0
+        while index < characters.count {
+            let character = characters[index]
+            if let run = runs[index] {
+                if closingRun == index {
+                    closingRun = nil
+                } else if closingRun == nil {
+                    closingRun = run.next
+                }
+                cell.append(contentsOf: characters[index..<run.end])
+                backslashes = 0
+                index = run.end
+                continue
+            }
+            if character == "|", !backslashes.isMultiple(of: 2) {
+                cell.removeLast()
+                cell.append(character)
+            } else if character == "|", closingRun == nil {
+                hasPipe = true
+                if index > 0 { cells.append(cell.trimmingCharacters(in: .whitespaces)) }
+                cell = ""
+            } else {
+                cell.append(character)
+            }
+            backslashes = character == "\\" ? backslashes + 1 : 0
+            index += 1
+        }
+        guard hasPipe else { return nil }
+        if characters.last != "|" || !cell.isEmpty {
+            cells.append(cell.trimmingCharacters(in: .whitespaces))
+        }
+        return cells
     }
 }

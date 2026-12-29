@@ -40,11 +40,13 @@ struct AttentionActionCard: View {
             if let command = details.command { detail("コマンド", command) }
             if let path = details.path { detail("対象パス", path) }
             if let sql = details.sql { detail("SQL", sql) }
-            if item.status == .pending { actions(details) }
+            if item.status == .pending {
+                actions(details)
+                    .disabled(sending || !store.canEdit || !store.connected)
+            }
         }
         .buttonStyle(.bordered)
         .textFieldStyle(.roundedBorder)
-        .disabled(sending || !store.canEdit || !store.connected)
         .onChange(of: allowsSecret) { secret.value = "" }
         .onChange(of: item.status) {
             selectedOptionID = nil
@@ -88,7 +90,10 @@ struct AttentionActionCard: View {
             }
             Button("拒否", role: .destructive) { send(.deny(reason: nil)) }
         } else {
-            if let prompt = details.questions.first?.text, prompt != item.title { MarkdownContentView(text: prompt) }
+            if let prompt = details.questions.first?.text, prompt != item.title {
+                MarkdownContentView(text: prompt)
+                    .environment(\.isEnabled, enabled)
+            }
             ForEach(item.options, id: \.optionID) { option in
                 if let label = AttentionPayloadFormatter.optionLabel(option) {
                     let checked = selectedOptionID == option.optionID
@@ -103,6 +108,7 @@ struct AttentionActionCard: View {
                     .tint(checked ? AppTheme.running : nil)
                     if let note = AttentionPayloadFormatter.displayText(option.description) {
                         MarkdownContentView(text: note).font(.caption)
+                            .environment(\.isEnabled, enabled)
                     }
                 }
             }
@@ -146,6 +152,7 @@ struct AttentionActionCard: View {
         ForEach(details.questions.indices, id: \.self) { i in
             let question = details.questions[i]
             MarkdownContentView(text: question.text)
+                .environment(\.isEnabled, enabled)
             if question.multi { Text("複数選択可").font(.caption) }
             ForEach(question.options.indices, id: \.self) { j in
                 let checked = selected[i, default: []].contains(j)
@@ -167,6 +174,7 @@ struct AttentionActionCard: View {
                 }
                 if let note = question.optionDescriptions[j] {
                     MarkdownContentView(text: note).font(.caption)
+                        .environment(\.isEnabled, enabled)
                 }
             }
             TextField("自由回答", text: Binding(get: { other[i] ?? "" }, set: { value in

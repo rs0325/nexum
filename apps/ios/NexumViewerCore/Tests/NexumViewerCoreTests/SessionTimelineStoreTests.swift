@@ -430,4 +430,118 @@ final class SessionTimelineStoreTests: XCTestCase {
         let text = "前文\n\(fence)swift\n  a\n\(fence)\n本文\n\(fence)\nb\n\(fence)\n\(fence)sh\nc"
         XCTAssertEqual(MarkdownBlock.split(text), [.prose("前文"), .code("  a", language: "swift"), .prose("本文"), .code("b", language: ""), .code("c", language: "sh")])
     }
+
+    func testMarkdownTableAlignmentAndRowNormalization() async {
+        let text = """
+           | 左 | 中央 | 右 |
+           | :--- | :---: | ---: |
+           | A | | C |
+        B | D
+           | E | F | G | H |
+        """
+        XCTAssertEqual(MarkdownBlock.split(text), [
+            .table(.init(headers: ["左", "中央", "右"], alignments: [.leading, .center, .trailing],
+                         rows: [["A", "", "C"], ["B", "D", ""], ["E", "F", "G"]]))
+        ])
+    }
+
+    func testMarkdownTableOuterPipesAreOptional() async {
+        for header in ["A | B", "| A | B", "A | B |", "| A | B |"] {
+            for delimiter in ["- | -", "| - | -", "- | - |", "| - | - |"] {
+                XCTAssertEqual(MarkdownBlock.split(header + "\n" + delimiter), [
+                    .table(.init(headers: ["A", "B"], alignments: [.leading, .leading], rows: []))
+                ])
+            }
+        }
+        XCTAssertEqual(MarkdownBlock.split("A |\n| -\n| B"), [
+            .table(.init(headers: ["A"], alignments: [.leading], rows: [["B"]]))
+        ])
+    }
+
+    func testMarkdownTablePipesInCodeAndAfterBackslashes() async {
+        let text = #"""
+        | A | B | C |
+        | - | - | - |
+        | a \| b | c \\| d |
+        | e \\\| f | `a \| b` | ``a ` | b`` |
+        | `未閉鎖 | `a | b` | c |
+        """#
+        XCTAssertEqual(MarkdownBlock.split(text), [
+            .table(.init(headers: ["A", "B", "C"], alignments: [.leading, .leading, .leading],
+                         rows: [["a | b", #"c \\"#, "d"],
+                                [#"e \\| f"#, "`a | b`", "``a ` | b``"],
+                                ["`未閉鎖 | `a", "b`", "c"]]))
+        ])
+        let unclosed = "| A | B |\n| - | - |\n| ``未閉鎖 | `a|b` |"
+        XCTAssertEqual(MarkdownBlock.split(unclosed), [
+            .table(.init(headers: ["A", "B"], alignments: [.leading, .leading], rows: [["``未閉鎖", "`a|b`"]]))
+        ])
+    }
+
+    func testMarkdownTableRejectsInvalidHeadersAndDelimiters() async {
+        let inputs = [
+            "---", "見出し\n---", "A | B\n| --- |", "A\n| --- |", "A |\n---",
+            "A | B\n| --- | : |", "A | B\n| --- | - - |", "A | B\n| --- | |",
+            "| A | B |\n    | - | - |", "    | A | B |\n| - | - |", "\t| A |\n| - |",
+            #"A \| B"# + "\n| - |", "`A | B`\n| - |", "|\n|"
+        ]
+        for input in inputs {
+            XCTAssertEqual(MarkdownBlock.split(input), [.prose(input)], input)
+        }
+    }
+
+    func testMarkdownTableReturnsBoundaryLinesToBlockParser() async {
+        let start = "| A |\n| - |\n| B |\n"
+        let table = MarkdownBlock.table(.init(headers: ["A"], alignments: [.leading], rows: [["B"]]))
+        for boundary in ["# 見出し | C", "> 引用 | C", "- 項目 | C", "1. 項目 | C", "---", "通常本文",
+                         "    | C |", "`C | D`", #"C \| D"#, "\n| C |"] {
+            XCTAssertEqual(MarkdownBlock.split(start + boundary), [table, .prose(boundary)], boundary)
+        }
+        XCTAssertEqual(MarkdownBlock.split(start + "```swift | C\nD\n```"),
+                       [table, .code("D", language: "swift")])
+    }
+
+    func testMarkdownTableStreamingAndCRLF() async {
+        let header = "A | B"
+        let unfinished = header + "\r\n- | -"
+        let table = MarkdownBlock.table(.init(headers: ["A", "B"], alignments: [.leading, .leading], rows: []))
+        XCTAssertEqual(MarkdownBlock.split(header, streaming: true), [.prose(header)])
+        XCTAssertEqual(MarkdownBlock.split(unfinished, streaming: true), [.prose("A | B\n- | -")])
+        XCTAssertEqual(MarkdownBlock.split(unfinished, streaming: false), [table])
+        XCTAssertEqual(MarkdownBlock.split(unfinished + "\r\n", streaming: true), [table])
+        XCTAssertEqual(MarkdownBlock.split(unfinished + "\r\nC | D", streaming: true), [
+            .table(.init(headers: ["A", "B"], alignments: [.leading, .leading], rows: [["C", "D"]]))
+        ])
+    }
+
+    func testMarkdownTableIsIgnoredInsideCodeFences() async {
+        let lines = "| A |\n| - |\n| B |"
+        let fence = "```"
+        XCTAssertEqual(MarkdownBlock.split(fence + "md\n" + lines), [.code(lines, language: "md")])
+        XCTAssertEqual(MarkdownBlock.split(fence + "\n" + lines + "\n" + fence + "\n" + lines), [
+            .code(lines, language: ""),
+            .table(.init(headers: ["A"], alignments: [.leading], rows: [["B"]]))
+        ])
+    }
+
+    func testMarkdownTableKeepsLocalReferencesWithGroupedMedia() async {
+        let tableText = """
+        | ![図](table.png) | [資料](readme.md) |
+        | - | - |
+        | `table.png` | ![外部](https://example.org/remote.png) | [余剰](discarded.txt) |
+        | [動画](table.mov)
+        """
+        let text = "![前](before.png)\n" + tableText + "\n![後](after.png)"
+        let blocks = MarkdownBlock.split(text, groupMedia: true)
+        guard blocks.count == 3, case .table(let table) = blocks[1] else {
+            return XCTFail("画像やファイル参照を含む行を表のセルとして保持する")
+        }
+        XCTAssertEqual(blocks[0], .media(["before.png"]))
+        XCTAssertEqual(blocks[2], .media(["after.png"]))
+        XCTAssertEqual(MarkdownBlock.split(tableText), [.table(table)])
+        XCTAssertEqual(table.rows, [["`table.png`", "![外部](https://example.org/remote.png)"],
+                                    ["[動画](table.mov)", ""]])
+        let cells = ([table.headers] + table.rows).joined().joined(separator: "\n")
+        XCTAssertEqual(FilePreview.localPaths(in: cells), ["table.png", "readme.md", "table.mov"])
+    }
 }
