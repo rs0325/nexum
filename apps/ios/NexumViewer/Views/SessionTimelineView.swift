@@ -124,10 +124,7 @@ struct SessionTimelineView: View {
                         if item.isWork {
                             WorkProgressGroup(items: row.items)
                         } else if item.kind == .user || item.kind == .assistant {
-                            MessageCard(item: item, store: directory, peerID: peerID, session: session) {
-                                prompt = item.text
-                                composing.wrappedValue = true
-                            }
+                            MessageCard(item: item, store: directory, peerID: peerID, session: session)
                         } else {
                             Text(verbatim: item.text).font(.caption)
                                 .foregroundStyle(item.kind == .error ? AppTheme.error : AppTheme.textMuted)
@@ -233,7 +230,6 @@ private struct MessageCard: View {
     let store: PeerDirectoryStore
     let peerID: String
     let session: ViewerSessionSummary
-    let edit: () -> Void
     @State private var collapsed = false
 
     var body: some View {
@@ -245,9 +241,6 @@ private struct MessageCard: View {
                           systemImage: collapsed ? "chevron.right" : "chevron.down")
                 }
                 Spacer()
-                if user && store.canEdit && !item.text.isEmpty {
-                    Button("再編集", systemImage: "pencil", action: edit).labelStyle(.iconOnly)
-                }
                 if !item.text.isEmpty {
                     Button("本文をコピー", systemImage: "doc.on.doc") {
                         UIPasteboard.general.string = item.text

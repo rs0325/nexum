@@ -1274,7 +1274,6 @@
     "queueCancel": "取消",
     "queueResume": "再開して送信",
     "copyPrompt": "コピー",
-    "editPrompt": "編集（再送信）",
     "resendPrompt": "再送信",
     "modelSelect": "モデル",
     "reasoningEffort": "思考レベル",
