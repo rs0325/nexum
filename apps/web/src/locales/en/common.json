@@ -1274,7 +1274,6 @@
     "queueCancel": "Cancel",
     "queueResume": "Resume queue",
     "copyPrompt": "Copy",
-    "editPrompt": "Edit & resend",
     "resendPrompt": "Resend",
     "modelSelect": "Model",
     "reasoningEffort": "Reasoning effort",

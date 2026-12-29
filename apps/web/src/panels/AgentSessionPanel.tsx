@@ -668,8 +668,6 @@ function UserMessage({
   attachments,
   previewImage,
   text,
-  editDisabled,
-  onEdit,
   register,
   collapseCommand,
   initialOpen = true,
@@ -677,8 +675,6 @@ function UserMessage({
   attachments?: StagedAttachment[];
   previewImage: PreviewImage;
   text: string;
-  editDisabled: boolean;
-  onEdit: (text: string) => void;
   register: RegisterTerm;
   collapseCommand?: CollapseCommand;
   initialOpen?: boolean;
@@ -732,16 +728,6 @@ function UserMessage({
               onClick={() => void copyToClipboard(text).then(setCopied)}
             >
               <Icon name="copy" />
-            </button>
-            <button
-              type="button"
-              className="icon-button ghost"
-              aria-label={t("composer.editPrompt")}
-              title={t("composer.editPrompt")}
-              disabled={editDisabled}
-              onClick={() => onEdit(text)}
-            >
-              <Icon name="edit" />
             </button>
           </div>
         )}
@@ -1059,8 +1045,6 @@ interface TurnProps {
   waitingCallIds?: Set<string>;
   annotation: GlossaryAnnotation | null;
   previewImage: PreviewImage;
-  editDisabled: boolean;
-  onEditPrompt: (text: string) => void;
   register: RegisterTerm;
   /** 一括開閉の指示。ストリーミング中の再描画を避けるため、一括操作時だけ参照を変える。 */
   collapseCommand?: CollapseCommand;
@@ -1085,7 +1069,7 @@ function AssistantMessage({
   previewImage,
   collapseCommand,
   initialOpen = true,
-}: Omit<TurnProps, "editDisabled" | "onEditPrompt" | "pendingSteers"> & { epoch: TurnEpoch; isLastEpoch: boolean }) {
+}: Omit<TurnProps, "pendingSteers"> & { epoch: TurnEpoch; isLastEpoch: boolean }) {
   const { t } = useTranslation();
   const bodyId = useId();
   const previewId = `${bodyId}-preview`;
@@ -1230,8 +1214,6 @@ const Turn = memo(function Turn({
   waitingCallIds,
   annotation,
   previewImage,
-  editDisabled,
-  onEditPrompt,
   register,
   collapseCommand,
   initialOpen = true,
@@ -1254,8 +1236,6 @@ const Turn = memo(function Turn({
                 text={epoch.userMessage}
                 attachments={epoch.attachments}
                 previewImage={previewImage}
-                editDisabled={editDisabled}
-                onEdit={onEditPrompt}
                 register={register}
                 collapseCommand={collapseCommand}
                 initialOpen={epochOpen}
@@ -2013,13 +1993,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     onFileSizeExceeded: reportTooLarge,
   });
 
-  const editPrompt = useCallback(
-    (text: string) => {
-      setPrompt(text);
-      editorRef.current?.setSelection(text.length);
-    },
-    [setPrompt],
-  );
   const searchFiles = useCallback(
     async (query: string) =>
       workspaceId ? (await connection.callRpc("workspace.search_files", { workspace_id: workspaceId, query, limit: 20 })).files : [],
@@ -2397,7 +2370,8 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
     // 先にドラフトへ戻してからキューから外すことで、参照が一瞬も途切れずプレビュー URL が維持される。
     replaceSessionAttachments(sessionId, restored, store.getState().queuedPrompts[sessionId]);
     store.removeQueuedPrompt(sessionId, itemId);
-    editPrompt(item.prompt);
+    setPrompt(item.prompt);
+    editorRef.current?.setSelection(item.prompt.length);
   };
 
   const queueItems = queue.map((item) => ({ ...item, attachments: item.attachments?.map(describeInput) }));
@@ -2667,8 +2641,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                     waitingCallIds={item.turnId === latestTurnId ? waitingCallIds : undefined}
                     annotation={annotation}
                     previewImage={previewImage}
-                    editDisabled={composerDisabled}
-                    onEditPrompt={editPrompt}
                     register={registerGlossaryTerm}
                     collapseCommand={activeCollapseCommand}
                     initialOpen={
@@ -2686,8 +2658,6 @@ export const AgentSessionPanel = memo(function AgentSessionPanel({
                   turnLive
                   annotation={annotation}
                   previewImage={previewImage}
-                  editDisabled={composerDisabled}
-                  onEditPrompt={editPrompt}
                   register={registerGlossaryTerm}
                 />
               )}

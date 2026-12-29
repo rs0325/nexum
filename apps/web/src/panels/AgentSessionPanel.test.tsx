@@ -338,20 +338,17 @@ describe("AgentSessionPanel", () => {
     expect(writeText).toHaveBeenCalledWith(text);
   });
 
-  it("送信済みプロンプトの原文をコピーし、編集でコンポーザへ戻してフォーカスする", async () => {
+  it("送信済みプロンプトの原文をコピーでき、編集ボタンは表示しない", async () => {
     const writeText = vi.fn(async () => {});
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
-    const { prompt } = await mount("claude-cli", { events: HISTORY });
+    await mount("claude-cli", { events: HISTORY });
     const user = await waitFor(() => document.querySelector<HTMLElement>('[data-role="user"]')!);
     expect(user.querySelector(".message-body strong")!.textContent).toBe("要約");
+    expect(within(user).queryByRole("button", { name: /編集|edit/i })).toBeNull();
 
     fireEvent.click(within(user).getByRole("button", { name: "コピー" }));
     await within(user).findByText("コピーしました");
     expect(writeText).toHaveBeenCalledWith("README を **要約** して");
-
-    fireEvent.click(within(user).getByRole("button", { name: "編集（再送信）" }));
-    expect(prompt.value).toBe("README を **要約** して");
-    expect(document.activeElement).toBe(prompt);
   });
 
   it("シェル操作のない SSH セッションでも添付と出力の実体パスをアイコン取得に渡さない", async () => {
@@ -438,14 +435,14 @@ describe("AgentSessionPanel", () => {
     }
   });
 
-  it("送信済みプロンプトを個別に折りたたみ、1 行要約を出してもコピー・編集は開閉に影響しない", async () => {
+  it("折りたたんだ送信済みプロンプトは編集ボタンを表示せず、折りたたんだままコピーできる", async () => {
     const writeText = vi.fn(async () => {});
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
     const events = [
       persisted(1, { kind: "user_message", turn_id: "t1", content: "一行目\n\n  二行目" }),
       ...HISTORY.slice(1),
     ];
-    const { prompt } = await mount("claude-cli", { events });
+    await mount("claude-cli", { events });
     const user = await waitFor(() => document.querySelector<HTMLElement>('[data-role="user"]')!);
     const toggle = within(user).getByRole("button", { name: "あなたのメッセージを折りたたむ" });
     const body = document.getElementById(toggle.getAttribute("aria-controls")!)!;
@@ -464,12 +461,11 @@ describe("AgentSessionPanel", () => {
     const previewEl = user.querySelector<HTMLElement>(".message-preview")!;
     expect(previewEl.textContent).toBe("一行目 二行目");
     expect(toggle.getAttribute("aria-describedby")).toBe(previewEl.id);
+    expect(within(user).queryByRole("button", { name: /編集|edit/i })).toBeNull();
 
     fireEvent.click(within(user).getByRole("button", { name: "コピー" }));
     await within(user).findByText("コピーしました");
     expect(writeText).toHaveBeenCalledWith("一行目\n\n  二行目");
-    fireEvent.click(within(user).getByRole("button", { name: "編集（再送信）" }));
-    expect(prompt.value).toContain("一行目");
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
 
     fireEvent.click(toggle);
@@ -935,8 +931,8 @@ describe("AgentSessionPanel", () => {
       expect(document.querySelectorAll("article.turn")).toHaveLength(2);
     });
 
-    it("履歴の再取得でも発話と出力を時系列に復元し、途中発話の折りたたみ・編集と末尾だけの終了表示が働く", async () => {
-      const { prompt } = await mount("claude-cli", {
+    it("履歴の再取得でも発話と出力を時系列に復元し、途中発話は編集ボタンを表示せず折りたためる", async () => {
+      await mount("claude-cli", {
         events: [
           persisted(1, { kind: "user_message", turn_id: "t1", content: "初回" }),
           persisted(2, { kind: "turn_started", turn_id: "t1" }),
@@ -951,8 +947,7 @@ describe("AgentSessionPanel", () => {
       ["初回", "前半の出力", "途中の指示", "後半の出力"].forEach((text, i) => expect(items[i].textContent).toContain(text));
       expect(items.map((item) => item.querySelectorAll(".turn-meta").length)).toEqual([0, 0, 0, 1]);
 
-      fireEvent.click(within(items[2]).getByRole("button", { name: "編集（再送信）" }));
-      expect(prompt.value).toBe("途中の指示");
+      expect(within(items[2]).queryByRole("button", { name: /編集|edit/i })).toBeNull();
       fireEvent.click(items[2].querySelector(".message-toggle")!);
       expect(items.map((item) => item.dataset.collapsed)).toEqual([undefined, undefined, "true", undefined]);
       fireEvent.click(screen.getByRole("button", { name: "すべて折りたたむ" }));
@@ -1274,10 +1269,11 @@ describe("AgentSessionPanel", () => {
     expect(dialog.querySelector<HTMLOptionElement>('option[value="project"]')!.disabled).toBe(false);
   });
 
-  it("閲覧専用セッションでは送信済みプロンプトの編集（再送信）を無効にする", async () => {
+  it("閲覧専用セッションでは送信済みプロンプトにコピーを表示し、編集ボタンは表示しない", async () => {
     await mount("import:cursor", { events: HISTORY });
     const user = await waitFor(() => document.querySelector<HTMLElement>('[data-role="user"]')!);
-    expect((within(user).getByRole("button", { name: "編集（再送信）" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(within(user).getByRole("button", { name: "コピー" })).toBeTruthy();
+    expect(within(user).queryByRole("button", { name: /編集|edit/i })).toBeNull();
   });
 
   it("サイズ超過と同時に追加したファイルのステージングで超過エラーを消さず、ステージング失敗も表示する", async () => {
@@ -3568,12 +3564,15 @@ describe("AgentSessionPanel", () => {
       // 実行中にキューへ投入してもプレビュー URL は保持される
       fireEvent.change(prompt, { target: { value: "あとで送る" } });
       fireEvent.keyDown(prompt, { key: "Enter" });
-      expect(screen.getByRole("region", { name: "待機キュー (1)" })).toBeTruthy();
+      const queue = screen.getByRole("region", { name: "待機キュー (1)" });
       expect(revokeObjectURL).not.toHaveBeenCalled();
 
       // キューから編集へ戻してもプレビュー URL が維持される
-      fireEvent.click(screen.getByRole("button", { name: "編集" }));
+      fireEvent.click(within(queue).getByRole("button", { name: "編集" }));
+      expect(screen.queryByRole("region", { name: "待機キュー (1)" })).toBeNull();
       expect(prompt.value).toBe("あとで送る");
+      expect(document.activeElement).toBe(prompt);
+      expect([prompt.selectionStart, prompt.selectionEnd]).toEqual([prompt.value.length, prompt.value.length]);
       expect(document.querySelector("img.nx-attachment-thumb")?.getAttribute("src")).toBe("blob:queue-1");
       expect(revokeObjectURL).not.toHaveBeenCalled();
 
