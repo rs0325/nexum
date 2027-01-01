@@ -8,10 +8,11 @@ final class ViewerDraftStoreTests: XCTestCase {
     private let attention = PendingAttention.ID(peerID: "pc", attentionID: "a")
     private let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 
-    private func makeStore(now: @escaping () -> Int64 = { 10_000 }, delay: UInt64 = 300_000_000) -> ViewerDraftStore {
+    private func makeStore(groupID: String = "group", now: @escaping () -> Int64 = { 10_000 },
+                           delay: UInt64 = 300_000_000) -> ViewerDraftStore {
         addTeardownBlock { [directory] in try? FileManager.default.removeItem(at: directory) }
         let store = ViewerDraftStore(storageDirectory: directory, now: now, debounceNanoseconds: delay)
-        store.configure(groupID: "group", selfPeerID: "viewer")
+        store.configure(groupID: groupID, selfPeerID: "viewer")
         return store
     }
 
@@ -53,14 +54,14 @@ final class ViewerDraftStoreTests: XCTestCase {
     }
 
     func testDebounceAndImmediateFlush() async throws {
-        let store = makeStore(delay: 60_000_000)
+        let store = makeStore(delay: 20_000_000)
         store.setSessionText("最初", key: session)
+        let first = try XCTUnwrap(store.pendingWrite)
         store.setSessionText("更新後", key: session)
+        let latest = try XCTUnwrap(store.pendingWrite)
+        XCTAssertTrue(first.isCancelled)
         XCTAssertTrue(files().isEmpty)
-        for _ in 0..<100 {
-            if !files().isEmpty { break }
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        await latest.value
         XCTAssertEqual(makeStore().sessionDraft(key: session)?.text, "更新後")
 
         store.setSessionText("アプリ切替直前", key: session)
@@ -72,35 +73,42 @@ final class ViewerDraftStoreTests: XCTestCase {
         let store = makeStore(delay: 20_000_000)
         store.setSessionText("保存済み", key: session)
         store.flushNow()
+        XCTAssertEqual(makeStore().sessionDraft(key: session)?.text, "保存済み")
         store.setSessionText("削除前の編集", key: session)
+        let beforeDeletion = try XCTUnwrap(store.pendingWrite)
         store.removeSessionDraft(key: session)
-        try await Task.sleep(for: .milliseconds(60))
+        await beforeDeletion.value
         XCTAssertNil(makeStore().sessionDraft(key: session))
 
         store.setSessionText("送信前", key: session)
         store.flushNow()
         store.setSessionText("送信内容", key: session)
+        let beforeSubmission = try XCTUnwrap(store.pendingWrite)
         store.clearSubmittedSessionDraft(key: session, submittedText: "送信内容", submittedAttachmentIDs: [])
-        try await Task.sleep(for: .milliseconds(60))
+        await beforeSubmission.value
         XCTAssertNil(makeStore().sessionDraft(key: session))
 
         store.editAttentionDraft(id: attention, optionIDs: ["a"], questions: []) { $0.selectedOptionID = "a" }
         store.flushNow()
         store.editAttentionDraft(id: attention, optionIDs: ["b"], questions: []) { $0.selectedOptionID = "b" }
+        let beforeResponse = try XCTUnwrap(store.pendingWrite)
         store.removeAttentionDraft(id: attention)
-        try await Task.sleep(for: .milliseconds(60))
+        await beforeResponse.value
         XCTAssertNil(makeStore().attentionDraft(id: attention))
 
         store.setSessionText("離脱前", key: session)
         store.flushNow()
         store.setSessionText("離脱直前", key: session)
+        let beforeLeave = try XCTUnwrap(store.pendingWrite)
         store.clearAllAndDeleteStorage()
         store.configure(groupID: "other", selfPeerID: "viewer")
         store.setSessionText("切替後", key: session)
-        try await Task.sleep(for: .milliseconds(60))
+        let afterSwitch = try XCTUnwrap(store.pendingWrite)
+        await beforeLeave.value
+        await afterSwitch.value
         XCTAssertNil(makeStore().sessionDraft(key: session))
         XCTAssertEqual(files().count, 1)
-        XCTAssertEqual(store.sessionDraft(key: session)?.text, "切替後")
+        XCTAssertEqual(makeStore(groupID: "other").sessionDraft(key: session)?.text, "切替後")
     }
 
     func testSubmissionClearsOnlySubmittedContent() throws {

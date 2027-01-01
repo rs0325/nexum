@@ -80,7 +80,7 @@ public final class ViewerDraftStore {
     private var file: URL?
 
     @ObservationIgnored private var writeGeneration: UInt64 = 0
-    @ObservationIgnored private var pendingWrite: Task<Void, Never>?
+    @ObservationIgnored private(set) var pendingWrite: Task<Void, Never>?
     @ObservationIgnored private var needsWrite = false
 
     public init(storageDirectory: URL? = nil,

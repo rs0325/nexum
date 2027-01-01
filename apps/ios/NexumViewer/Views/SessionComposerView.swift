@@ -329,7 +329,7 @@ struct SessionComposerView: View {
     }
 
     private func stageBatch<Item: Sendable>(_ items: [Item], scope: UUID?,
-                                            load: (Item) async throws -> AttachmentStagingHelper) async {
+                                            load: @MainActor (Item) async throws -> AttachmentStagingHelper) async {
         guard store.drafts.scopeID == scope, sessionExists else { return }
         var errors: [String] = []
         for (index, item) in items.enumerated() {
