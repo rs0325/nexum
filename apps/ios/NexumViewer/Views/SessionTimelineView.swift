@@ -10,8 +10,6 @@ struct SessionTimelineView: View {
     let openDrawer: () -> Void
     let openInspector: () -> Void
     let beginAttachment: () -> Void
-    @Binding var prompt: String
-    @Binding var attachments: [ComposerAttachment]
     @State private var following = true
     private enum ScrollPosition: Equatable { case bottom, nearBottom, away }
     @State private var scrollPosition: ScrollPosition = .bottom
@@ -82,8 +80,7 @@ struct SessionTimelineView: View {
                 let driver = directory.catalog(peerID).drivers.first { $0.driverID == session.driverID }
                 SessionComposerView(store: directory, timeline: timeline, peerID: peerID, session: session,
                                     supportsSteer: driver?.capabilities.supportsMidTurnSteer == true,
-                                    composing: composing, beginAttachment: beginAttachment,
-                                    prompt: $prompt, attachments: $attachments)
+                                    composing: composing, beginAttachment: beginAttachment)
                     .layoutPriority(1)
             }
         }

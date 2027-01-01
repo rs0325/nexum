@@ -3,20 +3,6 @@ import PhotosUI
 import UniformTypeIdentifiers
 import NexumViewerCore
 
-struct ComposerAttachment: Identifiable {
-    let item: StagedAttachment
-    let thumbnail: UIImage?
-    let preview: FilePreview?
-    var media: FilePreview.Media? {
-        switch preview {
-        case .image: .image
-        case .video: .video
-        default: nil
-        }
-    }
-    var id: String { item.attachmentID }
-}
-
 struct SessionComposerView: View {
     let store: PeerDirectoryStore
     let timeline: SessionTimelineStore
@@ -25,18 +11,20 @@ struct SessionComposerView: View {
     let supportsSteer: Bool
     let composing: FocusState<Bool>.Binding
     let beginAttachment: () -> Void
-    @Binding var prompt: String
-    @Binding var attachments: [ComposerAttachment]
     @State private var choosingPhoto = false
     @State private var choosingModel = false
     @State private var options = SessionOptions()
     @State private var photos: [PhotosPickerItem] = []
     @State private var importing = false
     @State private var composerWidth: CGFloat = 300
-    @State private var enlarged: ComposerAttachment?
+    @State private var enlarged: PersistedAttachmentDraft?
     @State private var suggestions: [String] = []
     @State private var failure: String?
     @State private var busy = false
+
+    private var key: PeerSessionID { PeerSessionID(peerID: peerID, sessionID: session.sessionID) }
+    private var prompt: String { store.drafts.sessionDraft(key: key)?.text ?? "" }
+    private var attachments: [PersistedAttachmentDraft] { store.drafts.sessionDraft(key: key)?.attachments ?? [] }
 
     private var action: ComposerAction {
         return .resolve(role: store.role, status: session.status,
@@ -44,6 +32,11 @@ struct SessionComposerView: View {
     }
 
     var body: some View {
+        let scope = store.drafts.scopeID
+        let input = Binding(get: { prompt }, set: { text in
+            guard store.drafts.scopeID == scope, sessionExists else { return }
+            store.drafts.setSessionText(text, key: key)
+        })
         VStack(alignment: .leading, spacing: 6) {
             if let failure {
                 ViewThatFits(in: .vertical) {
@@ -62,13 +55,13 @@ struct SessionComposerView: View {
                 ScrollView(.horizontal) {
                     HStack {
                         ForEach(suggestions, id: \.self) { value in
-                            Button(value) { prompt = token.inserting(value, into: prompt) }
+                            Button(value) { input.wrappedValue = token.inserting(value, into: prompt) }
                                 .buttonStyle(.bordered)
                         }
                     }
                 }
             }
-            TextField("メッセージ・@ファイル・$スキル", text: $prompt, axis: .vertical)
+            TextField("メッセージ・@ファイル・$スキル", text: input, axis: .vertical)
                 .lineLimit(1...10)
                 .scrollDismissesKeyboard(.never)
                 .focused(composing)
@@ -148,7 +141,9 @@ struct SessionComposerView: View {
         .padding(.horizontal, 10)
         .photosPicker(isPresented: $choosingPhoto, selection: $photos, matching: .any(of: [.images, .videos]))
         .fullScreenCover(item: $enlarged) { attachment in
-            if let preview = attachment.preview { MediaLightbox(preview: preview) { enlarged = nil } }
+            if let preview = store.drafts.attachmentPreview(id: attachment.id, key: key) {
+                MediaLightbox(preview: preview.media) { enlarged = nil }
+            }
         }
         .sheet(isPresented: $choosingModel) {
             NavigationStack {
@@ -179,7 +174,7 @@ struct SessionComposerView: View {
             guard !selection.isEmpty else { return }
             photos = []
             run {
-                await stageBatch(selection) { photo in
+                await stageBatch(selection, scope: scope) { photo in
                     if photo.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }) {
                         guard let video = try await photo.loadTransferable(type: AttachmentStagingHelper.self) else {
                             throw AttachmentStagingHelper.PhotoError.invalidVideo
@@ -194,7 +189,7 @@ struct SessionComposerView: View {
             }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data], allowsMultipleSelection: true) { result in
-            run { try await stageBatch(result.get(), load: AttachmentStagingHelper.file) }
+            run { try await stageBatch(result.get(), scope: scope, load: AttachmentStagingHelper.file) }
         }
     }
 
@@ -227,27 +222,28 @@ struct SessionComposerView: View {
     private var tiles: some View {
         FlowLayout(spacing: 8) {
             ForEach(attachments) { attachment in
-                let item = attachment.item
+                let preview = store.drafts.attachmentPreview(id: attachment.id, key: key)
                 ZStack(alignment: .topTrailing) {
                     Button {
                         composing.wrappedValue = false
                         KeyboardDismiss.close()
                         enlarged = attachment
                     } label: {
-                        AttachmentTile(name: item.displayName,
-                                       kind: FileKind(path: item.displayName, isDirectory: item.kind == .directory),
-                                       bytes: Int(exactly: item.byteLength), media: attachment.media,
-                                       image: attachment.thumbnail)
+                        AttachmentTile(name: attachment.name,
+                                       kind: FileKind(path: attachment.name, isDirectory: attachment.kind == .directory),
+                                       bytes: Int(exactly: attachment.byteLength),
+                                       media: FilePreview.media(path: attachment.name, mimeType: attachment.mimeType),
+                                       image: preview?.thumbnail.flatMap { UIImage(data: $0) })
                     }
-                    .disabled(attachment.preview == nil)
+                    .disabled(preview == nil)
                     Button {
-                        attachments.removeAll { $0.id == attachment.id }
+                        store.drafts.removeAttachment(id: attachment.id, key: key)
                     } label: {
                         Image(systemName: "xmark").font(.caption.bold()).foregroundStyle(.white)
                             .frame(width: 22, height: 22).background(.black.opacity(0.65), in: Circle())
                             .frame(width: 28, height: 28).contentShape(Rectangle())
                     }
-                    .accessibilityLabel(item.displayName + " の添付を外す")
+                    .accessibilityLabel(attachment.name + " の添付を外す")
                 }
                 .buttonStyle(.plain)
             }
@@ -332,18 +328,27 @@ struct SessionComposerView: View {
         }
     }
 
-    private func stageBatch<Item: Sendable>(_ items: [Item], load: (Item) async throws -> AttachmentStagingHelper) async {
+    private func stageBatch<Item: Sendable>(_ items: [Item], scope: UUID?,
+                                            load: @MainActor (Item) async throws -> AttachmentStagingHelper) async {
+        guard store.drafts.scopeID == scope, sessionExists else { return }
         var errors: [String] = []
         for (index, item) in items.enumerated() {
-            do { try await stage(load(item)) }
-            catch { errors.append("\(index + 1)件目：\(sessionErrorMessage(error))") }
+            do {
+                let file = try await load(item)
+                guard store.drafts.scopeID == scope, sessionExists else { return }
+                try await stage(file, scope: scope)
+            } catch { errors.append("\(index + 1)件目：\(sessionErrorMessage(error))") }
         }
         if !errors.isEmpty {
             failure = "\(errors.count)件の添付に失敗しました。\n" + errors.joined(separator: "\n")
         }
     }
 
-    private func stage(_ file: AttachmentStagingHelper) async throws {
+    private var sessionExists: Bool {
+        store.sessions[peerID]?.contains(where: { $0.sessionID == key.sessionID }) == true
+    }
+
+    private func stage(_ file: AttachmentStagingHelper, scope: UUID?) async throws {
         beginAttachment()
         try AttachmentLimit.check(file.data.count)
         let item = try await store.memberClient().stageAttachment(
@@ -361,26 +366,37 @@ struct SessionComposerView: View {
             thumbnail = nil
             preview = nil
         }
-        attachments.append(ComposerAttachment(item: item, thumbnail: thumbnail, preview: preview))
+        guard store.drafts.scopeID == scope, sessionExists else { return }
+        store.drafts.appendAttachment(PersistedAttachmentDraft(item), preview: preview.map {
+            ViewerDraftStore.AttachmentPreview(media: $0, thumbnail: thumbnail?.pngData())
+        }, key: key)
     }
 
     private func submit() {
         let mode = action
         guard !busy, store.connected, mode.canSubmit(prompt, hasAttachments: !attachments.isEmpty) else { return }
-        let inputs = attachments.map { PromptAttachmentInput.staged(attachmentID: $0.id) }
+        let submittedIDs = attachments.map(\.id)
+        let inputs = submittedIDs.map { PromptAttachmentInput.staged(attachmentID: $0) }
         let submitted = prompt
+        let scope = store.drafts.scopeID
         run {
+            guard store.drafts.scopeID == scope, sessionExists else { return }
             let client = try store.memberClient()
             try await timeline.submit(submitted) {
+                let accepted: UInt64
                 if mode == .steer {
-                    return try await client.steer(sessionID: session.sessionID, prompt: submitted,
-                                                  attachments: inputs, peerID: peerID).acceptedSeqID
+                    accepted = try await client.steer(sessionID: session.sessionID, prompt: submitted,
+                                                      attachments: inputs, peerID: peerID).acceptedSeqID
+                } else {
+                    accepted = try await client.sendTurn(sessionID: session.sessionID, prompt: submitted,
+                                                         attachments: inputs, peerID: peerID).acceptedSeqID
                 }
-                return try await client.sendTurn(sessionID: session.sessionID, prompt: submitted,
-                                                 attachments: inputs, peerID: peerID).acceptedSeqID
+                if store.drafts.scopeID == scope {
+                    store.drafts.clearSubmittedSessionDraft(key: key, submittedText: submitted,
+                                                            submittedAttachmentIDs: Set(submittedIDs))
+                }
+                return accepted
             }
-            if prompt == submitted { prompt = "" }
-            attachments = []
         }
     }
 }

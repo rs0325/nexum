@@ -15,6 +15,32 @@ public struct AttentionPayloadFormatter {
     public let requiresLocalAnswer: Bool
     public let questions: [Question]
 
+    struct DraftChoices: Equatable {
+        let optionIDs: Set<String>
+        let questions: [QuestionChoiceSignature]
+    }
+
+    public func usesQuestionFields(_ item: AttentionItem) -> Bool {
+        item.kind == .clarificationQuestion &&
+            (questions.count > 1 || questions.first?.multi == true || item.options.isEmpty)
+    }
+
+    func draftChoices(_ item: AttentionItem) -> DraftChoices? {
+        guard item.status == .pending, item.kind != .secretInput, !requiresLocalAnswer else { return nil }
+        if usesQuestionFields(item) {
+            return DraftChoices(optionIDs: [], questions: questions.map {
+                QuestionChoiceSignature(prompt: $0.text, options: $0.options)
+            })
+        }
+        let signatures = if item.kind == .clarificationQuestion || item.kind == .agentTask {
+            [QuestionChoiceSignature(prompt: questions.first?.text ?? item.title,
+                                     options: item.options.compactMap(Self.optionLabel))]
+        } else {
+            [QuestionChoiceSignature]()
+        }
+        return DraftChoices(optionIDs: Set(item.options.map(\.optionID)), questions: signatures)
+    }
+
     public static func displayText(_ value: String?) -> String? {
         guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty, !text.hasPrefix("{"),

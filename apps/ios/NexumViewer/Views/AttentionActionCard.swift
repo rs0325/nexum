@@ -8,15 +8,16 @@ struct AttentionActionCard: View {
     @Environment(\.scenePhase) private var phase
     @Environment(\.isEnabled) private var enabled
     @State private var secret = SecretDraft()
-    @State private var selectedOptionID: String?
-    @State private var selected: [Int: [Int]] = [:]
-    @State private var other: [Int: String] = [:]
     @FocusState private var otherFocused: Bool
     @State private var sending = false
     @State private var failed = false
 
     private var item: AttentionItem { pending.item }
-    private var allowsSecret: Bool { enabled && store.allowsSecret(pending.session.peerID) && phase == .active }
+    private var draft: AttentionDraft { store.drafts.attentionDraft(id: pending.id) ?? AttentionDraft() }
+    private var allowsSecret: Bool {
+        enabled && phase == .active && store.isPeerOnline(pending.session.peerID) &&
+            store.allowsSecret(pending.session.peerID)
+    }
 
     @ViewBuilder var body: some View {
         if store.canEdit { card }
@@ -43,7 +44,8 @@ struct AttentionActionCard: View {
             if let sql = details.sql { detail("SQL", sql) }
             if item.status == .pending {
                 actions(details)
-                    .disabled(sending || !store.canEdit || !store.connected)
+                    .disabled(sending || !store.canEdit || !store.connected ||
+                              !store.isPeerOnline(pending.session.peerID))
             }
         }
         .fileLinkScope(peerID: pending.session.peerID, workspaceID: item.workspaceID,
@@ -51,19 +53,11 @@ struct AttentionActionCard: View {
         .buttonStyle(.bordered)
         .textFieldStyle(.roundedBorder)
         .onChange(of: allowsSecret) { secret.value = "" }
-        .onChange(of: item.status) {
-            selectedOptionID = nil
-            secret.value = ""
-        }
-        .onChange(of: item.payloadJSON) {
-            selectedOptionID = nil
-            selected = [:]
-            other = [:]
-            secret.value = ""
-        }
-        .onChange(of: item.options.map(\.optionID)) { _, ids in
-            if let selectedOptionID, !ids.contains(selectedOptionID) { self.selectedOptionID = nil }
-        }
+        .onChange(of: item.status) { secret.value = "" }
+        .onChange(of: item.kind) { secret.value = "" }
+        .onChange(of: item.title) { secret.value = "" }
+        .onChange(of: item.payloadJSON) { secret.value = "" }
+        .onChange(of: item.options.map(\.optionID)) { secret.value = "" }
         .onDisappear { secret.value = "" }
     }
 
@@ -81,8 +75,7 @@ struct AttentionActionCard: View {
             } else {
                 Text("秘密情報は Hub への直接 WSS 接続時、または対象 PC で入力してください")
             }
-        } else if item.kind == .clarificationQuestion &&
-                    (details.questions.count > 1 || details.questions.first?.multi == true || item.options.isEmpty) {
+        } else if details.usesQuestionFields(item) {
             questions(details)
         } else if item.kind == .toolApproval || (item.options.isEmpty && item.kind != .agentTask) {
             Button("承認") { send(.approve) }
@@ -99,10 +92,12 @@ struct AttentionActionCard: View {
             }
             ForEach(item.options, id: \.optionID) { option in
                 if let label = AttentionPayloadFormatter.optionLabel(option) {
-                    let checked = selectedOptionID == option.optionID
+                    let checked = draft.selectedOptionID == option.optionID
                     Button {
-                        selectedOptionID = checked ? nil : option.optionID
-                        other[0] = ""
+                        store.editAttentionDraft(pending) {
+                            $0.selectedOptionID = checked ? nil : option.optionID
+                            $0.other[0] = nil
+                        }
                         otherFocused = false
                     } label: {
                         Label(label, systemImage: checked ? "checkmark.circle.fill" : "circle")
@@ -117,16 +112,18 @@ struct AttentionActionCard: View {
             }
             let allowsFreeText = item.kind == .clarificationQuestion || item.kind == .agentTask
             if allowsFreeText {
-                TextField("自由回答", text: Binding(get: { other[0] ?? "" }, set: { value in
-                    if !value.isEmpty { selectedOptionID = nil }
-                    other[0] = value
+                TextField("自由回答", text: Binding(get: { draft.other[0] ?? "" }, set: { value in
+                    store.editAttentionDraft(pending) {
+                        if !value.isEmpty { $0.selectedOptionID = nil }
+                        $0.other[0] = value
+                    }
                 }), axis: .vertical)
                 .focused($otherFocused)
                 .simultaneousGesture(dismissKeyboardGesture)
             }
             let decision = AttentionPayloadFormatter.optionDecision(
-                selectedOptionID: selectedOptionID, options: item.options,
-                freeText: other[0] ?? "", allowsFreeText: allowsFreeText
+                selectedOptionID: draft.selectedOptionID, options: item.options,
+                freeText: draft.other[0] ?? "", allowsFreeText: allowsFreeText
             )
             Button("回答する") {
                 guard let decision else { return }
@@ -158,16 +155,18 @@ struct AttentionActionCard: View {
                 .environment(\.isEnabled, enabled)
             if question.multi { Text("複数選択可").font(.caption) }
             ForEach(question.options.indices, id: \.self) { j in
-                let checked = selected[i, default: []].contains(j)
+                let checked = draft.selected[i]?.contains(j) == true
                 Button {
                     otherFocused = false
-                    if !question.multi {
-                        selected[i] = checked ? [] : [j]
-                        other[i] = ""
-                    } else if checked {
-                        selected[i]?.removeAll { $0 == j }
-                    } else {
-                        selected[i, default: []].append(j)
+                    store.editAttentionDraft(pending) {
+                        if !question.multi {
+                            $0.selected[i] = checked ? nil : [j]
+                            $0.other[i] = nil
+                        } else if checked {
+                            $0.selected[i]?.removeAll { $0 == j }
+                        } else {
+                            $0.selected[i, default: []].append(j)
+                        }
                     }
                 } label: {
                     Label(question.options[j], systemImage: question.multi
@@ -180,14 +179,16 @@ struct AttentionActionCard: View {
                         .environment(\.isEnabled, enabled)
                 }
             }
-            TextField("自由回答", text: Binding(get: { other[i] ?? "" }, set: { value in
-                if !question.multi { selected[i] = [] }
-                other[i] = value
+            TextField("自由回答", text: Binding(get: { draft.other[i] ?? "" }, set: { value in
+                store.editAttentionDraft(pending) {
+                    if !question.multi { $0.selected[i] = nil }
+                    $0.other[i] = value
+                }
             }))
             .focused($otherFocused)
             .simultaneousGesture(dismissKeyboardGesture)
         }
-        let response = details.response(selected: selected, other: other)
+        let response = details.response(selected: draft.selected, other: draft.other)
         Button("回答する") {
             if let response { send(.textResponse(response)) }
         }.disabled(response == nil)
@@ -213,7 +214,7 @@ struct AttentionActionCard: View {
         sending = true
         Task {
             defer { sending = false }
-            guard store.canEdit, item.status == .pending else { return }
+            guard store.canEdit, store.isPeerOnline(pending.session.peerID), item.status == .pending else { return }
             if case .secretResponse = decision, !allowsSecret { failed = true; return }
             do { try await store.respond(pending, decision: decision) }
             catch { failed = true }
