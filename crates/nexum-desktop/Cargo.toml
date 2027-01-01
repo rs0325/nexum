@@ -39,4 +39,4 @@ gtk = "0.19"
 
 [dev-dependencies]
 tempfile.workspace = true
-nexumd = { path = "../nexumd", version = "1.19.1" }
+nexumd = { path = "../nexumd", version = "1.20.0" }
