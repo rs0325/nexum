@@ -60,6 +60,9 @@ struct ContentView: View {
                 previous = path
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            clearMessageCaches()
+        }
         .onChange(of: store.joined) {
             if !store.joined { saved = nil }
         }
@@ -132,7 +135,9 @@ private struct Workbench: View {
     @State private var drawer = false
     @State private var swipingDrawer = false
     @State private var swipingOpenDrawer = false
-    @State private var openDrawerRejected = false
+    @GestureState private var trackingDrawerDrag = false
+    @State private var drawerSwipe = DrawerOpenSwipeTracker()
+    @State private var drawerDragInvalidated = false
     @State private var opening: PendingAttention.ID?
     @State private var history = false
     @State private var inspector = false
@@ -191,26 +196,14 @@ private struct Workbench: View {
         .accessibilityHidden(drawer)
         .environment(\.horizontalScrollRegions, scrollRegions)
         .coordinateSpace(.named("workbench"))
-        .simultaneousGesture(DragGesture(minimumDistance: 20, coordinateSpace: .named("workbench")).onChanged { drag in
-            guard !drawer, !inspector, !group, !openDrawerRejected else { return }
-            if !swipingOpenDrawer, scrollRegions.contains(drag.startLocation, page: inbox ? .inbox : .dock) {
-                openDrawerRejected = true
-                return
+        .simultaneousGesture(openDrawerGesture(inbox: inbox))
+        .onChange(of: trackingDrawerDrag) {
+            if !trackingDrawerDrag {
+                drawerDragInvalidated = false
+                resetDrawerSwipe()
             }
-            let height = abs(drag.translation.height)
-            if !swipingOpenDrawer && height > abs(drag.translation.width) && height > 12 {
-                openDrawerRejected = true
-            } else if drag.translation.width > 20 && drag.translation.width > height * 1.8 {
-                swipingOpenDrawer = true
-            }
-        }.onEnded { drag in
-            if !drawer && !inspector && !group && !openDrawerRejected &&
-                drag.translation.width > 64 && drag.translation.width > abs(drag.translation.height) * 1.8 {
-                openDrawer()
-            }
-            openDrawerRejected = false
-            Task { @MainActor in swipingOpenDrawer = false }
-        })
+        }
+        .onChange(of: phase) { interruptDrawerSwipe() }
         .overlay(alignment: .leading) {
             ZStack {
                 if drawer {
@@ -238,8 +231,7 @@ private struct Workbench: View {
             })
         }
         .onChange(of: drawer) {
-            swipingOpenDrawer = false
-            openDrawerRejected = false
+            interruptDrawerSwipe()
             if !drawer { swipingDrawer = false }
         }
         .sheet(isPresented: $inspector) {
@@ -253,6 +245,7 @@ private struct Workbench: View {
             }
         }
         .onChange(of: inspector) {
+            interruptDrawerSwipe()
             if inspector { dismissKeyboard() }
         }
         .onChange(of: active, initial: true) {
@@ -264,6 +257,7 @@ private struct Workbench: View {
         }
         .onChange(of: store.canEdit) { inspector = false; page = .dock }
         .animation(.easeOut(duration: 0.2), value: drawer)
+        .onChange(of: group) { interruptDrawerSwipe() }
         .sheet(isPresented: $group) { GroupStatusSheet(store: store) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             if phase == .active { keyboard = true }
@@ -274,11 +268,44 @@ private struct Workbench: View {
         .onChange(of: store.sessions, initial: true) { resolveSelection() }
         .onChange(of: store.confirmedSessionDirectories) { resolveSelection() }
         .onChange(of: composing) {
+            interruptDrawerSwipe()
             if composing, let active { resolver.select(active) }
         }
         .onChange(of: resolver.preferred ?? active) { _, id in
             if let id { saved = try? JSONEncoder().encode(id) }
         }
+        .mediaLightboxHost(store: store)
+    }
+
+    private func openDrawerGesture(inbox: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named("workbench"))
+            .updating($trackingDrawerDrag) { _, tracking, _ in tracking = true }
+            .onChanged { drag in
+                guard phase == .active, !drawerDragInvalidated else { return }
+                drawerSwipe.update(startX: drag.startLocation.x, width: drag.translation.width,
+                                   height: drag.translation.height, drawer: drawer, inspector: inspector,
+                                   group: group, composing: composing,
+                                   inHorizontalScrollRegion: scrollRegions.contains(drag.startLocation,
+                                                                                     page: inbox ? .inbox : .dock))
+                swipingOpenDrawer = drawerSwipe.active
+            }
+            .onEnded { drag in
+                let shouldOpen = !drawerDragInvalidated && phase == .active && !drawer && !inspector &&
+                    !group && !composing && drawerSwipe.finish(width: drag.translation.width,
+                                                               height: drag.translation.height)
+                resetDrawerSwipe()
+                if shouldOpen { openDrawer() }
+            }
+    }
+
+    private func resetDrawerSwipe() {
+        drawerSwipe = .init()
+        swipingOpenDrawer = false
+    }
+
+    private func interruptDrawerSwipe() {
+        if trackingDrawerDrag { drawerDragInvalidated = true }
+        resetDrawerSwipe()
     }
 
     private func resolveSelection() {

@@ -25,6 +25,7 @@ struct FilePreviewButton<Content: View>: View {
                                     }
                                 }
                         }
+                        .mediaLightboxHost(store: store)
                     }
                 }
         }
@@ -291,6 +292,7 @@ private struct FileLinkPreviewSheet: ViewModifier {
                                 }
                             }
                     }
+                    .mediaLightboxHost(store: store)
                 }
             }
             .onChange(of: store.canEdit) {

@@ -17,7 +17,7 @@ struct SessionComposerView: View {
     @State private var photos: [PhotosPickerItem] = []
     @State private var importing = false
     @State private var composerWidth: CGFloat = 300
-    @State private var enlarged: PersistedAttachmentDraft?
+    @Environment(\.openMediaLightbox) private var openMediaLightbox
     @State private var suggestions: [String] = []
     @State private var failure: String?
     @State private var busy = false
@@ -140,11 +140,6 @@ struct SessionComposerView: View {
         }
         .padding(.horizontal, 10)
         .photosPicker(isPresented: $choosingPhoto, selection: $photos, matching: .any(of: [.images, .videos]))
-        .fullScreenCover(item: $enlarged) { attachment in
-            if let preview = store.drafts.attachmentPreview(id: attachment.id, key: key) {
-                MediaLightbox(preview: preview.media) { enlarged = nil }
-            }
-        }
         .sheet(isPresented: $choosingModel) {
             NavigationStack {
                 Form {
@@ -227,7 +222,7 @@ struct SessionComposerView: View {
                     Button {
                         composing.wrappedValue = false
                         KeyboardDismiss.close()
-                        enlarged = attachment
+                        if let preview { openMediaLightbox?(.init(source: .loaded(preview.media))) }
                     } label: {
                         AttachmentTile(name: attachment.name,
                                        kind: FileKind(path: attachment.name, isDirectory: attachment.kind == .directory),

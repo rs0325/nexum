@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ImageIO
 import NexumViewerCore
 
 struct RichMessageBlockView: View {
@@ -39,10 +40,18 @@ struct RichMessageBlockView: View {
     }
 }
 
+@MainActor
+func clearMessageCaches() {
+    RemoteTile.thumbnails.removeAllObjects()
+    ParsedMarkdown.cache.removeAllObjects()
+}
+
 private struct RemoteTile: View {
-    private static let thumbnails: NSCache<NSString, UIImage> = {
+    private static let thumbnailLoader = ThumbnailLoadCoordinator<UIImage?>()
+    static let thumbnails: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
         cache.countLimit = 100
+        cache.totalCostLimit = 24 * 1024 * 1024
         return cache
     }()
 
@@ -55,11 +64,9 @@ private struct RemoteTile: View {
     let bytes: Int?
     let media: FilePreview.Media?
     var displayPath: String? = nil
-    @State private var preview: FilePreview?
+    @Environment(\.openMediaLightbox) private var openMediaLightbox
     @State private var thumbnail: UIImage?
-    @State private var loading = false
-    @State private var showing = false
-    @State private var failure: String?
+    @State private var showingDirectory = false
 
     private var tile: some View {
         AttachmentTile(name: name, kind: kind, bytes: bytes, media: media, image: thumbnail)
@@ -68,43 +75,27 @@ private struct RemoteTile: View {
     var body: some View {
         if let path {
             if kind == .directory {
-                Button { showing = true } label: { tile }
+                Button { showingDirectory = true } label: { tile }
                     .buttonStyle(.plain)
-                    .sheet(isPresented: $showing) {
+                    .sheet(isPresented: $showingDirectory) {
                         NavigationStack {
                             WorkspaceFilesView(store: store, peerID: peerID, workspaceID: session.workspaceID,
                                                sessionID: session.sessionID, initialPath: path)
-                                .toolbar { Button("閉じる") { showing = false } }
+                                .toolbar { Button("閉じる") { showingDirectory = false } }
                         }
                     }
             } else if let media {
                 Button {
                     KeyboardDismiss.close()
-                    failure = nil
-                    showing = true
+                    openMediaLightbox?(.init(source: .remote(peerID: peerID, workspaceID: session.workspaceID,
+                                                              sessionID: session.sessionID, path: path,
+                                                              displayPath: displayPath, media: media)))
                 } label: { tile }
                 .buttonStyle(.plain)
                 .task(id: store.connected) {
                     if media == .image, thumbnail == nil,
                        FilePreview.canLoadThumbnail(path: path, role: store.role, pathIsNormalized: displayPath != nil) {
-                        if let cached = Self.thumbnails.object(forKey: cacheKey(path)) {
-                            thumbnail = cached
-                        } else {
-                            await load(path)
-                        }
-                    }
-                }
-                .fullScreenCover(isPresented: $showing, onDismiss: {
-                    if media == .video { preview = nil }
-                }) {
-                    if let preview, store.canEdit {
-                        MediaLightbox(preview: preview) { showing = false }
-                    } else {
-                        VStack {
-                            if let failure { Text(failure) } else { ProgressView() }
-                            Button("閉じる") { showing = false }
-                        }
-                        .task { await load(path) }
+                        await loadThumbnail(path)
                     }
                 }
             } else {
@@ -116,31 +107,54 @@ private struct RemoteTile: View {
         }
     }
 
-    private func cacheKey(_ path: String) -> NSString {
-        [peerID, session.workspaceID, session.sessionID, path].joined(separator: "\0") as NSString
-    }
-
-    private func load(_ path: String) async {
-        guard preview == nil, !loading else { return }
-        guard store.connected, store.canEdit else {
-            failure = "対象 PC への接続を確認してください。"
+    private func loadThumbnail(_ path: String) async {
+        let workspaceID = session.workspaceID
+        let sessionID = session.sessionID
+        let cacheKey = [peerID, workspaceID, sessionID, path].joined(separator: "\0")
+        if let cached = Self.thumbnails.object(forKey: cacheKey as NSString) {
+            thumbnail = cached
             return
         }
-        loading = true
-        defer { loading = false }
+        guard store.connected, let client = try? store.memberClient() else { return }
+
+        let key = ThumbnailLoadCoordinator<UIImage?>.Key(peerID: peerID, workspaceID: workspaceID,
+                                                         sessionID: sessionID, path: path)
         do {
-            let result = try await store.memberClient().filePreview(workspaceID: session.workspaceID,
-                                                                     sessionID: session.sessionID, path: path, peerID: peerID,
-                                                                     displayPath: displayPath)
-            preview = result
-            if thumbnail == nil, case .image(let data) = result,
-               let image = await Task.detached(priority: .utility, operation: {
-                   UIImage(data: data)?.preparingThumbnail(of: CGSize(width: 288, height: 288))
-               }).value {
-                Self.thumbnails.setObject(image, forKey: cacheKey(path))
-                thumbnail = image
+            let image = try await Self.thumbnailLoader.load(key) { [peerID, displayPath] in
+                let decoded: CGImage
+                do {
+                    let preview = try await client.filePreview(workspaceID: workspaceID, sessionID: sessionID,
+                                                               path: path, peerID: peerID, displayPath: displayPath)
+                    try Task.checkCancellation()
+                    guard case .image(let data) = preview, let image = Self.downsample(data) else { return nil }
+                    decoded = image
+                }
+                return try await Self.cacheThumbnail(decoded, key: cacheKey)
             }
-        } catch { failure = FilePreview.errorMessage(error) }
+            guard !Task.isCancelled, store.canEdit else { return }
+            thumbnail = image
+        } catch {
+            // 取得できない場合も、種類とファイル名を表示するタイルは利用できる。
+        }
+    }
+
+    nonisolated private static func downsample(_ data: Data) -> CGImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 288,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
+    }
+
+    private static func cacheThumbnail(_ decoded: CGImage, key: String) throws -> UIImage {
+        try Task.checkCancellation()
+        let image = UIImage(cgImage: decoded)
+        thumbnails.setObject(image, forKey: key as NSString, cost: decoded.bytesPerRow * decoded.height)
+        return image
     }
 }
 
@@ -168,9 +182,10 @@ private final class ParsedMarkdown {
         }
     }
 
-    private static let cache: NSCache<NSString, ParsedMarkdown> = {
+    static let cache: NSCache<NSString, ParsedMarkdown> = {
         let cache = NSCache<NSString, ParsedMarkdown>()
         cache.countLimit = 200
+        cache.totalCostLimit = 16 * 1024 * 1024
         return cache
     }()
     let blocks: [Block]
@@ -198,7 +213,7 @@ private final class ParsedMarkdown {
         let key = ((groupMedia ? "1" : "0") + (allowLocalFiles ? "1" : "0") + text) as NSString
         if let parsed = cache.object(forKey: key) { return parsed }
         let parsed = ParsedMarkdown(text, groupMedia: groupMedia, allowLocalFiles: allowLocalFiles, streaming: false)
-        cache.setObject(parsed, forKey: key)
+        cache.setObject(parsed, forKey: key, cost: key.length * MemoryLayout<UInt16>.stride)
         return parsed
     }
 }
