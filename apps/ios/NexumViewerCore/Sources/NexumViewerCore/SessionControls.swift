@@ -59,7 +59,7 @@ public struct ActiveSessionResolver {
     }
 }
 
-public enum FileKind: CaseIterable, Sendable {
+public enum FileKind: String, Codable, CaseIterable, Sendable {
     case directory, rust, typescript, javascript, python, style, markup, script, config, doc, image
 
     /// Web と同様に未知の拡張子は既定の文字色を維持する。

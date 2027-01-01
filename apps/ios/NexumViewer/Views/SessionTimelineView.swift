@@ -30,17 +30,14 @@ struct SessionTimelineView: View {
             TopBar(title: session.title, subtitle: pcName, openDrawer: openDrawer,
                    onTitleTap: directory.canEdit ? openInspector : nil) {
                 SessionStatusBadge(status: session.status, blocking: pending.contains { SessionTone.blocksTurn($0.item) })
-                if timeline.isResyncing {
-                    ProgressView("再同期中")
-                } else {
-                    Button("会話を更新", systemImage: "arrow.clockwise") {
-                        Task { await timeline.refresh() }
-                    }
-                    .disabled(!directory.connected || timeline.isLoading || timeline.isLoadingOlder)
+                Button("会話を更新", systemImage: "arrow.clockwise") {
+                    Task { await timeline.refresh() }
                 }
+                .frame(width: 36)
+                .disabled(!directory.connected || timeline.isLoading || timeline.isLoadingOlder || timeline.isResyncing)
             }
             .layoutPriority(2)
-            if timeline.isLoading {
+            if timeline.isLoading && timeline.items.isEmpty {
                 ProgressView("会話を読み込み中")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())

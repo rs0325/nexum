@@ -425,15 +425,27 @@ public actor PeerClient {
                             try await active.send(encoded)
                             continue
                         }
-                        if frame.kind == "members_sync", case .object(let info) = frame.fields["group"],
-                           case .array(let values) = info["candidate_urls"], let current = connection {
-                            let urls = Array(PeerTransportPolicy.candidates([url.absoluteString] + values.compactMap(\.string) + current.candidateURLs,
+                        if frame.kind == "members_sync", case .object(let info) = frame.fields["group"], let current = connection {
+                            var urls = current.candidateURLs
+                            if case .array(let values) = info["candidate_urls"] {
+                                urls = Array(PeerTransportPolicy.candidates([url.absoluteString] + values.compactMap(\.string) + urls,
                                                                             httpsRequired: current.httpsRequired).prefix(16)).map(\.absoluteString)
+                            }
+                            let members = frame.fields["members"].flatMap { try? decode([PeerMemberSummary].self, value: $0) }
+                            let role = members?.first { $0.peerID == current.peerID }?.role ?? current.role
                             let updated = PeerConnection(groupID: current.groupID, ownerPeerID: current.ownerPeerID,
                                                          peerID: current.peerID, candidateURLs: urls,
                                                          httpsRequired: current.httpsRequired, groupName: current.groupName,
-                                                         ownerDisplayName: current.ownerDisplayName, role: current.role)
-                            if urls != current.candidateURLs {
+                                                         ownerDisplayName: current.ownerDisplayName, role: role)
+                            if role != current.role {
+                                connection = updated
+                                do { try await connections.save(updated) }
+                                catch {
+                                    if !Task.isCancelled { await notify?(.frame(frame)) }
+                                    throw error
+                                }
+                                try Task.checkCancellation()
+                            } else if urls != current.candidateURLs {
                                 try await connections.save(updated)
                                 connection = updated
                             }

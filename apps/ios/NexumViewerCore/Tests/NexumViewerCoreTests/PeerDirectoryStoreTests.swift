@@ -22,6 +22,8 @@ actor DirectorySocket: PeerSocket {
     private var methodFailures: [String: JsonRpcError] = [:]
     private var ignoredMethods: Set<String> = []
     private var beforeSessionList: (@MainActor @Sendable () async throws -> Void)?
+    private var heldEventSessions: Set<String> = []
+    private var heldEventReplies: [String: Data] = [:]
     private let disconnectCode: Int
     private let pingGate: AsyncStream<Void>?
     private var closed = false
@@ -38,6 +40,11 @@ actor DirectorySocket: PeerSocket {
         beforeSessionList = callback
     }
     func setResults(_ results: [String: PeerJSON]) { rpcResults = results }
+    func holdEvents(for sessionID: String) { heldEventSessions.insert(sessionID) }
+    func releaseEvents(for sessionID: String) {
+        heldEventSessions.remove(sessionID)
+        if let data = heldEventReplies.removeValue(forKey: sessionID) { stream.continuation.yield(data) }
+    }
     func setInboxHistory(_ result: PeerJSON, beforeReply: (@MainActor @Sendable () throws -> Void)? = nil) {
         inboxHistory = result
         beforeHistory = beforeReply
@@ -69,11 +76,11 @@ actor DirectorySocket: PeerSocket {
            params["status"] == nil, let inboxHistory {
             try await beforeHistory?()
             result = inboxHistory
-        } else if let override = rpcResults[method] {
-            result = override
         } else if method == "session.events", let params = fields["params"] {
             eventParams.append(params)
-            result = .object(["events": .array([]), "has_more": .bool(false)])
+            result = rpcResults[method] ?? .object(["events": .array([]), "has_more": .bool(false)])
+        } else if let override = rpcResults[method] {
+            result = override
         } else {
             result = .object([key: .array([])])
         }
@@ -86,7 +93,13 @@ actor DirectorySocket: PeerSocket {
             "from_peer_id": .string(peer), "target_peer_id": fields["from_peer_id"]!,
             "result": result
         ])
-        stream.continuation.yield(try JSONEncoder().encode(reply))
+        let data = try JSONEncoder().encode(reply)
+        if method == "session.events", case .object(let params) = fields["params"],
+           let id = params["session_id"]?.string, heldEventSessions.contains(id) {
+            heldEventReplies[id] = data
+        } else {
+            stream.continuation.yield(data)
+        }
     }
 
     func receive() async throws -> Data {
@@ -493,11 +506,12 @@ final class PeerDirectoryStoreTests: XCTestCase {
         #"{"attention_id":"\#(id)","workspace_id":"w","session_id":"s","kind":"tool_approval","status":"\#(status)","title":"承認","options":[],"blocked_downstream_count":0,"created_at_ms":1}"#
     }
 
-    private func connectedInbox(_ socket: DirectorySocket, drafts: ViewerDraftStore = ViewerDraftStore()) async throws
+    private func connectedInbox(_ socket: DirectorySocket, drafts: ViewerDraftStore = ViewerDraftStore(),
+                                cacheDirectory: URL? = nil) async throws
         -> (PeerDirectoryStore, PeerClient) {
         let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
                                 transport: TestTransport(role: "member", activeSocket: socket, clientOnlyMember: true))
-        let store = PeerDirectoryStore(client: client, drafts: drafts)
+        let store = PeerDirectoryStore(client: client, drafts: drafts, cacheDirectory: cacheDirectory)
         await store.join(inviteURI: invite(), displayName: "iOS")
         try await waitUntil { store.connected }
         try store.apply(JSONDecoder().decode(PeerWireFrame.self, from: Data(members.utf8)))
@@ -535,11 +549,13 @@ final class PeerDirectoryStoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let drafts = ViewerDraftStore(storageDirectory: directory)
         let socket = DirectorySocket()
-        let (store, _) = try await connectedInbox(socket, drafts: drafts)
+        let (store, _) = try await connectedInbox(socket, drafts: drafts, cacheDirectory: directory.appendingPathComponent("timelines"))
         try store.apply(PeerWireFrame.decode(from: Data(snapshot.utf8)))
         let item = try XCTUnwrap(store.sessions["pc"]?.first)
         let fromPC = PeerSessionID(peerID: "pc", sessionID: "s")
         let fromOwner = PeerSessionID(peerID: "owner", sessionID: "s")
+        store.timelineCache.writer(peerID: "pc", sessionID: "s")(timelineSnapshot())
+        store.timelineCache.writer(peerID: "owner", sessionID: "s")(timelineSnapshot())
         drafts.setSessionText("PC の下書き", key: fromPC)
         drafts.setSessionText("別の PC の下書き", key: fromOwner)
         drafts.flushNow()
@@ -547,12 +563,17 @@ final class PeerDirectoryStoreTests: XCTestCase {
         try store.apply(PeerWireFrame.decode(from: Data(deleted.utf8)))
         XCTAssertNil(drafts.sessionDraft(key: fromPC))
         XCTAssertNotNil(drafts.sessionDraft(key: fromOwner))
+        XCTAssertNil(store.timelineCache.load(peerID: "pc", sessionID: "s"))
+        XCTAssertNotNil(store.timelineCache.load(peerID: "owner", sessionID: "s"))
         try store.apply(PeerWireFrame.decode(from: Data(snapshot.utf8)))
+        store.timelineCache.writer(peerID: "pc", sessionID: "s")(timelineSnapshot())
         drafts.setSessionText("RPC で削除", key: fromPC)
         await socket.setResults(["session.delete": .object(["deleted": .bool(true)])])
         try await store.delete(item, peerID: "pc")
         XCTAssertNil(drafts.sessionDraft(key: fromPC))
         XCTAssertNotNil(drafts.sessionDraft(key: fromOwner))
+        XCTAssertNil(store.timelineCache.load(peerID: "pc", sessionID: "s"))
+        XCTAssertNotNil(store.timelineCache.load(peerID: "owner", sessionID: "s"))
 
         await store.leave()
         XCTAssertFalse(store.joined)
@@ -873,6 +894,135 @@ final class PeerDirectoryStoreTests: XCTestCase {
         await store.leave()
     }
 
+    func testPrefetchIsSerialAndUsesServerTimestampAndCursor() async throws {
+        let socket = DirectorySocket()
+        await socket.setResults(["session.events": .object(["events": .array([]), "has_more": .bool(false),
+                                                           "next_after_seq_id": .integer(20)])])
+        await socket.holdEvents(for: "running")
+        await socket.holdEvents(for: "recent")
+        let directory = temporaryTimelineDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try await connectedDirectory(socket, cacheDirectory: directory)
+        let fresh = timelineSnapshot(serverUpdatedAtMs: 90)
+        store.timelineCache.writer(peerID: "pc", sessionID: "fresh")(fresh)
+        store.timelineCache.writer(peerID: "pc", sessionID: "recent")(timelineSnapshot(serverUpdatedAtMs: 20))
+        try store.apply(prefetchSnapshot())
+        store.setActiveSession(PeerSessionID(peerID: "pc", sessionID: "s"))
+        try await waitForCondition { await socket.eventParams.count >= 2 }
+        let first = await socket.eventParams
+        XCTAssertEqual(first, [
+            .object(["session_id": .string("s"), "tail_items": .integer(8)]),
+            .object(["session_id": .string("running"), "tail_items": .integer(2)]),
+        ])
+        XCTAssertNil(store.timelineCache.load(peerID: "pc", sessionID: "running"))
+        await socket.releaseEvents(for: "running")
+        try await waitForCondition { await socket.eventParams.count >= 3 }
+        XCTAssertEqual(store.timelineCache.load(peerID: "pc", sessionID: "running")?.serverUpdatedAtMs, 10)
+        let second = await socket.eventParams
+        XCTAssertEqual(second.last, .object(["session_id": .string("recent"), "after_seq_id": .integer(10)]))
+        await socket.releaseEvents(for: "recent")
+        try await waitForCondition {
+            store.timelineCache.load(peerID: "pc", sessionID: "recent")?.serverUpdatedAtMs == 80
+        }
+        let all = await socket.eventParams
+        XCTAssertEqual(all.count, 3)
+        XCTAssertEqual(store.timelineCache.load(peerID: "pc", sessionID: "fresh"), fresh)
+        XCTAssertNil(store.timelineCache.load(peerID: "pc", sessionID: "older"))
+        store.handleBackgroundEnter()
+        for index in 0..<5 { _ = store.openTimeline(peerID: "pc", sessionID: "other-\(index)") }
+        let restored = store.openTimeline(peerID: "pc", sessionID: "recent")
+        XCTAssertEqual(restored.revision, 0)
+        XCTAssertEqual(restored.items.map(\.text), ["保存済み"])
+        XCTAssertFalse(restored.isLoading)
+        await store.leave()
+    }
+
+    func testSwitchAndBackgroundCancelPrefetchImmediately() async throws {
+        for background in [false, true] {
+            let socket = DirectorySocket()
+            await socket.holdEvents(for: "running")
+            await socket.holdEvents(for: "s2")
+            let directory = temporaryTimelineDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let store = try await connectedDirectory(socket, cacheDirectory: directory)
+            try store.apply(prefetchSnapshot())
+            store.setActiveSession(PeerSessionID(peerID: "pc", sessionID: "s"))
+            try await waitForCondition { await socket.eventParams.count >= 2 }
+            let prefetch = store.openTimeline(peerID: "pc", sessionID: "running")
+            XCTAssertTrue(prefetch.isLoading)
+            if background {
+                store.handleBackgroundEnter()
+            } else {
+                store.setActiveSession(PeerSessionID(peerID: "pc", sessionID: "s2"))
+            }
+            XCTAssertFalse(prefetch.isLoading)
+            XCTAssertFalse(prefetch.isResyncing)
+            await socket.releaseEvents(for: "running")
+            await store.leave()
+            XCTAssertEqual(prefetch.revision, 0)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        }
+    }
+
+    func testTimelineCacheIsRemovedOnDeletionRoleChangeAndLeave() async throws {
+        let socket = DirectorySocket()
+        let directory = temporaryTimelineDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let store = PeerDirectoryStore(client: client, cacheDirectory: directory, snapshotFallbackNanoseconds: 60_000_000_000)
+        await store.join(inviteURI: invite(), displayName: "端末")
+        try await waitForCondition { store.connected }
+        try store.apply(PeerWireFrame.decode(from: Data(members.utf8)))
+        let beforeDelete = store.timelineCache.writer(peerID: "pc", sessionID: "s")
+        beforeDelete(timelineSnapshot())
+        let timeline = store.openTimeline(peerID: "pc", sessionID: "s")
+        XCTAssertFalse(timeline.items.isEmpty)
+        let deletion = #"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"session_deleted","session_id":"s"}}"#
+        try store.apply(PeerWireFrame.decode(from: Data(deletion.utf8)))
+        beforeDelete(timelineSnapshot())
+        XCTAssertTrue(timeline.items.isEmpty)
+        XCTAssertNil(store.timelineCache.load(peerID: "pc", sessionID: "s"))
+
+        let previousRole = store.timelineCache.writer(peerID: "pc", sessionID: "another")
+        previousRole(timelineSnapshot())
+        let group = try XCTUnwrap(store.drafts.scopeID)
+        let connection = await client.connection
+        let selfPeer = try XCTUnwrap(connection?.peerID)
+        let changed = #"{"kind":"members_sync","group":{"name":"Group"},"members":[{"peer_id":"\#(selfPeer)","display_name":"Self","role":"member","status":"online","is_self":true,"workspace_count":0,"session_count":0}]}"#
+        await socket.push(changed)
+        try await waitForCondition { store.role == .member }
+        XCTAssertEqual(store.role, .member)
+        let changedConnection = await client.connection
+        XCTAssertEqual(changedConnection?.role, .member)
+        XCTAssertEqual(store.drafts.scopeID, group)
+        previousRole(timelineSnapshot())
+        XCTAssertNil(store.timelineCache.load(peerID: "pc", sessionID: "another"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+
+        let currentRole = store.timelineCache.writer(peerID: "pc", sessionID: "another")
+        currentRole(timelineSnapshot())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
+        await store.leave()
+        currentRole(timelineSnapshot())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    private func prefetchSnapshot() throws -> PeerWireFrame {
+        let original = try JSONDecoder().decode([String: PeerJSON].self, from: Data(session.utf8))
+        let sessions: [PeerJSON] = [("s", "idle", 100), ("running", "running", 10), ("fresh", "idle", 90),
+                                    ("recent", "idle", 80), ("older", "idle", 70)].map { id, status, updated in
+            var fields = original
+            fields["session_id"] = .string(id)
+            fields["status"] = .string(status)
+            fields["updated_at_ms"] = .integer(Int64(updated))
+            return .object(fields)
+        }
+        var fields = try PeerWireFrame.decode(from: Data(snapshot.utf8)).fields
+        fields["sessions"] = .array(sessions)
+        return PeerWireFrame(fields: fields)
+    }
+
     func testMissingEmptyBrokenAndIncompleteSnapshotsUseDirectoryRPCs() async throws {
         let empty = #"{"kind":"snapshot","peer_id":"pc","peer_name":"子","workspaces":[],"sessions":[]}"#
         let broken = #"{"kind":"snapshot","peer_id":"pc","peer_name":"子","sessions":false}"#
@@ -1021,10 +1171,11 @@ final class PeerDirectoryStoreTests: XCTestCase {
         await store.leave()
     }
 
-    private func connectedDirectory(_ socket: DirectorySocket, delay: UInt64 = 60_000_000_000) async throws -> PeerDirectoryStore {
+    private func connectedDirectory(_ socket: DirectorySocket, delay: UInt64 = 60_000_000_000,
+                                    cacheDirectory: URL? = nil) async throws -> PeerDirectoryStore {
         let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
                                 transport: TestTransport(activeSocket: socket))
-        let store = PeerDirectoryStore(client: client, snapshotFallbackNanoseconds: delay)
+        let store = PeerDirectoryStore(client: client, cacheDirectory: cacheDirectory, snapshotFallbackNanoseconds: delay)
         await store.join(inviteURI: invite(), displayName: "閲覧")
         try await waitForCondition { store.connected }
         try store.apply(PeerWireFrame.decode(from: Data(members.utf8)))
@@ -1087,17 +1238,22 @@ final class PeerDirectoryStoreTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let drafts = ViewerDraftStore(storageDirectory: directory)
+        let timelines = directory.appendingPathComponent("timelines")
         let tokens = InMemoryPeerTokenStore()
         let connections = TestConnectionStore()
         let socket = DirectorySocket()
         let store = PeerDirectoryStore(client: PeerClient(store: tokens, connections: connections,
-                                                          transport: TestTransport(activeSocket: socket)), drafts: drafts)
+                                                          transport: TestTransport(activeSocket: socket)), drafts: drafts,
+                                       cacheDirectory: timelines)
         await store.join(inviteURI: invite("http://192.168.1.4"), displayName: "閲覧")
         await socket.push(members)
         await socket.push(snapshot)
         try await waitUntil { store.sessions["pc"]?.count == 1 }
         XCTAssertEqual(store.status, .connected(https: false))
         let key = PeerSessionID(peerID: "pc", sessionID: "s")
+        let write = store.timelineCache.writer(peerID: key.peerID, sessionID: key.sessionID)
+        write(timelineSnapshot())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: timelines.path))
         drafts.setSessionText("失効前の下書き", key: key)
         drafts.flushNow()
         if reconnecting {
@@ -1112,6 +1268,8 @@ final class PeerDirectoryStoreTests: XCTestCase {
         XCTAssertTrue(store.members.isEmpty && store.workspaces.isEmpty && store.sessions.isEmpty)
         XCTAssertTrue(store.message?.contains("再参加") == true)
         XCTAssertNil(drafts.sessionDraft(key: key))
+        write(timelineSnapshot())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: timelines.path))
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
         let token = await tokens.token(for: "group")
         let saved = await connections.current()
