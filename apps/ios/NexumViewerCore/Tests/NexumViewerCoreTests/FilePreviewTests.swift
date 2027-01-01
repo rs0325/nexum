@@ -69,7 +69,22 @@ final class FilePreviewTests: XCTestCase {
         let links = "![画像](a%20b.PNG) [動画](clip.mov) ![](https://example.org/a.png)"
         XCTAssertEqual(FilePreview.mediaPaths(in: links), ["a b.PNG", "clip.mov"])
         let references = links + " `src/main.rs` [同じ画像](<a b.PNG>) ![](//example.org/b.png)"
-        XCTAssertEqual(FilePreview.localPaths(in: references), ["a b.PNG", "clip.mov", "src/main.rs"])
+        XCTAssertEqual(FilePreview.mediaPaths(in: references), ["a b.PNG", "clip.mov"])
+    }
+
+    func testMediaReferencesShareFileLinkNormalization() {
+        let url = "file:///D:/repo/media/図%20(案)%23.PNG"
+        let image = "![図](<\(url)#L10-L20>)"
+        let code = "\u{60}media/clip.mov:20:3\u{60}"
+        XCTAssertEqual(FilePreview.media(path: "\(url):10"), .image)
+        XCTAssertEqual(FilePreview.media(path: "media/clip%2Emov#L10"), .video)
+        XCTAssertEqual(FilePreview.mediaPaths(in: "本文 \(image) \(code) \(image)"), [url, "media/clip.mov"])
+        XCTAssertEqual(FilePreview.mediaLine("\(image) \(code) \(image)"), [url, "media/clip.mov"])
+        XCTAssertNil(FilePreview.mediaLine("本文 \(image)"))
+        XCTAssertEqual(FilePreview.mediaPaths(in: "本文 [資料](a.md) \u{60}src/main.rs\u{60}"), [])
+        XCTAssertEqual(FilePreview.mediaPaths(in: #"\![図](link.png) \[見本](escaped.png)"#), ["link.png"])
+        XCTAssertEqual(FilePreview.mediaPaths(in: "\u{60}\u{60} ![見本](img.png) \u{60}\u{60}"), [])
+        XCTAssertEqual(FilePreview.mediaPaths(in: "![外部](file://host/a.png)"), [])
     }
 
     func testFrameError() {

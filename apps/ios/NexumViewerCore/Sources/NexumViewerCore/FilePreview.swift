@@ -27,7 +27,14 @@ public enum FilePreview: Equatable, Sendable {
     public static func media(path: String, mimeType: String? = nil) -> Media? {
         if mimeType?.hasPrefix("video/") == true { return .video }
         if mimeType?.hasPrefix("image/") == true { return .image }
-        let ext = (path as NSString).pathExtension.lowercased()
+        guard case .file(let target) = FileLinkParser.parseLinkTarget(path) else { return nil }
+        return media(displayPath: target.displayPath)
+    }
+
+    /// 正規化済みの表示用パスからメディア種別を判定する。
+    public static func media(displayPath: String) -> Media? {
+        guard displayPath.last != "/", displayPath.last != "\\" else { return nil }
+        let ext = (displayPath.replacingOccurrences(of: "\\", with: "/") as NSString).pathExtension.lowercased()
         if videoExtensions.contains(ext) { return .video }
         if imageExtensions.contains(ext) { return .image }
         return nil
@@ -35,47 +42,47 @@ public enum FilePreview: Equatable, Sendable {
 
     /// 行全体がローカルメディア参照だけの場合に限り、本文をタイルに置き換える。
     static func mediaLine(_ line: String) -> [String]? {
-        var rest = line[...].drop(while: \.isWhitespace)
-        var paths: [String] = []
-        while !rest.isEmpty {
-            guard let match = rest.prefixMatch(of: /!?\[[^\]]*(\]\([^)]+\))|(\x60[^\x60]+\x60)/),
-                  let reference = match.1 ?? match.2,
-                  let path = mediaPaths(in: String(reference)).first else { return nil }
-            paths.append(path)
-            rest = rest[match.range.upperBound...].drop(while: \.isWhitespace)
-        }
-        return paths.isEmpty ? nil : paths
-    }
-
-    /// 会話内のローカル参照だけを対象にし、外部 URL は取得しない。
-    public static func mediaPaths(in text: String) -> [String] {
-        localPaths(in: text, mediaOnly: true)
-    }
-
-    /// Markdown リンクとインラインコードから表示対象のパスを出現順に抽出する。
-    public static func localPaths(in text: String, mediaOnly: Bool = false) -> [String] {
+        let references = FileLinkParser.references(in: line)
+        guard !references.isEmpty else { return nil }
+        var cursor = line.startIndex
         var paths: [String] = []
         var seen = Set<String>()
-        for match in text.matches(of: /\]\(\s*<?([^>)\n]+?)>?\s*\)|\x60([^\x60\n]+)\x60/) {
-            guard let value = match.1 ?? match.2 else { continue }
-            let raw = String(value)
-            let path = raw.hasPrefix("file://") ? raw : (raw.removingPercentEncoding ?? raw)
-            guard isLocal(path), seen.insert(path).inserted else { continue }
-            if media(path: path) != nil || (!mediaOnly && FileKind(path: path) != nil) { paths.append(path) }
+        for reference in references {
+            guard line[cursor..<reference.range.lowerBound].allSatisfy(\.isWhitespace),
+                  let target = reference.fileTarget(in: line), media(displayPath: target.displayPath) != nil else {
+                return nil
+            }
+            if seen.insert(target.rpcPath).inserted { paths.append(target.rpcPath) }
+            cursor = reference.range.upperBound
+        }
+        return line[cursor...].allSatisfy(\.isWhitespace) ? paths : nil
+    }
+
+    /// Markdown リンクとコードスパンからローカルメディアの RPC 用パスを出現順に返す。
+    public static func mediaPaths(in text: String) -> [String] {
+        var paths: [String] = []
+        var seen = Set<String>()
+        for line in text.split(whereSeparator: \.isNewline) {
+            let value = String(line)
+            for reference in FileLinkParser.references(in: value) {
+                guard let target = reference.fileTarget(in: value), media(displayPath: target.displayPath) != nil,
+                      seen.insert(target.rpcPath).inserted else { continue }
+                paths.append(target.rpcPath)
+            }
         }
         return paths
     }
 
-    fileprivate static let imageExtensions = ["png", "jpg", "jpeg", "gif", "webp"]
-    fileprivate static let videoExtensions = ["mp4", "mov", "m4v", "webm", "ogg", "ogv"]
-
-    private static func isLocal(_ path: String) -> Bool {
-        !path.hasPrefix("//") && !path.hasPrefix("\\\\") && (!path.contains("://") || path.hasPrefix("file://"))
-    }
+    private static let imageExtensions = ["png", "jpg", "jpeg", "gif", "webp"]
+    private static let videoExtensions = ["mp4", "mov", "m4v", "webm", "ogg", "ogv"]
 
     /// 自動取得は編集権限がある接続のローカル画像に限定する。
-    public static func canLoadThumbnail(path: String, role: PeerGroupRole?) -> Bool {
-        role == .member && isLocal(path) && imageExtensions.contains((path as NSString).pathExtension.lowercased())
+    public static func canLoadThumbnail(path: String, role: PeerGroupRole?, pathIsNormalized: Bool = false) -> Bool {
+        guard role == .member else { return false }
+        if pathIsNormalized {
+            return FileLinkParser.displayPath(forRPCPath: path).flatMap { media(displayPath: $0) } == .image
+        }
+        return media(path: path) == .image
     }
 
     public static func errorMessage(_ error: Error) -> String {
@@ -93,10 +100,14 @@ public enum FilePreview: Equatable, Sendable {
 extension PeerClient {
     /// テキストには 2 MiB の上限を適用し、バイナリだけを転送可能な範囲で取得する。
     public func filePreview(workspaceID: String, sessionID: String? = nil, path: String,
-                            peerID: String) async throws -> FilePreview {
-        let ext = (path as NSString).pathExtension.lowercased()
-        var image = FilePreview.imageExtensions.contains(ext)
-        if !image && !FilePreview.videoExtensions.contains(ext) {
+                            peerID: String, displayPath: String? = nil) async throws -> FilePreview {
+        let media = if let displayPath {
+            FilePreview.media(displayPath: displayPath)
+        } else {
+            FilePreview.media(path: path)
+        }
+        var image = media == .image
+        if media == nil {
             let file = try await readFile(workspaceID: workspaceID, sessionID: sessionID, path: path,
                                           maxBytes: 2 * 1024 * 1024, peerID: peerID)
             if !file.isBinary { return FilePreview(file) }

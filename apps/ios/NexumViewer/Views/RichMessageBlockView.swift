@@ -10,26 +10,18 @@ struct RichMessageBlockView: View {
 
     var body: some View {
         if !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            MarkdownContentView(text: item.text, groupMedia: store.canEdit, streaming: item.streaming) { paths in
+            MarkdownContentView(text: item.text, groupMedia: store.canEdit, allowLocalFiles: store.canEdit,
+                                streaming: item.streaming) { paths in
                 if store.canEdit {
-                    let media = paths.filter { FilePreview.media(path: $0) != nil }
-                    if !media.isEmpty {
-                        FlowLayout(spacing: 8) {
-                            ForEach(Array(media.enumerated()), id: \.offset) { _, path in
-                                RemoteTile(store: store, peerID: peerID, session: session,
-                                           name: (path as NSString).lastPathComponent, path: path,
-                                           kind: FileKind(path: path), bytes: nil, media: FilePreview.media(path: path))
+                    FlowLayout(spacing: 8) {
+                        ForEach(Array(paths.enumerated()), id: \.offset) { _, path in
+                            if let display = FileLinkParser.displayPath(forRPCPath: path) {
+                                let name = display.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
+                                RemoteTile(store: store, peerID: peerID, session: session, name: name ?? display,
+                                           path: path, kind: FileKind(path: display), bytes: nil,
+                                           media: FilePreview.media(displayPath: display), displayPath: display)
                                     .id(path)
                             }
-                        }
-                    }
-                    ForEach(paths.filter { FilePreview.media(path: $0) == nil }, id: \.self) { path in
-                        FilePreviewButton(store: store, peerID: peerID, workspaceID: session.workspaceID,
-                                          path: path, sessionID: session.sessionID) {
-                            let kind = FileKind(path: path)
-                            Label((path as NSString).lastPathComponent, systemImage: kind == .directory ? "folder" : "doc")
-                                .font(.caption.bold()).foregroundStyle(AppTheme.file(kind))
-                                .padding(6).background(AppTheme.surfaceElevated, in: Capsule())
                         }
                     }
                 }
@@ -62,6 +54,7 @@ private struct RemoteTile: View {
     let kind: FileKind?
     let bytes: Int?
     let media: FilePreview.Media?
+    var displayPath: String? = nil
     @State private var preview: FilePreview?
     @State private var thumbnail: UIImage?
     @State private var loading = false
@@ -92,7 +85,8 @@ private struct RemoteTile: View {
                 } label: { tile }
                 .buttonStyle(.plain)
                 .task(id: store.connected) {
-                    if media == .image, thumbnail == nil, FilePreview.canLoadThumbnail(path: path, role: store.role) {
+                    if media == .image, thumbnail == nil,
+                       FilePreview.canLoadThumbnail(path: path, role: store.role, pathIsNormalized: displayPath != nil) {
                         if let cached = Self.thumbnails.object(forKey: cacheKey(path)) {
                             thumbnail = cached
                         } else {
@@ -136,7 +130,8 @@ private struct RemoteTile: View {
         defer { loading = false }
         do {
             let result = try await store.memberClient().filePreview(workspaceID: session.workspaceID,
-                                                                     sessionID: session.sessionID, path: path, peerID: peerID)
+                                                                     sessionID: session.sessionID, path: path, peerID: peerID,
+                                                                     displayPath: displayPath)
             preview = result
             if thumbnail == nil, case .image(let data) = result,
                let image = await Task.detached(priority: .utility, operation: {
@@ -162,13 +157,13 @@ private final class ParsedMarkdown {
         case heading(Int, AttributedString), quote(AttributedString), rule
         case list(String, AttributedString), text(AttributedString)
 
-        init(_ line: String) {
+        init(_ line: String, allowLocalFiles: Bool) {
             switch MarkdownBlock.Line(line) {
-            case .heading(let level, let title): self = .heading(level, parseInline(title))
-            case .quote(let quote): self = .quote(parseInline(quote))
+            case .heading(let level, let title): self = .heading(level, parseInline(title, allowLocalFiles: allowLocalFiles))
+            case .quote(let quote): self = .quote(parseInline(quote, allowLocalFiles: allowLocalFiles))
             case .rule: self = .rule
-            case .list(let marker, let value): self = .list(marker, parseInline(value))
-            case .text(let value): self = .text(parseInline(value))
+            case .list(let marker, let value): self = .list(marker, parseInline(value, allowLocalFiles: allowLocalFiles))
+            case .text(let value): self = .text(parseInline(value, allowLocalFiles: allowLocalFiles))
             }
         }
     }
@@ -180,29 +175,29 @@ private final class ParsedMarkdown {
     }()
     let blocks: [Block]
 
-    private init(_ text: String, groupMedia: Bool, streaming: Bool) {
+    private init(_ text: String, groupMedia: Bool, allowLocalFiles: Bool, streaming: Bool) {
         blocks = MarkdownBlock.split(text, groupMedia: groupMedia, streaming: streaming).map { block in
             switch block {
             case .prose(let value):
-                return .prose(value.components(separatedBy: "\n").map(Line.init),
-                              groupMedia ? FilePreview.localPaths(in: value) : [])
+                return .prose(value.components(separatedBy: "\n").map { Line($0, allowLocalFiles: allowLocalFiles) },
+                              groupMedia ? FilePreview.mediaPaths(in: value) : [])
             case .media(let paths):
                 return .media(paths)
             case .code(let value, let language):
                 return .code(value, language)
             case .table(let table):
                 let rows = [table.headers] + table.rows
-                let paths = groupMedia ? FilePreview.localPaths(in: rows.joined().joined(separator: "\n")) : []
-                return .table(ParsedTable(rows: rows, alignments: table.alignments), paths)
+                let paths = groupMedia ? FilePreview.mediaPaths(in: rows.joined().joined(separator: "\n")) : []
+                return .table(ParsedTable(rows: rows, alignments: table.alignments, allowLocalFiles: allowLocalFiles), paths)
             }
         }
     }
 
-    static func parse(_ text: String, groupMedia: Bool, streaming: Bool) -> ParsedMarkdown {
-        if streaming { return ParsedMarkdown(text, groupMedia: groupMedia, streaming: true) }
-        let key = ((groupMedia ? "1" : "0") + text) as NSString
+    static func parse(_ text: String, groupMedia: Bool, allowLocalFiles: Bool, streaming: Bool) -> ParsedMarkdown {
+        if streaming { return ParsedMarkdown(text, groupMedia: groupMedia, allowLocalFiles: allowLocalFiles, streaming: true) }
+        let key = ((groupMedia ? "1" : "0") + (allowLocalFiles ? "1" : "0") + text) as NSString
         if let parsed = cache.object(forKey: key) { return parsed }
-        let parsed = ParsedMarkdown(text, groupMedia: groupMedia, streaming: false)
+        let parsed = ParsedMarkdown(text, groupMedia: groupMedia, allowLocalFiles: allowLocalFiles, streaming: false)
         cache.setObject(parsed, forKey: key)
         return parsed
     }
@@ -212,9 +207,9 @@ struct MarkdownContentView<References: View>: View {
     private let parsed: ParsedMarkdown
     let references: @MainActor ([String]) -> References
 
-    init(text: String, groupMedia: Bool = false, streaming: Bool = false,
+    init(text: String, groupMedia: Bool = false, allowLocalFiles: Bool = false, streaming: Bool = false,
          @ViewBuilder references: @escaping @MainActor ([String]) -> References = { _ in EmptyView() }) {
-        parsed = ParsedMarkdown.parse(text, groupMedia: groupMedia, streaming: streaming)
+        parsed = ParsedMarkdown.parse(text, groupMedia: groupMedia, allowLocalFiles: allowLocalFiles, streaming: streaming)
         self.references = references
     }
 
@@ -238,13 +233,18 @@ struct MarkdownContentView<References: View>: View {
     }
 }
 
-func inlineMarkdown(_ line: String) -> Text {
-    Text(parseInline(line))
+func inlineMarkdown(_ line: String, allowLocalFiles: Bool = false) -> some View {
+    Text(parseInline(line, allowLocalFiles: allowLocalFiles))
+        .tint(AppTheme.link)
 }
 
-private func parseInline(_ line: String) -> AttributedString {
-    let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    return (try? AttributedString(markdown: line, options: options)) ?? AttributedString(line)
+private func parseInline(_ line: String, allowLocalFiles: Bool) -> AttributedString {
+    var attributed = FileLinkParser.parseInlineMarkdown(line, allowLocalFiles: allowLocalFiles)
+    for range in attributed.runs.compactMap({ $0.link == nil ? nil : $0.range }) {
+        attributed[range].foregroundColor = AppTheme.link
+        attributed[range].underlineStyle = .single
+    }
+    return attributed
 }
 
 private struct Prose: View {
@@ -274,6 +274,7 @@ private struct Prose: View {
             }
         }
         .textSelection(.enabled)
+        .tint(AppTheme.link)
     }
 }
 
@@ -283,11 +284,15 @@ private struct ParsedTable {
     let widths: [CGFloat]
     private let rows: [[String]]
     private let parsedRows: [[AttributedString]]?
+    private let allowLocalFiles: Bool
 
-    init(rows: [[String]], alignments: [MarkdownBlock.ColumnAlignment]) {
+    init(rows: [[String]], alignments: [MarkdownBlock.ColumnAlignment], allowLocalFiles: Bool) {
         self.rows = rows
         self.alignments = alignments
-        parsedRows = rows.count <= 200 / alignments.count ? rows.map { $0.map(parseInline) } : nil
+        self.allowLocalFiles = allowLocalFiles
+        parsedRows = rows.count <= 200 / alignments.count ? rows.map { row in
+            row.map { parseInline($0, allowLocalFiles: allowLocalFiles) }
+        } : nil
 
         let headerFont = UIFont.systemFont(ofSize: 13, weight: .semibold)
         let bodyFont = UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
@@ -295,7 +300,7 @@ private struct ParsedTable {
         for (index, row) in rows.prefix(41).enumerated() {
             let font = index == 0 ? headerFont : bodyFont
             for (column, cell) in row.enumerated() {
-                let visibleText = String((parsedRows?[index][column] ?? parseInline(cell)).characters)
+                let visibleText = String((parsedRows?[index][column] ?? parseInline(cell, allowLocalFiles: allowLocalFiles)).characters)
                 let width = (visibleText as NSString).size(withAttributes: [.font: font]).width
                 widths[column] = max(widths[column], min(220, ceil(width) + 20))
             }
@@ -306,7 +311,7 @@ private struct ParsedTable {
     var rowIndices: Range<Int> { rows.indices }
 
     func cell(row: Int, column: Int) -> AttributedString {
-        parsedRows?[row][column] ?? parseInline(rows[row][column])
+        parsedRows?[row][column] ?? parseInline(rows[row][column], allowLocalFiles: allowLocalFiles)
     }
 }
 
@@ -360,6 +365,7 @@ private struct MarkdownTableView: View {
                 case .trailing: (.topTrailing, .trailing)
                 }
                 Text(table.cell(row: index, column: column))
+                    .tint(AppTheme.link)
                     .multilineTextAlignment(alignment.1)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10)

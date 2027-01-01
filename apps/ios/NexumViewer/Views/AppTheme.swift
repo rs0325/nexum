@@ -32,6 +32,7 @@ enum AppTheme {
     static let userCardBg = color(0x242425, 0xEDEDED)
     static let userCardBorder = color(0x717173, 0x9D9DA0)
 
+    static let link = color(0x60A5FA, 0x2563EB)
     static let running = color(0x3B82F6, 0x2563EB)
     static let done = color(0x22C55E, 0x16A34A)
     static let attention = color(0xF59E0B, 0xD97706)

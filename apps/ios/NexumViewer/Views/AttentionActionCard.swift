@@ -28,14 +28,15 @@ struct AttentionActionCard: View {
             Text(item.status.rawValue.capitalized)
                 .font(.caption.bold())
                 .foregroundStyle(item.status == .pending ? AppTheme.attention : AppTheme.textMuted)
-            inlineMarkdown(AttentionPayloadFormatter.displayText(item.title) ?? "要対応").font(.headline)
+            inlineMarkdown(AttentionPayloadFormatter.displayText(item.title) ?? "要対応", allowLocalFiles: store.canEdit)
+                .font(.headline)
             if details.dangerous {
                 Label("危険な操作です。内容を確認してください", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
             }
             if let description = AttentionPayloadFormatter.displayText(item.description),
                description != item.payloadJSON {
-                MarkdownContentView(text: description)
+                MarkdownContentView(text: description, allowLocalFiles: store.canEdit)
             }
             if let command = details.command { detail("コマンド", command) }
             if let path = details.path { detail("対象パス", path) }
@@ -45,6 +46,8 @@ struct AttentionActionCard: View {
                     .disabled(sending || !store.canEdit || !store.connected)
             }
         }
+        .fileLinkScope(peerID: pending.session.peerID, workspaceID: item.workspaceID,
+                       sessionID: pending.session.sessionID, allowLocalFiles: store.canEdit)
         .buttonStyle(.bordered)
         .textFieldStyle(.roundedBorder)
         .onChange(of: allowsSecret) { secret.value = "" }
@@ -91,7 +94,7 @@ struct AttentionActionCard: View {
             Button("拒否", role: .destructive) { send(.deny(reason: nil)) }
         } else {
             if let prompt = details.questions.first?.text, prompt != item.title {
-                MarkdownContentView(text: prompt)
+                MarkdownContentView(text: prompt, allowLocalFiles: store.canEdit)
                     .environment(\.isEnabled, enabled)
             }
             ForEach(item.options, id: \.optionID) { option in
@@ -107,7 +110,7 @@ struct AttentionActionCard: View {
                     }
                     .tint(checked ? AppTheme.running : nil)
                     if let note = AttentionPayloadFormatter.displayText(option.description) {
-                        MarkdownContentView(text: note).font(.caption)
+                        MarkdownContentView(text: note, allowLocalFiles: store.canEdit).font(.caption)
                             .environment(\.isEnabled, enabled)
                     }
                 }
@@ -151,7 +154,7 @@ struct AttentionActionCard: View {
     @ViewBuilder private func questions(_ details: AttentionPayloadFormatter) -> some View {
         ForEach(details.questions.indices, id: \.self) { i in
             let question = details.questions[i]
-            MarkdownContentView(text: question.text)
+            MarkdownContentView(text: question.text, allowLocalFiles: store.canEdit)
                 .environment(\.isEnabled, enabled)
             if question.multi { Text("複数選択可").font(.caption) }
             ForEach(question.options.indices, id: \.self) { j in
@@ -173,7 +176,7 @@ struct AttentionActionCard: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let note = question.optionDescriptions[j] {
-                    MarkdownContentView(text: note).font(.caption)
+                    MarkdownContentView(text: note, allowLocalFiles: store.canEdit).font(.caption)
                         .environment(\.isEnabled, enabled)
                 }
             }

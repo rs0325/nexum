@@ -68,6 +68,8 @@ struct SessionTimelineView: View {
                     .onTapGesture { dismissKeyboard() }
                 }
                 messages(timeline)
+                    .fileLinkScope(peerID: peerID, workspaceID: session.workspaceID, sessionID: session.sessionID,
+                                   allowLocalFiles: directory.canEdit)
                     .frame(minHeight: 56, maxHeight: .infinity)
             }
             if directory.canEdit {
@@ -86,6 +88,7 @@ struct SessionTimelineView: View {
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
+        .fileLinkPreviewSheet(store: directory)
         .task(id: ObjectIdentifier(timeline)) {
             if directory.connected { await timeline.refresh() }
         }
