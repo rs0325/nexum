@@ -61,6 +61,7 @@ struct ContentView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            store.handleMemoryWarning()
             clearMessageCaches()
         }
         .onChange(of: store.joined) {

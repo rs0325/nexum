@@ -46,7 +46,7 @@ public final class PeerDirectoryStore {
     public private(set) var message: String?
     public private(set) var groupName = ""
     public private(set) var ownerName = ""
-    public var role: PeerGroupRole? { group?.role }
+    public private(set) var role: PeerGroupRole?
     public private(set) var members: [PeerMemberSummary] = []
     public private(set) var workspaces: [String: [ViewerWorkspaceSummary]] = [:]
     public private(set) var sessions: [String: [ViewerSessionSummary]] = [:]
@@ -80,6 +80,7 @@ public final class PeerDirectoryStore {
         isBackgroundSuspended = true
         drafts.flushNow()
         stopSync()
+        for timeline in cachedTimelines.values { timeline.saveForBackground() }
         trimTimelineCache(inactiveLimit: 4)
         if joined, status != .revoked { status = .reconnecting(0) }
 
@@ -107,6 +108,7 @@ public final class PeerDirectoryStore {
     /// 表示中の会話を切り替え、接続済みなら同期を開始する。
     public func setActiveSession(_ key: PeerSessionID?) {
         if activeSessionKey != key {
+            cancelPrefetch()
             if let activeSessionKey { cachedTimelines[activeSessionKey]?.cancelSync() }
             activeSessionKey = key
             activeSyncEpoch = nil
@@ -122,14 +124,73 @@ public final class PeerDirectoryStore {
     }
 
     private func timelineEpoch(peerID: String) -> UInt64? {
-        guard connected, !members.contains(where: { $0.peerID == peerID && $0.status != "online" }) else { return nil }
+        guard connected, role != nil,
+              !members.contains(where: { $0.peerID == peerID && $0.status != "online" }) else { return nil }
         return connectionEpoch
     }
 
     public let drafts: ViewerDraftStore
+    let timelineCache: ViewerTimelineCacheStore
     private let client: PeerClient
     @ObservationIgnored private var cachedTimelines: [PeerSessionID: SessionTimelineStore] = [:]
     @ObservationIgnored private var timelineOrder: [PeerSessionID] = []
+    @ObservationIgnored private var prefetchTask: Task<Void, Never>?
+    @ObservationIgnored private var prefetchKey: PeerSessionID?
+    private var prefetchPending = false
+    private var timelineScopeGeneration: UInt64 = 0
+
+    public func handleMemoryWarning() {
+        cancelPrefetch()
+        trimTimelineCache(inactiveLimit: 4)
+    }
+
+    private func cancelPrefetch() {
+        prefetchPending = false
+        prefetchTask?.cancel()
+        if let prefetchKey { cachedTimelines[prefetchKey]?.cancelSync() }
+        prefetchKey = nil
+        prefetchTask = nil
+    }
+
+    private func activeTimelineSynced(_ key: PeerSessionID) {
+        guard activeSessionKey == key, cachedTimelines[key]?.sending == false else { return }
+        prefetchPending = true
+        startPrefetchIfReady()
+    }
+
+    private func startPrefetchIfReady() {
+        guard prefetchPending, prefetchTask == nil, connected, let activeSessionKey else { return }
+        var candidates: [(key: PeerSessionID, rank: (Int, Int64, String, String))] = []
+        for pc in onlinePCs {
+            for session in sessions[pc.peerID] ?? [] {
+                let key = PeerSessionID(peerID: pc.peerID, sessionID: session.sessionID)
+                guard key != activeSessionKey else { continue }
+                let priority = session.status == "running" ? 1 : 0
+                let rank = (priority, session.updatedAtMs, key.peerID, key.sessionID)
+                candidates.append((key, rank))
+            }
+        }
+        guard !candidates.isEmpty else { return }
+        candidates.sort { $0.rank > $1.rank }
+        prefetchPending = false
+        let keys: [PeerSessionID] = candidates.prefix(3).map { $0.key }
+        prefetchTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            for key in keys {
+                guard !Task.isCancelled else { return }
+                guard self.isPeerOnline(key.peerID),
+                      let session = self.sessions[key.peerID]?.first(where: { $0.sessionID == key.sessionID }) else { continue }
+                if let cached = self.timelineCache.load(peerID: key.peerID, sessionID: key.sessionID),
+                   cached.serverUpdatedAtMs >= session.updatedAtMs { continue }
+                self.prefetchKey = key
+                let timeline = self.openTimeline(peerID: key.peerID, sessionID: key.sessionID)
+                if let task = timeline.startRefresh(priority: .utility) { await task.value }
+            }
+            guard !Task.isCancelled else { return }
+            self.prefetchKey = nil
+            self.prefetchTask = nil
+        }
+    }
 
     public var canEdit: Bool { role == .member }
 
@@ -322,9 +383,12 @@ public final class PeerDirectoryStore {
     }
 
     private func removeSession(_ key: PeerSessionID) {
+        if prefetchKey == key { cancelPrefetch() }
+        if activeSessionKey == key { setActiveSession(nil) }
         sessions[key.peerID]?.removeAll { $0.sessionID == key.sessionID }
         drafts.removeSessionDraft(key: key)
-        cachedTimelines.removeValue(forKey: key)?.cancelSync()
+        timelineCache.remove(peerID: key.peerID, sessionID: key.sessionID)
+        cachedTimelines.removeValue(forKey: key)?.invalidate()
         timelineOrder.removeAll { $0 == key }
     }
 
@@ -336,12 +400,23 @@ public final class PeerDirectoryStore {
             timelineOrder.append(key)
         }
         if let cached = cachedTimelines[key] { return cached }
+        let generation = timelineScopeGeneration
         let store = SessionTimelineStore(peerID: peerID, sessionID: sessionID, currentEpoch: { [weak self] in
-            self?.timelineEpoch(peerID: peerID)
-        }, retryNanoseconds: timelineRetryNanoseconds) { [client] before, after in
+            guard let self, self.timelineScopeGeneration == generation else { return nil }
+            if self.prefetchKey == key, !self.isPeerOnline(peerID) { return nil }
+            return self.timelineEpoch(peerID: peerID)
+        }, retryNanoseconds: timelineRetryNanoseconds, serverUpdatedAtMs: { [weak self] in
+            self?.sessions[peerID]?.first { $0.sessionID == sessionID }?.updatedAtMs ?? .min
+        }, onSubmit: { [weak self] in
+            self?.cancelPrefetch()
+        }, onSynced: { [weak self] in
+            self?.activeTimelineSynced(key)
+        }) { [weak self, client] before, after in
             try await client.sessionEvents(targetPeerId: peerID, sessionId: sessionID,
+                                           tailItems: self?.prefetchKey == key ? 2 : 8,
                                            beforeSeqId: before, afterSeqId: after)
         }
+        if group != nil { attachTimelineCache(store, key: key) }
         cachedTimelines[key] = store
         trimTimelineCache(inactiveLimit: isBackgroundSuspended ? 4 : (activeSessionKey == nil ? 20 : 19))
         return store
@@ -351,6 +426,7 @@ public final class PeerDirectoryStore {
         let inactive = timelineOrder.filter { $0 != activeSessionKey }
         for key in inactive.dropLast(inactiveLimit) {
             cachedTimelines.removeValue(forKey: key)?.cancelSync()
+            timelineCache.stopWriting(peerID: key.peerID, sessionID: key.sessionID)
             timelineOrder.removeAll { $0 == key }
         }
     }
@@ -371,10 +447,12 @@ public final class PeerDirectoryStore {
     private let timelineRetryNanoseconds: [UInt64]
 
     public init(client: PeerClient, drafts: ViewerDraftStore = ViewerDraftStore(),
+                cacheDirectory: URL? = nil,
                 snapshotFallbackNanoseconds: UInt64 = 400_000_000,
                 timelineRetryNanoseconds: [UInt64] = [600_000_000, 1_500_000_000]) {
         self.client = client
         self.drafts = drafts
+        timelineCache = ViewerTimelineCacheStore(cacheDirectory: cacheDirectory)
         self.snapshotFallbackNanoseconds = snapshotFallbackNanoseconds
         self.timelineRetryNanoseconds = timelineRetryNanoseconds
     }
@@ -417,6 +495,9 @@ public final class PeerDirectoryStore {
     private func start(_ saved: PeerConnection) async {
         drafts.configure(groupID: saved.groupID, selfPeerID: saved.peerID)
         group = saved
+        role = saved.role
+        configureTimelineCache(saved, role: saved.role)
+        for (key, timeline) in cachedTimelines { attachTimelineCache(timeline, key: key) }
         setMembers(members)
         groupName = saved.groupName ?? ""
         ownerName = saved.ownerDisplayName ?? ""
@@ -456,6 +537,7 @@ public final class PeerDirectoryStore {
     }
 
     private func stopSync() {
+        cancelPrefetch()
         for request in requests.values { request.task.cancel() }
         requests.removeAll()
         for watch in snapshotWatches.values { watch.cancel() }
@@ -482,15 +564,15 @@ public final class PeerDirectoryStore {
 
     private func reset() {
         stopSync()
+        clearTimelineCache()
         activeSessionKey = nil
         confirmedSessionDirectories.removeAll()
         snapshotChanges.removeAll()
         validSnapshots.removeAll()
         attemptedFallbacks.removeAll()
         pendingManualRefresh = false
-        cachedTimelines.removeAll()
-        timelineOrder.removeAll()
         group = nil
+        role = nil
         message = nil
         status = .unjoined
         groupName = ""
@@ -506,6 +588,26 @@ public final class PeerDirectoryStore {
         inboxHistoryVisible = false
         requests = [:]
         sessionChanges = [:]
+    }
+
+    private func clearTimelineCache() {
+        cancelPrefetch()
+        timelineScopeGeneration &+= 1
+        timelineCache.clearAll()
+        for timeline in cachedTimelines.values { timeline.invalidate() }
+        cachedTimelines.removeAll()
+        timelineOrder.removeAll()
+        activeSyncEpoch = nil
+    }
+
+    private func configureTimelineCache(_ connection: PeerConnection, role: PeerGroupRole) {
+        if case .unknown = role { return }
+        timelineCache.configure(groupID: connection.groupID, selfPeerID: connection.peerID, role: role)
+    }
+
+    private func attachTimelineCache(_ timeline: SessionTimelineStore, key: PeerSessionID) {
+        timeline.attachCache(snapshot: timelineCache.load(peerID: key.peerID, sessionID: key.sessionID),
+                             write: timelineCache.writer(peerID: key.peerID, sessionID: key.sessionID))
     }
 
     private func fail(_ error: any Error) {
@@ -532,6 +634,7 @@ public final class PeerDirectoryStore {
         if isBackgroundSuspended {
             switch update {
             case .members, .ended(.revoked), .ended(.revocationFailed): break
+            case .frame(let frame) where frame.kind == "members_sync": break
             default: return
             }
         }
@@ -554,8 +657,10 @@ public final class PeerDirectoryStore {
         case .ended(let state):
             switch state {
             case .revocationFailed:
-                setMembers([])
                 status = .error
+                clearTimelineCache()
+                role = nil
+                setMembers([])
                 message = "失効した資格情報を削除できませんでした。離脱を再試行してください。"
             case .revoked:
                 drafts.clearAllAndDeleteStorage()
@@ -576,6 +681,18 @@ public final class PeerDirectoryStore {
     }
 
     private func setMembers(_ list: [PeerMemberSummary]) {
+        if let group, let own = list.first(where: { $0.peerID == group.peerID }) {
+            if own.status == "revoked" {
+                clearTimelineCache()
+                role = nil
+                status = .revoked
+                message = Self.explanation(PeerClientError.revoked)
+            } else if own.role != role {
+                clearTimelineCache()
+                role = own.role
+                configureTimelineCache(group, role: own.role)
+            }
+        }
         members = list.filter { ($0.role == .owner || $0.role == .member) && $0.status != "revoked" && $0.clientOnly != true && $0.peerID != group?.peerID }
         if let owner = members.first(where: { $0.role == .owner }) { ownerName = owner.displayName }
         let ids = Set(members.map(\.peerID))
@@ -655,6 +772,7 @@ public final class PeerDirectoryStore {
                 }
             }
             if activeSessionKey?.peerID == id { syncActiveSession() }
+            startPrefetchIfReady()
         case "local_event":
             guard case .object(let event) = fields["event"] else { return }
             switch event["event_kind"]?.string {
@@ -799,6 +917,7 @@ public final class PeerDirectoryStore {
                 guard sessionChanges[peerID] == version else { continue }
                 sessions[peerID] = items
                 confirmedSessionDirectories.insert(peerID)
+                startPrefetchIfReady()
                 return
             }
         } catch {

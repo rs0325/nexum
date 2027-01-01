@@ -17,7 +17,7 @@ public struct TimelineAttachment: Equatable {
 }
 
 public struct TimelineTool: Equatable {
-    public enum Status { case running, completed, error }
+    public enum Status: String, Codable, Sendable { case running, completed, error }
     public let callID: String
     public let arguments: String
     public fileprivate(set) var status = Status.running
@@ -30,7 +30,7 @@ public struct TimelineTool: Equatable {
 }
 
 public struct TimelineItem: Identifiable, Equatable {
-    public enum Kind { case user, assistant, thought, tool, notice, error }
+    public enum Kind: String, Codable, Sendable { case user, assistant, thought, tool, notice, error }
     public let id: String
     public let kind: Kind
     public let turnID: String?
@@ -38,6 +38,7 @@ public struct TimelineItem: Identifiable, Equatable {
     public fileprivate(set) var streaming = false
     public fileprivate(set) var attachments: [TimelineAttachment] = []
     public fileprivate(set) var tool: TimelineTool?
+    public fileprivate(set) var createdAtMs: Int64?
     public var isWork: Bool { kind == .thought || kind == .tool }
 }
 
@@ -59,12 +60,13 @@ public final class SessionTimelineStore {
     public private(set) var revision = 0
     public private(set) var pendingPrompt: String?
     private var pendingSequence: UInt64?
-    private var sending = false
+    private(set) var sending = false
 
     /// 仮表示は履歴の外に置き、応答より先に配信されたメッセージも照合する。
     /// send は送信または途中介入で受理されたユーザーメッセージの accepted_seq_id を返す。
     public func submit(_ preview: String, send: () async throws -> UInt64) async throws {
         guard !sending else { throw PeerClientError.invalidResponse }
+        onSubmit()
         sending = true
         pendingPrompt = preview
         defer {
@@ -94,9 +96,12 @@ public final class SessionTimelineStore {
     private static let maxOlderChunkAttempts = 8
     private var before: UInt64?
     private var history: [ViewerAgentEvent] = []
+    private var restoredBase: [TimelineItem] = []
+    private var restoredSeqID: UInt64?
     private var live: [LiveEvent] = []
     private var syncedSeqID: UInt64?
     private var lastLiveSeqID: UInt64?
+    private var stagedSeqID: UInt64?
     private struct CallKey: Hashable {
         let turn: String?
         let call: String
@@ -104,6 +109,13 @@ public final class SessionTimelineStore {
     private var calls: [CallKey: Int] = [:]
     private var streamingIndices: [Int] = []
     private var loaded = false
+    private var restoredDisplay = false
+    private var invalidated = false
+    private var savedServerUpdatedAtMs: Int64 = .min
+    private let serverUpdatedAtMs: @MainActor () -> Int64
+    private var writeSnapshot: (@MainActor (CachedTimelineSnapshot) -> Void)?
+    private let onSubmit: @MainActor () -> Void
+    private let onSynced: @MainActor () -> Void
     private let currentEpoch: @MainActor () -> UInt64?
     private let retryNanoseconds: [UInt64]
     @ObservationIgnored private var refreshTask: (epoch: UInt64, task: Task<Void, Never>)?
@@ -112,12 +124,39 @@ public final class SessionTimelineStore {
 
     init(peerID: String, sessionID: String, currentEpoch: @escaping @MainActor () -> UInt64? = { 0 },
          retryNanoseconds: [UInt64] = [600_000_000, 1_500_000_000],
+         snapshot: CachedTimelineSnapshot? = nil,
+         serverUpdatedAtMs: @escaping @MainActor () -> Int64 = { .min },
+         writeSnapshot: (@MainActor (CachedTimelineSnapshot) -> Void)? = nil,
+         onSubmit: @escaping @MainActor () -> Void = {},
+         onSynced: @escaping @MainActor () -> Void = {},
          fetch: @escaping @MainActor (UInt64?, UInt64?) async throws -> ViewerSessionEventsResult) {
         self.peerID = peerID
         self.sessionID = sessionID
         self.currentEpoch = currentEpoch
         self.retryNanoseconds = Array(retryNanoseconds.prefix(2))
         self.fetch = fetch
+        self.serverUpdatedAtMs = serverUpdatedAtMs
+        self.onSubmit = onSubmit
+        self.onSynced = onSynced
+        attachCache(snapshot: snapshot, write: writeSnapshot)
+    }
+
+    func attachCache(snapshot: CachedTimelineSnapshot?, write: (@MainActor (CachedTimelineSnapshot) -> Void)?) {
+        writeSnapshot = write
+        if let snapshot {
+            items = snapshot.items.map(Self.restoreItem)
+            restoredDisplay = !items.isEmpty
+            if snapshot.isCompleteTail, let seq = snapshot.syncedAfterSeqID, seq > 0 {
+                syncedSeqID = UInt64(seq)
+                if snapshot.hasMore { before = snapshot.beforeSeqID.flatMap { UInt64(exactly: $0) } }
+                restoredBase = items
+                restoredSeqID = syncedSeqID
+                savedServerUpdatedAtMs = snapshot.serverUpdatedAtMs
+                loaded = true
+                indexRestoredItems(from: 0)
+            }
+            updateRows()
+        }
     }
 
     /// 最後に保存を確認したイベント以降を取り直す。取得中は同じ処理の完了を待つ。
@@ -136,15 +175,15 @@ public final class SessionTimelineStore {
     }
 
     @discardableResult
-    func startRefresh() -> Task<Void, Never>? {
-        guard let epoch = currentEpoch() else { return nil }
+    func startRefresh(priority: TaskPriority? = nil) -> Task<Void, Never>? {
+        guard !invalidated, let epoch = currentEpoch() else { return nil }
         if let refreshTask {
             if refreshTask.epoch == epoch, !refreshTask.task.isCancelled { return refreshTask.task }
             cancelSync()
         }
         let generation = syncGeneration
         let older = olderTask
-        let task = Task { @MainActor in
+        let task = Task(priority: priority) { @MainActor in
             defer {
                 if self.syncGeneration == generation {
                     self.refreshTask = nil
@@ -160,6 +199,7 @@ public final class SessionTimelineStore {
             while self.canApply(epoch) {
                 do {
                     try await self.load(older: false, epoch: epoch)
+                    self.onSynced()
                     return
                 } catch {
                     guard self.canApply(epoch), !(error is CancellationError) else { return }
@@ -187,9 +227,30 @@ public final class SessionTimelineStore {
         isLoadingOlder = false
     }
 
+    func invalidate() {
+        cancelSync()
+        invalidated = true
+        writeSnapshot = nil
+        items.removeAll()
+        rows.removeAll()
+        history.removeAll()
+        live.removeAll()
+        restoredBase.removeAll()
+        calls.removeAll()
+        streamingIndices.removeAll()
+        before = nil
+        pendingPrompt = nil
+    }
+
+    func saveForBackground() {
+        if !items.isEmpty, stagedSeqID != nil || (!live.isEmpty && (loaded || !restoredDisplay)) {
+            saveSnapshot(complete: false)
+        }
+    }
+
     /// 既読範囲の直前のチャンクを追加する。取得中の重複要求は無視する。
     public func loadOlder() async {
-        guard hasMore, olderTask == nil, refreshTask == nil, !Task.isCancelled,
+        guard !invalidated, hasMore, olderTask == nil, refreshTask == nil, !Task.isCancelled,
               let epoch = currentEpoch() else { return }
         let generation = syncGeneration
         isLoadingOlder = true
@@ -216,7 +277,7 @@ public final class SessionTimelineStore {
     }
 
     private func canApply(_ epoch: UInt64) -> Bool {
-        !Task.isCancelled && currentEpoch() == epoch
+        !invalidated && !Task.isCancelled && currentEpoch() == epoch
     }
 
     private static func isRetryable(_ error: any Error) -> Bool {
@@ -245,8 +306,11 @@ public final class SessionTimelineStore {
         let start = live.count
         var cursor: UInt64?
         var batch: [ViewerAgentEvent] = []
+        let baseCursor = syncedSeqID
         var latestCursor = syncedSeqID ?? history.last?.seqID
         let tail: Bool
+        let serverVersion = serverUpdatedAtMs()
+        let previousServerVersion = savedServerUpdatedAtMs
 
         if older {
             tail = true
@@ -276,16 +340,30 @@ public final class SessionTimelineStore {
             }
         } else {
             var after = latestCursor
+            var didStage = false
             tail = after == nil
             repeat {
                 let page = try await fetchPage(nil, after, epoch: epoch)
                 if after == nil, (page.olderItemCount ?? 0) > 0 {
                     cursor = page.oldestSeqID
                 }
-                let events = page.events.filter { $0.sessionID == sessionID }
+                let events = page.events.filter { event in
+                    event.sessionID == sessionID && (baseCursor.map { event.seqID > $0 } ?? true)
+                }
                 batch += events
                 if let pageEnd = page.nextAfterSeqID ?? events.last?.seqID {
                     latestCursor = max(latestCursor ?? 0, pageEnd)
+                }
+                if page.hasMore, !loaded, !restoredDisplay, !didStage, !batch.isEmpty {
+                    stagedSeqID = latestCursor
+                    rebuild(with: batch.sorted { $0.seqID < $1.seqID })
+                    updateRows()
+                    if !items.isEmpty {
+                        didStage = true
+                        isLoading = false
+                        isResyncing = true
+                    }
+                    revision += 1
                 }
                 // has_more は同一範囲の後続ページ。過去ターンの有無は older_item_count が示す。
                 guard page.hasMore else { break }
@@ -297,8 +375,12 @@ public final class SessionTimelineStore {
         }
 
         if tail { before = cursor }
-        var seen = batch.isEmpty ? Set<UInt64>() : Set(history.map(\.seqID))
+        stagedSeqID = nil
+        let wasLoaded = loaded
+        var seen = older && !batch.isEmpty ? Set(history.map(\.seqID)) : Set<UInt64>()
         let added = batch.sorted { $0.seqID < $1.seqID }.filter { seen.insert($0.seqID).inserted }
+        let hadLive = !live.isEmpty
+        var liveUnchanged = false
         if older {
             history.insert(contentsOf: added, at: 0)
         } else {
@@ -310,19 +392,92 @@ public final class SessionTimelineStore {
             syncedSeqID = latestCursor
             let previous = live
             reconcileLive(added: added, legacyDropCount: start)
-            if loaded && added.isEmpty && live == previous {
-                revision += 1
-                return
-            }
+            liveUnchanged = live == previous
+            if serverVersion != .min { savedServerUpdatedAtMs = serverVersion }
         }
         loaded = true
+        if !older, wasLoaded, added.isEmpty, liveUnchanged, hadLive, previousServerVersion == savedServerUpdatedAtMs {
+            revision += 1
+            return
+        }
+        if !older, wasLoaded, !hadLive {
+            for row in added { append(row.event, id: "s\(row.seqID)", createdAtMs: row.createdAtMs) }
+        } else {
+            rebuild(with: history, includeLive: false)
+        }
+        saveSnapshot(complete: true)
+        if older || !wasLoaded || hadLive || !added.isEmpty {
+            appendLive()
+            updateRows()
+        }
+        if !older { revision += 1 }
+    }
+
+    private func rebuild(with events: [ViewerAgentEvent], includeLive: Bool = true) {
         calls.removeAll()
         streamingIndices.removeAll()
         items.removeAll(keepingCapacity: true)
-        for row in history { append(row.event, id: "s\(row.seqID)") }
-        for (index, entry) in live.enumerated() { append(entry.event, id: "l\(index)") }
-        updateRows()
-        if !older { revision += 1 }
+        var seen: Set<UInt64> = []
+        let restoredIndex = events.firstIndex { $0.seqID > (restoredSeqID ?? 0) } ?? events.endIndex
+        for row in events[..<restoredIndex] where seen.insert(row.seqID).inserted {
+            append(row.event, id: "s\(row.seqID)", createdAtMs: row.createdAtMs)
+        }
+        let restoredStart = items.count
+        items += restoredBase
+        indexRestoredItems(from: restoredStart)
+        for row in events[restoredIndex...] where seen.insert(row.seqID).inserted {
+            append(row.event, id: "s\(row.seqID)", createdAtMs: row.createdAtMs)
+        }
+        if includeLive { appendLive() }
+    }
+
+    private func indexRestoredItems(from start: Int) {
+        for index in start..<items.count {
+            let item = items[index]
+            if let call = item.tool?.callID { calls[CallKey(turn: item.turnID, call: call)] = index }
+            if item.streaming { streamingIndices.append(index) }
+        }
+    }
+
+    private func appendLive() {
+        for (index, entry) in live.enumerated() where !coveredByStagedPage(entry.seqID) {
+            append(entry.event, id: "l\(index)")
+        }
+    }
+
+    private func coveredByStagedPage(_ seqID: UInt64?) -> Bool {
+        guard let stagedSeqID, let seqID else { return false }
+        return seqID <= stagedSeqID
+    }
+
+    private nonisolated static func restoreItem(_ cached: CachedTimelineItem) -> TimelineItem {
+        let attachments = cached.attachments.map {
+            TimelineAttachment(name: $0.name, path: $0.path, kind: $0.kind, byteLength: $0.byteLength, mimeType: $0.mimeType)
+        }
+        let tool = cached.callID.flatMap { id in
+            cached.status.map { TimelineTool(callID: id, arguments: "", status: $0) }
+        }
+        return TimelineItem(id: cached.id, kind: cached.kind, turnID: cached.turnID, text: cached.text,
+                            streaming: cached.streaming, attachments: attachments, tool: tool, createdAtMs: cached.createdAtMs)
+    }
+
+    private func saveSnapshot(complete: Bool) {
+        guard !invalidated, let writeSnapshot else { return }
+        let snapshot = items.map { item in
+            let attachments = item.attachments.map {
+                CachedTimelineAttachment(name: $0.name, path: $0.path, kind: $0.kind,
+                                         byteLength: $0.byteLength, mimeType: $0.mimeType)
+            }
+            return CachedTimelineItem(id: item.id, kind: item.kind, turnID: item.turnID, text: item.text,
+                                      streaming: item.streaming, createdAtMs: item.createdAtMs, attachments: attachments,
+                                      callID: item.tool?.callID, status: item.tool?.status)
+        }
+        let after = syncedSeqID.flatMap { Int64(exactly: $0) }
+        let before = before.flatMap { Int64(exactly: $0) }
+        writeSnapshot(CachedTimelineSnapshot(items: snapshot, syncedAfterSeqID: after, beforeSeqID: before,
+                                             hasMore: hasMore, isCompleteTail: complete && after != nil && (!hasMore || before != nil),
+                                             serverUpdatedAtMs: savedServerUpdatedAtMs,
+                                             cachedAtMs: Int64(Date().timeIntervalSince1970 * 1_000)))
     }
 
     private func reconcileLive(added: [ViewerAgentEvent], legacyDropCount: Int) {
@@ -377,7 +532,7 @@ public final class SessionTimelineStore {
     }
 
     func receive(_ frame: PeerWireFrame) {
-        guard frame.kind == "local_event", frame.fields["peer_id"]?.string == peerID,
+        guard !invalidated, frame.kind == "local_event", frame.fields["peer_id"]?.string == peerID,
               case .object(let payload) = frame.fields["event"],
               payload["event_kind"]?.string == "agent_event", payload["session_id"]?.string == sessionID,
               let event = payload["event"] else { return }
@@ -388,9 +543,15 @@ public final class SessionTimelineStore {
             lastLiveSeqID = seqID
         }
         confirm(event, sequence: seqID)
-        append(event, id: "l\(live.count)")
-        updateRows()
+        if (loaded || !restoredDisplay), !coveredByStagedPage(seqID) {
+            append(event, id: "l\(live.count)")
+            updateRows()
+        }
         live.append(LiveEvent(seqID: seqID, event: event))
+        if !items.isEmpty, loaded || !restoredDisplay, case .object(let fields) = event,
+           let kind = fields["kind"]?.string, kind == "turn_finished" || kind == "session_error" {
+            saveSnapshot(complete: false)
+        }
         revision += 1
     }
 
@@ -420,12 +581,13 @@ public final class SessionTimelineStore {
         }
     }
 
-    private func append(_ event: PeerJSON, id: String) {
+    private func append(_ event: PeerJSON, id: String, createdAtMs: Int64? = nil) {
         guard case .object(let fields) = event, let kind = fields["kind"]?.string else { return }
         let turn = fields["turn_id"]?.string
         func add(_ type: TimelineItem.Kind, _ text: String, streaming: Bool = false) {
             if streaming { streamingIndices.append(items.count) }
-            items.append(TimelineItem(id: id, kind: type, turnID: turn, text: text, streaming: streaming))
+            items.append(TimelineItem(id: id, kind: type, turnID: turn, text: text,
+                                      streaming: streaming, createdAtMs: createdAtMs))
         }
         switch kind {
         case "user_message":

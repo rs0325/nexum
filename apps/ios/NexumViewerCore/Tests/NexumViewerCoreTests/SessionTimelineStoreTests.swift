@@ -28,6 +28,114 @@ final class SessionTimelineStoreTests: XCTestCase {
         .object(["kind": .string("text_delta"), "turn_id": .string("turn-001"), "delta": .string(text)])
     }
 
+    func testRestoredTimelineIsReadableOfflineWithoutLoading() async {
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001", currentEpoch: { nil },
+                                         snapshot: timelineSnapshot()) { _, _ in
+            XCTFail("オフライン中に履歴を要求した")
+            return ViewerSessionEventsResult(events: [], hasMore: false)
+        }
+        XCTAssertEqual(store.rows.first?.first.text, "保存済み")
+        XCTAssertFalse(store.isLoading)
+        await store.refresh()
+        XCTAssertEqual(store.items.map(\.text), ["保存済み"])
+        XCTAssertFalse(store.isLoading)
+    }
+
+    func testCompleteCacheMergesDeltaAndDeduplicatesLiveEvents() async {
+        let incoming = delta("続き")
+        let event = ViewerAgentEvent(seqID: 11, sessionID: "sess-001", turnID: "turn-001",
+                                     event: incoming, createdAtMs: 2)
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001", snapshot: timelineSnapshot()) { before, after in
+            XCTAssertNil(before)
+            XCTAssertEqual(after, 10)
+            return ViewerSessionEventsResult(events: [event], hasMore: false)
+        }
+        store.receive(frame(delta("重複"), seqID: 10))
+        store.receive(frame(incoming, seqID: 11))
+        XCTAssertEqual(store.items.map(\.text), ["保存済み続き"])
+        await store.refresh()
+        store.receive(frame(incoming, seqID: 11))
+        XCTAssertEqual(store.items.map(\.text), ["保存済み続き"])
+        XCTAssertEqual(store.items.map(\.id), ["s10"])
+        XCTAssertTrue(store.hasMore)
+    }
+
+    func testOlderPageIsPrependedToRestoredHistory() async {
+        let older = ViewerAgentEvent(seqID: 4, sessionID: "sess-001", turnID: nil,
+                                     event: .object(["kind": .string("user_message"), "content": .string("過去の履歴")]),
+                                     createdAtMs: 0)
+        let newer = ViewerAgentEvent(seqID: 11, sessionID: "sess-001", turnID: "turn-001",
+                                     event: delta("続き"), createdAtMs: 2)
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001", snapshot: timelineSnapshot()) { before, after in
+            if before != nil {
+                XCTAssertEqual(before, 5)
+                XCTAssertNil(after)
+                return ViewerSessionEventsResult(events: [older], hasMore: false)
+            }
+            XCTAssertEqual(after, 10)
+            return ViewerSessionEventsResult(events: [newer], hasMore: false)
+        }
+        store.receive(frame(delta("続き"), seqID: 11))
+        await store.loadOlder()
+        XCTAssertEqual(store.items.map(\.text), ["過去の履歴", "保存済み続き"])
+        await store.refresh()
+        XCTAssertEqual(store.items.map(\.text), ["過去の履歴", "保存済み続き"])
+        XCTAssertEqual(store.items.map(\.id), ["s4", "s10"])
+    }
+
+    func testTruncatedCacheRemainsVisibleUntilOfficialTailArrives() async throws {
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        var requested = false
+        let event = ViewerAgentEvent(seqID: 20, sessionID: "sess-001", turnID: "turn-001",
+                                     event: delta("正式な履歴"), createdAtMs: 2)
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001",
+                                         snapshot: timelineSnapshot(complete: false)) { before, after in
+            XCTAssertNil(before)
+            XCTAssertNil(after)
+            requested = true
+            for await _ in release.stream { break }
+            return ViewerSessionEventsResult(events: [event], hasMore: false)
+        }
+        let refresh = Task { await store.refresh() }
+        try await waitForCondition { requested }
+        XCTAssertFalse(store.isLoading)
+        XCTAssertTrue(store.isResyncing)
+        XCTAssertEqual(store.items.map(\.text), ["保存済み"])
+        release.continuation.finish()
+        await refresh.value
+        XCTAssertEqual(store.items.map(\.text), ["正式な履歴"])
+        XCTAssertFalse(store.isResyncing)
+    }
+
+    func testFirstPageIsShownWhileNextPageIsPending() async throws {
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        var requested = false
+        let first = ViewerAgentEvent(seqID: 10, sessionID: "sess-001", turnID: "turn-001",
+                                     event: delta("先頭"), createdAtMs: 1)
+        let second = ViewerAgentEvent(seqID: 11, sessionID: "sess-001", turnID: "turn-001",
+                                      event: delta("後続"), createdAtMs: 2)
+        var saved: [CachedTimelineSnapshot] = []
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001", writeSnapshot: { saved.append($0) }) { _, after in
+            if after == nil { return ViewerSessionEventsResult(events: [first], hasMore: true) }
+            XCTAssertEqual(after, 10)
+            requested = true
+            for await _ in release.stream { break }
+            return ViewerSessionEventsResult(events: [second], hasMore: false)
+        }
+        let refresh = Task { await store.refresh() }
+        try await waitForCondition { requested }
+        XCTAssertEqual(store.items.map(\.text), ["先頭"])
+        XCTAssertFalse(store.isLoading)
+        XCTAssertTrue(saved.isEmpty)
+        release.continuation.finish()
+        await refresh.value
+        XCTAssertEqual(store.items.map(\.text), ["先頭後続"])
+        XCTAssertEqual(saved.last?.syncedAfterSeqID, 11)
+        XCTAssertEqual(saved.last?.isCompleteTail, true)
+    }
+
     func testSessionEventsFromPeerJSON() throws {
         let event = delta("受信")
         var row: [String: PeerJSON] = [
