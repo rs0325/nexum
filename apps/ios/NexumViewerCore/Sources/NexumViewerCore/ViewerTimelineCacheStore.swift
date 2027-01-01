@@ -161,13 +161,15 @@ public final class ViewerTimelineCacheStore {
     private func prune(in directory: URL) {
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
         let scopes = (try? files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        let entries = scopes.flatMap { (try? files.contentsOfDirectory(at: $0, includingPropertiesForKeys: Array(keys))) ?? [] }
-            .compactMap { url -> (url: URL, date: Date, size: Int)? in
-                guard url.pathExtension == "json", let values = try? url.resourceValues(forKeys: keys),
-                      values.isRegularFile == true, let size = values.fileSize else { return nil }
-                return (url, values.contentModificationDate ?? .distantPast, size)
-            }
-            .sorted { ($0.date, $0.url.path) < ($1.date, $1.url.path) }
+        let urls: [URL] = scopes.flatMap { scope in
+            (try? files.contentsOfDirectory(at: scope, includingPropertiesForKeys: Array(keys))) ?? []
+        }
+        var entries: [(url: URL, date: Date, size: Int)] = urls.compactMap { url in
+            guard url.pathExtension == "json", let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, let size = values.fileSize else { return nil }
+            return (url, values.contentModificationDate ?? .distantPast, size)
+        }
+        entries.sort { ($0.date, $0.url.path) < ($1.date, $1.url.path) }
         var bytes = entries.reduce(0) { $0 + $1.size }
         var count = entries.count
         for entry in entries where count > 20 || bytes > Self.totalLimit {

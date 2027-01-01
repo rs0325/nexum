@@ -160,18 +160,20 @@ public final class PeerDirectoryStore {
 
     private func startPrefetchIfReady() {
         guard prefetchPending, prefetchTask == nil, connected, let activeSessionKey else { return }
-        let candidates = onlinePCs.flatMap { pc in
-            (sessions[pc.peerID] ?? []).map { session in
-                (key: PeerSessionID(peerID: pc.peerID, sessionID: session.sessionID), session: session)
+        var candidates: [(key: PeerSessionID, rank: (Int, Int64, String, String))] = []
+        for pc in onlinePCs {
+            for session in sessions[pc.peerID] ?? [] {
+                let key = PeerSessionID(peerID: pc.peerID, sessionID: session.sessionID)
+                guard key != activeSessionKey else { continue }
+                let priority = session.status == "running" ? 1 : 0
+                let rank = (priority, session.updatedAtMs, key.peerID, key.sessionID)
+                candidates.append((key, rank))
             }
-        }.filter { $0.key != activeSessionKey }
-            .sorted {
-                ($0.session.status == "running" ? 1 : 0, $0.session.updatedAtMs, $0.key.peerID, $0.key.sessionID) >
-                ($1.session.status == "running" ? 1 : 0, $1.session.updatedAtMs, $1.key.peerID, $1.key.sessionID)
-            }
+        }
         guard !candidates.isEmpty else { return }
+        candidates.sort { $0.rank > $1.rank }
         prefetchPending = false
-        let keys = candidates.prefix(3).map(\.key)
+        let keys: [PeerSessionID] = candidates.prefix(3).map { $0.key }
         prefetchTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             for key in keys {
