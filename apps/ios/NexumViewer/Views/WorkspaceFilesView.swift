@@ -7,6 +7,7 @@ struct WorkspaceFilesView: View {
     let workspaceID: String
     var sessionID: String? = nil
     var initialPath: String? = nil
+    var initialListing: FsListDirResult? = nil
     @State private var filter = ""
     @State private var revision = 0
 
@@ -14,7 +15,7 @@ struct WorkspaceFilesView: View {
         if store.canEdit {
             List {
                 Directory(store: store, peerID: peerID, workspaceID: workspaceID, sessionID: sessionID,
-                          path: initialPath, filter: filter)
+                          path: initialPath, filter: filter, initialListing: revision == 0 ? initialListing : nil)
                     .id(revision)
             }
             .listStyle(.plain)
@@ -34,6 +35,7 @@ private struct Directory: View {
     let sessionID: String?
     let path: String?
     let filter: String
+    var initialListing: FsListDirResult? = nil
     @State private var listing: FsListDirResult?
     @State private var expanded: Set<String> = []
     @State private var failure: String?
@@ -41,7 +43,7 @@ private struct Directory: View {
     var body: some View {
         Group {
             if let failure { Text(failure).foregroundStyle(AppTheme.error) }
-            else if let listing {
+            else if let listing = listing ?? initialListing {
                 if listing.truncated { Text("一覧の一部のみ表示しています。").foregroundStyle(AppTheme.attention) }
                 if listing.entries.isEmpty { Text("空のフォルダです").foregroundStyle(AppTheme.textMuted) }
                 ForEach(listing.entries, id: \.path) { entry in

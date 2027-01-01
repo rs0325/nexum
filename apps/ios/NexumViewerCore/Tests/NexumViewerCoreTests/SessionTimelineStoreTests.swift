@@ -380,6 +380,12 @@ final class SessionTimelineStoreTests: XCTestCase {
         XCTAssertFalse(FilePreview.canLoadThumbnail(path: "a.png", role: .viewer))
         XCTAssertFalse(FilePreview.canLoadThumbnail(path: "https://example.org/a.png", role: .member))
         XCTAssertTrue(FilePreview.canLoadThumbnail(path: "a.png", role: .member))
+        let encoded = "file:///D:/repo/a%20b.PNG#L2"
+        XCTAssertTrue(FilePreview.canLoadThumbnail(path: encoded, role: .member))
+        XCTAssertFalse(FilePreview.canLoadThumbnail(path: encoded, role: .viewer))
+        XCTAssertFalse(FilePreview.canLoadThumbnail(path: encoded, role: nil))
+        XCTAssertFalse(FilePreview.canLoadThumbnail(path: "file://host/a.png", role: .member))
+        XCTAssertFalse(FilePreview.canLoadThumbnail(path: "clip.mov", role: .member))
     }
 
     func testAttachmentOnlyMessage() async throws {
@@ -542,6 +548,9 @@ final class SessionTimelineStoreTests: XCTestCase {
         XCTAssertEqual(table.rows, [["`table.png`", "![外部](https://example.org/remote.png)"],
                                     ["[動画](table.mov)", ""]])
         let cells = ([table.headers] + table.rows).joined().joined(separator: "\n")
-        XCTAssertEqual(FilePreview.localPaths(in: cells), ["table.png", "readme.md", "table.mov"])
+        XCTAssertEqual(FilePreview.mediaPaths(in: cells), ["table.png", "table.mov"])
+        let prose = "本文 [資料](readme.md#L2) と \u{60}src/a.rs\u{60}"
+        XCTAssertEqual(MarkdownBlock.split(prose, groupMedia: true), [.prose(prose)])
+        XCTAssertEqual(FilePreview.mediaPaths(in: prose), [])
     }
 }

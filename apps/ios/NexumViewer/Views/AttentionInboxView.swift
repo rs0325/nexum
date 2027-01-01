@@ -92,6 +92,7 @@ struct AttentionInboxView: View {
                     }
                 }
             }
+            .fileLinkPreviewSheet(store: store)
             .task(id: opening) {
                 guard let request = opening else { return }
                 guard let pending = items.first(where: { $0.id == request }) else {
