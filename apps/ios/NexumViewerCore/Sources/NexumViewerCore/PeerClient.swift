@@ -266,7 +266,9 @@ public actor PeerClient {
     }
 
     private func beginConnection(_ group: PeerConnection) async throws {
+        try Task.checkCancellation()
         let saved = try await connections.load(groupID: group.groupID)
+        try Task.checkCancellation()
         connection = PeerConnection(groupID: group.groupID, ownerPeerID: group.ownerPeerID, peerID: group.peerID,
                                     candidateURLs: group.candidateURLs,
                                     httpsRequired: group.httpsRequired || saved?.httpsRequired == true,
@@ -282,6 +284,7 @@ public actor PeerClient {
         let previous = runner
         previous?.cancel()
         runner = nil
+        failPending()
         await socket?.close()
         await previous?.value
         socket = nil
@@ -354,13 +357,16 @@ public actor PeerClient {
         while !Task.isCancelled, let group = connection {
             var retryImmediately = false
             do {
-                guard let token = try await store.token(for: group.groupID) else {
+                let token = try await store.token(for: group.groupID)
+                try Task.checkCancellation()
+                guard let token else {
                     state = .disconnected
                     await notify?(.ended(state))
                     return
                 }
                 let urls = PeerTransportPolicy.candidates(group.candidateURLs, httpsRequired: group.httpsRequired)
                 let (url, _) = try await verifiedCandidate(urls, group: group)
+                try Task.checkCancellation()
                 let httpsRequired = group.httpsRequired || url.scheme?.lowercased() == "https"
                 let candidateURLs = Array(PeerTransportPolicy.candidates([url.absoluteString] + group.candidateURLs,
                                                                           httpsRequired: httpsRequired).prefix(16)).map(\.absoluteString)
@@ -378,6 +384,7 @@ public actor PeerClient {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
                 let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
                 request.setValue(nonce, forHTTPHeaderField: "x-nexum-peer-challenge")
+                try Task.checkCancellation()
                 let active = try await transport.socket(request)
                 socket = active
                 try Task.checkCancellation()
@@ -450,6 +457,7 @@ public actor PeerClient {
                     socketGeneration = nil
                     connectedNotice?.cancel()
                     activeScheme = nil
+                    try Task.checkCancellation()
                     if state == .connected { attempt = 0; retryImmediately = true }
                     let code = await active.closeCode()
                     if await verifiedRevocation(active, groupID: group.groupID, nonce: nonce) { throw PeerClientError.revoked }
@@ -480,7 +488,9 @@ public actor PeerClient {
     }
 
     private func rpc(_ method: String, peerID: String? = nil, params: PeerJSON) async throws -> PeerJSON {
-        guard state == .connected, let socket, let group = connection else { throw PeerClientError.disconnected }
+        try Task.checkCancellation()
+        guard state == .connected, socketGeneration != nil,
+              let socket, let group = connection else { throw PeerClientError.disconnected }
         let id = UUID().uuidString
         let target = peerID ?? group.ownerPeerID
         guard group.role == .member || ["workspace.list", "session.list", "session.events"].contains(method) else {
@@ -493,18 +503,34 @@ public actor PeerClient {
         encoder.outputFormatting = .withoutEscapingSlashes
         let data = try encoder.encode(frame)
         try Self.checkFrameSize(data.count)
+        let readOnly = [
+            "workspace.list", "session.list", "session.events", "attention.list", "driver.list",
+            "session.search", "workspace.search_files", "workspace.list_skills", "worktree.list", "worktree.diff",
+            "fs.preview_image", "fs.read_file", "fs.list_dir"
+        ].contains(method)
         let timeout = Task {
-            try await Task.sleep(for: .seconds(30))
+            try await Task.sleep(for: .seconds(readOnly ? 12 : 30))
             failRPC(id, error: PeerClientError.rpcTimeout)
         }
         defer { timeout.cancel() }
-        return try await withCheckedThrowingContinuation { continuation in
-            pending[id] = (target, continuation)
-            Task {
-                do { try await socket.send(data) }
-                catch { self.failRPC(id, error: error) }
+        let result: PeerJSON = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                pending[id] = (target, continuation)
+                Task {
+                    guard pending[id] != nil else { return }
+                    do { try await socket.send(data) }
+                    catch { self.failRPC(id, error: error) }
+                }
             }
+        } onCancel: {
+            Task { await self.failRPC(id, error: CancellationError()) }
         }
+        try Task.checkCancellation()
+        return result
     }
 
     private func failRPC(_ id: String, error: any Error) { pending.removeValue(forKey: id)?.reply.resume(throwing: error) }

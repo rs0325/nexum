@@ -9,7 +9,7 @@ private actor FailingDeleteTokenStore: PeerTokenStore {
     func delete(for groupID: String) throws { throw PeerClientError.invalidResponse }
 }
 
-private actor DirectorySocket: PeerSocket {
+actor DirectorySocket: PeerSocket {
     private let stream = AsyncStream<Data>.makeStream()
     private(set) var requests: [String] = []
     private(set) var eventParams: [PeerJSON] = []
@@ -18,13 +18,25 @@ private actor DirectorySocket: PeerSocket {
     private var inboxHistory: PeerJSON?
     private var beforeHistory: (@MainActor @Sendable () throws -> Void)?
     private(set) var responses: [PeerWireFrame] = []
-    var failure: JsonRpcError?
+    private var failure: JsonRpcError?
+    private var methodFailures: [String: JsonRpcError] = [:]
+    private var ignoredMethods: Set<String> = []
+    private var beforeSessionList: (@MainActor @Sendable () async throws -> Void)?
     private let disconnectCode: Int
+    private let pingGate: AsyncStream<Void>?
     private var closed = false
 
-    init(disconnectCode: Int = 4401) { self.disconnectCode = disconnectCode }
+    init(disconnectCode: Int = 4401, pingGate: AsyncStream<Void>? = nil) {
+        self.disconnectCode = disconnectCode
+        self.pingGate = pingGate
+    }
 
     func setFailure(_ error: JsonRpcError) { failure = error }
+    func setFailure(_ error: JsonRpcError, method: String) { methodFailures[method] = error }
+    func ignore(_ method: String) { ignoredMethods.insert(method) }
+    func beforeFirstSessionList(_ callback: @escaping @MainActor @Sendable () async throws -> Void) {
+        beforeSessionList = callback
+    }
     func setResults(_ results: [String: PeerJSON]) { rpcResults = results }
     func setInboxHistory(_ result: PeerJSON, beforeReply: (@MainActor @Sendable () throws -> Void)? = nil) {
         inboxHistory = result
@@ -42,7 +54,8 @@ private actor DirectorySocket: PeerSocket {
         }
         requests.append(peer + "/" + method)
         rpcParams[method] = fields["params"]
-        if let failure {
+        guard !ignoredMethods.contains(method) else { return }
+        if let failure = methodFailures[method] ?? failure {
             let error = try JSONDecoder().decode(PeerJSON.self, from: JSONEncoder().encode(failure))
             let reply = PeerWireFrame(fields: ["kind": .string("rpc_response"), "request_id": fields["request_id"]!,
                                                "from_peer_id": .string(peer), "target_peer_id": fields["from_peer_id"]!,
@@ -64,6 +77,10 @@ private actor DirectorySocket: PeerSocket {
         } else {
             result = .object([key: .array([])])
         }
+        if method == "session.list", let beforeSessionList {
+            self.beforeSessionList = nil
+            try await beforeSessionList()
+        }
         let reply = PeerWireFrame(fields: [
             "kind": .string("rpc_response"), "request_id": fields["request_id"]!,
             "from_peer_id": .string(peer), "target_peer_id": fields["from_peer_id"]!,
@@ -77,7 +94,12 @@ private actor DirectorySocket: PeerSocket {
         throw PeerClientError.disconnected
     }
 
-    func ping() throws { if closed { throw PeerClientError.disconnected } }
+    func ping() async throws {
+        if let pingGate {
+            for await _ in pingGate { break }
+        }
+        if closed { throw PeerClientError.disconnected }
+    }
     func close() {
         closed = true
         stream.continuation.finish()
@@ -85,6 +107,33 @@ private actor DirectorySocket: PeerSocket {
     func closeCode() -> Int { disconnectCode }
     func httpStatus() -> Int? { nil }
     func revocationProof() -> String? { nil }
+}
+
+private actor DirectoryReconnectTransport: PeerTransport {
+    let base = TestTransport()
+    let first: DirectorySocket
+    let second: DirectorySocket
+    private(set) var socketCount = 0
+
+    init(first: DirectorySocket, second: DirectorySocket) {
+        self.first = first
+        self.second = second
+    }
+
+    func request(_ request: URLRequest) async throws -> (Data, Int) { try await base.request(request) }
+    func socket(_ request: URLRequest) async throws -> any PeerSocket {
+        socketCount += 1
+        return socketCount == 1 ? first : second
+    }
+}
+
+@MainActor
+func waitForCondition(_ condition: @MainActor () async -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !(await condition()) {
+        guard ContinuousClock.now < deadline else { throw PeerClientError.rpcTimeout }
+        await Task.yield()
+    }
 }
 
 @MainActor
@@ -171,7 +220,7 @@ final class PeerDirectoryStoreTests: XCTestCase {
         """
         {"kind":"snapshot","peer_id":"pc","peer_name":"子","sessions":[\(session)],"workspaces":[
           {"workspace_id":"w","name":"開発","root_path":"","is_git_repo":false,"created_at_ms":1,"updated_at_ms":2}
-        ]}
+        ],"attentions":[]}
         """
     }
 
@@ -784,8 +833,9 @@ final class PeerDirectoryStoreTests: XCTestCase {
                                 transport: TestTransport(activeSocket: socket))
         let store = PeerDirectoryStore(client: client)
         let timeline = store.openTimeline(peerID: "pc", sessionID: "s")
+        store.setActiveSession(PeerSessionID(peerID: "pc", sessionID: "s"))
         await store.join(inviteURI: invite(), displayName: "閲覧")
-        try await waitUntil { timeline.revision == 1 }
+        try await waitForCondition { timeline.revision == 1 }
         await socket.push(members)
         let other = store.openTimeline(peerID: "pc", sessionID: "other")
         await socket.push("""
@@ -807,20 +857,187 @@ final class PeerDirectoryStoreTests: XCTestCase {
         XCTAssertFalse(timeline === store.openTimeline(peerID: "pc", sessionID: "s"))
     }
 
-    func testSnapshotTriggersRefreshOnMatchingPeerTimelineOnly() async throws {
+    func testSnapshotDoesNotRefreshInactiveTimelines() async throws {
         let socket = DirectorySocket()
         let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
                                 transport: TestTransport(activeSocket: socket))
         let store = PeerDirectoryStore(client: client)
         let pcTimeline = store.openTimeline(peerID: "pc", sessionID: "s")
         let ownerTimeline = store.openTimeline(peerID: "owner", sessionID: "s")
+        store.setActiveSession(PeerSessionID(peerID: "pc", sessionID: "s"))
         await store.join(inviteURI: invite(), displayName: "閲覧")
-        try await waitUntil { pcTimeline.revision == 1 && ownerTimeline.revision == 1 }
-        await socket.push(members)
-        await socket.push(snapshot)
-        try await waitUntil { pcTimeline.revision == 2 }
-        XCTAssertEqual(ownerTimeline.revision, 1)
+        try await waitForCondition { pcTimeline.revision == 1 }
+        try store.apply(PeerWireFrame.decode(from: Data(members.utf8)))
+        try store.apply(PeerWireFrame.decode(from: Data(snapshot.utf8)))
+        XCTAssertEqual(ownerTimeline.revision, 0)
         await store.leave()
+    }
+
+    func testMissingEmptyBrokenAndIncompleteSnapshotsUseDirectoryRPCs() async throws {
+        let empty = #"{"kind":"snapshot","peer_id":"pc","peer_name":"子","workspaces":[],"sessions":[]}"#
+        let broken = #"{"kind":"snapshot","peer_id":"pc","peer_name":"子","sessions":false}"#
+        let incomplete = snapshot.replacingOccurrences(of: "[\(session)]", with: "[]")
+        let snapshots: [String?] = [nil, empty, broken, incomplete]
+        for frame in snapshots {
+            let socket = DirectorySocket()
+            await socket.setResults(try directoryResults())
+            let store = try await connectedDirectory(socket, delay: frame == nil ? 0 : 60_000_000_000)
+            if let frame { try store.apply(PeerWireFrame.decode(from: Data(frame.utf8))) }
+            try await waitForCondition {
+                let count = await socket.requests.count
+                return count == 2 && store.sessions["pc"]?.first?.title == "初期"
+                    && store.workspaces["pc"]?.first?.name == "開発"
+            }
+            let requests = await socket.requests.sorted()
+            XCTAssertEqual(requests, ["pc/session.list", "pc/workspace.list"])
+            await store.leave()
+        }
+    }
+
+    func testWorkspaceFailureDoesNotBlockSessions() async throws {
+        let socket = DirectorySocket()
+        await socket.setResults(try directoryResults())
+        await socket.setFailure(JsonRpcError(code: "response_too_large", message: "応答サイズ超過"),
+                                method: "workspace.list")
+        let store = try await connectedDirectory(socket)
+        await store.refresh()
+        XCTAssertNil(store.workspaces["pc"])
+        XCTAssertEqual(store.sessions["pc"]?.first?.title, "初期")
+        await store.leave()
+    }
+
+    func testSessionListIsAppliedWhileWorkspaceRequestIsPending() async throws {
+        let socket = DirectorySocket()
+        await socket.ignore("workspace.list")
+        await socket.setResults(try directoryResults())
+        let store = try await connectedDirectory(socket, delay: 0)
+        try await waitForCondition { store.sessions["pc"]?.first?.title == "初期" }
+        XCTAssertNil(store.workspaces["pc"])
+        await store.leave()
+    }
+
+    func testSessionListIsFetchedAgainAfterConcurrentUpdate() async throws {
+        let socket = DirectorySocket()
+        await socket.setResults(try directoryResults())
+        let store = try await connectedDirectory(socket)
+        let changed = session.replacingOccurrences(of: "初期", with: "差分")
+        let event = try PeerWireFrame.decode(from: Data(
+            #"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"session_updated","session":\#(changed)}}"#.utf8
+        ))
+        let refreshed = try directoryResults(title: "追従")
+        await socket.beforeFirstSessionList {
+            try store.apply(event)
+            await socket.setResults(refreshed)
+        }
+        await store.refresh()
+
+        let requests = await socket.requests.filter { $0 == "pc/session.list" }
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(store.sessions["pc"]?.first?.title, "追従")
+        await store.leave()
+    }
+
+    func testManualRefreshWaitsForConnectionAndRunsOnce() async throws {
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        let socket = DirectorySocket(pingGate: gate.stream)
+        await socket.setResults(try directoryResults())
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let store = PeerDirectoryStore(client: client, snapshotFallbackNanoseconds: 60_000_000_000)
+        await store.join(inviteURI: invite(), displayName: "閲覧")
+        XCTAssertEqual(store.status, .connecting)
+        try store.apply(PeerWireFrame.decode(from: Data(members.utf8)))
+
+        await store.refresh()
+        await store.refresh()
+        XCTAssertTrue(store.pendingManualRefresh)
+        let before = await socket.requests
+        XCTAssertTrue(before.isEmpty)
+
+        gate.continuation.yield(())
+        try await waitForCondition { store.sessions["pc"] != nil && store.workspaces["pc"] != nil }
+        XCTAssertFalse(store.pendingManualRefresh)
+        let after = await socket.requests.sorted()
+        XCTAssertEqual(after, ["pc/session.list", "pc/workspace.list"])
+        await store.leave()
+    }
+
+    func testBackgroundRetainsActiveTimelineAndReconnectsItOnce() async throws {
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        let first = DirectorySocket()
+        let second = DirectorySocket(pingGate: gate.stream)
+        let transport = DirectoryReconnectTransport(first: first, second: second)
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport)
+        let draftDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: draftDirectory) }
+        let store = PeerDirectoryStore(client: client, drafts: ViewerDraftStore(storageDirectory: draftDirectory),
+                                       snapshotFallbackNanoseconds: 60_000_000_000)
+        let active = PeerSessionID(peerID: "pc", sessionID: "s")
+        let timeline = store.openTimeline(peerID: active.peerID, sessionID: active.sessionID)
+        store.setActiveSession(active)
+        await store.join(inviteURI: invite(), displayName: "閲覧")
+        try await waitForCondition { timeline.revision == 1 }
+        try store.apply(PeerWireFrame.decode(from: Data(members.utf8)))
+        try store.apply(PeerWireFrame.decode(from: Data(snapshot.utf8)))
+        let liveEvent = #"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"agent_event","session_id":"s","seq_id":1,"event":{"kind":"text_delta","turn_id":"t","delta":"受信"}}}"#
+        try store.apply(PeerWireFrame.decode(from: Data(liveEvent.utf8)))
+        store.drafts.setSessionText("下書き", key: active)
+        weak var oldest = store.openTimeline(peerID: "pc", sessionID: "1")
+        for id in 2...15 { _ = store.openTimeline(peerID: "pc", sessionID: String(id)) }
+        let recent = (16...19).map { store.openTimeline(peerID: "pc", sessionID: String($0)) }
+
+        store.handleBackgroundEnter()
+        XCTAssertTrue(store.isBackgroundSuspended)
+        XCTAssertFalse(store.connected)
+        XCTAssertTrue(store.joined)
+        XCTAssertEqual(store.sessions["pc"]?.first?.sessionID, "s")
+        XCTAssertEqual(timeline.items.last?.text, "受信")
+        XCTAssertNotNil(store.drafts.sessionDraft(key: active))
+        XCTAssertNil(oldest)
+        XCTAssertTrue(timeline === store.openTimeline(peerID: "pc", sessionID: "s"))
+        for (index, cached) in recent.enumerated() {
+            XCTAssertTrue(cached === store.openTimeline(peerID: "pc", sessionID: String(16 + index)))
+        }
+        await store.handleNetworkChange()
+        let suspendedCount = await transport.socketCount
+        XCTAssertEqual(suspendedCount, 1)
+
+        let resume = Task { await store.handleForegroundReturn() }
+        try await waitForCondition { store.status == .connecting }
+        await store.handleNetworkChange()
+        await store.handleForegroundReturn()
+        gate.continuation.yield(())
+        await resume.value
+        try await waitForCondition { timeline.revision == 3 }
+        XCTAssertEqual(store.connectionEpoch, 2)
+        let sockets = await transport.socketCount
+        let requests = await second.requests
+        XCTAssertEqual(sockets, 2)
+        XCTAssertEqual(requests, ["pc/session.events"])
+        XCTAssertEqual(timeline.items.last?.text, "受信")
+        XCTAssertTrue(recent.allSatisfy { $0.revision == 0 })
+        await store.leave()
+    }
+
+    private func connectedDirectory(_ socket: DirectorySocket, delay: UInt64 = 60_000_000_000) async throws -> PeerDirectoryStore {
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let store = PeerDirectoryStore(client: client, snapshotFallbackNanoseconds: delay)
+        await store.join(inviteURI: invite(), displayName: "閲覧")
+        try await waitForCondition { store.connected }
+        try store.apply(PeerWireFrame.decode(from: Data(members.utf8)))
+        return store
+    }
+
+    private func directoryResults(title: String = "初期") throws -> [String: PeerJSON] {
+        let fields = try PeerWireFrame.decode(from: Data(snapshot.utf8)).fields
+        let item = try JSONDecoder().decode(PeerJSON.self, from: Data(session.replacingOccurrences(of: "初期", with: title).utf8))
+        return [
+            "workspace.list": .object(["workspaces": try XCTUnwrap(fields["workspaces"])]),
+            "session.list": .object(["sessions": .array([item])])
+        ]
     }
 
     func testRestoreRefreshAndLeave() async throws {
@@ -843,10 +1060,9 @@ final class PeerDirectoryStoreTests: XCTestCase {
         await socket.push(snapshot)
         try await waitUntil { store.sessions["pc"]?.count == 1 }
         await socket.push(#"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"workspaces_changed"}}"#)
-        try await waitUntil { store.sessions["pc"]?.isEmpty == true }
-        XCTAssertTrue(store.workspaces["pc"]?.isEmpty == true)
+        try await waitUntil { store.sessions["pc"]?.isEmpty == true && store.workspaces["pc"]?.isEmpty == true }
         let requests = await socket.requests
-        XCTAssertEqual(requests, ["pc/workspace.list", "pc/session.list"])
+        XCTAssertEqual(requests.sorted(), ["pc/session.list", "pc/workspace.list"])
         await store.leave()
         XCTAssertEqual(store.status, .unjoined)
         XCTAssertTrue(store.members.isEmpty)

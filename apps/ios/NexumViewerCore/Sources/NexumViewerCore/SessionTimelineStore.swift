@@ -104,127 +104,225 @@ public final class SessionTimelineStore {
     private var calls: [CallKey: Int] = [:]
     private var streamingIndices: [Int] = []
     private var loaded = false
-    private var refreshPending = false
+    private let currentEpoch: @MainActor () -> UInt64?
+    private let retryNanoseconds: [UInt64]
+    @ObservationIgnored private var refreshTask: (epoch: UInt64, task: Task<Void, Never>)?
+    @ObservationIgnored private var olderTask: Task<Void, Never>?
+    private var syncGeneration: UInt64 = 0
 
-    init(peerID: String, sessionID: String,
+    init(peerID: String, sessionID: String, currentEpoch: @escaping @MainActor () -> UInt64? = { 0 },
+         retryNanoseconds: [UInt64] = [600_000_000, 1_500_000_000],
          fetch: @escaping @MainActor (UInt64?, UInt64?) async throws -> ViewerSessionEventsResult) {
         self.peerID = peerID
         self.sessionID = sessionID
+        self.currentEpoch = currentEpoch
+        self.retryNanoseconds = Array(retryNanoseconds.prefix(2))
         self.fetch = fetch
     }
 
-    /// 再接続時は最後に保存を確認したイベント以降を取り直す。
+    /// 最後に保存を確認したイベント以降を取り直す。取得中は同じ処理の完了を待つ。
     public func refresh() async {
-        if isLoading || isResyncing || isLoadingOlder {
-            refreshPending = true
+        guard !Task.isCancelled else { return }
+        if let refreshTask, refreshTask.epoch == currentEpoch(), !refreshTask.task.isCancelled {
+            await refreshTask.task.value
             return
         }
-        repeat {
-            refreshPending = false
-            isLoading = !loaded
-            isResyncing = loaded
-            await load(older: false)
-            isLoading = false
-            isResyncing = false
-        } while refreshPending
+        guard let task = startRefresh() else { return }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    @discardableResult
+    func startRefresh() -> Task<Void, Never>? {
+        guard let epoch = currentEpoch() else { return nil }
+        if let refreshTask {
+            if refreshTask.epoch == epoch, !refreshTask.task.isCancelled { return refreshTask.task }
+            cancelSync()
+        }
+        let generation = syncGeneration
+        let older = olderTask
+        let task = Task { @MainActor in
+            defer {
+                if self.syncGeneration == generation {
+                    self.refreshTask = nil
+                    self.isLoading = false
+                    self.isResyncing = false
+                }
+            }
+            await older?.value
+            guard self.canApply(epoch) else { return }
+            self.isLoading = !self.loaded && self.items.isEmpty
+            self.isResyncing = !self.isLoading
+            var retries = self.retryNanoseconds.makeIterator()
+            while self.canApply(epoch) {
+                do {
+                    try await self.load(older: false, epoch: epoch)
+                    return
+                } catch {
+                    guard self.canApply(epoch), !(error is CancellationError) else { return }
+                    guard Self.isRetryable(error), let delay = retries.next() else {
+                        self.error = "会話を更新できませんでした。"
+                        return
+                    }
+                    do { try await Task.sleep(nanoseconds: delay) }
+                    catch { return }
+                }
+            }
+        }
+        refreshTask = (epoch, task)
+        return task
+    }
+
+    func cancelSync() {
+        syncGeneration &+= 1
+        refreshTask?.task.cancel()
+        olderTask?.cancel()
+        refreshTask = nil
+        olderTask = nil
+        isLoading = false
+        isResyncing = false
+        isLoadingOlder = false
     }
 
     /// 既読範囲の直前のチャンクを追加する。取得中の重複要求は無視する。
     public func loadOlder() async {
-        guard hasMore, !isLoadingOlder, !isLoading, !isResyncing else { return }
+        guard hasMore, olderTask == nil, refreshTask == nil, !Task.isCancelled,
+              let epoch = currentEpoch() else { return }
+        let generation = syncGeneration
         isLoadingOlder = true
-        await load(older: true)
-        isLoadingOlder = false
-        if refreshPending { await refresh() }
+        let task = Task { @MainActor in
+            defer {
+                if self.syncGeneration == generation {
+                    self.olderTask = nil
+                    self.isLoadingOlder = false
+                }
+            }
+            do { try await self.load(older: true, epoch: epoch) }
+            catch {
+                if self.canApply(epoch), !(error is CancellationError) {
+                    self.error = "過去の会話を取得できませんでした。"
+                }
+            }
+        }
+        olderTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
-    private func load(older: Bool) async {
+    private func canApply(_ epoch: UInt64) -> Bool {
+        !Task.isCancelled && currentEpoch() == epoch
+    }
+
+    private static func isRetryable(_ error: any Error) -> Bool {
+        switch error {
+        case PeerClientError.disconnected, PeerClientError.rpcTimeout:
+            true
+        case PeerClientError.rpcFailure(let failure):
+            failure.code == "peer_unavailable"
+        case let url as URLError:
+            [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains(url.code)
+        default:
+            false
+        }
+    }
+
+    private func fetchPage(_ before: UInt64?, _ after: UInt64?, epoch: UInt64) async throws -> ViewerSessionEventsResult {
+        guard canApply(epoch) else { throw CancellationError() }
+        let page = try await fetch(before, after)
+        guard canApply(epoch) else { throw CancellationError() }
+        return page
+    }
+
+    private func load(older: Bool, epoch: UInt64) async throws {
+        guard canApply(epoch) else { throw CancellationError() }
         error = nil
         let start = live.count
-        do {
-            var cursor: UInt64?
-            var batch: [ViewerAgentEvent] = []
-            var latestCursor = syncedSeqID ?? history.last?.seqID
-            let tail: Bool
+        var cursor: UInt64?
+        var batch: [ViewerAgentEvent] = []
+        var latestCursor = syncedSeqID ?? history.last?.seqID
+        let tail: Bool
 
-            if older {
-                tail = true
-                var upper = before
-                var attempts = 0
-                while let currentUpper = upper, attempts < Self.maxOlderChunkAttempts {
-                    attempts += 1
-                    var after: UInt64?
-                    var nextCursor: UInt64?
-                    repeat {
-                        let page = try await fetch(currentUpper, after)
-                        if after == nil, (page.olderItemCount ?? 0) > 0,
-                           let candidate = page.oldestSeqID, candidate < currentUpper {
-                            nextCursor = candidate
-                        }
-                        let events = page.events.filter { $0.sessionID == sessionID }
-                        batch += events
-                        guard page.hasMore else { break }
-                        guard let last = page.nextAfterSeqID ?? events.last?.seqID, last > (after ?? 0) else {
-                            throw PeerClientError.invalidResponse
-                        }
-                        after = last
-                    } while true
-                    cursor = nextCursor
-                    upper = nextCursor
-                    if !batch.isEmpty { break }
-                }
-            } else {
-                var after = latestCursor
-                tail = after == nil
+        if older {
+            tail = true
+            var upper = before
+            var attempts = 0
+            while let currentUpper = upper, attempts < Self.maxOlderChunkAttempts {
+                attempts += 1
+                var after: UInt64?
+                var nextCursor: UInt64?
                 repeat {
-                    let page = try await fetch(nil, after)
-                    if after == nil, (page.olderItemCount ?? 0) > 0 {
-                        cursor = page.oldestSeqID
+                    let page = try await fetchPage(currentUpper, after, epoch: epoch)
+                    if after == nil, (page.olderItemCount ?? 0) > 0,
+                       let candidate = page.oldestSeqID, candidate < currentUpper {
+                        nextCursor = candidate
                     }
                     let events = page.events.filter { $0.sessionID == sessionID }
                     batch += events
-                    if let pageEnd = page.nextAfterSeqID ?? events.last?.seqID {
-                        latestCursor = max(latestCursor ?? 0, pageEnd)
-                    }
-                    // has_more は同一範囲の後続ページ。過去ターンの有無は older_item_count が示す。
                     guard page.hasMore else { break }
                     guard let last = page.nextAfterSeqID ?? events.last?.seqID, last > (after ?? 0) else {
                         throw PeerClientError.invalidResponse
                     }
                     after = last
                 } while true
+                cursor = nextCursor
+                upper = nextCursor
+                if !batch.isEmpty { break }
             }
-
-            if tail { before = cursor }
-            var seen = batch.isEmpty ? Set<UInt64>() : Set(history.map(\.seqID))
-            let added = batch.sorted { $0.seqID < $1.seqID }.filter { seen.insert($0.seqID).inserted }
-            if older {
-                history.insert(contentsOf: added, at: 0)
-            } else {
-                for row in added { confirm(row.event, sequence: row.seqID) }
-                history += added
-                if let maxAdded = added.last?.seqID {
-                    latestCursor = max(latestCursor ?? 0, maxAdded)
+        } else {
+            var after = latestCursor
+            tail = after == nil
+            repeat {
+                let page = try await fetchPage(nil, after, epoch: epoch)
+                if after == nil, (page.olderItemCount ?? 0) > 0 {
+                    cursor = page.oldestSeqID
                 }
-                syncedSeqID = latestCursor
-                let previous = live
-                reconcileLive(added: added, legacyDropCount: start)
-                if loaded && added.isEmpty && live == previous {
-                    revision += 1
-                    return
+                let events = page.events.filter { $0.sessionID == sessionID }
+                batch += events
+                if let pageEnd = page.nextAfterSeqID ?? events.last?.seqID {
+                    latestCursor = max(latestCursor ?? 0, pageEnd)
                 }
-            }
-            loaded = true
-            calls.removeAll()
-            streamingIndices.removeAll()
-            items.removeAll(keepingCapacity: true)
-            for row in history { append(row.event, id: "s\(row.seqID)") }
-            for (index, entry) in live.enumerated() { append(entry.event, id: "l\(index)") }
-            updateRows()
-            if !older { revision += 1 }
-        } catch {
-            self.error = older ? "過去の会話を取得できませんでした。" : "会話を更新できませんでした。"
+                // has_more は同一範囲の後続ページ。過去ターンの有無は older_item_count が示す。
+                guard page.hasMore else { break }
+                guard let last = page.nextAfterSeqID ?? events.last?.seqID, last > (after ?? 0) else {
+                    throw PeerClientError.invalidResponse
+                }
+                after = last
+            } while true
         }
+
+        if tail { before = cursor }
+        var seen = batch.isEmpty ? Set<UInt64>() : Set(history.map(\.seqID))
+        let added = batch.sorted { $0.seqID < $1.seqID }.filter { seen.insert($0.seqID).inserted }
+        if older {
+            history.insert(contentsOf: added, at: 0)
+        } else {
+            for row in added { confirm(row.event, sequence: row.seqID) }
+            history += added
+            if let maxAdded = added.last?.seqID {
+                latestCursor = max(latestCursor ?? 0, maxAdded)
+            }
+            syncedSeqID = latestCursor
+            let previous = live
+            reconcileLive(added: added, legacyDropCount: start)
+            if loaded && added.isEmpty && live == previous {
+                revision += 1
+                return
+            }
+        }
+        loaded = true
+        calls.removeAll()
+        streamingIndices.removeAll()
+        items.removeAll(keepingCapacity: true)
+        for row in history { append(row.event, id: "s\(row.seqID)") }
+        for (index, entry) in live.enumerated() { append(entry.event, id: "l\(index)") }
+        updateRows()
+        if !older { revision += 1 }
     }
 
     private func reconcileLive(added: [ViewerAgentEvent], legacyDropCount: Int) {
