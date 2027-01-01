@@ -17,7 +17,7 @@ public struct PeerWorkspaceID: Hashable, Sendable {
 }
 
 public struct PendingAttention: Identifiable {
-    public struct ID: Hashable {
+    public struct ID: Hashable, Codable, Sendable {
         let peerID: String
         let attentionID: String
     }
@@ -74,6 +74,7 @@ public final class PeerDirectoryStore {
         return false
     }
 
+    public let drafts: ViewerDraftStore
     private let client: PeerClient
     @ObservationIgnored private var cachedTimelines: [PeerSessionID: SessionTimelineStore] = [:]
     @ObservationIgnored private var timelineOrder: [PeerSessionID] = []
@@ -84,12 +85,16 @@ public final class PeerDirectoryStore {
         connected ? members.filter { $0.status == "online" } : []
     }
 
+    public func isPeerOnline(_ peerID: String) -> Bool {
+        connected && members.contains { $0.peerID == peerID && $0.status == "online" }
+    }
+
     public var pendingAttentions: [PendingAttention] { inboxItems() }
 
     /// 同名のワークスペースや同じ ID の項目を PC ごとに区別する。
     public func inboxItems(includeHistory: Bool = false, workspace: PeerWorkspaceID? = nil) -> [PendingAttention] {
         guard canEdit else { return [] }
-        return onlinePCs.filter { workspace == nil || workspace?.peerID == $0.peerID }.flatMap { pc in
+        return members.filter { workspace == nil || workspace?.peerID == $0.peerID }.flatMap { pc in
             (decodedAttentions[pc.peerID] ?? []).compactMap { item -> PendingAttention? in
                 guard includeHistory || item.status == .pending,
                       workspace == nil || item.workspaceID == workspace?.workspaceID else { return nil }
@@ -100,6 +105,27 @@ public final class PeerDirectoryStore {
 
     private func decodeAttention(_ value: PeerJSON) -> AttentionItem? {
         try? JSONDecoder().decode(AttentionItem.self, from: JSONEncoder().encode(value))
+    }
+
+    /// 編集対象が現在も通常回答を受け付け、質問の並びが一致している場合だけ更新する。
+    public func editAttentionDraft(_ pending: PendingAttention, edit: (inout AttentionDraft) -> Void) {
+        guard canEdit, isPeerOnline(pending.session.peerID),
+              let current = decodedAttentions[pending.session.peerID]?.first(where: {
+                  $0.attentionID == pending.item.attentionID
+              }),
+              let choices = AttentionPayloadFormatter(current).draftChoices(current),
+              choices == AttentionPayloadFormatter(pending.item).draftChoices(pending.item) else { return }
+        drafts.editAttentionDraft(id: pending.id, optionIDs: choices.optionIDs, questions: choices.questions, edit: edit)
+    }
+
+    private func reconcileAttentionDraft(_ item: AttentionItem, peerID: String) {
+        let id = PendingAttention.ID(peerID: peerID, attentionID: item.attentionID)
+        guard drafts.attentionDraft(id: id) != nil else { return }
+        if let choices = AttentionPayloadFormatter(item).draftChoices(item) {
+            drafts.reconcileStoredAttentionDraft(id: id, optionIDs: choices.optionIDs, questions: choices.questions)
+        } else {
+            drafts.removeAttentionDraft(id: id)
+        }
     }
 
     public func allowsSecret(_ peerID: String) -> Bool {
@@ -167,7 +193,9 @@ public final class PeerDirectoryStore {
                 items.removeAll { current.updates[$0.attentionID] != nil }
                 let fetched = try JSONDecoder().decode([PeerJSON].self, from: JSONEncoder().encode(items))
                 attentions[id] = fetched + current.updates.values
-                decodedAttentions[id] = items + current.updates.values.compactMap { decodeAttention($0) }
+                let updated = items + current.updates.values.compactMap { decodeAttention($0) }
+                for item in updated { reconcileAttentionDraft(item, peerID: id) }
+                decodedAttentions[id] = updated
             } catch {
                 if connected, inboxRequests[id]?.id == request, !Task.isCancelled {
                     message = "Inbox を更新できませんでした。再度引き下げてください。"
@@ -180,13 +208,17 @@ public final class PeerDirectoryStore {
     public func respond(_ pending: PendingAttention, decision: AttentionDecision?) async throws {
         let id = pending.session.peerID
         let key = pending.item.attentionID
+        let scope = drafts.scopeID
         let client = try memberClient()
+        guard isPeerOnline(id) else { throw PeerClientError.disconnected }
         let result: AttentionResult
         if let decision {
             result = try await client.resolveAttention(attentionID: key, decision: decision, peerID: id)
         } else {
             result = try await client.dismissAttention(attentionID: key, peerID: id)
         }
+        guard drafts.scopeID == scope else { return }
+        drafts.removeAttentionDraft(id: pending.id)
         if let index = attentions[id]?.firstIndex(where: {
             guard case .object(let fields) = $0 else { return false }
             return fields["attention_id"]?.string == key && fields["status"]?.string == "pending"
@@ -227,8 +259,21 @@ public final class PeerDirectoryStore {
     }
 
     public func delete(_ item: ViewerSessionSummary, peerID: String) async throws {
-        _ = try await memberClient().deleteSession(sessionID: item.sessionID, peerID: peerID)
+        let scope = drafts.scopeID
+        let result = try await memberClient().deleteSession(sessionID: item.sessionID, peerID: peerID)
+        guard drafts.scopeID == scope else { return }
+        if result.deleted {
+            removeSession(PeerSessionID(peerID: peerID, sessionID: item.sessionID))
+            sessionChanges[peerID, default: 0] += 1
+        }
         await refresh(peerID: peerID)
+    }
+
+    private func removeSession(_ key: PeerSessionID) {
+        sessions[key.peerID]?.removeAll { $0.sessionID == key.sessionID }
+        drafts.removeSessionDraft(key: key)
+        cachedTimelines.removeValue(forKey: key)
+        timelineOrder.removeAll { $0 == key }
     }
 
     /// 直近20件の会話を保持し、非表示の間もイベントを反映する。
@@ -257,8 +302,9 @@ public final class PeerDirectoryStore {
     private var inboxRequests: [String: (id: UUID, updates: [String: PeerJSON])] = [:]
     private var sessionChanges: [String: Int] = [:]
 
-    public init(client: PeerClient) {
+    public init(client: PeerClient, drafts: ViewerDraftStore = ViewerDraftStore()) {
         self.client = client
+        self.drafts = drafts
     }
 
     /// 保存済みの接続先とトークンが揃っている場合に自動接続する。
@@ -297,6 +343,7 @@ public final class PeerDirectoryStore {
     }
 
     private func start(_ saved: PeerConnection) async throws {
+        drafts.configure(groupID: saved.groupID, selfPeerID: saved.peerID)
         group = saved
         setMembers(members)
         groupName = saved.groupName ?? ""
@@ -324,6 +371,7 @@ public final class PeerDirectoryStore {
         defer { busy = false }
         do {
             try await client.leave(group.groupID)
+            drafts.clearAllAndDeleteStorage()
             reset()
         } catch { fail(error) }
     }
@@ -388,16 +436,22 @@ public final class PeerDirectoryStore {
             inboxRequests.removeAll()
             status = .reconnecting(count)
         case .ended(let state):
-            if state == .revocationFailed {
+            switch state {
+            case .revocationFailed:
                 setMembers([])
                 status = .error
                 message = "失効した資格情報を削除できませんでした。離脱を再試行してください。"
-            } else {
+            case .revoked:
+                drafts.clearAllAndDeleteStorage()
                 reset()
-                if state == .revoked {
-                    status = .revoked
-                    message = Self.explanation(PeerClientError.revoked)
-                }
+                status = .revoked
+                message = Self.explanation(PeerClientError.revoked)
+            case .disconnected:
+                // 通信断は retry で通知される。ended の disconnected はトークン消失時だけ。
+                drafts.clearAllAndDeleteStorage()
+                reset()
+            case .reconnecting, .connecting, .connected:
+                break
             }
         case .frame(let frame):
             do { try apply(frame) }
@@ -442,7 +496,9 @@ public final class PeerDirectoryStore {
             drivers[id] = snapshot.drivers
             providerConnections[id] = snapshot.providerConnections
             attentions[id] = snapshot.attentions
-            decodedAttentions[id] = snapshot.attentions.compactMap { decodeAttention($0) }
+            let updated = snapshot.attentions.compactMap { decodeAttention($0) }
+            for item in updated { reconcileAttentionDraft(item, peerID: id) }
+            decodedAttentions[id] = updated
             inboxRequests[id] = nil
             if canEdit, inboxHistoryVisible {
                 Task { [weak self] in
@@ -470,10 +526,7 @@ public final class PeerDirectoryStore {
                 }
             case "session_deleted":
                 guard let key = event["session_id"]?.string else { return }
-                sessions[id]?.removeAll { $0.sessionID == key }
-                let deleted = PeerSessionID(peerID: id, sessionID: key)
-                cachedTimelines.removeValue(forKey: deleted)
-                timelineOrder.removeAll { $0 == deleted }
+                removeSession(PeerSessionID(peerID: id, sessionID: key))
             case "workspaces_changed":
                 Task { [weak self] in await self?.refresh(peerID: id) }
                 return
@@ -491,6 +544,7 @@ public final class PeerDirectoryStore {
                 }
                 decodedAttentions[id]?.removeAll { $0.attentionID == key }
                 if let decoded = decodeAttention(item) {
+                    reconcileAttentionDraft(decoded, peerID: id)
                     decodedAttentions[id, default: []].append(decoded)
                 }
                 return

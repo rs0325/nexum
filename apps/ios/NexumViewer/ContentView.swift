@@ -15,6 +15,12 @@ struct ContentView: View {
                 ConnectionStatusBanner(store: store)
                 Divider()
             }
+            if let message = store.drafts.storageMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(AppTheme.error)
+                    .padding(8)
+            }
             if store.joined {
                 Workbench(store: store, theme: $theme, saved: $saved)
             } else {
@@ -52,6 +58,7 @@ struct ContentView: View {
             if !store.joined { saved = nil }
         }
         .onChange(of: phase) { _, value in
+            if value == .inactive || value == .background { store.drafts.flushNow() }
             if value == .background { backgrounded = store.joined }
             if value == .active && backgrounded {
                 backgrounded = false
@@ -105,8 +112,6 @@ private struct Workbench: View {
     @Binding var saved: Data?
     @State private var resolver: ActiveSessionResolver
     @State private var active: PeerSessionID?
-    @State private var drafts = PromptDrafts()
-    @State private var attachmentDrafts: [PeerSessionID: [ComposerAttachment]] = [:]
     @State private var page = WorkbenchPage.dock
     @State private var scrollRegions = HorizontalScrollRegions()
     @State private var drawer = false
@@ -216,9 +221,6 @@ private struct Workbench: View {
             openDrawerRejected = false
             if !drawer { swipingDrawer = false }
         }
-        .onDisappear {
-            if !store.joined { attachmentDrafts = [:] }
-        }
         .sheet(isPresented: $inspector) {
             if store.canEdit, let active,
                let session = store.sessions[active.peerID]?.first(where: { $0.sessionID == active.sessionID }) {
@@ -232,7 +234,10 @@ private struct Workbench: View {
         .onChange(of: inspector) {
             if inspector { dismissKeyboard() }
         }
-        .onChange(of: active) { inspector = false }
+        .onChange(of: active, initial: true) {
+            store.drafts.activeSessionKey = active
+            inspector = false
+        }
         .onChange(of: store.canEdit) { inspector = false; page = .dock }
         .animation(.easeOut(duration: 0.2), value: drawer)
         .sheet(isPresented: $group) { GroupStatusSheet(store: store) }
@@ -258,11 +263,7 @@ private struct Workbench: View {
             SessionTimelineView(directory: store, peerID: active.peerID, pcName: store.pcName(active.peerID),
                                 session: session, composing: $composing, openDrawer: openDrawer,
                                 openInspector: { composing = false; inspector = true },
-                                beginAttachment: { resolver.beginAttachment(for: active, active: self.active) },
-                                prompt: $drafts[active], attachments: Binding(
-                                    get: { attachmentDrafts[active] ?? [] },
-                                    set: { attachmentDrafts[active] = $0.isEmpty ? nil : $0 }
-                                ))
+                                beginAttachment: { resolver.beginAttachment(for: active, active: self.active) })
                 .id(PeerSessionID(peerID: active.peerID, sessionID: active.sessionID))
         } else {
             VStack(spacing: 0) {

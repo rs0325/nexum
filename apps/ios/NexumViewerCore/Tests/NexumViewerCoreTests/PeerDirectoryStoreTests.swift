@@ -19,6 +19,10 @@ private actor DirectorySocket: PeerSocket {
     private var beforeHistory: (@MainActor @Sendable () throws -> Void)?
     private(set) var responses: [PeerWireFrame] = []
     var failure: JsonRpcError?
+    private let disconnectCode: Int
+    private var closed = false
+
+    init(disconnectCode: Int = 4401) { self.disconnectCode = disconnectCode }
 
     func setFailure(_ error: JsonRpcError) { failure = error }
     func setResults(_ results: [String: PeerJSON]) { rpcResults = results }
@@ -73,9 +77,12 @@ private actor DirectorySocket: PeerSocket {
         throw PeerClientError.disconnected
     }
 
-    func ping() {}
-    func close() { stream.continuation.finish() }
-    func closeCode() -> Int { 4401 }
+    func ping() throws { if closed { throw PeerClientError.disconnected } }
+    func close() {
+        closed = true
+        stream.continuation.finish()
+    }
+    func closeCode() -> Int { disconnectCode }
     func httpStatus() -> Int? { nil }
     func revocationProof() -> String? { nil }
 }
@@ -437,16 +444,120 @@ final class PeerDirectoryStoreTests: XCTestCase {
         #"{"attention_id":"\#(id)","workspace_id":"w","session_id":"s","kind":"tool_approval","status":"\#(status)","title":"承認","options":[],"blocked_downstream_count":0,"created_at_ms":1}"#
     }
 
-    private func connectedInbox(_ socket: DirectorySocket) async throws -> (PeerDirectoryStore, PeerClient) {
+    private func connectedInbox(_ socket: DirectorySocket, drafts: ViewerDraftStore = ViewerDraftStore()) async throws
+        -> (PeerDirectoryStore, PeerClient) {
         let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
                                 transport: TestTransport(role: "member", activeSocket: socket, clientOnlyMember: true))
-        let store = PeerDirectoryStore(client: client)
+        let store = PeerDirectoryStore(client: client, drafts: drafts)
         await store.join(inviteURI: invite(), displayName: "iOS")
         try await waitUntil { store.connected }
         try store.apply(JSONDecoder().decode(PeerWireFrame.self, from: Data(members.utf8)))
         let pending = #"{"items":[\#(inboxItem("a", "pending"))]}"#
         await socket.setResults(["attention.list": try JSONDecoder().decode(PeerJSON.self, from: Data(pending.utf8))])
         return (store, client)
+    }
+
+    func testInboxSurvivesPCOfflineAndHubReconnecting() async throws {
+        let socket = DirectorySocket(disconnectCode: 1006)
+        let (store, client) = try await connectedInbox(socket)
+        await store.refreshAttentions()
+        let original = store.inboxItems().map(\.id)
+        XCTAssertEqual(original.count, 1)
+        XCTAssertTrue(store.isPeerOnline("pc"))
+
+        let offline = members.replacingOccurrences(of: #""status":"online""#, with: #""status":"offline""#)
+        try store.apply(PeerWireFrame.decode(from: Data(offline.utf8)))
+        XCTAssertTrue(store.connected)
+        XCTAssertFalse(store.isPeerOnline("pc"))
+        XCTAssertEqual(store.inboxItems().map(\.id), original)
+        await socket.close()
+        try await waitUntil {
+            if case .reconnecting = store.status { return true }
+            return false
+        }
+        XCTAssertTrue(store.joined)
+        XCTAssertFalse(store.isPeerOnline("pc"))
+        XCTAssertEqual(store.inboxItems().map(\.id), original)
+        await client.disconnect()
+    }
+
+    func testSessionDeletionAndLeaveClearOnlyTheirDrafts() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let drafts = ViewerDraftStore(storageDirectory: directory)
+        let socket = DirectorySocket()
+        let (store, _) = try await connectedInbox(socket, drafts: drafts)
+        try store.apply(PeerWireFrame.decode(from: Data(snapshot.utf8)))
+        let item = try XCTUnwrap(store.sessions["pc"]?.first)
+        let fromPC = PeerSessionID(peerID: "pc", sessionID: "s")
+        let fromOwner = PeerSessionID(peerID: "owner", sessionID: "s")
+        drafts.setSessionText("PC の下書き", key: fromPC)
+        drafts.setSessionText("別の PC の下書き", key: fromOwner)
+        drafts.flushNow()
+        let deleted = #"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"session_deleted","session_id":"s"}}"#
+        try store.apply(PeerWireFrame.decode(from: Data(deleted.utf8)))
+        XCTAssertNil(drafts.sessionDraft(key: fromPC))
+        XCTAssertNotNil(drafts.sessionDraft(key: fromOwner))
+        try store.apply(PeerWireFrame.decode(from: Data(snapshot.utf8)))
+        drafts.setSessionText("RPC で削除", key: fromPC)
+        await socket.setResults(["session.delete": .object(["deleted": .bool(true)])])
+        try await store.delete(item, peerID: "pc")
+        XCTAssertNil(drafts.sessionDraft(key: fromPC))
+        XCTAssertNotNil(drafts.sessionDraft(key: fromOwner))
+
+        await store.leave()
+        XCTAssertFalse(store.joined)
+        XCTAssertNil(drafts.sessionDraft(key: fromOwner))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
+
+    func testInboxClearsResolvedAndSecretDraftsAndRejectsStaleEdits() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let drafts = ViewerDraftStore(storageDirectory: directory)
+        let socket = DirectorySocket()
+        let (store, _) = try await connectedInbox(socket, drafts: drafts)
+        func update(_ item: String) throws {
+            let event = #"{"kind":"local_event","peer_id":"pc","event":{"event_kind":"attention_updated","item":\#(item)}}"#
+            try store.apply(PeerWireFrame.decode(from: Data(event.utf8)))
+        }
+        let session = PeerSessionID(peerID: "pc", sessionID: "s")
+        drafts.setSessionText("残す本文", key: session)
+        let normal = inboxItem("a", "pending").replacingOccurrences(of: "tool_approval", with: "clarification_question")
+        let secretInput = #"{"attention_id":"a","workspace_id":"w","session_id":"s","kind":"secret_input","status":"pending","title":"秘密質問の識別用文字列","options":[],"blocked_downstream_count":0,"created_at_ms":1}"#
+        let localOnly = normal.replacingOccurrences(of: #""options":[]"#,
+            with: #""options":[],"payload_json":"{\"is_secret\":true,\"question\":\"秘密質問の識別用文字列\"}""#)
+        for changed in [secretInput, localOnly, inboxItem("a", "resolved")] {
+            try update(normal)
+            let previous = try XCTUnwrap(store.inboxItems().first)
+            store.editAttentionDraft(previous) { $0.other[0] = "削除される通常回答" }
+            drafts.flushNow()
+            XCTAssertNotNil(drafts.attentionDraft(id: previous.id))
+
+            try update(changed)
+            XCTAssertNil(drafts.attentionDraft(id: previous.id))
+            if let current = store.inboxItems().first {
+                store.editAttentionDraft(current) { $0.other[0] = "保存禁止の入力" }
+            }
+            store.editAttentionDraft(previous) { $0.other[0] = "古いカードの入力" }
+            drafts.flushNow()
+            let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            let json = try String(contentsOf: XCTUnwrap(files.first), encoding: .utf8)
+            XCTAssertTrue(json.contains("残す本文"))
+            for value in ["削除される通常回答", "秘密質問の識別用文字列", "保存禁止の入力", "古いカードの入力",
+                          "secret_input", "is_secret"] {
+                XCTAssertFalse(json.contains(value))
+            }
+        }
+
+        try update(normal)
+        let pending = try XCTUnwrap(store.inboxItems().first)
+        store.editAttentionDraft(pending) { $0.other[0] = "送信する回答" }
+        let reply = #"{"item":\#(inboxItem("a", "resolved"))}"#
+        await socket.setResults(["attention.resolve": try JSONDecoder().decode(PeerJSON.self, from: Data(reply.utf8))])
+        try await store.respond(pending, decision: .textResponse("送信する回答"))
+        XCTAssertNil(drafts.attentionDraft(id: pending.id))
+        await store.leave()
     }
 
     func testSnapshotRestoresHistoryOnlyWhileAllIsVisible() async throws {
@@ -757,16 +868,22 @@ final class PeerDirectoryStoreTests: XCTestCase {
     }
 
     private func checkRevocation(reconnecting: Bool) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let drafts = ViewerDraftStore(storageDirectory: directory)
         let tokens = InMemoryPeerTokenStore()
         let connections = TestConnectionStore()
         let socket = DirectorySocket()
         let store = PeerDirectoryStore(client: PeerClient(store: tokens, connections: connections,
-                                                          transport: TestTransport(activeSocket: socket)))
+                                                          transport: TestTransport(activeSocket: socket)), drafts: drafts)
         await store.join(inviteURI: invite("http://192.168.1.4"), displayName: "閲覧")
         await socket.push(members)
         await socket.push(snapshot)
         try await waitUntil { store.sessions["pc"]?.count == 1 }
         XCTAssertEqual(store.status, .connected(https: false))
+        let key = PeerSessionID(peerID: "pc", sessionID: "s")
+        drafts.setSessionText("失効前の下書き", key: key)
+        drafts.flushNow()
         if reconnecting {
             await store.reconnect()
         } else {
@@ -778,6 +895,8 @@ final class PeerDirectoryStoreTests: XCTestCase {
         XCTAssertFalse(store.joined)
         XCTAssertTrue(store.members.isEmpty && store.workspaces.isEmpty && store.sessions.isEmpty)
         XCTAssertTrue(store.message?.contains("再参加") == true)
+        XCTAssertNil(drafts.sessionDraft(key: key))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
         let token = await tokens.token(for: "group")
         let saved = await connections.current()
         XCTAssertNil(token)

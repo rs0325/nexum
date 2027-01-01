@@ -368,15 +368,7 @@ final class SessionTimelineStoreTests: XCTestCase {
         XCTAssertTrue(CodeTokenizer.tokens(text + String(repeating: "あ", count: 70_000)).isEmpty)
     }
 
-    func testDraftsAndThumbnailAccess() async {
-        let a = PeerSessionID(peerID: "a", sessionID: "same")
-        let b = PeerSessionID(peerID: "b", sessionID: "same")
-        var drafts = PromptDrafts()
-        drafts[a] = "一"
-        XCTAssertEqual(drafts[b], "")
-        drafts[b] = "二"
-        drafts[a] = ""
-        XCTAssertEqual(drafts[b], "二")
+    func testThumbnailAccess() {
         XCTAssertFalse(FilePreview.canLoadThumbnail(path: "a.png", role: .viewer))
         XCTAssertFalse(FilePreview.canLoadThumbnail(path: "https://example.org/a.png", role: .member))
         XCTAssertTrue(FilePreview.canLoadThumbnail(path: "a.png", role: .member))

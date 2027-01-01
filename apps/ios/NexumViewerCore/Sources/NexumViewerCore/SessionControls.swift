@@ -155,18 +155,6 @@ public struct SessionCatalog {
     }
 }
 
-/// ワークベンチを閉じるまで本文だけを保持する。
-public struct PromptDrafts {
-    private var values: [PeerSessionID: String] = [:]
-
-    public init() {}
-
-    public subscript(key: PeerSessionID) -> String {
-        get { values[key] ?? "" }
-        set { values[key] = newValue.isEmpty ? nil : newValue }
-    }
-}
-
 public enum ComposerAction {
     case send, steer, interruptOnly, disabled
 
