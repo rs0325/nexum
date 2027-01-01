@@ -56,22 +56,74 @@ public final class PeerDirectoryStore {
     private var decodedAttentions: [String: [AttentionItem]] = [:]
     public private(set) var busy = false
     public var joined: Bool { group != nil }
-    public func handleNetworkChange() async {
-        await handleForegroundReturn()
+    public private(set) var isBackgroundSuspended = false
+    public private(set) var connectionEpoch: UInt64 = 0
+    public private(set) var activeSessionKey: PeerSessionID?
+    public private(set) var confirmedSessionDirectories: Set<String> = []
+
+    public var connected: Bool {
+        if case .connected = status { return !isBackgroundSuspended }
+        return false
     }
 
-    /// 復帰時に接続を検査し、再試行待ちかエラーの場合だけ再接続する。
-    public func handleForegroundReturn() async {
-        guard joined, !busy, status != .revoked else { return }
+    public func handleNetworkChange() async {
+        guard !Task.isCancelled, !isBackgroundSuspended, joined, !busy, status != .connecting else { return }
         switch status {
         case .connected: await client.verifyActiveConnection()
         case .reconnecting, .error: await reconnect()
         default: break
         }
     }
-    public var connected: Bool {
-        if case .connected = status { return true }
-        return false
+
+    public func handleBackgroundEnter() {
+        guard !isBackgroundSuspended else { return }
+        isBackgroundSuspended = true
+        drafts.flushNow()
+        stopSync()
+        trimTimelineCache(inactiveLimit: 4)
+        if joined, status != .revoked { status = .reconnecting(0) }
+
+        let pendingConnection = connectionTask
+        pendingConnection?.cancel()
+        let previousSuspension = suspensionTask
+        suspensionTask = Task { [client] in
+            await previousSuspension?.value
+            _ = await pendingConnection?.result
+            await client.disconnect()
+        }
+    }
+
+    public func handleForegroundReturn() async {
+        let wasSuspended = isBackgroundSuspended
+        isBackgroundSuspended = false
+        if wasSuspended {
+            guard status != .connecting, status != .revoked, let group else { return }
+            await connect(group, reconnecting: true)
+        } else {
+            await handleNetworkChange()
+        }
+    }
+
+    /// 表示中の会話を切り替え、接続済みなら同期を開始する。
+    public func setActiveSession(_ key: PeerSessionID?) {
+        if activeSessionKey != key {
+            if let activeSessionKey { cachedTimelines[activeSessionKey]?.cancelSync() }
+            activeSessionKey = key
+            activeSyncEpoch = nil
+        }
+        syncActiveSession()
+    }
+
+    private func syncActiveSession() {
+        guard let key = activeSessionKey, let epoch = timelineEpoch(peerID: key.peerID),
+              activeSyncEpoch != epoch else { return }
+        activeSyncEpoch = epoch
+        openTimeline(peerID: key.peerID, sessionID: key.sessionID).startRefresh()
+    }
+
+    private func timelineEpoch(peerID: String) -> UInt64? {
+        guard connected, !members.contains(where: { $0.peerID == peerID && $0.status != "online" }) else { return nil }
+        return connectionEpoch
     }
 
     public let drafts: ViewerDraftStore
@@ -171,7 +223,7 @@ public final class PeerDirectoryStore {
     public var inboxHistoryVisible = false
 
     public func refreshAttentions(includeHistory: Bool = false, peerID: String? = nil) async {
-        guard canEdit, connected else { return }
+        guard canEdit, connected, !Task.isCancelled else { return }
         message = nil
         for pc in onlinePCs where peerID == nil || pc.peerID == peerID {
             let id = pc.peerID
@@ -272,39 +324,59 @@ public final class PeerDirectoryStore {
     private func removeSession(_ key: PeerSessionID) {
         sessions[key.peerID]?.removeAll { $0.sessionID == key.sessionID }
         drafts.removeSessionDraft(key: key)
-        cachedTimelines.removeValue(forKey: key)
+        cachedTimelines.removeValue(forKey: key)?.cancelSync()
         timelineOrder.removeAll { $0 == key }
     }
 
     /// 直近20件の会話を保持し、非表示の間もイベントを反映する。
     public func openTimeline(peerID: String, sessionID: String) -> SessionTimelineStore {
         let key = PeerSessionID(peerID: peerID, sessionID: sessionID)
-        if let cached = cachedTimelines[key] {
-            if timelineOrder.last != key {
-                timelineOrder.removeAll { $0 == key }
-                timelineOrder.append(key)
-            }
-            return cached
+        if timelineOrder.last != key {
+            timelineOrder.removeAll { $0 == key }
+            timelineOrder.append(key)
         }
-        let store = SessionTimelineStore(peerID: peerID, sessionID: sessionID) { [client] before, after in
+        if let cached = cachedTimelines[key] { return cached }
+        let store = SessionTimelineStore(peerID: peerID, sessionID: sessionID, currentEpoch: { [weak self] in
+            self?.timelineEpoch(peerID: peerID)
+        }, retryNanoseconds: timelineRetryNanoseconds) { [client] before, after in
             try await client.sessionEvents(targetPeerId: peerID, sessionId: sessionID,
                                            beforeSeqId: before, afterSeqId: after)
         }
         cachedTimelines[key] = store
-        timelineOrder.append(key)
-        if timelineOrder.count > 20 {
-            cachedTimelines.removeValue(forKey: timelineOrder.removeFirst())
-        }
+        trimTimelineCache(inactiveLimit: isBackgroundSuspended ? 4 : (activeSessionKey == nil ? 20 : 19))
         return store
     }
+
+    private func trimTimelineCache(inactiveLimit: Int) {
+        let inactive = timelineOrder.filter { $0 != activeSessionKey }
+        for key in inactive.dropLast(inactiveLimit) {
+            cachedTimelines.removeValue(forKey: key)?.cancelSync()
+            timelineOrder.removeAll { $0 == key }
+        }
+    }
+
     private var group: PeerConnection?
-    private var requests: [String: UUID] = [:]
+    @ObservationIgnored private var connectionTask: Task<Void, any Error>?
+    @ObservationIgnored private var suspensionTask: Task<Void, Never>?
+    @ObservationIgnored private var requests: [String: (id: UUID, task: Task<Void, Never>)] = [:]
     private var inboxRequests: [String: (id: UUID, updates: [String: PeerJSON])] = [:]
     private var sessionChanges: [String: Int] = [:]
+    private var snapshotChanges: [String: Int] = [:]
+    private var validSnapshots: Set<String> = []
+    private var attemptedFallbacks: Set<String> = []
+    @ObservationIgnored private var snapshotWatches: [String: Task<Void, Never>] = [:]
+    private var activeSyncEpoch: UInt64?
+    private(set) var pendingManualRefresh = false
+    private let snapshotFallbackNanoseconds: UInt64
+    private let timelineRetryNanoseconds: [UInt64]
 
-    public init(client: PeerClient, drafts: ViewerDraftStore = ViewerDraftStore()) {
+    public init(client: PeerClient, drafts: ViewerDraftStore = ViewerDraftStore(),
+                snapshotFallbackNanoseconds: UInt64 = 400_000_000,
+                timelineRetryNanoseconds: [UInt64] = [600_000_000, 1_500_000_000]) {
         self.client = client
         self.drafts = drafts
+        self.snapshotFallbackNanoseconds = snapshotFallbackNanoseconds
+        self.timelineRetryNanoseconds = timelineRetryNanoseconds
     }
 
     /// 保存済みの接続先とトークンが揃っている場合に自動接続する。
@@ -315,7 +387,7 @@ public final class PeerDirectoryStore {
         do {
             if let saved = try await client.restoreCurrent() {
                 await observe()
-                try await start(saved)
+                await start(saved)
             }
         } catch { fail(error) }
     }
@@ -332,7 +404,7 @@ public final class PeerDirectoryStore {
             await observe()
             let saved = try await client.join(invite: invite, peerID: UUID().uuidString.lowercased(),
                                               displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines))
-            try await start(saved)
+            await start(saved)
         } catch { fail(error) }
     }
 
@@ -342,26 +414,55 @@ public final class PeerDirectoryStore {
         }
     }
 
-    private func start(_ saved: PeerConnection) async throws {
+    private func start(_ saved: PeerConnection) async {
         drafts.configure(groupID: saved.groupID, selfPeerID: saved.peerID)
         group = saved
         setMembers(members)
         groupName = saved.groupName ?? ""
         ownerName = saved.ownerDisplayName ?? ""
-        status = .connecting
-        try await client.connect(saved)
+        if isBackgroundSuspended {
+            status = .reconnecting(0)
+        } else {
+            await connect(saved, reconnecting: false)
+        }
     }
 
     public func reconnect() async {
-        guard joined, !busy else { return }
-        busy = true
-        defer { busy = false }
+        guard let group, !busy, !isBackgroundSuspended, status != .connecting, status != .revoked else { return }
+        await connect(group, reconnecting: true)
+    }
+
+    private func connect(_ saved: PeerConnection, reconnecting: Bool) async {
+        guard !isBackgroundSuspended, status != .revoked, group?.groupID == saved.groupID,
+              !reconnecting || status != .connecting else { return }
         message = nil
         status = .connecting
+        stopSync()
+        let priorSuspension = suspensionTask
+        let task = Task { [client] in
+            await priorSuspension?.value
+            try Task.checkCancellation()
+            if reconnecting, await client.connection != nil {
+                try await client.reconnect()
+            } else {
+                try await client.connect(saved)
+            }
+        }
+        connectionTask = task
+        do { try await task.value }
+        catch {
+            if !task.isCancelled { fail(error) }
+        }
+    }
+
+    private func stopSync() {
+        for request in requests.values { request.task.cancel() }
         requests.removeAll()
-        do {
-            try await client.reconnect()
-        } catch { fail(error) }
+        for watch in snapshotWatches.values { watch.cancel() }
+        snapshotWatches.removeAll()
+        inboxRequests.removeAll()
+        for timeline in cachedTimelines.values { timeline.cancelSync() }
+        activeSyncEpoch = nil
     }
 
     /// この端末の接続情報と資格情報を削除する。Hub 側のメンバーは変更しない。
@@ -370,6 +471,9 @@ public final class PeerDirectoryStore {
         busy = true
         defer { busy = false }
         do {
+            connectionTask?.cancel()
+            _ = await connectionTask?.result
+            await suspensionTask?.value
             try await client.leave(group.groupID)
             drafts.clearAllAndDeleteStorage()
             reset()
@@ -377,6 +481,13 @@ public final class PeerDirectoryStore {
     }
 
     private func reset() {
+        stopSync()
+        activeSessionKey = nil
+        confirmedSessionDirectories.removeAll()
+        snapshotChanges.removeAll()
+        validSnapshots.removeAll()
+        attemptedFallbacks.removeAll()
+        pendingManualRefresh = false
         cachedTimelines.removeAll()
         timelineOrder.removeAll()
         group = nil
@@ -418,22 +529,27 @@ public final class PeerDirectoryStore {
     }
 
     private func receive(_ update: PeerClient.Update) {
+        if isBackgroundSuspended {
+            switch update {
+            case .members, .ended(.revoked), .ended(.revocationFailed): break
+            default: return
+            }
+        }
         switch update {
         case .unsupportedMemberHub:
             message = Self.explanation(PeerClientError.memberRequiresUpdatedHub)
         case .members(let list): setMembers(list)
         case .connected(let https):
+            stopSync()
+            connectionEpoch &+= 1
+            validSnapshots.removeAll()
+            attemptedFallbacks.removeAll()
             message = nil
             status = .connected(https: https)
-            if !sessions.isEmpty {
-                Task { [weak self] in await self?.refresh() }
-            }
-            for timeline in cachedTimelines.values {
-                Task { [weak timeline] in await timeline?.refresh() }
-            }
+            updateDirectorySync()
+            syncActiveSession()
         case .retry(let count):
-            requests.removeAll()
-            inboxRequests.removeAll()
+            stopSync()
             status = .reconnecting(count)
         case .ended(let state):
             switch state {
@@ -471,7 +587,15 @@ public final class PeerDirectoryStore {
         decodedAttentions = decodedAttentions.filter { ids.contains($0.key) }
         inboxRequests = inboxRequests.filter { ids.contains($0.key) }
         sessionChanges = sessionChanges.filter { ids.contains($0.key) }
-        requests = requests.filter { ids.contains($0.key) }
+        confirmedSessionDirectories.formIntersection(ids)
+        validSnapshots.formIntersection(ids)
+        updateDirectorySync()
+        if let key = activeSessionKey, connected, timelineEpoch(peerID: key.peerID) == nil {
+            cachedTimelines[key]?.cancelSync()
+            activeSyncEpoch = nil
+        } else {
+            syncActiveSession()
+        }
     }
 
     func apply(_ frame: PeerWireFrame) throws {
@@ -486,29 +610,51 @@ public final class PeerDirectoryStore {
             setMembers(decoded)
             return
         }
-        guard let id = fields["peer_id"]?.string, members.contains(where: { $0.peerID == id }) else { return }
+        guard let id = fields["peer_id"]?.string,
+              let member = members.first(where: { $0.peerID == id }) else { return }
         switch frame.kind {
         case "snapshot":
-            let snapshot = try decoder.decode(PeerSnapshot.self, from: encoder.encode(frame))
-            requests[id] = nil
-            workspaces[id] = snapshot.workspaces
-            sessions[id] = snapshot.sessions
-            drivers[id] = snapshot.drivers
-            providerConnections[id] = snapshot.providerConnections
-            attentions[id] = snapshot.attentions
-            let updated = snapshot.attentions.compactMap { decodeAttention($0) }
-            for item in updated { reconcileAttentionDraft(item, peerID: id) }
-            decodedAttentions[id] = updated
-            inboxRequests[id] = nil
-            if canEdit, inboxHistoryVisible {
-                Task { [weak self] in
-                    guard let self, self.inboxHistoryVisible else { return }
-                    await self.refreshAttentions(includeHistory: true, peerID: id)
+            let snapshot: PeerSnapshot
+            do {
+                snapshot = try decoder.decode(PeerSnapshot.self, from: encoder.encode(frame))
+            } catch {
+                startSnapshotFallback(for: id)
+                return
+            }
+            let hasWorkspaces = fields["workspaces"] != nil && fields["workspaces"] != .null
+                && snapshot.workspaces.count >= member.workspaceCount
+            let hasSessions = fields["sessions"] != nil && fields["sessions"] != .null
+                && snapshot.sessions.count >= member.sessionCount
+                && Set(snapshot.sessions.map(\.workspaceID)).isSubset(of: Set(snapshot.workspaces.map(\.workspaceID)))
+            let valid = hasWorkspaces && hasSessions && (!snapshot.workspaces.isEmpty || !snapshot.sessions.isEmpty)
+            if hasWorkspaces && !snapshot.workspaces.isEmpty { workspaces[id] = snapshot.workspaces }
+            if hasSessions && (!snapshot.sessions.isEmpty || (hasWorkspaces && !snapshot.workspaces.isEmpty)) {
+                sessions[id] = snapshot.sessions
+                confirmedSessionDirectories.insert(id)
+            }
+            if valid {
+                snapshotChanges[id, default: 0] += 1
+                validSnapshots.insert(id)
+                snapshotWatches.removeValue(forKey: id)?.cancel()
+            } else {
+                startSnapshotFallback(for: id)
+            }
+            if valid || fields["drivers"] != nil { drivers[id] = snapshot.drivers }
+            if valid || fields["provider_connections"] != nil { providerConnections[id] = snapshot.providerConnections }
+            if valid || fields["attentions"] != nil {
+                attentions[id] = snapshot.attentions
+                let updated = snapshot.attentions.compactMap { decodeAttention($0) }
+                for item in updated { reconcileAttentionDraft(item, peerID: id) }
+                decodedAttentions[id] = updated
+                inboxRequests[id] = nil
+                if canEdit, inboxHistoryVisible, valid {
+                    Task { [weak self] in
+                        guard let self, self.inboxHistoryVisible else { return }
+                        await self.refreshAttentions(includeHistory: true, peerID: id)
+                    }
                 }
             }
-            for timeline in cachedTimelines.values where timeline.peerID == id {
-                Task { [weak timeline] in await timeline?.refresh() }
-            }
+            if activeSessionKey?.peerID == id { syncActiveSession() }
         case "local_event":
             guard case .object(let event) = fields["event"] else { return }
             switch event["event_kind"]?.string {
@@ -555,32 +701,114 @@ public final class PeerDirectoryStore {
         }
     }
 
-    /// オンラインの各 PC に一覧を要求する。切断中は直近の表示を維持する。
-    public func refresh() async {
+    private func updateDirectorySync() {
         guard connected else { return }
-        message = nil
-        for member in members where member.status == "online" {
-            await refresh(peerID: member.peerID)
+        let online = Set(onlinePCs.map(\.peerID))
+        for id in Array(snapshotWatches.keys) where !online.contains(id) {
+            snapshotWatches.removeValue(forKey: id)?.cancel()
+        }
+        validSnapshots.formIntersection(online)
+        for id in Array(requests.keys) where !online.contains(id) {
+            requests.removeValue(forKey: id)?.task.cancel()
+            inboxRequests[id] = nil
+        }
+        if pendingManualRefresh, !online.isEmpty {
+            pendingManualRefresh = false
+            for peer in onlinePCs {
+                attemptedFallbacks.insert(peer.peerID)
+                snapshotWatches.removeValue(forKey: peer.peerID)?.cancel()
+                refreshPeerDirectory(peerID: peer.peerID)
+            }
+        }
+        for id in online where !validSnapshots.contains(id) && !attemptedFallbacks.contains(id) && snapshotWatches[id] == nil {
+            snapshotWatches[id] = Task { [weak self, snapshotFallbackNanoseconds] in
+                do { try await Task.sleep(nanoseconds: snapshotFallbackNanoseconds) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                self?.startSnapshotFallback(for: id)
+            }
         }
     }
 
+    private func startSnapshotFallback(for peerID: String) {
+        guard isPeerOnline(peerID), attemptedFallbacks.insert(peerID).inserted else { return }
+        snapshotWatches.removeValue(forKey: peerID)?.cancel()
+        refreshPeerDirectory(peerID: peerID)
+    }
+
+    /// オンラインの各 PC に一覧を要求する。接続待ちの場合は接続確立時に実行する。
+    public func refresh() async {
+        guard connected, !onlinePCs.isEmpty else {
+            pendingManualRefresh = true
+            switch status {
+            case .reconnecting, .error: await reconnect()
+            default: break
+            }
+            return
+        }
+        pendingManualRefresh = false
+        message = nil
+        let tasks = onlinePCs.compactMap { refreshPeerDirectory(peerID: $0.peerID) }
+        for task in tasks { await task.value }
+    }
+
     public func refresh(peerID: String) async {
-        guard connected, members.contains(where: { $0.peerID == peerID && $0.status == "online" }) else { return }
+        await refreshPeerDirectory(peerID: peerID)?.value
+    }
+
+    @discardableResult
+    private func refreshPeerDirectory(peerID: String) -> Task<Void, Never>? {
+        guard isPeerOnline(peerID) else { return nil }
+        if let request = requests[peerID] { return request.task }
         let request = UUID()
-        requests[peerID] = request
-        defer { if requests[peerID] == request { requests[peerID] = nil } }
+        let includeHistory = inboxHistoryVisible
+        let task = Task {
+            defer { if self.requests[peerID]?.id == request { self.requests[peerID] = nil } }
+            async let workspaces: Void = self.refreshWorkspaces(peerID, request)
+            async let sessions: Void = self.refreshSessions(peerID, request)
+            async let attentions: Void = self.refreshAttentions(includeHistory: includeHistory, peerID: peerID)
+            _ = await (workspaces, sessions, attentions)
+        }
+        requests[peerID] = (request, task)
+        return task
+    }
+
+    private func refreshWorkspaces(_ peerID: String, _ request: UUID) async {
+        let snapshotVersion = snapshotChanges[peerID]
         do {
             let list = try await client.workspaces(peerID: peerID)
-            guard requests[peerID] == request else { return }
+            guard requests[peerID]?.id == request, snapshotChanges[peerID] == snapshotVersion,
+                  !Task.isCancelled else { return }
             workspaces[peerID] = list
-            let version = sessionChanges[peerID]
-            let items = try await client.sessions(includeCompleted: true, peerID: peerID)
-            // 問い合わせ中に届いた Snapshot や差分を古い応答で上書きしない。
-            if requests[peerID] == request && version == sessionChanges[peerID] {
+        } catch {
+            directoryRefreshFailed(peerID, request)
+        }
+    }
+
+    private func refreshSessions(_ peerID: String, _ request: UUID) async {
+        let snapshotVersion = snapshotChanges[peerID]
+        do {
+            for _ in 0..<2 {
+                guard requests[peerID]?.id == request, snapshotChanges[peerID] == snapshotVersion,
+                      !Task.isCancelled else { return }
+                let version = sessionChanges[peerID]
+                let items = try await client.sessions(includeCompleted: true, peerID: peerID)
+                guard requests[peerID]?.id == request, snapshotChanges[peerID] == snapshotVersion,
+                      !Task.isCancelled else { return }
+                // 取得中に差分が届いた場合は、その差分以降の一覧を一度だけ要求する。
+                guard sessionChanges[peerID] == version else { continue }
                 sessions[peerID] = items
+                confirmedSessionDirectories.insert(peerID)
+                return
             }
         } catch {
-            if requests[peerID] == request { message = "一覧を更新できませんでした。再度引き下げてください。" }
+            directoryRefreshFailed(peerID, request)
+        }
+    }
+
+    private func directoryRefreshFailed(_ peerID: String, _ request: UUID) {
+        if requests[peerID]?.id == request, !Task.isCancelled {
+            message = "一覧を更新できませんでした。再度引き下げてください。"
         }
     }
 }

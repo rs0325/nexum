@@ -7,7 +7,6 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage("app.theme") private var theme = "dark"
     @AppStorage("app.session") private var saved: Data?
-    @State private var backgrounded = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -44,10 +43,17 @@ struct ContentView: View {
             var debounce: Task<Void, Never>?
             defer { debounce?.cancel(); monitor.cancel() }
             for await path in paths {
+                if store.isBackgroundSuspended || store.status == .connecting {
+                    debounce?.cancel()
+                    previous = path
+                    continue
+                }
                 if let previous, path.0 && (previous.0 != path.0 || previous.1 != path.1) {
                     debounce?.cancel()
                     debounce = Task {
                         do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                        guard !Task.isCancelled else { return }
+                        debounce = nil
                         await store.handleNetworkChange()
                     }
                 } else if !path.0 { debounce?.cancel() }
@@ -57,12 +63,21 @@ struct ContentView: View {
         .onChange(of: store.joined) {
             if !store.joined { saved = nil }
         }
-        .onChange(of: phase) { _, value in
-            if value == .inactive || value == .background { store.drafts.flushNow() }
-            if value == .background { backgrounded = store.joined }
-            if value == .active && backgrounded {
-                backgrounded = false
-                Task { await store.handleForegroundReturn() }
+        .onChange(of: phase, initial: true) { _, value in
+            switch value {
+            case .background:
+                store.drafts.flushNow()
+                store.handleBackgroundEnter()
+            case .inactive:
+                store.drafts.flushNow()
+            case .active:
+                if store.isBackgroundSuspended {
+                    Task {
+                        if phase == .active { await store.handleForegroundReturn() }
+                    }
+                }
+            @unknown default:
+                break
             }
         }
     }
@@ -131,6 +146,12 @@ private struct Workbench: View {
         _saved = saved
         let previous = saved.wrappedValue.flatMap { try? JSONDecoder().decode(PeerSessionID.self, from: $0) }
         _resolver = State(initialValue: ActiveSessionResolver(saved: previous))
+    }
+
+    private var visibleSession: PeerSessionID? {
+        guard !(store.canEdit && page == .inbox), let active,
+              store.sessions[active.peerID]?.contains(where: { $0.sessionID == active.sessionID }) == true else { return nil }
+        return active
     }
 
     var body: some View {
@@ -238,6 +259,9 @@ private struct Workbench: View {
             store.drafts.activeSessionKey = active
             inspector = false
         }
+        .onChange(of: visibleSession, initial: true) { _, key in
+            store.setActiveSession(key)
+        }
         .onChange(of: store.canEdit) { inspector = false; page = .dock }
         .animation(.easeOut(duration: 0.2), value: drawer)
         .sheet(isPresented: $group) { GroupStatusSheet(store: store) }
@@ -247,21 +271,30 @@ private struct Workbench: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             if phase == .active { keyboard = false }
         }
-        .onChange(of: store.sessions, initial: true) { _, sessions in
-            active = resolver.resolve(sessions)
-        }
+        .onChange(of: store.sessions, initial: true) { resolveSelection() }
+        .onChange(of: store.confirmedSessionDirectories) { resolveSelection() }
         .onChange(of: composing) {
             if composing, let active { resolver.select(active) }
         }
         .onChange(of: resolver.preferred ?? active) { _, id in
-            saved = id.flatMap { try? JSONEncoder().encode($0) }
+            if let id { saved = try? JSONEncoder().encode(id) }
         }
+    }
+
+    private func resolveSelection() {
+        var sessions = store.sessions
+        if let preferred = resolver.preferred, let items = sessions[preferred.peerID],
+           !items.contains(where: { $0.sessionID == preferred.sessionID }),
+           items.isEmpty || !store.confirmedSessionDirectories.contains(preferred.peerID) {
+            sessions.removeValue(forKey: preferred.peerID)
+        }
+        active = resolver.resolve(sessions)
     }
 
     @ViewBuilder private var dock: some View {
         if let active, let session = store.sessions[active.peerID]?.first(where: { $0.sessionID == active.sessionID }) {
             SessionTimelineView(directory: store, peerID: active.peerID, pcName: store.pcName(active.peerID),
-                                session: session, composing: $composing, openDrawer: openDrawer,
+                                session: session, visible: active == visibleSession, composing: $composing, openDrawer: openDrawer,
                                 openInspector: { composing = false; inspector = true },
                                 beginAttachment: { resolver.beginAttachment(for: active, active: self.active) })
                 .id(PeerSessionID(peerID: active.peerID, sessionID: active.sessionID))
@@ -297,7 +330,7 @@ private struct Workbench: View {
         if store.sessions[id.peerID]?.contains(where: { $0.sessionID == id.sessionID }) != true {
             Task {
                 await store.refresh(peerID: id.peerID)
-                if active == id { active = resolver.resolve(store.sessions) }
+                if active == id { resolveSelection() }
             }
         }
     }

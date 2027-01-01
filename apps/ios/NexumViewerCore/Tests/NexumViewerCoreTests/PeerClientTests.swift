@@ -182,6 +182,64 @@ actor NetworkTestTransport: PeerTransport {
 
 final class PeerClientTests: XCTestCase, @unchecked Sendable {
     @MainActor
+    func testCancellingCallerReleasesPendingRPC() async throws {
+        let socket = DirectorySocket()
+        await socket.ignore("session.list")
+        let client = try await connectedRPCClient(socket)
+        var cancelled = false
+        let rpc = Task {
+            do {
+                _ = try await client.sessions()
+                XCTFail("応答を保留している RPC が成功しました")
+            } catch is CancellationError {
+                cancelled = true
+            } catch {
+                XCTFail("キャンセル以外で終了しました: \(error)")
+            }
+        }
+        do {
+            try await waitForCondition { await socket.requests == ["owner/session.list"] }
+            rpc.cancel()
+            try await waitForCondition { cancelled }
+        } catch {
+            await client.disconnect()
+            await rpc.value
+            throw error
+        }
+        await rpc.value
+        let stillConnected = await client.state
+        XCTAssertEqual(stillConnected, .connected)
+        await client.disconnect()
+    }
+
+    @MainActor
+    func testTemporaryWriteFailureIsReturnedWithoutResending() async throws {
+        let socket = DirectorySocket()
+        let failure = JsonRpcError(code: "peer_unavailable", message: "結果不明")
+        await socket.setFailure(failure, method: "session.send_turn")
+        let client = try await connectedRPCClient(socket)
+        do {
+            _ = try await client.sendTurn(sessionID: "s", prompt: "本文")
+            XCTFail("RPC エラーが返りませんでした")
+        } catch PeerClientError.rpcFailure(let received) {
+            XCTAssertEqual(received, failure)
+        }
+        let requests = await socket.requests
+        XCTAssertEqual(requests, ["owner/session.send_turn"])
+        await client.disconnect()
+    }
+
+    @MainActor
+    private func connectedRPCClient(_ socket: DirectorySocket) async throws -> PeerClient {
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(role: "member", activeSocket: socket, clientOnlyMember: true))
+        let group = try await client.join(invite: invite(), peerID: "mobile", displayName: "閲覧")
+        try await client.connect(group)
+        try await waitForCondition { await client.state == .connected }
+        return client
+    }
+
+    @MainActor
     func testHTTPSCandidatePrecedesHTTP() async throws {
         let transport = TestTransport(activeSocket: BufferedSocket(empty: true))
         let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(), transport: transport)

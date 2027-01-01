@@ -6,6 +6,7 @@ struct SessionTimelineView: View {
     let peerID: String
     let pcName: String
     let session: ViewerSessionSummary
+    let visible: Bool
     let composing: FocusState<Bool>.Binding
     let openDrawer: () -> Void
     let openInspector: () -> Void
@@ -14,10 +15,17 @@ struct SessionTimelineView: View {
     private enum ScrollPosition: Equatable { case bottom, nearBottom, away }
     @State private var scrollPosition: ScrollPosition = .bottom
 
+    private struct SyncTrigger: Equatable {
+        let timeline: ObjectIdentifier
+        let epoch: UInt64
+        let connected: Bool
+        let visible: Bool
+    }
+
     var body: some View {
+        let key = PeerSessionID(peerID: peerID, sessionID: session.sessionID)
         let timeline = directory.openTimeline(peerID: peerID, sessionID: session.sessionID)
         VStack(spacing: 0) {
-            let key = PeerSessionID(peerID: peerID, sessionID: session.sessionID)
             let pending = directory.pendingAttentions.filter { $0.session == key }
             TopBar(title: session.title, subtitle: pcName, openDrawer: openDrawer,
                    onTitleTap: directory.canEdit ? openInspector : nil) {
@@ -86,8 +94,9 @@ struct SessionTimelineView: View {
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .fileLinkPreviewSheet(store: directory)
-        .task(id: ObjectIdentifier(timeline)) {
-            if directory.connected { await timeline.refresh() }
+        .task(id: SyncTrigger(timeline: ObjectIdentifier(timeline), epoch: directory.connectionEpoch,
+                              connected: directory.connected, visible: visible)) {
+            if visible, !Task.isCancelled { directory.setActiveSession(key) }
         }
     }
 

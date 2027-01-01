@@ -172,7 +172,7 @@ final class SessionTimelineStoreTests: XCTestCase {
     func testMissedEventsAndRetryAfterDisconnect() async throws {
         let rows = try fixture().events
         var calls = 0
-        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { before, after in
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001", retryNanoseconds: []) { before, after in
             calls += 1
             XCTAssertNil(before)
             if calls == 1 {
@@ -193,6 +193,160 @@ final class SessionTimelineStoreTests: XCTestCase {
         XCTAssertEqual(store.items.count, 4)
         XCTAssertEqual(store.items.first { $0.kind == .assistant }?.text, "Build is green.")
         XCTAssertFalse(store.items.contains(where: \.streaming))
+    }
+
+    func testSelectedTimelineSyncsWhenConnectionArrives() async throws {
+        let (directory, socket, inviteURI) = directoryFixture()
+        let key = PeerSessionID(peerID: "pc", sessionID: "s")
+        let timeline = directory.openTimeline(peerID: key.peerID, sessionID: key.sessionID)
+        directory.setActiveSession(key)
+        XCTAssertFalse(directory.connected)
+        XCTAssertEqual(timeline.revision, 0)
+        await directory.join(inviteURI: inviteURI, displayName: "閲覧")
+        try await waitForCondition { timeline.revision == 1 }
+        let requests = await socket.requests
+        XCTAssertEqual(requests, ["pc/session.events"])
+        await directory.leave()
+    }
+
+    func testReselectingTimelineSyncsInSameEpoch() async throws {
+        let (directory, socket, inviteURI) = directoryFixture()
+        await directory.join(inviteURI: inviteURI, displayName: "閲覧")
+        try await waitForCondition { directory.connected }
+        let epoch = directory.connectionEpoch
+        let a = PeerSessionID(peerID: "pc", sessionID: "a")
+        let b = PeerSessionID(peerID: "pc", sessionID: "b")
+        let first = directory.openTimeline(peerID: a.peerID, sessionID: a.sessionID)
+        let second = directory.openTimeline(peerID: b.peerID, sessionID: b.sessionID)
+        directory.setActiveSession(a)
+        try await waitForCondition { first.revision == 1 }
+        directory.setActiveSession(b)
+        try await waitForCondition { second.revision == 1 }
+        directory.setActiveSession(a)
+        try await waitForCondition { first.revision == 2 }
+        XCTAssertEqual(directory.connectionEpoch, epoch)
+        let parameters = await socket.eventParams
+        XCTAssertEqual(parameters.compactMap {
+            guard case .object(let fields) = $0 else { return nil }
+            return fields["session_id"]?.string
+        }, ["a", "b", "a"])
+        await directory.leave()
+    }
+
+    func testLateResponseFromOlderEpochCannotOverwriteCurrentTimeline() async throws {
+        var epoch: UInt64 = 1
+        let older = ViewerSessionEventsResult(
+            events: [ViewerAgentEvent(seqID: 1, sessionID: "sess-001", turnID: "t",
+                                      event: delta("古い応答"), createdAtMs: 1)],
+            hasMore: false
+        )
+        let newer = ViewerSessionEventsResult(
+            events: [ViewerAgentEvent(seqID: 2, sessionID: "sess-001", turnID: "t",
+                                      event: delta("現在の応答"), createdAtMs: 2)],
+            hasMore: false
+        )
+        var oldReply: CheckedContinuation<ViewerSessionEventsResult, Never>?
+        var calls = 0
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001", currentEpoch: { epoch }) { _, _ in
+            calls += 1
+            if calls == 1 { return await withCheckedContinuation { oldReply = $0 } }
+            return newer
+        }
+
+        let oldTask = try XCTUnwrap(store.startRefresh())
+        try await waitForCondition { oldReply != nil }
+        epoch = 2
+        oldReply?.resume(returning: older)
+        await oldTask.value
+        XCTAssertEqual(store.revision, 0)
+        XCTAssertTrue(store.items.isEmpty)
+        await store.refresh()
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(store.items.map(\.text), ["現在の応答"])
+        XCTAssertEqual(store.revision, 1)
+    }
+
+    func testConcurrentRequestsJoinTheSameFetch() async throws {
+        let rows = try fixture()
+        var response: CheckedContinuation<ViewerSessionEventsResult, Never>?
+        var calls = 0
+        let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001") { _, _ in
+            calls += 1
+            return await withCheckedContinuation { response = $0 }
+        }
+        let first = try XCTUnwrap(store.startRefresh())
+        try await waitForCondition { response != nil }
+        let second = try XCTUnwrap(store.startRefresh())
+        response?.resume(returning: rows)
+        await first.value
+        await second.value
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(store.revision, 1)
+    }
+
+    func testTemporaryFailuresRetryTwiceAndThenRecover() async throws {
+        let rows = try fixture()
+        for recovers in [true, false] {
+            var calls = 0
+            let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001", retryNanoseconds: [0, 0]) { _, _ in
+                calls += 1
+                if calls == 1 { throw PeerClientError.rpcTimeout }
+                if calls == 2 || !recovers {
+                    throw PeerClientError.rpcFailure(JsonRpcError(code: "peer_unavailable", message: "一時エラー"))
+                }
+                return rows
+            }
+            await store.refresh()
+            XCTAssertEqual(calls, 3)
+            XCTAssertEqual(store.revision, recovers ? 1 : 0)
+            XCTAssertEqual(store.error == nil, recovers)
+        }
+    }
+
+    func testPermanentFailureDoesNotRetry() async {
+        for code in ["permission_denied", "session_not_found"] {
+            var calls = 0
+            let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001", retryNanoseconds: [0, 0]) { _, _ in
+                calls += 1
+                throw PeerClientError.rpcFailure(JsonRpcError(code: code, message: "取得不可"))
+            }
+            await store.refresh()
+            XCTAssertEqual(calls, 1)
+            XCTAssertNotNil(store.error)
+        }
+    }
+
+    func testCancellationAndConfirmedDisconnectStopSync() async throws {
+        for cancelsCaller in [true, false] {
+            var epoch: UInt64? = 1
+            var calls = 0
+            var firstReply: CheckedContinuation<Void, Never>?
+            let store = SessionTimelineStore(peerID: "pc", sessionID: "sess-001", currentEpoch: { epoch },
+                                             retryNanoseconds: [0, 0]) { _, _ in
+                calls += 1
+                if calls == 1 { await withCheckedContinuation { firstReply = $0 } }
+                throw PeerClientError.disconnected
+            }
+            let refresh = Task { await store.refresh() }
+            try await waitForCondition { firstReply != nil }
+            if cancelsCaller { refresh.cancel() }
+            else { epoch = nil }
+            firstReply?.resume()
+            await refresh.value
+            XCTAssertEqual(calls, 1)
+            XCTAssertNil(store.error)
+            XCTAssertFalse(store.isLoading)
+        }
+    }
+
+    private func directoryFixture() -> (PeerDirectoryStore, DirectorySocket, String) {
+        let socket = DirectorySocket()
+        let client = PeerClient(store: InMemoryPeerTokenStore(), connections: TestConnectionStore(),
+                                transport: TestTransport(activeSocket: socket))
+        let json = #"{"v":1,"u":"https://example.test","c":"code","g":"Group"}"#
+        let inviteURI = "nexum-group://" + Data(json.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        return (PeerDirectoryStore(client: client), socket, inviteURI)
     }
 
     func testLiveOverlapDuringInitialFetch() async throws {
